@@ -3147,12 +3147,18 @@ fn process_ipv6_on_if(
                 });
             }
             let tcp_data = &upper_payload[tcp_hdr.header_len()..];
-            if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
+            let ingress_link = if ingress_ifindex != crate::route::IFINDEX_LO {
+                Some((ingress_ifindex, eth_hdr.src))
+            } else {
+                None
+            };
+            if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment_on_if(
                 net_ns_id,
                 ip6_hdr.src,
                 ip6_hdr.dst,
                 &tcp_hdr,
                 tcp_data,
+                ingress_link,
             ) {
                 if r_tcp.len() <= u16::MAX as usize {
                     let reply_ip6 = build_ipv6_header(
@@ -11917,6 +11923,46 @@ fn transmit_mld_frame_on_if(net_ns_id: u64, ifindex: u32, frame: WirePacket, now
         return;
     }
     let _ = transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms);
+}
+
+/// Transmit a unicast IPv6 TCP segment out `ifindex` (`eth0`, `veth`, `tap`,
+/// `vlan`, or `bridge`) to `dst_mac`, enforcing IPv6 nftables egress hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_ipv6_unicast_tcp(
+    net_ns_id: u64,
+    ifindex: u32,
+    dst_mac: EthAddr,
+    src_ip6: Ipv6Addr,
+    dst_ip6: Ipv6Addr,
+    hop_limit: u8,
+    traffic_class: u8,
+    tcp_pkt: &[u8],
+) -> Result<(), TxError> {
+    if ifindex == crate::route::IFINDEX_LO
+        || dst_ip6.is_loopback()
+        || src_ip6.is_loopback()
+        || dst_ip6.is_multicast()
+        || src_ip6.is_multicast()
+        || tcp_pkt.is_empty()
+        || tcp_pkt.len() > u16::MAX as usize
+    {
+        return Err(TxError::InvalidBuffer);
+    }
+    let (src_mac, _) = resolve_ipv6_link_identity(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+    let ip6_hdr = build_ipv6_header(
+        src_ip6,
+        dst_ip6,
+        IPV6_NEXT_TCP,
+        tcp_pkt.len() as u16,
+        hop_limit.max(1),
+        traffic_class,
+        0,
+    );
+    let frame =
+        try_build_ethernet_frame_from_parts(dst_mac, src_mac, ETHERTYPE_IPV6, &[&ip6_hdr, tcp_pkt])
+            .map_err(|_| TxError::NoMemory)?;
+    let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+    transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms)
 }
 
 /// Transmit an IPv6 multicast UDP datagram on the selected outgoing link `ifindex`

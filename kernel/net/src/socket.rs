@@ -62,6 +62,7 @@ use lsm::{
 };
 
 use crate::admitted::{AdmittedMap, AdmittedVec, WirePacket};
+use crate::device::TxError;
 use crate::ipv4::Ipv4Addr;
 use crate::stack::transmit_tcp_segment;
 use crate::tcp::{
@@ -1677,6 +1678,15 @@ struct TcpSocketState {
     /// Pre-segmented MSS-sized replacement segments for an oversized TFO SYN payload
     /// that was not fully acknowledged by SYN-ACK (RFC 7413 §4.2.2).
     pending_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>>,
+    /// True only when `cleanup_tcp_connection_inner` retired the connection on
+    /// keepalive timeout and retained this Closed TCB solely to let an open
+    /// descriptor drain already-acknowledged `recv_buffer` bytes.
+    retained_for_unread_drain: bool,
+    /// True between a blocking timer's terminal `Closed` transition and
+    /// completion of its deferred `cleanup_tcp_connection_inner`, blocking
+    /// concurrent socket reuse (`connect`/`listen`/deferred TFO) until teardown
+    /// finishes.
+    cleanup_in_progress: bool,
 }
 
 struct PreparedTcpWaiters {
@@ -1709,6 +1719,8 @@ impl TcpSocketState {
             detached_tfo_syn: None,
             pending_synack_payload: None,
             pending_tfo_segments: None,
+            retained_for_unread_drain: false,
+            cleanup_in_progress: false,
         }
     }
 }
@@ -1781,6 +1793,8 @@ struct TcpListenState {
     /// with early-accepted detached children so `TCP_FASTOPEN` qlen remains enforced
     /// until each handshake completes or aborts).
     tfo_pending: Arc<AtomicU32, SocketArcAllocator>,
+    /// Owning listener socket ID (`0` until installed via `install_listen_state`).
+    listener_id: u64,
     /// Half-open IPv4 connections indexed by 4-tuple
     syn_queue: AdmittedMap<TcpLookupKey, PendingSyn>,
     /// Half-open IPv6 connections indexed by 4-tuple
@@ -1800,6 +1814,7 @@ impl TcpListenState {
             syn_backlog: TCP_MAX_SYN_BACKLOG.min(effective),
             accept_backlog: effective,
             tfo_pending: try_new_socket_arc(AtomicU32::new(0))?,
+            listener_id: 0,
             syn_queue: AdmittedMap::new(HeapClass::SocketObject),
             syn_queue_v6: AdmittedMap::new(HeapClass::SocketObject),
             accept_queue: AdmittedVec::new(HeapClass::SocketObject),
@@ -2022,8 +2037,10 @@ impl TcpListenState {
         // Mark this socket as counted so cleanup_tcp_connection()
         // only decrements for sockets that actually incremented the counter.
         sock.counted_in_active.store(true, Ordering::Release);
+        sock.set_accept_queue_listener(self.listener_id);
 
         if let Err(sock) = self.accept_queue.push_reserved(sock) {
+            sock.clear_accept_queue_listener();
             sock.counted_in_active.store(false, Ordering::Release);
             dec_active_conn();
             return false;
@@ -2040,7 +2057,9 @@ impl TcpListenState {
 
     /// Dequeue an established connection for accept().
     fn pop_accept(&mut self) -> Option<SocketArc> {
-        self.accept_queue.pop_front()
+        let sock = self.accept_queue.pop_front()?;
+        sock.clear_accept_queue_listener();
+        Some(sock)
     }
 
     /// Check if accept queue has pending connections.
@@ -2190,12 +2209,41 @@ struct FinRetransmitWork {
     net_ns_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepaliveTarget {
+    V4(Ipv4Addr),
+    V6 {
+        src: crate::ipv6::Ipv6Addr,
+        dst: crate::ipv6::Ipv6Addr,
+        hops: u8,
+        tc: u8,
+        egress_route: Option<(u32, [u8; 6])>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepaliveSendOutcome {
+    Sent,
+    PermanentFailure,
+    TransientFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerCleanupKind {
+    Normal,
+    TimeoutClose,
+    KeepaliveTimeout,
+}
+
 struct KeepaliveWork {
     sock: SocketArc,
-    dst_ip: Ipv4Addr,
+    tcb_waiters: WaitQueueArc,
+    target: KeepaliveTarget,
     packet: WirePacket,
     net_ns_id: u64,
     ack_generation: u64,
+    keepalive_ack_generation: u64,
+    sent_at_ms: u64,
 }
 
 // ============================================================================
@@ -2219,6 +2267,8 @@ struct SocketMeta {
     remote_ip6: Option<[u8; 16]>,
     /// Remote IPv6 `sin6_scope_id` (interface index for link-local connected peers)
     remote_scope_id: u32,
+    /// Learned external IPv6 egress link `(ifindex, peer_mac)` for off-host peers.
+    v6_egress_route: Option<(u32, [u8; 6])>,
     /// True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
     ipv6_bound_v4: bool,
 }
@@ -2484,6 +2534,9 @@ pub struct SocketState {
     /// Checked in `cleanup_tcp_connection()` to avoid decrementing the counter
     /// for client-initiated connections that were never counted.
     counted_in_active: AtomicBool,
+    /// Listener socket ID while this passive child sits unaccepted in
+    /// `accept_queue` (`0` once dequeued by `accept()` or not a queued child).
+    accept_queue_listener: AtomicU64,
     /// Bytes received counter
     rx_bytes: AtomicU64,
     /// Bytes sent counter
@@ -2522,6 +2575,12 @@ pub struct SocketState {
     opt_ipv6_recverr: AtomicBool,
     /// Socket option: TCP_CORK (default false)
     opt_tcp_cork: AtomicBool,
+    /// Socket option: TCP_KEEPIDLE in seconds (1..=32767, default 7200)
+    opt_tcp_keepidle: AtomicU32,
+    /// Socket option: TCP_KEEPINTVL in seconds (1..=32767, default 75)
+    opt_tcp_keepintvl: AtomicU32,
+    /// Socket option: TCP_KEEPCNT (1..=127, default 9)
+    opt_tcp_keepcnt: AtomicU8,
     /// Socket option: TCP_QUICKACK (default false)
     opt_tcp_quickack: AtomicBool,
     /// Socket option: TCP_USER_TIMEOUT in milliseconds (default 0)
@@ -2645,6 +2704,7 @@ impl SocketState {
             waiters: WaitQueue::new_for_socket(id),
             closed: AtomicBool::new(false),
             counted_in_active: AtomicBool::new(false),
+            accept_queue_listener: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             rx_datagrams: AtomicU64::new(0),
@@ -2664,6 +2724,9 @@ impl SocketState {
             opt_ip_recverr: AtomicBool::new(false),
             opt_ipv6_recverr: AtomicBool::new(false),
             opt_tcp_cork: AtomicBool::new(false),
+            opt_tcp_keepidle: AtomicU32::new(7200),
+            opt_tcp_keepintvl: AtomicU32::new(75),
+            opt_tcp_keepcnt: AtomicU8::new(9),
             opt_tcp_quickack: AtomicBool::new(true),
             opt_tcp_user_timeout: AtomicU32::new(0),
             opt_tcp_syncnt: AtomicU8::new(6),
@@ -2863,6 +2926,76 @@ impl SocketState {
     #[inline]
     pub fn set_tcp_quickack(&self, enabled: bool) {
         self.opt_tcp_quickack.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `TCP_KEEPIDLE` option (seconds, 1..=32767).
+    #[inline]
+    pub fn tcp_keepidle(&self) -> u32 {
+        self.opt_tcp_keepidle.load(Ordering::Acquire)
+    }
+
+    /// Set `TCP_KEEPIDLE` option (seconds), updating live TCB state if attached.
+    pub fn set_tcp_keepidle(&self, secs: u32) {
+        self.opt_tcp_keepidle.store(secs, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
+    }
+
+    /// `TCP_KEEPINTVL` option (seconds, 1..=32767).
+    #[inline]
+    pub fn tcp_keepintvl(&self) -> u32 {
+        self.opt_tcp_keepintvl.load(Ordering::Acquire)
+    }
+
+    /// Set `TCP_KEEPINTVL` option (seconds), updating live TCB state if attached.
+    pub fn set_tcp_keepintvl(&self, secs: u32) {
+        self.opt_tcp_keepintvl.store(secs, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
+    }
+
+    /// `TCP_KEEPCNT` option (1..=127).
+    #[inline]
+    pub fn tcp_keepcnt(&self) -> u8 {
+        self.opt_tcp_keepcnt.load(Ordering::Acquire)
+    }
+
+    /// Set `TCP_KEEPCNT` option, updating live TCB state if attached.
+    pub fn set_tcp_keepcnt(&self, count: u8) {
+        self.opt_tcp_keepcnt.store(count, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
+    }
+
+    /// Apply this socket's `SO_KEEPALIVE` and `TCP_KEEP{IDLE,INTVL,CNT}`
+    /// configuration to a `TcpControlBlock`.
+    pub(crate) fn apply_keepalive_to_tcb(&self, tcb: &mut TcpControlBlock) {
+        let enabled = self.keepalive();
+        if !enabled {
+            tcb.keepalive_probes_sent = 0;
+            tcb.keepalive_last_probe_ms = 0;
+        }
+        tcb.keepalive_enabled = enabled;
+        tcb.keepalive_idle_ms = (self.tcp_keepidle() as u64).saturating_mul(1000);
+        tcb.keepalive_interval_ms = (self.tcp_keepintvl() as u64).saturating_mul(1000);
+        tcb.keepalive_probes_max = self.tcp_keepcnt();
+    }
+
+    /// Synchronize keepalive socket options into an already-attached TCB.
+    fn sync_keepalive_to_attached_tcp(&self) {
+        let mut tcp_guard = self.tcp.lock();
+        if let Some(ref mut tcp_state) = *tcp_guard {
+            self.apply_keepalive_to_tcb(&mut tcp_state.control);
+        }
+    }
+
+    /// Inherit `SO_KEEPALIVE` and `TCP_KEEP{IDLE,INTVL,CNT}` from a listening socket.
+    pub(crate) fn inherit_keepalive_from(&self, listener: &SocketState) {
+        self.opt_keepalive
+            .store(listener.keepalive(), Ordering::Release);
+        self.opt_tcp_keepidle
+            .store(listener.tcp_keepidle(), Ordering::Release);
+        self.opt_tcp_keepintvl
+            .store(listener.tcp_keepintvl(), Ordering::Release);
+        self.opt_tcp_keepcnt
+            .store(listener.tcp_keepcnt(), Ordering::Release);
     }
 
     /// `TCP_USER_TIMEOUT` option (ms).
@@ -3111,13 +3244,13 @@ impl SocketState {
     /// SO_KEEPALIVE option.
     #[inline]
     pub fn keepalive(&self) -> bool {
-        self.opt_keepalive.load(Ordering::Relaxed)
+        self.opt_keepalive.load(Ordering::Acquire)
     }
 
-    /// Set SO_KEEPALIVE option.
-    #[inline]
+    /// Set SO_KEEPALIVE option, updating live TCB state if attached.
     pub fn set_keepalive(&self, enabled: bool) {
-        self.opt_keepalive.store(enabled, Ordering::Relaxed);
+        self.opt_keepalive.store(enabled, Ordering::Release);
+        self.sync_keepalive_to_attached_tcp();
     }
 
     /// TCP_NODELAY option.
@@ -3588,6 +3721,15 @@ impl SocketState {
         self.opt_pending_error.swap(0, Ordering::AcqRel)
     }
 
+    /// Atomically consume a specific pending errno without clearing other
+    /// pending errors (e.g. preserve `ECONNRESET` for `getsockopt(SO_ERROR)`).
+    #[inline]
+    pub fn take_pending_error_if(&self, expected: i32) -> bool {
+        self.opt_pending_error
+            .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
     /// Record a pending asynchronous socket error for `getsockopt(SO_ERROR)`.
     #[inline]
     pub fn set_pending_error(&self, errno: i32) {
@@ -3946,8 +4088,10 @@ impl SocketState {
                         SockPollReadiness {
                             readable,
                             writable,
-                            hup: false,
-                            err: self.has_errqueue_pending(),
+                            hup: state.is_closed(),
+                            err: self.has_errqueue_pending()
+                                || (state.is_closed()
+                                    && self.opt_pending_error.load(Ordering::Acquire) != 0),
                             rdhup: cb.fin_received,
                         }
                     }
@@ -4038,8 +4182,41 @@ impl SocketState {
     // Listen State Helpers
     // -----------------------------------------------------------------------
 
+    /// True while a deferred timer cleanup owns tearing down the current TCB.
+    #[inline]
+    fn has_tcp_cleanup_in_progress(&self) -> bool {
+        self.tcp
+            .lock()
+            .as_ref()
+            .is_some_and(|ts| ts.cleanup_in_progress)
+    }
+
+    /// Record the external link `(ifindex, peer_mac)` for an off-host IPv6 peer.
+    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6]) {
+        if ifindex != crate::route::IFINDEX_LO {
+            self.meta.lock().v6_egress_route = Some((ifindex, peer_mac));
+        }
+    }
+
+    #[inline]
+    fn accept_queue_listener_id(&self) -> u64 {
+        self.accept_queue_listener.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn set_accept_queue_listener(&self, listener_id: u64) {
+        self.accept_queue_listener
+            .store(listener_id, Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_accept_queue_listener(&self) {
+        self.accept_queue_listener.store(0, Ordering::Release);
+    }
+
     /// Install listen state for a listening socket.
-    fn install_listen_state(&self, state: TcpListenState) {
+    fn install_listen_state(&self, mut state: TcpListenState) {
+        state.listener_id = self.id;
         *self.listen.lock() = Some(state);
     }
 
@@ -4420,8 +4597,11 @@ pub enum SocketError {
     NotBound,
     /// Socket is closed
     Closed,
-    /// Operation timed out
+    /// Operation timed out (e.g., SO_RCVTIMEO / connect wait timeout)
     Timeout,
+    /// Peer connection timed out (e.g., TCP keepalive expiry — always ETIMEDOUT,
+    /// distinct from `SO_RCVTIMEO` expiry which maps to `EAGAIN`).
+    ConnectionTimedOut,
     /// Payload exceeds TCP/UDP size limits
     MessageTooLarge,
     /// No current process context
@@ -6698,6 +6878,36 @@ impl SocketTable {
     /// SYN-SENT connect-timeout site; `cleanup_tcp_connection` inlines the same
     /// sequence under its already-held guard. The last-ref `impl Drop for
     /// SocketState` is the catch-all for the close-non-keep path that nulls nothing.
+    fn replace_tcp_uncharged(
+        &self,
+        sock: &SocketArc,
+        mut next: TcpSocketState,
+        apply_keepalive: bool,
+    ) {
+        let mut g = sock.tcp.lock();
+        if let Some(ts) = g.as_mut() {
+            let charged = ts.control.ns_charged_send_bytes;
+            if charged > 0 {
+                self.uncharge_ns_send_residual(sock.net_ns_id, charged);
+                ts.control.ns_charged_send_bytes = 0;
+            }
+            let rcharged = ts.control.ns_charged_recv_bytes;
+            if rcharged > 0 {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
+                ts.control.ns_charged_recv_bytes = 0;
+            }
+            if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
+            }
+            ts.pending_tfo_segments = None;
+        }
+        if apply_keepalive {
+            sock.apply_keepalive_to_tcb(&mut next.control);
+        }
+        let _ = sock.take_pending_error_if(110);
+        *g = Some(next);
+    }
+
     fn detach_tcp_uncharged(&self, sock: &SocketArc) {
         let mut g = sock.tcp.lock();
         if let Some(ts) = g.as_mut() {
@@ -8559,6 +8769,7 @@ impl SocketTable {
                 }
                 panic!("R180-11 cookie child was not the accept-queue tail");
             }
+            child.clear_accept_queue_listener();
             child.counted_in_active.store(false, Ordering::Release);
             dec_active_conn();
             sockets.remove(&id);
@@ -9157,8 +9368,11 @@ impl SocketTable {
             return Err(SocketError::Closed);
         }
 
-        // Cannot listen on connected or deferred-TFO-connect socket
-        if sock.remote_port().is_some() || sock.has_deferred_tfo_connect() {
+        // Cannot listen on connected, deferred-TFO-connect, or mid-cleanup socket
+        if sock.remote_port().is_some()
+            || sock.has_deferred_tfo_connect()
+            || sock.has_tcp_cleanup_in_progress()
+        {
             return Err(SocketError::AlreadyConnected);
         }
 
@@ -9245,10 +9459,11 @@ impl SocketTable {
         tcp_waiters.state_waiters.bind_socket_id(sock.id);
         tcp_waiters.data_waiters.bind_socket_id(sock.id);
         listen_state.accept_waiters.bind_socket_id(sock.id);
-        *sock.tcp.lock() = Some(TcpSocketState::from_prepared(
-            TcpControlBlock::new_listen(lip, lport),
-            tcp_waiters,
-        ));
+        self.replace_tcp_uncharged(
+            sock,
+            TcpSocketState::from_prepared(TcpControlBlock::new_listen(lip, lport), tcp_waiters),
+            false,
+        );
         sock.install_listen_state(listen_state);
 
         Ok(())
@@ -9452,6 +9667,10 @@ impl SocketTable {
                 }
             };
             if was_reset || candidate.is_closed() {
+                candidate.mark_closed();
+                if self.sockets.write().remove(&candidate.id).is_some() {
+                    self.dec_ns_count(candidate.net_ns_id);
+                }
                 continue;
             }
             if let Some(key) = syn_key {
@@ -9525,6 +9744,7 @@ impl SocketTable {
             return Err(SocketError::InvalidProtocol);
         }
         if sock.remote_port().is_some()
+            || sock.has_tcp_cleanup_in_progress()
             || sock
                 .tcp_state()
                 .is_some_and(|state| state != TcpState::Closed)
@@ -9574,6 +9794,11 @@ impl SocketTable {
             }
             return Err(err.into());
         }
+        // Detach and refund any retained closed TCB from a prior timed-out
+        // connection so recv() on the new deferred TFO socket cannot observe
+        // stale bytes or a stale ETIMEDOUT from the previous peer.
+        self.detach_tcp_uncharged(sock);
+        let _ = sock.take_pending_error_if(110);
         *sock.deferred_tfo_connect.lock() = Some((dst_ip, dst_port));
         Ok(true)
     }
@@ -9861,8 +10086,11 @@ impl SocketTable {
             return Err(SocketError::InvalidProtocol);
         }
 
-        // Check if already connected, connecting, or has a deferred TFO connect
-        if sock.remote_port().is_some() || (!from_deferred && sock.has_deferred_tfo_connect()) {
+        // Check if already connected, connecting, mid-cleanup, or has a deferred TFO connect
+        if sock.remote_port().is_some()
+            || (!from_deferred && sock.has_deferred_tfo_connect())
+            || sock.has_tcp_cleanup_in_progress()
+        {
             return Err(SocketError::AlreadyConnected);
         }
         if let Some(state) = sock.tcp_state() {
@@ -10275,10 +10503,11 @@ impl SocketTable {
 
         prepared_waiters.state_waiters.bind_socket_id(sock.id);
         prepared_waiters.data_waiters.bind_socket_id(sock.id);
-        *sock.tcp.lock() = Some(TcpSocketState::from_prepared(
-            prepared_tcb,
-            prepared_waiters,
-        ));
+        self.replace_tcp_uncharged(
+            sock,
+            TcpSocketState::from_prepared(prepared_tcb, prepared_waiters),
+            true,
+        );
         if from_deferred {
             // Clear the deferred destination strictly after publishing the active open
             // under the same operation guard so preparation failures preserve it, and
@@ -10929,8 +11158,15 @@ impl SocketTable {
         sender_tcb.snd_nxt = sender_tcb.snd_nxt.wrapping_add(to_send as u32);
         sender_tcb.snd_una = sender_tcb.snd_nxt;
         sender_tcb.last_activity = now_ms;
+        sender_tcb.keepalive_probes_sent = 0;
+        sender_tcb.keepalive_last_probe_ms = 0;
+        sender_tcb.peer_ack_generation = sender_tcb.peer_ack_generation.wrapping_add(1);
+        sender_tcb.keepalive_ack_generation = sender_tcb.keepalive_ack_generation.wrapping_add(1);
         peer_tcb.rcv_nxt = peer_tcb.rcv_nxt.wrapping_add(to_send as u32);
         peer_tcb.last_activity = now_ms;
+        peer_tcb.keepalive_probes_sent = 0;
+        peer_tcb.keepalive_last_probe_ms = 0;
+        peer_tcb.keepalive_ack_generation = peer_tcb.keepalive_ack_generation.wrapping_add(1);
 
         let new_peer_adv = Self::current_adv_window(peer_tcb);
         sender_tcb.snd_wnd = decode_window(new_peer_adv, sender_tcb.effective_snd_wscale());
@@ -11264,6 +11500,20 @@ impl SocketTable {
         )
     }
 
+    #[inline]
+    fn consume_pending_recv_error(sock: &SocketArc) -> SocketError {
+        if sock.is_closed() {
+            return SocketError::Closed;
+        }
+        // Only consume ETIMEDOUT (110) so other pending async errors such as
+        // ECONNRESET (104) remain intact for `getsockopt(SO_ERROR)`.
+        if sock.take_pending_error_if(110) {
+            SocketError::ConnectionTimedOut // ETIMEDOUT
+        } else {
+            SocketError::Closed
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn tcp_recv_with_commit_inner<E, F>(
         &self,
@@ -11299,13 +11549,15 @@ impl SocketTable {
             return Ok(0);
         }
 
+        let mut expected_drain_waiters: Option<WaitQueueArc> = None;
+
         loop {
             let Some(waiters) = sock.tcp_data_waiters() else {
                 // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
                 // yet created its TCB until the first write/send transmits SYN+DATA.
                 // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
                 // waits on `sock.waiters` for another thread's write or socket close.
-                if sock.has_deferred_tfo_connect() {
+                if expected_drain_waiters.is_none() && sock.has_deferred_tfo_connect() {
                     if timeout_ns == Some(0) {
                         return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
                     }
@@ -11325,7 +11577,9 @@ impl SocketTable {
                         }
                     }
                 }
-                return Err(RecvTransactionError::Socket(SocketError::Closed));
+                return Err(RecvTransactionError::Socket(
+                    Self::consume_pending_recv_error(sock),
+                ));
             };
 
             {
@@ -11336,19 +11590,47 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Closed));
                 }
                 let mut guard = sock.tcp.lock();
-                let tcp_state = guard
-                    .as_mut()
-                    .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
-                if tcp_state.control.state.is_closed() {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed));
+                let Some(tcp_state) = guard.as_mut() else {
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
+                };
+                if let Some(ref expected) = expected_drain_waiters {
+                    if !tcp_state.retained_for_unread_drain
+                        || !Arc::ptr_eq(&tcp_state.data_waiters, expected)
+                    {
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
                 }
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
-                if !tcp_state.control.state.can_receive() && !tfo_early {
+                let has_unread = !tcp_state.control.recv_buffer.is_empty();
+                if tcp_state.retained_for_unread_drain {
+                    if !has_unread {
+                        if !tcp_state.cleanup_in_progress {
+                            *guard = None;
+                        }
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
+                } else if tcp_state.control.state.is_closed() {
+                    // Keep TIME_WAIT under timer ownership and do not detach a
+                    // Closed TCB before deferred cleanup runs.
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
+                } else if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
 
-                if !tcp_state.control.recv_buffer.is_empty() {
+                if has_unread {
                     let requested = core::cmp::min(max_len, tcp_state.control.recv_buffer.len());
                     drop(guard);
 
@@ -11414,6 +11696,9 @@ impl SocketTable {
                     tcp_state.control.recv_buffer.drain_prefix(actual);
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                    let detach_drained_closed = tcp_state.retained_for_unread_drain
+                        && !tcp_state.cleanup_in_progress
+                        && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
                     {
@@ -11474,6 +11759,9 @@ impl SocketTable {
                         (None, None)
                     };
 
+                    if detach_drained_closed {
+                        *guard = None;
+                    }
                     drop(guard);
                     drop(_operation);
                     sock.rx_bytes.fetch_add(actual as u64, Ordering::Relaxed);
@@ -11527,7 +11815,19 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Timeout))
                 }
                 WaitOutcome::Closed => {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed))
+                    if !sock.is_closed()
+                        && sock.tcp.lock().as_ref().is_some_and(|ts| {
+                            ts.retained_for_unread_drain
+                                && Arc::ptr_eq(&ts.data_waiters, &waiters)
+                                && !ts.control.recv_buffer.is_empty()
+                        })
+                    {
+                        expected_drain_waiters = Some(waiters);
+                        continue;
+                    }
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
                 }
                 WaitOutcome::NoProcess => {
                     return Err(RecvTransactionError::Socket(SocketError::NoProcess))
@@ -11574,13 +11874,15 @@ impl SocketTable {
             return Ok(0);
         }
 
+        let mut expected_drain_waiters: Option<WaitQueueArc> = None;
+
         loop {
             let Some(waiters) = sock.tcp_data_waiters() else {
                 // Linux tcp(7): a deferred `TCP_FASTOPEN_CONNECT` socket has not
                 // yet created its TCB until the first write/send transmits SYN+DATA.
                 // Nonblocking `recv` returns `WouldBlock` (`EAGAIN`); blocking `recv`
                 // waits on `sock.waiters` for another thread's write or socket close.
-                if sock.has_deferred_tfo_connect() {
+                if expected_drain_waiters.is_none() && sock.has_deferred_tfo_connect() {
                     if timeout_ns == Some(0) {
                         return Err(RecvTransactionError::Socket(SocketError::WouldBlock));
                     }
@@ -11600,7 +11902,9 @@ impl SocketTable {
                         }
                     }
                 }
-                return Err(RecvTransactionError::Socket(SocketError::Closed));
+                return Err(RecvTransactionError::Socket(
+                    Self::consume_pending_recv_error(sock),
+                ));
             };
 
             {
@@ -11609,19 +11913,47 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Closed));
                 }
                 let mut guard = sock.tcp.lock();
-                let tcp_state = guard
-                    .as_mut()
-                    .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
-                if tcp_state.control.state.is_closed() {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed));
+                let Some(tcp_state) = guard.as_mut() else {
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
+                };
+                if let Some(ref expected) = expected_drain_waiters {
+                    if !tcp_state.retained_for_unread_drain
+                        || !Arc::ptr_eq(&tcp_state.data_waiters, expected)
+                    {
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
                 }
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
-                if !tcp_state.control.state.can_receive() && !tfo_early {
+                let has_unread = !tcp_state.control.recv_buffer.is_empty();
+                if tcp_state.retained_for_unread_drain {
+                    if !has_unread {
+                        if !tcp_state.cleanup_in_progress {
+                            *guard = None;
+                        }
+                        drop(guard);
+                        return Err(RecvTransactionError::Socket(
+                            Self::consume_pending_recv_error(sock),
+                        ));
+                    }
+                } else if tcp_state.control.state.is_closed() {
+                    // Keep TIME_WAIT under timer ownership and do not detach a
+                    // Closed TCB before deferred cleanup runs.
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
+                } else if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
 
-                if !tcp_state.control.recv_buffer.is_empty() {
+                if has_unread {
                     let requested = core::cmp::min(buf.len(), tcp_state.control.recv_buffer.len());
                     drop(guard);
 
@@ -11668,6 +12000,9 @@ impl SocketTable {
                     tcp_state.control.recv_buffer.drain_prefix(drain_n);
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                    let detach_drained_closed = tcp_state.retained_for_unread_drain
+                        && !tcp_state.cleanup_in_progress
+                        && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
                     {
@@ -11724,6 +12059,9 @@ impl SocketTable {
                         (None, None)
                     };
 
+                    if detach_drained_closed {
+                        *guard = None;
+                    }
                     drop(guard);
                     drop(_operation);
                     sock.rx_bytes.fetch_add(drain_n as u64, Ordering::Relaxed);
@@ -11775,7 +12113,19 @@ impl SocketTable {
                     return Err(RecvTransactionError::Socket(SocketError::Timeout))
                 }
                 WaitOutcome::Closed => {
-                    return Err(RecvTransactionError::Socket(SocketError::Closed))
+                    if !sock.is_closed()
+                        && sock.tcp.lock().as_ref().is_some_and(|ts| {
+                            ts.retained_for_unread_drain
+                                && Arc::ptr_eq(&ts.data_waiters, &waiters)
+                                && !ts.control.recv_buffer.is_empty()
+                        })
+                    {
+                        expected_drain_waiters = Some(waiters);
+                        continue;
+                    }
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
                 }
                 WaitOutcome::NoProcess => {
                     return Err(RecvTransactionError::Socket(SocketError::NoProcess))
@@ -12393,6 +12743,12 @@ impl SocketTable {
                 }
             }
         } else if let Some(sock) = self.remove_socket(socket_id) {
+            #[cfg(feature = "conntrack")]
+            let close_ct = if sock.proto == SocketProtocol::Tcp {
+                self.capture_ipv4_ct_close_token(&sock)
+            } else {
+                None
+            };
             // DEADLOCK FIX (found in J2-6 convergence audit, PE-06): the removal now
             // goes through remove_socket() so the `sockets` write guard is dropped
             // BEFORE this body. In edition 2021 a temporary in an `if let` scrutinee
@@ -12538,8 +12894,15 @@ impl SocketTable {
                     }
                 }
                 while let Some(child) = listen_state.accept_queue.pop_front() {
+                    child.clear_accept_queue_listener();
+                    #[cfg(feature = "conntrack")]
+                    let ct_close = self.capture_ipv4_ct_close_token(&child);
                     child.mark_closed();
                     self.cleanup_tcp_connection(&child);
+                    #[cfg(feature = "conntrack")]
+                    if let Some((key, token)) = ct_close {
+                        let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
+                    }
                 }
             }
 
@@ -12549,6 +12912,10 @@ impl SocketTable {
             // pointer-gated; this final object-local scrub is allocation-free.
             if sock.proto == SocketProtocol::Tcp {
                 self.cleanup_tcp_connection(&sock);
+            }
+            #[cfg(feature = "conntrack")]
+            if let Some((key, token)) = close_ct {
+                let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
             }
             *sock.meta.lock() = SocketMeta::new();
             sock.clear_listen_state();
@@ -13783,9 +14150,10 @@ impl SocketTable {
                 // Generate server ISN using the secure ISN generator
                 let iss = generate_isn(dst_ip, header.dst_port, src_ip, header.src_port);
 
-                // Inherit listener's TCP congestion control algorithm and owner host UID
+                // Inherit listener's TCP congestion control algorithm, keepalive policy, and owner host UID
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
+                child.inherit_keepalive_from(&listener);
                 child.set_owner_host_uid(listener.owner_host_uid());
 
                 // Create server-side TCB in SynReceived state
@@ -13798,6 +14166,7 @@ impl SocketTable {
                     header.seq_num,
                 );
                 tcb.set_congestion_algorithm(inherited_cc);
+                child.apply_keepalive_to_tcb(&mut tcb);
 
                 // Set MSS from negotiated value
                 tcb.snd_mss = cookie_mss;
@@ -14198,6 +14567,7 @@ impl SocketTable {
 
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
+                child.inherit_keepalive_from(&listener);
                 child.set_owner_host_uid(listener.owner_host_uid());
                 child.bind_local(dst_ip, header.dst_port);
                 child.set_remote(src_ip, header.src_port);
@@ -14215,6 +14585,7 @@ impl SocketTable {
                     irs,
                 );
                 tcb.set_congestion_algorithm(inherited_cc);
+                child.apply_keepalive_to_tcb(&mut tcb);
 
                 // SYN cookie connections do not negotiate window
                 // scaling. Cap rcv_wnd to what can be advertised in the 16-bit
@@ -18114,37 +18485,98 @@ impl SocketTable {
         queued
     }
 
+    fn keepalive_tx_outcome(res: Result<(), TxError>) -> KeepaliveSendOutcome {
+        match res {
+            Ok(()) => KeepaliveSendOutcome::Sent,
+            Err(
+                TxError::QueueFull
+                | TxError::NoMemory
+                | TxError::NoBuffers
+                | TxError::NeighborUnresolved,
+            ) => KeepaliveSendOutcome::TransientFailure,
+            Err(
+                TxError::FirewallDenied
+                | TxError::Unreachable
+                | TxError::LinkDown
+                | TxError::InvalidBuffer
+                | TxError::IoError,
+            ) => KeepaliveSendOutcome::PermanentFailure,
+        }
+    }
+
     fn finish_keepalive(&self, work: KeepaliveWork) -> bool {
         let src_ip = work
             .sock
             .local_ip()
             .map(Ipv4Addr)
             .filter(|ip| !ip.is_unspecified());
-        self.finish_keepalive_with_queue(work, |dst_ip, packet, net_ns_id| {
-            crate::stack::transmit_tcp_segment_opts(
-                src_ip,
-                dst_ip,
-                packet,
-                net_ns_id,
-                DEFAULT_IP_TTL,
-            )
-            .is_ok()
+        self.finish_keepalive_with_outcome(work, |target, packet, net_ns_id| {
+            let res = match target {
+                KeepaliveTarget::V4(dst_ip) => crate::stack::transmit_tcp_segment_opts(
+                    src_ip,
+                    dst_ip,
+                    packet,
+                    net_ns_id,
+                    DEFAULT_IP_TTL,
+                ),
+                KeepaliveTarget::V6 {
+                    src,
+                    dst,
+                    hops,
+                    tc,
+                    egress_route,
+                } => {
+                    if dst.is_loopback() || self.is_bindable_ipv6(NamespaceId(net_ns_id), dst) {
+                        crate::stack::deliver_loopback_v6_chain(
+                            net_ns_id,
+                            src,
+                            dst,
+                            crate::ipv6::IPV6_NEXT_TCP,
+                            hops,
+                            tc,
+                            packet.as_slice(),
+                        )
+                    } else if let Some((ifindex, peer_mac)) = egress_route {
+                        crate::stack::transmit_ipv6_unicast_tcp(
+                            net_ns_id,
+                            ifindex,
+                            crate::ethernet::EthAddr(peer_mac),
+                            src,
+                            dst,
+                            hops,
+                            tc,
+                            packet.as_slice(),
+                        )
+                    } else {
+                        Err(TxError::Unreachable)
+                    }
+                }
+            };
+            Self::keepalive_tx_outcome(res)
         })
     }
 
-    fn finish_keepalive_with_queue<F>(&self, work: KeepaliveWork, queue: F) -> bool
+    fn finish_keepalive_with_outcome<F>(&self, work: KeepaliveWork, send: F) -> bool
     where
-        F: FnOnce(Ipv4Addr, &WirePacket, u64) -> bool,
+        F: FnOnce(KeepaliveTarget, &WirePacket, u64) -> KeepaliveSendOutcome,
     {
-        let queued = queue(work.dst_ip, &work.packet, work.net_ns_id);
+        let outcome = send(work.target, &work.packet, work.net_ns_id);
         let mut guard = work.sock.tcp.lock();
         let Some(tcp_state) = guard.as_mut() else {
-            return queued;
+            return outcome != KeepaliveSendOutcome::TransientFailure;
         };
+        if !Arc::ptr_eq(&tcp_state.state_waiters, &work.tcb_waiters) {
+            return outcome != KeepaliveSendOutcome::TransientFailure;
+        }
         tcp_state.control.keepalive_probe_in_flight = false;
-        if queued
+        let advance_probe = matches!(
+            outcome,
+            KeepaliveSendOutcome::Sent | KeepaliveSendOutcome::PermanentFailure
+        );
+        if advance_probe
             && tcp_state.control.keepalive_enabled
             && tcp_state.control.peer_ack_generation == work.ack_generation
+            && tcp_state.control.keepalive_ack_generation == work.keepalive_ack_generation
             && matches!(
                 tcp_state.control.state,
                 TcpState::Established | TcpState::CloseWait
@@ -18152,8 +18584,23 @@ impl SocketTable {
         {
             tcp_state.control.keepalive_probes_sent =
                 tcp_state.control.keepalive_probes_sent.saturating_add(1);
+            tcp_state.control.keepalive_last_probe_ms = work.sent_at_ms.max(1);
         }
-        queued
+        outcome != KeepaliveSendOutcome::TransientFailure
+    }
+
+    #[cfg(test)]
+    fn finish_keepalive_with_queue<F>(&self, work: KeepaliveWork, queue: F) -> bool
+    where
+        F: FnOnce(KeepaliveTarget, &WirePacket, u64) -> bool,
+    {
+        self.finish_keepalive_with_outcome(work, |target, packet, net_ns_id| {
+            if queue(target, packet, net_ns_id) {
+                KeepaliveSendOutcome::Sent
+            } else {
+                KeepaliveSendOutcome::TransientFailure
+            }
+        })
     }
 
     /// Run TCP timers for retransmission and optional TIME_WAIT cleanup.
@@ -18750,6 +19197,20 @@ impl SocketTable {
     ///
     /// `true` only when every detected item was collected and processed.
     pub fn run_tcp_timers_blocking(&self, current_time_ms: u64, sweep_time_wait: bool) -> bool {
+        self.run_tcp_timers_blocking_with_keepalive(current_time_ms, sweep_time_wait, |work| {
+            self.finish_keepalive(work)
+        })
+    }
+
+    fn run_tcp_timers_blocking_with_keepalive<F>(
+        &self,
+        current_time_ms: u64,
+        sweep_time_wait: bool,
+        mut finish_keepalive: F,
+    ) -> bool
+    where
+        F: FnMut(KeepaliveWork) -> bool,
+    {
         // Update cached time so RX path can stamp new TIME_WAIT transitions
         self.time_wait_clock
             .store(current_time_ms, Ordering::Relaxed);
@@ -18757,7 +19218,7 @@ impl SocketTable {
         // Every deferred owner and serialized packet is admitted
         // before publication. Worklist backing uses SocketObject; wire bytes use
         // SocketPayload and retain that charge through transmit/drop.
-        let mut to_cleanup: AdmittedVec<(SocketArc, bool)> =
+        let mut to_cleanup: AdmittedVec<(SocketArc, TimerCleanupKind)> =
             AdmittedVec::new(HeapClass::SocketObject);
         let mut fin_retransmit: AdmittedVec<FinRetransmitWork> =
             AdmittedVec::new(HeapClass::SocketObject);
@@ -18793,6 +19254,21 @@ impl SocketTable {
                 (Some(li), Some(lp), Some(ri), Some(rp)) => Some((li, lp, ri, rp)),
                 _ => None,
             };
+            let v6_key_parts = if sock.domain == SocketDomain::Inet6 {
+                match (
+                    meta.local_ip6.map(crate::ipv6::Ipv6Addr),
+                    meta.local_port,
+                    meta.remote_ip6.map(crate::ipv6::Ipv6Addr),
+                    meta.remote_port,
+                ) {
+                    (Some(li6), Some(lp), Some(ri6), Some(rp)) if !ri6.is_ipv4_mapped() => {
+                        Some((li6, lp, ri6, rp))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
             // Prepare the irreversible cleanup handoff before
             // taking the TCB lock. If this socket proves due below, validation,
@@ -18806,7 +19282,7 @@ impl SocketTable {
 
             let mut should_cleanup = false;
             let mut need_fin_retransmit = false;
-            let mut mark_timeout_close = false;
+            let mut cleanup_kind = TimerCleanupKind::Normal;
 
             if let Some(tcp_state) = tcp_guard.as_mut() {
                 // TIME_WAIT handling
@@ -18866,7 +19342,7 @@ impl SocketTable {
                         tcp_state.control.last_activity = current_time_ms;
                     } else if current_time_ms.saturating_sub(started) >= TCP_SYN_TIMEOUT_MS {
                         should_cleanup = true;
-                        mark_timeout_close = true;
+                        cleanup_kind = TimerCleanupKind::TimeoutClose;
                     } else if tcp_state.control.state == TcpState::SynSent
                         && tcp_state.control.tfo_option_sent
                         && !tcp_state.control.tfo_syn_fallback_sent
@@ -18927,7 +19403,7 @@ impl SocketTable {
                         && current_time_ms.saturating_sub(start) >= TCP_FIN_WAIT_2_TIMEOUT_MS
                     {
                         should_cleanup = true;
-                        mark_timeout_close = true;
+                        cleanup_kind = TimerCleanupKind::TimeoutClose;
                     }
                 }
 
@@ -18958,11 +19434,11 @@ impl SocketTable {
                     || tcp_state.control.zwp_unanswered_probes >= TCP_MAX_RETRIES
                 {
                     should_cleanup = true;
-                    mark_timeout_close = true;
+                    cleanup_kind = TimerCleanupKind::TimeoutClose;
                 }
 
                 // Data retransmission
-                if !mark_timeout_close {
+                if cleanup_kind != TimerCleanupKind::TimeoutClose {
                     if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
                         if !tcp_state.control.send_buffer.is_empty()
                             && matches!(
@@ -19142,72 +19618,121 @@ impl SocketTable {
 
                 // TCP keepalive probes per RFC 1122 §4.2.3.6.
                 // Send probes only when idle (no outstanding data) in a state
-                // where the connection should remain alive.
-                if let Some((local_ip, local_port, remote_ip, remote_port)) = key_parts {
-                    if !mark_timeout_close
-                        && tcp_state.control.keepalive_enabled
-                        && !tcp_state.control.keepalive_probe_in_flight
-                        && tcp_state.control.send_buffer.is_empty()
-                        && matches!(
-                            tcp_state.control.state,
-                            TcpState::Established | TcpState::CloseWait
-                        )
-                        && tcp_state.control.last_activity != 0
-                    {
-                        let idle_ms =
-                            current_time_ms.saturating_sub(tcp_state.control.last_activity);
-                        let probes_sent = tcp_state.control.keepalive_probes_sent as u64;
-                        let threshold = tcp_state.control.keepalive_idle_ms.saturating_add(
-                            probes_sent.saturating_mul(tcp_state.control.keepalive_interval_ms),
-                        );
+                // where the connection should remain alive (both IPv4 and native IPv6).
+                if !should_cleanup
+                    && (key_parts.is_some() || v6_key_parts.is_some())
+                    && tcp_state.control.keepalive_enabled
+                    && !tcp_state.control.keepalive_probe_in_flight
+                    && tcp_state.control.send_buffer.is_empty()
+                    && matches!(
+                        tcp_state.control.state,
+                        TcpState::Established | TcpState::CloseWait
+                    )
+                    && tcp_state.control.last_activity != 0
+                {
+                    let probe_due = if tcp_state.control.keepalive_probes_sent == 0 {
+                        current_time_ms.saturating_sub(tcp_state.control.last_activity)
+                            >= tcp_state.control.keepalive_idle_ms
+                    } else {
+                        let last_ref = if tcp_state.control.keepalive_last_probe_ms != 0 {
+                            tcp_state.control.keepalive_last_probe_ms
+                        } else {
+                            tcp_state.control.last_activity
+                        };
+                        current_time_ms.saturating_sub(last_ref)
+                            >= tcp_state.control.keepalive_interval_ms
+                    };
 
-                        if idle_ms >= threshold {
-                            if tcp_state.control.keepalive_probes_sent
-                                >= tcp_state.control.keepalive_probes_max
-                            {
-                                // Connection dead — terminal transition is deferred
-                                // until a cleanup worklist slot is guaranteed.
-                                should_cleanup = true;
-                                mark_timeout_close = true;
-                            } else {
-                                // Send keepalive probe: seq = snd_una - 1 to elicit ACK
-                                let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-                                if keepalive_probes.ensure_capacity_for(1).is_ok() {
-                                    let probe_seq = tcp_state.control.snd_una.wrapping_sub(1);
-                                    let probe_ack = tcp_state.control.rcv_nxt;
-                                    let probe = Self::try_build_tcb_segment(
-                                        &mut tcp_state.control,
+                    if probe_due {
+                        if tcp_state.control.keepalive_probes_sent
+                            >= tcp_state.control.keepalive_probes_max
+                        {
+                            // Connection dead — terminal transition is deferred
+                            // until a cleanup worklist slot is guaranteed. Keep
+                            // an open user descriptor alive with ETIMEDOUT.
+                            should_cleanup = true;
+                            cleanup_kind = TimerCleanupKind::KeepaliveTimeout;
+                        } else {
+                            // Send keepalive probe: seq = snd_una - 1 to elicit ACK
+                            let advertised_wnd = Self::current_adv_window(&tcp_state.control);
+                            if keepalive_probes.ensure_capacity_for(1).is_ok() {
+                                let probe_seq = tcp_state.control.snd_una.wrapping_sub(1);
+                                let probe_ack = tcp_state.control.rcv_nxt;
+                                let built =
+                                    if let Some((local_ip6, local_port, remote_ip6, remote_port)) =
+                                        v6_key_parts
+                                    {
+                                        crate::tcp::build_tcp_segment_v6(
+                                            local_ip6,
+                                            remote_ip6,
+                                            local_port,
+                                            remote_port,
+                                            probe_seq,
+                                            probe_ack,
+                                            TCP_FLAG_ACK,
+                                            advertised_wnd,
+                                            &[],
+                                        )
+                                        .ok()
+                                        .map(|packet| {
+                                            (
+                                                KeepaliveTarget::V6 {
+                                                    src: local_ip6,
+                                                    dst: remote_ip6,
+                                                    hops: sock.ipv6_unicast_hops(),
+                                                    tc: sock.ipv6_tclass(),
+                                                    egress_route: meta.v6_egress_route,
+                                                },
+                                                packet,
+                                            )
+                                        })
+                                    } else if let Some((
                                         local_ip,
-                                        remote_ip,
                                         local_port,
+                                        remote_ip,
                                         remote_port,
-                                        probe_seq,
-                                        probe_ack,
-                                        TCP_FLAG_ACK,
-                                        advertised_wnd,
-                                        &[],
-                                        current_time_ms,
-                                    );
-                                    if let Ok(probe) = probe {
-                                        Self::publish_timer_work(
-                                            &mut keepalive_probes,
-                                            KeepaliveWork {
-                                                sock: sock.clone(),
-                                                dst_ip: remote_ip,
-                                                packet: probe,
-                                                net_ns_id: sock.net_ns_id.0,
-                                                ack_generation: tcp_state
-                                                    .control
-                                                    .peer_ack_generation,
-                                            },
-                                        );
-                                        tcp_state.control.keepalive_probe_in_flight = true;
+                                    )) = key_parts
+                                    {
+                                        Self::try_build_tcb_segment(
+                                            &mut tcp_state.control,
+                                            local_ip,
+                                            remote_ip,
+                                            local_port,
+                                            remote_port,
+                                            probe_seq,
+                                            probe_ack,
+                                            TCP_FLAG_ACK,
+                                            advertised_wnd,
+                                            &[],
+                                            current_time_ms,
+                                        )
+                                        .ok()
+                                        .map(|packet| (KeepaliveTarget::V4(remote_ip), packet))
                                     } else {
-                                        collection_complete = false;
-                                    }
+                                        None
+                                    };
+                                if let Some((target, probe)) = built {
+                                    Self::publish_timer_work(
+                                        &mut keepalive_probes,
+                                        KeepaliveWork {
+                                            sock: sock.clone(),
+                                            tcb_waiters: tcp_state.state_waiters.clone(),
+                                            target,
+                                            packet: probe,
+                                            net_ns_id: sock.net_ns_id.0,
+                                            ack_generation: tcp_state.control.peer_ack_generation,
+                                            keepalive_ack_generation: tcp_state
+                                                .control
+                                                .keepalive_ack_generation,
+                                            sent_at_ms: current_time_ms,
+                                        },
+                                    );
+                                    tcp_state.control.keepalive_probe_in_flight = true;
                                 } else {
                                     collection_complete = false;
                                 }
+                            } else {
+                                collection_complete = false;
                             }
                         }
                     }
@@ -19277,10 +19802,14 @@ impl SocketTable {
                 if should_cleanup {
                     if cleanup_slot_ready {
                         tcp_state.control.state = TcpState::Closed;
-                        Self::publish_timer_work(
-                            &mut to_cleanup,
-                            (sock.clone(), mark_timeout_close),
-                        );
+                        tcp_state.cleanup_in_progress = true;
+                        if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+                            sock.set_pending_error(110); // ETIMEDOUT
+                            if !sock.is_closed() && !tcp_state.control.recv_buffer.is_empty() {
+                                tcp_state.retained_for_unread_drain = true;
+                            }
+                        }
+                        Self::publish_timer_work(&mut to_cleanup, (sock.clone(), cleanup_kind));
                     } else {
                         collection_complete = false;
                     }
@@ -19398,11 +19927,60 @@ impl SocketTable {
         // Cleanup phase (outside sockets lock). Pop work directly; call
         // `mark_closed()` here (after `sockets_guard` is dropped) so waiter
         // wakeups (`PROCESS_TABLE` / `PCB`) can never invert against `sockets`.
-        while let Some((sock, mark_timeout_close)) = to_cleanup.pop() {
-            if mark_timeout_close {
-                sock.mark_closed();
+        while let Some((sock, cleanup_kind)) = to_cleanup.pop() {
+            #[cfg(feature = "conntrack")]
+            let ct_close = if matches!(
+                cleanup_kind,
+                TimerCleanupKind::KeepaliveTimeout | TimerCleanupKind::TimeoutClose
+            ) {
+                self.capture_ipv4_ct_close_token(&sock)
+            } else {
+                None
+            };
+
+            match cleanup_kind {
+                TimerCleanupKind::Normal => {}
+                TimerCleanupKind::TimeoutClose => {
+                    sock.mark_closed();
+                }
+                TimerCleanupKind::KeepaliveTimeout => {
+                    // `ETIMEDOUT` (110) was already published atomically under
+                    // `sock.tcp.lock()` when transitioning to `Closed`.
+                    // If this child is still unaccepted in its listener's
+                    // `accept_queue`, retire it atomically under the listener
+                    // lock so its socket entry and namespace quota do not leak.
+                    // Already-accepted descriptors keep `!sock.is_closed()` so
+                    // userspace can observe `ETIMEDOUT` via `getsockopt(SO_ERROR)`.
+                    let lid = sock.accept_queue_listener_id();
+                    if lid != 0 {
+                        let listener_opt = self.sockets.read().get(&lid).cloned();
+                        if let Some(listener) = listener_opt {
+                            let mut listen_guard = listener.listen.lock();
+                            if let Some(lstate) = listen_guard.as_mut() {
+                                if let Some(pos) = lstate
+                                    .accept_queue
+                                    .iter()
+                                    .position(|c| Arc::ptr_eq(c, &sock))
+                                {
+                                    let _ = lstate.accept_queue.remove(pos);
+                                    sock.clear_accept_queue_listener();
+                                    sock.mark_closed();
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            self.cleanup_tcp_connection(&sock);
+            let preserve_unread_recv =
+                cleanup_kind == TimerCleanupKind::KeepaliveTimeout && !sock.is_closed();
+            self.cleanup_tcp_connection_inner(&sock, preserve_unread_recv);
+            #[cfg(feature = "conntrack")]
+            if let Some((key, token)) = ct_close {
+                let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
+            }
+            if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+                sock.waiters.wake_all();
+            }
             if sock.is_closed() {
                 if self.sockets.write().remove(&sock.id).is_some() {
                     self.dec_ns_count(sock.net_ns_id);
@@ -19485,7 +20063,7 @@ impl SocketTable {
         // Generic egress refreshes conntrack transactionally; no pre-seed is
         // allowed before the queue operation.
         while let Some(work) = keepalive_probes.pop() {
-            if !self.finish_keepalive(work) {
+            if !finish_keepalive(work) {
                 collection_complete = false;
             }
         }
@@ -19501,7 +20079,40 @@ impl SocketTable {
     /// If the socket was marked closed by close() (indicating graceful shutdown
     /// initiated by the local side), this function also removes the socket from
     /// the sockets map to prevent memory leaks.
+    #[cfg(feature = "conntrack")]
+    fn capture_ipv4_ct_close_token(
+        &self,
+        sock: &SocketArc,
+    ) -> Option<(crate::conntrack::FlowKey, crate::conntrack::TcpCloseToken)> {
+        let meta = sock.meta_snapshot();
+        match (
+            meta.local_ip.map(Ipv4Addr),
+            meta.local_port,
+            meta.remote_ip.map(Ipv4Addr),
+            meta.remote_port,
+        ) {
+            (Some(lip), Some(lp), Some(rip), Some(rp)) => {
+                let (key, _) = crate::conntrack::FlowKey::from_packet(
+                    sock.net_ns_id.0,
+                    crate::conntrack::IPPROTO_TCP,
+                    lip,
+                    rip,
+                    lp,
+                    rp,
+                );
+                crate::conntrack::conntrack_table()
+                    .tcp_close_token(&key)
+                    .map(|token| (key, token))
+            }
+            _ => None,
+        }
+    }
+
     fn cleanup_tcp_connection(&self, sock: &SocketArc) {
+        self.cleanup_tcp_connection_inner(sock, false);
+    }
+
+    fn cleanup_tcp_connection_inner(&self, sock: &SocketArc, preserve_unread_recv: bool) {
         let meta = sock.meta_snapshot();
 
         // Only remove local port binding if this socket owns it.
@@ -19567,24 +20178,38 @@ impl SocketTable {
                 m.local_ip = None;
                 m.local_port = None;
             }
-            if sock.domain == SocketDomain::Inet6 {
-                let v6_uncharge = {
+            if sock.domain == SocketDomain::Inet6 && !matches!(action, TeardownAction::SkipExplicit)
+            {
+                let (v6_uncharge, v6_relinquished) = {
                     let mut v6t = self.v6_tcp_bindings.lock();
+                    let owned = Self::peek_binding_kind(&v6t, binding_key, Arc::as_ptr(sock));
                     if sock.is_closed() {
-                        Self::remove_binding_charged(&mut v6t, binding_key, Some(Arc::as_ptr(sock)))
+                        (
+                            Self::remove_binding_charged(
+                                &mut v6t,
+                                binding_key,
+                                Some(Arc::as_ptr(sock)),
+                            ),
+                            owned.is_some(),
+                        )
                     } else {
                         match Self::resolve_while_alive_teardown(
                             &mut v6t,
                             binding_key,
                             Arc::as_ptr(sock),
                         ) {
-                            TeardownAction::Removed(c) => c,
-                            TeardownAction::SkipExplicit => None,
+                            TeardownAction::Removed(c) => (c, owned.is_some()),
+                            TeardownAction::SkipExplicit => (None, false),
                         }
                     }
                 };
                 if let Some(cgid) = v6_uncharge {
                     self.enqueue_port_uncharge(cgid, 1);
+                }
+                if v6_relinquished {
+                    let mut m = sock.meta.lock();
+                    m.local_ip6 = None;
+                    m.local_port = None;
                 }
             }
         }
@@ -19615,19 +20240,14 @@ impl SocketTable {
             self.remove_tcp_conn_exact_owner(key, sock);
         }
 
-        // Clear remote metadata to allow retry
-        {
-            let mut meta = sock.meta.lock();
-            meta.remote_ip = None;
-            meta.remote_ip6 = None;
-            meta.remote_port = None;
-        }
-
         // Close TCP waiters under lock, then wake them AFTER releasing `sock.tcp`
-        // so wake/io_uring hooks can never invert against `sock.tcp`.
+        // so wake/io_uring hooks can never invert against `sock.tcp`. Clear remote
+        // metadata strictly AFTER detaching/retaining the TCB so a concurrent
+        // connect/listen cannot reuse the fd and have its new TCB overwritten.
         let mut tcp_guard = sock.tcp.lock();
         let mut detached_tfo_to_release = None;
         let mut wake_waiters = None;
+        let mut retain_unread_tcb = false;
         if let Some(tcp_state) = tcp_guard.as_mut() {
             detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
@@ -19637,32 +20257,62 @@ impl SocketTable {
                 tcp_state.data_waiters.clone(),
             ));
             // Uncharge the residual per-namespace send bytes before the TCB is
-            // dropped. LOAD-BEARING for the path where is_closed() is false below
-            // (the Arc lives on with the TCB nulled, so impl Drop would find None
-            // and uncharge 0 — this is then the only uncharge that runs). Mirrors
-            // detach_tcp_uncharged under the already-held guard (no re-lock). Only
-            // sock.tcp is held here (tcp_bindings/tcp_conns released above), so
-            // per_ns_send_bytes stays a pure leaf.
+            // dropped (or retained only for unread receive drain).
             let charged = tcp_state.control.ns_charged_send_bytes;
             if charged > 0 {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
                 tcp_state.control.ns_charged_send_bytes = 0;
             }
-            // Symmetric recv-byte residual uncharge (LOAD-BEARING on the
-            // is_closed()==false path: the Arc lives on with the TCB nulled, so Drop
-            // later finds None and this is the only recv uncharge that runs).
-            let rcharged = tcp_state.control.ns_charged_recv_bytes;
-            if rcharged > 0 {
-                self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
-                tcp_state.control.ns_charged_recv_bytes = 0;
-            }
+            tcp_state.control.send_buffer.clear();
+            tcp_state.control.send_buffer_bytes = 0;
             if let Some((_, staged_charged)) = tcp_state.pending_synack_payload.take() {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
             }
             tcp_state.pending_tfo_segments = None;
+
+            if preserve_unread_recv
+                && !sock.is_closed()
+                && !tcp_state.control.recv_buffer.is_empty()
+            {
+                // Keep queued acknowledged receive bytes and their per-namespace
+                // receive charge intact for an open descriptor until drained or
+                // closed; drop out-of-order segments and disable all timers.
+                tcp_state.control.ooo_queue.clear();
+                tcp_state.control.ooo_bytes = 0;
+                self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
+                tcp_state.control.state = TcpState::Closed;
+                tcp_state.control.keepalive_enabled = false;
+                tcp_state.control.keepalive_probe_in_flight = false;
+                tcp_state.control.fin_sent = false;
+                tcp_state.control.fin_retransmit_in_flight = false;
+                tcp_state.retained_for_unread_drain = true;
+                tcp_state.cleanup_in_progress = false;
+                retain_unread_tcb = true;
+            } else {
+                // Symmetric recv-byte residual uncharge (LOAD-BEARING on the
+                // is_closed()==false path: the Arc lives on with the TCB nulled, so Drop
+                // later finds None and this is the only recv uncharge that runs).
+                let rcharged = tcp_state.control.ns_charged_recv_bytes;
+                if rcharged > 0 {
+                    self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
+                    tcp_state.control.ns_charged_recv_bytes = 0;
+                }
+            }
         }
-        *tcp_guard = None;
+        if !retain_unread_tcb {
+            *tcp_guard = None;
+        }
         drop(tcp_guard);
+
+        // Clear remote metadata AFTER `sock.tcp` cleanup has committed so retries
+        // only proceed once teardown can no longer touch `sock.tcp`.
+        {
+            let mut meta = sock.meta.lock();
+            meta.remote_ip = None;
+            meta.remote_ip6 = None;
+            meta.remote_port = None;
+            meta.v6_egress_route = None;
+        }
         if let Some((state_waiters, data_waiters)) = wake_waiters {
             state_waiters.wake_all();
             data_waiters.wake_all();
@@ -20918,7 +21568,11 @@ impl SocketTable {
         if sock.is_closed() {
             return Err(SocketError::Closed);
         }
-        if sock.is_listening() || sock.tcp_state().is_some() || sock.has_deferred_tfo_connect() {
+        if sock.is_listening()
+            || sock.remote_port().is_some()
+            || sock.tcp_state().is_some()
+            || sock.has_deferred_tfo_connect()
+        {
             return Err(SocketError::AlreadyConnected);
         }
 
@@ -20927,6 +21581,7 @@ impl SocketTable {
         ctx.cap = Some(cap_id);
         hook_net_connect(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
 
+        let prev_local_ip6 = sock.meta_snapshot().local_ip6;
         let (src_ip6, src_port) = {
             let meta = sock.meta_snapshot();
             if let Some(p) = meta.local_port {
@@ -20959,12 +21614,25 @@ impl SocketTable {
         );
         tcb.state = TcpState::SynSent;
         tcb.snd_nxt = iss.wrapping_add(1);
+        tcb.last_activity = self.time_wait_now().max(1);
+        sock.apply_keepalive_to_tcb(&mut tcb);
+        let _ = sock.take_pending_error_if(110);
         sock.attach_tcp(tcb)?;
-        sock.set_remote_v6(dst_ip6, dst_port);
+        sock.sync_keepalive_to_attached_tcp();
+        {
+            let mut meta = sock.meta.lock();
+            meta.local_ip6 = Some(src_ip6.0);
+            meta.remote_ip6 = Some(dst_ip6.0);
+            meta.remote_port = Some(dst_port);
+        }
 
         let ckey = (sock.net_ns_id, src_ip6.0, src_port, dst_ip6.0, dst_port);
         if let Err(err) = self.try_insert_v6_tcp_conn_accounted(ckey, sock, true) {
             *sock.tcp.lock() = None;
+            let mut meta = sock.meta.lock();
+            meta.local_ip6 = prev_local_ip6;
+            meta.remote_ip6 = None;
+            meta.remote_port = None;
             return Err(err);
         }
 
@@ -20984,6 +21652,10 @@ impl SocketTable {
             Err(_) => {
                 self.remove_v6_tcp_conn_exact_owner(ckey, sock);
                 *sock.tcp.lock() = None;
+                let mut meta = sock.meta.lock();
+                meta.local_ip6 = prev_local_ip6;
+                meta.remote_ip6 = None;
+                meta.remote_port = None;
                 return Err(SocketError::NoMemory);
             }
         };
@@ -21004,6 +21676,10 @@ impl SocketTable {
             _ => {
                 self.remove_v6_tcp_conn_exact_owner(ckey, sock);
                 *sock.tcp.lock() = None;
+                let mut meta = sock.meta.lock();
+                meta.local_ip6 = prev_local_ip6;
+                meta.remote_ip6 = None;
+                meta.remote_port = None;
                 Err(SocketError::InvalidState)
             }
         }
@@ -21018,6 +21694,20 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
+    ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
+        self.handle_tcp_v6_segment_on_if(net_ns_id, src_ip6, dst_ip6, header, payload, None)
+    }
+
+    /// Process one incoming IPv6 TCP segment along with optional external link
+    /// provenance `(ingress_ifindex, peer_mac)` for off-host egress routing.
+    pub fn handle_tcp_v6_segment_on_if(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let conn_key = (
             net_ns_id,
@@ -21155,6 +21845,7 @@ impl SocketTable {
 
             let mut reply_flags: Option<(u32, u32, u8, u16)> = None;
             let mut enqueue_to_listener: Option<(u16, Option<u64>)> = None;
+            let mut refresh_egress_route = false;
 
             {
                 let mut tcp_guard = sock.tcp.lock();
@@ -21174,6 +21865,12 @@ impl SocketTable {
                             tcb.snd_una = header.ack_num;
                             tcb.rcv_nxt = header.seq_num.wrapping_add(1);
                             tcb.state = TcpState::Established;
+                            tcb.last_activity = self.time_wait_now().max(1);
+                            tcb.keepalive_probes_sent = 0;
+                            tcb.keepalive_last_probe_ms = 0;
+                            tcb.keepalive_ack_generation =
+                                tcb.keepalive_ack_generation.wrapping_add(1);
+                            refresh_egress_route = true;
                             reply_flags =
                                 Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, cur_rcv_wnd as u16));
                         }
@@ -21201,6 +21898,12 @@ impl SocketTable {
                         {
                             tcb.snd_una = header.ack_num;
                             tcb.state = TcpState::Established;
+                            tcb.last_activity = self.time_wait_now().max(1);
+                            tcb.keepalive_probes_sent = 0;
+                            tcb.keepalive_last_probe_ms = 0;
+                            tcb.keepalive_ack_generation =
+                                tcb.keepalive_ack_generation.wrapping_add(1);
+                            refresh_egress_route = true;
                             let mut need_ack = false;
                             if !payload.is_empty() {
                                 let avail =
@@ -21285,8 +21988,30 @@ impl SocketTable {
                             )
                         };
                         if !seq_ok {
-                            // RFC 9293 §3.10.7.4: out-of-window segment triggers rate-limited ACK.
-                            if allow_challenge_ack(self.time_wait_now()) {
+                            // RFC 1122 §4.2.3.6 keepalive probe (seq == rcv_nxt - 1,
+                            // ACK-only with valid ack_num <= snd_nxt): always reply with
+                            // an ACK and refresh liveness. Other out-of-window segments
+                            // emit a rate-limited RFC 9293 §3.10.7.4 challenge ACK.
+                            let is_keepalive_probe = payload.is_empty()
+                                && has_ack
+                                && !has_syn
+                                && !has_fin
+                                && header.seq_num == tcb.rcv_nxt.wrapping_sub(1)
+                                && seq_le(header.ack_num, tcb.snd_nxt);
+                            if is_keepalive_probe {
+                                tcb.keepalive_probes_sent = 0;
+                                tcb.keepalive_last_probe_ms = 0;
+                                tcb.keepalive_ack_generation =
+                                    tcb.keepalive_ack_generation.wrapping_add(1);
+                                tcb.last_activity = self.time_wait_now().max(1);
+                                refresh_egress_route = true;
+                                reply_flags = Some((
+                                    tcb.snd_nxt,
+                                    tcb.rcv_nxt,
+                                    TCP_FLAG_ACK,
+                                    cur_rcv_wnd as u16,
+                                ));
+                            } else if allow_challenge_ack(self.time_wait_now()) {
                                 reply_flags = Some((
                                     tcb.snd_nxt,
                                     tcb.rcv_nxt,
@@ -21317,10 +22042,17 @@ impl SocketTable {
                                 ));
                             }
                         } else {
+                            tcb.keepalive_probes_sent = 0;
+                            tcb.keepalive_last_probe_ms = 0;
+                            tcb.keepalive_ack_generation =
+                                tcb.keepalive_ack_generation.wrapping_add(1);
+                            tcb.last_activity = self.time_wait_now().max(1);
+                            refresh_egress_route = true;
                             if seq_gt(header.ack_num, tcb.snd_una)
                                 && seq_le(header.ack_num, tcb.snd_nxt)
                             {
                                 tcb.snd_una = header.ack_num;
+                                tcb.peer_ack_generation = tcb.peer_ack_generation.wrapping_add(1);
                             }
                             if tcb.state == TcpState::FinWait1 && tcb.snd_una == tcb.snd_nxt {
                                 tcb.state = TcpState::FinWait2;
@@ -21435,6 +22167,12 @@ impl SocketTable {
                         }
                     }
                     _ => {}
+                }
+            }
+
+            if refresh_egress_route {
+                if let Some((ifindex, peer_mac)) = ingress_link {
+                    sock.set_v6_egress_route(ifindex, peer_mac.0);
                 }
             }
 
@@ -21572,6 +22310,7 @@ impl SocketTable {
                     ) {
                         let inherited_cc = listener.tcp_congestion();
                         child.set_tcp_congestion(inherited_cc);
+                        child.inherit_keepalive_from(&listener);
                         child.set_owner_host_uid(listener.owner_host_uid());
                         let folded_local = fold_ipv6_for_isn(dst_ip6);
                         let folded_remote = fold_ipv6_for_isn(src_ip6);
@@ -21590,15 +22329,20 @@ impl SocketTable {
                             header.seq_num,
                         );
                         tcb.set_congestion_algorithm(inherited_cc);
+                        child.apply_keepalive_to_tcb(&mut tcb);
                         tcb.state = TcpState::SynReceived;
                         tcb.snd_nxt = iss.wrapping_add(1);
                         tcb.rcv_nxt = header.seq_num.wrapping_add(1);
+                        tcb.last_activity = self.time_wait_now().max(1);
                         if child.attach_tcp(tcb).is_ok() {
                             if let Some(ref mut child_tcp) = *child.tcp.lock() {
                                 child_tcp.owning_listener_id = Some(listener.id);
                             }
                             child.bind_local_v6(dst_ip6, header.dst_port, false);
                             child.set_remote_v6(src_ip6, header.src_port);
+                            if let Some((ifindex, peer_mac)) = ingress_link {
+                                child.set_v6_egress_route(ifindex, peer_mac.0);
+                            }
                             let inserted_conn = self
                                 .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
                                 .is_ok();
@@ -23451,11 +24195,14 @@ mod tests {
         assert!(!table.finish_keepalive_with_queue(
             KeepaliveWork {
                 sock: keepalive_sock.clone(),
-                dst_ip: remote_ip,
+                tcb_waiters: keepalive_sock.tcp_waiters().expect("keepalive waiters"),
+                target: KeepaliveTarget::V4(remote_ip),
                 packet: WirePacket::try_copy_from_slice(&[0xcc; 20])
                     .expect("keepalive work packet admission"),
                 net_ns_id: 0,
                 ack_generation: 9,
+                keepalive_ack_generation: 0,
+                sent_at_ms: 100,
             },
             |_, _, _| false,
         ));
@@ -23546,11 +24293,14 @@ mod tests {
         assert!(table.finish_keepalive_with_queue(
             KeepaliveWork {
                 sock: keepalive_sock.clone(),
-                dst_ip: remote_ip,
+                tcb_waiters: keepalive_sock.tcp_waiters().expect("keepalive waiters"),
+                target: KeepaliveTarget::V4(remote_ip),
                 packet: WirePacket::try_copy_from_slice(&[0xee; 20])
                     .expect("keepalive ACK-race work packet admission"),
                 net_ns_id: 0,
                 ack_generation: 1,
+                keepalive_ack_generation: 0,
+                sent_at_ms: 100,
             },
             |_, _, _| true,
         ));
@@ -25703,6 +26453,15 @@ mod tests {
         assert!(sock.ipv6_recverr());
         sock.set_tcp_cork(true);
         assert!(sock.tcp_cork());
+        assert_eq!(sock.tcp_keepidle(), 7200);
+        assert_eq!(sock.tcp_keepintvl(), 75);
+        assert_eq!(sock.tcp_keepcnt(), 9);
+        sock.set_tcp_keepidle(60);
+        assert_eq!(sock.tcp_keepidle(), 60);
+        sock.set_tcp_keepintvl(10);
+        assert_eq!(sock.tcp_keepintvl(), 10);
+        sock.set_tcp_keepcnt(5);
+        assert_eq!(sock.tcp_keepcnt(), 5);
         assert!(sock.tcp_quickack());
         sock.set_tcp_quickack(false);
         assert!(!sock.tcp_quickack());
@@ -26590,5 +27349,1978 @@ mod tests {
         s1.ooo_bytes = 0;
         table.reconcile_ns_recv(ns, &mut s1);
         assert!(!table.per_ns_recv_bytes.lock().contains_key(&ns));
+    }
+
+    #[test]
+    fn tcp_keepalive_options_drive_probe_timer_and_timeout() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let local_ip = Ipv4Addr::LOCALHOST;
+        let remote_ip = Ipv4Addr::LOCALHOST;
+        let sock = test_socket(0x4201, SocketType::Stream, SocketProtocol::Tcp);
+        sock.bind_local(local_ip, 41_001);
+        sock.set_remote(remote_ip, 443);
+
+        let mut tcb = TcpControlBlock::new_client(local_ip, 41_001, remote_ip, 443, 100);
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 101;
+        tcb.snd_nxt = 101;
+        tcb.rcv_nxt = 201;
+        tcb.last_activity = 1_000;
+        sock.attach_tcp(tcb).expect("attach tcp");
+        {
+            let mut sockets = table.sockets.write();
+            sockets.ensure_capacity_for(1).expect("reserve sockets");
+            sockets
+                .insert_unique_reserved(sock.id, sock.clone())
+                .expect("insert socket");
+        }
+
+        // Apply SO_KEEPALIVE + TCP_KEEP{IDLE,INTVL,CNT} on an already-established socket.
+        sock.set_keepalive(true);
+        sock.set_tcp_keepidle(60);
+        sock.set_tcp_keepintvl(10);
+        sock.set_tcp_keepcnt(2);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 60_000);
+            assert_eq!(ctl.keepalive_interval_ms, 10_000);
+            assert_eq!(ctl.keepalive_probes_max, 2);
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+        }
+
+        let emitted_probes = AtomicUsize::new(0);
+        let run_at = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |_dst, packet, _ns| {
+                    let hdr = crate::tcp::parse_tcp_header(packet).expect("valid probe header");
+                    assert_eq!(
+                        hdr.seq_num, 100,
+                        "RFC 1122 keepalive probe uses snd_una - 1"
+                    );
+                    assert_eq!(hdr.flags & TCP_FLAG_ACK, TCP_FLAG_ACK);
+                    emitted_probes.fetch_add(1, Ordering::Relaxed);
+                    true
+                })
+            })
+        };
+
+        // Before idle threshold (59_999 ms elapsed): no probe sent.
+        assert!(run_at(60_999));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 0);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+
+        // At idle threshold (60_000 ms elapsed): first probe is triggered and
+        // recorded by finish_keepalive_with_queue.
+        assert!(run_at(61_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 1);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 1);
+            assert!(!ctl.keepalive_probe_in_flight);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+
+        // After 1 interval (70_000 ms elapsed): second probe sent.
+        assert!(run_at(71_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 2);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 2);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+
+        // Disabling SO_KEEPALIVE clears probe counter and last-probe timestamp,
+        // and suppresses timeout.
+        sock.set_keepalive(false);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert!(!ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.keepalive_last_probe_ms, 0);
+        }
+        assert!(run_at(90_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            sock.tcp
+                .lock()
+                .as_ref()
+                .expect("tcb survives")
+                .control
+                .state,
+            TcpState::Established
+        );
+
+        // Re-enable late (after 90s idle, well past TCP_KEEPIDLE=60s) with
+        // TCP_KEEPCNT=1, keeping the timer clock strictly monotonic. Probe 1
+        // fires at 91_000 and MUST receive a full TCP_KEEPINTVL (10s) response
+        // window before timing out at 101_000 (not 50ms later at 91_050).
+        sock.set_tcp_keepcnt(1);
+        sock.set_keepalive(true);
+        assert!(run_at(91_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 1);
+            assert_eq!(ctl.keepalive_last_probe_ms, 91_000);
+            assert_eq!(ctl.state, TcpState::Established);
+        }
+        // 50ms and 9_999ms after the late probe: must NOT time out prematurely.
+        assert!(run_at(91_050));
+        assert!(run_at(100_999));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            sock.tcp
+                .lock()
+                .as_ref()
+                .expect("tcb survives full response interval")
+                .control
+                .state,
+            TcpState::Established
+        );
+        // At 101_000 (full 10s interval after late probe): silent peer times out.
+        // The still-open user descriptor remains registered with ETIMEDOUT (110)
+        // for getsockopt(SO_ERROR) until userspace calls close().
+        assert!(run_at(101_000));
+        assert_eq!(emitted_probes.load(Ordering::Relaxed), 3);
+        assert!(
+            sock.tcp.lock().is_none(),
+            "silent peer must tear down TCB once keepalive_probes_sent reaches TCP_KEEPCNT"
+        );
+        assert!(
+            !sock.is_closed(),
+            "keepalive timeout must not mark an open user descriptor closed"
+        );
+        assert!(
+            table.sockets.read().contains_key(&sock.id),
+            "keepalive timeout must keep an open descriptor registered for SO_ERROR"
+        );
+        assert_eq!(
+            sock.take_pending_error(),
+            110,
+            "SO_ERROR must report ETIMEDOUT"
+        );
+        table.close(sock.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_permanent_tx_failure_and_long_idle_conntrack_bounds() {
+        mm::publish_heap_budgets();
+        // Established conntrack timeout must exceed the maximum legal TCP_KEEPIDLE
+        // (32_767s) so long-idle connections do not lose conntrack state before the
+        // first keepalive probe is emitted.
+        assert!(
+            crate::conntrack::CT_TCP_TIMEOUT_ESTABLISHED_MS > 32_767 * 1_000,
+            "conntrack established timeout must outlast max TCP_KEEPIDLE"
+        );
+
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Ok(())),
+            KeepaliveSendOutcome::Sent
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::QueueFull)),
+            KeepaliveSendOutcome::TransientFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::NoMemory)),
+            KeepaliveSendOutcome::TransientFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::InvalidBuffer)),
+            KeepaliveSendOutcome::PermanentFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::FirewallDenied)),
+            KeepaliveSendOutcome::PermanentFailure
+        );
+        assert_eq!(
+            SocketTable::keepalive_tx_outcome(Err(TxError::Unreachable)),
+            KeepaliveSendOutcome::PermanentFailure
+        );
+
+        let table = SocketTable::new();
+        let local_ip = Ipv4Addr([10, 0, 0, 1]);
+        let remote_ip = Ipv4Addr([10, 0, 0, 2]);
+        let sock = test_socket(0x4202, SocketType::Stream, SocketProtocol::Tcp);
+        sock.bind_local(local_ip, 41_002);
+        sock.set_remote(remote_ip, 443);
+
+        let mut tcb = TcpControlBlock::new_client(local_ip, 41_002, remote_ip, 443, 500);
+        tcb.state = TcpState::Established;
+        tcb.snd_una = 501;
+        tcb.snd_nxt = 501;
+        tcb.rcv_nxt = 601;
+        tcb.last_activity = 1_000;
+        sock.attach_tcp(tcb).expect("attach tcp");
+        {
+            let mut sockets = table.sockets.write();
+            sockets.ensure_capacity_for(1).expect("reserve sockets");
+            sockets
+                .insert_unique_reserved(sock.id, sock.clone())
+                .expect("insert socket");
+        }
+
+        sock.set_keepalive(true);
+        sock.set_tcp_keepidle(7_201);
+        sock.set_tcp_keepintvl(10);
+        sock.set_tcp_keepcnt(2);
+
+        let failed_attempts = AtomicUsize::new(0);
+        let run_permanent_fail = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_outcome(work, |_target, _pkt, _ns| {
+                    failed_attempts.fetch_add(1, Ordering::Relaxed);
+                    SocketTable::keepalive_tx_outcome(Err(TxError::InvalidBuffer))
+                })
+            })
+        };
+
+        // First probe at idle threshold (7_201s) hits permanent failure (e.g.
+        // conntrack/firewall rejection): must advance probe count and wait a full
+        // interval instead of spinning on every sweep.
+        assert!(run_permanent_fail(7_202_000));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 1);
+        assert!(run_permanent_fail(7_202_050));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 1);
+        {
+            let guard = sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 1);
+            assert_eq!(ctl.keepalive_last_probe_ms, 7_202_000);
+        }
+
+        // Second probe at +10s also hits permanent failure -> probes_sent reaches 2.
+        assert!(run_permanent_fail(7_212_000));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            sock.tcp
+                .lock()
+                .as_ref()
+                .expect("tcb")
+                .control
+                .keepalive_probes_sent,
+            2
+        );
+
+        // After another 10s interval, keepalive expires cleanly instead of retrying forever.
+        assert!(run_permanent_fail(7_222_000));
+        assert_eq!(failed_attempts.load(Ordering::Relaxed), 2);
+        assert!(sock.tcp.lock().is_none());
+        assert!(!sock.is_closed());
+        assert_eq!(sock.take_pending_error(), 110);
+        table.close(sock.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_native_ipv6_probes_refresh_and_timeout() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7498);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        let server_ip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let peer_ip6 = crate::ipv6::Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create v6 listener");
+        listener.set_keepalive(true);
+        listener.set_tcp_keepidle(30);
+        listener.set_tcp_keepintvl(5);
+        listener.set_tcp_keepcnt(2);
+        table
+            .bind_tcp_v6(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                server_ip6,
+                Some(19_602),
+                true,
+            )
+            .expect("bind v6");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6");
+
+        // Seed timer clock before handshake so last_activity is recorded at 1_000 ms.
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        let syn_v6 = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (_, _, syn_ack_raw) = table
+            .handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &syn_v6, &[])
+            .expect("v6 SYN-ACK");
+        let syn_ack = crate::tcp::parse_tcp_header(&syn_ack_raw).expect("parse v6 SYN-ACK");
+        let ack_v6 = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_001,
+            ack_num: syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &ack_v6, &[]);
+        let child = listener.pop_accept_ready().expect("accepted v6 child");
+
+        let expected_probe_seq = {
+            let guard = child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v6 child tcb").control;
+            assert_eq!(ctl.state, TcpState::Established);
+            assert_eq!(ctl.last_activity, 1_000);
+            ctl.snd_una.wrapping_sub(1)
+        };
+
+        let emitted = AtomicUsize::new(0);
+        let run_v6 = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |target, packet, _ns| {
+                    let KeepaliveTarget::V6 { src, dst, .. } = target else {
+                        panic!("expected native IPv6 keepalive target");
+                    };
+                    assert_eq!(src, server_ip6);
+                    assert_eq!(dst, peer_ip6);
+                    assert!(
+                        crate::tcp::verify_tcp_checksum_v6(src, dst, packet),
+                        "IPv6 keepalive probe must carry a valid TCPv6 checksum"
+                    );
+                    let hdr = crate::tcp::parse_tcp_header(packet).expect("valid v6 probe header");
+                    assert_eq!(hdr.seq_num, expected_probe_seq);
+                    assert_eq!(hdr.flags & TCP_FLAG_ACK, TCP_FLAG_ACK);
+                    emitted.fetch_add(1, Ordering::Relaxed);
+                    true
+                })
+            })
+        };
+
+        // Before idle threshold (29_999ms): no IPv6 probe.
+        assert!(run_v6(30_999));
+        assert_eq!(emitted.load(Ordering::Relaxed), 0);
+
+        // At idle threshold (30_000ms): first native IPv6 probe emitted.
+        assert!(run_v6(31_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            child
+                .tcp
+                .lock()
+                .as_ref()
+                .expect("v6 tcb")
+                .control
+                .keepalive_probes_sent,
+            1
+        );
+
+        // Peer responds with a duplicate ACK at t=32_000: resets keepalive state
+        // and refreshes last_activity.
+        table.time_wait_clock.store(32_000, Ordering::Relaxed);
+        let peer_reply = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_001,
+            ack_num: syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &peer_reply, &[]);
+        {
+            let guard = child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v6 tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.keepalive_last_probe_ms, 0);
+            assert_eq!(ctl.last_activity, 32_000);
+        }
+
+        // Incoming peer RFC 1122 keepalive probe (seq = rcv_nxt - 1) also elicits
+        // an ACK reply and refreshes last_activity to t=40_000.
+        table.time_wait_clock.store(40_000, Ordering::Relaxed);
+        let peer_probe = TcpHeader {
+            src_port: 49_602,
+            dst_port: 19_602,
+            seq_num: 4_000,
+            ack_num: syn_ack.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (r_src, r_dst, reply_pkt) = table
+            .handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &peer_probe, &[])
+            .expect("v6 keepalive probe must elicit ACK");
+        assert_eq!(r_src, server_ip6);
+        assert_eq!(r_dst, peer_ip6);
+        let reply_hdr = crate::tcp::parse_tcp_header(&reply_pkt).expect("parse v6 ACK reply");
+        assert_eq!(reply_hdr.flags & TCP_FLAG_ACK, TCP_FLAG_ACK);
+        assert_eq!(reply_hdr.ack_num, 4_001);
+        assert_eq!(
+            child
+                .tcp
+                .lock()
+                .as_ref()
+                .expect("v6 tcb")
+                .control
+                .last_activity,
+            40_000
+        );
+
+        // Now let the peer go silent from t=40_000:
+        // - t=70_000 (idle 30s): probe 1
+        // - t=75_000 (+5s): probe 2
+        // - t=80_000 (+5s): timeout with ETIMEDOUT while preserving open descriptor.
+        assert!(run_v6(69_999));
+        assert_eq!(emitted.load(Ordering::Relaxed), 1);
+        assert!(run_v6(70_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 2);
+        assert!(run_v6(75_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 3);
+        assert!(run_v6(79_999));
+        assert_eq!(
+            child.tcp.lock().as_ref().expect("tcb alive").control.state,
+            TcpState::Established
+        );
+        assert!(run_v6(80_000));
+        assert_eq!(emitted.load(Ordering::Relaxed), 3);
+        assert!(child.tcp.lock().is_none(), "silent IPv6 peer must time out");
+        assert!(
+            !child.is_closed(),
+            "open IPv6 descriptor must survive timeout"
+        );
+        assert!(table.sockets.read().contains_key(&child.id));
+        assert_eq!(child.take_pending_error(), 110);
+
+        table.close(child.id);
+        table.close(listener.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_unaccepted_child_retires_and_conntrack_closes() {
+        #[cfg(feature = "conntrack")]
+        let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7497);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        let listener = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create listener");
+        listener.set_keepalive(true);
+        listener.set_tcp_keepidle(10);
+        listener.set_tcp_keepintvl(5);
+        listener.set_tcp_keepcnt(1);
+        table
+            .bind_tcp(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(19_411),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen");
+
+        let count_before = table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0);
+        assert_eq!(count_before, 1);
+
+        // Helper to complete a stateful IPv4 passive handshake onto `listener`.
+        let complete_passive = |client_port: u16, client_ip: Ipv4Addr| -> u64 {
+            table.time_wait_clock.store(1_000, Ordering::Relaxed);
+            let syn = TcpHeader {
+                src_port: client_port,
+                dst_port: 19_411,
+                seq_num: 5_000,
+                ack_num: 0,
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_SYN,
+                window: TCP_DEFAULT_WINDOW,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let mut reply_binding = None;
+            let mut handshake_committed = false;
+            let mut ingress_closed = None;
+            let syn_ack_raw = table
+                .process_tcp_segment(
+                    ns,
+                    client_ip,
+                    Ipv4Addr::LOCALHOST,
+                    &syn,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut reply_binding,
+                    &mut handshake_committed,
+                    &mut ingress_closed,
+                )
+                .expect("SYN-ACK");
+            let syn_ack = crate::tcp::parse_tcp_header(&syn_ack_raw).expect("parse SYN-ACK");
+            {
+                let mut op = table
+                    .lock_tcp_reply_operation(
+                        reply_binding.as_ref().expect("SYN-ACK binding"),
+                        &syn_ack,
+                    )
+                    .expect("lock SYN-ACK");
+                assert!(op.commit(&syn_ack, 1_000));
+            }
+            let ack = TcpHeader {
+                src_port: client_port,
+                dst_port: 19_411,
+                seq_num: 5_001,
+                ack_num: syn_ack.seq_num.wrapping_add(1),
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_ACK,
+                window: TCP_DEFAULT_WINDOW,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let _ = table.process_tcp_segment(
+                ns,
+                client_ip,
+                Ipv4Addr::LOCALHOST,
+                &ack,
+                &[],
+                &TcpOptions::default(),
+                &mut reply_binding,
+                &mut handshake_committed,
+                &mut ingress_closed,
+            );
+            let guard = listener.listen.lock();
+            guard
+                .as_ref()
+                .expect("listen state")
+                .accept_queue
+                .as_slice()
+                .last()
+                .expect("queued child")
+                .id
+        };
+
+        // Child 1 stays UNACCEPTED in accept_queue; Child 2 is accepted by userspace.
+        let unaccepted_id = complete_passive(49_411, Ipv4Addr([10, 0, 9, 1]));
+        let unaccepted_sock = table
+            .sockets
+            .read()
+            .get(&unaccepted_id)
+            .cloned()
+            .expect("unaccepted child registered");
+        assert_eq!(unaccepted_sock.accept_queue_listener_id(), listener.id);
+
+        // Seed a tracked Established IPv4 conntrack entry for the unaccepted child.
+        #[cfg(feature = "conntrack")]
+        let ct_key_unaccepted = {
+            use crate::conntrack::{conntrack_table, CtEgressResult, FlowKey, L4Meta, IPPROTO_TCP};
+            let ct = conntrack_table();
+            ct.drain_ns(ns.0);
+            let (key, _) = FlowKey::from_packet(
+                ns.0,
+                IPPROTO_TCP,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr([10, 0, 9, 1]),
+                19_411,
+                49_411,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr([10, 0, 9, 1]),
+                    19_411,
+                    49_411,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns.0,
+                IPPROTO_TCP,
+                Ipv4Addr([10, 0, 9, 1]),
+                Ipv4Addr::LOCALHOST,
+                49_411,
+                19_411,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr([10, 0, 9, 1]),
+                    19_411,
+                    49_411,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(
+                ct.tcp_close_token(&key).is_some(),
+                "conntrack must hold an Established flow before keepalive timeout"
+            );
+            key
+        };
+
+        // Drive keepalive probe (t=11_000) and timeout (t=16_000) while unaccepted.
+        let run_ka = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |_target, _pkt, _ns| true)
+            })
+        };
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+
+        // Unaccepted child must be removed from accept_queue, marked closed, and
+        // evicted from table.sockets with its per-namespace quota released.
+        assert!(unaccepted_sock.is_closed());
+        assert!(unaccepted_sock.tcp.lock().is_none());
+        assert!(!table.sockets.read().contains_key(&unaccepted_id));
+        assert_eq!(
+            table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0),
+            count_before,
+            "unaccepted timed-out child must release per-namespace socket quota"
+        );
+        assert!(
+            table
+                .poll_accept_ready(&listener)
+                .expect("poll accept")
+                .is_none(),
+            "listener accept_queue must not retain expired unaccepted child"
+        );
+
+        // Conntrack entry for the timed-out IPv4 flow must be retired from Established
+        // to TimeWait (replaceable) rather than pinning an Established slot for 5 days.
+        #[cfg(feature = "conntrack")]
+        {
+            let ct = crate::conntrack::conntrack_table();
+            let state = ct.lookup(&ct_key_unaccepted).map(|entry| entry.state);
+            assert_eq!(
+                state,
+                Some(crate::conntrack::CtProtoState::Tcp(
+                    crate::conntrack::TcpCtState::TimeWait
+                )),
+                "keepalive timeout must retire tracked IPv4 flow via commit_tcp_close"
+            );
+            ct.drain_ns(ns.0);
+        }
+
+        // Now accept Child 2 before keepalive expires and verify descriptor-owned
+        // socket still survives timeout with ETIMEDOUT (110).
+        let accepted_id = complete_passive(49_412, Ipv4Addr([10, 0, 9, 2]));
+        let accepted = table
+            .poll_accept_ready(&listener)
+            .expect("poll accept")
+            .expect("accepted child");
+        assert_eq!(accepted.id, accepted_id);
+        assert_eq!(accepted.accept_queue_listener_id(), 0);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        assert!(accepted.tcp.lock().is_none());
+        assert!(!accepted.is_closed());
+        assert!(table.sockets.read().contains_key(&accepted_id));
+        assert_eq!(accepted.take_pending_error(), 110);
+
+        table.close(accepted.id);
+        table.close(listener.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_ipv6_wildcard_bind_offhost_egress_and_loopback_fast_reset() {
+        #[cfg(feature = "conntrack")]
+        let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // 1. Wildcard IPv6 bind([::]:0) + connect([::1]:port) must persist concrete
+        // local_ip6 = ::1 so keepalive probes use ::1 (matching the server child's
+        // 4-tuple) and cleanup removes the concrete v6 tuple.
+        let global_table = socket_table();
+        let ns_v6 = NamespaceId(0);
+        let server_v6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 server");
+        global_table
+            .bind_tcp_v6(
+                &server_v6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                Some(19_612),
+                true,
+            )
+            .expect("bind v6 server");
+        global_table
+            .listen(&server_v6, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6 server");
+
+        let client_v6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 client");
+        client_v6.set_keepalive(true);
+        client_v6.set_tcp_keepidle(20);
+        client_v6.set_tcp_keepintvl(5);
+        client_v6.set_tcp_keepcnt(1);
+        global_table
+            .bind_tcp_v6(
+                &client_v6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                None,
+                true,
+            )
+            .expect("wildcard bind v6 client");
+        global_table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        global_table
+            .tcp_v6_connect_loopback(
+                &client_v6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                19_612,
+            )
+            .expect("connect v6 loopback");
+        assert_eq!(
+            client_v6.meta_snapshot().local_ip6,
+            Some(crate::ipv6::Ipv6Addr::LOOPBACK.0),
+            "connect after wildcard [::] bind must record concrete local_ip6"
+        );
+        let accepted_v6 = global_table
+            .poll_accept_ready(&server_v6)
+            .expect("poll v6 accept")
+            .expect("v6 server child");
+        let saw_concrete_src = AtomicBool::new(false);
+        assert!(
+            global_table.run_tcp_timers_blocking_with_keepalive(21_000, true, |work| {
+                if work.sock.id == client_v6.id {
+                    if let KeepaliveTarget::V6 { src, dst, .. } = work.target {
+                        assert_eq!(src, crate::ipv6::Ipv6Addr::LOOPBACK);
+                        assert_eq!(dst, crate::ipv6::Ipv6Addr::LOOPBACK);
+                        saw_concrete_src.store(true, Ordering::Relaxed);
+                    }
+                }
+                global_table.finish_keepalive(work)
+            })
+        );
+        assert!(saw_concrete_src.load(Ordering::Relaxed));
+        // Live loopback server replied to the probe, so client refreshed liveness
+        // and reset keepalive_probes_sent to 0 (and did not time out).
+        {
+            let guard = client_v6.tcp.lock();
+            let ctl = &guard.as_ref().expect("client v6 tcb alive").control;
+            assert_eq!(ctl.state, TcpState::Established);
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.last_activity, 21_000);
+        }
+
+        // Cleanup on close must remove the concrete (::1, lport, ::1, 19612) v6 tuple.
+        let cport = client_v6.meta_snapshot().local_port.expect("client port");
+        let ckey = (
+            ns_v6,
+            crate::ipv6::Ipv6Addr::LOOPBACK.0,
+            cport,
+            crate::ipv6::Ipv6Addr::LOOPBACK.0,
+            19_612,
+        );
+        global_table.close(client_v6.id);
+        global_table.close(accepted_v6.id);
+        global_table.close(server_v6.id);
+        assert!(!global_table.v6_tcp_conns.lock().contains_key(&ckey));
+
+        let table = SocketTable::new();
+
+        // 2. Off-host IPv6 link-local peer accepted via external interface must route
+        // keepalive probes through IPv6 interface egress (`transmit_ipv6_unicast_tcp`).
+        let ns_a = 7495u64;
+        let ns_b = 7494u64;
+        let (va, vb) = crate::veth::create_veth_pair(ns_a, "ka6a", ns_b, "ka6b")
+            .expect("create veth pair for off-host IPv6 keepalive");
+        crate::veth::set_veth_flags(
+            ns_a,
+            va,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+        )
+        .expect("va up");
+        crate::veth::set_veth_flags(
+            ns_b,
+            vb,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+        )
+        .expect("vb up");
+        let va_snap = crate::veth::lookup_veth_by_index(ns_a, va).expect("va snap");
+        let vb_snap = crate::veth::lookup_veth_by_index(ns_b, vb).expect("vb snap");
+        let server_ll6 = crate::ipv6::Ipv6Addr::from_eui64(va_snap.mac).expect("server link-local");
+        let peer_ll6 = crate::ipv6::Ipv6Addr::from_eui64(vb_snap.mac).expect("peer link-local");
+
+        let ext_listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), NamespaceId(ns_a))
+            .expect("create off-host v6 listener");
+        ext_listener.set_keepalive(true);
+        ext_listener.set_tcp_keepidle(15);
+        ext_listener.set_tcp_keepintvl(5);
+        ext_listener.set_tcp_keepcnt(2);
+        table
+            .bind_tcp_v6(
+                &ext_listener,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                Some(19_613),
+                true,
+            )
+            .expect("bind off-host v6 listener");
+        table
+            .listen(&ext_listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen off-host v6");
+
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        let syn_ext = TcpHeader {
+            src_port: 49_613,
+            dst_port: 19_613,
+            seq_num: 6_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (_, _, syn_ack_ext_raw) = table
+            .handle_tcp_v6_segment_on_if(
+                NamespaceId(ns_a),
+                peer_ll6,
+                server_ll6,
+                &syn_ext,
+                &[],
+                Some((va, vb_snap.mac)),
+            )
+            .expect("off-host v6 SYN-ACK");
+        let syn_ack_ext = crate::tcp::parse_tcp_header(&syn_ack_ext_raw).expect("parse SYN-ACK");
+        let ack_ext = TcpHeader {
+            src_port: 49_613,
+            dst_port: 19_613,
+            seq_num: 6_001,
+            ack_num: syn_ack_ext.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment_on_if(
+            NamespaceId(ns_a),
+            peer_ll6,
+            server_ll6,
+            &ack_ext,
+            &[],
+            Some((va, vb_snap.mac)),
+        );
+        let ext_child = table
+            .poll_accept_ready(&ext_listener)
+            .expect("poll off-host accept")
+            .expect("off-host v6 child");
+        assert_eq!(
+            ext_child.meta_snapshot().v6_egress_route,
+            Some((va, vb_snap.mac.0))
+        );
+
+        let vb_rx_before = crate::veth::lookup_veth_by_index(ns_b, vb)
+            .expect("vb before")
+            .rx_packets;
+        // Run the real finish_keepalive path (no test mock): probe must egress va -> vb!
+        assert!(table.run_tcp_timers_blocking(16_000, true));
+        let vb_rx_after = crate::veth::lookup_veth_by_index(ns_b, vb)
+            .expect("vb after")
+            .rx_packets;
+        assert!(
+            vb_rx_after > vb_rx_before,
+            "off-host IPv6 keepalive probe must transmit over the peer's external interface"
+        );
+        table.close(ext_child.id);
+        table.close(ext_listener.id);
+        let _ = crate::veth::delete_veth_link(ns_a, va);
+
+        // 3. Direct IPv4 loopback fast delivery (`tcp_send_loopback_fast`) must reset
+        // keepalive probe state on both endpoints so an active connection is not closed.
+        let ns_lo = NamespaceId(7493);
+        let s1 = table
+            .create_tcp_socket(test_label(), ns_lo)
+            .expect("create lo s1");
+        let s2 = table
+            .create_tcp_socket(test_label(), ns_lo)
+            .expect("create lo s2");
+        let lo = Ipv4Addr::LOCALHOST;
+        s1.bind_local(lo, 42_001);
+        s1.set_remote(lo, 42_002);
+        s2.bind_local(lo, 42_002);
+        s2.set_remote(lo, 42_001);
+        let mut t1 = TcpControlBlock::new_client(lo, 42_001, lo, 42_002, 100);
+        t1.state = TcpState::Established;
+        t1.snd_una = 101;
+        t1.snd_nxt = 101;
+        t1.rcv_nxt = 201;
+        t1.last_activity = 1_000;
+        let mut t2 = TcpControlBlock::new_client(lo, 42_002, lo, 42_001, 200);
+        t2.state = TcpState::Established;
+        t2.snd_una = 201;
+        t2.snd_nxt = 201;
+        t2.rcv_nxt = 101;
+        t2.last_activity = 1_000;
+        s1.attach_tcp(t1).expect("attach s1");
+        s2.attach_tcp(t2).expect("attach s2");
+        {
+            let mut conns = table.tcp_conns.lock();
+            conns.ensure_capacity_for(2).expect("reserve conns");
+            conns
+                .insert_unique_reserved(
+                    tcp_map_key_from_parts(ns_lo, lo, 42_001, lo, 42_002),
+                    Arc::downgrade(&s1),
+                )
+                .expect("insert s1 conn");
+            conns
+                .insert_unique_reserved(
+                    tcp_map_key_from_parts(ns_lo, lo, 42_002, lo, 42_001),
+                    Arc::downgrade(&s2),
+                )
+                .expect("insert s2 conn");
+        }
+        for s in [&s1, &s2] {
+            s.set_keepalive(true);
+            s.set_tcp_keepidle(20);
+            s.set_tcp_keepintvl(5);
+            s.set_tcp_keepcnt(1);
+            let mut g = s.tcp.lock();
+            let ctl = &mut g.as_mut().expect("tcb").control;
+            ctl.keepalive_probes_sent = 1;
+            ctl.keepalive_last_probe_ms = 21_000;
+        }
+
+        // Before next interval (t=24_000), send data over fast loopback path.
+        table.time_wait_clock.store(24_000, Ordering::Relaxed);
+        let sent = table
+            .tcp_send_loopback_fast(&s1, &ctx, CapId::INVALID, b"ping")
+            .expect("fast loopback send");
+        assert_eq!(sent, Some(4));
+        for s in [&s1, &s2] {
+            let g = s.tcp.lock();
+            let ctl = &g.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.keepalive_last_probe_ms, 0);
+            assert_eq!(ctl.last_activity, 24_000);
+        }
+
+        // At t=26_000 (past old 21_000 + 5_000 deadline, well before new 24_000 + 20_000
+        // idle threshold): both endpoints must stay Established with zero probes sent.
+        let extra_probes = AtomicUsize::new(0);
+        assert!(
+            table.run_tcp_timers_blocking_with_keepalive(26_000, true, |work| {
+                extra_probes.fetch_add(1, Ordering::Relaxed);
+                table.finish_keepalive_with_queue(work, |_t, _p, _ns| true)
+            })
+        );
+        assert_eq!(extra_probes.load(Ordering::Relaxed), 0);
+        assert_eq!(s1.tcp_state(), Some(TcpState::Established));
+        assert_eq!(s2.tcp_state(), Some(TcpState::Established));
+
+        table.close(s1.id);
+        table.close(s2.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_unread_drain_recv_timeout_data_conntrack_and_v6_unbind() {
+        #[cfg(feature = "conntrack")]
+        let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // 1. Keepalive timeout in CloseWait with unread bytes in recv_buffer must:
+        //    - preserve the unread bytes and their per-ns recv charge until drained,
+        //    - report readable/hup/err in poll_readiness(),
+        //    - allow recv() to drain all queued bytes cleanly (releasing charge & TCB),
+        //    - then report SocketError::ConnectionTimedOut (distinct from SO_RCVTIMEO Timeout).
+        let table = SocketTable::new();
+        let ns_u = NamespaceId(7492);
+        let sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create unread sock");
+        let lip = Ipv4Addr([10, 0, 10, 1]);
+        let rip = Ipv4Addr([10, 0, 10, 2]);
+        sock.bind_local(lip, 43_001);
+        sock.set_remote(rip, 443);
+        let mut tcb = TcpControlBlock::new_client(lip, 43_001, rip, 443, 700);
+        tcb.state = TcpState::CloseWait;
+        tcb.fin_received = true;
+        tcb.snd_una = 701;
+        tcb.snd_nxt = 701;
+        tcb.rcv_nxt = 806;
+        tcb.last_activity = 1_000;
+        tcb.recv_buffer
+            .try_extend_from_slice(b"hello")
+            .expect("seed unread recv_buffer");
+        table
+            .try_charge_ns_recv_gate(ns_u, &mut tcb, 5)
+            .expect("charge 5 recv bytes");
+        sock.attach_tcp(tcb).expect("attach unread tcb");
+        sock.set_keepalive(true);
+        sock.set_tcp_keepidle(10);
+        sock.set_tcp_keepintvl(5);
+        sock.set_tcp_keepcnt(1);
+
+        let run_ka = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |_t, _p, _ns| true)
+            })
+        };
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+
+        // TCB retained in Closed state with unread bytes and charge intact.
+        assert!(!sock.is_closed());
+        assert_eq!(sock.tcp_state(), Some(TcpState::Closed));
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_u)
+                .copied()
+                .unwrap_or(0),
+            5,
+            "unread recv charge must survive keepalive timeout until drained"
+        );
+        let ready = sock.poll_readiness();
+        assert!(ready.readable && ready.hup && ready.err);
+
+        // Drain the buffered bytes in two reads: first 2 bytes, then remaining 3 bytes.
+        let mut drained = alloc::vec::Vec::new();
+        let n1 = table
+            .tcp_recv_with_commit(&sock, &ctx, CapId::INVALID, 2, Some(0), |data| {
+                drained.extend_from_slice(data);
+                Ok::<(), ()>(())
+            })
+            .expect("drain first 2 unread bytes");
+        assert_eq!(n1, 2);
+        assert_eq!(drained.as_slice(), b"he");
+        let n2 = table
+            .tcp_recv_with_commit(&sock, &ctx, CapId::INVALID, 8, Some(0), |data| {
+                drained.extend_from_slice(data);
+                Ok::<(), ()>(())
+            })
+            .expect("drain remaining 3 unread bytes");
+        assert_eq!(n2, 3);
+        assert_eq!(drained.as_slice(), b"hello");
+        assert!(
+            sock.tcp.lock().is_none(),
+            "TCB must detach once final unread byte is drained"
+        );
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_u)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "per-ns recv charge must return to 0 after draining unread bytes"
+        );
+
+        // Next recv after draining consumes ETIMEDOUT as ConnectionTimedOut (NOT Closed/Timeout).
+        let err = table
+            .tcp_recv_with_commit(
+                &sock,
+                &ctx,
+                CapId::INVALID,
+                8,
+                Some(0),
+                |_| Ok::<(), ()>(()),
+            )
+            .expect_err("recv after keepalive timeout must surface ConnectionTimedOut");
+        assert!(matches!(
+            err,
+            RecvTransactionError::Socket(SocketError::ConnectionTimedOut)
+        ));
+        table.close(sock.id);
+
+        // 2. Empty-stream recv (both commit and unlocked-partial paths) reports
+        //    ConnectionTimedOut when keepalive expires.
+        let empty_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create empty sock");
+        empty_sock.bind_local(lip, 43_002);
+        empty_sock.set_remote(rip, 443);
+        let mut et = TcpControlBlock::new_client(lip, 43_002, rip, 443, 900);
+        et.state = TcpState::Established;
+        et.last_activity = 1_000;
+        empty_sock.attach_tcp(et).expect("attach empty tcb");
+        empty_sock.set_keepalive(true);
+        empty_sock.set_tcp_keepidle(10);
+        empty_sock.set_tcp_keepintvl(5);
+        empty_sock.set_tcp_keepcnt(1);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        let mut scratch = [0u8; 8];
+        let splice_err = table
+            .tcp_recv_with_unlocked_partial_commit(
+                &empty_sock,
+                &ctx,
+                CapId::INVALID,
+                &mut scratch,
+                Some(0),
+                |_| Ok::<usize, ()>(0),
+            )
+            .expect_err("empty recv after keepalive timeout must report ConnectionTimedOut");
+        assert!(matches!(
+            splice_err,
+            RecvTransactionError::Socket(SocketError::ConnectionTimedOut)
+        ));
+        table.close(empty_sock.id);
+
+        // 3. Data retry exhaustion (TimeoutClose) must also retire tracked Established
+        //    IPv4 conntrack flows to TimeWait rather than pinning slots for 5 days.
+        #[cfg(feature = "conntrack")]
+        {
+            use crate::conntrack::{
+                conntrack_table, CtEgressResult, CtProtoState, FlowKey, L4Meta, TcpCtState,
+                IPPROTO_TCP,
+            };
+            let ct = conntrack_table();
+            let ns_ct = NamespaceId(7491);
+            ct.drain_ns(ns_ct.0);
+            let data_sock = table
+                .create_tcp_socket(test_label(), ns_ct)
+                .expect("create data timeout sock");
+            data_sock.bind_local(lip, 43_003);
+            data_sock.set_remote(rip, 443);
+            let mut dt = TcpControlBlock::new_client(lip, 43_003, rip, 443, 1_100);
+            dt.state = TcpState::Established;
+            dt.retries = TCP_MAX_RETRIES;
+            data_sock.attach_tcp(dt).expect("attach data timeout tcb");
+            let (ct_key, _) = FlowKey::from_packet(ns_ct.0, IPPROTO_TCP, lip, rip, 43_003, 443);
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_ct.0,
+                    IPPROTO_TCP,
+                    lip,
+                    rip,
+                    43_003,
+                    443,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns_ct.0,
+                IPPROTO_TCP,
+                rip,
+                lip,
+                443,
+                43_003,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_ct.0,
+                    IPPROTO_TCP,
+                    lip,
+                    rip,
+                    43_003,
+                    443,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(ct.tcp_close_token(&ct_key).is_some());
+            assert!(table.run_tcp_timers_blocking(20_000, true));
+            assert_eq!(
+                ct.lookup(&ct_key).map(|e| e.state),
+                Some(CtProtoState::Tcp(TcpCtState::TimeWait)),
+                "data retry TimeoutClose must retire Established conntrack flow to TimeWait"
+            );
+            ct.drain_ns(ns_ct.0);
+        }
+
+        // 4. Implicitly bound native IPv6 client relinquishing its ephemeral binding on
+        //    keepalive expiry must clear meta.local_ip6 and meta.local_port so a later
+        //    connect() allocates and charges a fresh binding instead of ghost-reusing it.
+        let global_table = socket_table();
+        let ns_v6 = NamespaceId(0);
+        let srv6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 srv");
+        global_table
+            .bind_tcp_v6(
+                &srv6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                Some(19_614),
+                true,
+            )
+            .expect("bind v6 srv");
+        global_table
+            .listen(&srv6, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6 srv");
+
+        let cli6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 cli");
+        cli6.set_keepalive(true);
+        cli6.set_tcp_keepidle(10);
+        cli6.set_tcp_keepintvl(5);
+        cli6.set_tcp_keepcnt(1);
+        global_table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        global_table
+            .tcp_v6_connect_loopback(
+                &cli6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                19_614,
+            )
+            .expect("connect implicitly bound v6 cli");
+        let old_port = cli6
+            .meta_snapshot()
+            .local_port
+            .expect("implicit ephemeral v6 port");
+        let acc6 = global_table
+            .poll_accept_ready(&srv6)
+            .expect("poll v6 accept")
+            .expect("v6 child");
+
+        // Simulate blocked output rules causing permanent probe failure -> keepalive timeout.
+        assert!(
+            global_table.run_tcp_timers_blocking_with_keepalive(11_000, true, |work| {
+                global_table.finish_keepalive_with_outcome(work, |_t, _p, _ns| {
+                    KeepaliveSendOutcome::PermanentFailure
+                })
+            })
+        );
+        assert!(
+            global_table.run_tcp_timers_blocking_with_keepalive(16_000, true, |work| {
+                global_table.finish_keepalive_with_outcome(work, |_t, _p, _ns| {
+                    KeepaliveSendOutcome::PermanentFailure
+                })
+            })
+        );
+        assert!(!cli6.is_closed());
+        assert!(
+            !global_table
+                .v6_tcp_bindings
+                .lock()
+                .contains_key(&(ns_v6, old_port)),
+            "ephemeral IPv6 binding must be removed on keepalive timeout"
+        );
+        assert_eq!(
+            cli6.meta_snapshot().local_port,
+            None,
+            "relinquished IPv6 ephemeral local_port must be cleared"
+        );
+        assert_eq!(
+            cli6.meta_snapshot().local_ip6,
+            None,
+            "relinquished IPv6 ephemeral local_ip6 must be cleared"
+        );
+
+        global_table.close(cli6.id);
+        global_table.close(acc6.id);
+        global_table.close(srv6.id);
+
+        // 5. TIME_WAIT TCB must remain under timer ownership (recv must NOT detach it).
+        let tw_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create tw sock");
+        let mut tw_tcb = TcpControlBlock::new_client(lip, 43_004, rip, 443, 1_200);
+        tw_tcb.state = TcpState::TimeWait;
+        tw_tcb.time_wait_start = 1_000;
+        tw_sock.attach_tcp(tw_tcb).expect("attach tw tcb");
+        let tw_err = table
+            .tcp_recv_with_commit(&tw_sock, &ctx, CapId::INVALID, 8, Some(0), |_| {
+                Ok::<(), ()>(())
+            })
+            .expect_err("TIME_WAIT recv returns Closed");
+        assert!(matches!(
+            tw_err,
+            RecvTransactionError::Socket(SocketError::Closed)
+        ));
+        assert_eq!(
+            tw_sock.tcp_state(),
+            Some(TcpState::TimeWait),
+            "recv on TIME_WAIT must keep TCB intact for 2MSL timer ownership"
+        );
+        table.close(tw_sock.id);
+
+        // 6. Pending ECONNRESET (104) must NOT be cleared by recv() so SO_ERROR still observes it.
+        let rst_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create rst sock");
+        rst_sock.set_pending_error(104); // ECONNRESET
+        let rst_err = table
+            .tcp_recv_with_commit(&rst_sock, &ctx, CapId::INVALID, 8, Some(0), |_| {
+                Ok::<(), ()>(())
+            })
+            .expect_err("reset recv returns Closed");
+        assert!(matches!(
+            rst_err,
+            RecvTransactionError::Socket(SocketError::Closed)
+        ));
+        assert_eq!(
+            rst_sock.take_pending_error(),
+            104,
+            "recv must preserve ECONNRESET for getsockopt(SO_ERROR)"
+        );
+        table.close(rst_sock.id);
+
+        // 7. Reusing a socket with a retained unread-drain TCB via listen() must refund
+        //    the old per-namespace receive charge before replacing the TCB.
+        let ns_reuse = NamespaceId(7490);
+        let reuse_sock = table
+            .create_tcp_socket(test_label(), ns_reuse)
+            .expect("create reuse sock");
+        reuse_sock.bind_local(lip, 43_005);
+        reuse_sock.set_remote(rip, 443);
+        let mut rt = TcpControlBlock::new_client(lip, 43_005, rip, 443, 1_300);
+        rt.state = TcpState::Established;
+        rt.last_activity = 1_000;
+        rt.recv_buffer
+            .try_extend_from_slice(b"retained-data")
+            .expect("seed retained recv");
+        table
+            .try_charge_ns_recv_gate(ns_reuse, &mut rt, 13)
+            .expect("charge 13 recv bytes");
+        reuse_sock.attach_tcp(rt).expect("attach reuse tcb");
+        reuse_sock.set_keepalive(true);
+        reuse_sock.set_tcp_keepidle(10);
+        reuse_sock.set_tcp_keepintvl(5);
+        reuse_sock.set_tcp_keepcnt(1);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_reuse)
+                .copied()
+                .unwrap_or(0),
+            13
+        );
+        table
+            .listen(&reuse_sock, &ctx, CapId::INVALID, 4, true)
+            .expect("reuse socket for listen");
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_reuse)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "replacing retained unread TCB in listen() must refund per-ns recv charge"
+        );
+        table.close(reuse_sock.id);
+
+        // 8. Dual-stack charged explicit bind ([::]:40000 with IPV6_V6ONLY=0) must
+        //    preserve its IPv6 mirror and shared local_port when IPv4 teardown returns
+        //    SkipExplicit on a while-alive connection cleanup.
+        let ds_sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_reuse)
+            .expect("create dual-stack sock");
+        ds_sock.bind_local(Ipv4Addr::UNSPECIFIED, 40_000);
+        ds_sock.bind_local_v6(crate::ipv6::Ipv6Addr::UNSPECIFIED, 40_000, true);
+        {
+            let mut v4b = table.tcp_bindings.lock();
+            v4b.ensure_capacity_for(1).expect("reserve v4 bind");
+            assert!(v4b
+                .insert_unique_reserved(
+                    (ns_reuse, 40_000),
+                    PortBinding::new(&ds_sock, 42, BindKind::Explicit),
+                )
+                .is_ok());
+        }
+        {
+            let mut v6b = table.v6_tcp_bindings.lock();
+            v6b.ensure_capacity_for(1).expect("reserve v6 mirror bind");
+            assert!(v6b
+                .insert_unique_reserved(
+                    (ns_reuse, 40_000),
+                    PortBinding::new(&ds_sock, 0, BindKind::Ephemeral),
+                )
+                .is_ok());
+        }
+        table.cleanup_tcp_connection(&ds_sock);
+        assert_eq!(
+            ds_sock.meta_snapshot().local_port,
+            Some(40_000),
+            "dual-stack charged explicit bind must preserve shared local_port"
+        );
+        assert!(
+            table
+                .v6_tcp_bindings
+                .lock()
+                .contains_key(&(ns_reuse, 40_000)),
+            "dual-stack charged explicit bind must preserve its IPv6 mirror"
+        );
+        table.close(ds_sock.id);
+
+        // 9. Deferred TFO connect on a socket with retained unread bytes and stale
+        //    ETIMEDOUT must detach+refund the old TCB and clear the stale timeout.
+        let ns_tfo = NamespaceId(7489);
+        let tfo_sock = table
+            .create_tcp_socket(test_label(), ns_tfo)
+            .expect("create tfo reuse sock");
+        tfo_sock.bind_local(lip, 43_006);
+        tfo_sock.set_remote(rip, 443);
+        let mut tt = TcpControlBlock::new_client(lip, 43_006, rip, 443, 1_400);
+        tt.state = TcpState::Established;
+        tt.last_activity = 1_000;
+        tt.recv_buffer
+            .try_extend_from_slice(b"old-peer")
+            .expect("seed old peer data");
+        table
+            .try_charge_ns_recv_gate(ns_tfo, &mut tt, 8)
+            .expect("charge 8 recv bytes");
+        tfo_sock.attach_tcp(tt).expect("attach tfo reuse tcb");
+        tfo_sock.set_keepalive(true);
+        tfo_sock.set_tcp_keepidle(10);
+        tfo_sock.set_tcp_keepintvl(5);
+        tfo_sock.set_tcp_keepcnt(1);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_tfo)
+                .copied()
+                .unwrap_or(0),
+            8
+        );
+        let peer_key = crate::tcp::tfo_peer_key_v4(rip);
+        crate::tcp::tfo_cache_store(
+            ns_tfo.0,
+            peer_key,
+            [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            8,
+            Some(1460),
+        );
+        table.time_wait_clock.store(16_000, Ordering::Relaxed);
+        assert!(table
+            .try_defer_fastopen_connect(&tfo_sock, &ctx, CapId::INVALID, lip, rip, 8443)
+            .expect("deferred TFO connect must succeed"));
+        assert!(
+            tfo_sock.tcp.lock().is_none(),
+            "deferred TFO connect must detach old retained TCB"
+        );
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_tfo)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "deferred TFO connect must refund old per-ns recv charge"
+        );
+        assert_eq!(
+            tfo_sock.take_pending_error(),
+            0,
+            "deferred TFO connect must clear stale ETIMEDOUT"
+        );
+        let tfo_recv = table
+            .tcp_recv_with_commit(&tfo_sock, &ctx, CapId::INVALID, 8, Some(0), |_| {
+                Ok::<(), ()>(())
+            })
+            .expect_err("deferred TFO nonblocking recv must return WouldBlock, not stale bytes");
+        assert!(matches!(
+            tfo_recv,
+            RecvTransactionError::Socket(SocketError::WouldBlock)
+        ));
+        table.close(tfo_sock.id);
+
+        // 10. Closing a listener with an unaccepted Established IPv4 child must retire
+        //     the child's conntrack entry to TimeWait instead of pinning it for 5 days.
+        #[cfg(feature = "conntrack")]
+        {
+            use crate::conntrack::{
+                conntrack_table, CtEgressResult, CtProtoState, FlowKey, L4Meta, TcpCtState,
+                IPPROTO_TCP,
+            };
+            let ct = conntrack_table();
+            let ns_lc = NamespaceId(7488);
+            ct.drain_ns(ns_lc.0);
+            let l_sock = table
+                .create_tcp_socket(test_label(), ns_lc)
+                .expect("create close listener");
+            table
+                .bind_tcp(
+                    &l_sock,
+                    &ctx,
+                    CapId::INVALID,
+                    Ipv4Addr::LOCALHOST,
+                    Some(19_415),
+                    true,
+                    BindCharge::None,
+                )
+                .expect("bind close listener");
+            table
+                .listen(&l_sock, &ctx, CapId::INVALID, 4, true)
+                .expect("listen close listener");
+            let c_sock = table
+                .create_tcp_socket(test_label(), ns_lc)
+                .expect("create unaccepted child");
+            let peer_lc = Ipv4Addr([10, 0, 11, 2]);
+            c_sock.bind_local(Ipv4Addr::LOCALHOST, 19_415);
+            c_sock.set_remote(peer_lc, 50_001);
+            let mut ct_tcb =
+                TcpControlBlock::new_client(Ipv4Addr::LOCALHOST, 19_415, peer_lc, 50_001, 1);
+            ct_tcb.state = TcpState::Established;
+            c_sock.attach_tcp(ct_tcb).expect("attach child tcb");
+            assert!(l_sock.push_accept_ready(c_sock.clone()));
+            let (lkey, _) = FlowKey::from_packet(
+                ns_lc.0,
+                IPPROTO_TCP,
+                Ipv4Addr::LOCALHOST,
+                peer_lc,
+                19_415,
+                50_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_lc.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    peer_lc,
+                    19_415,
+                    50_001,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns_lc.0,
+                IPPROTO_TCP,
+                peer_lc,
+                Ipv4Addr::LOCALHOST,
+                50_001,
+                19_415,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_lc.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    peer_lc,
+                    19_415,
+                    50_001,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(ct.tcp_close_token(&lkey).is_some());
+            table.close(l_sock.id);
+            assert_eq!(
+                ct.lookup(&lkey).map(|e| e.state),
+                Some(CtProtoState::Tcp(TcpCtState::TimeWait)),
+                "closing listener must retire unaccepted child's Established conntrack flow"
+            );
+            ct.drain_ns(ns_lc.0);
+
+            // 11. Closing an Established IPv4 socket when FIN allocation fails must
+            //     still retire its tracked Established conntrack flow to TimeWait.
+            let ns_fin_oom = NamespaceId(7487);
+            ct.drain_ns(ns_fin_oom.0);
+            let fin_sock = table
+                .create_tcp_socket(test_label(), ns_fin_oom)
+                .expect("create fin-oom sock");
+            let peer_oom = Ipv4Addr([10, 0, 12, 2]);
+            fin_sock.bind_local(lip, 43_007);
+            fin_sock.set_remote(peer_oom, 443);
+            let mut ft = TcpControlBlock::new_client(lip, 43_007, peer_oom, 443, 1_500);
+            ft.state = TcpState::Established;
+            fin_sock.attach_tcp(ft).expect("attach fin-oom tcb");
+            let (fkey, _) =
+                FlowKey::from_packet(ns_fin_oom.0, IPPROTO_TCP, lip, peer_oom, 43_007, 443);
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_fin_oom.0,
+                    IPPROTO_TCP,
+                    lip,
+                    peer_oom,
+                    43_007,
+                    443,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns_fin_oom.0,
+                IPPROTO_TCP,
+                peer_oom,
+                lip,
+                443,
+                43_007,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns_fin_oom.0,
+                    IPPROTO_TCP,
+                    lip,
+                    peer_oom,
+                    43_007,
+                    443,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(ct.tcp_close_token(&fkey).is_some());
+            WirePacket::fail_next_admission_for_test();
+            table.close(fin_sock.id);
+            assert_eq!(
+                ct.lookup(&fkey).map(|e| e.state),
+                Some(CtProtoState::Tcp(TcpCtState::TimeWait)),
+                "FIN-OOM close fallback must retire Established conntrack flow to TimeWait"
+            );
+            ct.drain_ns(ns_fin_oom.0);
+        }
+
+        // 12. Stale keepalive probe completion from a replaced TCB must NOT modify the
+        //     new TCB's probe counters even if ACK generations numerically match.
+        let gen_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create gen sock");
+        let mut old_tcb = TcpControlBlock::new_client(lip, 43_008, rip, 443, 1_600);
+        old_tcb.state = TcpState::Established;
+        old_tcb.keepalive_enabled = true;
+        old_tcb.keepalive_probe_in_flight = true;
+        gen_sock.attach_tcp(old_tcb).expect("attach old tcb");
+        let old_waiters = gen_sock.tcp_waiters().expect("old waiters");
+        // Replace with a fresh TCB having identical (0, 0) ACK generations.
+        let mut new_tcb = TcpControlBlock::new_client(lip, 43_008, rip, 443, 2_600);
+        new_tcb.state = TcpState::Established;
+        new_tcb.keepalive_enabled = true;
+        new_tcb.keepalive_probes_sent = 0;
+        new_tcb.keepalive_probe_in_flight = true;
+        gen_sock.attach_tcp(new_tcb).expect("attach new tcb");
+        assert!(table.finish_keepalive_with_queue(
+            KeepaliveWork {
+                sock: gen_sock.clone(),
+                tcb_waiters: old_waiters,
+                target: KeepaliveTarget::V4(rip),
+                packet: WirePacket::try_copy_from_slice(&[0xaa; 20]).expect("probe pkt"),
+                net_ns_id: ns_u.0,
+                ack_generation: 0,
+                keepalive_ack_generation: 0,
+                sent_at_ms: 50_000,
+            },
+            |_, _, _| true,
+        ));
+        {
+            let guard = gen_sock.tcp.lock();
+            let ctl = &guard.as_ref().expect("new tcb").control;
+            assert_eq!(
+                ctl.keepalive_probes_sent, 0,
+                "stale KeepaliveWork must not increment new TCB probe counter"
+            );
+            assert!(
+                ctl.keepalive_probe_in_flight,
+                "stale KeepaliveWork must not clear new TCB in-flight flag"
+            );
+        }
+        table.close(gen_sock.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_options_inherited_by_accepted_children() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7499);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // 1. IPv4 stateful SYN + ACK child inheritance
+        let v4_listener = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create v4 listener");
+        v4_listener.set_keepalive(true);
+        v4_listener.set_tcp_keepidle(60);
+        v4_listener.set_tcp_keepintvl(10);
+        v4_listener.set_tcp_keepcnt(5);
+        table
+            .bind_tcp(
+                &v4_listener,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(19_401),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind v4");
+        table
+            .listen(&v4_listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v4");
+
+        let syn_v4 = TcpHeader {
+            src_port: 49_401,
+            dst_port: 19_401,
+            seq_num: 1000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut reply_binding = None;
+        let mut handshake_committed = false;
+        let mut ingress_closed = None;
+        let syn_ack_v4_raw = table
+            .process_tcp_segment(
+                ns,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+                &syn_v4,
+                &[],
+                &TcpOptions::default(),
+                &mut reply_binding,
+                &mut handshake_committed,
+                &mut ingress_closed,
+            )
+            .expect("v4 SYN-ACK");
+        let syn_ack_v4 = crate::tcp::parse_tcp_header(&syn_ack_v4_raw).expect("parse v4 SYN-ACK");
+        {
+            let mut op = table
+                .lock_tcp_reply_operation(
+                    reply_binding.as_ref().expect("v4 SYN-ACK reply binding"),
+                    &syn_ack_v4,
+                )
+                .expect("lock v4 SYN-ACK reply");
+            assert!(op.commit(&syn_ack_v4, 0));
+        }
+        let ack_v4 = TcpHeader {
+            src_port: 49_401,
+            dst_port: 19_401,
+            seq_num: 1001,
+            ack_num: syn_ack_v4.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.process_tcp_segment(
+            ns,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            &ack_v4,
+            &[],
+            &TcpOptions::default(),
+            &mut reply_binding,
+            &mut handshake_committed,
+            &mut ingress_closed,
+        );
+        let v4_child = v4_listener.pop_accept_ready().expect("accepted v4 child");
+        assert!(v4_child.keepalive());
+        assert_eq!(v4_child.tcp_keepidle(), 60);
+        assert_eq!(v4_child.tcp_keepintvl(), 10);
+        assert_eq!(v4_child.tcp_keepcnt(), 5);
+        {
+            let guard = v4_child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v4 child tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 60_000);
+            assert_eq!(ctl.keepalive_interval_ms, 10_000);
+            assert_eq!(ctl.keepalive_probes_max, 5);
+        }
+
+        // 2. IPv4 SYN-cookie child inheritance
+        let cookie_iss = crate::tcp::generate_syn_cookie_isn(
+            table.time_wait_now(),
+            ns.0,
+            Ipv4Addr::LOCALHOST,
+            19_401,
+            Ipv4Addr::LOCALHOST,
+            49_402,
+            2000,
+            2,
+        );
+        let cookie_ack = TcpHeader {
+            src_port: 49_402,
+            dst_port: 19_401,
+            seq_num: 2001,
+            ack_num: cookie_iss.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut committed = false;
+        let _ = table.process_tcp_syn_cookie_ack(
+            ns,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            &cookie_ack,
+            &[],
+            &mut committed,
+        );
+        assert!(committed, "SYN-cookie ACK must commit child");
+        let cookie_child = v4_listener
+            .pop_accept_ready()
+            .expect("accepted SYN-cookie child");
+        assert!(cookie_child.keepalive());
+        assert_eq!(cookie_child.tcp_keepidle(), 60);
+        assert_eq!(cookie_child.tcp_keepintvl(), 10);
+        assert_eq!(cookie_child.tcp_keepcnt(), 5);
+        {
+            let guard = cookie_child.tcp.lock();
+            let ctl = &guard.as_ref().expect("cookie child tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 60_000);
+            assert_eq!(ctl.keepalive_interval_ms, 10_000);
+            assert_eq!(ctl.keepalive_probes_max, 5);
+        }
+
+        // 3. IPv6 passive child inheritance
+        let server_ip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let peer_ip6 = crate::ipv6::Ipv6Addr([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let v6_listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create v6 listener");
+        v6_listener.set_keepalive(true);
+        v6_listener.set_tcp_keepidle(90);
+        v6_listener.set_tcp_keepintvl(15);
+        v6_listener.set_tcp_keepcnt(4);
+        table
+            .bind_tcp_v6(
+                &v6_listener,
+                &ctx,
+                CapId::INVALID,
+                server_ip6,
+                Some(19_601),
+                true,
+            )
+            .expect("bind v6");
+        table
+            .listen(&v6_listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6");
+
+        let syn_v6 = TcpHeader {
+            src_port: 49_601,
+            dst_port: 19_601,
+            seq_num: 3000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (_, _, syn_ack_v6_raw) = table
+            .handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &syn_v6, &[])
+            .expect("v6 SYN-ACK");
+        let syn_ack_v6 = crate::tcp::parse_tcp_header(&syn_ack_v6_raw).expect("parse v6 SYN-ACK");
+        let ack_v6 = TcpHeader {
+            src_port: 49_601,
+            dst_port: 19_601,
+            seq_num: 3001,
+            ack_num: syn_ack_v6.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &ack_v6, &[]);
+        let v6_child = v6_listener.pop_accept_ready().expect("accepted v6 child");
+        assert!(v6_child.keepalive());
+        assert_eq!(v6_child.tcp_keepidle(), 90);
+        assert_eq!(v6_child.tcp_keepintvl(), 15);
+        assert_eq!(v6_child.tcp_keepcnt(), 4);
+        {
+            let guard = v6_child.tcp.lock();
+            let ctl = &guard.as_ref().expect("v6 child tcb").control;
+            assert!(ctl.keepalive_enabled);
+            assert_eq!(ctl.keepalive_idle_ms, 90_000);
+            assert_eq!(ctl.keepalive_interval_ms, 15_000);
+            assert_eq!(ctl.keepalive_probes_max, 4);
+        }
+
+        table.close(v4_child.id);
+        table.close(cookie_child.id);
+        table.close(v4_listener.id);
+        table.close(v6_child.id);
+        table.close(v6_listener.id);
     }
 }

@@ -2525,8 +2525,12 @@ impl Inode for SysFsInode {
         Err(FsError::ReadOnly)
     }
 
-    fn append_write(&self, _data: &[u8]) -> Result<(usize, u64), FsError> {
-        Err(FsError::ReadOnly)
+    fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
+        if !self.is_writable_attr() {
+            return Err(FsError::ReadOnly);
+        }
+        let written = self.write_at(0, data)?;
+        Ok((written, written as u64))
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
@@ -3272,8 +3276,9 @@ impl Inode for SysFsInode {
                 return Err(FsError::PermDenied);
             }
         }
+        let seekable = !self.is_dir_kind() && !self.is_symlink_kind();
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, false))
+        Ok(prepared.finalize(inode, flags, seekable))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -3525,5 +3530,82 @@ mod tests {
 
         assert_eq!(collapsed.write_at(0, b"1\n"), Err(FsError::ReadOnly));
         assert!(!read_to_string(&collapsed).is_empty());
+    }
+
+    #[test]
+    fn sysfs_open_regular_files_advance_offset_to_eof() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+        let root = fs.root_inode();
+        let kernel_dir = fs.lookup(&root, "kernel").expect("kernel dir");
+        let ostype = fs.lookup(&kernel_dir, "ostype").expect("ostype");
+
+        // Regular sysfs attribute files must be seekable so sequential read()
+        // advances the file offset and terminates at EOF instead of looping forever.
+        let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepare fh")
+            .bind_filesystem(fs_dyn.clone());
+        let fd = ostype
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepared)
+            .expect("open ostype");
+        let fh = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("vfs FileHandle");
+        let mut buf = [0u8; 32];
+        let first = fh.read(&mut buf).expect("first read");
+        assert_eq!(&buf[..first], b"Linux\n");
+        let second = fh.read(&mut buf).expect("second read must hit EOF");
+        assert_eq!(second, 0);
+
+        // Seeking back to 0 must allow re-reading the live sysfs attribute.
+        assert_eq!(fh.seek(0, crate::types::SeekWhence::Set), Ok(0));
+        let reread = fh.read(&mut buf).expect("reread after seek");
+        assert_eq!(&buf[..reread], b"Linux\n");
+        assert_eq!(fh.read(&mut buf), Ok(0));
+
+        // Directories remain non-seekable (SEEK_END rejected with Invalid).
+        let dir_prepared = PreparedFileHandle::try_new()
+            .expect("prepare dir fh")
+            .bind_filesystem(fs_dyn.clone());
+        let dir_fd = kernel_dir
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), dir_prepared)
+            .expect("open kernel dir");
+        let dir_fh = dir_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("dir FileHandle");
+        assert_eq!(
+            dir_fh.seek(0, crate::types::SeekWhence::End),
+            Err(FsError::Invalid)
+        );
+
+        // Writable sysfs controls keep working with O_APPEND while read-only attrs fail.
+        assert_eq!(ostype.append_write(b"nope"), Err(FsError::ReadOnly));
+        let mm_dir = fs.lookup(&kernel_dir, "mm").expect("mm");
+        let thp_dir = fs.lookup(&mm_dir, "transparent_hugepage").expect("thp");
+        let enabled = fs.lookup(&thp_dir, "enabled").expect("enabled");
+        let app_prepared = PreparedFileHandle::try_new()
+            .expect("prepare app fh")
+            .bind_filesystem(fs_dyn);
+        let app_fd = enabled
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND),
+                app_prepared,
+            )
+            .expect("open enabled with O_APPEND");
+        let app_fh = app_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("append FileHandle");
+        assert_eq!(app_fh.write(b"always\n"), Ok(7));
+        assert_eq!(read_to_string(&enabled), "[always] madvise never\n");
+        assert_eq!(app_fh.write(b"madvise\n"), Ok(8));
+        assert_eq!(read_to_string(&enabled), "always [madvise] never\n");
     }
 }

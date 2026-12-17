@@ -7886,6 +7886,30 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
                         socket.set_tcp_cork(val != 0);
                         0
                     }),
+                    TCP_KEEPIDLE => read_i32_opt().and_then(|val| {
+                        if !(1..=32767).contains(&val) {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_keepidle(val as u32);
+                            Ok(0)
+                        }
+                    }),
+                    TCP_KEEPINTVL => read_i32_opt().and_then(|val| {
+                        if !(1..=32767).contains(&val) {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_keepintvl(val as u32);
+                            Ok(0)
+                        }
+                    }),
+                    TCP_KEEPCNT => read_i32_opt().and_then(|val| {
+                        if !(1..=127).contains(&val) {
+                            Err(SyscallError::EINVAL)
+                        } else {
+                            socket.set_tcp_keepcnt(val as u8);
+                            Ok(0)
+                        }
+                    }),
                     TCP_SYNCNT => read_i32_opt().and_then(|val| {
                         if !(1..=127).contains(&val) {
                             Err(SyscallError::EINVAL)
@@ -8161,6 +8185,39 @@ pub(super) fn sys_setsockopt(
             }
             let val = read_i32_opt()?;
             socket.set_tcp_cork(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_KEEPIDLE) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if !(1..=32767).contains(&val) {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_keepidle(val as u32);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_KEEPINTVL) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if !(1..=32767).contains(&val) {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_keepintvl(val as u32);
+            Ok(0)
+        }
+        (IPPROTO_TCP, TCP_KEEPCNT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            if !(1..=127).contains(&val) {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_tcp_keepcnt(val as u8);
             Ok(0)
         }
         (IPPROTO_TCP, TCP_SYNCNT) => {
@@ -8793,6 +8850,9 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
                     TCP_NODELAY => write_i32(i32::from(socket.nodelay())),
                     TCP_MAXSEG => write_i32(socket.tcp_maxseg() as i32),
                     TCP_CORK => write_i32(i32::from(socket.tcp_cork())),
+                    TCP_KEEPIDLE => write_i32(socket.tcp_keepidle() as i32),
+                    TCP_KEEPINTVL => write_i32(socket.tcp_keepintvl() as i32),
+                    TCP_KEEPCNT => write_i32(socket.tcp_keepcnt() as i32),
                     TCP_SYNCNT => write_i32(socket.tcp_syncnt() as i32),
                     TCP_LINGER2 => write_i32(socket.tcp_linger2()),
                     TCP_DEFER_ACCEPT => write_i32(socket.tcp_defer_accept() as i32),
@@ -8942,6 +9002,24 @@ pub(super) fn sys_getsockopt(
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(i32::from(socket.tcp_cork()))
+        }
+        (IPPROTO_TCP, TCP_KEEPIDLE) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_keepidle() as i32)
+        }
+        (IPPROTO_TCP, TCP_KEEPINTVL) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_keepintvl() as i32)
+        }
+        (IPPROTO_TCP, TCP_KEEPCNT) => {
+            if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(socket.tcp_keepcnt() as i32)
         }
         (IPPROTO_TCP, TCP_SYNCNT) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {

@@ -11,6 +11,7 @@
 
 use crate::traits::{FileHandle, FileSystem, Inode, PreparedFileHandle};
 use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -248,7 +249,7 @@ impl MountLinkTally {
 }
 const MAX_OWNERSHIP_BITMAP_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
 const MAX_OWNERSHIP_MAPPING_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
-const MAX_OWNERSHIP_INODE_TABLE_BYTES: usize = MAX_EXT2_GROUPS as usize * 1024;
+const MAX_OWNERSHIP_INODE_TABLE_BYTES: usize = MAX_EXT2_GROUPS as usize * 4096;
 const MAX_SPARSE_GAP_MAPPING_NODES: usize = 4096;
 // This is a retained-plan limit, not a logical-gap limit.  The
 // plan retains only compact u32 physical IDs; at most two partial-block ranges
@@ -5553,8 +5554,22 @@ struct JournalCommitIntent {
     batch_first_logical: u32,
 }
 
+const OWNERSHIP_CHUNK_BYTES: usize = 4096;
+const OWNERSHIP_CHUNK_BITS: u32 = (OWNERSHIP_CHUNK_BYTES * 8) as u32;
+/// Cap transient paged ownership bitmap memory at 16 MiB (4,096 x 4 KiB chunks,
+/// covering up to 512 GiB of 4 KiB blocks) so hostile multi-TiB sparse images
+/// fail closed instead of exhausting kernel heap.
+const MAX_OWNERSHIP_BITMAP_CHUNKS: usize = 4096;
+
 struct OwnershipWork {
-    owners: Vec<u32>,
+    /// Paged bitmap of claimed physical blocks (1 bit per physical block,
+    /// allocated lazily in 4 KiB chunks so mounting Ext3 images with >2 GiB
+    /// of used blocks never requires a >4 MiB contiguous buddy allocation).
+    owner_chunks: Vec<Option<Box<[u8; OWNERSHIP_CHUNK_BYTES]>>>,
+    allocated_chunks: usize,
+    owner_count: usize,
+    first_data_block: u32,
+    blocks_count: u32,
     mapping_bytes: usize,
     inode_count: u32,
     bitmap_bytes: usize,
@@ -5562,11 +5577,25 @@ struct OwnershipWork {
 }
 
 impl OwnershipWork {
-    fn try_new() -> Result<Self, FsError> {
-        let mut owners = Vec::new();
-        owners.try_reserve_exact(1024).map_err(|_| FsError::NoMem)?;
+    fn try_new(first_data_block: u32, blocks_count: u32) -> Result<Self, FsError> {
+        let chunk_count = usize::try_from(
+            (blocks_count as u64 + OWNERSHIP_CHUNK_BITS as u64 - 1) / OWNERSHIP_CHUNK_BITS as u64,
+        )
+        .map_err(|_| FsError::Invalid)?;
+        let mut owner_chunks = Vec::new();
+        owner_chunks
+            .try_reserve_exact(chunk_count)
+            .map_err(|_| FsError::NoMem)?;
+        for _ in 0..chunk_count {
+            // lint-fallible: PREALLOCATED(try_reserve_exact(chunk_count) immediately above)
+            owner_chunks.push(None);
+        }
         Ok(Self {
-            owners,
+            owner_chunks,
+            allocated_chunks: 0,
+            owner_count: 0,
+            first_data_block,
+            blocks_count,
             mapping_bytes: 0,
             inode_count: 0,
             bitmap_bytes: 0,
@@ -5575,14 +5604,60 @@ impl OwnershipWork {
     }
 
     fn push_owner(&mut self, physical: u32) -> Result<(), FsError> {
-        if self.owners.len() >= MAX_OWNERSHIP_REFERENCES {
+        if self.owner_count >= MAX_OWNERSHIP_REFERENCES {
             return Err(FsError::NotSupported);
         }
-        if self.owners.len() == self.owners.capacity() {
-            self.owners.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        if physical < self.first_data_block || physical >= self.blocks_count {
+            return Err(FsError::Invalid);
         }
-        self.owners.push(physical);
+        let chunk_idx = (physical / OWNERSHIP_CHUNK_BITS) as usize;
+        let bit_in_chunk = (physical % OWNERSHIP_CHUNK_BITS) as usize;
+        let byte_idx = bit_in_chunk / 8;
+        let mask = 1u8 << (bit_in_chunk % 8);
+        let slot = self
+            .owner_chunks
+            .get_mut(chunk_idx)
+            .ok_or(FsError::Invalid)?;
+        let chunk = match slot {
+            Some(existing) => existing.as_mut(),
+            None => {
+                if self.allocated_chunks >= MAX_OWNERSHIP_BITMAP_CHUNKS {
+                    return Err(FsError::NotSupported);
+                }
+                let mut page = Vec::new();
+                page.try_reserve_exact(OWNERSHIP_CHUNK_BYTES)
+                    .map_err(|_| FsError::NoMem)?;
+                // lint-fallible: PREALLOCATED(try_reserve_exact(OWNERSHIP_CHUNK_BYTES) immediately above)
+                page.resize(OWNERSHIP_CHUNK_BYTES, 0);
+                // lint-fallible: PREALLOCATED(len == capacity == OWNERSHIP_CHUNK_BYTES, zero-copy boxed slice conversion)
+                let boxed: Box<[u8; OWNERSHIP_CHUNK_BYTES]> = page
+                    .into_boxed_slice()
+                    .try_into()
+                    .map_err(|_| FsError::Invalid)?;
+                *slot = Some(boxed);
+                self.allocated_chunks += 1;
+                slot.as_deref_mut().unwrap()
+            }
+        };
+        if (chunk[byte_idx] & mask) != 0 {
+            return Err(FsError::Invalid);
+        }
+        chunk[byte_idx] |= mask;
+        self.owner_count += 1;
         Ok(())
+    }
+
+    #[inline]
+    fn is_owned(&self, physical: u32) -> bool {
+        if physical < self.first_data_block || physical >= self.blocks_count {
+            return false;
+        }
+        let chunk_idx = (physical / OWNERSHIP_CHUNK_BITS) as usize;
+        let bit_in_chunk = (physical % OWNERSHIP_CHUNK_BITS) as usize;
+        let Some(Some(chunk)) = self.owner_chunks.get(chunk_idx) else {
+            return false;
+        };
+        (chunk[bit_in_chunk / 8] & (1u8 << (bit_in_chunk % 8))) != 0
     }
 
     fn account_mapping_block(&mut self, block_size: usize) -> Result<(), FsError> {
@@ -10554,7 +10629,7 @@ impl Ext2Fs {
         )
         .map_err(|_| FsError::Invalid)?;
         let sparse_super = proposed.feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER != 0;
-        let mut work = OwnershipWork::try_new()?;
+        let mut work = OwnershipWork::try_new(proposed.first_data_block, self.blocks_count)?;
 
         for group in 0..groups {
             let desc = self.read_virtual_group_desc(
@@ -10798,18 +10873,6 @@ impl Ext2Fs {
             return Err(FsError::Invalid);
         }
 
-        work.owners.sort_unstable();
-        if work.owners.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(FsError::Invalid);
-        }
-        if work
-            .owners
-            .iter()
-            .any(|physical| *physical < proposed.first_data_block || *physical >= self.blocks_count)
-        {
-            return Err(FsError::Invalid);
-        }
-
         let mut owner_index = 0usize;
         let mut free_blocks_total = 0u64;
         for group in 0..groups {
@@ -10860,7 +10923,7 @@ impl Ext2Fs {
                     .ok_or(FsError::Invalid)?
                     & (1u8 << (bit % 8))
                     != 0;
-                let graph_owned = work.owners.get(owner_index).copied() == Some(physical);
+                let graph_owned = work.is_owned(physical);
                 if bitmap_owned != graph_owned {
                     return Err(FsError::Invalid);
                 }
@@ -10869,8 +10932,7 @@ impl Ext2Fs {
                 }
             }
         }
-        if owner_index != work.owners.len()
-            || free_blocks_total != proposed.free_blocks_count as u64
+        if owner_index != work.owner_count || free_blocks_total != proposed.free_blocks_count as u64
         {
             return Err(FsError::Invalid);
         }
@@ -26814,5 +26876,52 @@ mod ext2_fastpath_tests {
         let mut out = [0u8; BLK];
         assert_eq!(rec_child.read_at(0, &mut out), Ok(BLK));
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn ownership_work_paged_bitmap_handles_large_block_counts_and_rejects_duplicates() {
+        // Simulate an 8 GiB Ext3 volume (2,097,152 4 KiB blocks) with >524,288
+        // owned blocks (which previously exceeded the 4 MiB buddy allocation cap
+        // when stored in a flat Vec<u32>).
+        let blocks_count: u32 = 2_097_152;
+        let mut work = OwnershipWork::try_new(0, blocks_count).expect("create OwnershipWork");
+        let claimed: u32 = 600_000;
+        for b in 0..claimed {
+            work.push_owner(b).expect("claim block");
+        }
+        assert_eq!(work.owner_count, claimed as usize);
+        assert_eq!(
+            work.allocated_chunks,
+            (claimed as usize).div_ceil(OWNERSHIP_CHUNK_BITS as usize)
+        );
+        assert!(work.is_owned(0));
+        assert!(work.is_owned(claimed - 1));
+        assert!(!work.is_owned(claimed));
+        assert!(!work.is_owned(blocks_count));
+
+        // Duplicate block claim must be rejected immediately as Invalid.
+        assert_eq!(work.push_owner(12_345), Err(FsError::Invalid));
+        // Out-of-bounds block must be rejected as Invalid.
+        assert_eq!(work.push_owner(blocks_count), Err(FsError::Invalid));
+
+        // first_data_block > 0 rejects block 0.
+        let mut work1 = OwnershipWork::try_new(1, 1024).expect("create OwnershipWork(1)");
+        assert_eq!(work1.push_owner(0), Err(FsError::Invalid));
+        assert_eq!(work1.push_owner(1), Ok(()));
+        assert!(!work1.is_owned(0));
+        assert!(work1.is_owned(1));
+
+        // Hostile sparse volume exceeding MAX_OWNERSHIP_BITMAP_CHUNKS fails closed.
+        let huge_blocks = (MAX_OWNERSHIP_BITMAP_CHUNKS as u32 + 2) * OWNERSHIP_CHUNK_BITS;
+        let mut sparse = OwnershipWork::try_new(0, huge_blocks).expect("create sparse work");
+        for chunk in 0..MAX_OWNERSHIP_BITMAP_CHUNKS {
+            let block = (chunk as u32) * OWNERSHIP_CHUNK_BITS;
+            sparse.push_owner(block).expect("within chunk budget");
+        }
+        let over_budget_block = (MAX_OWNERSHIP_BITMAP_CHUNKS as u32) * OWNERSHIP_CHUNK_BITS;
+        assert_eq!(
+            sparse.push_owner(over_budget_block),
+            Err(FsError::NotSupported)
+        );
     }
 }

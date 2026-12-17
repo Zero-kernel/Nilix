@@ -151,13 +151,13 @@ const _: () = assert!(CT_HEAP_BUDGET_BYTES == mm::CONNTRACK_HARD_BYTES);
 /// TCP timeout values (milliseconds)
 pub const CT_TCP_TIMEOUT_SYN_SENT_MS: u64 = 60_000;
 pub const CT_TCP_TIMEOUT_SYN_RECV_MS: u64 = 60_000;
-// Increased from 300_000 (5 min) to 7_200_000 (2 hours).
-// 5 minutes silently dropped SSH, DB, and long-poll connections.
-// 2 hours balances memory usage against real-world idle connection lifetimes.
-pub const CT_TCP_TIMEOUT_ESTABLISHED_MS: u64 = 7_200_000; // 2 hours
-                                                          // Aligned with socket-layer FIN_WAIT_2 timeout (60s).
-                                                          // Previously 120s, causing conntrack to persist 60s after socket layer
-                                                          // killed the connection, classifying stale packets as Established.
+// Aligned with Linux `nf_conntrack_tcp_timeout_established` (5 days = 432_000s)
+// so valid long-idle TCP keepalive configurations (up to TCP_KEEPIDLE = 32_767s)
+// do not expire in conntrack before the first keepalive probe is emitted.
+pub const CT_TCP_TIMEOUT_ESTABLISHED_MS: u64 = 432_000_000; // 5 days
+                                                            // Aligned with socket-layer FIN_WAIT_2 timeout (60s).
+                                                            // Previously 120s, causing conntrack to persist 60s after socket layer
+                                                            // killed the connection, classifying stale packets as Established.
 pub const CT_TCP_TIMEOUT_FIN_WAIT_MS: u64 = 60_000; // 1 minute
 pub const CT_TCP_TIMEOUT_CLOSE_WAIT_MS: u64 = 60_000;
 pub const CT_TCP_TIMEOUT_LAST_ACK_MS: u64 = 30_000;
