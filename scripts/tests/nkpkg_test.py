@@ -640,6 +640,30 @@ class RollingImageBuilderTests(unittest.TestCase):
                 (rootfs_legacy / "etc/nilix/kernel.toml").read_text(encoding="utf-8"),
             )
 
+            # Optional release_pubkey must be validated and installed into etc/nilix/keys/release.pub.
+            rel_pub = td_p / "release.pub"
+            rel_pub.write_text(
+                "# Release key\nnilix-ed25519-pub-v1:" + ("ab" * 32) + "\n",
+                encoding="utf-8",
+            )
+            build_release_images.seed_rolling_kernel_policy(
+                rootfs_legacy,
+                esp_mb=256,
+                release_pubkey=rel_pub,
+            )
+            self.assertEqual(
+                (rootfs_legacy / "etc/nilix/keys/release.pub").read_text(encoding="utf-8"),
+                rel_pub.read_text(encoding="utf-8"),
+            )
+            bad_pub = td_p / "bad.pub"
+            bad_pub.write_text("not-a-valid-key\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_release_images.seed_rolling_kernel_policy(
+                    rootfs_legacy,
+                    esp_mb=256,
+                    release_pubkey=bad_pub,
+                )
+
             # Verify FAT32 ESP layout when mtools is available.
             if shutil.which("mformat") and shutil.which("mdir"):
                 efi = td_p / "BOOTX64.EFI"

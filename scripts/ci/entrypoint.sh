@@ -283,8 +283,9 @@ PY
         ;;
     extended-distro)
         gate build -- make build
+        gate nilixctl-build -- cargo build --release --manifest-path userspace/system/Cargo.toml --target x86_64-unknown-linux-gnu --bin nilixctl
         check_guest boot-rollback -- python3 scripts/gates/boot/boot_rollback_gate.py --timeout 60
-        check_guest kernel-rolling -- python3 scripts/gates/boot/kernel_rolling_gate.py --timeout 120
+        check_guest kernel-rolling -- python3 scripts/gates/boot/kernel_rolling_gate.py --timeout 120 --nilixctl userspace/system/target/x86_64-unknown-linux-gnu/release/nilixctl
         ;;
     conformance)
         check conformance-libc-test -- make conformance-libc-test

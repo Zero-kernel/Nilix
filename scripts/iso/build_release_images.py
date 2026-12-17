@@ -306,21 +306,35 @@ def build_installed_esp_image(
     os.utime(esp_img, (build_epoch, build_epoch))
 
 
+def _validate_ed25519_pubkey_file(pubkey_path: Path) -> None:
+    if not pubkey_path.is_file():
+        raise FileNotFoundError(f"missing Ed25519 public key: {pubkey_path}")
+    for raw_line in pubkey_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if re.fullmatch(r"nilix-ed25519-pub-v1:[0-9a-fA-F]{64}", line):
+            return
+    raise ValueError(f"invalid Ed25519 public key format in {pubkey_path}")
+
+
 def seed_rolling_kernel_policy(
     installed_rootfs: Path,
     *,
     esp_mb: int | None = None,
     channel: str = DEFAULT_KERNEL_CHANNEL,
     userspace_channel: str = DEFAULT_USERSPACE_CHANNEL,
+    release_pubkey: Path | None = None,
 ) -> None:
-    """Seed `/etc/nilix/kernel.toml` and `dev.pub`.
+    """Seed `/etc/nilix/kernel.toml`, `dev.pub`, and optional `release.pub`.
 
     When `esp_mb` is `None` (portable installer rootfs tarballs), `keep_generations`
     is intentionally omitted so `nilixctl` derives retention dynamically from the
     installed ESP partition capacity (48 MiB -> 2, 128 MiB -> 3, 256 MiB -> 5).
     """
-    if not DEV_PUBKEY_PATH.is_file():
-        raise FileNotFoundError(f"missing development public key: {DEV_PUBKEY_PATH}")
+    _validate_ed25519_pubkey_file(DEV_PUBKEY_PATH)
+    if release_pubkey is not None:
+        _validate_ed25519_pubkey_file(release_pubkey)
 
     keys_dir = installed_rootfs / "etc/nilix/keys"
     for d in (installed_rootfs / "etc/nilix", keys_dir):
@@ -330,6 +344,11 @@ def seed_rolling_kernel_policy(
     dev_pub_dst = keys_dir / "dev.pub"
     shutil.copyfile(DEV_PUBKEY_PATH, dev_pub_dst)
     os.chmod(dev_pub_dst, 0o644)
+
+    if release_pubkey is not None:
+        rel_pub_dst = keys_dir / "release.pub"
+        shutil.copyfile(release_pubkey, rel_pub_dst)
+        os.chmod(rel_pub_dst, 0o644)
 
     keep_line = (
         f"keep_generations = {keep_generations_for_esp_mb(esp_mb)}\n"

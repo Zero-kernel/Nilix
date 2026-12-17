@@ -142,9 +142,23 @@ jobs:
       - name: Build GNU/glibc 2.41 rootfs payloads (Base, Wayland, GNOME, KDE)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          NILIX_KERNEL_SIGNING_KEY: ${{ secrets.NILIX_KERNEL_SIGNING_KEY }}
         run: |
-          rm -rf build/release-payloads
-          mkdir -p build/release-payloads
+          rm -rf build/release-payloads build/release-keys
+          mkdir -p build/release-payloads build/release-keys
+          pubkey_args=()
+          if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
+            key_tmp="$(mktemp --tmpdir nilix-rel-key-XXXXXX.pem)"
+            trap 'rm -f -- "$key_tmp"' EXIT
+            printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "$key_tmp"
+            chmod 0600 "$key_tmp"
+            python3 scripts/distro/nkpkg.py pubkey \
+              --key "$key_tmp" \
+              --name release \
+              --out build/release-keys/release.pub
+            rm -f -- "$key_tmp"
+            pubkey_args=(--release-pubkey build/release-keys/release.pub)
+          fi
           for edition in base wayland gnome kde; do
             ed_dir="build/release-payloads/${edition}"
             python3 scripts/iso/build_glibc_image.py \
@@ -154,7 +168,8 @@ jobs:
               --kernel-elf esp/kernel.elf \
               --userspace-dir target/userspace-dist \
               --out-dir "$ed_dir" \
-              --rootfs-only
+              --rootfs-only \
+              "${pubkey_args[@]}"
           done
           ls -lh build/release-payloads/*/*-rootfs.tar.gz
 
@@ -162,9 +177,11 @@ jobs:
         id: build_isos
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
           VOLUME_PREFIX: ${{ steps.meta.outputs.volume_prefix }}
           ISO_NAME: ${{ steps.meta.outputs.iso_name }}
           GIT_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           NILIX_KERNEL_SIGNING_KEY: ${{ secrets.NILIX_KERNEL_SIGNING_KEY }}
         run: |
@@ -302,27 +319,59 @@ jobs:
           nkpkg_sign_tmp="$(mktemp -d --tmpdir nilix-nkpkg-sign-XXXXXX)"
           trap 'rm -rf -- "$nkpkg_sign_tmp"' EXIT
           if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
-            printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "${nkpkg_sign_tmp}/release.key"
-            chmod 0600 "${nkpkg_sign_tmp}/release.key"
-            python3 scripts/distro/nkpkg.py pubkey \
-              --key "${nkpkg_sign_tmp}/release.key" \
-              --name release \
-              --out "${nkpkg_sign_tmp}/release.pub"
-            python3 scripts/distro/nkpkg.py index \
-              --channel rolling \
-              --sequence "${GITHUB_RUN_NUMBER}" \
-              --package "${nkpkg_path}" \
-              --key "${nkpkg_sign_tmp}/release.key" \
-              --url "${nkpkg_name}" \
-              --out-dir "${nkpkg_sign_tmp}/channel"
-            python3 scripts/distro/nkpkg.py verify \
-              --index "${nkpkg_sign_tmp}/channel/index.json" \
-              --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
-              --pubkey "${nkpkg_sign_tmp}/release.pub" \
-              --package "${nkpkg_path}" \
-              --channel rolling
-            cp "${nkpkg_sign_tmp}/channel/index.json" dist/channel-rolling-index.json
-            cp "${nkpkg_sign_tmp}/channel/index.json.sig" dist/channel-rolling-index.json.sig
+            # Verify the release public key installed into the rootfs payload matches the signing key.
+            installed_pub="${nkpkg_sign_tmp}/installed-release.pub"
+            tar -xzOf "build/release-payloads/base/nilix-${RELEASE_VERSION}-glibc-base-x86_64-rootfs.tar.gz" \
+              "./etc/nilix/keys/release.pub" > "$installed_pub" 2>/dev/null \
+              || tar -xzOf "build/release-payloads/base/nilix-${RELEASE_VERSION}-glibc-base-x86_64-rootfs.tar.gz" \
+                "etc/nilix/keys/release.pub" > "$installed_pub"
+            cmp -s build/release-keys/release.pub "$installed_pub"
+
+            # On retry of an existing release for this tag + package digest, reuse the
+            # already-published verified channel index & signature so release asset digests
+            # stay identical and partial-upload retries never abort.
+            reused_existing=0
+            if gh release download "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "channel-rolling-index.json" \
+              --pattern "channel-rolling-index.json.sig" \
+              --dir "${nkpkg_sign_tmp}/existing" 2>/dev/null; then
+              if [[ -f "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" && -f "${nkpkg_sign_tmp}/existing/channel-rolling-index.json.sig" ]]; then
+                if python3 scripts/distro/nkpkg.py verify \
+                  --index "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" \
+                  --sig "${nkpkg_sign_tmp}/existing/channel-rolling-index.json.sig" \
+                  --pubkey "$installed_pub" \
+                  --package "${nkpkg_path}" \
+                  --channel rolling \
+                  --ignore-expiry; then
+                  cp "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" dist/channel-rolling-index.json
+                  cp "${nkpkg_sign_tmp}/existing/channel-rolling-index.json.sig" dist/channel-rolling-index.json.sig
+                  reused_existing=1
+                  echo "Reused existing verified signed channel-rolling-index.json for ${TAG_NAME}."
+                fi
+              fi
+            fi
+
+            if [[ "$reused_existing" -eq 0 ]]; then
+              printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "${nkpkg_sign_tmp}/release.key"
+              chmod 0600 "${nkpkg_sign_tmp}/release.key"
+              commit_seq="$(git show -s --format=%ct "${GIT_COMMIT}")"
+              python3 scripts/distro/nkpkg.py index \
+                --channel rolling \
+                --sequence "${commit_seq}" \
+                --package "${nkpkg_path}" \
+                --key "${nkpkg_sign_tmp}/release.key" \
+                --url "${nkpkg_name}" \
+                --out-dir "${nkpkg_sign_tmp}/channel"
+              python3 scripts/distro/nkpkg.py verify \
+                --index "${nkpkg_sign_tmp}/channel/index.json" \
+                --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
+                --pubkey "$installed_pub" \
+                --package "${nkpkg_path}" \
+                --channel rolling
+              cp "${nkpkg_sign_tmp}/channel/index.json" dist/channel-rolling-index.json
+              cp "${nkpkg_sign_tmp}/channel/index.json.sig" dist/channel-rolling-index.json.sig
+            fi
           else
             python3 scripts/distro/nkpkg.py keygen --out-dir "${nkpkg_sign_tmp}" --name ci-ephemeral
             python3 scripts/distro/nkpkg.py index \
@@ -456,7 +505,7 @@ jobs:
           PY
 
           (cd dist && sha256sum -c SHA256SUMS.txt)
-          rm -rf build/release-payloads build/iso-stage build/.cache
+          rm -rf build/release-payloads build/release-keys build/iso-stage build/.cache
 
           sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
           iso_bytes="$(stat -c%s "dist/${ISO_NAME}")"
@@ -538,8 +587,11 @@ jobs:
 
       - name: Verify Bootloader Rollback & Rolling Kernel QEMU/OVMF gates (P0 + P1)
         run: |
+          cargo build --release --manifest-path userspace/system/Cargo.toml --target x86_64-unknown-linux-gnu --bin nilixctl
           python3 scripts/gates/boot/boot_rollback_gate.py --timeout 60
-          python3 scripts/gates/boot/kernel_rolling_gate.py --timeout 120
+          python3 scripts/gates/boot/kernel_rolling_gate.py \
+            --timeout 120 \
+            --nilixctl userspace/system/target/x86_64-unknown-linux-gnu/release/nilixctl
 
       - name: Upload ISO release artifacts
         uses: actions/upload-artifact@v7
