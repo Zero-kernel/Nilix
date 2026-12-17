@@ -26,8 +26,10 @@ for _p in (
 import build_desktop_image  # noqa: E402
 import build_glibc_image  # noqa: E402
 import build_live_iso  # noqa: E402
+import build_release_images  # noqa: E402
 import fetch_alpine_sysroot  # noqa: E402
 import registry as distro_registry  # noqa: E402
+import uuid  # noqa: E402
 
 
 class DistroRegistryRealRepoTests(unittest.TestCase):
@@ -58,6 +60,7 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
         for pname, prof in resolved.items():
             self.assertIn("core.base", prof.resolved_blocks, pname)
             self.assertIn("core.nilix-suite", prof.resolved_blocks, pname)
+            self.assertEqual(prof.enabled_services, ("network", "firewall"), pname)
             self.assertGreaterEqual(prof.esp_size_mb, 256, pname)
             self.assertGreater(len(prof.packages), 0, pname)
 
@@ -113,6 +116,87 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
         )
         self.assertEqual(pkgs["ca-certificates"]["Architecture"], "all")
         self.assertEqual(pkgs["ca-certificates"]["Size"], "159232")
+
+    def test_install_managed_files_boot_cfg_cmdline_and_kernel_policy(self) -> None:
+        prof_wl = self.reg.resolve_preset("glibc-wayland")
+        with tempfile.TemporaryDirectory(prefix="nilix-managed-files-") as td:
+            rootfs = Path(td) / "rootfs"
+            rootfs.mkdir()
+            distro_registry.install_managed_files(rootfs, prof_wl)
+            ff = rootfs / "usr/bin/firefox-nilix"
+            self.assertTrue(ff.is_file())
+            self.assertEqual(ff.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(ff.read_text(encoding="utf-8"), build_glibc_image.FIREFOX_NILIX_WRAPPER)
+
+            # Seed kernel policy honoring custom confirm_mode/boot_tries/auto_rollback.
+            build_release_images.seed_rolling_kernel_policy(
+                rootfs,
+                esp_mb=256,
+                channel="stable",
+                userspace_channel="bleeding",
+                auto_rollback=False,
+                boot_tries=2,
+                confirm_mode="manual",
+            )
+            ktoml = (rootfs / "etc/nilix/kernel.toml").read_text(encoding="utf-8")
+            self.assertIn('channel = "stable"', ktoml)
+            self.assertIn('userspace_channel = "bleeding"', ktoml)
+            self.assertIn("auto_rollback = false", ktoml)
+            self.assertIn("boot_tries = 2", ktoml)
+            self.assertIn('confirm_mode = "manual"', ktoml)
+
+        # Boot menus must derive default entry tokens from `profile.cmdline_append`.
+        root_uuid = uuid.UUID("11111111-2222-3333-4444-555555555555")
+        headless_wl = distro_registry.ResolvedProfile(
+            **{**prof_wl.__dict__, "cmdline_append": ()}
+        )
+        cfg_glibc = build_glibc_image.build_glibc_nilix_cfg(
+            "wayland", "1.5.0", root_uuid, kernel_sha256="a" * 64, profile=headless_wl
+        )
+        self.assertNotIn("nilix.gui=1", cfg_glibc)
+        self.assertIn("nilix.mode=recovery", cfg_glibc)
+
+        prof_musl_wl = self.reg.resolve_preset("musl-wayland")
+        headless_musl = distro_registry.ResolvedProfile(
+            **{**prof_musl_wl.__dict__, "cmdline_append": ()}
+        )
+        cfg_musl = build_desktop_image.build_edition_nilix_cfg(
+            "wayland", "1.5.0", root_uuid, kernel_sha256="a" * 64, profile=headless_musl
+        )
+        self.assertNotIn("nilix.gui=1", cfg_musl)
+        self.assertIn("nilix.mode=recovery", cfg_musl)
+
+        # `resolve_packages` honors per-profile exclusions; `build_glibc_edition` rejects mismatched suite.
+        fake_pkgs = {
+            "bash": {"Package": "bash", "Version": "5.2", "Depends": "nano", "Pre-Depends": "", "Provides": ""},
+            "nano": {"Package": "nano", "Version": "7.2", "Depends": "", "Pre-Depends": "", "Provides": ""},
+        }
+        resolved = build_glibc_image.resolve_packages(
+            ["bash", "nano"], fake_pkgs, {}, skip_packages=frozenset({"nano"})
+        )
+        self.assertEqual([p["Package"] for p in resolved], ["bash"])
+
+        with tempfile.TemporaryDirectory(prefix="nilix-bad-suite-") as td:
+            td_p = Path(td)
+            efi = td_p / "BOOTX64.EFI"
+            kern = td_p / "kernel.elf"
+            efi.write_bytes(b"EFI")
+            kern.write_bytes(b"ELF")
+            with self.assertRaisesRegex(ValueError, "unsupported suite/arch override"):
+                build_glibc_image.build_glibc_edition(
+                    edition="base",
+                    version="1.5.0",
+                    out_dir=td_p / "out",
+                    efi_bin=efi,
+                    kernel_elf=kern,
+                    userspace_dir=None,
+                    build_epoch=1765843200,
+                    mirror=build_glibc_image.DEFAULT_MIRROR,
+                    suite="bookworm",
+                    arch="amd64",
+                    cache_dir=td_p / "cache",
+                    rootfs_only=True,
+                )
 
     def test_glibc_builder_uses_registry_truth(self) -> None:
         for ed in build_glibc_image.VALID_EDITIONS:

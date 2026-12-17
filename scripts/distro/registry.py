@@ -1044,6 +1044,7 @@ def build_lockfile(
     resolved_packages: list[dict[str, Any]] | None = None,
     keep_generations: int | None = None,
     source_config_bytes: bytes | None = None,
+    snapshot: str | None = None,
 ) -> dict[str, Any]:
     """Generate deterministic `system.lock.json` matching RFC §4.5."""
     if not PROFILE_ID_RE.fullmatch(profile_id):
@@ -1119,13 +1120,28 @@ def build_lockfile(
         "userspace": {
             "substrate": profile.substrate.id,
             "channel": profile.userspace_channel,
-            "snapshot": profile.substrate.verified_snapshot,
+            "snapshot": snapshot if snapshot is not None else profile.substrate.verified_snapshot,
             "resolved_blocks": list(profile.resolved_blocks),
             "packages": packages_list,
             "managed_files": managed_files_list,
             "enabled_services": list(profile.enabled_services),
         },
     }
+
+
+def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
+    """Install every declared overlay file in `profile.managed_files` with its declared mode."""
+    root_resolved = rootfs.resolve()
+    for mf in profile.managed_files:
+        rel = mf.target.lstrip("/")
+        dst = rootfs / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # Ensure parent path remains confined inside `rootfs` (no symlink traversal escape).
+        dst.parent.resolve().relative_to(root_resolved)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        dst.write_bytes(mf.source_abs.read_bytes())
+        os.chmod(dst, int(mf.mode, 8))
 
 
 def seed_declarative_profile(
@@ -1138,6 +1154,7 @@ def seed_declarative_profile(
     resolved_packages: list[dict[str, Any]] | None = None,
     keep_generations: int | None = None,
     profile_id: str = "p0001",
+    snapshot: str | None = None,
 ) -> dict[str, Any]:
     """Write `/etc/nilix/system.toml` and `/var/lib/nilix/profiles/p0001/system.lock.json` into `rootfs`."""
     if not PROFILE_ID_RE.fullmatch(profile_id):
@@ -1150,6 +1167,7 @@ def seed_declarative_profile(
         kernel_sha256=kernel_sha256,
         resolved_packages=resolved_packages,
         keep_generations=keep_generations,
+        snapshot=snapshot,
     )
     etc_nilix = rootfs / "etc/nilix"
     etc_nilix.mkdir(parents=True, exist_ok=True)

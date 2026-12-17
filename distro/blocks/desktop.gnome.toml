@@ -48,9 +48,6 @@ install = [
     "gnome-shell-extension-dashtodock",
 ]
 
-[services]
-enable = ["dbus", "seatd", "nilix-logind-shim", "nilix-session-gnome"]
-
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

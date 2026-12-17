@@ -78,9 +78,6 @@ mode = "0644"
 strategy = "if-unmodified"
 substrates = ["musl-alpine-3.22"]
 
-[services]
-enable = ["seatd", "nilix-session-wayland"]
-
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

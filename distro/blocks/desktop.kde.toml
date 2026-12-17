@@ -44,9 +44,6 @@ install = [
     "xwayland",
 ]
 
-[services]
-enable = ["dbus", "seatd", "nilix-logind-shim", "nilix-session-kde"]
-
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

@@ -53,14 +53,15 @@ ROOT_SIZE_MB: dict[str, int] = {ed: _MUSL_PRESETS[ed].root_size_mb for ed in VAL
 # libraries match `/lib/apk/db/installed` and its declared `so:` provides.
 TRIM_GLOBS: tuple[str, ...] = _MUSL_SUBSTRATE.trim_globs
 
-_MUSL_OVERLAY_MAP = {
-    mf.target: mf.source_abs
-    for blk in DISTRO_REGISTRY.blocks.values()
-    for mf in blk.files
-    if not mf.substrates or _MUSL_SUBSTRATE.id in mf.substrates
-}
-XORG_CONF = _MUSL_OVERLAY_MAP["/etc/X11/xorg.conf"].read_text(encoding="utf-8")
-WESTON_INI = _MUSL_OVERLAY_MAP["/etc/xdg/weston/weston.ini"].read_text(encoding="utf-8")
+def _preset_overlay_text(edition: str, target: str) -> str:
+    for mf in _MUSL_PRESETS[edition].managed_files:
+        if mf.target == target:
+            return mf.source_abs.read_text(encoding="utf-8")
+    raise KeyError(f"missing overlay {target!r} in musl-{edition} preset")
+
+
+XORG_CONF = _preset_overlay_text("x11", "/etc/X11/xorg.conf")
+WESTON_INI = _preset_overlay_text("wayland", "/etc/xdg/weston/weston.ini")
 
 XRESOURCES = """XTerm*faceName: DejaVu Sans Mono
 XTerm*faceSize: 11
@@ -620,8 +621,11 @@ def build_edition_nilix_cfg(
     timeout_secs: int = 3,
     *,
     kernel_sha256: str | None = None,
+    profile: distro_registry.ResolvedProfile | None = None,
 ) -> str:
+    active_profile = profile if profile is not None else _MUSL_PRESETS[edition]
     sha_line = f"    kernel_sha256 {kernel_sha256.lower()}\n" if kernel_sha256 else ""
+    extra_tokens = f" {' '.join(active_profile.cmdline_append)}" if active_profile.cmdline_append else ""
     if edition in ("x11", "wayland"):
         label = "X11 (Xorg 21 + Openbox + Tint2)" if edition == "x11" else "Wayland (Weston 14 + seatd)"
         return (
@@ -635,7 +639,7 @@ def build_edition_nilix_cfg(
             "    role known-good\n"
             "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
             f"{sha_line}"
-            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1 nilix.gen=g0001\n\n"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init{extra_tokens} nilix.gen=g0001\n\n"
             f"entry Nilix OS {version} Console Shell (BusyBox + apk)\n"
             "    id g0001-cli\n"
             "    role console\n"
@@ -660,7 +664,7 @@ def build_edition_nilix_cfg(
         "    role known-good\n"
         "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
         f"{sha_line}"
-        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n\n"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init{extra_tokens} nilix.gen=g0001\n\n"
         f"entry Nilix OS {version} Recovery Shell\n"
         "    id recovery\n"
         "    role recovery\n"
@@ -690,7 +694,11 @@ APK_CONTROL_SCRIPTS = (
 
 
 def initialize_apk_database(
-    rootfs: Path, edition: str, build_epoch: int, extra_pkgs: tuple[str, ...] = ()
+    rootfs: Path,
+    edition: str,
+    build_epoch: int,
+    extra_pkgs: tuple[str, ...] = (),
+    profile: distro_registry.ResolvedProfile | None = None,
 ) -> list[dict[str, str]]:
     """Initialize `/etc/apk` and `/lib/apk/db/{installed,triggers,scripts.tar}` for staged Alpine packages."""
     cache_dir = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
@@ -698,8 +706,13 @@ def initialize_apk_database(
     branch = _MUSL_SUBSTRATE.suite
     arch = _MUSL_SUBSTRATE.arch
 
+    active_profile = (
+        profile
+        if profile is not None
+        else _MUSL_PRESETS[edition].with_extra_install((*APK_EXTRA_PKGS, *extra_pkgs))
+    )
     pkgs, provides = fetch_alpine_sysroot.load_apk_indexes(mirror, branch, arch, cache_dir)
-    roots = list(_MUSL_PRESETS[edition].packages) + list(APK_EXTRA_PKGS) + list(extra_pkgs)
+    roots = list(active_profile.packages)
     resolved = fetch_alpine_sysroot.resolve_packages(roots, pkgs, provides)
 
     (rootfs / "etc/apk/protected_paths.d").mkdir(parents=True, exist_ok=True)
@@ -883,7 +896,7 @@ def build_edition_images(
         fetch_extra_pkgs = list(
             dict.fromkeys(
                 pkg
-                for pkg in (*preset_profile.packages, *APK_EXTRA_PKGS, *extra_pkgs)
+                for pkg in preset_profile.packages
                 if pkg not in base_bootstrap_pkgs
             )
         )
@@ -907,6 +920,7 @@ def build_edition_images(
         configure_edition_rootfs(
             rootfs, edition, ver, dist_dir, staged_efi, staged_kernel, esp_uuid, root_uuid
         )
+        distro_registry.install_managed_files(rootfs, preset_profile)
         edition_base_cmdline = " ".join(
             ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
         )
@@ -918,8 +932,15 @@ def build_edition_images(
             base_cmdline=edition_base_cmdline,
             build_epoch=build_epoch,
             esp_mb=build_release_images.INSTALLED_ESP_MB,
+            channel=preset_profile.kernel_channel,
+            userspace_channel=preset_profile.userspace_channel,
+            auto_rollback=preset_profile.auto_rollback,
+            boot_tries=preset_profile.boot_tries,
+            confirm_mode=preset_profile.confirm_mode,
         )
-        resolved_apk = initialize_apk_database(rootfs, edition, build_epoch, extra_pkgs=extra_pkgs)
+        resolved_apk = initialize_apk_database(
+            rootfs, edition, build_epoch, extra_pkgs=extra_pkgs, profile=preset_profile
+        )
         lock_pkgs = [
             {
                 "name": meta["P"],
@@ -951,7 +972,11 @@ def build_edition_images(
         cfg_file = td_p / "nilix.cfg"
         cfg_file.write_text(
             build_edition_nilix_cfg(
-                edition, ver, root_uuid, kernel_sha256=staged_kernel_sha256
+                edition,
+                ver,
+                root_uuid,
+                kernel_sha256=staged_kernel_sha256,
+                profile=preset_profile,
             ),
             encoding="utf-8",
         )

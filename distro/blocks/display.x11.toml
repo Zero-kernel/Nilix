@@ -77,9 +77,6 @@ target = "/etc/X11/xorg.conf"
 mode = "0644"
 strategy = "if-unmodified"
 
-[services]
-enable = ["nilix-session-x11"]
-
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

@@ -75,16 +75,17 @@ DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
     + RESCUE_CLI_PACKAGES
 )
 
-_OVERLAY_MAP = {
-    mf.target: mf.source_abs
-    for blk in DISTRO_REGISTRY.blocks.values()
-    for mf in blk.files
-    if not mf.substrates or _GLIBC_SUBSTRATE.id in mf.substrates
-}
-POLISHED_WESTON_INI = _OVERLAY_MAP["/etc/xdg/weston/weston.ini"].read_text(encoding="utf-8")
-GTK3_DARK_SETTINGS_INI = _OVERLAY_MAP["/etc/gtk-3.0/settings.ini"].read_text(encoding="utf-8")
-FIREFOX_NILIX_PREFS_JS = _OVERLAY_MAP["/etc/firefox-esr/nilix.js"].read_text(encoding="utf-8")
-FIREFOX_NILIX_WRAPPER = _OVERLAY_MAP["/usr/bin/firefox-nilix"].read_text(encoding="utf-8")
+def _preset_overlay_text(edition: str, target: str) -> str:
+    for mf in _GLIBC_PRESETS[edition].managed_files:
+        if mf.target == target:
+            return mf.source_abs.read_text(encoding="utf-8")
+    raise KeyError(f"missing overlay {target!r} in glibc-{edition} preset")
+
+
+POLISHED_WESTON_INI = _preset_overlay_text("wayland", "/etc/xdg/weston/weston.ini")
+GTK3_DARK_SETTINGS_INI = _preset_overlay_text("wayland", "/etc/gtk-3.0/settings.ini")
+FIREFOX_NILIX_PREFS_JS = _preset_overlay_text("wayland", "/etc/firefox-esr/nilix.js")
+FIREFOX_NILIX_WRAPPER = _preset_overlay_text("wayland", "/usr/bin/firefox-nilix")
 
 # Top-level Debian usrmerge directories.
 USRMERGE_DIRS = ("bin", "sbin", "lib", "lib64")
@@ -250,17 +251,19 @@ def resolve_packages(
     roots: list[str],
     packages: dict[str, dict[str, str]],
     provides: dict[str, list[str]],
+    *,
+    skip_packages: frozenset[str] = SKIP_PACKAGES,
 ) -> list[dict[str, str]]:
     """Resolve `Pre-Depends` and `Depends` closure deterministically."""
     selected: dict[str, dict[str, str]] = {}
     queue: list[str] = []
 
     def enqueue(pkg_name: str) -> None:
-        if pkg_name in selected or pkg_name in SKIP_PACKAGES:
+        if pkg_name in selected or pkg_name in skip_packages:
             return
         meta = packages.get(pkg_name)
         if meta is None:
-            providers = [p for p in provides.get(pkg_name, ()) if p not in SKIP_PACKAGES]
+            providers = [p for p in provides.get(pkg_name, ()) if p not in skip_packages]
             if not providers:
                 raise RuntimeError(f"Debian package not found in index: {pkg_name}")
             pkg_name = providers[0]
@@ -281,20 +284,20 @@ def resolve_packages(
             for alts in _parse_dep_groups(cur.get(field, "")):
                 if any(a in selected for a in alts):
                     continue
-                if all(a in SKIP_PACKAGES for a in alts):
+                if all(a in skip_packages for a in alts):
                     continue
                 chosen: str | None = None
                 for a in alts:
-                    if a in SKIP_PACKAGES:
+                    if a in skip_packages:
                         continue
                     if a in packages:
                         chosen = a
                         break
                 if chosen is None:
                     for a in alts:
-                        if a in SKIP_PACKAGES:
+                        if a in skip_packages:
                             continue
-                        provs = [p for p in provides.get(a, ()) if p not in SKIP_PACKAGES]
+                        provs = [p for p in provides.get(a, ()) if p not in skip_packages]
                         if provs:
                             chosen = provs[0]
                             break
@@ -1337,8 +1340,11 @@ def build_glibc_nilix_cfg(
     timeout_secs: int = 3,
     *,
     kernel_sha256: str | None = None,
+    profile: distro_registry.ResolvedProfile | None = None,
 ) -> str:
+    active_profile = profile if profile is not None else _GLIBC_PRESETS[edition]
     sha_line = f"    kernel_sha256 {kernel_sha256.lower()}\n" if kernel_sha256 else ""
+    extra_tokens = f" {' '.join(active_profile.cmdline_append)}" if active_profile.cmdline_append else ""
     if edition in ("x11", "wayland", "workstation", "gnome", "kde"):
         if edition == "x11":
             label = "X11 + Openbox + GTK3"
@@ -1361,7 +1367,7 @@ def build_glibc_nilix_cfg(
             "    role known-good\n"
             "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
             f"{sha_line}"
-            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gui=1 nilix.gen=g0001\n\n"
+            f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init{extra_tokens} nilix.gen=g0001\n\n"
             f"entry Nilix OS {version} GNU/glibc Console Shell (bash + coreutils)\n"
             "    id g0001-cli\n"
             "    role console\n"
@@ -1386,7 +1392,7 @@ def build_glibc_nilix_cfg(
         "    role known-good\n"
         "    kernel \\nilix\\gen\\g0001\\kernel.elf\n"
         f"{sha_line}"
-        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init nilix.gen=g0001\n\n"
+        f"    cmdline console=ttyS0 selftest=0 root=PARTUUID={root_uuid} init=/mnt/sbin/nilix-init{extra_tokens} nilix.gen=g0001\n\n"
         f"entry Nilix OS {version} GNU/glibc Recovery Shell\n"
         "    id recovery\n"
         "    role recovery\n"
@@ -1442,6 +1448,30 @@ def build_glibc_edition(
                 "glib-compile-schemas not found in PATH (install libglib2.0-bin or pass --skip-glib-schemas)"
             )
 
+    if suite != _GLIBC_SUBSTRATE.suite or arch != _GLIBC_SUBSTRATE.arch:
+        raise ValueError(
+            f"unsupported suite/arch override {suite!r}/{arch!r} for substrate "
+            f"{_GLIBC_SUBSTRATE.id!r} (expected {_GLIBC_SUBSTRATE.suite!r}/{_GLIBC_SUBSTRATE.arch!r})"
+        )
+    effective_packages_sha256 = packages_sha256 or _GLIBC_SUBSTRATE.index_sha256
+    matches_verified_source = (
+        mirror == _GLIBC_SUBSTRATE.mirror
+        and suite == _GLIBC_SUBSTRATE.suite
+        and arch == _GLIBC_SUBSTRATE.arch
+        and (
+            _GLIBC_SUBSTRATE.index_sha256 is None
+            or (
+                effective_packages_sha256 is not None
+                and effective_packages_sha256.lower() == _GLIBC_SUBSTRATE.index_sha256
+            )
+        )
+    )
+    lock_snapshot = (
+        _GLIBC_SUBSTRATE.verified_snapshot
+        if matches_verified_source
+        else f"custom:{suite}/{arch}"
+    )
+
     old_umask = os.umask(0o022)
     try:
         if userspace_dir is None:
@@ -1450,11 +1480,14 @@ def build_glibc_edition(
         else:
             build_live_iso.ensure_system_dist(userspace_dir, reuse_prebuilt=True)
 
+        preset_profile = _GLIBC_PRESETS[edition].with_extra_install(extra_pkgs)
         packages, provides = load_debian_index(
-            mirror, suite, arch, cache_dir, packages_sha256=packages_sha256
+            mirror, suite, arch, cache_dir, packages_sha256=effective_packages_sha256
         )
-        roots = list(PROFILES[edition]) + list(extra_pkgs)
-        resolved = resolve_packages(roots, packages, provides)
+        roots = list(preset_profile.packages)
+        resolved = resolve_packages(
+            roots, packages, provides, skip_packages=preset_profile.excluded_packages
+        )
         print(f"Resolved {len(resolved)} Debian {suite}/{arch} packages for glibc-{edition}")
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -1477,7 +1510,10 @@ def build_glibc_edition(
             staged_efi = tmp / "BOOTX64.EFI"
             staged_kernel = tmp / "kernel.elf"
             shutil.copy2(efi_bin, staged_efi)
-            shutil.copy2(kernel_elf, staged_kernel)
+            shutil.copyfile(kernel_elf, staged_kernel)
+            strip_bin = shutil.which("strip")
+            if strip_bin:
+                subprocess.run([strip_bin, "--strip-unneeded", str(staged_kernel)], check=True)
             os.chmod(staged_efi, 0o644)
             os.chmod(staged_kernel, 0o644)
 
@@ -1518,7 +1554,7 @@ def build_glibc_edition(
                 resolved,
                 skip_glib_schemas=skip_glib_schemas,
             )
-            preset_profile = _GLIBC_PRESETS[edition].with_extra_install(extra_pkgs)
+            distro_registry.install_managed_files(rootfs, preset_profile)
             glibc_base_cmdline = " ".join(
                 ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
             )
@@ -1539,6 +1575,11 @@ def build_glibc_edition(
             build_release_images.seed_rolling_kernel_policy(
                 rootfs,
                 esp_mb=None,
+                channel=preset_profile.kernel_channel,
+                userspace_channel=preset_profile.userspace_channel,
+                auto_rollback=preset_profile.auto_rollback,
+                boot_tries=preset_profile.boot_tries,
+                confirm_mode=preset_profile.confirm_mode,
                 release_pubkey=release_pubkey,
             )
             portable_lock_doc = distro_registry.seed_declarative_profile(
@@ -1549,6 +1590,7 @@ def build_glibc_edition(
                 kernel_sha256=staged_kernel_sha256,
                 resolved_packages=lock_pkgs,
                 keep_generations=None,
+                snapshot=lock_snapshot,
             )
             portable_lock_sha256 = hashlib.sha256(
                 (json.dumps(portable_lock_doc, indent=2) + "\n").encode("utf-8")
@@ -1568,6 +1610,11 @@ def build_glibc_edition(
                 build_release_images.seed_rolling_kernel_policy(
                     rootfs,
                     esp_mb=build_release_images.INSTALLED_ESP_MB,
+                    channel=preset_profile.kernel_channel,
+                    userspace_channel=preset_profile.userspace_channel,
+                    auto_rollback=preset_profile.auto_rollback,
+                    boot_tries=preset_profile.boot_tries,
+                    confirm_mode=preset_profile.confirm_mode,
                     release_pubkey=release_pubkey,
                 )
                 disk_lock_doc = distro_registry.seed_declarative_profile(
@@ -1578,6 +1625,7 @@ def build_glibc_edition(
                     kernel_sha256=staged_kernel_sha256,
                     resolved_packages=lock_pkgs,
                     keep_generations=matched_keep,
+                    snapshot=lock_snapshot,
                 )
                 disk_lock_sha256 = hashlib.sha256(
                     (json.dumps(disk_lock_doc, indent=2) + "\n").encode("utf-8")
@@ -1589,6 +1637,8 @@ def build_glibc_edition(
                     kernel_sha256=staged_kernel_sha256,
                     base_cmdline=glibc_base_cmdline,
                     build_epoch=build_epoch,
+                    channel=preset_profile.kernel_channel,
+                    userspace_channel=preset_profile.userspace_channel,
                 )
                 build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
@@ -1596,7 +1646,11 @@ def build_glibc_edition(
                 nilix_cfg = tmp / "nilix.cfg"
                 nilix_cfg.write_text(
                     build_glibc_nilix_cfg(
-                        edition, version, root_uuid, kernel_sha256=staged_kernel_sha256
+                        edition,
+                        version,
+                        root_uuid,
+                        kernel_sha256=staged_kernel_sha256,
+                        profile=preset_profile,
                     ),
                     encoding="utf-8",
                 )
