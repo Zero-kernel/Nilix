@@ -488,6 +488,22 @@ pub fn request_wake_preempt() {
     current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
 }
 
+/// Flush pending wake kicks on the current CPU (process context, no lock held):
+/// if `SCHED_FLAG_WAKE_PREEMPT` is armed, dispatch targeted wakeup preemption
+/// (`wait_kick::kick_published`) BEFORE draining halted-only kicks so
+/// `take_pending()` never wipes `published[this]` and triggers a spurious
+/// all-CPU broadcast or drops kicks to busy remote CPUs.
+#[inline]
+pub fn flush_wake_kicks_or_preempt() {
+    let flags = current_cpu().sched_pending_flags.load(Ordering::Acquire);
+    if (flags & cpu_local::SCHED_FLAG_WAKE_PREEMPT) != 0 {
+        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+        let _ = crate::wait_kick::kick_published();
+    } else if (flags & cpu_local::SCHED_FLAG_WAKE_KICK) != 0 {
+        crate::wait_kick::flush_wake_kicks();
+    }
+}
+
 /// 检查并执行重调度（如果需要）
 ///
 /// 由系统调用返回路径调用，仅在 NEED_RESCHED 或 IRQ_RESCHED_PENDING 标志置位时执行调度
@@ -579,11 +595,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         "reschedule_if_needed() (full L8 + L5 deferred-work drain) must run with \
          interrupts ENABLED — never from an IRQ-off context (R169-5)"
     );
-    // C3 repair 3 (#90): send the kicks this CPU recorded for halted CPUs
-    // (a futex or pipe wake in the system call that returns here). No lock is
-    // held and this is not an interrupt, as RF178-35 requires. Before the
-    // readiness gate: it needs only the scheduler's registered kick.
-    crate::wait_kick::flush_wake_kicks();
+    // C3 repair 3 (#90) + wakeup preemption: dispatch targeted wakeup preemption
+    // (`kick_published`) when `SCHED_FLAG_WAKE_PREEMPT` is armed, otherwise flush
+    // halted-only wake kicks. Must run `kick_published` before `flush_wake_kicks`
+    // so `take_pending()` never wipes `published[this]`.
+    flush_wake_kicks_or_preempt();
     // APs are online and interrupt-capable before the scheduler and
     // every deferred-work dependency are initialized. Fail closed until the
     // BSP's Release publication; otherwise the first AP idle iteration can
@@ -667,24 +683,10 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         post_drain();
     }
 
-    // Linux-style wakeup preemption: when an IPC/wait-queue wake readied a
-    // blocked task, kick every published target CPU (local or remote busy/idle)
-    // once all locks are released so EEVDF wakeup preemption runs immediately.
-    if (current_cpu().sched_pending_flags.load(Ordering::Acquire)
-        & cpu_local::SCHED_FLAG_WAKE_PREEMPT)
-        != 0
-    {
-        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
-        let _ = crate::wait_kick::kick_published();
-    }
-
-    // C3 repair 3: the drains above can wake tasks too (stdin, IRQ kills,
-    // thread reaping); send their kicks before the scheduler callback.
-    if (current_cpu().sched_pending_flags.load(Ordering::Acquire) & cpu_local::SCHED_FLAG_WAKE_KICK)
-        != 0
-    {
-        crate::wait_kick::flush_wake_kicks();
-    }
+    // C3 repair 3 + wakeup preemption: the deferred drains above can wake tasks
+    // too (stdin, IRQ kills, thread reaping, timers); flush targeted preemption
+    // or halted kicks before entering the scheduler callback.
+    flush_wake_kicks_or_preempt();
 
     // Copy callback out of lock before invoking. The previous
     // `if let Some(cb) = *RESCHED_CB.lock() { cb(...); }` pattern held the

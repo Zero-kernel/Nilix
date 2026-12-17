@@ -488,6 +488,16 @@ pub struct Pipe {
     readable_len: AtomicUsize,
     /// Immutable ring buffer capacity (mirrors `inner.capacity`).
     capacity: usize,
+    /// Last CPU observed writing to this pipe (`u8::MAX` = unknown).
+    /// Used by `smp_pre_park_read_poll` to skip spinning when reader and writer
+    /// share the same CPU (spinning would starve the co-located writer).
+    last_writer_cpu: core::sync::atomic::AtomicU8,
+    /// Last CPU observed reading from this pipe (`u8::MAX` = unknown).
+    last_reader_cpu: core::sync::atomic::AtomicU8,
+    /// Adaptive miss-backoff counter for reader pre-park polling.
+    read_spin_skip: core::sync::atomic::AtomicU8,
+    /// Adaptive miss-backoff counter for writer pre-park polling.
+    write_spin_skip: core::sync::atomic::AtomicU8,
     /// Each original end is one open description; duplicates share its status.
     read_status: AtomicU32,
     write_status: AtomicU32,
@@ -898,6 +908,10 @@ impl Pipe {
             inner: Mutex::new(storage.inner),
             readable_len: AtomicUsize::new(0),
             capacity,
+            last_writer_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+            last_reader_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
+            read_spin_skip: core::sync::atomic::AtomicU8::new(0),
+            write_spin_skip: core::sync::atomic::AtomicU8::new(0),
             read_status: AtomicU32::new(0),
             write_status: AtomicU32::new(0),
             readers: AtomicUsize::new(1),
@@ -909,23 +923,52 @@ impl Pipe {
         }
     }
 
+    #[inline]
+    fn record_writer_cpu(&self) {
+        #[cfg(target_os = "none")]
+        {
+            self.last_writer_cpu.store(
+                kernel_core::current_cpu_id().min(254) as u8,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[inline]
+    fn record_reader_cpu(&self) {
+        #[cfg(target_os = "none")]
+        {
+            self.last_reader_cpu.store(
+                kernel_core::current_cpu_id().min(254) as u8,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     /// Bounded SMP pre-park adaptive poll for pipe readers: when a peer writer
     /// is actively producing on another vCPU (e.g., 2-vCPU pipe ping-pong),
-    /// polling `readable_len` / `writers` for up to ~32k TSC cycles avoids a
+    /// polling `readable_len` / `writers` for up to ~48k TSC cycles avoids a
     /// full `enter_blocked` -> `hlt` -> APIC IPI roundtrip while yielding
-    /// immediately on `need_resched`, signals, data arrival, or EOF.
+    /// immediately on same-CPU co-location, adaptive miss backoff, `need_resched`,
+    /// signals, data arrival, or EOF.
     #[cfg(target_os = "none")]
     #[inline]
     fn smp_pre_park_read_poll(&self) -> bool {
         if kernel_core::num_online_cpus() <= 1 {
             return false;
         }
-        // Budget (~48k TSC cycles ≈ 12-16 us) covers a peer vCPU's full
-        // write->read syscall turnaround (~3-5 us) while yielding immediately
-        // on `need_resched`, signals, data arrival, EOF, or close.
-        // Emit `spin_loop()` (PAUSE) every 8th iteration (>128 cycles apart) so
-        // Intel KVM Pause-Loop Exiting (ple_gap=128, ple_window=4096) does not
-        // falsely VMEXIT mid-turnaround.
+        let this_cpu = kernel_core::current_cpu_id().min(254) as u8;
+        self.last_reader_cpu.store(this_cpu, Ordering::Relaxed);
+        // Never spin when the peer writer last ran on THIS same CPU: spinning
+        // only delays handing the CPU over to the co-located writer (~20+ us).
+        if self.last_writer_cpu.load(Ordering::Relaxed) == this_cpu {
+            return false;
+        }
+        let skip = self.read_spin_skip.load(Ordering::Relaxed);
+        if skip > 0 {
+            self.read_spin_skip.store(skip - 1, Ordering::Relaxed);
+            return false;
+        }
         const PIPE_SPIN_TSC_BUDGET: u64 = 48_000;
         const PIPE_SPIN_MAX_ITERS: usize = 4_096;
         let spin_start = kernel_core::time::read_tsc();
@@ -934,6 +977,7 @@ impl Pipe {
                 || self.writers.load(Ordering::Acquire) == 0
                 || self.read_wait.is_closed()
             {
+                self.read_spin_skip.store(0, Ordering::Relaxed);
                 return true;
             }
             if kernel_core::current_cpu_need_resched() {
@@ -950,12 +994,14 @@ impl Pipe {
                 }
             }
             if kernel_core::time::read_tsc().saturating_sub(spin_start) >= PIPE_SPIN_TSC_BUDGET {
+                self.read_spin_skip.store(8, Ordering::Relaxed);
                 return false;
             }
             if (iter & 7) == 7 {
                 core::hint::spin_loop();
             }
         }
+        self.read_spin_skip.store(8, Ordering::Relaxed);
         false
     }
 
@@ -973,6 +1019,16 @@ impl Pipe {
         if kernel_core::num_online_cpus() <= 1 {
             return false;
         }
+        let this_cpu = kernel_core::current_cpu_id().min(254) as u8;
+        self.last_writer_cpu.store(this_cpu, Ordering::Relaxed);
+        if self.last_reader_cpu.load(Ordering::Relaxed) == this_cpu {
+            return false;
+        }
+        let skip = self.write_spin_skip.load(Ordering::Relaxed);
+        if skip > 0 {
+            self.write_spin_skip.store(skip - 1, Ordering::Relaxed);
+            return false;
+        }
         const PIPE_SPIN_TSC_BUDGET: u64 = 32_000;
         const PIPE_SPIN_MAX_ITERS: usize = 2_048;
         let spin_start = kernel_core::time::read_tsc();
@@ -982,6 +1038,7 @@ impl Pipe {
                 || self.readers.load(Ordering::Acquire) == 0
                 || self.write_wait.is_closed()
             {
+                self.write_spin_skip.store(0, Ordering::Relaxed);
                 return true;
             }
             if kernel_core::current_cpu_need_resched() {
@@ -998,12 +1055,14 @@ impl Pipe {
                 }
             }
             if kernel_core::time::read_tsc().saturating_sub(spin_start) >= PIPE_SPIN_TSC_BUDGET {
+                self.write_spin_skip.store(8, Ordering::Relaxed);
                 return false;
             }
             if (iter & 7) == 7 {
                 core::hint::spin_loop();
             }
         }
+        self.write_spin_skip.store(8, Ordering::Relaxed);
         false
     }
 
@@ -1313,7 +1372,7 @@ impl Pipe {
                     }
                 }
                 if woke {
-                    kernel_core::wait_kick::flush_wake_kicks();
+                    kernel_core::flush_wake_kicks_or_preempt();
                 }
                 Ok(count)
             }
@@ -1321,7 +1380,7 @@ impl Pipe {
                 inner.finish_read_transaction(count, false);
                 drop(inner);
                 if self.read_wait.wake_one().is_some() {
-                    kernel_core::wait_kick::flush_wake_kicks();
+                    kernel_core::flush_wake_kicks_or_preempt();
                 }
                 Err(PipeReadTransactionError::Commit(error))
             }
@@ -1367,6 +1426,7 @@ impl Pipe {
                         Ok(()) => {
                             inner.finish_read_transaction(count, true);
                             self.readable_len.store(inner.len, Ordering::Release);
+                            self.record_reader_cpu();
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             let eof_now = inner.len == 0
                                 && !inner.read_inflight
@@ -1388,7 +1448,7 @@ impl Pipe {
                                 woke = true;
                             }
                             if woke {
-                                kernel_core::wait_kick::flush_wake_kicks();
+                                kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Ok(count);
                         }
@@ -1400,7 +1460,7 @@ impl Pipe {
                             // gone to sleep.
                             drop(inner);
                             if self.read_wait.wake_one().is_some() {
-                                kernel_core::wait_kick::flush_wake_kicks();
+                                kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Err(PipeReadTransactionError::Commit(error));
                         }
@@ -1443,6 +1503,7 @@ impl Pipe {
                         Ok(()) => {
                             inner.finish_read_transaction(count, true);
                             self.readable_len.store(inner.len, Ordering::Release);
+                            self.record_reader_cpu();
                             let data_left = inner.len > 0 && !inner.read_inflight;
                             let eof_now = inner.len == 0
                                 && !inner.read_inflight
@@ -1464,7 +1525,7 @@ impl Pipe {
                                 woke = true;
                             }
                             if woke {
-                                kernel_core::wait_kick::flush_wake_kicks();
+                                kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Ok(count);
                         }
@@ -1472,7 +1533,7 @@ impl Pipe {
                             inner.finish_read_transaction(count, false);
                             drop(inner);
                             if self.read_wait.wake_one().is_some() {
-                                kernel_core::wait_kick::flush_wake_kicks();
+                                kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Err(PipeReadTransactionError::Commit(error));
                         }
@@ -1588,14 +1649,14 @@ impl Pipe {
                                         woke = true;
                                     }
                                     if woke {
-                                        kernel_core::wait_kick::flush_wake_kicks();
+                                        kernel_core::flush_wake_kicks_or_preempt();
                                     }
                                 } else if eof_now {
                                     if self.read_wait.wake_all() > 0 {
-                                        kernel_core::wait_kick::flush_wake_kicks();
+                                        kernel_core::flush_wake_kicks_or_preempt();
                                     }
                                 } else if data_left && self.read_wait.wake_one().is_some() {
-                                    kernel_core::wait_kick::flush_wake_kicks();
+                                    kernel_core::flush_wake_kicks_or_preempt();
                                 }
                                 return Ok(actual);
                             }
@@ -1603,7 +1664,7 @@ impl Pipe {
                                 inner.finish_read_transaction(0, false);
                                 drop(inner);
                                 if self.read_wait.wake_one().is_some() {
-                                    kernel_core::wait_kick::flush_wake_kicks();
+                                    kernel_core::flush_wake_kicks_or_preempt();
                                 }
                                 return Err(PipeReadTransactionError::Commit(error));
                             }
@@ -1653,14 +1714,14 @@ impl Pipe {
                                     woke = true;
                                 }
                                 if woke {
-                                    kernel_core::wait_kick::flush_wake_kicks();
+                                    kernel_core::flush_wake_kicks_or_preempt();
                                 }
                             } else if eof_now {
                                 if self.read_wait.wake_all() > 0 {
-                                    kernel_core::wait_kick::flush_wake_kicks();
+                                    kernel_core::flush_wake_kicks_or_preempt();
                                 }
                             } else if data_left && self.read_wait.wake_one().is_some() {
-                                kernel_core::wait_kick::flush_wake_kicks();
+                                kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Ok(actual);
                         }
@@ -1668,7 +1729,7 @@ impl Pipe {
                             inner.finish_read_transaction(0, false);
                             drop(inner);
                             if self.read_wait.wake_one().is_some() {
-                                kernel_core::wait_kick::flush_wake_kicks();
+                                kernel_core::flush_wake_kicks_or_preempt();
                             }
                             return Err(PipeReadTransactionError::Commit(error));
                         }
@@ -1733,10 +1794,13 @@ impl Pipe {
                 if inner.space() > 0 {
                     let written = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    self.record_writer_cpu();
                     drop(inner);
                     self.notify_wait_key();
-                    if self.read_wait.wake_one_after_seqcst().is_some() {
-                        kernel_core::wait_kick::flush_wake_kicks();
+                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
+                    {
+                        kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(written);
                 }
@@ -1757,11 +1821,14 @@ impl Pipe {
                 if inner.space() > 0 {
                     let written = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    self.record_writer_cpu();
                     drop(inner);
                     drop(capacity);
                     self.notify_wait_key();
-                    if self.read_wait.wake_one_after_seqcst().is_some() {
-                        kernel_core::wait_kick::flush_wake_kicks();
+                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
+                    {
+                        kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(written);
                 }
@@ -1839,8 +1906,12 @@ impl Pipe {
                 if inner.space() > 0 {
                     total_written += inner.write(&src[total_written..]);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    self.record_writer_cpu();
                     drop(inner);
-                    self.read_wait.wake_one();
+                    if let Some((pid, generation)) = self.read_wait.wake_one_with_gen() {
+                        kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        kernel_core::flush_wake_kicks_or_preempt();
+                    }
                     self.notify_wait_key();
                     if total_written == src.len() {
                         return Ok(total_written);
@@ -1874,6 +1945,7 @@ impl Pipe {
                 if inner.space() > 0 {
                     total_written += inner.write(&src[total_written..]);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    self.record_writer_cpu();
                     self.read_wait.wake_one();
                     if total_written == src.len() {
                         drop(inner);
@@ -1954,15 +2026,17 @@ impl Pipe {
                 if inner.space() >= src.len() {
                     let count = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
                     drop(inner);
                     // `notify_wait_key` executes a `SeqCst` epoch bump after
                     // releasing `inner`, satisfying the Dekker barrier for
                     // `wake_one_after_seqcst` without a redundant `mfence`.
                     self.notify_wait_key();
-                    let woke = self.read_wait.wake_one_after_seqcst().is_some();
-                    if woke {
-                        kernel_core::wait_kick::flush_wake_kicks();
+                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
+                    {
+                        kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(count);
                 }
@@ -1994,15 +2068,17 @@ impl Pipe {
                 if inner.space() >= src.len() {
                     let count = inner.write(src);
                     self.readable_len.store(inner.len, Ordering::Release);
+                    self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
                     drop(inner);
                     // `notify_wait_key` executes a `SeqCst` epoch bump after
                     // releasing `inner`, satisfying the Dekker barrier for
                     // `wake_one_after_seqcst` without a redundant `mfence`.
                     self.notify_wait_key();
-                    let woke = self.read_wait.wake_one_after_seqcst().is_some();
-                    if woke {
-                        kernel_core::wait_kick::flush_wake_kicks();
+                    if let Some((pid, generation)) = self.read_wait.wake_one_after_seqcst_with_gen()
+                    {
+                        kernel_core::wait_kick::note_wake_affine_sync(pid, generation);
+                        kernel_core::flush_wake_kicks_or_preempt();
                     }
                     return Ok(count);
                 }

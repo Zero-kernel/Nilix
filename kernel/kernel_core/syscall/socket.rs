@@ -1028,10 +1028,11 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                     }
                 }
             }
-            if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq()
-            {
-                crate::wait_kick::flush_wake_kicks();
-            }
+            // P1-1: Never acquire L3 READY_QUEUE, allocate, or send APIC IPIs inside
+            // the generic `SocketWaitHooks` callback because callers in `net` may
+            // hold L8 socket spinlocks (`sock.operation_lock`) or Process locks
+            // during teardown. `SCHED_FLAG_WAKE_PREEMPT` remains armed and is
+            // flushed lock-free on syscall return / `reschedule_if_needed`.
         }
         let sid = queue.socket_id();
         if sid != 0 {
@@ -1073,10 +1074,6 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
                     }
                 }
             }
-            if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq()
-            {
-                crate::wait_kick::flush_wake_kicks();
-            }
         }
         let sid = queue.socket_id();
         if sid != 0 {
@@ -1090,6 +1087,117 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
 
     fn monotonic_ns(&self) -> u64 {
         crate::time::monotonic_ns()
+    }
+}
+
+/// Lock-free synchronous (`WF_SYNC`) single-waiter wake helper for AF_UNIX IPC
+/// call sites that have already dropped all socket/ring/PCB locks in IF-on
+/// process context.
+pub(crate) fn wake_unix_queue_one_sync(queue: &net::WaitQueue) {
+    queue.bump_wake_epoch();
+    if queue.has_waiters() {
+        let queue_addr = queue as *const _ as usize;
+        let now = crate::get_ticks();
+        let mut woken_sync: Option<(ProcessId, u64)> = None;
+        loop {
+            let entry = x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut waiters = SOCKET_WAITERS.lock();
+                let p = waiters.pop_one(queue_addr);
+                SOCKET_WAITER_COUNT
+                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                p
+            });
+            let Some((pid, wait_gen)) = entry else {
+                break;
+            };
+            if let Some(proc_arc) = get_process(pid) {
+                let mut proc = proc_arc.lock();
+                if proc.state == ProcessState::Blocked
+                    && proc
+                        .active_socket_wait_gen
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        == wait_gen
+                {
+                    proc.active_socket_wait_gen
+                        .store(0, core::sync::atomic::Ordering::Release);
+                    let generation = proc.generation;
+                    proc.enter_ready_at(now);
+                    cpu_local::current_cpu()
+                        .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+                    woken_sync = Some((pid, generation));
+                    break;
+                }
+            }
+        }
+        if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq() {
+            if let Some((pid, generation)) = woken_sync {
+                crate::wait_kick::note_wake_affine_sync(pid, generation);
+            }
+            crate::scheduler_hook::flush_wake_kicks_or_preempt();
+        }
+    }
+    let sid = queue.socket_id();
+    if sid != 0 {
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
+    }
+}
+
+/// Lock-free synchronous (`WF_SYNC`) wake-all helper for AF_UNIX IPC call sites
+/// that have already dropped all socket/ring/PCB locks in IF-on process context.
+pub(crate) fn wake_unix_queue_all_sync(queue: &net::WaitQueue) {
+    queue.bump_wake_epoch();
+    if queue.has_waiters() {
+        let queue_addr = queue as *const _ as usize;
+        let now = crate::get_ticks();
+        let mut woken_count = 0usize;
+        let mut single_woken: Option<(ProcessId, u64)> = None;
+        loop {
+            let mut batch = [(0usize, 0u64); 64];
+            let count = x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut waiters = SOCKET_WAITERS.lock();
+                let n = waiters.pop_batch(queue_addr, &mut batch);
+                SOCKET_WAITER_COUNT
+                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                n
+            });
+            if count == 0 {
+                break;
+            }
+            for &(pid, wait_gen) in &batch[..count] {
+                if let Some(proc_arc) = get_process(pid) {
+                    let mut proc = proc_arc.lock();
+                    if proc.state == ProcessState::Blocked
+                        && proc
+                            .active_socket_wait_gen
+                            .load(core::sync::atomic::Ordering::Relaxed)
+                            == wait_gen
+                    {
+                        proc.active_socket_wait_gen
+                            .store(0, core::sync::atomic::Ordering::Release);
+                        let generation = proc.generation;
+                        proc.enter_ready_at(now);
+                        cpu_local::current_cpu()
+                            .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+                        woken_count += 1;
+                        if woken_count == 1 {
+                            single_woken = Some((pid, generation));
+                        } else {
+                            single_woken = None;
+                        }
+                    }
+                }
+            }
+        }
+        if x86_64::instructions::interrupts::are_enabled() && !cpu_local::current_cpu().in_irq() {
+            if let Some((pid, generation)) = single_woken {
+                crate::wait_kick::note_wake_affine_sync(pid, generation);
+            }
+            crate::scheduler_hook::flush_wake_kicks_or_preempt();
+        }
+    }
+    let sid = queue.socket_id();
+    if sid != 0 {
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid));
     }
 }
 

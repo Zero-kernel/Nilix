@@ -477,6 +477,11 @@ static KICK_CPU: spin::Once<fn(usize)> = spin::Once::new();
 /// captured at wake time so a recycled PID is rejected.
 static WAKE_AFFINE_HOOK: spin::Once<fn(usize, u64)> = spin::Once::new();
 
+/// Synchronous (`WF_SYNC`) wake-affine hook for pipe / AF_UNIX IPC wakes where
+/// the waker is expected to block shortly and co-locating the woken peer onto
+/// `current_cpu` avoids cross-CPU IPIs and CPU-spinner contention.
+static WAKE_AFFINE_SYNC_HOOK: spin::Once<fn(usize, u64)> = spin::Once::new();
+
 /// The kernel's wait-and-kick state.
 #[inline]
 pub fn kicks() -> &'static KernelWaitKicks {
@@ -508,6 +513,21 @@ pub fn register_wake_affine_hook(hook: fn(usize, u64)) {
 #[inline]
 pub fn note_wake_affine(pid: usize, generation: u64) {
     if let Some(hook) = WAKE_AFFINE_HOOK.get() {
+        hook(pid, generation);
+    }
+}
+
+/// Register the scheduler's synchronous (`WF_SYNC`) wake-affine hook.
+pub fn register_wake_affine_sync_hook(hook: fn(usize, u64)) {
+    WAKE_AFFINE_SYNC_HOOK.call_once(|| hook);
+}
+
+/// Ask the scheduler to apply synchronous (`WF_SYNC`) wake-affine placement
+/// for a freshly readied IPC peer identified by `(pid, generation)`. Callers
+/// must hold no lock and run in process context with interrupts enabled.
+#[inline]
+pub fn note_wake_affine_sync(pid: usize, generation: u64) {
+    if let Some(hook) = WAKE_AFFINE_SYNC_HOOK.get() {
         hook(pid, generation);
     }
 }
@@ -1295,12 +1315,35 @@ fn set_need_resched(cpu: usize) {
 
 /// Send the kicks this CPU recorded to the CPUs that are still halted. Call
 /// only where no lock is held and not from an interrupt.
+///
+/// Atomically checks `SCHED_FLAG_WAKE_PREEMPT` under `without_interrupts`
+/// before calling `take_pending` so a racing IRQ that armed wakeup preemption
+/// never has its `published[this]` mask wiped (which would otherwise force a
+/// spurious all-CPU broadcast IPI on the subsequent `kick_published()`).
 pub fn flush_wake_kicks() {
     let Some(kick) = KICK_CPU.get() else {
         return;
     };
     let this = cpu_local::current_cpu_id();
-    let pending = KICKS.take_pending(this);
+    let take_if_not_preempt = || {
+        let cur = cpu_local::current_cpu()
+            .sched_pending_flags
+            .load(Ordering::Acquire);
+        if (cur & cpu_local::SCHED_FLAG_WAKE_PREEMPT) != 0 {
+            cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+            None
+        } else {
+            Some(KICKS.take_pending(this))
+        }
+    };
+    #[cfg(target_os = "none")]
+    let taken = x86_64::instructions::interrupts::without_interrupts(take_if_not_preempt);
+    #[cfg(not(target_os = "none"))]
+    let taken = take_if_not_preempt();
+    let Some(pending) = taken else {
+        let _ = kick_published();
+        return;
+    };
     for cpu in cpus_of(pending) {
         if cpu == this {
             cpu_local::current_cpu().set_need_resched();
@@ -1339,7 +1382,9 @@ pub fn kick_published() -> Option<u64> {
     if mask == 0 {
         return crate::signal::kernel_kick_reschedule().then_some(!bit(this));
     }
-    cpu_local::current_cpu().set_need_resched();
+    if (mask & bit(this)) != 0 {
+        cpu_local::current_cpu().set_need_resched();
+    }
     let mut sent = 0u64;
     let others = mask & !bit(this);
     for cpu in cpus_of(others) {
@@ -2406,5 +2451,85 @@ mod tests {
         kicks.leave_polling(2);
         // Running non-polling CPUs must also retain their IPI.
         assert!(!kicks.should_elide_remote_ipi(2));
+    }
+
+    #[test]
+    fn wait_kick_flush_promotes_to_kick_published_when_wake_preempt_is_armed() {
+        let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let this = cpu_local::current_cpu_id();
+        let remote = if this == 0 { 1 } else { 0 };
+        register_cpu_kick(|_| {});
+        let _ = KICKS.take_published(this);
+        let _ = KICKS.take_pending(this);
+        cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+
+        // Simulate a wake on a busy remote CPU (`!is_halted`) with
+        // `SCHED_FLAG_WAKE_PREEMPT` armed: `flush_wake_kicks()` must promote
+        // atomically to `kick_published()` instead of wiping `published[this]`.
+        KICKS.clear_halted(remote);
+        KICKS.publish(this, remote);
+        cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+        let targeted_before = KICKS.stats().targeted;
+        flush_wake_kicks();
+        assert!(
+            KICKS.stats().targeted > targeted_before,
+            "flush_wake_kicks must promote to targeted kick_published when WAKE_PREEMPT is armed"
+        );
+        assert_eq!(
+            cpu_local::current_cpu()
+                .sched_pending_flags
+                .load(Ordering::Acquire)
+                & cpu_local::SCHED_FLAG_WAKE_PREEMPT,
+            0
+        );
+    }
+
+    #[test]
+    fn wait_kick_published_remote_only_does_not_arm_local_need_resched() {
+        let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let this = cpu_local::current_cpu_id();
+        let remote = if this == 0 { 1 } else { 0 };
+        // Ensure a kick callback is registered (idempotent across tests).
+        register_cpu_kick(|_| {});
+        let _ = KICKS.take_published(this);
+        cpu_local::current_cpu()
+            .need_resched
+            .store(false, Ordering::SeqCst);
+
+        // Publish only a remote CPU bit and kick: local CPU must NOT be
+        // spuriously forced to reschedule itself.
+        KICKS.publish(this, remote);
+        let sent = kick_published().expect("kick hook registered");
+        assert_eq!(sent & bit(remote), bit(remote));
+        assert!(
+            !cpu_local::current_cpu().need_resched.load(Ordering::SeqCst),
+            "remote-only kick_published must not arm local need_resched"
+        );
+
+        // Publishing the local CPU bit MUST arm local need_resched.
+        KICKS.publish(this, this);
+        let _ = kick_published();
+        assert!(cpu_local::current_cpu().need_resched.load(Ordering::SeqCst));
+        cpu_local::current_cpu()
+            .need_resched
+            .store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn wake_affine_sync_hook_dispatches_registered_pid() {
+        static SEEN_SYNC_PID: AtomicU64 = AtomicU64::new(0);
+        static SEEN_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+        fn record_sync(pid: usize, generation: u64) {
+            SEEN_SYNC_PID.store(pid as u64, Ordering::SeqCst);
+            SEEN_SYNC_GEN.store(generation, Ordering::SeqCst);
+        }
+
+        let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        SEEN_SYNC_PID.store(0, Ordering::SeqCst);
+        SEEN_SYNC_GEN.store(0, Ordering::SeqCst);
+        register_wake_affine_sync_hook(record_sync);
+        note_wake_affine_sync(5151, 77);
+        assert_eq!(SEEN_SYNC_PID.load(Ordering::SeqCst), 5151);
+        assert_eq!(SEEN_SYNC_GEN.load(Ordering::SeqCst), 77);
     }
 }
