@@ -1219,6 +1219,15 @@ hostname = "pinned-host"
             self.assertEqual(prof_rt.profile_pins, {"curl": "8.0.0", "jq": "1.7-1"})
             self.assertEqual(prof_rt.package_pins["curl"], "8.0.0")
 
+            # APK world seeding writes `name=version` for pinned roots and bare names for unpinned roots.
+            self.assertEqual(
+                build_desktop_image.format_apk_world_entries(
+                    ["busybox", "apk-tools", "musl"],
+                    {"busybox": "1.37.0-r19"},
+                ),
+                ["apk-tools", "busybox=1.37.0-r19", "musl"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -544,6 +544,18 @@ def _compute_apk_index_snapshot(cache_dir: Path) -> str:
     return f"unpinned:sha256:{digest}"
 
 
+def format_apk_world_entries(
+    roots: list[str] | tuple[str, ...],
+    package_pins: dict[str, str] | None = None,
+) -> list[str]:
+    """Render `/etc/apk/world` entries, writing `name=version` for pinned roots."""
+    pins = package_pins or {}
+    return [
+        f"{pkg}={pins[pkg]}" if pkg in pins else pkg
+        for pkg in sorted(set(roots))
+    ]
+
+
 def initialize_apk_database(
     rootfs: Path,
     edition: str,
@@ -578,7 +590,8 @@ def initialize_apk_database(
         rootfs / "etc/apk/repositories",
         f"{mirror}/{branch}/main\n{mirror}/{branch}/community\n",
     )
-    _write_text(rootfs / "etc/apk/world", "\n".join(sorted(set(roots))) + "\n")
+    world_entries = format_apk_world_entries(roots, active_profile.package_pins)
+    _write_text(rootfs / "etc/apk/world", "\n".join(world_entries) + "\n")
     (db_dir / "lock").write_bytes(b"")
 
     stanzas: list[str] = []
