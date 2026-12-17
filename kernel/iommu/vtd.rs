@@ -203,9 +203,19 @@ const CAP_SAGAW_MASK: u64 = 0x1F;
 const CAP_NFR_SHIFT: u64 = 40;
 const CAP_NFR_MASK: u64 = 0xFF;
 
+/// Page Selective Invalidation Support (CAP.PSI) - bit 39.
+const CAP_PSI: u64 = 1 << 39;
+
+/// Maximum Address Mask Value (CAP.MAMV) - bits 53:48.
+const CAP_MAMV_SHIFT: u64 = 48;
+const CAP_MAMV_MASK: u64 = 0x3F;
+
 // ============================================================================
 // Extended Capability Bits
 // ============================================================================
+
+/// Page-walk Coherency (ECAP.C) - bit 0.
+const ECAP_C: u64 = 1 << 0;
 
 /// Queued Invalidation Support (ECAP.QI).
 const ECAP_QI: u64 = 1 << 1;
@@ -262,9 +272,67 @@ const FAULT_SLOT_READY_BASE: u32 = 2;
 /// Architectural IQH/IQT head/tail pointer field (bits 18:4). The queue used
 /// here is only 4 KiB, so any decoded offset above `QI_POINTER_MASK` is invalid.
 const QI_REGISTER_POINTER_MASK: u64 = 0x7_FFF0;
+#[cfg(test)]
 const QI_COMPLETION_POLL_LIMIT: usize = 1000;
+#[cfg(not(test))]
+const QI_COMPLETION_POLL_LIMIT: usize = 1_000_000;
+#[cfg(test)]
+const VTD_REG_POLL_LIMIT: usize = 1000;
+#[cfg(not(test))]
+const VTD_REG_POLL_LIMIT: usize = 1_000_000;
+/// Minimum wall-clock wait window (~50 ms at 2 GHz TSC) before declaring a VT-d
+/// hardware invalidation/command timeout on bare metal so busy PCIe DMA drains
+/// do not falsely poison a healthy IOMMU unit.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const VTD_POLL_MIN_TSC_CYCLES: u64 = 100_000_000;
 const QI_DESC_IEC_GLOBAL: u64 = 0x4;
 const QI_ERROR_MASK: u32 = (1 << 4) | (1 << 5) | (1 << 6);
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+fn read_vtd_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: `rdtsc` is always available on x86_64 and has no memory side effects.
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[inline]
+fn poll_until_budget<F>(max_spins: usize, mut check: F) -> bool
+where
+    F: FnMut() -> Option<bool>,
+{
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    let start_tsc = read_vtd_tsc();
+    let mut spins = 0usize;
+    loop {
+        if let Some(done) = check() {
+            return done;
+        }
+        spins = spins.saturating_add(1);
+        if spins >= max_spins {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            {
+                if read_vtd_tsc().wrapping_sub(start_tsc) < VTD_POLL_MIN_TSC_CYCLES
+                    && spins < max_spins.saturating_mul(16)
+                {
+                    core::hint::spin_loop();
+                    continue;
+                }
+            }
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
 
 fn qi_decode_pointer(register: u64) -> Option<u16> {
     let pointer = register & QI_REGISTER_POINTER_MASK;
@@ -294,18 +362,17 @@ fn qi_poll_completion<F>(expected: u16, marker: u32, mut read_state: F) -> bool
 where
     F: FnMut() -> (u64, u32, u32),
 {
-    for _ in 0..QI_COMPLETION_POLL_LIMIT {
+    poll_until_budget(QI_COMPLETION_POLL_LIMIT, || {
         let (head, status, faults) = read_state();
         if faults & QI_ERROR_MASK != 0 {
-            return false;
+            return Some(false);
         }
         match qi_decode_pointer(head) {
-            Some(observed) if observed == expected && status == marker => return true,
-            Some(_) => core::hint::spin_loop(),
-            None => return false,
+            Some(observed) if observed == expected && status == marker => Some(true),
+            Some(_) => None,
+            None => Some(false),
         }
-    }
-    false
+    })
 }
 
 fn qi_complete_or_poison(poisoned: &AtomicBool, completed: bool) -> IommuResult<()> {
@@ -948,24 +1015,96 @@ impl QiDescriptor {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheInvalidation {
-    ContextDevice(u16),
+    ContextDevice {
+        domain_id: DomainId,
+        source_id: u16,
+    },
     ContextGlobal,
+    IotlbPage {
+        domain_id: DomainId,
+        iova: u64,
+        addr_mask: u8,
+    },
     IotlbDomain(DomainId),
     IotlbGlobal,
 }
 
 impl CacheInvalidation {
     fn descriptor(self) -> QiDescriptor {
-        let lo = match self {
-            Self::ContextDevice(sid) => 0x31 | (u64::from(sid) << 32),
-            Self::ContextGlobal => 0x11,
-            // Drain reads and writes for both IOTLB granularities.
-            Self::IotlbDomain(did) => 0xe2 | (u64::from(did) << 16),
-            Self::IotlbGlobal => 0xd2,
+        match self {
+            // VT-d Spec §6.5.2.1: Device-selective Context-Cache Invalidate
+            // encodes Type=1, G=3 (0x31), DID in bits 31:16, SID in bits 47:32.
+            Self::ContextDevice {
+                domain_id,
+                source_id,
+            } => QiDescriptor {
+                lo: 0x31 | (u64::from(domain_id) << 16) | (u64::from(source_id) << 32),
+                hi: 0,
+            },
+            Self::ContextGlobal => QiDescriptor { lo: 0x11, hi: 0 },
+            // VT-d Spec §6.5.2.3: Page-Selective-within-Domain IOTLB Invalidate
+            // encodes Type=2, G=3, DW=1, DR=1 (0xF2), DID in bits 31:16, and
+            // hi = aligned_iova | AM (with IH=0 to also flush paging caches).
+            Self::IotlbPage {
+                domain_id,
+                iova,
+                addr_mask,
+            } => QiDescriptor {
+                lo: 0xf2 | (u64::from(domain_id) << 16),
+                hi: (iova & !0xFFF) | u64::from(addr_mask & 0x3F),
+            },
+            // Drain reads and writes for domain/global IOTLB granularities.
+            Self::IotlbDomain(did) => QiDescriptor {
+                lo: 0xe2 | (u64::from(did) << 16),
+                hi: 0,
+            },
+            Self::IotlbGlobal => QiDescriptor { lo: 0xd2, hi: 0 },
+        }
+    }
+}
+
+/// Compute the Page-Selective IOTLB Invalidation (PSI) request covering
+/// `[iova, iova + size)` when supported by `cap` (`CAP.PSI` and `CAP.MAMV`),
+/// or fall back to domain-wide invalidation.
+fn select_iotlb_invalidation(
+    cap: u64,
+    domain_id: DomainId,
+    iova: u64,
+    size: usize,
+) -> CacheInvalidation {
+    if (cap & CAP_PSI) == 0 || size == 0 || (iova & 0xFFF) != 0 {
+        return CacheInvalidation::IotlbDomain(domain_id);
+    }
+    let pages = size.div_ceil(4096) as u64;
+    let Some(byte_span) = pages.checked_mul(4096) else {
+        return CacheInvalidation::IotlbDomain(domain_id);
+    };
+    let Some(end_inclusive) = iova.checked_add(byte_span - 1) else {
+        return CacheInvalidation::IotlbDomain(domain_id);
+    };
+    let page_diff = (iova ^ end_inclusive) >> 12;
+    let addr_mask = if page_diff == 0 {
+        0u32
+    } else {
+        64 - page_diff.leading_zeros()
+    };
+    let mamv = ((cap >> CAP_MAMV_SHIFT) & CAP_MAMV_MASK) as u32;
+    if addr_mask <= mamv && addr_mask <= 39 {
+        let shift = 12 + addr_mask;
+        let align_mask = if shift >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << shift) - 1
         };
-        QiDescriptor { lo, hi: 0 }
+        CacheInvalidation::IotlbPage {
+            domain_id,
+            iova: iova & !align_mask,
+            addr_mask: addr_mask as u8,
+        }
+    } else {
+        CacheInvalidation::IotlbDomain(domain_id)
     }
 }
 
@@ -1106,6 +1245,47 @@ fn fault_interrupt_update_allowed(enable: bool, sticky_overflow_mask: bool) -> b
 // VT-d Unit
 // ============================================================================
 
+/// Parsed PCI DMA scope entry from a DRHD table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PciScopeMatch {
+    Endpoint {
+        bus: u8,
+        device: u8,
+        function: u8,
+    },
+    Bridge {
+        bridge_bus: u8,
+        bridge_device: u8,
+        bridge_function: u8,
+        secondary_bus: u8,
+        subordinate_bus: u8,
+    },
+}
+
+impl PciScopeMatch {
+    fn matches(self, device: &PciDeviceId) -> bool {
+        match self {
+            Self::Endpoint {
+                bus,
+                device: d,
+                function: f,
+            } => bus == device.bus && d == device.device && f == device.function,
+            Self::Bridge {
+                bridge_bus,
+                bridge_device,
+                bridge_function,
+                secondary_bus,
+                subordinate_bus,
+            } => {
+                (device.bus == bridge_bus
+                    && device.device == bridge_device
+                    && device.function == bridge_function)
+                    || (device.bus >= secondary_bus && device.bus <= subordinate_bus)
+            }
+        }
+    }
+}
+
 /// Intel VT-d hardware unit driver.
 ///
 /// Manages a single VT-d IOMMU unit discovered via ACPI DMAR table.
@@ -1120,8 +1300,8 @@ pub struct VtdUnit {
     /// Whether this unit handles all PCI devices.
     include_pci_all: bool,
 
-    /// Specific devices handled (if not include_pci_all).
-    device_scopes: AdmittedVec<(u8, u8, u8)>, // (bus, device, function)
+    /// Specific PCI endpoint / bridge scopes handled (if not include_pci_all).
+    device_scopes: AdmittedVec<PciScopeMatch>,
 
     /// Hardware version.
     version: (u8, u8),
@@ -1216,10 +1396,22 @@ impl VtdUnit {
         let cap = unsafe { Self::read_reg64(reg_base, VTD_REG_CAP) };
         let ecap = unsafe { Self::read_reg64(reg_base, VTD_REG_ECAP) };
 
+        // Reject reserved CAP.ND == 7 (Intel VT-d Spec §10.4.2).
+        if (cap & CAP_ND_MASK) == 7 {
+            return Err(VtdError::InvalidRegisterWindow);
+        }
+
         let window =
             register_window::decode(ver, cap, ecap).ok_or(VtdError::InvalidRegisterWindow)?;
         register_mapping.extend(window.mapped_bytes)?;
         let version = window.version;
+
+        // If hardware page-table walks are non-coherent (ECAP.C == 0), latch the
+        // crate-wide cache-flush requirement so SLPT/IRTE/Root/Context/QI writes
+        // issue CLFLUSH + MFENCE before hardware invalidation.
+        if (ecap & ECAP_C) == 0 {
+            crate::mark_non_coherent_unit();
+        }
 
         // Polling is the only wired fault producer today. Explicitly mask the
         // unconfigured fault vector before any later unit publication instead
@@ -1232,16 +1424,44 @@ impl VtdUnit {
         // Calculate fault recording register offset
         let fault_offset = window.fault_offset;
 
-        // Extract device scopes
+        // Extract PCI device/bridge scopes (ignoring non-PCI IOAPIC/HPET scopes
+        // and walking multi-hop bridge hierarchies).
+        let segment = drhd.segment();
         let mut device_scopes = AdmittedVec::new(HeapClass::Device);
         device_scopes
             .try_reserve_exact(drhd.device_scopes().len())
             .map_err(|_| VtdError::HardwareInitFailed)?;
         for scope in drhd.device_scopes() {
-            if let Some(&(dev, func)) = scope.path.last() {
-                device_scopes
-                    .push_reserved((scope.start_bus, dev, func))
-                    .map_err(|_| VtdError::HardwareInitFailed)?;
+            match scope.scope_type {
+                crate::dmar::DeviceScopeType::PciEndpoint => {
+                    if let Some((bus, dev, func)) = scope.resolve_target_bdf(segment) {
+                        device_scopes
+                            .push_reserved(PciScopeMatch::Endpoint {
+                                bus,
+                                device: dev,
+                                function: func,
+                            })
+                            .map_err(|_| VtdError::HardwareInitFailed)?;
+                    }
+                }
+                crate::dmar::DeviceScopeType::PciBridge => {
+                    if let Some((
+                        (bridge_bus, bridge_device, bridge_function),
+                        (secondary_bus, subordinate_bus),
+                    )) = scope.resolve_bridge_scope(segment)
+                    {
+                        device_scopes
+                            .push_reserved(PciScopeMatch::Bridge {
+                                bridge_bus,
+                                bridge_device,
+                                bridge_function,
+                                secondary_bus,
+                                subordinate_bus,
+                            })
+                            .map_err(|_| VtdError::HardwareInitFailed)?;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1291,6 +1511,33 @@ impl VtdUnit {
         self.segment
     }
 
+    /// Whether this unit is an `INCLUDE_PCI_ALL` catch-all DRHD.
+    #[inline]
+    pub fn include_pci_all(&self) -> bool {
+        self.include_pci_all
+    }
+
+    /// Whether hardware page-table walks are cache-coherent (`ECAP.C == 1`).
+    #[inline]
+    pub fn supports_page_walk_coherency(&self) -> bool {
+        (self.ecap & ECAP_C) != 0
+    }
+
+    #[inline]
+    fn flush_cache_if_needed(&self, ptr: *const u8, len: usize) {
+        if !self.supports_page_walk_coherency() {
+            crate::flush_vtd_cache_range(ptr, len);
+        }
+    }
+
+    /// Check if this unit explicitly lists `device` in its DRHD device scopes.
+    pub fn handles_device_explicit(&self, device: &PciDeviceId) -> bool {
+        if device.segment != self.segment {
+            return false;
+        }
+        self.device_scopes.iter().any(|scope| scope.matches(device))
+    }
+
     /// Check if this unit handles a specific device.
     pub fn handles_device(&self, device: &PciDeviceId) -> bool {
         if device.segment != self.segment {
@@ -1301,9 +1548,7 @@ impl VtdUnit {
             return true;
         }
 
-        self.device_scopes.iter().any(|&(bus, dev, func)| {
-            bus == device.bus && dev == device.device && func == device.function
-        })
+        self.handles_device_explicit(device)
     }
 
     /// Check if a domain is attached to this unit.
@@ -1364,6 +1609,7 @@ impl VtdUnit {
         }
         let virt = phys_to_virt(frame.start_address());
         unsafe { ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 2 * QI_QUEUE_BYTES) };
+        self.flush_cache_if_needed(virt.as_ptr::<u8>(), 2 * QI_QUEUE_BYTES);
         *slot = Some(QueuedInvalidationQueue {
             phys,
             virt: virt.as_mut_ptr::<QiDescriptor>(),
@@ -1443,6 +1689,12 @@ impl VtdUnit {
             write_volatile(queue.status, 0);
             write_volatile(queue.virt.add(index), request);
             write_volatile(queue.virt.add(wait_index), wait);
+            self.flush_cache_if_needed(queue.status as *const u8, core::mem::size_of::<u32>());
+            self.flush_cache_if_needed(queue.virt.add(index) as *const u8, QI_DESCRIPTOR_BYTES);
+            self.flush_cache_if_needed(
+                queue.virt.add(wait_index) as *const u8,
+                QI_DESCRIPTOR_BYTES,
+            );
         }
         core::sync::atomic::fence(Ordering::SeqCst);
         queue.tail = next;
@@ -1492,16 +1744,40 @@ impl VtdUnit {
             }
         }
         match request {
-            CacheInvalidation::ContextDevice(_) | CacheInvalidation::ContextGlobal => {
+            CacheInvalidation::ContextDevice { .. } | CacheInvalidation::ContextGlobal => {
                 self.wait_context_complete()?;
                 let command = match request {
-                    CacheInvalidation::ContextDevice(sid) => {
-                        CCMD_ICC | CCMD_CIRG_DEVICE | (u64::from(sid) << 16)
+                    CacheInvalidation::ContextDevice {
+                        domain_id,
+                        source_id,
+                    } => {
+                        CCMD_ICC
+                            | CCMD_CIRG_DEVICE
+                            | u64::from(domain_id)
+                            | (u64::from(source_id) << 16)
                     }
                     _ => CCMD_ICC | CCMD_CIRG_GLOBAL,
                 };
                 unsafe { Self::write_reg64(self.reg_base, VTD_REG_CCMD, command) };
                 self.wait_context_complete()
+            }
+            CacheInvalidation::IotlbPage {
+                domain_id,
+                iova,
+                addr_mask,
+            } => {
+                self.wait_iotlb_complete()?;
+                let iva = (iova & !0xFFF) | u64::from(addr_mask & 0x3F);
+                let command = IOTLB_IVT
+                    | IOTLB_DR
+                    | IOTLB_DW
+                    | IOTLB_IIRG_PAGE
+                    | (u64::from(domain_id) << 32);
+                unsafe {
+                    Self::write_reg64(self.reg_base, self.iotlb_offset, iva);
+                    Self::write_reg64(self.reg_base, self.iotlb_offset + 8, command);
+                }
+                self.wait_iotlb_complete()
             }
             CacheInvalidation::IotlbDomain(_) | CacheInvalidation::IotlbGlobal => {
                 self.wait_iotlb_complete()?;
@@ -1749,6 +2025,7 @@ impl VtdUnit {
         unsafe {
             ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, size_of::<RootTable>());
         }
+        self.flush_cache_if_needed(virt.as_ptr::<u8>(), size_of::<RootTable>());
 
         // Atomically install the root table (only if still zero)
         match self
@@ -1832,11 +2109,15 @@ impl VtdUnit {
         unsafe {
             ptr::write_bytes(ctx_virt.as_mut_ptr::<u8>(), 0, size_of::<ContextTable>());
         }
+        self.flush_cache_if_needed(ctx_virt.as_ptr::<u8>(), size_of::<ContextTable>());
 
         // Atomically install the root entry (only if still zero)
         let new_entry = RootEntry::new(ctx_phys);
         match entry_atomic.compare_exchange(0, new_entry.lo, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(unsafe { &mut *ctx_virt.as_mut_ptr::<ContextTable>() }),
+            Ok(_) => {
+                self.flush_cache_if_needed(entry_ptr as *const u8, size_of::<RootEntry>());
+                Ok(unsafe { &mut *ctx_virt.as_mut_ptr::<ContextTable>() })
+            }
             Err(existing) => {
                 // Another CPU installed an entry; free our allocation
                 buddy_allocator::free_physical_pages(frame, 1);
@@ -1965,12 +2246,18 @@ impl VtdUnit {
                 core::sync::atomic::fence(Ordering::Release);
                 write_volatile(&mut entry.hi, 0);
             }
+            self.flush_cache_if_needed(
+                entry as *const ContextEntry as *const u8,
+                size_of::<ContextEntry>(),
+            );
             if recorded {
                 if let Some(record) = devices.records.get_mut(&source_id) {
                     record.state = AttachmentState::FaultQuarantined;
                 }
             }
-            let context_result = self.invalidate_context_device_raw(device);
+            // Prior cached DID for an untracked context entry is unknown/untrusted,
+            // so retire the entire context cache globally instead of guessing DID.
+            let context_result = self.invalidate_context_global_raw();
             let iotlb_result = self.invalidate_iotlb_global_raw();
             self.cache_poisoned.store(true, Ordering::Release);
             let _ = context_result.and(iotlb_result);
@@ -2083,11 +2370,15 @@ impl VtdUnit {
             core::sync::atomic::fence(Ordering::Release);
             write_volatile(&mut entry.lo, ctx_entry.lo);
         }
+        self.flush_cache_if_needed(
+            entry as *const ContextEntry as *const u8,
+            size_of::<ContextEntry>(),
+        );
 
         // Run both invalidations even if the first one fails. They use distinct
         // hardware command registers; attempting the second can still reduce
         // exposure, while any missing acknowledgement poisons the attachment.
-        let context_result = self.invalidate_context_device_raw(device);
+        let context_result = self.invalidate_context_device_raw(domain.id(), device);
         let iotlb_result = self.invalidate_iotlb_domain_raw(domain.id());
         let completion = attach_completion_state(context_result.is_ok(), iotlb_result.is_ok());
         if let AttachmentState::Poisoned(disposition) = completion {
@@ -2215,6 +2506,10 @@ impl VtdUnit {
                         core::sync::atomic::fence(Ordering::Release);
                         write_volatile(&mut entry.hi, 0);
                     }
+                    self.flush_cache_if_needed(
+                        entry as *const ContextEntry as *const u8,
+                        size_of::<ContextEntry>(),
+                    );
                 }
             }
             // An absent root/context entry is already in the cleared disposition;
@@ -2226,7 +2521,7 @@ impl VtdUnit {
         // Cache commands are retryable after a prior timeout once the command
         // register becomes idle. Run both and retain ClearedNeedsFlush on any
         // ambiguous acknowledgement.
-        let context_result = self.invalidate_context_device_raw(device);
+        let context_result = self.invalidate_context_device_raw(domain_id, device);
         let iotlb_result = self.invalidate_iotlb_domain_raw(domain_id);
         if let Some(AttachmentState::Poisoned(disposition)) =
             detach_completion_state(context_result.is_ok(), iotlb_result.is_ok())
@@ -2282,43 +2577,50 @@ impl VtdUnit {
             return Err(IommuError::PermissionDenied);
         }
 
-        // Serialize PCI config space access
-        let _pci_lock = crate::PCI_CONFIG_LOCK.lock();
+        // Serialize PCI config space access (IRQ-safe on bare metal so fault
+        // containment cannot deadlock with process-context PCI scans).
+        let run_bme_disable = || -> IommuResult<u16> {
+            let _pci_lock = crate::PCI_CONFIG_LOCK.lock();
 
-        // Validate device exists by checking vendor ID
-        let vendor_device = crate::pci_cfg_read32(device.bus, device.device, device.function, 0x00);
-        let vendor = (vendor_device & 0xFFFF) as u16;
-        if vendor == crate::PCI_VENDOR_INVALID {
-            return Err(IommuError::DeviceNotFound);
-        }
+            // Validate device exists by checking vendor ID
+            let vendor_device =
+                crate::pci_cfg_read32(device.bus, device.device, device.function, 0x00);
+            let vendor = (vendor_device & 0xFFFF) as u16;
+            if vendor == crate::PCI_VENDOR_INVALID {
+                return Err(IommuError::DeviceNotFound);
+            }
 
-        // Read current command register
-        let command = crate::pci_cfg_read16(
-            device.bus,
-            device.device,
-            device.function,
-            crate::PCI_COMMAND_OFFSET,
-        );
+            // Read current command register
+            let command = crate::pci_cfg_read16(
+                device.bus,
+                device.device,
+                device.function,
+                crate::PCI_COMMAND_OFFSET,
+            );
 
-        // Clear bus master enable bit
-        let new_command = command & !crate::PCI_COMMAND_BUS_MASTER;
-        crate::pci_cfg_write16(
-            device.bus,
-            device.device,
-            device.function,
-            crate::PCI_COMMAND_OFFSET,
-            new_command,
-        );
+            // Clear bus master enable bit
+            let new_command = command & !crate::PCI_COMMAND_BUS_MASTER;
+            crate::pci_cfg_write16(
+                device.bus,
+                device.device,
+                device.function,
+                crate::PCI_COMMAND_OFFSET,
+                new_command,
+            );
 
-        // Verify the write took effect (read-back check)
-        let verify = crate::pci_cfg_read16(
-            device.bus,
-            device.device,
-            device.function,
-            crate::PCI_COMMAND_OFFSET,
-        );
+            // Verify the write took effect (read-back check)
+            Ok(crate::pci_cfg_read16(
+                device.bus,
+                device.device,
+                device.function,
+                crate::PCI_COMMAND_OFFSET,
+            ))
+        };
 
-        drop(_pci_lock);
+        #[cfg(target_os = "none")]
+        let verify = x86_64::instructions::interrupts::without_interrupts(run_bme_disable)?;
+        #[cfg(not(target_os = "none"))]
+        let verify = run_bme_disable()?;
 
         if verify & crate::PCI_COMMAND_BUS_MASTER == 0 {
             Ok(())
@@ -2358,6 +2660,10 @@ impl VtdUnit {
             core::sync::atomic::fence(Ordering::Release);
             write_volatile(&mut entry.hi, 0);
         }
+        self.flush_cache_if_needed(
+            entry as *const ContextEntry as *const u8,
+            size_of::<ContextEntry>(),
+        );
         Ok(Some(domain_id))
     }
 
@@ -2378,6 +2684,10 @@ impl VtdUnit {
                 core::sync::atomic::fence(Ordering::Release);
                 write_volatile(&mut root_entry.hi, 0);
             }
+            self.flush_cache_if_needed(
+                root_entry as *const RootEntry as *const u8,
+                size_of::<RootEntry>(),
+            );
         }
         Ok(())
     }
@@ -2430,7 +2740,13 @@ impl VtdUnit {
             registry.mark_incomplete();
         }
 
-        let context_result = self.invalidate_context_device_raw(&device);
+        let context_result = match (ownership_mismatch, hardware_domain) {
+            (false, Some(did)) => self.invalidate_context_device_raw(did, &device),
+            // If ownership is mismatched or the cleared context entry was already
+            // absent, we cannot prove which DID is cached for this SID, so issue a
+            // global context-cache invalidation.
+            _ => self.invalidate_context_global_raw(),
+        };
         let iotlb_result = self.invalidate_iotlb_global_raw();
         let result = context_result.and(iotlb_result);
         if result.is_err() {
@@ -2474,6 +2790,10 @@ impl VtdUnit {
                     core::sync::atomic::fence(Ordering::Release);
                     write_volatile(&mut root_entry.hi, 0);
                 }
+                self.flush_cache_if_needed(
+                    root_entry as *const RootEntry as *const u8,
+                    size_of::<RootEntry>(),
+                );
                 continue;
             }
             let context_virt = phys_to_virt(PhysAddr::new(context_phys));
@@ -2497,6 +2817,10 @@ impl VtdUnit {
                     core::sync::atomic::fence(Ordering::Release);
                     write_volatile(&mut entry.hi, 0);
                 }
+                self.flush_cache_if_needed(
+                    entry as *const ContextEntry as *const u8,
+                    size_of::<ContextEntry>(),
+                );
                 if let Some(record) = registry.records.get_mut(&source_id) {
                     record.state = AttachmentState::FaultQuarantined;
                 }
@@ -2565,16 +2889,28 @@ impl VtdUnit {
         context_result.and(iotlb_result)
     }
 
-    /// Invalidate IOTLB entries for a specific range.
+    /// Invalidate IOTLB entries for a specific range, using Page-Selective
+    /// Invalidation (PSI) when `CAP.PSI` and `CAP.MAMV` cover the range and
+    /// falling back to domain-wide invalidation otherwise.
     pub fn invalidate_iotlb_range(
         &self,
         domain_id: DomainId,
-        _iova: u64,
-        _size: usize,
+        iova: u64,
+        size: usize,
     ) -> IommuResult<()> {
-        // Domain-wide invalidation is the conservative fallback even when PSI
-        // exists. Delegating unconditionally also preserves poison/TE checks.
-        self.invalidate_iotlb_domain(domain_id)
+        if !self.cache_healthy() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        let _table_guard = self.table_lock.lock();
+        if !self.cache_healthy() {
+            return Err(IommuError::HardwareInitFailed);
+        }
+        let request = select_iotlb_invalidation(self.cap, domain_id, iova, size);
+        let result = self.invalidate_cache_raw(request, false);
+        if result.is_err() {
+            self.cache_poisoned.store(true, Ordering::Release);
+        }
+        result
     }
 
     /// Atomically decide attachment participation and invalidate under the
@@ -2585,8 +2921,8 @@ impl VtdUnit {
     pub fn invalidate_iotlb_range_if_attached(
         &self,
         domain_id: DomainId,
-        _iova: u64,
-        _size: usize,
+        iova: u64,
+        size: usize,
     ) -> IommuResult<()> {
         let _table_guard = self.table_lock.lock();
         if !self.cache_healthy() {
@@ -2595,7 +2931,10 @@ impl VtdUnit {
         let (complete, attached) = self.attachment_registry_state(domain_id);
         let result = match iotlb_retirement_scope(complete, attached) {
             IotlbRetirementScope::Skip => return Ok(()),
-            IotlbRetirementScope::Domain => self.invalidate_iotlb_domain_raw(domain_id),
+            IotlbRetirementScope::Domain => {
+                let request = select_iotlb_invalidation(self.cap, domain_id, iova, size);
+                self.invalidate_cache_raw(request, false)
+            }
             IotlbRetirementScope::Global => self.invalidate_global_caches_raw(),
         };
         if result.is_err() {
@@ -2617,26 +2956,45 @@ impl VtdUnit {
     }
 
     /// Cleanup-side variant used by retryable unmap. It deliberately attempts
-    /// a fresh domain invalidation even after sticky poison; failure retains the
+    /// a fresh invalidation even after sticky poison; failure retains the
     /// mapping tombstone, while success permits that one ownership transaction
     /// to retire without declaring the whole unit healthy again.
     pub fn retire_iotlb_range_if_attached(
         &self,
         domain_id: DomainId,
-        _iova: u64,
-        _size: usize,
+        iova: u64,
+        size: usize,
     ) -> IommuResult<()> {
         let _table_guard = self.table_lock.lock();
         let (complete, attached) = self.attachment_registry_state(domain_id);
         let result = match iotlb_retirement_scope(complete, attached) {
             IotlbRetirementScope::Skip => return Ok(()),
-            IotlbRetirementScope::Domain => self.invalidate_iotlb_domain_raw(domain_id),
+            IotlbRetirementScope::Domain => {
+                let request = select_iotlb_invalidation(self.cap, domain_id, iova, size);
+                self.invalidate_cache_raw(request, false)
+            }
             IotlbRetirementScope::Global => self.invalidate_global_caches_raw(),
         };
         if result.is_err() {
             self.cache_poisoned.store(true, Ordering::Release);
         }
         result
+    }
+
+    /// Resolve the context-cache invalidation granularity for `device`:
+    /// device-selective when the registry is complete and records `device`'s
+    /// exact DID, or global fallback if ownership is untracked/incomplete.
+    fn context_invalidation_for_device(&self, device: &PciDeviceId) -> CacheInvalidation {
+        let devices = self.attached_devices.lock();
+        if devices.complete {
+            if let Some(record) = devices.records.get(&device.source_id()) {
+                return CacheInvalidation::ContextDevice {
+                    domain_id: record.domain_id,
+                    source_id: device.source_id(),
+                };
+            }
+        }
+        CacheInvalidation::ContextGlobal
     }
 
     /// Invalidate context cache for a specific device.
@@ -2652,7 +3010,8 @@ impl VtdUnit {
         if !self.cache_healthy() {
             return Err(IommuError::HardwareInitFailed);
         }
-        let result = self.invalidate_context_device_raw(device);
+        let req = self.context_invalidation_for_device(device);
+        let result = self.invalidate_cache_raw(req, false);
         if result.is_err() {
             self.cache_poisoned.store(true, Ordering::Release);
         }
@@ -2664,16 +3023,26 @@ impl VtdUnit {
         if !self.cache_healthy() {
             return Err(IommuError::HardwareInitFailed);
         }
-        let result =
-            self.invalidate_cache_raw(CacheInvalidation::ContextDevice(device.source_id()), true);
+        let req = self.context_invalidation_for_device(device);
+        let result = self.invalidate_cache_raw(req, true);
         if result.is_err() && result != Err(IommuError::WouldBlock) {
             self.cache_poisoned.store(true, Ordering::Release);
         }
         result
     }
 
-    fn invalidate_context_device_raw(&self, device: &PciDeviceId) -> IommuResult<()> {
-        self.invalidate_cache_raw(CacheInvalidation::ContextDevice(device.source_id()), false)
+    fn invalidate_context_device_raw(
+        &self,
+        domain_id: DomainId,
+        device: &PciDeviceId,
+    ) -> IommuResult<()> {
+        self.invalidate_cache_raw(
+            CacheInvalidation::ContextDevice {
+                domain_id,
+                source_id: device.source_id(),
+            },
+            false,
+        )
     }
 
     fn invalidate_context_global_raw(&self) -> IommuResult<()> {
@@ -2682,14 +3051,18 @@ impl VtdUnit {
 
     /// Wait for context cache invalidation to complete.
     fn wait_context_complete(&self) -> IommuResult<()> {
-        for _ in 0..1000 {
+        if poll_until_budget(VTD_REG_POLL_LIMIT, || {
             let val = unsafe { Self::read_reg64(self.reg_base, VTD_REG_CCMD) };
             if val & CCMD_ICC == 0 {
-                return Ok(());
+                Some(true)
+            } else {
+                None
             }
-            core::hint::spin_loop();
+        }) {
+            Ok(())
+        } else {
+            Err(IommuError::HardwareInitFailed)
         }
-        Err(IommuError::HardwareInitFailed)
     }
 
     /// Enable DMA translation.
@@ -2906,38 +3279,50 @@ impl VtdUnit {
 
     /// Wait for IOTLB invalidation to complete.
     fn wait_iotlb_complete(&self) -> IommuResult<()> {
-        for _ in 0..1000 {
+        if poll_until_budget(VTD_REG_POLL_LIMIT, || {
             let val = unsafe { Self::read_reg64(self.reg_base, self.iotlb_offset + 8) };
             if val & IOTLB_IVT == 0 {
-                return Ok(());
+                Some(true)
+            } else {
+                None
             }
-            core::hint::spin_loop();
+        }) {
+            Ok(())
+        } else {
+            Err(IommuError::HardwareInitFailed)
         }
-        Err(IommuError::HardwareInitFailed)
     }
 
     /// Wait for status bit to be set.
     fn wait_status(&self, bit: u32) -> Result<(), VtdError> {
-        for _ in 0..1000 {
+        if poll_until_budget(VTD_REG_POLL_LIMIT, || {
             let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
             if status & bit != 0 {
-                return Ok(());
+                Some(true)
+            } else {
+                None
             }
-            core::hint::spin_loop();
+        }) {
+            Ok(())
+        } else {
+            Err(VtdError::HardwareTimeout)
         }
-        Err(VtdError::HardwareTimeout)
     }
 
     /// Wait for status bit to clear.
     fn wait_status_clear(&self, bit: u32) -> Result<(), VtdError> {
-        for _ in 0..1000 {
+        if poll_until_budget(VTD_REG_POLL_LIMIT, || {
             let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
             if status & bit == 0 {
-                return Ok(());
+                Some(true)
+            } else {
+                None
             }
-            core::hint::spin_loop();
+        }) {
+            Ok(())
+        } else {
+            Err(VtdError::HardwareTimeout)
         }
-        Err(VtdError::HardwareTimeout)
     }
 
     /// Get hardware version.
@@ -2955,7 +3340,7 @@ impl VtdUnit {
         ((self.cap >> CAP_SAGAW_SHIFT) & CAP_SAGAW_MASK) as u8
     }
 
-    /// Get number of domains supported.
+    /// Get number of domains supported (returns 0 for reserved `CAP.ND == 7`).
     pub fn num_domains(&self) -> u32 {
         let nd = (self.cap & CAP_ND_MASK) as u32;
         match nd {
@@ -2966,7 +3351,7 @@ impl VtdUnit {
             4 => 4096,
             5 => 16384,
             6 => 65536,
-            _ => 256,
+            _ => 0,
         }
     }
 
@@ -3255,10 +3640,31 @@ mod tests {
     #[test]
     fn qi_descriptors_match_legacy_raw_words() {
         assert_eq!(
-            CacheInvalidation::ContextDevice(0x28).descriptor().lo,
+            CacheInvalidation::ContextDevice {
+                domain_id: 0,
+                source_id: 0x28,
+            }
+            .descriptor()
+            .lo,
             0x0000_0028_0000_0031
         );
+        assert_eq!(
+            CacheInvalidation::ContextDevice {
+                domain_id: 0x1234,
+                source_id: 0x0028,
+            }
+            .descriptor()
+            .lo,
+            0x0000_0028_1234_0031
+        );
         assert_eq!(CacheInvalidation::ContextGlobal.descriptor().lo, 0x11);
+        let psi = CacheInvalidation::IotlbPage {
+            domain_id: 0x1234,
+            iova: 0x0000_0000_1234_5000,
+            addr_mask: 2,
+        }
+        .descriptor();
+        assert_eq!((psi.lo, psi.hi), (0x1234_00f2, 0x0000_0000_1234_5002));
         assert_eq!(
             CacheInvalidation::IotlbDomain(0x1234).descriptor().lo,
             0x1234_00e2
@@ -3269,6 +3675,38 @@ mod tests {
         assert_eq!(
             gsts_to_gcmd(GSTS_IRTPS | GSTS_IRES | GSTS_QIES),
             GCMD_IRE | GCMD_QIE
+        );
+    }
+
+    #[test]
+    fn select_iotlb_invalidation_uses_psi_within_mamv_and_falls_back() {
+        let cap_psi_mamv9 = CAP_PSI | (9u64 << CAP_MAMV_SHIFT);
+        assert_eq!(
+            select_iotlb_invalidation(cap_psi_mamv9, 3, 0x0010_5000, 4096),
+            CacheInvalidation::IotlbPage {
+                domain_id: 3,
+                iova: 0x0010_5000,
+                addr_mask: 0,
+            }
+        );
+        // Two pages crossing an 8 KiB boundary require addr_mask = 2 (16 KiB aligned).
+        assert_eq!(
+            select_iotlb_invalidation(cap_psi_mamv9, 3, 0x1000, 8192),
+            CacheInvalidation::IotlbPage {
+                domain_id: 3,
+                iova: 0x0000,
+                addr_mask: 2,
+            }
+        );
+        // Exceeds MAMV=9 (> 512 pages) -> falls back to domain-wide flush.
+        assert_eq!(
+            select_iotlb_invalidation(cap_psi_mamv9, 3, 0x0020_0000, 1024 * 4096),
+            CacheInvalidation::IotlbDomain(3)
+        );
+        // Without CAP.PSI -> always domain-wide flush.
+        assert_eq!(
+            select_iotlb_invalidation(9u64 << CAP_MAMV_SHIFT, 3, 0x0010_5000, 4096),
+            CacheInvalidation::IotlbDomain(3)
         );
     }
 

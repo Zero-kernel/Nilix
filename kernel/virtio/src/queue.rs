@@ -9,7 +9,53 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use spin::Mutex;
 
-use crate::{rmb, wmb, VringAvail, VringDesc, VringUsed, VringUsedElem};
+use crate::{mb, rmb, wmb, VringAvail, VringDesc, VringUsed, VringUsedElem};
+
+/// Execute `f` with local interrupts masked on bare-metal x86_64 so VirtIO IRQ
+/// handlers on the same CPU cannot self-deadlock against process-context queue
+/// locks. Restores the caller's IF bit via RAII even on unwind.
+#[inline]
+fn without_irq<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        struct IrqRestore(bool);
+        impl Drop for IrqRestore {
+            #[inline]
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: Restores caller's previously-enabled IF flag; no `nomem`
+                    // so the compiler cannot reorder lock operations past `sti`.
+                    unsafe {
+                        core::arch::asm!("sti", options(nostack, preserves_flags));
+                    }
+                }
+            }
+        }
+        let rflags: u64;
+        // SAFETY: `pushfq; pop` touches the stack so do not mark `nomem`/`nostack`.
+        unsafe {
+            core::arch::asm!(
+                "pushfq",
+                "pop {flags}",
+                "cli",
+                flags = out(reg) rflags,
+                options(preserves_flags)
+            );
+        }
+        let _restore = IrqRestore((rflags & (1 << 9)) != 0);
+        f()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        f()
+    }
+}
+
+/// Unified descriptor free-list and allocation bitmap protected by one lock.
+struct DescPool {
+    free_list: Vec<u16>,
+    alloc_bitmap: Vec<bool>,
+}
 
 /// Generic virtqueue implementation shared by VirtIO drivers.
 ///
@@ -28,11 +74,12 @@ pub struct VirtQueue {
     avail: *mut VringAvail,
     /// Used ring.
     used: *mut VringUsed,
-    /// Free descriptor stack.
-    free_list: Mutex<Vec<u16>>,
-    /// Allocation bitmap to track which descriptors are in use.
-    /// Prevents freeing descriptors that were never allocated (forged next pointers).
-    alloc_bitmap: Mutex<Vec<bool>>,
+    /// Unified descriptor free stack and allocation bitmap (IRQ-safe).
+    desc_pool: Mutex<DescPool>,
+    /// Serializes available-ring index/slot updates (IRQ-safe).
+    avail_lock: Mutex<()>,
+    /// Serializes used-ring consumption and cursor updates (IRQ-safe).
+    used_lock: Mutex<()>,
     /// Last seen used index.
     last_used_idx: AtomicU16,
     /// Physical address of descriptor table.
@@ -133,8 +180,12 @@ impl VirtQueue {
             desc,
             avail,
             used,
-            free_list: Mutex::new(free_list),
-            alloc_bitmap: Mutex::new(alloc_bitmap),
+            desc_pool: Mutex::new(DescPool {
+                free_list,
+                alloc_bitmap,
+            }),
+            avail_lock: Mutex::new(()),
+            used_lock: Mutex::new(()),
             last_used_idx: AtomicU16::new(0),
             desc_phys,
             avail_phys,
@@ -180,15 +231,12 @@ impl VirtQueue {
         if self.fatal.load(Ordering::Acquire) {
             return None;
         }
-        // LOCK ORDER FIX: Lock alloc_bitmap first, then free_list
-        // This matches the order in free_desc to prevent deadlock
-        let mut alloc = self.alloc_bitmap.lock();
-        let mut free = self.free_list.lock();
-
-        let idx = free.pop()?;
-        // Mark descriptor as allocated
-        alloc[idx as usize] = true;
-        Some(idx)
+        without_irq(|| {
+            let mut pool = self.desc_pool.lock();
+            let idx = pool.free_list.pop()?;
+            pool.alloc_bitmap[idx as usize] = true;
+            Some(idx)
+        })
     }
 
     /// Free a descriptor back to the free list.
@@ -196,37 +244,30 @@ impl VirtQueue {
     /// # R43-3 + R44-8 FIX: Added bounds check, allocation tracking, and double-free detection
     /// - Validates index is within queue bounds
     /// - Checks descriptor was actually allocated before freeing
-    /// - Ignores duplicate free attempts to prevent descriptor aliasing
+    /// - Ignores duplicate free attempts in O(1) via `alloc_bitmap`
     pub fn free_desc(&self, idx: u16) {
-        // Bounds check
         if idx >= self.size {
             return;
         }
 
-        // LOCK ORDER FIX: Lock alloc_bitmap first, then free_list
-        let mut alloc = self.alloc_bitmap.lock();
-        let mut free = self.free_list.lock();
-
-        // Check if descriptor was allocated
-        // This prevents freeing forged descriptors from malicious device
-        if !alloc.get(idx as usize).copied().unwrap_or(false) {
-            // Was not allocated - reject (forged free or double-free)
-            return;
-        }
-
-        // Detect double-free (redundant with above, but extra safety)
-        if free.contains(&idx) {
-            return;
-        }
-
-        // Mark as deallocated and add to free list
-        alloc[idx as usize] = false;
-        free.push(idx);
+        without_irq(|| {
+            let mut pool = self.desc_pool.lock();
+            if !pool
+                .alloc_bitmap
+                .get(idx as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                return;
+            }
+            pool.alloc_bitmap[idx as usize] = false;
+            pool.free_list.push(idx);
+        });
     }
 
     /// Get the number of available descriptors.
     pub fn available_descs(&self) -> usize {
-        self.free_list.lock().len()
+        without_irq(|| self.desc_pool.lock().free_list.len())
     }
 
     /// Push a descriptor chain to the available ring.
@@ -237,19 +278,26 @@ impl VirtQueue {
         if self.fatal.load(Ordering::Acquire) || head >= self.size || self.size == 0 {
             return;
         }
-        let avail = &mut *self.avail;
-        let idx = read_volatile(&avail.idx);
-        let ring_idx = (idx % self.size) as usize;
+        without_irq(|| {
+            let _guard = self.avail_lock.lock();
+            if self.fatal.load(Ordering::Acquire) {
+                return;
+            }
+            let avail = &mut *self.avail;
+            let idx = read_volatile(&avail.idx);
+            let ring_idx = (idx % self.size) as usize;
 
-        // Write to ring
-        let ring_ptr = avail.ring.as_mut_ptr();
-        write_volatile(ring_ptr.add(ring_idx), head);
+            // Write to ring
+            let ring_ptr = avail.ring.as_mut_ptr();
+            write_volatile(ring_ptr.add(ring_idx), head);
 
-        // Memory barrier before updating idx
-        wmb();
+            // Memory barrier before updating idx
+            wmb();
 
-        // Update index
-        write_volatile(&mut avail.idx, idx.wrapping_add(1));
+            // Update index and ensure visibility before any subsequent doorbell kick.
+            write_volatile(&mut avail.idx, idx.wrapping_add(1));
+            mb();
+        });
     }
 
     /// Check if there are used entries to process.
@@ -260,86 +308,61 @@ impl VirtQueue {
         unsafe {
             let used = &*self.used;
             let used_idx = read_volatile(&used.idx);
-            let last = self.last_used_idx.load(Ordering::Relaxed);
+            let last = self.last_used_idx.load(Ordering::Acquire);
             used_idx != last
         }
     }
 
     /// Pop a used entry from the used ring.
     ///
-    /// Returns `None` if no used entries are available.
+    /// Returns `None` if no used entries are available or the queue is quarantined.
     ///
     /// # R44-5 FIX: Validates used.idx jumps to prevent reading stale ring slots.
     /// A malformed jump poisons the queue; the owner must reset before reuse.
     pub fn pop_used(&self) -> Option<VringUsedElem> {
-        unsafe {
-            let used = &*self.used;
-            let used_idx = read_volatile(&used.idx);
-            let last = self.last_used_idx.load(Ordering::Relaxed);
-
-            // Calculate how many entries are available
-            let available = used_idx.wrapping_sub(last);
-            if available == 0 {
+        if self.fatal.load(Ordering::Acquire) {
+            return None;
+        }
+        without_irq(|| {
+            let _guard = self.used_lock.lock();
+            if self.fatal.load(Ordering::Acquire) {
                 return None;
             }
+            unsafe {
+                let used = &*self.used;
+                let used_idx = read_volatile(&used.idx);
+                let last = self.last_used_idx.load(Ordering::Acquire);
 
-            // Reject implausible jumps in used.idx
-            // A malicious device could jump used.idx far ahead to make us read
-            // stale ring slots and free unrelated descriptor chains.
-            //
-            // Also reject backward movement (rewind) to prevent
-            // stale-slot replay attacks. When used_idx moves backward without a
-            // proper wrap, a malicious device could cause us to re-read old slots
-            // and double-free descriptors we already processed.
-            //
-            // Detection logic:
-            // - `available > self.size` indicates an abnormal jump
-            // - If `used_idx < last` (backward move without wrap), poison the
-            //   queue and keep `last_used_idx` unchanged for reset recovery
-            // - If forward jump (wrapped or too far ahead), poison the queue
-            if available > self.size {
-                if used_idx < last {
-                    // A rewind is just as unreconcilable as an oversized
-                    // forward jump: retaining the cursor would permanently
-                    // stall the queue while leaving any outstanding chains
-                    // allocated.  Quarantine until the owner resets it.
+                // Calculate how many entries are available
+                let available = used_idx.wrapping_sub(last);
+                if available == 0 {
+                    return None;
+                }
+
+                // Reject implausible jumps in used.idx
+                if available > self.size {
                     self.fatal.store(true, Ordering::Release);
                     return None;
                 }
-                // Forward jump: quarantine the queue.  Advancing `last` would
-                // permanently skip the intervening entries and leave every
-                // corresponding descriptor allocated forever.  The owning
-                // driver must reset and rebuild the queue before reuse.
-                self.fatal.store(true, Ordering::Release);
-                return None;
+
+                rmb();
+
+                let ring_idx = (last % self.size) as usize;
+                let ring_ptr = used.ring.as_ptr();
+                let elem = read_volatile(ring_ptr.add(ring_idx));
+
+                // Validate descriptor ID returned by the device.
+                if elem.id >= self.size as u32 {
+                    self.fatal.store(true, Ordering::Release);
+                    return None;
+                }
+
+                self.last_used_idx
+                    .store(last.wrapping_add(1), Ordering::Release);
+
+                Some(elem)
             }
-
-            rmb();
-
-            let ring_idx = (last % self.size) as usize;
-            let ring_ptr = used.ring.as_ptr();
-            let elem = read_volatile(ring_ptr.add(ring_idx));
-
-            // Validate descriptor ID returned by the device.
-            // A malicious or buggy device could provide an out-of-bounds ID,
-            // causing callers' desc_mut(elem.id) to access memory beyond the
-            // descriptor table. Poison the queue and leave the cursor
-            // unchanged so the owner can reclaim all outstanding chains.
-            if elem.id >= self.size as u32 {
-                // A used entry with an impossible descriptor id cannot be
-                // reconciled with driver-owned inflight metadata. Quarantine the
-                // queue and leave `last_used_idx` unchanged so callers cannot
-                // silently orphan the outstanding chains. The owning driver must
-                // reset and rebuild the queue before reuse.
-                self.fatal.store(true, Ordering::Release);
-                return None;
-            }
-
-            self.last_used_idx
-                .store(last.wrapping_add(1), Ordering::Relaxed);
-
-            Some(elem)
-        }
+        })
     }
 
     /// Get mutable reference to a descriptor at the given index.
@@ -372,5 +395,39 @@ impl VirtQueue {
     #[inline]
     pub fn is_fatal(&self) -> bool {
         self.fatal.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn pop_used_stays_quarantined_after_fatal_poison() {
+        let size = 4u16;
+        let layout = VirtQueue::layout_size(size);
+        let mut backing = vec![0u8; layout + 4096];
+        let base_addr = (backing.as_mut_ptr() as usize + 4095) & !4095;
+        let vq = unsafe { VirtQueue::new(base_addr as u64, size, 0, 0) };
+
+        // Poison the queue via an out-of-bounds used.idx jump.
+        unsafe {
+            write_volatile(&mut (*vq.used).idx, size + 2);
+        }
+        assert!(vq.pop_used().is_none());
+        assert!(vq.is_fatal());
+
+        // Even if a malicious device later restores a valid used.idx and ring entry,
+        // pop_used() must remain quarantined.
+        unsafe {
+            write_volatile(&mut (*vq.used).idx, 1);
+            write_volatile(
+                (*vq.used).ring.as_mut_ptr(),
+                VringUsedElem { id: 0, len: 16 },
+            );
+        }
+        assert!(vq.pop_used().is_none());
+        assert!(vq.alloc_desc().is_none());
     }
 }

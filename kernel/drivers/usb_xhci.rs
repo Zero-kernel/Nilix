@@ -83,6 +83,8 @@ pub struct XhciRing {
     pub ring_phys: u64,
     entries: Vec<XhciTrb>,
     enqueue: usize,
+    dequeue: usize,
+    in_flight: usize,
     cycle: bool,
 }
 
@@ -92,30 +94,98 @@ impl XhciRing {
         if capacity < 2 {
             return None;
         }
-        let mut entries = Vec::with_capacity(capacity);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(capacity).ok()?;
         entries.resize(capacity, XhciTrb::default());
         Some(Self {
             ring_phys,
             entries,
             enqueue: 0,
+            dequeue: 0,
+            in_flight: 0,
             cycle: true,
         })
+    }
+
+    /// Publish a TRB to a ring slot using volatile field writes with a `Release`
+    /// fence before committing `control` (which carries the hardware cycle bit).
+    #[inline]
+    fn write_trb_ordered(slot: &mut XhciTrb, trb: XhciTrb) {
+        // SAFETY: `slot` is an exclusive mutable reference into `self.entries`.
+        unsafe {
+            core::ptr::write_volatile(&mut slot.param, trb.param);
+            core::ptr::write_volatile(&mut slot.status, trb.status);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            core::ptr::write_volatile(&mut slot.control, trb.control);
+        }
+    }
+
+    /// Number of usable non-Link TRB slots in this ring.
+    #[inline]
+    pub fn usable_capacity(&self) -> usize {
+        self.entries.len().saturating_sub(1)
+    }
+
+    /// Number of TRBs currently tracked as in-flight (`try_enqueue` without `advance_dequeue`).
+    #[inline]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// Advance the tracked consumer dequeue pointer after `count` TRBs complete.
+    pub fn advance_dequeue(&mut self, count: usize) {
+        let usable = self.usable_capacity();
+        if usable == 0 {
+            return;
+        }
+        let completed = count.min(self.in_flight);
+        self.dequeue = (self.dequeue + completed) % usable;
+        self.in_flight -= completed;
+    }
+
+    /// Enqueue one TRB onto the ring if at least one non-Link slot is free,
+    /// returning `None` when the ring is full so in-flight TRBs are never overwritten.
+    pub fn try_enqueue(
+        &mut self,
+        param: u64,
+        status: u32,
+        trb_type: u8,
+        flags: u32,
+    ) -> Option<(usize, u64)> {
+        let usable = self.usable_capacity();
+        if self.in_flight >= usable {
+            return None;
+        }
+        let res = self.enqueue_inner(param, status, trb_type, flags);
+        self.in_flight += 1;
+        Some(res)
     }
 
     /// Enqueue one TRB onto the ring, emitting a Link TRB with Toggle Cycle (`TC=1`)
     /// when wrapping back to index 0. Returns `(index, trb_phys_addr)`.
     pub fn enqueue(&mut self, param: u64, status: u32, trb_type: u8, flags: u32) -> (usize, u64) {
+        let usable = self.usable_capacity();
+        if self.in_flight < usable {
+            self.in_flight += 1;
+        } else if usable > 0 {
+            self.dequeue = (self.dequeue + 1) % usable;
+        }
+        self.enqueue_inner(param, status, trb_type, flags)
+    }
+
+    fn enqueue_inner(&mut self, param: u64, status: u32, trb_type: u8, flags: u32) -> (usize, u64) {
         let link_idx = self.entries.len() - 1;
         let idx = self.enqueue;
-        self.entries[idx] = XhciTrb::new(param, status, trb_type, self.cycle, flags);
-        let trb_phys = self.ring_phys + (idx as u64) * 16;
+        let trb = XhciTrb::new(param, status, trb_type, self.cycle, flags);
+        Self::write_trb_ordered(&mut self.entries[idx], trb);
+        let trb_phys = self.ring_phys.wrapping_add((idx as u64) * 16);
 
         self.enqueue += 1;
         if self.enqueue == link_idx {
             // Write Link TRB pointing back to `ring_phys` with Toggle Cycle bit (bit 1).
             const LINK_TC: u32 = 1 << 1;
-            self.entries[link_idx] =
-                XhciTrb::new(self.ring_phys, 0, TRB_TYPE_LINK, self.cycle, LINK_TC);
+            let link = XhciTrb::new(self.ring_phys, 0, TRB_TYPE_LINK, self.cycle, LINK_TC);
+            Self::write_trb_ordered(&mut self.entries[link_idx], link);
             self.enqueue = 0;
             self.cycle = !self.cycle;
         }
@@ -128,6 +198,10 @@ impl XhciRing {
 
     pub fn next_enqueue_index(&self) -> usize {
         self.enqueue
+    }
+
+    pub fn dequeue_index(&self) -> usize {
+        self.dequeue
     }
 
     pub fn entries(&self) -> &[XhciTrb] {
@@ -804,5 +878,22 @@ mod tests {
             dispatch_hid_tablet_report_for(0x0303, &[0x01, 0x10, 0x20, 0x30, 0x40, 0]).is_some()
         );
         assert_eq!(TABLET_EVENTS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn xhci_ring_try_enqueue_enforces_full_and_advances_dequeue() {
+        let mut ring = XhciRing::new(4, 0x8000_0000).unwrap();
+        assert_eq!(ring.usable_capacity(), 3);
+        assert!(ring.try_enqueue(1, 0, TRB_TYPE_NOOP_CMD, 0).is_some());
+        assert!(ring.try_enqueue(2, 0, TRB_TYPE_NOOP_CMD, 0).is_some());
+        assert!(ring.try_enqueue(3, 0, TRB_TYPE_NOOP_CMD, 0).is_some());
+        // Ring is now full (3 in-flight TRBs, slot 3 is Link TRB); must fail closed.
+        assert!(ring.try_enqueue(4, 0, TRB_TYPE_NOOP_CMD, 0).is_none());
+        assert_eq!(ring.in_flight(), 3);
+        // Completing 2 TRBs frees space without overwriting in-flight entries.
+        ring.advance_dequeue(2);
+        assert_eq!(ring.in_flight(), 1);
+        assert_eq!(ring.dequeue_index(), 2);
+        assert!(ring.try_enqueue(4, 0, TRB_TYPE_NOOP_CMD, 0).is_some());
     }
 }

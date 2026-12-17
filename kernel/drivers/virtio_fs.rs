@@ -179,9 +179,20 @@ impl VirtioFsSession {
         if self.in_flight.len() >= Self::MAX_IN_FLIGHT {
             return Err(());
         }
+        // Bound single FUSE request frames to 16 MiB and use fallible allocation
+        // so large/pressured requests return an error instead of panicking on OOM.
+        const MAX_FUSE_REQUEST_BYTES: u32 = 16 * 1024 * 1024;
         let total_len = 40u32
             .checked_add(u32::try_from(body.len()).map_err(|_| ())?)
             .ok_or(())?;
+        if total_len > MAX_FUSE_REQUEST_BYTES {
+            return Err(());
+        }
+        let mut frame = Vec::new();
+        frame
+            .try_reserve_exact(total_len as usize)
+            .map_err(|_| ())?;
+        self.in_flight.try_reserve(1).map_err(|_| ())?;
         let unique = self.next_unique;
         self.next_unique = self.next_unique.saturating_add(1);
         let hdr = FuseInHeader {
@@ -194,7 +205,6 @@ impl VirtioFsSession {
             pid,
             padding: 0,
         };
-        let mut frame = Vec::with_capacity(total_len as usize);
         frame.extend_from_slice(&hdr.encode());
         frame.extend_from_slice(body);
         self.in_flight.push(unique);

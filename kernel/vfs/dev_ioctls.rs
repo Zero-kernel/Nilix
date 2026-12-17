@@ -1345,10 +1345,9 @@ fn dispatch_drm_ioctl_inner(
             let height = get_u32(&raw, 0);
             let width = get_u32(&raw, 4);
             let bpp = get_u32(&raw, 8);
-            let buf = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.create_dumb_owned(owner_id, width, height, bpp)
-            })
-            .map_err(|_| SyscallError::EINVAL)?;
+            let buf =
+                drivers::drm_virtio_gpu::create_dumb_owned_global(owner_id, width, height, bpp)
+                    .map_err(|_| SyscallError::EINVAL)?;
             put_u32(&mut raw, 16, buf.handle);
             put_u32(&mut raw, 20, buf.pitch);
             put_u64(&mut raw, 24, buf.size);
@@ -1877,8 +1876,10 @@ fn dispatch_drm_ioctl_inner(
                 copy_to_user_safe(arg as *mut u8, &raw).map_err(|_| SyscallError::EFAULT)?;
                 return Ok(0);
             }
-            let blob = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.get_prop_blob(blob_id))
-                .ok_or(SyscallError::ENOENT)?;
+            let blob = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.get_prop_blob_owned(owner_id, blob_id)
+            })
+            .ok_or(SyscallError::ENOENT)?;
             if data_ptr != 0 && cap >= blob.len() {
                 copy_to_user_safe(data_ptr as *mut u8, &blob).map_err(|_| SyscallError::EFAULT)?;
             }
@@ -2284,8 +2285,10 @@ fn dispatch_drm_mode_atomic(
     let requested_mode: Option<(u32, u32, u32)> = match req_mode_blob {
         Some(0) => None,
         Some(blob_id) => {
-            let blob = drivers::drm_virtio_gpu::with_drm_device(|drm| drm.get_prop_blob(blob_id))
-                .ok_or(SyscallError::ENOENT)?;
+            let blob = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                drm.get_prop_blob_owned(owner_id, blob_id)
+            })
+            .ok_or(SyscallError::ENOENT)?;
             if blob.len() < 68 {
                 return Err(SyscallError::EINVAL);
             }

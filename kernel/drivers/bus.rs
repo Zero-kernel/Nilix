@@ -159,7 +159,8 @@ impl DeviceBusRegistry {
     fn emit_uevent(&mut self, action: UeventAction, dev: &DeviceDescriptor) {
         self.seqnum = self.seqnum.saturating_add(1);
         let payload = format_uevent_payload(action, dev, self.seqnum);
-        if let Some(cb) = *UEVENT_FORWARDER.lock() {
+        let cb = *UEVENT_FORWARDER.lock();
+        if let Some(cb) = cb {
             cb(&payload);
         }
         if self.uevent_log.len() >= 128 {
@@ -274,7 +275,20 @@ pub struct PciDeviceSummary {
     pub irq_line: u8,
 }
 
+/// Global lock serializing legacy PCI configuration space (`0xCF8`/`0xCFC`)
+/// across all kernel subsystems (`drivers`, `iommu`, `block`, `net`, `src`).
+///
+/// Re-exported by `iommu::PCI_CONFIG_LOCK` so every PCI config accessor shares
+/// a single mutual-exclusion domain.
+pub static PCI_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Global lock serializing CMOS/RTC index/data ports (`0x70`/`0x71`).
+static CMOS_LOCK: Mutex<()> = Mutex::new(());
+
 /// Read a 32-bit PCI configuration register via legacy I/O ports `0xCF8`/`0xCFC`.
+///
+/// Acquires `PCI_CONFIG_LOCK` with local interrupts masked so concurrent PCI
+/// scans or IOMMU fault containment cannot interleave `0xCF8` address latches.
 #[cfg(target_os = "none")]
 pub fn pci_config_read32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     use x86_64::instructions::port::Port;
@@ -283,12 +297,15 @@ pub fn pci_config_read32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
         | (((device as u32) & 0x1F) << 11)
         | (((function as u32) & 0x07) << 8)
         | ((offset as u32) & 0xFC);
-    unsafe {
-        let mut addr_port = Port::<u32>::new(0xCF8);
-        let mut data_port = Port::<u32>::new(0xCFC);
-        addr_port.write(addr);
-        data_port.read()
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = PCI_CONFIG_LOCK.lock();
+        unsafe {
+            let mut addr_port = Port::<u32>::new(0xCF8);
+            let mut data_port = Port::<u32>::new(0xCFC);
+            addr_port.write(addr);
+            data_port.read()
+        }
+    })
 }
 
 #[cfg(not(target_os = "none"))]
@@ -297,6 +314,8 @@ pub fn pci_config_read32(_bus: u8, _device: u8, _function: u8, _offset: u8) -> u
 }
 
 /// Write a 32-bit PCI configuration register via legacy I/O ports `0xCF8`/`0xCFC`.
+///
+/// Acquires `PCI_CONFIG_LOCK` with local interrupts masked.
 #[cfg(target_os = "none")]
 pub unsafe fn pci_config_write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
     use x86_64::instructions::port::Port;
@@ -305,10 +324,13 @@ pub unsafe fn pci_config_write32(bus: u8, device: u8, function: u8, offset: u8, 
         | (((device as u32) & 0x1F) << 11)
         | (((function as u32) & 0x07) << 8)
         | ((offset as u32) & 0xFC);
-    let mut addr_port = Port::<u32>::new(0xCF8);
-    let mut data_port = Port::<u32>::new(0xCFC);
-    addr_port.write(addr);
-    data_port.write(value);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = PCI_CONFIG_LOCK.lock();
+        let mut addr_port = Port::<u32>::new(0xCF8);
+        let mut data_port = Port::<u32>::new(0xCFC);
+        addr_port.write(addr);
+        data_port.write(value);
+    });
 }
 
 #[cfg(not(target_os = "none"))]
@@ -611,25 +633,47 @@ fn read_raw_cmos_rtc() -> Option<RtcDateTime> {
                 data.read()
             }
         };
-        // Wait briefly for Update-In-Progress (UIP) bit 7 in Status Register A to clear.
-        for _ in 0..1024 {
-            if (read_reg(0x0A) & 0x80) == 0 {
-                break;
+        let wait_uip_clear = || {
+            for _ in 0..1024 {
+                if (read_reg(0x0A) & 0x80) == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
-        }
-        let sec = read_reg(0x00);
-        let min = read_reg(0x02);
-        let hour = read_reg(0x04);
-        let day = read_reg(0x07);
-        let month = read_reg(0x08);
-        let year = read_reg(0x09);
-        let century = read_reg(0x32);
-        let status_b = read_reg(0x0B);
+        };
+        let sample_once = || -> (u8, u8, u8, u8, u8, u8, u8, u8) {
+            wait_uip_clear();
+            let sec = read_reg(0x00);
+            let min = read_reg(0x02);
+            let hour = read_reg(0x04);
+            let day = read_reg(0x07);
+            let month = read_reg(0x08);
+            let year = read_reg(0x09);
+            let century = read_reg(0x32);
+            let status_b = read_reg(0x0B);
+            (sec, min, hour, day, month, year, century, status_b)
+        };
+        // Serialize CMOS index/data port access with IRQs masked and perform a
+        // double-read consistency check across the UIP window so rollover cannot
+        // produce a torn timestamp.
+        let (sec, min, hour, day, month, year, century, status_b) =
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let _cmos_guard = CMOS_LOCK.lock();
+                let mut first = sample_once();
+                for _ in 0..16 {
+                    let second = sample_once();
+                    if first == second && (read_reg(0x0A) & 0x80) == 0 {
+                        return second;
+                    }
+                    first = second;
+                }
+                first
+            });
         decode_cmos_rtc(sec, min, hour, day, month, year, century, status_b)
     }
     #[cfg(not(target_os = "none"))]
     {
+        let _cmos_guard = CMOS_LOCK.lock();
         Some(RtcDateTime {
             year: 2026,
             month: 12,

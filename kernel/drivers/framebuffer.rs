@@ -224,17 +224,26 @@ impl FramebufferWriter {
 
     /// Initialize with framebuffer info
     pub fn init(&mut self, info: &FramebufferInfo) {
-        // Validate framebuffer dimensions before using
-        // Check that stride * height (in bytes) doesn't exceed provided size
-        // stride is in pixels, so multiply by 4 for bytes
-        let stride_bytes = (info.stride as usize).saturating_mul(4);
-        let required_size = stride_bytes.saturating_mul(info.height as usize);
-
-        if info.size == 0 || required_size > info.size {
+        // Validate framebuffer base and dimensions with checked arithmetic to
+        // prevent null/overflowing stride or size calculations.
+        if info.base == 0 || info.size == 0 || info.width == 0 || info.height == 0 {
+            return;
+        }
+        let Some(stride_u32) = info.stride.checked_mul(4) else {
+            return;
+        };
+        let stride_bytes = stride_u32 as usize;
+        let Some(required_size) = stride_bytes.checked_mul(info.height as usize) else {
+            return;
+        };
+        if required_size == 0 || required_size > info.size {
             // Invalid framebuffer info - dimensions exceed buffer size
             // Refuse to initialize to prevent out-of-bounds writes
             return;
         }
+        let Some(fb_end) = info.base.checked_add(info.size as u64) else {
+            return;
+        };
 
         // Also validate that width fits within stride
         if info.width > info.stride {
@@ -258,7 +267,7 @@ impl FramebufferWriter {
         // Note: Framebuffer physical address is typically:
         // - 0x80000000 (2GB) for QEMU/OVMF
         // - Could be higher on real hardware
-        self.fb_base = if info.base.saturating_add(required_size as u64) <= 0x4000_0000 {
+        self.fb_base = if fb_end <= 0x4000_0000 {
             // Within first 1GB - can use high-half mapping
             info.base + PHYS_OFFSET
         } else {
@@ -270,7 +279,7 @@ impl FramebufferWriter {
         self.width = info.width;
         self.height = info.height;
         // IMPORTANT: UEFI GOP stride is in PIXELS, convert to BYTES (4 bytes per pixel)
-        self.stride = info.stride * 4;
+        self.stride = stride_u32;
         self.pixel_format = info.pixel_format;
         self.fg_pixel = encode_pixel(self.fg_color, self.pixel_format);
         self.bg_pixel = encode_pixel(self.bg_color, self.pixel_format);
@@ -887,9 +896,48 @@ static DRM_BLIT_ROW_CACHE: Mutex<DrmBlitRowCache> = Mutex::new(DrmBlitRowCache {
     row_buf: [0; DRM_BLIT_MAX_ROW_BYTES],
 });
 
+/// Process-context lock serializing `/dev/fb0` and DRM scanout VRAM accesses
+/// and `DRM_BLIT_ROW_CACHE` invalidation. Never taken by IRQ or console `_print`
+/// paths, so locking it cannot self-deadlock on same-CPU interrupts.
+static FB_VRAM_LOCK: Mutex<()> = Mutex::new(());
+
 #[inline]
 fn invalidate_drm_blit_cache() {
     DRM_BLIT_ROW_CACHE.lock().valid = false;
+}
+
+/// Write `src` bytes into MMIO VRAM at `dst` using 64-bit aligned volatile
+/// stores (avoiding raw `&mut [u8]` references over MMIO).
+///
+/// # Safety
+/// Caller must guarantee `dst..dst + src.len()` lies within the validated GOP
+/// framebuffer aperture and is serialized via `FB_VRAM_LOCK`.
+#[inline]
+unsafe fn write_vram_volatile(dst: *mut u8, src: &[u8]) {
+    let n = src.len();
+    let mut i = 0usize;
+    while i < n && ((dst as usize + i) & 7) != 0 {
+        ptr::write_volatile(dst.add(i), src[i]);
+        i += 1;
+    }
+    while i + 8 <= n {
+        let word = u64::from_ne_bytes([
+            src[i],
+            src[i + 1],
+            src[i + 2],
+            src[i + 3],
+            src[i + 4],
+            src[i + 5],
+            src[i + 6],
+            src[i + 7],
+        ]);
+        ptr::write_volatile(dst.add(i) as *mut u64, word);
+        i += 8;
+    }
+    while i < n {
+        ptr::write_volatile(dst.add(i), src[i]);
+        i += 1;
+    }
 }
 
 #[inline]
@@ -927,84 +975,112 @@ pub fn set_graphics_mode(enabled: bool) {
     }
 }
 
-/// Snapshot of active framebuffer geometry for `/dev/fb0` and DRM/KMS.
-pub fn fb_info_snapshot() -> Option<FramebufferSnapshot> {
+#[derive(Clone, Copy)]
+struct FbAperture {
+    fb_base: u64,
+    fb_size: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixel_format: PixelFormat,
+    phys_base: u64,
+}
+
+/// Snapshot validated framebuffer aperture metadata via `vga_buffer::with_display`
+/// so `/dev/fb0` and DRM blit paths never acquire `WRITER` directly with IRQs
+/// enabled (preventing same-CPU IRQ self-deadlock) and never hold `WRITER`
+/// across slow MMIO VRAM reads/writes.
+fn fb_aperture_snapshot() -> Option<FbAperture> {
     if !is_initialized() {
         return None;
     }
-    let writer = WRITER.lock();
-    if !writer.initialized || writer.fb_size == 0 {
-        return None;
-    }
-    let phys_base = unsafe { FRAMEBUFFER_PHYS_BASE };
+    crate::vga_buffer::with_display(|| {
+        let writer = WRITER.lock();
+        if !writer.initialized || writer.fb_base == 0 || writer.fb_size == 0 {
+            return None;
+        }
+        // SAFETY: `FRAMEBUFFER_PHYS_BASE` is initialized once at boot before
+        // `FB_INITIALIZED` is published with Release ordering.
+        let phys_base = unsafe { FRAMEBUFFER_PHYS_BASE };
+        Some(FbAperture {
+            fb_base: writer.fb_base,
+            fb_size: writer.fb_size,
+            width: writer.width,
+            height: writer.height,
+            stride: writer.stride,
+            pixel_format: writer.pixel_format,
+            phys_base,
+        })
+    })
+    .flatten()
+}
+
+/// Snapshot of active framebuffer geometry for `/dev/fb0` and DRM/KMS.
+pub fn fb_info_snapshot() -> Option<FramebufferSnapshot> {
+    let ap = fb_aperture_snapshot()?;
     Some(FramebufferSnapshot {
-        width: writer.width,
-        height: writer.height,
-        stride_bytes: writer.stride,
+        width: ap.width,
+        height: ap.height,
+        stride_bytes: ap.stride,
         bpp: 32,
-        size: writer.fb_size,
-        phys_base,
-        pixel_format: writer.pixel_format,
+        size: ap.fb_size,
+        phys_base: ap.phys_base,
+        pixel_format: ap.pixel_format,
     })
 }
 
 /// Read raw bytes from the active GOP framebuffer starting at `offset` (used by `/dev/fb0`).
 pub fn read_fb_bytes(offset: usize, buf: &mut [u8]) -> usize {
-    if !is_initialized() || buf.is_empty() {
+    if buf.is_empty() {
         return 0;
     }
-    let writer = WRITER.lock();
-    if !writer.initialized || writer.fb_base == 0 || offset >= writer.fb_size {
+    let Some(ap) = fb_aperture_snapshot() else {
+        return 0;
+    };
+    if offset >= ap.fb_size {
         return 0;
     }
-    let n = buf.len().min(writer.fb_size - offset);
-    let base = writer.fb_base as *const u8;
-    for (i, dst) in buf.iter_mut().take(n).enumerate() {
-        // SAFETY: `offset + i < writer.fb_size` is bounds-checked against validated GOP aperture.
-        *dst = unsafe { ptr::read_volatile(base.add(offset + i)) };
+    let _vram_guard = FB_VRAM_LOCK.lock();
+    let n = buf.len().min(ap.fb_size - offset);
+    let base = ap.fb_base as *const u8;
+    let mut i = 0usize;
+    // Align to 8 bytes before issuing 64-bit volatile MMIO loads.
+    while i < n && ((base as usize + offset + i) & 7) != 0 {
+        // SAFETY: `offset + i < ap.fb_size` is bounds-checked against validated GOP aperture.
+        buf[i] = unsafe { ptr::read_volatile(base.add(offset + i)) };
+        i += 1;
+    }
+    while i + 8 <= n {
+        // SAFETY: `base.add(offset + i)` is 8-byte aligned and `offset + i + 8 <= ap.fb_size`.
+        let word = unsafe { ptr::read_volatile(base.add(offset + i) as *const u64) };
+        buf[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `offset + i < ap.fb_size` is bounds-checked against validated GOP aperture.
+        buf[i] = unsafe { ptr::read_volatile(base.add(offset + i)) };
+        i += 1;
     }
     n
 }
 
 /// Write raw bytes directly into the active GOP framebuffer starting at `offset` (used by `/dev/fb0`).
 pub fn write_fb_bytes(offset: usize, data: &[u8]) -> usize {
-    if !is_initialized() || data.is_empty() {
+    if data.is_empty() {
         return 0;
     }
+    let Some(ap) = fb_aperture_snapshot() else {
+        return 0;
+    };
+    if offset >= ap.fb_size {
+        return 0;
+    }
+    let _vram_guard = FB_VRAM_LOCK.lock();
     invalidate_drm_blit_cache();
-    let writer = WRITER.lock();
-    if !writer.initialized || writer.fb_base == 0 || offset >= writer.fb_size {
-        return 0;
-    }
-    let n = data.len().min(writer.fb_size - offset);
-    let base = writer.fb_base as *mut u8;
-    let mut i = 0usize;
-    // Fast path: 8-byte volatile stores once destination pointer is 8-byte aligned.
-    while i < n && ((base as usize + offset + i) & 7) != 0 {
-        // SAFETY: `offset + i < writer.fb_size` is bounds-checked against validated GOP aperture.
-        unsafe { ptr::write_volatile(base.add(offset + i), data[i]) };
-        i += 1;
-    }
-    while i + 8 <= n {
-        let word = u64::from_ne_bytes([
-            data[i],
-            data[i + 1],
-            data[i + 2],
-            data[i + 3],
-            data[i + 4],
-            data[i + 5],
-            data[i + 6],
-            data[i + 7],
-        ]);
-        // SAFETY: `base.add(offset + i)` is 8-byte aligned and `offset + i + 8 <= writer.fb_size`.
-        unsafe { ptr::write_volatile(base.add(offset + i) as *mut u64, word) };
-        i += 8;
-    }
-    while i < n {
-        // SAFETY: `offset + i < writer.fb_size` is bounds-checked against validated GOP aperture.
-        unsafe { ptr::write_volatile(base.add(offset + i), data[i]) };
-        i += 1;
-    }
+    let n = data.len().min(ap.fb_size - offset);
+    let base = ap.fb_base as *mut u8;
+    // SAFETY: `offset + n <= ap.fb_size` and `FB_VRAM_LOCK` serializes VRAM access.
+    unsafe { write_vram_volatile(base.add(offset), &data[..n]) };
     n
 }
 
@@ -1014,26 +1090,33 @@ pub fn clear_black() {
     if !is_initialized() {
         return;
     }
+    let _vram_guard = FB_VRAM_LOCK.lock();
     invalidate_drm_blit_cache();
-    let mut writer = WRITER.lock();
-    if writer.initialized && writer.fb_base != 0 && writer.stride != 0 {
-        writer.clear_screen();
-    }
+    let _ = crate::vga_buffer::with_display(|| {
+        let mut writer = WRITER.lock();
+        if writer.initialized && writer.fb_base != 0 && writer.stride != 0 {
+            writer.clear_screen();
+        }
+    });
 }
 
 pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool {
-    if !is_initialized() || width == 0 || height == 0 || src_pitch == 0 {
+    if width == 0 || height == 0 || src_pitch == 0 {
         return false;
     }
-    let writer = WRITER.lock();
-    if !writer.initialized || writer.fb_base == 0 || writer.stride == 0 {
+    let Some(ap) = fb_aperture_snapshot() else {
+        return false;
+    };
+    if ap.stride == 0 {
         return false;
     }
-    let copy_w = (width.min(writer.width) as usize).saturating_mul(4);
-    let copy_h = height.min(writer.height) as usize;
+    let _vram_guard = FB_VRAM_LOCK.lock();
+    invalidate_drm_blit_cache();
+    let copy_w = (width.min(ap.width) as usize).saturating_mul(4);
+    let copy_h = height.min(ap.height) as usize;
     let src_stride = src_pitch as usize;
-    let dst_stride = writer.stride as usize;
-    let base = writer.fb_base as *mut u8;
+    let dst_stride = ap.stride as usize;
+    let base = ap.fb_base as *mut u8;
     for y in 0..copy_h {
         let src_off = y.saturating_mul(src_stride);
         let dst_off = y.saturating_mul(dst_stride);
@@ -1043,14 +1126,13 @@ pub fn blit_bgra32(width: u32, height: u32, src_pitch: u32, src: &[u8]) -> bool 
         let Some(dst_end) = dst_off.checked_add(copy_w) else {
             break;
         };
-        if src_end > src.len() || dst_end > writer.fb_size {
+        if src_end > src.len() || dst_end > ap.fb_size {
             break;
         }
-        // Row-wise block copy (compiles to 64-bit `rep movsq` burst writes) —
-        // avoids 1M+ individual 32-bit volatile MMIO writes per frame.
-        // SAFETY: `src_off + copy_w <= src.len()` and `dst_off + copy_w <= writer.fb_size`.
+        // SAFETY: `src_off + copy_w <= src.len()`, `dst_off + copy_w <= ap.fb_size`,
+        // and `FB_VRAM_LOCK` serializes all `/dev/fb0` and DRM VRAM accesses.
         unsafe {
-            ptr::copy_nonoverlapping(src.as_ptr().add(src_off), base.add(dst_off), copy_w);
+            write_vram_volatile(base.add(dst_off), &src[src_off..src_end]);
         }
     }
     true
@@ -1069,18 +1151,21 @@ pub fn blit_bgra32_reader<F>(
 where
     F: FnMut(usize, &mut [u8]) -> usize,
 {
-    if !is_initialized() || width == 0 || height == 0 || src_pitch == 0 {
+    if width == 0 || height == 0 || src_pitch == 0 {
         return false;
     }
-    let writer = WRITER.lock();
-    if !writer.initialized || writer.fb_base == 0 || writer.stride == 0 {
+    let Some(ap) = fb_aperture_snapshot() else {
+        return false;
+    };
+    if ap.stride == 0 {
         return false;
     }
-    let copy_w = (width.min(writer.width) as usize).saturating_mul(4);
-    let copy_h = height.min(writer.height) as usize;
+    let _vram_guard = FB_VRAM_LOCK.lock();
+    let copy_w = (width.min(ap.width) as usize).saturating_mul(4);
+    let copy_h = height.min(ap.height) as usize;
     let src_stride = src_pitch as usize;
-    let dst_stride = writer.stride as usize;
-    let base = writer.fb_base as *mut u8;
+    let dst_stride = ap.stride as usize;
+    let base = ap.fb_base as *mut u8;
     if copy_w <= DRM_BLIT_MAX_ROW_BYTES && copy_h <= DRM_BLIT_MAX_ROWS {
         let mut cache = DRM_BLIT_ROW_CACHE.lock();
         let reuse = cache.valid && cache.width_bytes == copy_w && cache.height_rows == copy_h;
@@ -1098,7 +1183,7 @@ where
             let Some(dst_end) = dst_off.checked_add(copy_w) else {
                 break;
             };
-            if src_end > total_len || dst_end > writer.fb_size {
+            if src_end > total_len || dst_end > ap.fb_size {
                 break;
             }
             let _ = read_at(src_off, &mut cache.row_buf[..copy_w]);
@@ -1108,8 +1193,8 @@ where
             }
             cache.h1[y] = h1;
             cache.h2[y] = h2;
-            // SAFETY: `dst_off + copy_w <= writer.fb_size` and we hold `WRITER.lock()`,
-            // giving exclusive access to the framebuffer MMIO row slice.
+            // SAFETY: `dst_off + copy_w <= ap.fb_size` and `FB_VRAM_LOCK` serializes
+            // all `/dev/fb0` and DRM VRAM writes.
             unsafe {
                 ptr::copy_nonoverlapping(cache.row_buf.as_ptr(), base.add(dst_off), copy_w);
             }
@@ -1120,6 +1205,7 @@ where
         return true;
     }
     invalidate_drm_blit_cache();
+    let mut chunk_buf = [0u8; 4096];
     for y in 0..copy_h {
         let Some(src_off) = y
             .checked_mul(src_stride)
@@ -1134,13 +1220,24 @@ where
         let Some(dst_end) = dst_off.checked_add(copy_w) else {
             break;
         };
-        if src_end > total_len || dst_end > writer.fb_size {
+        if src_end > total_len || dst_end > ap.fb_size {
             break;
         }
-        // SAFETY: `dst_off + copy_w <= writer.fb_size` and we hold `WRITER.lock()`,
-        // giving exclusive access to the framebuffer MMIO row slice.
-        let dst_slice = unsafe { core::slice::from_raw_parts_mut(base.add(dst_off), copy_w) };
-        let _ = read_at(src_off, dst_slice);
+        // Stage wide/tall rows through a bounded RAM buffer and commit via
+        // volatile MMIO writes so we never construct `&mut [u8]` over VRAM.
+        let mut x = 0usize;
+        while x < copy_w {
+            let chunk = (copy_w - x).min(chunk_buf.len());
+            let read_n = read_at(src_off + x, &mut chunk_buf[..chunk]);
+            if read_n > 0 {
+                // SAFETY: `dst_off + x + read_n <= ap.fb_size` and `FB_VRAM_LOCK` is held.
+                unsafe { write_vram_volatile(base.add(dst_off + x), &chunk_buf[..read_n]) };
+            }
+            if read_n < chunk {
+                break;
+            }
+            x += chunk;
+        }
     }
     true
 }

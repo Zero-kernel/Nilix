@@ -237,10 +237,22 @@ impl VsockConnection {
         hdr: &VirtioVsockHdr,
         payload: &[u8],
     ) -> Result<(), VsockRxError> {
-        self.peer_buf_alloc = hdr.buf_alloc;
-        self.peer_fwd_cnt = hdr.fwd_cnt;
+        if hdr.sock_type != VIRTIO_VSOCK_TYPE_STREAM {
+            return Err(VsockRxError::Unsupported);
+        }
+        if (hdr.len as usize) != payload.len() {
+            return Err(VsockRxError::InvalidState);
+        }
+        if self.state == VsockConnState::Closed {
+            return Err(VsockRxError::InvalidState);
+        }
         match hdr.op {
             VIRTIO_VSOCK_OP_RESPONSE => {
+                if self.state != VsockConnState::Connecting {
+                    return Err(VsockRxError::InvalidState);
+                }
+                self.peer_buf_alloc = hdr.buf_alloc;
+                self.peer_fwd_cnt = hdr.fwd_cnt;
                 self.state = VsockConnState::Connected;
                 Ok(())
             }
@@ -256,10 +268,18 @@ impl VsockConnection {
                     .try_reserve(payload.len())
                     .map_err(|_| VsockRxError::NoMem)?;
                 self.rx_queue.extend(payload.iter().copied());
+                self.peer_buf_alloc = hdr.buf_alloc;
+                self.peer_fwd_cnt = hdr.fwd_cnt;
                 Ok(())
             }
-            VIRTIO_VSOCK_OP_CREDIT_UPDATE | VIRTIO_VSOCK_OP_CREDIT_REQUEST => Ok(()),
+            VIRTIO_VSOCK_OP_CREDIT_UPDATE | VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
+                self.peer_buf_alloc = hdr.buf_alloc;
+                self.peer_fwd_cnt = hdr.fwd_cnt;
+                Ok(())
+            }
             VIRTIO_VSOCK_OP_RST | VIRTIO_VSOCK_OP_SHUTDOWN => {
+                self.peer_buf_alloc = hdr.buf_alloc;
+                self.peer_fwd_cnt = hdr.fwd_cnt;
                 self.state = VsockConnState::Closed;
                 Ok(())
             }
@@ -270,23 +290,23 @@ impl VsockConnection {
     /// Copy up to `out.len()` received bytes without removing them or advancing credit (`MSG_PEEK`).
     pub fn peek_rx(&self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.rx_queue.len());
-        for (dst, &src) in out.iter_mut().take(n).zip(self.rx_queue.iter()) {
-            *dst = src;
+        let (s1, s2) = self.rx_queue.as_slices();
+        let n1 = n.min(s1.len());
+        out[..n1].copy_from_slice(&s1[..n1]);
+        let n2 = n - n1;
+        if n2 > 0 {
+            out[n1..n].copy_from_slice(&s2[..n2]);
         }
         n
     }
 
     /// Drain received bytes and advance `rx_fwd_cnt` credit counter.
     pub fn read_rx(&mut self, out: &mut [u8]) -> usize {
-        let mut n = 0usize;
-        while n < out.len() {
-            let Some(b) = self.rx_queue.pop_front() else {
-                break;
-            };
-            out[n] = b;
-            n += 1;
+        let n = self.peek_rx(out);
+        if n > 0 {
+            self.rx_queue.drain(..n);
+            self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
         }
-        self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
         n
     }
 
@@ -294,10 +314,10 @@ impl VsockConnection {
     /// and advance `rx_fwd_cnt` credit counter (used for transactional copyout).
     pub fn consume_rx(&mut self, count: usize) -> usize {
         let n = count.min(self.rx_queue.len());
-        for _ in 0..n {
-            let _ = self.rx_queue.pop_front();
+        if n > 0 {
+            self.rx_queue.drain(..n);
+            self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
         }
-        self.rx_fwd_cnt = self.rx_fwd_cnt.wrapping_add(n as u32);
         n
     }
 
@@ -500,5 +520,65 @@ mod tests {
         assert_eq!(client.read_rx(&mut buf), 5);
         assert_eq!(&buf[..5], b"hello");
         assert_eq!(client.rx_fwd_cnt, 5);
+    }
+
+    #[test]
+    fn vsock_rx_rejects_closed_resurrection_and_header_mismatch() {
+        let mut client = VsockConnection::new(3, 40001, VMADDR_CID_HOST, 9001);
+        client.state = VsockConnState::Connecting;
+        let bad_type = VirtioVsockHdr {
+            src_cid: VMADDR_CID_HOST,
+            dst_cid: 3,
+            src_port: 9001,
+            dst_port: 40001,
+            len: 0,
+            sock_type: 99,
+            op: VIRTIO_VSOCK_OP_RESPONSE,
+            flags: 0,
+            buf_alloc: 9999,
+            fwd_cnt: 77,
+        };
+        assert_eq!(
+            client.on_rx_packet(&bad_type, &[]),
+            Err(VsockRxError::Unsupported)
+        );
+        assert_eq!(client.peer_buf_alloc, 0);
+
+        let resp = VirtioVsockHdr {
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            buf_alloc: 64,
+            fwd_cnt: 0,
+            ..bad_type
+        };
+        client.on_rx_packet(&resp, &[]).unwrap();
+        assert_eq!(client.state, VsockConnState::Connected);
+
+        // Header len != payload len must be rejected without mutating peer credit.
+        let bad_len = VirtioVsockHdr {
+            op: VIRTIO_VSOCK_OP_RW,
+            len: 10,
+            buf_alloc: 1234,
+            fwd_cnt: 5,
+            ..resp
+        };
+        assert_eq!(
+            client.on_rx_packet(&bad_len, b"short"),
+            Err(VsockRxError::InvalidState)
+        );
+        assert_eq!(client.peer_buf_alloc, 64);
+
+        // Close via RST; subsequent OP_RESPONSE must NOT resurrect the socket.
+        let rst = VirtioVsockHdr {
+            op: VIRTIO_VSOCK_OP_RST,
+            len: 0,
+            ..resp
+        };
+        client.on_rx_packet(&rst, &[]).unwrap();
+        assert_eq!(client.state, VsockConnState::Closed);
+        assert_eq!(
+            client.on_rx_packet(&resp, &[]),
+            Err(VsockRxError::InvalidState)
+        );
+        assert_eq!(client.state, VsockConnState::Closed);
     }
 }

@@ -15,7 +15,7 @@ use core::mem::MaybeUninit;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use crate::{mmio, VIRTIO_MAGIC, VIRTIO_VERSION_LEGACY, VIRTIO_VERSION_MODERN};
+use crate::{mmio, VIRTIO_MAGIC, VIRTIO_VERSION_MODERN};
 
 // ============================================================================
 // Transport Abstraction
@@ -251,6 +251,7 @@ impl VirtioTransport {
                 t.write_reg(mmio::QUEUE_AVAIL_HIGH, (avail_phys >> 32) as u32);
                 t.write_reg(mmio::QUEUE_USED_LOW, used_phys as u32);
                 t.write_reg(mmio::QUEUE_USED_HIGH, (used_phys >> 32) as u32);
+                fence(Ordering::SeqCst);
             }
             VirtioTransport::Pci(t) => {
                 write_volatile(&mut (*t.common_cfg).queue_select, queue);
@@ -269,10 +270,14 @@ impl VirtioTransport {
     /// # Safety
     /// Caller must ensure the transport is properly initialized.
     pub unsafe fn queue_ready(&self, queue: u16, ready: bool) {
+        // Ensure prior ring setup and descriptor writes are globally visible
+        // before publishing QUEUE_READY / queue_enable to the device.
+        fence(Ordering::SeqCst);
         match self {
             VirtioTransport::Mmio(t) => {
                 t.write_reg(mmio::QUEUE_SEL, queue as u32);
                 t.write_reg(mmio::QUEUE_READY, if ready { 1 } else { 0 });
+                fence(Ordering::SeqCst);
             }
             VirtioTransport::Pci(t) => {
                 write_volatile(&mut (*t.common_cfg).queue_select, queue);
@@ -294,6 +299,9 @@ impl VirtioTransport {
     pub unsafe fn notify(&self, queue: u16, notify_off: u16) {
         match self {
             VirtioTransport::Mmio(t) => {
+                // Ensure available-ring and descriptor writes are visible to
+                // DMA before kicking the MMIO doorbell.
+                fence(Ordering::SeqCst);
                 t.write_reg(mmio::QUEUE_NOTIFY, queue as u32);
             }
             VirtioTransport::Pci(t) => {
@@ -332,9 +340,10 @@ impl VirtioTransport {
                     return;
                 }
                 let notify_ptr = notify_addr as *mut u16;
-                write_volatile(notify_ptr, queue);
-                // Memory barrier after notify
+                // Ensure available-ring and descriptor writes are visible to
+                // DMA before writing the PCI doorbell register.
                 fence(Ordering::SeqCst);
+                write_volatile(notify_ptr, queue);
             }
         }
     }
@@ -461,9 +470,11 @@ impl MmioTransport {
             return None;
         }
 
-        // Check version
+        // Check version: setup_queue() / queue_ready() drive VirtIO 1.x modern
+        // MMIO registers (QUEUE_READY / QUEUE_DESC_LOW..QUEUE_USED_HIGH), so
+        // fail closed on legacy v1 devices instead of writing undefined offsets.
         let version = read_volatile(base.add(mmio::VERSION) as *const u32);
-        if version != VIRTIO_VERSION_LEGACY && version != VIRTIO_VERSION_MODERN {
+        if version != VIRTIO_VERSION_MODERN {
             return None;
         }
 
@@ -519,6 +530,14 @@ impl VirtioPciWindowAccess {
             Self::Isr | Self::Device => 1,
         }
     }
+
+    const fn min_len(self) -> u32 {
+        match self {
+            Self::Common => core::mem::size_of::<VirtioPciCommonCfg>() as u32,
+            Self::Notify => core::mem::size_of::<u16>() as u32,
+            Self::Isr | Self::Device => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -539,7 +558,7 @@ impl VirtioPciBarWindow {
         len: u32,
         access: VirtioPciWindowAccess,
     ) -> Option<Self> {
-        if bar_base == 0 || bar_len == 0 || len == 0 {
+        if bar_base == 0 || bar_len == 0 || len < access.min_len() {
             return None;
         }
         let access_align = access.required_alignment();
@@ -704,6 +723,7 @@ impl VirtioPciTransport {
             || !addrs.common_cfg.is_present()
             || !addrs.notify.is_present()
             || !addrs.device_cfg.is_present()
+            || (addrs.common_cfg.len() as usize) < core::mem::size_of::<VirtioPciCommonCfg>()
             || addrs.notify.len() < 2
             || addrs.common_cfg.phys() % (core::mem::align_of::<VirtioPciCommonCfg>() as u64) != 0
             || addrs.notify.phys() % (core::mem::align_of::<u16>() as u64) != 0
@@ -846,5 +866,40 @@ mod tests {
             .expect("test buffer address exceeds synthetic physical base")
             + 1;
         assert!(unsafe { VirtioPciTransport::from_addrs(addrs, virt_offset) }.is_none());
+    }
+
+    #[test]
+    fn pci_common_cfg_window_rejects_short_length() {
+        let exact = core::mem::size_of::<super::VirtioPciCommonCfg>() as u32;
+        assert!(
+            VirtioPciBarWindow::try_new(
+                0x4000,
+                0x1000,
+                0,
+                exact - 1,
+                VirtioPciWindowAccess::Common
+            )
+            .is_none(),
+            "common_cfg shorter than VirtioPciCommonCfg must fail closed"
+        );
+        assert!(
+            VirtioPciBarWindow::try_new(0x4000, 0x1000, 0, exact, VirtioPciWindowAccess::Common)
+                .is_some(),
+            "exact-size common_cfg must be accepted"
+        );
+    }
+
+    #[test]
+    fn mmio_probe_rejects_legacy_v1_device() {
+        let mut regs = [0u32; 128];
+        let ptr = regs.as_mut_ptr();
+        unsafe {
+            core::ptr::write_volatile(ptr, crate::VIRTIO_MAGIC);
+            core::ptr::write_volatile(ptr.add(1), crate::VIRTIO_VERSION_LEGACY);
+            assert!(super::MmioTransport::probe(ptr as u64, 0).is_none());
+
+            core::ptr::write_volatile(ptr.add(1), crate::VIRTIO_VERSION_MODERN);
+            assert!(super::MmioTransport::probe(ptr as u64, 0).is_some());
+        }
     }
 }

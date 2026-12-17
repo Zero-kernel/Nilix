@@ -197,7 +197,8 @@ impl AudioDeviceState {
         let sample_rate = self.sample_rate;
         let channels = self.channels;
         let fmt = self.format;
-        let accepted = if let Some(hook) = *AUDIO_DMA_HOOK.lock() {
+        let dma_hook = *AUDIO_DMA_HOOK.lock();
+        let accepted = if let Some(hook) = dma_hook {
             hook(data, sample_rate, channels as u16, fmt).min(data.len())
         } else {
             data.len()
@@ -217,8 +218,9 @@ impl AudioDeviceState {
             .len()
             .saturating_add(to_store.len())
             .saturating_sub(max_cap);
-        for _ in 0..overflow {
-            let _ = self.ring.pop_front();
+        if overflow > 0 {
+            let to_drop = overflow.min(self.ring.len());
+            self.ring.drain(..to_drop);
         }
         if self.ring.try_reserve(to_store.len()).is_ok() {
             self.ring.extend(to_store.iter().copied());
@@ -232,7 +234,8 @@ impl AudioDeviceState {
     /// Drain/clear buffered samples (`SNDCTL_DSP_RESET` / `SNDRV_PCM_IOCTL_DROP`).
     /// Returns `Err(())` if the underlying hardware audio controller failed to confirm reset.
     pub fn reset(&mut self) -> Result<(), ()> {
-        if let Some(hook) = *AUDIO_RESET_HOOK.lock() {
+        let reset_hook = *AUDIO_RESET_HOOK.lock();
+        if let Some(hook) = reset_hook {
             if !hook() {
                 self.prepared = false;
                 return Err(());
@@ -248,7 +251,8 @@ impl AudioDeviceState {
     /// headroom; for the software null/history backend (which accepts writes
     /// continuously without stalling), always reports full writable capacity.
     pub fn free_bytes(&self) -> usize {
-        if let Some(hook) = *AUDIO_FREE_BYTES_HOOK.lock() {
+        let free_hook = *AUDIO_FREE_BYTES_HOOK.lock();
+        if let Some(hook) = free_hook {
             return hook(self.channels as u16, self.format).min(Self::MAX_RING_BYTES);
         }
         Self::MAX_RING_BYTES
@@ -387,18 +391,27 @@ pub fn init_audio_subsystem() -> AudioBackendKind {
                 function: dev.function,
             }
         } else if dev.vendor_id == AC97_PCI_VENDOR && dev.device_id == AC97_PCI_DEVICE {
-            let nam = (dev.bar0 & !0x3) as u16;
-            let nabm = (dev.bar1 & !0x3) as u16;
-            #[cfg(target_os = "none")]
-            unsafe {
-                init_ac97_hardware(nam, nabm);
-            }
-            AudioBackendKind::IntelAc97 {
-                bus: dev.bus,
-                device: dev.device,
-                function: dev.function,
-                nam_iobase: nam,
-                nabm_iobase: nabm,
+            // AC97 NAM (BAR0) and NABM (BAR1) must be I/O-space BARs (bit 0 == 1)
+            // with non-zero 16-bit I/O port bases; fail closed to SoftwareNull if
+            // firmware/device advertised MMIO BARs or invalid port ranges.
+            let bar0_io = (dev.bar0 & 0x1) == 1 && (dev.bar0 & !0x3) <= u16::MAX as u32;
+            let bar1_io = (dev.bar1 & 0x1) == 1 && (dev.bar1 & !0x3) <= u16::MAX as u32;
+            let nam = if bar0_io { (dev.bar0 & !0x3) as u16 } else { 0 };
+            let nabm = if bar1_io { (dev.bar1 & !0x3) as u16 } else { 0 };
+            if nam != 0 && nabm != 0 {
+                #[cfg(target_os = "none")]
+                unsafe {
+                    init_ac97_hardware(nam, nabm);
+                }
+                AudioBackendKind::IntelAc97 {
+                    bus: dev.bus,
+                    device: dev.device,
+                    function: dev.function,
+                    nam_iobase: nam,
+                    nabm_iobase: nabm,
+                }
+            } else {
+                AudioBackendKind::SoftwareNull
             }
         } else {
             AudioBackendKind::IntelHda {

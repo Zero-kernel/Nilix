@@ -689,10 +689,21 @@ pub fn push_mouse_packet_blocking(pkt: MousePacket) {
     with_mouse_ring(|ring| ring.push(pkt));
 }
 
+/// Latched when `push_ps2_mouse_byte()` drops a byte due to `MOUSE_RING`
+/// contention so the next locked byte resets `phase = 0` and resyncs on bit 3.
+static PS2_MOUSE_DESYNCED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Feed one raw PS/2 auxiliary byte from IRQ12; returns `Some(MousePacket)` when a 3-byte
 /// packet completes.
 pub fn push_ps2_mouse_byte(byte: u8) -> Option<MousePacket> {
-    let mut ring = MOUSE_RING.try_lock()?;
+    let Some(mut ring) = MOUSE_RING.try_lock() else {
+        PS2_MOUSE_DESYNCED.store(true, Ordering::Release);
+        return None;
+    };
+    if PS2_MOUSE_DESYNCED.swap(false, Ordering::AcqRel) {
+        ring.phase = 0;
+    }
     match ring.phase {
         0 => {
             // Byte 0 of a valid PS/2 mouse packet always has bit 3 == 1.
@@ -899,5 +910,24 @@ mod tests {
         let generation = buffer.peek_with_generation(&mut retry).1;
         buffer.clear();
         assert!(!buffer.consume_if_generation(0, generation));
+    }
+
+    #[test]
+    fn ps2_mouse_resyncs_phase_after_lock_contention_drop() {
+        // Hold MOUSE_RING while pushing a byte to simulate IRQ contention.
+        let guard = MOUSE_RING.lock();
+        assert!(push_ps2_mouse_byte(0x08).is_none());
+        drop(guard);
+        assert!(PS2_MOUSE_DESYNCED.load(Ordering::Acquire));
+
+        // Next byte must reset phase to 0; a byte without bit 3 set is discarded,
+        // then a clean 3-byte packet (0x09 = left button + sync bit, dx=5, dy=3) succeeds.
+        assert!(push_ps2_mouse_byte(0x00).is_none());
+        assert!(push_ps2_mouse_byte(0x09).is_none());
+        assert!(push_ps2_mouse_byte(5).is_none());
+        let pkt = push_ps2_mouse_byte(3).expect("complete resynced PS/2 packet");
+        assert_eq!(pkt.buttons, 1);
+        assert_eq!(pkt.dx, 5);
+        assert_eq!(pkt.dy, -3);
     }
 }
