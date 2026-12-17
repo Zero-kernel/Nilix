@@ -219,8 +219,47 @@ pub fn poll_status_to_epoll_bits(st: &PollStatus) -> u32 {
     out
 }
 
+/// Deduplication set of nested epoll IDs already proven non-ready during one
+/// `has_ready_events` traversal, preventing exponential `O(b^d)` re-probing on
+/// diamond/bipartite nested-epoll DAGs.
+struct VisitedNotReadyEpolls {
+    ids: [u64; EPOLL_MAX_INSTANCES],
+    len: usize,
+}
+
+impl VisitedNotReadyEpolls {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ids: [0u64; EPOLL_MAX_INSTANCES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: u64) -> bool {
+        self.ids[..self.len].contains(&id)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u64) {
+        if !self.contains(id) && self.len < self.ids.len() {
+            self.ids[self.len] = id;
+            self.len += 1;
+        }
+    }
+}
+
 /// Probe a single [`EpollTarget`] with NO `EpollInstance` or `Process` lock held.
 pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
+    probe_epoll_target_visited(target, depth_remaining, None)
+}
+
+fn probe_epoll_target_visited(
+    target: &EpollTarget,
+    depth_remaining: usize,
+    visited_not_ready: Option<&mut VisitedNotReadyEpolls>,
+) -> u32 {
     match target {
         EpollTarget::Console { readable, writable } => {
             let mut bits = 0u32;
@@ -316,10 +355,25 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
             if depth_remaining == 0 {
                 return 0;
             }
+            if let Some(ref visited) = visited_not_ready {
+                if visited.contains(*epoll_id) {
+                    return 0;
+                }
+            }
             match get_epoll_instance(*epoll_id) {
                 None => EPOLLERR | EPOLLHUP,
                 Some(child) => {
-                    if child.has_ready_events(depth_remaining - 1) {
+                    let ready = match visited_not_ready {
+                        Some(visited) => {
+                            let r = child.has_ready_events_visited(depth_remaining - 1, visited);
+                            if !r {
+                                visited.insert(*epoll_id);
+                            }
+                            r
+                        }
+                        None => child.has_ready_events(depth_remaining - 1),
+                    };
+                    if ready {
                         EPOLLIN | EPOLLRDNORM
                     } else {
                         0
@@ -469,6 +523,15 @@ impl EpollInstance {
     /// one active watch is currently ready (non-consuming, used by `poll`/`select`
     /// and outer nested `epoll`).
     pub fn has_ready_events(&self, depth_remaining: usize) -> bool {
+        let mut visited = VisitedNotReadyEpolls::new();
+        self.has_ready_events_visited(depth_remaining, &mut visited)
+    }
+
+    fn has_ready_events_visited(
+        &self,
+        depth_remaining: usize,
+        visited_not_ready: &mut VisitedNotReadyEpolls,
+    ) -> bool {
         struct ProbeItem {
             wait_key: WaitKey,
             target: EpollTarget,
@@ -506,7 +569,8 @@ impl EpollInstance {
                 continue;
             }
             let cur_epoch = wait_key::current_epoch(item.wait_key);
-            let computed = probe_epoll_target(&item.target, depth_remaining);
+            let computed =
+                probe_epoll_target_visited(&item.target, depth_remaining, Some(visited_not_ready));
             let masked = mask_epoll_events(item.events, computed);
             if masked == 0 {
                 continue;
@@ -1108,10 +1172,32 @@ impl EpollInstance {
 static EPOLL_TABLE: RwLock<AdmittedMap<u64, Arc<EpollInstance>>> =
     RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
 
+/// `.bss` scratch state for `check_nested_epoll_acyclic_and_depth` guarded by
+/// `EPOLL_GRAPH_LOCK` (zero kernel stack bloat, O(V + E) bitwise DP).
+struct EpollGraphScratch {
+    ids: [u64; EPOLL_MAX_INSTANCES],
+    adj_mask: [u128; EPOLL_MAX_INSTANCES],
+    rev_mask: [u128; EPOLL_MAX_INSTANCES],
+    down_dist: [u8; EPOLL_MAX_INSTANCES],
+    up_dist: [u8; EPOLL_MAX_INSTANCES],
+}
+
+impl EpollGraphScratch {
+    const fn new() -> Self {
+        Self {
+            ids: [0u64; EPOLL_MAX_INSTANCES],
+            adj_mask: [0u128; EPOLL_MAX_INSTANCES],
+            rev_mask: [0u128; EPOLL_MAX_INSTANCES],
+            down_dist: [0u8; EPOLL_MAX_INSTANCES],
+            up_dist: [0u8; EPOLL_MAX_INSTANCES],
+        }
+    }
+}
+
 /// Serializes nested-epoll `EPOLL_CTL_ADD` acyclicity + depth checks with
 /// watch insertion so concurrent adds cannot race into a cycle or depth > 5.
 /// Lock order: `EPOLL_GRAPH_LOCK` -> `EPOLL_TABLE` -> single `EpollInstance::inner`.
-static EPOLL_GRAPH_LOCK: Mutex<()> = Mutex::new(());
+static EPOLL_GRAPH_LOCK: Mutex<EpollGraphScratch> = Mutex::new(EpollGraphScratch::new());
 
 static NEXT_EPOLL_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_EPOLL_INSTANCES: AtomicUsize = AtomicUsize::new(0);
@@ -1358,116 +1444,145 @@ pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
 
 /// Verify that adding `parent_id -> child_id` creates neither a cycle nor a
 /// chain deeper than [`EPOLL_MAX_DEPTH`] (caller holds `EPOLL_GRAPH_LOCK`).
-fn check_nested_epoll_acyclic_and_depth(parent_id: u64, child_id: u64) -> Result<(), SyscallError> {
+///
+/// Builds a bitmask adjacency matrix over the `<= EPOLL_MAX_INSTANCES (128)`
+/// live epoll instances in ONE `O(V)` pass (at most 128 lock acquisitions) and
+/// computes exact longest downward/upward paths via memoized relaxation,
+/// eliminating exponential `O(b^d)` DFS blowup on bipartite DAGs.
+#[inline(never)]
+fn check_nested_epoll_acyclic_and_depth(
+    scratch: &mut EpollGraphScratch,
+    parent_id: u64,
+    child_id: u64,
+) -> Result<(), SyscallError> {
+    const _: () = assert!(EPOLL_MAX_INSTANCES <= 128);
     if parent_id == child_id {
         return Err(SyscallError::EINVAL);
     }
 
-    // 1. Compute maximum downward depth from `child_id` and reject any path
-    //    that reaches `parent_id` (cycle -> ELOOP).
-    let mut stack = [(0u64, 0usize); EPOLL_MAX_INSTANCES];
-    let mut sp = 0usize;
-    let mut max_down = 0usize;
-    stack[sp] = (child_id, 1);
-    sp += 1;
-
-    while sp > 0 {
-        sp -= 1;
-        let (cur_id, depth) = stack[sp];
-        if cur_id == parent_id {
-            return Err(SyscallError::ELOOP);
-        }
-        if depth > max_down {
-            max_down = depth;
-        }
-        if depth > EPOLL_MAX_DEPTH {
-            return Err(SyscallError::ELOOP);
-        }
-        let Some(cur_ep) = get_epoll_instance(cur_id) else {
-            continue;
-        };
-        let mut nested = [0u64; EPOLL_MAX_INSTANCES];
-        let mut nlen = 0usize;
-        {
-            let inner = cur_ep.inner.lock();
-            for w in inner.watches.as_slice() {
-                if let EpollTarget::Epoll { epoll_id: sub_id } = w.target {
-                    if sub_id == parent_id {
-                        return Err(SyscallError::ELOOP);
-                    }
-                    if !nested[..nlen].contains(&sub_id) && nlen < nested.len() {
-                        nested[nlen] = sub_id;
-                        nlen += 1;
-                    }
-                }
-            }
-        }
-        for &sub_id in &nested[..nlen] {
-            if sp >= stack.len() {
-                return Err(SyscallError::ELOOP);
-            }
-            stack[sp] = (sub_id, depth + 1);
-            sp += 1;
-        }
-    }
-
-    // 2. Compute maximum upward ancestor depth of `parent_id` across all live
-    //    epoll instances so `up_depth + max_down <= EPOLL_MAX_DEPTH`.
-    let mut all_ids = [0u64; EPOLL_MAX_INSTANCES];
+    // 1. Snapshot all live epoll IDs once under EPOLL_TABLE.read().
     let mut all_len = 0usize;
     {
         let table = EPOLL_TABLE.read();
         for &id in table.keys() {
-            if all_len < all_ids.len() {
-                all_ids[all_len] = id;
+            if all_len < scratch.ids.len() {
+                scratch.ids[all_len] = id;
                 all_len += 1;
             }
         }
     }
+    let find_idx =
+        |ids: &[u64], target: u64| -> Option<usize> { ids.iter().position(|&id| id == target) };
+    let parent_idx = find_idx(&scratch.ids[..all_len], parent_id);
+    let child_idx = find_idx(&scratch.ids[..all_len], child_id);
 
-    let mut up_stack = [(0u64, 0usize); EPOLL_MAX_INSTANCES];
-    let mut usp = 0usize;
-    up_stack[usp] = (parent_id, 0);
-    usp += 1;
-    let mut max_up = 0usize;
+    // Clear adjacency and distance slots for `0..all_len`.
+    for i in 0..all_len {
+        scratch.adj_mask[i] = 0;
+        scratch.rev_mask[i] = 0;
+        scratch.down_dist[i] = 0;
+        scratch.up_dist[i] = 0;
+    }
 
-    while usp > 0 {
-        usp -= 1;
-        let (target_id, up_depth) = up_stack[usp];
-        if up_depth > max_up {
-            max_up = up_depth;
-        }
-        if up_depth + max_down > EPOLL_MAX_DEPTH {
-            return Err(SyscallError::ELOOP);
-        }
-        for &cand_id in &all_ids[..all_len] {
-            if cand_id == target_id {
-                continue;
+    // 2. Snapshot outgoing nested-epoll edges for every live instance (<= 128 locks).
+    for u in 0..all_len {
+        let cur_id = scratch.ids[u];
+        let Some(cur_ep) = get_epoll_instance(cur_id) else {
+            continue;
+        };
+        let mut out_mask = 0u128;
+        {
+            let inner = cur_ep.inner.lock();
+            for w in inner.watches.as_slice() {
+                if let EpollTarget::Epoll { epoll_id: sub_id } = w.target {
+                    if let Some(v) = find_idx(&scratch.ids[..all_len], sub_id) {
+                        out_mask |= 1u128 << v;
+                    }
+                }
             }
-            let Some(cand_ep) = get_epoll_instance(cand_id) else {
-                continue;
-            };
-            let watches_target = {
-                let inner = cand_ep.inner.lock();
-                inner
-                    .watches
-                    .as_slice()
-                    .iter()
-                    .any(|w| matches!(w.target, EpollTarget::Epoll { epoll_id } if epoll_id == target_id))
-            };
-            if watches_target {
-                if cand_id == child_id {
-                    return Err(SyscallError::ELOOP);
+        }
+        scratch.adj_mask[u] = out_mask;
+        let mut bits = out_mask;
+        while bits != 0 {
+            let v = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            scratch.rev_mask[v] |= 1u128 << u;
+        }
+    }
+
+    // 3. Exact longest downward depth from `child_id` (detecting any path back to `parent_id`).
+    let mut max_down = 1usize;
+    if let Some(cidx) = child_idx {
+        scratch.down_dist[cidx] = 1;
+        for round in 0..=EPOLL_MAX_DEPTH {
+            let mut changed = false;
+            for u in 0..all_len {
+                let du = scratch.down_dist[u] as usize;
+                if du == 0 {
+                    continue;
                 }
-                if up_depth + 1 + max_down > EPOLL_MAX_DEPTH {
-                    return Err(SyscallError::ELOOP);
+                let mut bits = scratch.adj_mask[u];
+                while bits != 0 {
+                    let v = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if Some(v) == parent_idx {
+                        return Err(SyscallError::ELOOP);
+                    }
+                    let cand = du + 1;
+                    if cand > EPOLL_MAX_DEPTH {
+                        return Err(SyscallError::ELOOP);
+                    }
+                    if cand > scratch.down_dist[v] as usize {
+                        scratch.down_dist[v] = cand as u8;
+                        if cand > max_down {
+                            max_down = cand;
+                        }
+                        changed = true;
+                    }
                 }
-                if usp < up_stack.len() {
-                    up_stack[usp] = (cand_id, up_depth + 1);
-                    usp += 1;
-                } else {
-                    return Err(SyscallError::ELOOP);
+            }
+            if !changed {
+                break;
+            }
+            if round == EPOLL_MAX_DEPTH {
+                return Err(SyscallError::ELOOP);
+            }
+        }
+    }
+
+    // 4. Exact longest upward ancestor depth of `parent_id` so `up_depth + max_down <= EPOLL_MAX_DEPTH`.
+    if let Some(pidx) = parent_idx {
+        // Encode `up_dist = up_depth + 1` so `0` means unvisited.
+        scratch.up_dist[pidx] = 1;
+        for round in 0..=EPOLL_MAX_DEPTH {
+            let mut changed = false;
+            for u in 0..all_len {
+                let du = scratch.up_dist[u] as usize;
+                if du == 0 {
+                    continue;
                 }
+                let mut bits = scratch.rev_mask[u];
+                while bits != 0 {
+                    let anc = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if Some(anc) == child_idx {
+                        return Err(SyscallError::ELOOP);
+                    }
+                    let cand = du + 1; // up_depth = cand - 1
+                    if (cand - 1) + max_down > EPOLL_MAX_DEPTH {
+                        return Err(SyscallError::ELOOP);
+                    }
+                    if cand > scratch.up_dist[anc] as usize {
+                        scratch.up_dist[anc] = cand as u8;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            if round == EPOLL_MAX_DEPTH {
+                return Err(SyscallError::ELOOP);
             }
         }
     }
@@ -1503,14 +1618,17 @@ pub fn epoll_ctl_add(
         }
     }
 
-    let _graph_guard = if is_nested_epoll {
+    let mut graph_guard = if is_nested_epoll {
         Some(EPOLL_GRAPH_LOCK.lock())
     } else {
         None
     };
 
     if let EpollTarget::Epoll { epoll_id: child_id } = target {
-        check_nested_epoll_acyclic_and_depth(ep.id, child_id)?;
+        let scratch = graph_guard
+            .as_deref_mut()
+            .expect("EPOLL_GRAPH_LOCK held for nested epoll");
+        check_nested_epoll_acyclic_and_depth(scratch, ep.id, child_id)?;
         NESTED_EPOLL_USED.store(true, Ordering::Release);
     }
 
@@ -2255,5 +2373,99 @@ mod tests {
         close_epoll_instance(ep.id);
         close_unix_socket(a.id);
         close_unix_socket(b.id);
+    }
+
+    #[test]
+    fn batch11a_nested_epoll_bipartite_dag_linear_depth_and_cycle_rejection() {
+        mm::publish_heap_budgets();
+        // Build a 5-layer bipartite DAG (6 nodes per layer = 30 epolls, depth 4):
+        // without memoization this has 6^4 = 1,296 paths; with our O(V+E) u128
+        // bitmask DP and visited-set probing it completes instantaneously.
+        const LAYERS: usize = 5;
+        const WIDTH: usize = 6;
+        let mut grid: [[Option<Arc<EpollInstance>>; WIDTH]; LAYERS] =
+            core::array::from_fn(|_| core::array::from_fn(|_| None));
+        for layer in &mut grid {
+            for slot in layer.iter_mut() {
+                *slot = Some(create_epoll_instance().expect("create epoll"));
+            }
+        }
+        for l in 0..(LAYERS - 1) {
+            for i in 0..WIDTH {
+                let parent = grid[l][i].as_ref().unwrap();
+                for j in 0..WIDTH {
+                    let child = grid[l + 1][j].as_ref().unwrap();
+                    epoll_ctl_add(
+                        parent,
+                        (100 + j) as i32,
+                        WaitKey::Epoll(child.id),
+                        1,
+                        EpollTarget::Epoll { epoll_id: child.id },
+                        EPOLLIN,
+                        child.id,
+                    )
+                    .expect("link bipartite DAG layer");
+                }
+            }
+        }
+
+        // Probing top node with no ready leaf returns false cleanly via visited dedup.
+        assert!(!grid[0][0]
+            .as_ref()
+            .unwrap()
+            .has_ready_events(EPOLL_MAX_DEPTH));
+
+        // Adding a 6th layer (depth 6 > EPOLL_MAX_DEPTH = 5) must return ELOOP.
+        let extra_top = create_epoll_instance().expect("extra_top");
+        let extra_bot = create_epoll_instance().expect("extra_bot");
+        let l0 = grid[0][0].as_ref().unwrap();
+        let l4 = grid[LAYERS - 1][0].as_ref().unwrap();
+        // Linking extra_top -> l0 reaches depth 5 (allowed: extra_top -> l0 -> l1 -> l2 -> l3 -> l4 has 5 edges).
+        epoll_ctl_add(
+            &extra_top,
+            200,
+            WaitKey::Epoll(l0.id),
+            1,
+            EpollTarget::Epoll { epoll_id: l0.id },
+            EPOLLIN,
+            l0.id,
+        )
+        .expect("depth 5 allowed");
+        // Linking l4 -> extra_bot would create depth 6 -> ELOOP!
+        assert_eq!(
+            epoll_ctl_add(
+                l4,
+                201,
+                WaitKey::Epoll(extra_bot.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: extra_bot.id
+                },
+                EPOLLIN,
+                extra_bot.id,
+            ),
+            Err(SyscallError::ELOOP)
+        );
+        // Back-edge l4 -> l0 would create a cycle -> ELOOP!
+        assert_eq!(
+            epoll_ctl_add(
+                l4,
+                202,
+                WaitKey::Epoll(l0.id),
+                1,
+                EpollTarget::Epoll { epoll_id: l0.id },
+                EPOLLIN,
+                l0.id,
+            ),
+            Err(SyscallError::ELOOP)
+        );
+
+        close_epoll_instance(extra_top.id);
+        close_epoll_instance(extra_bot.id);
+        for layer in &grid {
+            for slot in layer {
+                close_epoll_instance(slot.as_ref().unwrap().id);
+            }
+        }
     }
 }

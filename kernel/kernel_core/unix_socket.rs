@@ -1474,11 +1474,28 @@ impl UnixSocketTable {
     }
 }
 
+struct RightsGraphScratch {
+    stack: [u64; UNIX_MAX_SOCKETS],
+    visited: [u64; UNIX_MAX_SOCKETS],
+    children: [u64; UNIX_MAX_SOCKETS],
+}
+
+impl RightsGraphScratch {
+    const fn new() -> Self {
+        Self {
+            stack: [0u64; UNIX_MAX_SOCKETS],
+            visited: [0u64; UNIX_MAX_SOCKETS],
+            children: [0u64; UNIX_MAX_SOCKETS],
+        }
+    }
+}
+
 static UNIX_TABLE: RwLock<UnixSocketTable> = RwLock::new(UnixSocketTable::new());
-/// Serializes `check_rights_acyclic` + `rx_queue` enqueue for sends carrying
-/// `SCM_RIGHTS` so concurrent sends cannot race to form a mutual FD cycle.
+/// Serializes `check_rights_acyclic` + `rx_queue` / `accept_queue` enqueue so
+/// concurrent sends or connects cannot race to form a mutual FD cycle, and
+/// houses the fixed 6 KiB DFS scratch arrays in `.bss` (zero kernel stack bloat).
 /// Lock order: `SCM_RIGHTS_GRAPH_LOCK` -> `UNIX_TABLE` -> single `UnixSocketState::inner`.
-static SCM_RIGHTS_GRAPH_LOCK: Mutex<()> = Mutex::new(());
+static SCM_RIGHTS_GRAPH_LOCK: Mutex<RightsGraphScratch> = Mutex::new(RightsGraphScratch::new());
 static NEXT_UNIX_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_unix_id() -> Result<u64, SyscallError> {
@@ -1937,10 +1954,6 @@ pub fn connect_unix(
             c.peer_closed = false;
             c.peer_shut_wr = false;
             c.peer_shut_rd = false;
-            if client.ty == UnixSockType::Stream {
-                client.fast_peer.call_once(|| Arc::downgrade(&child));
-                client.set_fast_bits(FAST_CONNECTED);
-            }
             Ok(())
         }
     };
@@ -1951,17 +1964,25 @@ pub fn connect_unix(
         return Err(err);
     }
 
-    // Publish child on listener (re-verify Listening + backlog under target.inner).
+    // Publish child on listener under `SCM_RIGHTS_GRAPH_LOCK` so a concurrent
+    // `sendmsg(client, SCM_RIGHTS=[listener])` in the window between linking
+    // `client -> child` and enqueueing `child` on `target.accept_queue` cannot
+    // form an unreclaimable `listener -> child -> listener` cycle.
     let enqueue_res = {
-        let mut t = target.inner.lock();
-        if t.state != UnixConnState::Listening {
-            Err(SyscallError::ECONNREFUSED)
-        } else if t.accept_queue.len() >= t.backlog {
-            Err(SyscallError::EAGAIN)
+        let mut graph = SCM_RIGHTS_GRAPH_LOCK.lock();
+        if let Err(e) = check_rights_acyclic_seeds(&mut graph, target.id, &[child_id]) {
+            Err(e)
         } else {
-            t.accept_queue
-                .try_push_back(child_id)
-                .map_err(|_| SyscallError::ENOMEM)
+            let mut t = target.inner.lock();
+            if t.state != UnixConnState::Listening {
+                Err(SyscallError::ECONNREFUSED)
+            } else if t.accept_queue.len() >= t.backlog {
+                Err(SyscallError::EAGAIN)
+            } else {
+                t.accept_queue
+                    .try_push_back(child_id)
+                    .map_err(|_| SyscallError::ENOMEM)
+            }
         }
     };
     if let Err(err) = enqueue_res {
@@ -1998,6 +2019,17 @@ pub fn connect_unix(
         drop(removed);
         drop(child);
         return Err(err);
+    }
+
+    // Only publish `client.fast_peer` (`spin::Once`) and `FAST_CONNECTED` AFTER
+    // `target.accept_queue` insertion succeeds so an `EAGAIN`/`ECONNREFUSED`
+    // rollback can never permanently poison `client.fast_peer`.
+    if client.ty == UnixSockType::Stream {
+        let c = client.inner.lock();
+        if c.state == UnixConnState::Connected && c.peer_id == Some(child_id) {
+            client.fast_peer.call_once(|| Arc::downgrade(&child));
+            client.set_fast_bits(FAST_CONNECTED);
+        }
     }
 
     // Wake one waiting acceptor and notify N4.2 wait-key subscribers.
@@ -2095,24 +2127,29 @@ pub fn close_unix_socket(id: u64) {
         return;
     };
 
-    // Publish FAST_CLOSED before draining so no lock-free SPSC reader/writer
-    // can enter; wait for any in-flight usercopy on `sock.ring` to finish
-    // before reclaiming the 64 KiB `SocketPayload` backing.
+    // Publish FAST_CLOSED before draining so no new lock-free SPSC reader/writer
+    // can enter. Reclaim the 64 KiB `SocketPayload` backing eagerly inside
+    // `sock.inner.lock()` ONLY when `!sock.ring_is_busy()`; if an in-flight
+    // fast-path reader/writer is currently blocked in usercopy (e.g. userfaultfd),
+    // never busy-spin here — `UnixRingStorage::drop` frees `backing` cleanly once
+    // that caller finishes and drops the last `Arc<UnixSocketState>`.
     sock.set_fast_bits(FAST_CLOSED | FAST_SHUT_RD | FAST_SHUT_WR);
-    while sock.ring_is_busy() {
-        core::hint::spin_loop();
-    }
-    let drained_ring = sock.ring.get().and_then(|r| {
-        // SAFETY: `FAST_CLOSED` is published (`SeqCst`) and both `tx_busy` and
-        // `rx_busy` are `false` (`SeqCst`); no fast-path reader/writer can access
-        // the backing again.
-        unsafe { r.take_backing() }
-    });
 
-    let (peer_id, drained_msgs, drained_children) = {
+    let (peer_id, drained_msgs, drained_children, drained_ring) = {
         let mut inner = sock.inner.lock();
         inner.state = UnixConnState::Closed;
         inner.shut_flags = SHUT_RD_BIT | SHUT_WR_BIT;
+        let drained_ring = if !sock.ring_is_busy() {
+            sock.ring.get().and_then(|r| {
+                // SAFETY: `FAST_CLOSED` is published (`SeqCst`), both `tx_busy`
+                // and `rx_busy` are `false` (`SeqCst`), and `sock.inner.lock()`
+                // is held with `inner.state = Closed`, so neither fast-path nor
+                // slow-path callers can access `backing` again.
+                unsafe { r.take_backing() }
+            })
+        } else {
+            None
+        };
         let peer_id = inner.peer_id.take();
         let drained_msgs = core::mem::replace(
             &mut inner.rx_queue,
@@ -2125,7 +2162,7 @@ pub fn close_unix_socket(id: u64) {
             &mut inner.accept_queue,
             AdmittedDeque::new(HeapClass::SocketObject),
         );
-        (peer_id, drained_msgs, drained_children)
+        (peer_id, drained_msgs, drained_children, drained_ring)
     };
     drop(drained_ring);
 
@@ -2189,40 +2226,59 @@ pub fn close_unix_socket(id: u64) {
 /// subsequent `target.rx_queue` enqueue so concurrent sends cannot race into a
 /// mutual cycle.
 #[inline(never)]
-fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<(), SyscallError> {
+fn check_rights_acyclic(
+    scratch: &mut RightsGraphScratch,
+    target_unix_id: u64,
+    rights: &[InFlightFd],
+) -> Result<(), SyscallError> {
+    let mut seeds = [0u64; SCM_MAX_FD];
+    let mut slen = 0usize;
+    for fd in rights {
+        if let Some(uid) = fd.unix_id {
+            if slen < seeds.len() {
+                seeds[slen] = uid;
+                slen += 1;
+            } else {
+                return Err(SyscallError::ELOOP);
+            }
+        }
+    }
+    check_rights_acyclic_seeds(scratch, target_unix_id, &seeds[..slen])
+}
+
+#[inline(never)]
+fn check_rights_acyclic_seeds(
+    scratch: &mut RightsGraphScratch,
+    target_unix_id: u64,
+    seeds: &[u64],
+) -> Result<(), SyscallError> {
     const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
-    let mut stack = [0u64; GRAPH_CAP];
     let mut sp = 0usize;
-    let mut visited = [0u64; GRAPH_CAP];
     let mut vlen = 0usize;
 
-    for fd in rights {
-        let Some(uid) = fd.unix_id else {
-            continue;
-        };
+    for &uid in seeds {
         if uid == target_unix_id {
             return Err(SyscallError::ELOOP);
         }
-        if !visited[..vlen].contains(&uid) {
+        if !scratch.visited[..vlen].contains(&uid) {
             if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
                 return Err(SyscallError::ELOOP);
             }
-            visited[vlen] = uid;
+            scratch.visited[vlen] = uid;
             vlen += 1;
-            stack[sp] = uid;
+            scratch.stack[sp] = uid;
             sp += 1;
         }
     }
 
     while sp > 0 {
         sp -= 1;
-        let cur_id = stack[sp];
+        let cur_id = scratch.stack[sp];
         let Some(cur_sock) = get_unix_socket(cur_id) else {
             continue;
         };
         // Snapshot all owned outgoing unix_ids under ONE lock, then unlock
         // before descending into children.
-        let mut children = [0u64; GRAPH_CAP];
         let mut clen = 0usize;
         {
             let inner = cur_sock.inner.lock();
@@ -2230,11 +2286,11 @@ fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<()
                 if child_uid == target_unix_id {
                     return Err(SyscallError::ELOOP);
                 }
-                if !children[..clen].contains(&child_uid) {
+                if !scratch.children[..clen].contains(&child_uid) {
                     if clen >= GRAPH_CAP {
                         return Err(SyscallError::ELOOP);
                     }
-                    children[clen] = child_uid;
+                    scratch.children[clen] = child_uid;
                     clen += 1;
                 }
                 Ok(())
@@ -2253,14 +2309,15 @@ fn check_rights_acyclic(target_unix_id: u64, rights: &[InFlightFd]) -> Result<()
                 push_edge(child_uid)?;
             }
         }
-        for &child_uid in &children[..clen] {
-            if !visited[..vlen].contains(&child_uid) {
+        for i in 0..clen {
+            let child_uid = scratch.children[i];
+            if !scratch.visited[..vlen].contains(&child_uid) {
                 if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
                     return Err(SyscallError::ELOOP);
                 }
-                visited[vlen] = child_uid;
+                scratch.visited[vlen] = child_uid;
                 vlen += 1;
-                stack[sp] = child_uid;
+                scratch.stack[sp] = child_uid;
                 sp += 1;
             }
         }
@@ -2399,15 +2456,15 @@ pub fn send_unix_message(
         }
 
         let try_push = {
-            let _graph_guard = if has_rights {
+            let mut graph_guard = if has_rights {
                 Some(SCM_RIGHTS_GRAPH_LOCK.lock())
             } else {
                 None
             };
 
-            let acyclic_res = if has_rights {
+            let acyclic_res = if let Some(ref mut scratch) = graph_guard {
                 let msg_ref = pending_msg.as_ref().expect("pending_msg present");
-                check_rights_acyclic(target.id, msg_ref.rights.as_slice())
+                check_rights_acyclic(scratch, target.id, msg_ref.rights.as_slice())
             } else {
                 Ok(())
             };
@@ -3465,40 +3522,8 @@ pub fn begin_unix_recv(
     is_peek: bool,
     timeout_ns: Option<u64>,
 ) -> Result<StagedUnixRecv, SyscallError> {
-    // Acquire exclusive staged-recv ownership on this socket without holding
-    // `sock.inner` across sleep/yield.
-    loop {
-        let acquired = {
-            let mut inner = sock.inner.lock();
-            if inner.state == UnixConnState::Closed {
-                return Err(SyscallError::EBADF);
-            }
-            if sock.ty.is_connection_oriented() && inner.state != UnixConnState::Connected {
-                return Err(SyscallError::ENOTCONN);
-            }
-            if !inner.rx_in_progress {
-                inner.rx_in_progress = true;
-                sock.set_fast_bits(FAST_SLOW_PATH);
-                true
-            } else {
-                false
-            }
-        };
-        if acquired {
-            break;
-        }
-        if timeout_ns == Some(0) {
-            return Err(SyscallError::EAGAIN);
-        }
-        if let Some(pid) = crate::process::current_pid() {
-            if crate::syscall::should_interrupt_blocking_wait(pid) {
-                return Err(SyscallError::EINTR);
-            }
-        }
-        crate::cond_resched();
-    }
-
-    // RAII guard releases `rx_in_progress` if we exit early with an error.
+    // RAII guard releases `rx_in_progress` if we exit early with an error
+    // and wakes any other reader waiting on `rx_wait`.
     struct RxProgressGuard<'a> {
         sock: &'a UnixSocketState,
         armed: bool,
@@ -3506,16 +3531,64 @@ pub fn begin_unix_recv(
     impl Drop for RxProgressGuard<'_> {
         fn drop(&mut self) {
             if self.armed {
-                let mut inner = self.sock.inner.lock();
-                inner.rx_in_progress = false;
-                inner.staged_slots = 0;
-                inner.staged_front_len = None;
-                inner.staged_unix_len = 0;
-                self.sock.sync_slow_flag(&inner);
+                {
+                    let mut inner = self.sock.inner.lock();
+                    inner.rx_in_progress = false;
+                    inner.staged_slots = 0;
+                    inner.staged_front_len = None;
+                    inner.staged_unix_len = 0;
+                    self.sock.sync_slow_flag(&inner);
+                }
+                self.sock.rx_wait.wake_one();
             }
         }
     }
-    let mut progress_guard = RxProgressGuard { sock, armed: true };
+    struct WaiterDec<'a>(&'a net::WaitQueue);
+    impl Drop for WaiterDec<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.0.dec_waiters();
+        }
+    }
+    let mut progress_guard = RxProgressGuard { sock, armed: false };
+
+    let acquire_rx_progress = |pg: &mut RxProgressGuard<'_>| -> Result<(), SyscallError> {
+        loop {
+            let wait_epoch = pg.sock.rx_wait.wake_epoch();
+            let acquired = {
+                let mut inner = pg.sock.inner.lock();
+                if inner.state == UnixConnState::Closed {
+                    return Err(SyscallError::EBADF);
+                }
+                if pg.sock.ty.is_connection_oriented() && inner.state != UnixConnState::Connected {
+                    return Err(SyscallError::ENOTCONN);
+                }
+                if !inner.rx_in_progress {
+                    inner.rx_in_progress = true;
+                    pg.sock.set_fast_bits(FAST_SLOW_PATH);
+                    true
+                } else {
+                    false
+                }
+            };
+            if acquired {
+                pg.armed = true;
+                return Ok(());
+            }
+            if timeout_ns == Some(0) {
+                return Err(SyscallError::EAGAIN);
+            }
+            match pg.sock.rx_wait.wait_since(wait_epoch, timeout_ns) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
+                net::WaitOutcome::Closed => continue,
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    };
+
+    acquire_rx_progress(&mut progress_guard)?;
 
     loop {
         #[allow(clippy::large_enum_variant)]
@@ -3525,7 +3598,6 @@ pub fn begin_unix_recv(
             Wait,
         }
 
-        let rx_epoch = sock.rx_wait.wake_epoch();
         let mut flushed_ring_peer: Option<Option<u64>> = None;
         let step = {
             let mut inner = sock.inner.lock();
@@ -3896,10 +3968,46 @@ pub fn begin_unix_recv(
                 if timeout_ns == Some(0) {
                     return Err(SyscallError::EAGAIN);
                 }
-                match sock.rx_wait.wait_since(rx_epoch, timeout_ns) {
-                    net::WaitOutcome::Woken => continue,
+                // Dekker-ordered wait on `sock.rx_wait`:
+                // Publish `waiters >= 1` (`SeqCst`) BEFORE clearing
+                // `rx_in_progress` and `FAST_SLOW_PATH`, then re-check the
+                // ring/queue/EOF state so a fast-path writer cannot deposit
+                // data into `sock.ring` and miss `has_waiters()`.
+                let wait_epoch = sock.rx_wait.wake_epoch();
+                sock.rx_wait.inc_waiters();
+                let wdec = WaiterDec(&sock.rx_wait);
+                let should_wait = {
+                    let mut inner = sock.inner.lock();
+                    let shut_rd = (inner.shut_flags & SHUT_RD_BIT) != 0;
+                    let eof = shut_rd
+                        || (sock.ty.is_connection_oriented()
+                            && (inner.peer_closed || inner.peer_shut_wr));
+                    if inner.state == UnixConnState::Closed
+                        || eof
+                        || !inner.rx_queue.is_empty()
+                        || sock.ring_is_busy()
+                        || sock.stream_ring_len() > 0
+                    {
+                        false
+                    } else {
+                        inner.rx_in_progress = false;
+                        sock.sync_slow_flag(&inner);
+                        true
+                    }
+                };
+                if !should_wait {
+                    drop(wdec);
+                    continue;
+                }
+                progress_guard.armed = false;
+                let wait_outcome = sock.rx_wait.wait_since(wait_epoch, timeout_ns);
+                drop(wdec);
+                match wait_outcome {
+                    net::WaitOutcome::Woken | net::WaitOutcome::Closed => {
+                        acquire_rx_progress(&mut progress_guard)?;
+                        continue;
+                    }
                     net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
-                    net::WaitOutcome::Closed => continue, // re-check -> EOF/EBADF
                     net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
                     net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
                 }
@@ -3914,17 +4022,18 @@ pub fn begin_unix_recv(
 /// buffers & unconsumed rights outside locks.
 pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv) {
     let freed_slot = !staged.is_peek && !staged.rollback_msgs.is_empty();
+    let mut overflow_drop: Option<UnixMessage> = None;
     let peer_id = {
         let mut inner = sock.inner.lock();
         if !staged.is_peek {
-            if let Some(rem) = staged.commit_remainder.take() {
-                let res = inner.rx_queue.try_push_front(rem);
-                debug_assert!(
-                    res.is_ok(),
-                    "commit_unix_recv: pre-reserved staged_slots capacity violated"
-                );
+            if inner.state != UnixConnState::Closed {
+                if let Some(rem) = staged.commit_remainder.take() {
+                    if let Err((_, returned)) = inner.rx_queue.try_push_front(rem) {
+                        overflow_drop = Some(returned);
+                    }
+                }
+                inner.queued_bytes = inner.queued_bytes.saturating_sub(staged.committed_bytes);
             }
-            inner.queued_bytes = inner.queued_bytes.saturating_sub(staged.committed_bytes);
             inner.staged_slots = 0;
             inner.staged_front_len = None;
             inner.staged_unix_len = 0;
@@ -3933,6 +4042,9 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
         sock.sync_slow_flag(&inner);
         inner.peer_id
     };
+
+    // Wake any concurrent reader waiting for `rx_in_progress` to clear.
+    sock.rx_wait.wake_one();
 
     // Wake writers blocked on queue space or slot count (both on this socket
     // for DGRAM and on connected peer's tx_wait for STREAM/SEQPACKET).
@@ -3948,32 +4060,41 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
     }
 
     // Any remaining unconsumed rights (e.g. truncated by MSG_CTRUNC or recvfrom
-    // without msg_control) and rollback_msgs drop HERE outside all locks!
+    // without msg_control), overflow remainder, and rollback_msgs drop HERE
+    // strictly outside all locks!
+    drop(overflow_drop);
     drop(staged);
 }
 
 /// Roll back a staged receive on usercopy / `EMFILE` / `ENOMEM` error: restores
 /// all popped messages and `SCM_RIGHTS` FDs verbatim at the front of `rx_queue`
-/// (infallible because `staged_slots` capacity was preserved across concurrent
-/// sends).
+/// (unless the socket was concurrently closed, in which case all staged messages
+/// and `SCM_RIGHTS` FDs drop cleanly outside `sock.inner.lock()`).
 pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv) {
+    let mut overflow_drop: Option<UnixMessage> = None;
     {
         let mut inner = sock.inner.lock();
         if !staged.is_peek {
-            let mut rights = core::mem::replace(
-                &mut staged.chunk.rights,
-                AdmittedVec::new(HeapClass::SocketPayload),
-            );
-            while let Some(mut msg) = staged.rollback_msgs.pop() {
-                if staged.rollback_msgs.is_empty() && !rights.is_empty() {
-                    msg.rights =
-                        core::mem::replace(&mut rights, AdmittedVec::new(HeapClass::SocketPayload));
-                }
-                let res = inner.rx_queue.try_push_front(msg);
-                debug_assert!(
-                    res.is_ok(),
-                    "rollback_unix_recv: pre-reserved staged_slots capacity violated"
+            if inner.state != UnixConnState::Closed {
+                let mut rights = core::mem::replace(
+                    &mut staged.chunk.rights,
+                    AdmittedVec::new(HeapClass::SocketPayload),
                 );
+                while let Some(mut msg) = staged.rollback_msgs.pop() {
+                    if staged.rollback_msgs.is_empty() && !rights.is_empty() {
+                        msg.rights = core::mem::replace(
+                            &mut rights,
+                            AdmittedVec::new(HeapClass::SocketPayload),
+                        );
+                    }
+                    if let Err((_, returned)) = inner.rx_queue.try_push_front(msg) {
+                        overflow_drop = Some(returned);
+                        break;
+                    }
+                }
+                if !rights.is_empty() {
+                    staged.chunk.rights = rights;
+                }
             }
             inner.staged_slots = 0;
             inner.staged_front_len = None;
@@ -3982,8 +4103,10 @@ pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRec
         inner.rx_in_progress = false;
         sock.sync_slow_flag(&inner);
     }
-    // Wake any other reader waiting on this socket.
+    // Wake any other reader waiting on this socket and drop any un-restored
+    // messages / SCM_RIGHTS FDs strictly outside all locks.
     sock.rx_wait.wake_one();
+    drop(overflow_drop);
     drop(staged);
 }
 
@@ -4619,5 +4742,82 @@ mod tests {
 
         close_unix_socket(qa.id);
         close_unix_socket(qb.id);
+    }
+
+    #[test]
+    fn batch11a_connect_rollback_fast_peer_close_busy_and_rollback_after_close() {
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId::new(11101);
+        let cred = UnixPeerCred {
+            host_tgid: 77,
+            host_uid: Some(1000),
+            host_gid: Some(1000),
+        };
+        let listener =
+            create_unix_socket(UnixSockType::Stream, ns, test_ctx(1101), cred).expect("listener");
+        let name = UnixAbstractName::from_slice(b"batch11a_listen").expect("name");
+        bind_unix_abstract(&listener, name).expect("bind");
+        listen_unix(&listener, 1).expect("listen backlog 1");
+
+        // Fill backlog slot 1 with client1.
+        let c1 = create_unix_socket(UnixSockType::Stream, ns, test_ctx(1102), cred).expect("c1");
+        connect_unix(&c1, &listener, cred, test_ctx(1101)).expect("c1 connect fills backlog");
+
+        // P1-3: client2 hits full backlog (EAGAIN) -> rollback must NOT poison `c2.fast_peer`.
+        let c2 = create_unix_socket(UnixSockType::Stream, ns, test_ctx(1103), cred).expect("c2");
+        assert_eq!(
+            connect_unix(&c2, &listener, cred, test_ctx(1101)),
+            Err(SyscallError::EAGAIN)
+        );
+
+        // Drain slot 1 via accept, then retry c2 -> must connect and stream via fast path!
+        let s1 = listener
+            .pop_pending_accept()
+            .expect("accept s1 ok")
+            .expect("s1 present");
+        connect_unix(&c2, &listener, cred, test_ctx(1101)).expect("c2 retry connect");
+        let s2 = listener
+            .pop_pending_accept()
+            .expect("accept s2 ok")
+            .expect("s2 present");
+
+        let mut wrote = false;
+        let send_res = send_unix_stream_direct_inner(&c2, 5, cred, Some(0), false, |off, dst| {
+            let src = &b"hello"[off..off + dst.len()];
+            dst.copy_from_slice(src);
+            wrote = true;
+            Ok(())
+        });
+        assert_eq!(send_res, Ok(Some(5)));
+        assert!(wrote);
+
+        // P0-2: close_unix_socket must NOT busy-spin if `tx_busy` is set (simulating
+        // an in-flight fast-path usercopy blocked in userfaultfd).
+        let s2_ring = s2.ring.get().expect("s2 ring initialized by fast write");
+        s2_ring.tx.tx_busy.store(true, Ordering::SeqCst);
+        close_unix_socket(s2.id);
+        s2_ring.tx.tx_busy.store(false, Ordering::SeqCst);
+
+        // P0-4: rollback_unix_recv after close_unix_socket must not panic/deadlock
+        // or re-queue messages into a closed socket.
+        assert_eq!(
+            send_unix_message(
+                &c1,
+                None,
+                payload(b"staged"),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            ),
+            Ok(6)
+        );
+        let staged = begin_unix_recv(&s1, 6, false, Some(0)).expect("stage recv");
+        close_unix_socket(s1.id);
+        rollback_unix_recv(&s1, staged);
+        assert!(s1.inner.lock().rx_queue.is_empty());
+
+        close_unix_socket(c1.id);
+        close_unix_socket(c2.id);
+        close_unix_socket(listener.id);
     }
 }

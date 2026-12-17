@@ -7136,7 +7136,11 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 let proc = proc_arc.lock();
                 if let Some(c) = proc.try_credentials_read() {
                     let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
-                    if !c.setgroups_denied && has_cap_setgid && c.supplementary_groups.is_empty() {
+                    if !c.setgroups_denied
+                        && !proc.user_ns.is_setgroups_denied()
+                        && has_cap_setgid
+                        && c.supplementary_groups.is_empty()
+                    {
                         return Some(Ok(0));
                     }
                 }

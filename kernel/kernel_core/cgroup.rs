@@ -4230,11 +4230,47 @@ pub fn authorize_cgroup_migrate(
     }
 
     let euid = host_euid.ok_or(CgroupError::PermissionDenied)?;
-    // BOTH endpoints must lie in the caller's delegated forest.
-    // Destination-only checks allowed pulling a task from outside the forest
-    // into a looser delegated sibling (isolation escape).
+    // Linux cgroup v2 common-ancestor delegation rule: a delegated non-root
+    // manager may only migrate tasks when BOTH endpoints AND their lowest
+    // common ancestor (LCA) are delegated to `euid`, preventing escape across
+    // disjoint delegated subtrees under differently constrained parents.
     if to.is_delegated_to(euid) && from.is_delegated_to(euid) {
-        return Ok(());
+        let mut from_ancestors: [CgroupId; MAX_CGROUP_DEPTH as usize + 1] =
+            [0; MAX_CGROUP_DEPTH as usize + 1];
+        let mut from_len = 0usize;
+        from_ancestors[from_len] = from.id();
+        from_len += 1;
+        let mut cursor = from.parent();
+        while let Some(node) = cursor {
+            if from_len >= from_ancestors.len() {
+                break;
+            }
+            from_ancestors[from_len] = node.id();
+            from_len += 1;
+            cursor = node.parent();
+        }
+        // Walk up from `to` until reaching the lowest common ancestor with `from`.
+        if from_ancestors[..from_len].contains(&to.id()) {
+            // `to` is an ancestor of (or equal to) `from`, so `to` is the LCA
+            // and we already verified `to.is_delegated_to(euid)`.
+            return Ok(());
+        }
+        let mut depth: u32 = 0;
+        let mut to_cursor = to.parent();
+        while let Some(node) = to_cursor {
+            if from_ancestors[..from_len].contains(&node.id()) {
+                return if node.is_delegated_to(euid) {
+                    Ok(())
+                } else {
+                    Err(CgroupError::PermissionDenied)
+                };
+            }
+            if depth >= MAX_CGROUP_DEPTH {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            to_cursor = node.parent();
+        }
     }
     Err(CgroupError::PermissionDenied)
 }
@@ -10724,5 +10760,42 @@ mod cgroup_limit_tests {
         delete_cgroup(child.id()).expect("delete child");
         delete_cgroup(parent.id()).expect("delete parent");
         delete_cgroup(sibling.id()).expect("delete sibling");
+    }
+
+    #[test]
+    fn batch11a_delegated_migrate_requires_delegated_lca() {
+        mm::publish_heap_budgets();
+        init();
+        let strict = create_cgroup(0, CgroupControllers::MEMORY).expect("strict");
+        let loose = create_cgroup(0, CgroupControllers::MEMORY).expect("loose");
+        let strict_a = create_cgroup(strict.id(), CgroupControllers::MEMORY).expect("strict_a");
+        let loose_b = create_cgroup(loose.id(), CgroupControllers::MEMORY).expect("loose_b");
+        let strict_a1 = create_cgroup(strict_a.id(), CgroupControllers::MEMORY).expect("strict_a1");
+        let strict_a2 = create_cgroup(strict_a.id(), CgroupControllers::MEMORY).expect("strict_a2");
+
+        // Delegate two disjoint subtrees (`strict/a` and `loose/b`) to UID 1000
+        // while leaving `strict`, `loose`, and root undelegated (root-owned).
+        delegate_cgroup(strict_a.id(), Some(1000), true).expect("delegate strict_a");
+        delegate_cgroup(loose_b.id(), Some(1000), true).expect("delegate loose_b");
+
+        // Migrating across disjoint delegated subtrees must be denied because
+        // their LCA (root) is NOT delegated to UID 1000.
+        assert_eq!(
+            authorize_cgroup_migrate(strict_a.id(), loose_b.id(), Some(1000), false, false),
+            Err(CgroupError::PermissionDenied)
+        );
+        // Migrating between siblings inside the SAME delegated subtree (LCA = strict_a,
+        // delegated to UID 1000) must succeed!
+        assert_eq!(
+            authorize_cgroup_migrate(strict_a1.id(), strict_a2.id(), Some(1000), false, false),
+            Ok(())
+        );
+
+        delete_cgroup(strict_a1.id()).expect("del a1");
+        delete_cgroup(strict_a2.id()).expect("del a2");
+        delete_cgroup(strict_a.id()).expect("del a");
+        delete_cgroup(loose_b.id()).expect("del b");
+        delete_cgroup(strict.id()).expect("del strict");
+        delete_cgroup(loose.id()).expect("del loose");
     }
 }

@@ -283,7 +283,7 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
     let mut targets = [0usize; 64];
     let mut count = 0usize;
     {
-        let table = PROCESS_TABLE.lock();
+        let table = PROCESS_TABLE.read();
         for (slot_pid, slot) in table.iter().enumerate() {
             let Some(arc) = slot else { continue };
             let p = arc.lock();

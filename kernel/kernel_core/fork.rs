@@ -618,7 +618,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     // namespace init, and rolling back on `children.try_push` OOM.
     if clone_config.clone_parent {
         let reparent_res: Result<(), ForkError> = {
-            let table = crate::process::PROCESS_TABLE.lock();
+            let table = crate::process::PROCESS_TABLE.read();
             let (live_ppid, leaf_ns_id, leaf_init_pid) = {
                 let p = parent_process.lock();
                 let leaf = p.pid_ns_chain.last();
