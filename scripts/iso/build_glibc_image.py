@@ -333,13 +333,15 @@ def fetch_deb(meta: dict[str, str], mirror: str, cache_dir: Path) -> Path:
     return dst
 
 
-def _read_deb_data_tar(deb_path: Path) -> tuple[str, bytes]:
-    """Parse a `.deb` (`ar` archive) in pure Python and return `(member_name, payload)`."""
+def _read_deb_ar_members(deb_path: Path) -> tuple[tuple[str, bytes], tuple[str, bytes] | None]:
+    """Parse a `.deb` (`ar` archive) in pure Python and return `(data_member, control_member)`."""
     raw = deb_path.read_bytes()
     if not raw.startswith(b"!<arch>\n"):
         raise RuntimeError(f"invalid .deb ar magic in {deb_path}")
     pos = 8
     length = len(raw)
+    data_member: tuple[str, bytes] | None = None
+    control_member: tuple[str, bytes] | None = None
     while pos + 60 <= length:
         hdr = raw[pos : pos + 60]
         if hdr[58:60] != b"`\n":
@@ -354,12 +356,22 @@ def _read_deb_data_tar(deb_path: Path) -> tuple[str, bytes]:
         if size % 2 == 1:
             pos += 1
         if name.startswith("data.tar"):
-            return name, payload
-    raise RuntimeError(f"no data.tar.* member found in {deb_path}")
+            data_member = (name, payload)
+        elif name.startswith("control.tar"):
+            control_member = (name, payload)
+    if data_member is None:
+        raise RuntimeError(f"no data.tar.* member found in {deb_path}")
+    return data_member, control_member
 
 
-def _decompress_data_tar(member_name: str, payload: bytes) -> io.BytesIO:
-    if member_name == "data.tar":
+def _read_deb_data_tar(deb_path: Path) -> tuple[str, bytes]:
+    """Parse a `.deb` (`ar` archive) in pure Python and return `(member_name, payload)`."""
+    data_member, _ = _read_deb_ar_members(deb_path)
+    return data_member
+
+
+def _decompress_tar_member(member_name: str, payload: bytes) -> io.BytesIO:
+    if member_name in ("data.tar", "control.tar"):
         return io.BytesIO(payload)
     if member_name.endswith(".xz"):
         return io.BytesIO(lzma.decompress(payload))
@@ -368,10 +380,13 @@ def _decompress_data_tar(member_name: str, payload: bytes) -> io.BytesIO:
     if member_name.endswith(".zst"):
         zstd = shutil.which("zstd")
         if not zstd:
-            raise RuntimeError("zstd not found in PATH (required to extract data.tar.zst)")
+            raise RuntimeError(f"zstd not found in PATH (required to extract {member_name})")
         proc = subprocess.run([zstd, "-dc"], input=payload, capture_output=True, check=True)
         return io.BytesIO(proc.stdout)
-    raise RuntimeError(f"unsupported Debian data archive format: {member_name}")
+    raise RuntimeError(f"unsupported Debian archive format: {member_name}")
+
+
+_decompress_data_tar = _decompress_tar_member
 
 
 def _normalize_member_relpath(raw_name: str) -> str | None:
@@ -435,11 +450,18 @@ def _safe_dest_path(rootfs: Path, rel: str) -> Path:
     return dest
 
 
-def extract_deb_into_rootfs(deb_path: Path, rootfs: Path) -> None:
-    """Extract a `.deb` data archive safely and rootlessly into a usrmerged rootfs."""
-    member_name, payload = _read_deb_data_tar(deb_path)
-    tar_bytes = _decompress_data_tar(member_name, payload)
+def extract_deb_into_rootfs(
+    deb_path: Path, rootfs: Path, *, meta: dict[str, str] | None = None
+) -> dict[str, object]:
+    """Extract a `.deb` data archive safely and rootlessly into a usrmerged rootfs.
+
+    Returns extracted dpkg control metadata and normalized installed paths so
+    `initialize_dpkg_database` can register every pre-installed package cleanly.
+    """
+    (member_name, payload), control_member = _read_deb_ar_members(deb_path)
+    tar_bytes = _decompress_tar_member(member_name, payload)
     hardlinks: list[tuple[str, str]] = []
+    installed_paths: set[str] = {"/."}
 
     with tarfile.open(fileobj=tar_bytes, mode="r:") as tf:
         for member in tf.getmembers():
@@ -479,6 +501,11 @@ def extract_deb_into_rootfs(deb_path: Path, rootfs: Path) -> None:
                 if link_rel is not None:
                     hardlinks.append((rel, link_rel))
 
+            # Record installed path and its parent directories for dpkg `.list`.
+            parts = rel.split("/")
+            for depth in range(1, len(parts) + 1):
+                installed_paths.add("/" + "/".join(parts[:depth]))
+
     for rel, target_rel in hardlinks:
         dest = _safe_dest_path(rootfs, rel)
         target = _safe_dest_path(rootfs, target_rel)
@@ -493,6 +520,415 @@ def extract_deb_into_rootfs(deb_path: Path, rootfs: Path) -> None:
             else:
                 dest.unlink()
         os.link(target, dest, follow_symlinks=False)
+
+    control_text = ""
+    conffiles_text = ""
+    md5sums_text = ""
+    if control_member is not None:
+        c_name, c_payload = control_member
+        c_bytes = _decompress_tar_member(c_name, c_payload)
+        with tarfile.open(fileobj=c_bytes, mode="r:") as ctf:
+            for cm in ctf.getmembers():
+                if not cm.isreg():
+                    continue
+                base = PurePosixPath(cm.name).name
+                src = ctf.extractfile(cm)
+                if src is None:
+                    continue
+                decoded = src.read().decode("utf-8", errors="replace")
+                if base == "control":
+                    control_text = decoded
+                elif base == "conffiles":
+                    conffiles_text = decoded
+                elif base == "md5sums":
+                    md5sums_text = decoded
+
+    return {
+        "meta": dict(meta) if meta is not None else {},
+        "control": control_text,
+        "conffiles": conffiles_text,
+        "md5sums": md5sums_text,
+        "files": sorted(installed_paths),
+    }
+
+
+_NILIX_COMPAT_PROVIDES: tuple[tuple[str, str], ...] = (
+    ("udev", "257.99-nilix1"),
+    ("init", "1.99-nilix1"),
+    ("init-system-helpers", "1.99-nilix1"),
+    ("systemd-sysv", "257.99-nilix1"),
+    ("sysvinit-utils", "3.99-nilix1"),
+)
+
+
+def _filter_dep_field(
+    field_val: str,
+    skip_packages: frozenset[str],
+    available_providers: frozenset[str] | None = None,
+) -> str:
+    """Remove excluded or unsatisfied bootstrap/virtual alternatives from a Debian dependency field."""
+    if not field_val.strip():
+        return ""
+    kept_clauses: list[str] = []
+    for raw_clause in field_val.split(","):
+        kept_alts: list[str] = []
+        for raw_alt in raw_clause.split("|"):
+            alt = raw_alt.strip()
+            if not alt:
+                continue
+            m = _DEP_TOKEN_RE.match(alt)
+            if m:
+                pkg = m.group(1)
+                if pkg in skip_packages:
+                    continue
+                if available_providers is not None and pkg not in available_providers:
+                    continue
+            kept_alts.append(alt)
+        if kept_alts:
+            kept_clauses.append(" | ".join(kept_alts))
+    return ", ".join(kept_clauses)
+
+
+def _collect_seeded_dpkg_providers(deb_records: list[dict[str, object]]) -> frozenset[str]:
+    """Return every concrete package and virtual `Provides` name present in the seeded dpkg status."""
+    providers: set[str] = {"nilix-init-compat", *(name for name, _ in _NILIX_COMPAT_PROVIDES)}
+    for rec in deb_records:
+        meta = rec.get("meta")
+        if isinstance(meta, dict):
+            if meta.get("Package"):
+                providers.add(str(meta["Package"]))
+            if meta.get("Provides"):
+                for item in str(meta["Provides"]).split(","):
+                    m = _DEP_TOKEN_RE.match(item)
+                    if m:
+                        providers.add(m.group(1))
+        control_raw = str(rec.get("control") or "")
+        for raw_line in control_raw.splitlines():
+            if not raw_line.strip():
+                break
+            if raw_line.startswith("Package:"):
+                pkg = raw_line.split(":", 1)[1].strip()
+                if pkg:
+                    providers.add(pkg)
+            elif raw_line.startswith("Provides:"):
+                for item in raw_line.split(":", 1)[1].split(","):
+                    m = _DEP_TOKEN_RE.match(item)
+                    if m:
+                        providers.add(m.group(1))
+    return frozenset(providers)
+
+
+def _format_dpkg_status_stanza(
+    record: dict[str, object],
+    rootfs: Path,
+    default_arch: str,
+    skip_packages: frozenset[str],
+    available_providers: frozenset[str] | None = None,
+) -> tuple[str, str, str]:
+    """Return `(pkg_name, info_stem, status_stanza)` for an extracted `.deb`."""
+    control_raw = str(record.get("control") or "")
+    meta = record.get("meta")
+    meta_dict = meta if isinstance(meta, dict) else {}
+
+    # Parse RFC822 control stanza preserving order & multiline fields.
+    fields: list[tuple[str, str]] = []
+    if control_raw.strip():
+        for raw_line in control_raw.splitlines():
+            if not raw_line.strip():
+                if fields:
+                    break
+                continue
+            if raw_line[0] in (" ", "\t"):
+                if fields:
+                    k, v = fields[-1]
+                    fields[-1] = (k, v + "\n" + raw_line)
+                continue
+            if ":" in raw_line:
+                k, v = raw_line.split(":", 1)
+                fields.append((k.strip(), v.strip()))
+    else:
+        pkg_fallback = str(meta_dict.get("Package") or "")
+        if pkg_fallback:
+            fields.append(("Package", pkg_fallback))
+            if meta_dict.get("Architecture"):
+                fields.append(("Architecture", str(meta_dict["Architecture"])))
+            if meta_dict.get("Version"):
+                fields.append(("Version", str(meta_dict["Version"])))
+            if meta_dict.get("Pre-Depends"):
+                fields.append(("Pre-Depends", str(meta_dict["Pre-Depends"])))
+            if meta_dict.get("Depends"):
+                fields.append(("Depends", str(meta_dict["Depends"])))
+            if meta_dict.get("Provides"):
+                fields.append(("Provides", str(meta_dict["Provides"])))
+            fields.append(("Maintainer", "Nilix OS <distro@nilix.local>"))
+            fields.append(("Description", f"Pre-installed package {pkg_fallback}"))
+
+    field_map = {k: v for k, v in fields}
+    pkg_name = field_map.get("Package") or str(meta_dict.get("Package") or "")
+    if not pkg_name:
+        return "", "", ""
+    pkg_arch = field_map.get("Architecture") or str(meta_dict.get("Architecture") or default_arch)
+    multi_arch = field_map.get("Multi-Arch", "").strip().lower()
+    info_stem = f"{pkg_name}:{pkg_arch}" if multi_arch == "same" else pkg_name
+
+    out_lines: list[str] = []
+    inserted_status = False
+    has_description = False
+    for k, v in fields:
+        if k in ("Status", "Conffiles", "Filename", "Size", "MD5sum", "SHA1", "SHA256"):
+            continue
+        if k in ("Pre-Depends", "Depends"):
+            filtered = _filter_dep_field(v, skip_packages, available_providers)
+            if not filtered:
+                continue
+            v = filtered
+        if k == "Description":
+            has_description = True
+        out_lines.append(f"{k}: {v}")
+        if k == "Package" and not inserted_status:
+            out_lines.append("Status: install ok installed")
+            inserted_status = True
+    if not inserted_status:
+        out_lines.insert(0, "Status: install ok installed")
+
+    conffiles_raw = str(record.get("conffiles") or "")
+    conffile_entries: list[str] = []
+    for cf_line in conffiles_raw.splitlines():
+        cf_path = cf_line.strip()
+        if not cf_path.startswith("/"):
+            continue
+        rel = cf_path.lstrip("/")
+        try:
+            full = _safe_dest_path(rootfs, rel)
+        except RuntimeError:
+            continue
+        if full.is_file() and not full.is_symlink():
+            md5 = hashlib.md5(full.read_bytes()).hexdigest()
+            conffile_entries.append(f" {cf_path} {md5}")
+    if conffile_entries:
+        # Insert Conffiles before Description (standard dpkg status ordering).
+        insert_idx = len(out_lines)
+        for i, line in enumerate(out_lines):
+            if line.startswith("Description:"):
+                insert_idx = i
+                break
+        out_lines.insert(insert_idx, "Conffiles:\n" + "\n".join(conffile_entries))
+    if not has_description:
+        out_lines.append(f"Description: Nilix pre-installed Debian package {pkg_name}")
+
+    return pkg_name, info_stem, "\n".join(out_lines) + "\n"
+
+
+def initialize_dpkg_database(
+    rootfs: Path,
+    deb_records: list[dict[str, object]],
+    *,
+    mirror: str,
+    suite: str,
+    arch: str,
+    skip_packages: frozenset[str] = SKIP_PACKAGES,
+    root_packages: frozenset[str] | None = None,
+) -> int:
+    """Populate `/var/lib/dpkg` and `/etc/apt` so `apt-get` works out-of-the-box.
+
+    Registers every pre-extracted Debian package into `/var/lib/dpkg/status` and
+    `/var/lib/dpkg/info/<pkg>.list`, seeds a held `nilix-init-compat` virtual
+    provider so packages depending on `udev (>= 149)` (such as `xserver-xorg-core`)
+    install cleanly under Nilix's native init policy, marks transitive dependencies
+    auto-installed in `/var/lib/apt/extended_states`, configures `/etc/apt/sources.list`,
+    and pins init-conflicting host packages (`systemd`, `init`, `udev`) out of APT.
+    """
+    for rel in (
+        "var/lib/dpkg",
+        "var/lib/dpkg/info",
+        "var/lib/dpkg/updates",
+        "var/lib/dpkg/triggers",
+        "var/lib/dpkg/alternatives",
+        "var/lib/apt/lists/partial",
+        "var/cache/apt/archives/partial",
+        "etc/apt/sources.list.d",
+        "etc/apt/apt.conf.d",
+        "etc/apt/preferences.d",
+    ):
+        _ensure_dir(rootfs, rel, 0o755)
+
+    trimmed_prefixes = tuple("/" + t.strip("/") for t in TRIM_DIRS if t.strip("/"))
+    available_providers = _collect_seeded_dpkg_providers(deb_records)
+    stanzas: list[tuple[str, str]] = []
+    pkg_arches: dict[str, str] = {}
+    for rec in deb_records:
+        pkg_name, info_stem, stanza = _format_dpkg_status_stanza(
+            rec, rootfs, arch, skip_packages, available_providers
+        )
+        if not pkg_name:
+            continue
+        stanzas.append((pkg_name, stanza))
+        pkg_arch_val = arch
+        for sline in stanza.splitlines():
+            if sline.startswith("Architecture:"):
+                pkg_arch_val = sline.split(":", 1)[1].strip() or arch
+                break
+        pkg_arches[pkg_name] = pkg_arch_val
+
+        files_obj = rec.get("files")
+        raw_files = files_obj if isinstance(files_obj, list) else ["/. "]
+        kept_files = [
+            f
+            for f in raw_files
+            if isinstance(f, str)
+            and not any(f == tp or f.startswith(tp + "/") for tp in trimmed_prefixes)
+        ]
+        if "/." not in kept_files:
+            kept_files.insert(0, "/.")
+        _write_text(
+            rootfs,
+            f"var/lib/dpkg/info/{info_stem}.list",
+            "\n".join(kept_files) + "\n",
+            0o644,
+        )
+        conffiles_text = str(rec.get("conffiles") or "")
+        if conffiles_text.strip():
+            _write_text(
+                rootfs,
+                f"var/lib/dpkg/info/{info_stem}.conffiles",
+                conffiles_text.rstrip("\n") + "\n",
+                0o644,
+            )
+        md5sums_text = str(rec.get("md5sums") or "")
+        if md5sums_text.strip():
+            _write_text(
+                rootfs,
+                f"var/lib/dpkg/info/{info_stem}.md5sums",
+                md5sums_text.rstrip("\n") + "\n",
+                0o644,
+            )
+
+    # Seed a held compatibility provider (`nilix-init-compat`) ONLY for the init/udev
+    # packages pinned out by `99-nilix-init.pref`, along with executable POSIX sh
+    # service-policy helpers (`policy-rc.d`, `update-rc.d`, `invoke-rc.d`, `service`,
+    # `deb-systemd-helper`, `deb-systemd-invoke`) so Debian postinst scripts (such as
+    # `seatd`) configure cleanly without SysV/systemd while real `debconf` + `perl-base`
+    # handle interactive/noninteractive package configuration.
+    compat_helpers: tuple[tuple[str, str], ...] = (
+        (
+            "usr/sbin/policy-rc.d",
+            "#!/bin/sh\n# Debian Policy 9.3.3.2: Nilix manages daemons via /etc/nilix/services\nexit 101\n",
+        ),
+        (
+            "usr/sbin/update-rc.d",
+            "#!/bin/sh\n# Nilix init-system-helpers shim (services are managed by nilix-init)\nexit 0\n",
+        ),
+        (
+            "usr/sbin/invoke-rc.d",
+            "#!/bin/sh\n"
+            "if [ -x /usr/sbin/policy-rc.d ]; then\n"
+            '    /usr/sbin/policy-rc.d "$@"\n'
+            "    rc=$?\n"
+            '    [ "$rc" -eq 101 ] && exit 0\n'
+            "fi\n"
+            "exit 0\n",
+        ),
+        (
+            "usr/sbin/service",
+            "#!/bin/sh\n# Nilix init-system-helpers shim (services are managed by nilix-init)\nexit 0\n",
+        ),
+        (
+            "usr/bin/deb-systemd-helper",
+            "#!/bin/sh\n# Nilix debhelper systemd shim (nilix-init is authoritative)\nexit 0\n",
+        ),
+        (
+            "usr/bin/deb-systemd-invoke",
+            "#!/bin/sh\n# Nilix debhelper systemd shim (nilix-init is authoritative)\nexit 0\n",
+        ),
+    )
+    compat_list_paths: set[str] = {"/.", "/usr", "/usr/bin", "/usr/sbin"}
+    for helper_rel, helper_body in compat_helpers:
+        helper_dst = _safe_dest_path(rootfs, helper_rel)
+        if not os.path.lexists(helper_dst):
+            _write_text(rootfs, helper_rel, helper_body, 0o755)
+        compat_list_paths.add("/" + helper_rel)
+
+    compat_stanza = (
+        "Package: nilix-init-compat\n"
+        "Status: hold ok installed\n"
+        "Priority: required\n"
+        "Section: admin\n"
+        "Installed-Size: 8\n"
+        "Maintainer: Nilix OS <distro@nilix.local>\n"
+        "Architecture: all\n"
+        "Multi-Arch: foreign\n"
+        "Version: 1:1.0-nilix1\n"
+        "Provides: udev (= 257.99-nilix1), init (= 1.99-nilix1), "
+        "init-system-helpers (= 1.99-nilix1), systemd-sysv (= 257.99-nilix1), "
+        "sysvinit-utils (= 3.99-nilix1)\n"
+        "Description: Nilix OS native init/udev compatibility provider\n"
+        " Supplies policy-rc.d, update-rc.d, invoke-rc.d, service, and deb-systemd\n"
+        " helpers while keeping Nilix native nilix-init and nilix-logind authoritative.\n"
+    )
+    stanzas.append(("nilix-init-compat", compat_stanza))
+    _write_text(
+        rootfs,
+        "var/lib/dpkg/info/nilix-init-compat.list",
+        "\n".join(sorted(compat_list_paths)) + "\n",
+        0o644,
+    )
+
+    stanzas.sort(key=lambda item: item[0])
+    status_body = "\n".join(s for _, s in stanzas)
+    _write_text(rootfs, "var/lib/dpkg/status", status_body, 0o644)
+    _write_text(rootfs, "var/lib/dpkg/available", "", 0o644)
+    _write_text(rootfs, "var/lib/dpkg/arch", f"{arch}\n", 0o644)
+
+    # Record transitive dependencies as Auto-Installed in APT's `extended_states`
+    # so `nilixctl` removal via `apt-mark auto` + `apt-get autoremove` protects
+    # dependencies shared with remaining enabled blocks while pruning unused libs.
+    if root_packages is not None:
+        ext_stanzas: list[str] = []
+        for pname in sorted(pkg_arches):
+            if pname in root_packages:
+                continue
+            parch = pkg_arches[pname]
+            ext_stanzas.append(
+                f"Package: {pname}\nArchitecture: {parch}\nAuto-Installed: 1\n"
+            )
+        _write_text(
+            rootfs,
+            "var/lib/apt/extended_states",
+            "\n".join(ext_stanzas),
+            0o644,
+        )
+
+    keyring = "/usr/share/keyrings/debian-archive-keyring.gpg"
+    sources_line = (
+        f"deb [signed-by={keyring}] {mirror.rstrip('/')} {suite} main\n"
+    )
+    _write_text(
+        rootfs,
+        "etc/apt/sources.list",
+        f"# Nilix OS GNU/glibc ({suite}/{arch}) APT repository\n{sources_line}",
+        0o644,
+    )
+    _write_text(
+        rootfs,
+        "etc/apt/apt.conf.d/99-nilix.conf",
+        'APT::Install-Recommends "false";\n'
+        'APT::Install-Suggests "false";\n'
+        'Dpkg::Options {\n'
+        '  "--force-confdef";\n'
+        '  "--force-confold";\n'
+        '};\n',
+        0o644,
+    )
+    _write_text(
+        rootfs,
+        "etc/apt/preferences.d/99-nilix-init.pref",
+        "# Keep Nilix native nilix-init authoritative; prevent APT from pulling systemd/init.\n"
+        "Package: systemd systemd-sysv systemd-timesyncd systemd-resolved init udev\n"
+        "Pin: release *\n"
+        "Pin-Priority: -1\n",
+        0o644,
+    )
+    return len(stanzas)
 
 
 def _unlink_or_rmtree(path: Path) -> None:
@@ -715,6 +1151,7 @@ def _configure_glibc_rootfs(
         "etc/passwd",
         "root:x:0:0:root:/root:/bin/bash\n"
         "messagebus:x:100:100:D-Bus System Message Bus:/nonexistent:/usr/sbin/nologin\n"
+        "_apt:x:101:65534:APT Sandbox:/nonexistent:/usr/sbin/nologin\n"
         "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
     )
     _write_text(
@@ -870,76 +1307,8 @@ def _configure_glibc_rootfs(
     )
 
     if edition == "x11":
-        _write_text(rootfs, "root/.Xresources", build_desktop_image.XRESOURCES)
-        _write_text(
-            rootfs,
-            "etc/xdg/openbox/menu.xml",
-            build_desktop_image.render_openbox_menu_xml(False, False),
-        )
-        _write_text(rootfs, "etc/xdg/tint2/tint2rc", build_desktop_image.TINT2RC)
-        _write_text(
-            rootfs,
-            "root/.xinitrc",
-            "#!/bin/sh\n"
-            "export DISPLAY=:0\n"
-            "export HOME=/root\n"
-            "export XDG_CONFIG_HOME=/etc/xdg\n"
-            "export XDG_RUNTIME_DIR=/run/user/0\n"
-            'mkdir -p "$XDG_RUNTIME_DIR"\n'
-            'chmod 0700 "$XDG_RUNTIME_DIR"\n'
-            "xrdb -merge /root/.Xresources 2>/dev/null || true\n"
-            "xsetroot -solid '#0d1117' 2>/dev/null || true\n"
-            "openbox >/var/log/openbox.log 2>&1 &\n"
-            "OB_PID=$!\n"
-            "sleep 0.3\n"
-            "tint2 -c /etc/xdg/tint2/tint2rc >/var/log/tint2.log 2>&1 &\n"
-            "xterm -geometry 96x28+80+64 -title 'Nilix GNU/glibc Terminal' -e /bin/bash -l >/var/log/xterm.log 2>&1 &\n"
-            'wait "$OB_PID"\n',
-            0o755,
-        )
-        _write_text(
-            rootfs,
-            "usr/bin/startx-nilix",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export DISPLAY=:0\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export XDG_RUNTIME_DIR=/run/user/0\n"
-            'mkdir -p /tmp/.X11-unix /var/log /var/cache/fontconfig "$XDG_RUNTIME_DIR"\n'
-            'chmod 1777 /tmp/.X11-unix && chmod 0700 "$XDG_RUNTIME_DIR"\n'
-            "rm -f /tmp/.X0-lock /tmp/.X11-unix/X0\n"
-            "/usr/lib/xorg/Xorg :0 -config /etc/X11/xorg.conf -noreset -nolisten tcp -logfile /var/log/Xorg.0.log >/var/log/xorg-stdout.log 2>&1 &\n"
-            "XPID=$!\n"
-            "i=0\n"
-            'while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 40 ]; do sleep 0.2; i=$((i + 1)); done\n'
-            "if [ ! -S /tmp/.X11-unix/X0 ]; then\n"
-            "    cat /var/log/Xorg.0.log 2>/dev/null || true\n"
-            '    kill "$XPID" 2>/dev/null || true; exit 1\n'
-            "fi\n"
-            'echo "[nilix-glibc-desktop] X11 display :0 ready"\n'
-            "/root/.xinitrc\n"
-            'kill "$XPID" 2>/dev/null || true\n',
-            0o755,
-        )
-        # Compile GLib GSettings schemas so GTK3 apps have consistent schema metadata.
+        # Display launcher & X11 configs are installed via `display.x11` managed overlays.
         _compile_glib_schemas(rootfs, skip_glib_schemas)
-
-        _write_text(
-            rootfs,
-            "etc/nilix/boot-script.sh",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
-            "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
-            "chmod 1777 /dev/shm 2>/dev/null || true\n"
-            "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
-            "    /usr/bin/startx-nilix\n"
-            "fi\n"
-            "exec /bin/bash -l\n",
-            0o755,
-        )
     elif edition in ("wayland", "workstation"):
         sys.path.insert(0, str(SCRIPT_DIR / "assets"))
         import generate_desktop_assets  # noqa: E402
@@ -948,69 +1317,10 @@ def _configure_glibc_rootfs(
             rootfs / "usr/share/backgrounds/nilix-aurora.png"
         )
         generate_desktop_assets.generate_panel_icons(rootfs / "usr/share/nilix/icons")
-        _write_text(rootfs, "etc/xdg/foot/foot.ini", build_desktop_image.FOOT_INI)
         hub_src = SCRIPT_DIR / "assets/nilix_desktop_hub.py"
         if hub_src.is_file():
             _safe_copy_file(hub_src, rootfs, "usr/bin/nilix-desktop-hub", 0o755)
-        _write_text(
-            rootfs,
-            "usr/bin/start-weston-nilix",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export XDG_RUNTIME_DIR=/run/user/0\n"
-            "export SEATD_SOCK=/run/seatd.sock\n"
-            "export LIBSEAT_BACKEND=seatd\n"
-            "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "export GDK_BACKEND=wayland\n"
-            "export GTK_THEME=Adwaita:dark\n"
-            "export MOZ_ENABLE_WAYLAND=1\n"
-            'mkdir -p "$XDG_RUNTIME_DIR" /var/log /run/udev/data /var/cache/fontconfig\n'
-            'chmod 0700 "$XDG_RUNTIME_DIR"\n'
-            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\n' > /run/udev/data/c13:64\n"
-            "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\n' > /run/udev/data/c13:65\n"
-            "printf 'I:3\\nE:ID_SEAT=seat0\\nG:seat\\n' > /run/udev/data/c226:0\n"
-            'if [ -z "$(ls -A /var/cache/fontconfig 2>/dev/null)" ] && [ -x /usr/bin/fc-cache ]; then\n'
-            "    /usr/bin/fc-cache -f >/dev/null 2>&1 || true\n"
-            "fi\n"
-            "rm -f /run/seatd.sock\n"
-            "seatd -u root -g root >/var/log/seatd.log 2>&1 &\n"
-            "SEATPID=$!\n"
-            "sleep 0.3\n"
-            "/usr/bin/weston --backend=drm --renderer=pixman --socket=wayland-0 --config=/etc/xdg/weston/weston.ini --log=/var/log/weston.log >/var/log/weston-stdout.log 2>&1 &\n"
-            "WPID=$!\n"
-            "i=0\n"
-            'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 40 ]; do sleep 0.2; i=$((i + 1)); done\n'
-            'if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then\n'
-            '    echo "[nilix-glibc-desktop] Wayland display wayland-0 ready"\n'
-            "    sleep 1.0\n"
-            "    WAYLAND_DISPLAY=wayland-0 /usr/bin/foot >/var/log/foot.log 2>&1 &\n"
-            "else\n"
-            "    cat /var/log/weston.log /var/log/seatd.log 2>/dev/null || true\n"
-            '    kill "$WPID" "$SEATPID" 2>/dev/null || true; exit 1\n'
-            "fi\n"
-            'wait "$WPID"\n'
-            'kill "$SEATPID" 2>/dev/null || true\n',
-            0o755,
-        )
         _compile_glib_schemas(rootfs, skip_glib_schemas)
-
-        _write_text(
-            rootfs,
-            "etc/nilix/boot-script.sh",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
-            "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
-            "chmod 1777 /dev/shm 2>/dev/null || true\n"
-            "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
-            "    /usr/bin/start-weston-nilix\n"
-            "fi\n"
-            "exec /bin/bash -l\n",
-            0o755,
-        )
     elif edition in ("gnome", "kde"):
         sys.path.insert(0, str(SCRIPT_DIR / "assets"))
         import generate_desktop_assets  # noqa: E402
@@ -1172,131 +1482,42 @@ def _configure_glibc_rootfs(
                     f"root/Desktop/{shortcut}",
                     0o755,
                 )
-
-        udev_and_dbus_prelude = (
-            "export HOME=/root\n"
-            "export USER=root\n"
-            "export LOGNAME=root\n"
-            "export SHELL=/bin/bash\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export XDG_RUNTIME_DIR=/run/user/0\n"
-            "export XDG_SESSION_TYPE=wayland\n"
-            "export XDG_SESSION_ID=1\n"
-            "export XDG_SEAT=seat0\n"
-            "export XDG_VTNR=1\n"
-            "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "export PYTHONDONTWRITEBYTECODE=1\n"
-            "export TZ=\"${TZ:-UTC}\"\n"
-            'mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/udev/data /run/udev/tags/seat /run/udev/tags/master-of-seat /tmp/.X11-unix /var/log /var/cache/fontconfig /root/.config /root/.local/share /root/.cache\n'
-            'chmod 0700 "$XDG_RUNTIME_DIR" && chmod 1777 /tmp /tmp/.X11-unix\n'
-            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:64\n"
-            "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c13:65\n"
-            "printf 'I:3\\nE:ID_SEAT=seat0\\nE:ID_PATH=platform-simple-framebuffer.0\\nE:ID_FOR_SEAT=drm-platform-simple_framebuffer_0\\nG:seat\\nG:master-of-seat\\nQ:seat\\nQ:master-of-seat\\n' > /run/udev/data/c226:0\n"
-            "printf 'I:4\\nE:ID_SEAT=seat0\\nE:ID_PATH=platform-simple-framebuffer.0\\nG:seat\\nQ:seat\\n' > /run/udev/data/c226:128\n"
-            "touch /run/udev/tags/seat/c13:64 /run/udev/tags/seat/c13:65 /run/udev/tags/seat/c226:0 /run/udev/tags/seat/c226:128 /run/udev/tags/master-of-seat/c226:0\n"
-            "if [ -x /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders ]; then\n"
-            "    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
-            "fi\n"
-            "if [ ! -f /usr/share/mime/mime.cache ] && [ -x /usr/bin/update-mime-database ]; then\n"
-            "    /usr/bin/update-mime-database /usr/share/mime >/dev/null 2>&1 || true\n"
-            "fi\n"
-            "rm -f /run/dbus/pid /run/dbus/system_bus_socket\n"
-            "dbus-daemon --system --fork\n"
-            "/usr/sbin/nilix-logind >/var/log/nilix-logind.log 2>&1 &\n"
-            "LPID=$!\n"
-            "i=0\n"
-            "while [ \"$i\" -lt 100 ]; do\n"
-            "    grep -q 'acquired org.freedesktop.login1' /var/log/nilix-logind.log 2>/dev/null && break\n"
-            "    sleep 0.2; i=$((i + 1))\n"
-            "done\n"
-        )
-        if edition == "gnome":
-            _write_text(
-                rootfs,
-                "usr/bin/start-gnome-nilix",
-                "#!/bin/sh\n"
-                + udev_and_dbus_prelude
-                + "export XDG_CURRENT_DESKTOP=GNOME\n"
-                "export GSETTINGS_BACKEND=memory\n"
-                "unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER\n"
-                'echo "[nilix-glibc-desktop] Launching GNOME Shell 48 (Mutter + Atomic KMS + OpenGL ES 3.2)"\n'
-                "dbus-run-session -- gnome-shell --wayland --display-server --no-x11 >/var/log/gnome-shell.log 2>&1 &\n"
-                "GPID=$!\n"
-                "i=0\n"
-                'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 80 ]; do sleep 0.25; i=$((i + 1)); done\n'
-                'if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then\n'
-                '    echo "[nilix-glibc-desktop] Wayland display wayland-0 ready"\n'
-                "fi\n"
-                'wait "$GPID"\n'
-                'kill "$LPID" 2>/dev/null || true\n',
-                0o755,
-            )
-            desktop_launcher = "/usr/bin/start-gnome-nilix"
-        else:
-            _write_text(
-                rootfs,
-                "usr/bin/start-kde-nilix",
-                "#!/bin/sh\n"
-                + udev_and_dbus_prelude
-                + "export XDG_CURRENT_DESKTOP=KDE\n"
-                "export DESKTOP_SESSION=plasma\n"
-                "export KDE_SESSION_VERSION=6\n"
-                "export QT_QPA_PLATFORM=wayland\n"
-                "export QT_QUICK_BACKEND=software\n"
-                "export KWIN_COMPOSE=Q\n"
-                "rm -f /usr/share/dbus-1/system-services/org.freedesktop.UDisks2.service /usr/share/dbus-1/system-services/org.freedesktop.UPower.service 2>/dev/null || true\n"
-                'echo "[nilix-glibc-desktop] Launching KDE Plasma 6 (kwin_wayland + plasmashell)"\n'
-                "dbus-run-session -- sh -c '\n"
-                "    kwin_wayland --drm --no-lockscreen --socket=wayland-0 >/var/log/kwin.log 2>&1 &\n"
-                "    KWPID=$!\n"
-                "    i=0\n"
-                "    while [ ! -S /run/user/0/wayland-0 ] && [ \"$i\" -lt 50 ]; do sleep 0.2; i=$((i + 1)); done\n"
-                "    if [ -S /run/user/0/wayland-0 ]; then\n"
-                "        echo \"[nilix-glibc-desktop] Wayland display wayland-0 ready\"\n"
-                "        WAYLAND_DISPLAY=wayland-0 plasmashell --no-respawn >/var/log/plasmashell.log 2>&1 &\n"
-                "        PSPID=$!\n"
-                "        sleep 3\n"
-                "        WAYLAND_DISPLAY=wayland-0 konsole -e /bin/bash >/var/log/konsole.log 2>&1 &\n"
-                "        wait \"$KWPID\"\n"
-                "        kill \"$PSPID\" 2>/dev/null || true\n"
-                "    fi\n"
-                "'\n"
-                'kill "$LPID" 2>/dev/null || true\n',
-                0o755,
-            )
-            desktop_launcher = "/usr/bin/start-kde-nilix"
         _compile_glib_schemas(rootfs, skip_glib_schemas)
-        _write_text(
-            rootfs,
-            "etc/nilix/boot-script.sh",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
-            "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
-            "chmod 1777 /dev/shm 2>/dev/null || true\n"
-            "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
-            f"    {desktop_launcher}\n"
-            "fi\n"
-            "exec /bin/bash -l\n",
-            0o755,
-        )
     else:
         _compile_glib_schemas(rootfs, skip_glib_schemas)
-        _write_text(
-            rootfs,
-            "etc/nilix/boot-script.sh",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
-            "export LIBMOUNT_FORCE_MOUNT2=always\n"
-            "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
-            "chmod 1777 /dev/shm 2>/dev/null || true\n"
-            "exec /bin/bash -l\n",
-            0o755,
-        )
+
+    # Block-aware boot script shared across ALL glibc editions (including `base`),
+    # dispatching strictly via `/etc/nilix/display-launcher` (updated at image build
+    # and by `nilixctl apply`/`rollback`) so stale customized launchers are never run.
+    _write_text(
+        rootfs,
+        "etc/nilix/boot-script.sh",
+        "#!/bin/sh\n"
+        "export HOME=/root\n"
+        "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+        "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
+        "export LIBMOUNT_FORCE_MOUNT2=always\n"
+        "mount -n -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true\n"
+        "chmod 1777 /dev/shm 2>/dev/null || true\n"
+        "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
+        '    LAUNCHER=""\n'
+        "    if [ -r /etc/nilix/display-launcher ]; then\n"
+        "        LAUNCHER=\"$(head -n 1 /etc/nilix/display-launcher | tr -d '\\r\\n')\"\n"
+        "    fi\n"
+        '    if [ -n "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then\n'
+        '        "$LAUNCHER"\n'
+        "    elif [ ! -e /etc/nilix/display-launcher ]; then\n"
+        "        for cand in /usr/bin/start-gnome-nilix /usr/bin/start-kde-nilix /usr/bin/start-weston-nilix /usr/bin/startx-nilix; do\n"
+        '            if [ -x "$cand" ]; then\n'
+        '                "$cand"\n'
+        "                break\n"
+        "            fi\n"
+        "        done\n"
+        "    fi\n"
+        "fi\n"
+        "exec /bin/bash -l\n",
+        0o755,
+    )
 
 
     distro_registry.install_managed_files(rootfs, active_profile)
@@ -1531,13 +1752,25 @@ def build_glibc_edition(
             for link in USRMERGE_DIRS:
                 os.symlink(f"usr/{link}", rootfs / link)
 
-            for deb in deb_paths:
-                extract_deb_into_rootfs(deb, rootfs)
+            deb_records = [
+                extract_deb_into_rootfs(deb, rootfs, meta=meta)
+                for deb, meta in zip(deb_paths, resolved)
+            ]
 
             for rel in TRIM_DIRS:
                 p = _safe_dest_path(rootfs, rel)
                 if p.is_dir() and not p.is_symlink():
                     shutil.rmtree(p)
+
+            initialize_dpkg_database(
+                rootfs,
+                deb_records,
+                mirror=mirror,
+                suite=suite,
+                arch=arch,
+                skip_packages=preset_profile.excluded_packages,
+                root_packages=frozenset(preset_profile.packages),
+            )
 
             staged_kernel_sha256 = build_release_images.sha256_file(staged_kernel)
             _install_nilix_binaries(rootfs, userspace_dir, staged_efi, staged_kernel)
@@ -1577,8 +1810,10 @@ def build_glibc_edition(
                 auto_rollback=preset_profile.auto_rollback,
                 boot_tries=preset_profile.boot_tries,
                 confirm_mode=preset_profile.confirm_mode,
+                gui_confirm_grace_secs=preset_profile.gui_confirm_grace_secs,
                 release_pubkey=release_pubkey,
             )
+            distro_registry.stage_registry_tree(rootfs)
             portable_lock_doc = distro_registry.seed_declarative_profile(
                 rootfs,
                 preset_profile,
@@ -1611,6 +1846,7 @@ def build_glibc_edition(
                     auto_rollback=preset_profile.auto_rollback,
                     boot_tries=preset_profile.boot_tries,
                     confirm_mode=preset_profile.confirm_mode,
+                    gui_confirm_grace_secs=preset_profile.gui_confirm_grace_secs,
                     release_pubkey=release_pubkey,
                 )
                 disk_lock_doc = distro_registry.seed_declarative_profile(

@@ -44,7 +44,7 @@ OCTAL_MODE_RE = re.compile(r"^0?[0-7]{3}$")
 
 VALID_CATEGORIES = frozenset({"core", "display", "desktop", "dev", "app", "service", "toolkit"})
 VALID_LIBCS = frozenset({"glibc", "musl"})
-VALID_PKG_MANAGERS = frozenset({"deb", "apk"})
+VALID_PKG_MANAGERS = frozenset({"deb", "apk", "none"})
 VALID_STRATEGIES = frozenset({"overwrite", "if-unmodified", "create-only"})
 VALID_KERNEL_CHANNELS = frozenset({"stable", "rolling", "nightly", "pinned"})
 VALID_USERSPACE_CHANNELS = frozenset({"verified", "bleeding"})
@@ -241,6 +241,8 @@ class ResolvedProfile:
     extra_install: tuple[str, ...]
     profile_exclude: tuple[str, ...]
     system_section: dict[str, Any]
+    gui_confirm_grace_secs: int | None = None
+    profile_pins: dict[str, str] = field(default_factory=dict)
 
     def with_extra_install(self, extra_pkgs: tuple[str, ...] | list[str]) -> ResolvedProfile:
         """Return a copy including additional `--extra-pkg` entries (respecting exclusions)."""
@@ -290,6 +292,8 @@ class ResolvedProfile:
             extra_install=new_extra,
             profile_exclude=self.profile_exclude,
             system_section=dict(self.system_section),
+            gui_confirm_grace_secs=self.gui_confirm_grace_secs,
+            profile_pins=dict(self.profile_pins),
         )
 
 
@@ -649,7 +653,7 @@ class DistroRegistry:
         )
         merged["blocks"] = {"enable": enable_merged, "disable": disable_merged}
 
-        # Merge [packages] (extra_install and exclude).
+        # Merge [packages] (extra_install, exclude, and pin).
         p_pkg = _require_optional_table(parent, "packages", parent_path)
         c_pkg = _require_optional_table(doc, "packages", resolved_path)
         extra_merged = list(
@@ -668,8 +672,17 @@ class DistroRegistry:
                 )
             )
         )
-        if extra_merged or excl_merged:
-            merged["packages"] = {"extra_install": extra_merged, "exclude": excl_merged}
+        p_pin = _require_optional_table(p_pkg, "pin", parent_path)
+        c_pin = _require_optional_table(c_pkg, "pin", resolved_path)
+        pin_merged = _deep_merge_dicts(p_pin, c_pin)
+        if extra_merged or excl_merged or pin_merged:
+            pkg_out: dict[str, Any] = {
+                "extra_install": extra_merged,
+                "exclude": excl_merged,
+            }
+            if pin_merged:
+                pkg_out["pin"] = pin_merged
+            merged["packages"] = pkg_out
 
         return merged
 
@@ -719,6 +732,9 @@ class DistroRegistry:
         confirm_mode = kernel_tbl.get("confirm_mode", "auto")
         if confirm_mode not in VALID_CONFIRM_MODES:
             raise ValueError(f"{config_path}: invalid kernel.confirm_mode {confirm_mode!r}")
+        gui_grace = kernel_tbl.get("gui_confirm_grace_secs")
+        if gui_grace is not None and (not _is_strict_int(gui_grace) or not (0 <= gui_grace <= 60)):
+            raise ValueError(f"{config_path}: kernel.gui_confirm_grace_secs must be integer 0..=60")
 
         sub_id = _require_str(us_tbl, "substrate", config_path)
         if sub_id not in self.substrates:
@@ -869,6 +885,25 @@ class DistroRegistry:
         for p in extra_install:
             _add_pkg(p, "system.extra")
 
+        raw_profile_pins = _require_optional_table(pkg_tbl, "pin", config_path)
+        profile_pins: dict[str, str] = {}
+        for p, ver in raw_profile_pins.items():
+            if (
+                not isinstance(p, str)
+                or not p
+                or p.startswith("-")
+                or not all(ch.isalnum() or ch in ".+_-" for ch in p)
+            ):
+                raise ValueError(f"{config_path}: invalid pinned package name {p!r}")
+            if not isinstance(ver, str) or not ver or any(ch.isspace() or ord(ch) < 32 for ch in ver):
+                raise ValueError(f"{config_path}: [packages.pin] version for {p!r} must be a non-empty string without whitespace")
+            if p in pkg_pins and pkg_pins[p] != ver:
+                raise ValueError(
+                    f"{config_path}: conflicting version pins for {p!r}: {pkg_pins[p]!r} vs {ver!r}"
+                )
+            pkg_pins[p] = ver
+            profile_pins[p] = ver
+
         # Managed overlay files (filter by substrate + when/unless block predicates).
         managed_files: list[ManagedFileSpec] = []
         target_owners: dict[str, str] = {}
@@ -953,6 +988,8 @@ class DistroRegistry:
             extra_install=extra_install,
             profile_exclude=profile_exclude_tuple,
             system_section=dict(sys_tbl),
+            gui_confirm_grace_secs=gui_grace,
+            profile_pins=profile_pins,
         )
 
     def validate_all(self) -> dict[str, ResolvedProfile]:
@@ -1021,6 +1058,12 @@ def render_system_toml(
             f"auto_rollback = {'true' if profile.auto_rollback else 'false'}",
             f"boot_tries = {profile.boot_tries}",
             f"confirm_mode = {json.dumps(profile.confirm_mode)}",
+        ]
+    )
+    if profile.gui_confirm_grace_secs is not None:
+        lines.append(f"gui_confirm_grace_secs = {profile.gui_confirm_grace_secs}")
+    lines.extend(
+        [
             "",
             "[userspace]",
             f"substrate = {json.dumps(profile.substrate.id)}",
@@ -1049,6 +1092,11 @@ def render_system_toml(
         for pkg in profile.profile_exclude:
             lines.append(f"    {json.dumps(pkg)},")
         lines.append("]")
+
+    if profile.profile_pins:
+        lines.extend(["", "[packages.pin]"])
+        for pkg, ver in sorted(profile.profile_pins.items()):
+            lines.append(f"{_format_toml_key(pkg)} = {json.dumps(ver)}")
 
     if profile.system_section:
         _emit_toml_table(lines, ["system"], profile.system_section)
@@ -1102,20 +1150,28 @@ def build_lockfile(
                         f"pinned package {pinned_pkg!r} version mismatch: "
                         f"expected {expected_ver!r}, got {sorted(actual_vers)!r}"
                     )
-        packages_list = sorted(
+        packages_list = []
+        for entry in sorted(
             resolved_packages,
             key=lambda p: (str(p.get("name", "")), str(p.get("version", ""))),
-        )
+        ):
+            item = dict(entry)
+            pname = str(item.get("name", ""))
+            if pname in profile.package_pins and "pinned_version" not in item:
+                item["pinned_version"] = profile.package_pins[pname]
+            packages_list.append(item)
     else:
-        packages_list = [
-            {
+        packages_list = []
+        for pkg in profile.packages:
+            entry: dict[str, Any] = {
                 "name": pkg,
                 "version": profile.package_pins.get(pkg, "unpinned"),
                 "arch": profile.substrate.arch,
                 "requested_by": list(profile.package_requesters.get(pkg, ())),
             }
-            for pkg in profile.packages
-        ]
+            if pkg in profile.package_pins:
+                entry["pinned_version"] = profile.package_pins[pkg]
+            packages_list.append(entry)
 
     managed_files_list = [
         {
@@ -1158,6 +1214,33 @@ def build_lockfile(
     }
 
 
+def resolve_active_display_launcher(profile: ResolvedProfile) -> str | None:
+    """Return the active display session launcher for `profile`, or `None` for CLI-only."""
+    blocks = set(profile.resolved_blocks)
+    if "desktop.gnome" in blocks:
+        return "/usr/bin/start-gnome-nilix"
+    if "desktop.kde" in blocks:
+        return "/usr/bin/start-kde-nilix"
+    if "display.wayland" in blocks:
+        return "/usr/bin/start-weston-nilix"
+    if "display.x11" in blocks:
+        return "/usr/bin/startx-nilix"
+    return None
+
+
+def write_display_launcher_state(rootfs: Path, profile: ResolvedProfile) -> None:
+    """Write `/etc/nilix/display-launcher` matching `profile` for `boot-script.sh`."""
+    root_resolved = rootfs.resolve()
+    dst = rootfs / "etc/nilix/display-launcher"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.parent.resolve().relative_to(root_resolved)
+    launcher = resolve_active_display_launcher(profile)
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    dst.write_text(f"{launcher}\n" if launcher else "", encoding="utf-8")
+    os.chmod(dst, 0o644)
+
+
 def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
     """Install every declared overlay file in `profile.managed_files` with its declared mode."""
     root_resolved = rootfs.resolve()
@@ -1173,6 +1256,44 @@ def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
             dst.unlink()
         dst.write_bytes(mf.source_abs.read_bytes())
         os.chmod(dst, int(mf.mode, 8))
+    write_display_launcher_state(rootfs, profile)
+
+
+def stage_registry_tree(
+    rootfs: Path,
+    distro_dir: Path = DEFAULT_DISTRO_DIR,
+    dst_rel: str = "usr/share/nilix/registry",
+) -> None:
+    """Install a self-contained copy of `distro/{substrates,blocks,overlays,presets}` into `rootfs`."""
+    src_root = distro_dir.resolve()
+    root_resolved = rootfs.resolve()
+    dst_base = rootfs / dst_rel.lstrip("/")
+    dst_base.mkdir(parents=True, exist_ok=True)
+    dst_base.resolve().relative_to(root_resolved)
+    os.chmod(dst_base, 0o755)
+
+    for subdir in ("substrates", "blocks", "overlays", "presets"):
+        src_sub = src_root / subdir
+        if not src_sub.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(src_sub, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            rel_dir = Path(dirpath).relative_to(src_root)
+            out_dir = dst_base / rel_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.resolve().relative_to(root_resolved)
+            os.chmod(out_dir, 0o755)
+            for fname in filenames:
+                src_file = Path(dirpath) / fname
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                out_file = out_dir / fname
+                if out_file.is_symlink() or out_file.is_file():
+                    out_file.unlink()
+                out_file.write_bytes(src_file.read_bytes())
+                src_mode = src_file.stat().st_mode & 0o777
+                os.chmod(out_file, 0o755 if (src_mode & 0o111) else 0o644)
 
 
 def seed_declarative_profile(
@@ -1213,6 +1334,10 @@ def seed_declarative_profile(
     prof_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(profiles_root, 0o755)
     os.chmod(prof_dir, 0o755)
+
+    snap_toml_path = prof_dir / "system.toml"
+    snap_toml_path.write_text(sys_toml, encoding="utf-8")
+    os.chmod(snap_toml_path, 0o644)
 
     lock_path = prof_dir / "system.lock.json"
     lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")

@@ -63,33 +63,9 @@ def _block_overlay_text(block_id: str, target: str) -> str:
 
 XORG_CONF = _block_overlay_text("display.x11", "/etc/X11/xorg.conf")
 WESTON_INI = _block_overlay_text("display.wayland", "/etc/xdg/weston/weston.ini")
-
-XRESOURCES = """XTerm*faceName: DejaVu Sans Mono
-XTerm*faceSize: 11
-XTerm*renderFont: true
-XTerm*utf8: 1
-XTerm*saveLines: 2048
-XTerm*scrollBar: false
-XTerm*background: #0d1117
-XTerm*foreground: #e6edf3
-XTerm*cursorColor: #58a6ff
-XTerm*color0: #161b22
-XTerm*color1: #f85149
-XTerm*color2: #3fb950
-XTerm*color3: #d29922
-XTerm*color4: #58a6ff
-XTerm*color5: #bc8cff
-XTerm*color6: #39c5cf
-XTerm*color7: #b1bac4
-XTerm*color8: #6e7681
-XTerm*color9: #ff7b72
-XTerm*color10: #56d364
-XTerm*color11: #e3b341
-XTerm*color12: #79c0ff
-XTerm*color13: #d2a8ff
-XTerm*color14: #56d4dd
-XTerm*color15: #ffffff
-"""
+XRESOURCES = _block_overlay_text("display.x11", "/root/.Xresources")
+TINT2RC = _block_overlay_text("display.x11", "/root/.config/tint2/tint2rc")
+FOOT_INI = _block_overlay_text("display.wayland", "/etc/xdg/foot/foot.ini")
 
 def render_openbox_menu_xml(has_firefox: bool, has_netsurf: bool) -> str:
     browser_items = ""
@@ -129,75 +105,6 @@ def render_openbox_menu_xml(has_firefox: bool, has_netsurf: bool) -> str:
         "</menu>\n"
         "</openbox_menu>\n"
     )
-
-TINT2RC = """# Nilix OS Arch-style Dark Panel
-rounded = 0
-border_width = 0
-background_color = #161b22 96
-border_color = #30363d 100
-
-rounded = 4
-border_width = 1
-background_color = #21262d 100
-border_color = #30363d 100
-
-rounded = 4
-border_width = 1
-background_color = #1f6feb 100
-border_color = #58a6ff 100
-
-panel_items = T S C
-panel_size = 100% 34
-panel_margin = 0 0
-panel_padding = 8 4 8
-panel_background_id = 1
-panel_position = bottom center horizontal
-panel_layer = top
-panel_window_name = tint2
-strut_policy = follow_size
-
-taskbar_mode = single_desktop
-taskbar_padding = 4 2 6
-taskbar_background_id = 0
-task_maximum_size = 240 28
-task_padding = 10 4 6
-task_font = DejaVu Sans 10
-task_font_color = #c9d1d9 100
-task_active_font_color = #ffffff 100
-task_background_id = 2
-task_active_background_id = 3
-mouse_left = toggle_iconify
-mouse_middle = close
-
-time1_format = %H:%M  %Y-%m-%d
-time1_font = DejaVu Sans Bold 10
-clock_font_color = #e6edf3 100
-clock_padding = 10 4
-clock_background_id = 2
-"""
-
-FOOT_INI = """[main]
-font=DejaVu Sans Mono:size=11
-title=Nilix OS — Wayland Terminal
-shell=/bin/sh -l
-pad=10x8
-
-[colors]
-background=0d1117
-foreground=c9d1d9
-regular0=161b22
-regular1=ff7b72
-regular2=3fb950
-regular3=d29922
-regular4=58a6ff
-regular5=bc8cff
-regular6=39c5cf
-regular7=b1bac4
-
-[tweak]
-max-shm-pool-size-mb=0
-"""
-
 
 def _write_text(path: Path, text: str, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -478,7 +385,6 @@ def configure_edition_rootfs(
         has_netsurf = (rootfs / "usr/bin/netsurf").exists() or (
             rootfs / "usr/bin/netsurf-gtk3"
         ).exists()
-        _write_text(rootfs / "root/.Xresources", XRESOURCES)
         _write_text(
             rootfs / "root/.config/openbox/menu.xml",
             render_openbox_menu_xml(has_firefox=has_firefox, has_netsurf=has_netsurf),
@@ -491,128 +397,36 @@ def configure_edition_rootfs(
             rc_txt = rc_txt.replace("<size>8</size>", "<size>10</size>")
             rc_txt = rc_txt.replace("<size>9</size>", "<size>10</size>")
             _write_text(rootfs / "root/.config/openbox/rc.xml", rc_txt)
-        _write_text(rootfs / "root/.config/tint2/tint2rc", TINT2RC)
-        _write_text(
-            rootfs / "root/.xinitrc",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export DISPLAY=:0\n"
-            "[ -f /root/.Xresources ] && xrdb -merge /root/.Xresources\n"
-            'xsetroot -solid "#0d1117" -cursor_name left_ptr\n'
-            "openbox --config-file /root/.config/openbox/rc.xml >/var/log/openbox.log 2>&1 &\n"
-            "OBPID=$!\n"
-            "sleep 0.4\n"
-            "tint2 -c /root/.config/tint2/tint2rc >/var/log/tint2.log 2>&1 &\n"
-            'xterm -title "Nilix OS — Terminal" -geometry 96x28+140+80 -e /bin/sh -l >/var/log/xterm.log 2>&1 &\n'
-            'wait "$OBPID"\n',
-            0o755,
-        )
-        _write_text(
-            rootfs / "usr/bin/startx-nilix",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export DISPLAY=:0\n"
-            "export XDG_RUNTIME_DIR=/run\n"
-            "mkdir -p /tmp/.X11-unix /var/log /var/cache/fontconfig\n"
-            "chmod 1777 /tmp /tmp/.X11-unix\n"
-            "rm -f /tmp/.X0-lock /tmp/.X11-unix/X0\n"
-            "/usr/libexec/Xorg :0 -config /etc/X11/xorg.conf -nolisten tcp -noreset -logfile /var/log/Xorg.0.log vt1 >/var/log/xorg-stdout.log 2>&1 &\n"
-            "XPID=$!\n"
-            "# Warm fontconfig and GLib schema caches once while Xorg initializes so\n"
-            "# openbox, tint2, xterm, and Firefox do not race scanning fonts cold.\n"
-            "if [ -x /usr/bin/fc-cache ] && [ -z \"$(ls -A /var/cache/fontconfig 2>/dev/null)\" ]; then\n"
-            "    /usr/bin/fc-cache >/dev/null 2>&1 || true\n"
-            "fi\n"
-            "if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ] && [ ! -f /usr/share/glib-2.0/schemas/gschemas.compiled ]; then\n"
-            "    /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true\n"
-            "fi\n"
-            "if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ ! -f /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache ]; then\n"
-            "    /usr/bin/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true\n"
-            "fi\n"
-            "i=0\n"
-            'while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 60 ]; do sleep 0.2; i=$((i + 1)); done\n'
-            "if [ ! -S /tmp/.X11-unix/X0 ]; then\n"
-            "    cat /var/log/Xorg.0.log 2>/dev/null || true\n"
-            '    kill "$XPID" 2>/dev/null || true; exit 1\n'
-            "fi\n"
-            'echo "[nilix-desktop] X11 display :0 ready"\n'
-            "/root/.xinitrc\n"
-            'kill "$XPID" 2>/dev/null || true\n',
-            0o755,
-        )
-        _write_text(
-            rootfs / "etc/nilix/boot-script.sh",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
-            "chmod 1777 /dev/shm 2>/dev/null || true\n"
-            "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
-            "    /usr/bin/startx-nilix\n"
-            "fi\n"
-            "exec /bin/sh -l\n",
-            0o755,
-        )
-    elif edition == "wayland":
-        _write_text(rootfs / "etc/xdg/foot/foot.ini", FOOT_INI)
-        _write_text(
-            rootfs / "usr/bin/start-weston-nilix",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "export XDG_RUNTIME_DIR=/run/user/0\n"
-            "export SEATD_SOCK=/run/seatd.sock\n"
-            "export LIBSEAT_BACKEND=seatd\n"
-            'mkdir -p "$XDG_RUNTIME_DIR" /var/log /run/udev/data /var/cache/fontconfig\n'
-            'chmod 0700 "$XDG_RUNTIME_DIR"\n'
-            "printf 'I:1\\nE:ID_INPUT=1\\nE:ID_INPUT_KEYBOARD=1\\nE:ID_SEAT=seat0\\nG:seat\\n' > /run/udev/data/c13:64\n"
-            "printf 'I:2\\nE:ID_INPUT=1\\nE:ID_INPUT_MOUSE=1\\nE:ID_SEAT=seat0\\nG:seat\\n' > /run/udev/data/c13:65\n"
-            "printf 'I:3\\nE:ID_SEAT=seat0\\nG:seat\\n' > /run/udev/data/c226:0\n"
-            'if [ -z "$(ls -A /var/cache/fontconfig 2>/dev/null)" ]; then\n'
-            "    fc-cache -f >/dev/null 2>&1 || true\n"
-            "fi\n"
-            "rm -f /run/seatd.sock\n"
-            "/usr/bin/seatd -u root -g root >/var/log/seatd.log 2>&1 &\n"
-            "SEATPID=$!\n"
-            "sleep 0.3\n"
-            "/usr/bin/weston --backend=drm --renderer=pixman --socket=wayland-0 --config=/etc/xdg/weston/weston.ini --log=/var/log/weston.log >/var/log/weston-stdout.log 2>&1 &\n"
-            "WPID=$!\n"
-            "i=0\n"
-            'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 40 ]; do sleep 0.2; i=$((i + 1)); done\n'
-            'if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then\n'
-            '    echo "[nilix-desktop] Wayland display wayland-0 ready"\n'
-            "    sleep 1.2\n"
-            "    WAYLAND_DISPLAY=wayland-0 /usr/bin/foot >/var/log/foot.log 2>&1 &\n"
-            "else\n"
-            "    cat /var/log/weston.log /var/log/seatd.log 2>/dev/null || true\n"
-            '    kill "$WPID" "$SEATPID" 2>/dev/null || true; exit 1\n'
-            "fi\n"
-            'wait "$WPID"\n'
-            'kill "$SEATPID" 2>/dev/null || true\n',
-            0o755,
-        )
-        _write_text(
-            rootfs / "etc/nilix/boot-script.sh",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
-            "    /usr/bin/start-weston-nilix\n"
-            "fi\n"
-            "exec /bin/sh -l\n",
-            0o755,
-        )
-    else:
-        _write_text(
-            rootfs / "etc/nilix/boot-script.sh",
-            "#!/bin/sh\n"
-            "export HOME=/root\n"
-            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-            "exec /bin/sh -l\n",
-            0o755,
-        )
+
+    # Block-aware boot script: dispatches to the active profile's launcher recorded
+    # in `/etc/nilix/display-launcher` (updated by image build and `nilixctl apply`/
+    # `rollback`) so customized stale launchers from removed blocks are never run.
+    _write_text(
+        rootfs / "etc/nilix/boot-script.sh",
+        "#!/bin/sh\n"
+        "export HOME=/root\n"
+        "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+        "mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n"
+        "chmod 1777 /dev/shm 2>/dev/null || true\n"
+        "if grep -q 'nilix.gui=1' /proc/cmdline 2>/dev/null; then\n"
+        '    LAUNCHER=""\n'
+        "    if [ -r /etc/nilix/display-launcher ]; then\n"
+        "        LAUNCHER=\"$(head -n 1 /etc/nilix/display-launcher | tr -d '\\r\\n')\"\n"
+        "    fi\n"
+        '    if [ -n "$LAUNCHER" ] && [ -x "$LAUNCHER" ]; then\n'
+        '        "$LAUNCHER"\n'
+        "    elif [ ! -e /etc/nilix/display-launcher ]; then\n"
+        "        for cand in /usr/bin/start-weston-nilix /usr/bin/startx-nilix; do\n"
+        '            if [ -x "$cand" ]; then\n'
+        '                "$cand"\n'
+        "                break\n"
+        "            fi\n"
+        "        done\n"
+        "    fi\n"
+        "fi\n"
+        "exec /bin/sh -l\n",
+        0o755,
+    )
     distro_registry.install_managed_files(rootfs, active_profile)
 
 
@@ -730,6 +544,18 @@ def _compute_apk_index_snapshot(cache_dir: Path) -> str:
     return f"unpinned:sha256:{digest}"
 
 
+def format_apk_world_entries(
+    roots: list[str] | tuple[str, ...],
+    package_pins: dict[str, str] | None = None,
+) -> list[str]:
+    """Render `/etc/apk/world` entries, writing `name=version` for pinned roots."""
+    pins = package_pins or {}
+    return [
+        f"{pkg}={pins[pkg]}" if pkg in pins else pkg
+        for pkg in sorted(set(roots))
+    ]
+
+
 def initialize_apk_database(
     rootfs: Path,
     edition: str,
@@ -764,7 +590,8 @@ def initialize_apk_database(
         rootfs / "etc/apk/repositories",
         f"{mirror}/{branch}/main\n{mirror}/{branch}/community\n",
     )
-    _write_text(rootfs / "etc/apk/world", "\n".join(sorted(set(roots))) + "\n")
+    world_entries = format_apk_world_entries(roots, active_profile.package_pins)
+    _write_text(rootfs / "etc/apk/world", "\n".join(world_entries) + "\n")
     (db_dir / "lock").write_bytes(b"")
 
     stanzas: list[str] = []
@@ -985,6 +812,7 @@ def build_edition_images(
             auto_rollback=preset_profile.auto_rollback,
             boot_tries=preset_profile.boot_tries,
             confirm_mode=preset_profile.confirm_mode,
+            gui_confirm_grace_secs=preset_profile.gui_confirm_grace_secs,
         )
         resolved_apk = initialize_apk_database(
             rootfs, edition, build_epoch, extra_pkgs=extra_pkgs, profile=preset_profile
@@ -1003,6 +831,7 @@ def build_edition_images(
             }
             for meta in resolved_apk
         ]
+        distro_registry.stage_registry_tree(rootfs)
         lock_doc = distro_registry.seed_declarative_profile(
             rootfs,
             preset_profile,

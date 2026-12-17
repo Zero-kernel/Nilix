@@ -1,0 +1,44 @@
+# Nilix OS Arch-style Dark Panel
+rounded = 0
+border_width = 0
+background_color = #161b22 96
+border_color = #30363d 100
+
+rounded = 4
+border_width = 1
+background_color = #21262d 100
+border_color = #30363d 100
+
+rounded = 4
+border_width = 1
+background_color = #1f6feb 100
+border_color = #58a6ff 100
+
+panel_items = T S C
+panel_size = 100% 34
+panel_margin = 0 0
+panel_padding = 8 4 8
+panel_background_id = 1
+panel_position = bottom center horizontal
+panel_layer = top
+panel_window_name = tint2
+strut_policy = follow_size
+
+taskbar_mode = single_desktop
+taskbar_padding = 4 2 6
+taskbar_background_id = 0
+task_maximum_size = 240 28
+task_padding = 10 4 6
+task_font = DejaVu Sans 10
+task_font_color = #c9d1d9 100
+task_active_font_color = #ffffff 100
+task_background_id = 2
+task_active_background_id = 3
+mouse_left = toggle_iconify
+mouse_middle = close
+
+time1_format = %H:%M  %Y-%m-%d
+time1_font = DejaVu Sans Bold 10
+clock_font_color = #e6edf3 100
+clock_padding = 10 4
+clock_background_id = 2

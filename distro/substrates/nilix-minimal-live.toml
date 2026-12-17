@@ -1,0 +1,20 @@
+schema_version = 1
+
+[substrate]
+id = "nilix-minimal-live"
+display_name = "Nilix OS Minimal Self-Contained Live Runtime (musl)"
+libc = "musl"
+pkg_manager = "none"
+arch = "x86_64"
+coexist_musl_loader = false
+
+[upstream]
+mirror = "https://github.com/Zero-kernel/Nilix"
+suite = "live"
+components = []
+verified_snapshot = "self-contained"
+index_path = "live"
+
+[policy]
+exclude_packages = []
+trim_globs = []

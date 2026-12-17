@@ -6,7 +6,7 @@ category = "core"
 summary = "Nilix native init, networking, installer & kernel control CLI"
 
 [compatibility]
-substrates = ["glibc-debian-trixie", "musl-alpine-3.22"]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22", "nilix-minimal-live"]
 min_kernel_abi = 12
 requires = ["core.base"]
 provides = ["init-system"]

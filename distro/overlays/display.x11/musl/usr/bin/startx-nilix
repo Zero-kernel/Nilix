@@ -1,0 +1,30 @@
+#!/bin/sh
+export HOME=/root
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export DISPLAY=:0
+export XDG_RUNTIME_DIR=/run
+mkdir -p /tmp/.X11-unix /var/log /var/cache/fontconfig
+chmod 1777 /tmp /tmp/.X11-unix
+rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+/usr/libexec/Xorg :0 -config /etc/X11/xorg.conf -nolisten tcp -noreset -logfile /var/log/Xorg.0.log vt1 >/var/log/xorg-stdout.log 2>&1 &
+XPID=$!
+# Warm fontconfig and GLib schema caches once while Xorg initializes so
+# openbox, tint2, xterm, and Firefox do not race scanning fonts cold.
+if [ -x /usr/bin/fc-cache ] && [ -z "$(ls -A /var/cache/fontconfig 2>/dev/null)" ]; then
+    /usr/bin/fc-cache >/dev/null 2>&1 || true
+fi
+if [ -x /usr/bin/glib-compile-schemas ] && [ -d /usr/share/glib-2.0/schemas ] && [ ! -f /usr/share/glib-2.0/schemas/gschemas.compiled ]; then
+    /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true
+fi
+if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ ! -f /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache ]; then
+    /usr/bin/gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true
+fi
+i=0
+while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 60 ]; do sleep 0.2; i=$((i + 1)); done
+if [ ! -S /tmp/.X11-unix/X0 ]; then
+    cat /var/log/Xorg.0.log 2>/dev/null || true
+    kill "$XPID" 2>/dev/null || true; exit 1
+fi
+echo "[nilix-desktop] X11 display :0 ready"
+/root/.xinitrc
+kill "$XPID" 2>/dev/null || true

@@ -327,6 +327,7 @@ def seed_rolling_kernel_policy(
     auto_rollback: bool = True,
     boot_tries: int = 3,
     confirm_mode: str = "auto",
+    gui_confirm_grace_secs: int | None = None,
     release_pubkey: Path | None = None,
 ) -> None:
     """Seed `/etc/nilix/kernel.toml`, `dev.pub`, and optional `release.pub`.
@@ -341,6 +342,14 @@ def seed_rolling_kernel_policy(
         raise ValueError(f"confirm_mode must be 'auto' or 'manual', got {confirm_mode!r}")
     if not isinstance(auto_rollback, bool):
         raise ValueError(f"auto_rollback must be bool, got {auto_rollback!r}")
+    if gui_confirm_grace_secs is not None and (
+        isinstance(gui_confirm_grace_secs, bool)
+        or not isinstance(gui_confirm_grace_secs, int)
+        or not (0 <= gui_confirm_grace_secs <= 60)
+    ):
+        raise ValueError(
+            f"gui_confirm_grace_secs must be integer 0..=60, got {gui_confirm_grace_secs!r}"
+        )
 
     _validate_ed25519_pubkey_file(DEV_PUBKEY_PATH)
     if release_pubkey is not None:
@@ -365,6 +374,11 @@ def seed_rolling_kernel_policy(
         if esp_mb is not None
         else "# keep_generations is derived dynamically from the installed ESP capacity\n"
     )
+    grace_line = (
+        f"gui_confirm_grace_secs = {gui_confirm_grace_secs}\n"
+        if gui_confirm_grace_secs is not None
+        else ""
+    )
     kernel_toml = (
         "# Nilix OS Rolling Kernel Policy (P1)\n"
         f'channel = "{channel}"\n'
@@ -373,6 +387,7 @@ def seed_rolling_kernel_policy(
         f"auto_rollback = {'true' if auto_rollback else 'false'}\n"
         f"boot_tries = {boot_tries}\n"
         f'confirm_mode = "{confirm_mode}"\n'
+        f"{grace_line}"
     )
     toml_dst = installed_rootfs / "etc/nilix/kernel.toml"
     toml_dst.write_text(kernel_toml, encoding="utf-8")
@@ -444,6 +459,7 @@ def seed_rolling_kernel_rootfs(
     auto_rollback: bool = True,
     boot_tries: int = 3,
     confirm_mode: str = "auto",
+    gui_confirm_grace_secs: int | None = None,
 ) -> None:
     """Seed `/etc/nilix/kernel.toml`, `dev.pub`, and `g0001` generation state for a matched disk."""
     seed_rolling_kernel_policy(
@@ -454,6 +470,7 @@ def seed_rolling_kernel_rootfs(
         auto_rollback=auto_rollback,
         boot_tries=boot_tries,
         confirm_mode=confirm_mode,
+        gui_confirm_grace_secs=gui_confirm_grace_secs,
     )
     seed_rolling_kernel_generation_index(
         installed_rootfs,

@@ -77,6 +77,61 @@ target = "/etc/X11/xorg.conf"
 mode = "0644"
 strategy = "if-unmodified"
 
+[[files]]
+source = "overlays/display.x11/usr/bin/startx-nilix"
+target = "/usr/bin/startx-nilix"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
+[[files]]
+source = "overlays/display.x11/musl/usr/bin/startx-nilix"
+target = "/usr/bin/startx-nilix"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["musl-alpine-3.22"]
+
+[[files]]
+source = "overlays/display.x11/root/.xinitrc"
+target = "/root/.xinitrc"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
+[[files]]
+source = "overlays/display.x11/musl/root/.xinitrc"
+target = "/root/.xinitrc"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["musl-alpine-3.22"]
+
+[[files]]
+source = "overlays/display.x11/root/.Xresources"
+target = "/root/.Xresources"
+mode = "0644"
+strategy = "if-unmodified"
+
+[[files]]
+source = "overlays/display.x11/etc/xdg/tint2/tint2rc"
+target = "/etc/xdg/tint2/tint2rc"
+mode = "0644"
+strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
+[[files]]
+source = "overlays/display.x11/etc/xdg/tint2/tint2rc"
+target = "/root/.config/tint2/tint2rc"
+mode = "0644"
+strategy = "if-unmodified"
+substrates = ["musl-alpine-3.22"]
+
+[[files]]
+source = "overlays/display.x11/etc/xdg/openbox/menu.xml"
+target = "/etc/xdg/openbox/menu.xml"
+mode = "0644"
+strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

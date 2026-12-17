@@ -44,6 +44,13 @@ install = [
     "xwayland",
 ]
 
+[[files]]
+source = "overlays/desktop.kde/usr/bin/start-kde-nilix"
+target = "/usr/bin/start-kde-nilix"
+mode = "0755"
+strategy = "if-unmodified"
+substrates = ["glibc-debian-trixie"]
+
 [boot]
 cmdline_append = ["nilix.gui=1"]
 

@@ -40,7 +40,7 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
         resolved = self.reg.validate_all()
         self.assertEqual(
             sorted(self.reg.substrates),
-            ["glibc-debian-trixie", "musl-alpine-3.22"],
+            ["glibc-debian-trixie", "musl-alpine-3.22", "nilix-minimal-live"],
         )
         self.assertGreaterEqual(len(self.reg.blocks), 14)
         self.assertEqual(
@@ -290,9 +290,17 @@ class DistroRegistryRealRepoTests(unittest.TestCase):
             lock_path = rootfs / "var/lib/nilix/profiles/p0001/system.lock.json"
             self.assertTrue(lock_path.is_file())
             self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8")), lock_doc)
+            snap_toml = rootfs / "var/lib/nilix/profiles/p0001/system.toml"
+            self.assertTrue(snap_toml.is_file())
+            self.assertEqual(snap_toml.read_text(encoding="utf-8"), sys_toml_text)
             cur_link = rootfs / "var/lib/nilix/profiles/current"
             self.assertTrue(cur_link.is_symlink())
             self.assertEqual(os.readlink(cur_link), "p0001")
+
+            # `stage_registry_tree` installs a valid self-contained copy into `/usr/share/nilix/registry`.
+            distro_registry.stage_registry_tree(rootfs)
+            staged_reg = distro_registry.DistroRegistry(rootfs / "usr/share/nilix/registry")
+            self.assertEqual(len(staged_reg.validate_all()), 9)
 
             # CLI `lock` on the installed `/etc/nilix/system.toml` hashes its exact bytes
             # (preserving `keep_generations = 5` and reflecting any edit to it).
@@ -955,6 +963,270 @@ disable = ["desktop.apps"]
             f["target"]: f for f in lock_no_apps["userspace"]["managed_files"]
         }["/etc/xdg/weston/weston.ini"]
         self.assertEqual(lock_weston["sha256"], weston_mf.sha256)
+
+    def test_glibc_dpkg_database_and_block_aware_boot_scripts(self) -> None:
+        import gzip
+        import io
+        import tarfile
+        import uuid
+
+        iso_dir = str(REPO_ROOT / "scripts/iso")
+        if iso_dir not in sys.path:
+            sys.path.insert(0, iso_dir)
+        import build_desktop_image
+        import build_glibc_image
+
+        # 1. Verify core.base includes apt/dpkg/keyring/perl-base/debconf for glibc so
+        #    `nilixctl block add` has a complete Debian package configuration backend.
+        glibc_base = build_glibc_image.DISTRO_REGISTRY.resolve_preset("glibc-base")
+        for req_pkg in ("apt", "dpkg", "debian-archive-keyring", "gpgv", "perl-base", "debconf"):
+            self.assertIn(req_pkg, glibc_base.packages)
+        self.assertNotIn("debconf", glibc_base.excluded_packages)
+        self.assertNotIn("perl-base", glibc_base.excluded_packages)
+
+        # 2. Build a synthetic `.deb` ar archive with `control.tar.gz` and `data.tar.gz`,
+        #    extract it, initialize `/var/lib/dpkg` and `/etc/apt`, and verify status/lists.
+        def _ar_entry(name: str, data: bytes) -> bytes:
+            hdr = (
+                f"{name:<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n"
+            ).encode("ascii")
+            return hdr + data + (b"\n" if len(data) % 2 == 1 else b"")
+
+        with tempfile.TemporaryDirectory(prefix="nilix-dpkg-init-") as td_s:
+            td = Path(td_s)
+            rootfs = td / "rootfs"
+            (rootfs / "usr/bin").mkdir(parents=True)
+            (rootfs / "usr/lib").mkdir(parents=True)
+            os.symlink("usr/bin", rootfs / "bin")
+            os.symlink("usr/lib", rootfs / "lib")
+
+            ctrl_buf = io.BytesIO()
+            with tarfile.open(fileobj=ctrl_buf, mode="w:gz") as ctf:
+                ctrl_bytes = (
+                    b"Package: sample-tool\n"
+                    b"Version: 1.2.3-1\n"
+                    b"Architecture: amd64\n"
+                    b"Depends: libc6 (>= 2.38), adduser, debconf (>= 0.5) | debconf-2.0, systemd | udev (>= 149)\n"
+                    b"Maintainer: Test <test@nilix.local>\n"
+                    b"Description: Sample tool\n"
+                    b" Multi-line description.\n"
+                )
+                ti = tarfile.TarInfo("./control")
+                ti.size = len(ctrl_bytes)
+                ctf.addfile(ti, io.BytesIO(ctrl_bytes))
+                cf_bytes = b"/etc/sample.conf\n"
+                ci = tarfile.TarInfo("./conffiles")
+                ci.size = len(cf_bytes)
+                ctf.addfile(ci, io.BytesIO(cf_bytes))
+
+            data_buf = io.BytesIO()
+            with tarfile.open(fileobj=data_buf, mode="w:gz") as dtf:
+                bin_bytes = b"#!/bin/sh\necho hi\n"
+                bi = tarfile.TarInfo("./usr/bin/sample-tool")
+                bi.size = len(bin_bytes)
+                bi.mode = 0o755
+                dtf.addfile(bi, io.BytesIO(bin_bytes))
+                etc_bytes = b"key=value\n"
+                ei = tarfile.TarInfo("./etc/sample.conf")
+                ei.size = len(etc_bytes)
+                ei.mode = 0o644
+                dtf.addfile(ei, io.BytesIO(etc_bytes))
+
+            deb_path = td / "sample-tool_1.2.3-1_amd64.deb"
+            deb_path.write_bytes(
+                b"!<arch>\n"
+                + _ar_entry("debian-binary", b"2.0\n")
+                + _ar_entry("control.tar.gz", ctrl_buf.getvalue())
+                + _ar_entry("data.tar.gz", data_buf.getvalue())
+            )
+            rec = build_glibc_image.extract_deb_into_rootfs(deb_path, rootfs)
+            libc_rec = {
+                "meta": {"Package": "libc6", "Version": "2.41-1", "Architecture": "amd64"},
+                "control": "",
+                "conffiles": "",
+                "md5sums": "",
+                "files": ["/."],
+            }
+            count = build_glibc_image.initialize_dpkg_database(
+                rootfs,
+                [rec, libc_rec],
+                mirror="https://deb.debian.org/debian",
+                suite="trixie",
+                arch="amd64",
+                skip_packages=glibc_base.excluded_packages,
+                root_packages=frozenset({"libc6"}),
+            )
+            # 2 extracted packages + 1 held `nilix-init-compat` provider.
+            self.assertEqual(count, 3)
+            status_txt = (rootfs / "var/lib/dpkg/status").read_text(encoding="utf-8")
+            self.assertIn("Package: sample-tool\nStatus: install ok installed", status_txt)
+            self.assertIn("Depends: libc6 (>= 2.38)\n", status_txt)
+            self.assertNotIn("debconf-2.0", status_txt)
+            self.assertNotIn("debconf", status_txt)
+            self.assertNotIn("adduser", status_txt)
+            self.assertIn("Package: nilix-init-compat\nStatus: hold ok installed", status_txt)
+            self.assertIn("udev (= 257.99-nilix1)", status_txt)
+            self.assertIn("Conffiles:\n /etc/sample.conf ", status_txt)
+            compat_list = (
+                rootfs / "var/lib/dpkg/info/nilix-init-compat.list"
+            ).read_text(encoding="utf-8")
+            for helper in (
+                "usr/sbin/policy-rc.d",
+                "usr/sbin/update-rc.d",
+                "usr/sbin/invoke-rc.d",
+                "usr/sbin/service",
+                "usr/bin/deb-systemd-helper",
+                "usr/bin/deb-systemd-invoke",
+            ):
+                hp = rootfs / helper
+                self.assertTrue(hp.is_file(), helper)
+                self.assertEqual(hp.stat().st_mode & 0o777, 0o755, helper)
+                self.assertIn("/" + helper, compat_list)
+
+            # Verify `gui_confirm_grace_secs` propagates through kernel policy seeding.
+            import build_release_images
+
+            build_release_images.seed_rolling_kernel_policy(
+                rootfs,
+                esp_mb=256,
+                gui_confirm_grace_secs=45,
+            )
+            ktoml_txt = (rootfs / "etc/nilix/kernel.toml").read_text(encoding="utf-8")
+            self.assertIn("gui_confirm_grace_secs = 45", ktoml_txt)
+            ext_txt = (rootfs / "var/lib/apt/extended_states").read_text(encoding="utf-8")
+            self.assertIn("Package: sample-tool\nArchitecture: amd64\nAuto-Installed: 1", ext_txt)
+            list_txt = (rootfs / "var/lib/dpkg/info/sample-tool.list").read_text(encoding="utf-8")
+            self.assertIn("/usr/bin/sample-tool", list_txt)
+            sources_txt = (rootfs / "etc/apt/sources.list").read_text(encoding="utf-8")
+            self.assertIn("https://deb.debian.org/debian trixie main", sources_txt)
+            self.assertTrue((rootfs / "etc/apt/apt.conf.d/99-nilix.conf").is_file())
+            self.assertTrue((rootfs / "etc/apt/preferences.d/99-nilix-init.pref").is_file())
+
+            # 3. Verify BOTH `glibc-base` and `musl-base` ship block-aware `boot-script.sh`
+            #    that dispatches via `/etc/nilix/display-launcher` when `nilix.gui=1` is enabled.
+            build_glibc_image._configure_glibc_rootfs(
+                rootfs,
+                "base",
+                "1.6.0-test",
+                "trixie",
+                uuid.UUID("11111111-2222-3333-4444-555555555555"),
+                uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                [],
+                skip_glib_schemas=True,
+                profile=glibc_base,
+            )
+            glibc_boot = (rootfs / "etc/nilix/boot-script.sh").read_text(encoding="utf-8")
+            self.assertIn("nilix.gui=1", glibc_boot)
+            self.assertIn("/etc/nilix/display-launcher", glibc_boot)
+            self.assertEqual((rootfs / "etc/nilix/display-launcher").read_text(encoding="utf-8"), "")
+            self.assertIn("_apt:", (rootfs / "etc/passwd").read_text(encoding="utf-8"))
+
+            musl_root = td / "musl-rootfs"
+            musl_dist = td / "dist"
+            (musl_dist / "sbin").mkdir(parents=True)
+            (musl_dist / "usr/bin").mkdir(parents=True)
+            for rel in (
+                "sbin/nilix-init",
+                "sbin/nilix-net",
+                "sbin/nilix-install",
+                "usr/bin/nilixctl",
+                "usr/bin/nilix-sh",
+                "usr/bin/nilix-run",
+            ):
+                (musl_dist / rel).write_bytes(b"#!/bin/sh\n")
+            fake_efi = td / "BOOTX64.EFI"
+            fake_kern = td / "kernel.elf"
+            fake_efi.write_bytes(b"efi")
+            fake_kern.write_bytes(b"kern")
+            musl_base = build_desktop_image.DISTRO_REGISTRY.resolve_preset("musl-base")
+            build_desktop_image.configure_edition_rootfs(
+                musl_root,
+                "base",
+                "1.6.0-test",
+                musl_dist,
+                fake_efi,
+                fake_kern,
+                uuid.UUID("11111111-2222-3333-4444-555555555555"),
+                uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                profile=musl_base,
+            )
+            musl_boot = (musl_root / "etc/nilix/boot-script.sh").read_text(encoding="utf-8")
+            self.assertIn("nilix.gui=1", musl_boot)
+            self.assertIn("/etc/nilix/display-launcher", musl_boot)
+            self.assertEqual((musl_root / "etc/nilix/display-launcher").read_text(encoding="utf-8"), "")
+
+        # 4. Verify display blocks ship their launcher scripts in managed_files for both substrates.
+        for preset_name, launcher in (
+            ("musl-wayland", "/usr/bin/start-weston-nilix"),
+            ("glibc-wayland", "/usr/bin/start-weston-nilix"),
+            ("musl-x11", "/usr/bin/startx-nilix"),
+            ("glibc-x11", "/usr/bin/startx-nilix"),
+            ("glibc-gnome", "/usr/bin/start-gnome-nilix"),
+            ("glibc-kde", "/usr/bin/start-kde-nilix"),
+        ):
+            prof = build_glibc_image.DISTRO_REGISTRY.resolve_preset(preset_name)
+            targets = {mf.target: mf for mf in prof.managed_files}
+            self.assertIn(launcher, targets, f"{preset_name} missing launcher {launcher}")
+            self.assertEqual(targets[launcher].mode, "0755")
+
+    def test_profile_packages_pin_extends_lock_and_roundtrip(self) -> None:
+        reg = distro_registry.DistroRegistry()
+        with tempfile.TemporaryDirectory(prefix="nilix-pin-roundtrip-") as td_str:
+            td = Path(td_str)
+            parent_cfg = td / "parent.toml"
+            parent_cfg.write_text(
+                """schema_version = 1
+[meta]
+name = "glibc-pinned"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base", "core.nilix-suite", "toolkit.rescue"]
+disable = []
+[packages]
+extra_install = ["jq"]
+exclude = []
+[packages.pin]
+curl = "8.0.0"
+jq = "1.7-1"
+[system]
+hostname = "pinned-host"
+""",
+                encoding="utf-8",
+            )
+            prof = reg.resolve_config(parent_cfg)
+            self.assertEqual(prof.profile_pins, {"curl": "8.0.0", "jq": "1.7-1"})
+            self.assertEqual(prof.package_pins["curl"], "8.0.0")
+            self.assertEqual(prof.package_pins["jq"], "1.7-1")
+
+            # Offline lockfile records pinned versions & pinned_version field.
+            lock_doc = distro_registry.build_lockfile(prof, source_config_bytes=parent_cfg.read_bytes())
+            by_name = {p["name"]: p for p in lock_doc["userspace"]["packages"]}
+            self.assertEqual(by_name["curl"]["version"], "8.0.0")
+            self.assertEqual(by_name["curl"]["pinned_version"], "8.0.0")
+            self.assertEqual(by_name["jq"]["version"], "1.7-1")
+
+            # `with_extra_install` & `render_system_toml` preserve `[packages.pin]`.
+            prof2 = prof.with_extra_install(["htop"])
+            self.assertEqual(prof2.profile_pins, {"curl": "8.0.0", "jq": "1.7-1"})
+            rendered = distro_registry.render_system_toml(prof2)
+            self.assertIn("[packages.pin]", rendered)
+            self.assertIn('curl = "8.0.0"', rendered)
+            self.assertIn('jq = "1.7-1"', rendered)
+            rt_cfg = td / "roundtrip.toml"
+            rt_cfg.write_text(rendered, encoding="utf-8")
+            prof_rt = reg.resolve_config(rt_cfg)
+            self.assertEqual(prof_rt.profile_pins, {"curl": "8.0.0", "jq": "1.7-1"})
+            self.assertEqual(prof_rt.package_pins["curl"], "8.0.0")
+
+            # APK world seeding writes `name=version` for pinned roots and bare names for unpinned roots.
+            self.assertEqual(
+                build_desktop_image.format_apk_world_entries(
+                    ["busybox", "apk-tools", "musl"],
+                    {"busybox": "1.37.0-r19"},
+                ),
+                ["apk-tools", "busybox=1.37.0-r19", "musl"],
+            )
 
 
 if __name__ == "__main__":

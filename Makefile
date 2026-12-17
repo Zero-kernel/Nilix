@@ -1,4 +1,4 @@
-.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check boot-rollback-gate kernel-rolling-gate distro-validate musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-megatest test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
+.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check boot-rollback-gate kernel-rolling-gate distro-validate declarative-blocks-gate musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-megatest test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
 
 OVMF_PATH = $(shell \
 	if [ -f /usr/share/qemu/OVMF.fd ]; then \
@@ -619,6 +619,13 @@ kernel-rolling-gate:
 # P2 Declarative userspace block registry validation (substrates, blocks, overlays, presets).
 distro-validate:
 	@python3 scripts/distro/registry.py validate
+
+# P3 Declarative userspace block convergence & profile rollback gate (host nilixctl + distro/).
+declarative-blocks-gate:
+	@echo "=== Building Host nilixctl ==="
+	cd userspace/system && cargo build --release --target x86_64-unknown-linux-gnu --bin nilixctl
+	@echo "=== Running Nilix P3 Declarative Blocks & Profile Rollback Gate ==="
+	python3 scripts/gates/boot/declarative_blocks_gate.py --nilixctl userspace/system/target/x86_64-unknown-linux-gnu/release/nilixctl
 
 # N4.6 (#68): Reproducible PERF-BASELINE microbenchmark suite & regression gate.
 PERF_BASELINE_ACCEL ?= kvm

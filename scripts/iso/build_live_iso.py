@@ -447,6 +447,7 @@ def stage_live_rootfs(
         mode=0o755,
     )
 
+    distro_registry.stage_registry_tree(staging)
     if boot_script is not None:
         _copy_file_mode(boot_script, staging / "etc/nilix/boot-script.sh", 0o755)
     if extra_rootfs_files:
