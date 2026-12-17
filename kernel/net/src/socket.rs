@@ -1678,6 +1678,10 @@ struct TcpSocketState {
     /// Pre-segmented MSS-sized replacement segments for an oversized TFO SYN payload
     /// that was not fully acknowledged by SYN-ACK (RFC 7413 §4.2.2).
     pending_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>>,
+    /// True only when `cleanup_tcp_connection_inner` retired the connection on
+    /// keepalive timeout and retained this Closed TCB solely to let an open
+    /// descriptor drain already-acknowledged `recv_buffer` bytes.
+    retained_for_unread_drain: bool,
 }
 
 struct PreparedTcpWaiters {
@@ -1710,6 +1714,7 @@ impl TcpSocketState {
             detached_tfo_syn: None,
             pending_synack_payload: None,
             pending_tfo_segments: None,
+            retained_for_unread_drain: false,
         }
     }
 }
@@ -3707,6 +3712,15 @@ impl SocketState {
     #[inline]
     pub fn take_pending_error(&self) -> i32 {
         self.opt_pending_error.swap(0, Ordering::AcqRel)
+    }
+
+    /// Atomically consume a specific pending errno without clearing other
+    /// pending errors (e.g. preserve `ECONNRESET` for `getsockopt(SO_ERROR)`).
+    #[inline]
+    pub fn take_pending_error_if(&self, expected: i32) -> bool {
+        self.opt_pending_error
+            .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Record a pending asynchronous socket error for `getsockopt(SO_ERROR)`.
@@ -6848,6 +6862,27 @@ impl SocketTable {
     /// SYN-SENT connect-timeout site; `cleanup_tcp_connection` inlines the same
     /// sequence under its already-held guard. The last-ref `impl Drop for
     /// SocketState` is the catch-all for the close-non-keep path that nulls nothing.
+    fn replace_tcp_uncharged(&self, sock: &SocketArc, next: TcpSocketState) {
+        let mut g = sock.tcp.lock();
+        if let Some(ts) = g.as_mut() {
+            let charged = ts.control.ns_charged_send_bytes;
+            if charged > 0 {
+                self.uncharge_ns_send_residual(sock.net_ns_id, charged);
+                ts.control.ns_charged_send_bytes = 0;
+            }
+            let rcharged = ts.control.ns_charged_recv_bytes;
+            if rcharged > 0 {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
+                ts.control.ns_charged_recv_bytes = 0;
+            }
+            if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
+            }
+            ts.pending_tfo_segments = None;
+        }
+        *g = Some(next);
+    }
+
     fn detach_tcp_uncharged(&self, sock: &SocketArc) {
         let mut g = sock.tcp.lock();
         if let Some(ts) = g.as_mut() {
@@ -9396,10 +9431,10 @@ impl SocketTable {
         tcp_waiters.state_waiters.bind_socket_id(sock.id);
         tcp_waiters.data_waiters.bind_socket_id(sock.id);
         listen_state.accept_waiters.bind_socket_id(sock.id);
-        *sock.tcp.lock() = Some(TcpSocketState::from_prepared(
-            TcpControlBlock::new_listen(lip, lport),
-            tcp_waiters,
-        ));
+        self.replace_tcp_uncharged(
+            sock,
+            TcpSocketState::from_prepared(TcpControlBlock::new_listen(lip, lport), tcp_waiters),
+        );
         sock.install_listen_state(listen_state);
 
         Ok(())
@@ -10430,14 +10465,11 @@ impl SocketTable {
 
         prepared_waiters.state_waiters.bind_socket_id(sock.id);
         prepared_waiters.data_waiters.bind_socket_id(sock.id);
-        {
-            let mut tcp_guard = sock.tcp.lock();
-            sock.apply_keepalive_to_tcb(&mut prepared_tcb);
-            *tcp_guard = Some(TcpSocketState::from_prepared(
-                prepared_tcb,
-                prepared_waiters,
-            ));
-        }
+        sock.apply_keepalive_to_tcb(&mut prepared_tcb);
+        self.replace_tcp_uncharged(
+            sock,
+            TcpSocketState::from_prepared(prepared_tcb, prepared_waiters),
+        );
         if from_deferred {
             // Clear the deferred destination strictly after publishing the active open
             // under the same operation guard so preparation failures preserve it, and
@@ -11435,9 +11467,12 @@ impl SocketTable {
         if sock.is_closed() {
             return SocketError::Closed;
         }
-        match sock.take_pending_error() {
-            110 => SocketError::ConnectionTimedOut, // ETIMEDOUT
-            _ => SocketError::Closed,
+        // Only consume ETIMEDOUT (110) so other pending async errors such as
+        // ECONNRESET (104) remain intact for `getsockopt(SO_ERROR)`.
+        if sock.take_pending_error_if(110) {
+            SocketError::ConnectionTimedOut // ETIMEDOUT
+        } else {
+            SocketError::Closed
         }
     }
 
@@ -11524,7 +11559,7 @@ impl SocketTable {
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
                 let has_unread = !tcp_state.control.recv_buffer.is_empty();
-                if tcp_state.control.state.is_closed() {
+                if tcp_state.retained_for_unread_drain {
                     if !has_unread {
                         *guard = None;
                         drop(guard);
@@ -11532,6 +11567,13 @@ impl SocketTable {
                             Self::consume_pending_recv_error(sock),
                         ));
                     }
+                } else if tcp_state.control.state.is_closed() {
+                    // Keep TIME_WAIT under timer ownership and do not detach a
+                    // Closed TCB before deferred cleanup runs.
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
                 } else if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
@@ -11602,7 +11644,7 @@ impl SocketTable {
                     tcp_state.control.recv_buffer.drain_prefix(actual);
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
-                    let detach_drained_closed = tcp_state.control.state.is_closed()
+                    let detach_drained_closed = tcp_state.retained_for_unread_drain
                         && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
@@ -11824,7 +11866,7 @@ impl SocketTable {
                 let tfo_early = tcp_state.control.state == TcpState::SynReceived
                     && tcp_state.control.tfo_accepted_early;
                 let has_unread = !tcp_state.control.recv_buffer.is_empty();
-                if tcp_state.control.state.is_closed() {
+                if tcp_state.retained_for_unread_drain {
                     if !has_unread {
                         *guard = None;
                         drop(guard);
@@ -11832,6 +11874,13 @@ impl SocketTable {
                             Self::consume_pending_recv_error(sock),
                         ));
                     }
+                } else if tcp_state.control.state.is_closed() {
+                    // Keep TIME_WAIT under timer ownership and do not detach a
+                    // Closed TCB before deferred cleanup runs.
+                    drop(guard);
+                    return Err(RecvTransactionError::Socket(
+                        Self::consume_pending_recv_error(sock),
+                    ));
                 } else if !tcp_state.control.state.can_receive() && !tfo_early {
                     return Err(RecvTransactionError::Socket(SocketError::InvalidState));
                 }
@@ -11883,7 +11932,7 @@ impl SocketTable {
                     tcp_state.control.recv_buffer.drain_prefix(drain_n);
                     tcp_state.control.ooo_drain_contiguous();
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
-                    let detach_drained_closed = tcp_state.control.state.is_closed()
+                    let detach_drained_closed = tcp_state.retained_for_unread_drain
                         && tcp_state.control.recv_buffer.is_empty();
                     if tcp_state.control.state == TcpState::TimeWait
                         && tcp_state.control.time_wait_start == 0
@@ -20023,7 +20072,8 @@ impl SocketTable {
                 m.local_ip = None;
                 m.local_port = None;
             }
-            if sock.domain == SocketDomain::Inet6 {
+            if sock.domain == SocketDomain::Inet6 && !matches!(action, TeardownAction::SkipExplicit)
+            {
                 let (v6_uncharge, v6_relinquished) = {
                     let mut v6t = self.v6_tcp_bindings.lock();
                     let owned = Self::peek_binding_kind(&v6t, binding_key, Arc::as_ptr(sock));
@@ -20136,6 +20186,7 @@ impl SocketTable {
                 tcp_state.control.keepalive_probe_in_flight = false;
                 tcp_state.control.fin_sent = false;
                 tcp_state.control.fin_retransmit_in_flight = false;
+                tcp_state.retained_for_unread_drain = true;
                 retain_unread_tcb = true;
             } else {
                 // Symmetric recv-byte residual uncharge (LOAD-BEARING on the
@@ -28510,6 +28561,142 @@ mod tests {
         global_table.close(cli6.id);
         global_table.close(acc6.id);
         global_table.close(srv6.id);
+
+        // 5. TIME_WAIT TCB must remain under timer ownership (recv must NOT detach it).
+        let tw_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create tw sock");
+        let mut tw_tcb = TcpControlBlock::new_client(lip, 43_004, rip, 443, 1_200);
+        tw_tcb.state = TcpState::TimeWait;
+        tw_tcb.time_wait_start = 1_000;
+        tw_sock.attach_tcp(tw_tcb).expect("attach tw tcb");
+        let tw_err = table
+            .tcp_recv_with_commit(&tw_sock, &ctx, CapId::INVALID, 8, Some(0), |_| {
+                Ok::<(), ()>(())
+            })
+            .expect_err("TIME_WAIT recv returns Closed");
+        assert!(matches!(
+            tw_err,
+            RecvTransactionError::Socket(SocketError::Closed)
+        ));
+        assert_eq!(
+            tw_sock.tcp_state(),
+            Some(TcpState::TimeWait),
+            "recv on TIME_WAIT must keep TCB intact for 2MSL timer ownership"
+        );
+        table.close(tw_sock.id);
+
+        // 6. Pending ECONNRESET (104) must NOT be cleared by recv() so SO_ERROR still observes it.
+        let rst_sock = table
+            .create_tcp_socket(test_label(), ns_u)
+            .expect("create rst sock");
+        rst_sock.set_pending_error(104); // ECONNRESET
+        let rst_err = table
+            .tcp_recv_with_commit(&rst_sock, &ctx, CapId::INVALID, 8, Some(0), |_| {
+                Ok::<(), ()>(())
+            })
+            .expect_err("reset recv returns Closed");
+        assert!(matches!(
+            rst_err,
+            RecvTransactionError::Socket(SocketError::Closed)
+        ));
+        assert_eq!(
+            rst_sock.take_pending_error(),
+            104,
+            "recv must preserve ECONNRESET for getsockopt(SO_ERROR)"
+        );
+        table.close(rst_sock.id);
+
+        // 7. Reusing a socket with a retained unread-drain TCB via listen() must refund
+        //    the old per-namespace receive charge before replacing the TCB.
+        let ns_reuse = NamespaceId(7490);
+        let reuse_sock = table
+            .create_tcp_socket(test_label(), ns_reuse)
+            .expect("create reuse sock");
+        reuse_sock.bind_local(lip, 43_005);
+        reuse_sock.set_remote(rip, 443);
+        let mut rt = TcpControlBlock::new_client(lip, 43_005, rip, 443, 1_300);
+        rt.state = TcpState::Established;
+        rt.last_activity = 1_000;
+        rt.recv_buffer
+            .try_extend_from_slice(b"retained-data")
+            .expect("seed retained recv");
+        table
+            .try_charge_ns_recv_gate(ns_reuse, &mut rt, 13)
+            .expect("charge 13 recv bytes");
+        reuse_sock.attach_tcp(rt).expect("attach reuse tcb");
+        reuse_sock.set_keepalive(true);
+        reuse_sock.set_tcp_keepidle(10);
+        reuse_sock.set_tcp_keepintvl(5);
+        reuse_sock.set_tcp_keepcnt(1);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_reuse)
+                .copied()
+                .unwrap_or(0),
+            13
+        );
+        table
+            .listen(&reuse_sock, &ctx, CapId::INVALID, 4, true)
+            .expect("reuse socket for listen");
+        assert_eq!(
+            table
+                .per_ns_recv_bytes
+                .lock()
+                .get(&ns_reuse)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "replacing retained unread TCB in listen() must refund per-ns recv charge"
+        );
+        table.close(reuse_sock.id);
+
+        // 8. Dual-stack charged explicit bind ([::]:40000 with IPV6_V6ONLY=0) must
+        //    preserve its IPv6 mirror and shared local_port when IPv4 teardown returns
+        //    SkipExplicit on a while-alive connection cleanup.
+        let ds_sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_reuse)
+            .expect("create dual-stack sock");
+        ds_sock.bind_local(Ipv4Addr::UNSPECIFIED, 40_000);
+        ds_sock.bind_local_v6(crate::ipv6::Ipv6Addr::UNSPECIFIED, 40_000, true);
+        {
+            let mut v4b = table.tcp_bindings.lock();
+            v4b.ensure_capacity_for(1).expect("reserve v4 bind");
+            assert!(v4b
+                .insert_unique_reserved(
+                    (ns_reuse, 40_000),
+                    PortBinding::new(&ds_sock, 42, BindKind::Explicit),
+                )
+                .is_ok());
+        }
+        {
+            let mut v6b = table.v6_tcp_bindings.lock();
+            v6b.ensure_capacity_for(1).expect("reserve v6 mirror bind");
+            assert!(v6b
+                .insert_unique_reserved(
+                    (ns_reuse, 40_000),
+                    PortBinding::new(&ds_sock, 0, BindKind::Ephemeral),
+                )
+                .is_ok());
+        }
+        table.cleanup_tcp_connection(&ds_sock);
+        assert_eq!(
+            ds_sock.meta_snapshot().local_port,
+            Some(40_000),
+            "dual-stack charged explicit bind must preserve shared local_port"
+        );
+        assert!(
+            table
+                .v6_tcp_bindings
+                .lock()
+                .contains_key(&(ns_reuse, 40_000)),
+            "dual-stack charged explicit bind must preserve its IPv6 mirror"
+        );
+        table.close(ds_sock.id);
     }
 
     #[test]
