@@ -1044,9 +1044,14 @@ pub(super) fn exec_from_bytes(
                 }
                 return Err(e);
             }
-            {
+            let pin_ok = {
                 let proc_guard = process.lock();
-                proc_guard.files.lock().set_appraised_script_fd(fd, true);
+                let res = proc_guard.files.lock().set_appraised_script_fd(fd, true);
+                res.is_ok()
+            };
+            if !pin_ok {
+                // Fail closed on OOM: `installed_scripts` owns `fd` and closes it on Drop.
+                return Err(SyscallError::ENOMEM);
             }
             let mut real_path = alloc::string::String::new();
             real_path

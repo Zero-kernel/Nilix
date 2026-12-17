@@ -776,6 +776,7 @@ pub(crate) fn pipe_error_to_syscall(err: PipeError) -> SyscallError {
         PipeError::InvalidPipe | PipeError::InvalidOperation => SyscallError::EBADF,
         PipeError::PipeIdExhausted => SyscallError::ENOMEM,
         PipeError::InvalidCapacity => SyscallError::EINVAL,
+        PipeError::Busy => SyscallError::EBUSY,
         PipeError::NoMemory => SyscallError::ENOMEM,
         PipeError::NoCurrentProcess => SyscallError::ESRCH,
         // Pending kill interrupted the blocking pipe op -> EINTR.

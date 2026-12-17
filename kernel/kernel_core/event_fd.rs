@@ -62,10 +62,10 @@ pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_BOOTTIME: i32 = 7;
 
-/// Global per-family instance caps (DoS-bounded).
-pub const EVENTFD_MAX_INSTANCES: usize = 256;
-pub const TIMERFD_MAX_INSTANCES: usize = 256;
-pub const SIGNALFD_MAX_INSTANCES: usize = 256;
+/// Global per-family instance caps (Linux 7.x-aligned, DoS-bounded).
+pub const EVENTFD_MAX_INSTANCES: usize = 4096;
+pub const TIMERFD_MAX_INSTANCES: usize = 4096;
+pub const SIGNALFD_MAX_INSTANCES: usize = 4096;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
 const O_NONBLOCK_FLAG: u32 = 0o4000;
@@ -711,7 +711,7 @@ pub fn create_eventfd(
 ) -> Result<Arc<EventFdInstance>, SyscallError> {
     let id = NEXT_EVENTFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
-        .map_err(|_| SyscallError::EMFILE)?;
+        .map_err(|_| SyscallError::ENFILE)?;
     let efd = if let Some(mut reused) = try_pop_recycled_arc(&EVENTFD_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = id;
@@ -737,7 +737,7 @@ pub fn create_eventfd(
     if table.len() >= EVENTFD_MAX_INSTANCES {
         drop(table);
         drop(efd);
-        return Err(SyscallError::EMFILE);
+        return Err(SyscallError::ENFILE);
     }
     if table.try_insert(id, efd.clone()).is_err() {
         drop(table);
@@ -1158,7 +1158,7 @@ pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstanc
     }
     let id = NEXT_TIMERFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
-        .map_err(|_| SyscallError::EMFILE)?;
+        .map_err(|_| SyscallError::ENFILE)?;
     let tfd = if let Some(mut reused) = try_pop_recycled_arc(&TIMERFD_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = id;
@@ -1183,7 +1183,7 @@ pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstanc
     if table.len() >= TIMERFD_MAX_INSTANCES {
         drop(table);
         drop(tfd);
-        return Err(SyscallError::EMFILE);
+        return Err(SyscallError::ENFILE);
     }
     if table.try_insert(id, tfd.clone()).is_err() {
         drop(table);
@@ -1277,8 +1277,10 @@ pub fn drain_deferred_timerfds() {
         return;
     }
     let now_mono = crate::time::monotonic_ns();
-    let mut fired_ids = [0u64; TIMERFD_MAX_INSTANCES];
+    const DRAIN_CHUNK: usize = 64;
+    let mut fired_ids = [0u64; DRAIN_CHUNK];
     let mut fired_len = 0usize;
+    let mut fired_overflow = false;
     let mut earliest = u64::MAX;
 
     {
@@ -1289,9 +1291,13 @@ pub fn drain_deferred_timerfds() {
             if g.closed {
                 continue;
             }
-            if g.advance(now_mono) && fired_len < fired_ids.len() {
-                fired_ids[fired_len] = id;
-                fired_len += 1;
+            if g.advance(now_mono) {
+                if fired_len < fired_ids.len() {
+                    fired_ids[fired_len] = id;
+                    fired_len += 1;
+                } else {
+                    fired_overflow = true;
+                }
             }
             if let Some(exp) = g.expiry_mono_ns {
                 if exp < earliest {
@@ -1302,12 +1308,52 @@ pub fn drain_deferred_timerfds() {
         NEXT_TIMERFD_EXPIRY_NS.store(earliest, Ordering::Release);
     }
 
-    for &id in &fired_ids[..fired_len] {
-        if let Some(tfd) = get_timerfd(id) {
-            tfd.bump_notify_seq();
-            tfd.wait_q.wake_all();
+    if !fired_overflow {
+        for &id in &fired_ids[..fired_len] {
+            if let Some(tfd) = get_timerfd(id) {
+                tfd.bump_notify_seq();
+                tfd.wait_q.wake_all();
+            }
+            wait_key::notify_wait_key(WaitKey::TimerFd(id));
         }
-        wait_key::notify_wait_key(WaitKey::TimerFd(id));
+    } else {
+        // Overflow fallback (>64 timerfds expired in one tick): sweep in fixed
+        // 64-entry chunks so stack usage stays O(1) while waking every expired
+        // timerfd strictly outside locks.
+        let mut cursor = 0u64;
+        loop {
+            let mut chunk = [0u64; DRAIN_CHUNK];
+            let mut chunk_len = 0usize;
+            let mut last_seen = 0u64;
+            {
+                let table = TIMERFD_TABLE.read();
+                for (&id, tfd) in table.range(cursor..) {
+                    last_seen = id;
+                    let g = tfd.inner.lock();
+                    if !g.closed && g.expirations > 0 {
+                        chunk[chunk_len] = id;
+                        chunk_len += 1;
+                        if chunk_len == DRAIN_CHUNK {
+                            break;
+                        }
+                    }
+                }
+            }
+            for &id in &chunk[..chunk_len] {
+                if let Some(tfd) = get_timerfd(id) {
+                    tfd.bump_notify_seq();
+                    tfd.wait_q.wake_all();
+                }
+                wait_key::notify_wait_key(WaitKey::TimerFd(id));
+            }
+            if chunk_len < DRAIN_CHUNK {
+                break;
+            }
+            let Some(next) = last_seen.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
     }
 }
 
@@ -1795,7 +1841,7 @@ pub fn create_signalfd(
 ) -> Result<Arc<SignalFdInstance>, SyscallError> {
     let id = NEXT_SIGNALFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
-        .map_err(|_| SyscallError::EMFILE)?;
+        .map_err(|_| SyscallError::ENFILE)?;
     let sfd = if let Some(mut reused) = try_pop_recycled_arc(&SIGNALFD_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = id;
@@ -1816,7 +1862,7 @@ pub fn create_signalfd(
     if table.len() >= SIGNALFD_MAX_INSTANCES {
         drop(table);
         drop(sfd);
-        return Err(SyscallError::EMFILE);
+        return Err(SyscallError::ENFILE);
     }
     if table.try_insert(id, sfd.clone()).is_err() {
         drop(table);
@@ -1887,22 +1933,38 @@ pub fn notify_signalfds_for_signal(signal: Signal) {
         }
     }
     if overflow {
-        let mut all_matched = [0u64; SIGNALFD_MAX_INSTANCES];
-        let mut all_n = 0usize;
-        {
-            let table = SIGNALFD_TABLE.read();
-            for (&id, sfd) in table.iter() {
-                if (sfd.mask() & bit) != 0 && all_n < all_matched.len() {
-                    all_matched[all_n] = id;
-                    all_n += 1;
+        const WAKE_CHUNK: usize = 64;
+        let mut cursor = 0u64;
+        loop {
+            let mut chunk = [0u64; WAKE_CHUNK];
+            let mut chunk_len = 0usize;
+            let mut last_seen = 0u64;
+            {
+                let table = SIGNALFD_TABLE.read();
+                for (&id, sfd) in table.range(cursor..) {
+                    last_seen = id;
+                    if (sfd.mask() & bit) != 0 {
+                        chunk[chunk_len] = id;
+                        chunk_len += 1;
+                        if chunk_len == WAKE_CHUNK {
+                            break;
+                        }
+                    }
                 }
             }
-        }
-        for &id in &all_matched[..all_n] {
-            if let Some(sfd) = get_signalfd(id) {
-                sfd.wait_q.wake_all();
+            for &id in &chunk[..chunk_len] {
+                if let Some(sfd) = get_signalfd(id) {
+                    sfd.wait_q.wake_all();
+                }
+                wait_key::notify_wait_key(WaitKey::SignalFd(id));
             }
-            wait_key::notify_wait_key(WaitKey::SignalFd(id));
+            if chunk_len < WAKE_CHUNK {
+                break;
+            }
+            let Some(next) = last_seen.checked_add(1) else {
+                break;
+            };
+            cursor = next;
         }
         return;
     }
@@ -1933,7 +1995,7 @@ pub const fn nonblock_to_o_flags(nonblock: bool) -> u32 {
 /// `pidfd_open(2)` flags (Linux x86-64 ABI).
 pub const PIDFD_NONBLOCK: u32 = O_NONBLOCK_FLAG;
 pub const PIDFD_VALID_FLAGS: u32 = PIDFD_NONBLOCK;
-pub const PIDFD_MAX_INSTANCES: usize = 256;
+pub const PIDFD_MAX_INSTANCES: usize = 4096;
 
 /// Core kernel object for one `pidfd_open(2)` open file description.
 ///
@@ -2054,13 +2116,13 @@ pub fn create_pidfd(
 ) -> Result<Arc<PidFdInstance>, SyscallError> {
     let id = NEXT_PIDFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
-        .map_err(|_| SyscallError::EMFILE)?;
+        .map_err(|_| SyscallError::ENFILE)?;
     let pfd = PidFdInstance::try_new_arc(id, target_tgid, target_generation, nonblock)?;
     let mut table = PIDFD_TABLE.write();
     if table.len() >= PIDFD_MAX_INSTANCES {
         drop(table);
         drop(pfd);
-        return Err(SyscallError::EMFILE);
+        return Err(SyscallError::ENFILE);
     }
     if table.try_insert(id, pfd.clone()).is_err() {
         drop(table);

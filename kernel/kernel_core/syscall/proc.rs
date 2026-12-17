@@ -2864,7 +2864,7 @@ fn sys_clone_with_extra(
                     panic!("prepared CLONE_FILES descriptor slot disappeared");
                 }
                 if is_appraised {
-                    child_files.set_appraised_script_fd(fd, true);
+                    let _ = child_files.set_appraised_script_fd(fd, true);
                 }
             }
             // Inherit the close-on-exec marks captured under the
@@ -7128,32 +7128,29 @@ pub(super) fn sys_getgroups(
     list: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    const INLINE_GROUPS: usize = 64;
     if size < 0 {
         return Err(SyscallError::EINVAL);
     }
-    let mut gids = [core::mem::MaybeUninit::<u32>::uninit(); crate::process::NGROUPS_MAX];
-    let mut read_from_proc = |proc_arc: &ProcessArc| -> Result<usize, SyscallError> {
+    let mut inline_gids = [0u32; INLINE_GROUPS];
+
+    let mut read_count_or_inline = |proc_arc: &ProcessArc| -> Result<usize, SyscallError> {
         let proc = proc_arc.lock();
         let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
         let count = creds
             .supplementary_groups
             .len()
             .min(crate::process::NGROUPS_MAX);
-        if size != 0 && (size as usize) >= count && count > 0 {
-            for (dst, &gid) in gids[..count]
-                .iter_mut()
-                .zip(creds.supplementary_groups[..count].iter())
-            {
-                dst.write(gid);
-            }
+        if size != 0 && (size as usize) >= count && count > 0 && count <= INLINE_GROUPS {
+            inline_gids[..count].copy_from_slice(&creds.supplementary_groups[..count]);
         }
         Ok(count)
     };
     let count = if let Some(proc_arc) = entry_proc {
-        read_from_proc(proc_arc)?
+        read_count_or_inline(proc_arc)?
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        crate::process::with_process_ref(pid, read_from_proc).ok_or(SyscallError::ESRCH)??
+        crate::process::with_process_ref(pid, read_count_or_inline).ok_or(SyscallError::ESRCH)??
     };
     if size == 0 {
         return Ok(count);
@@ -7161,12 +7158,70 @@ pub(super) fn sys_getgroups(
     if (size as usize) < count {
         return Err(SyscallError::EINVAL);
     }
+    if count > INLINE_GROUPS {
+        let mut needed = count;
+        let mut staged = mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
+        let actual = loop {
+            staged.clear();
+            if staged.capacity() < needed {
+                staged
+                    .try_reserve_exact(needed - staged.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+            enum FillOutcome {
+                Done(usize),
+                Grow(usize),
+            }
+            let mut fill_heap = |proc_arc: &ProcessArc| -> Result<FillOutcome, SyscallError> {
+                let proc = proc_arc.lock();
+                let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
+                let cur = creds
+                    .supplementary_groups
+                    .len()
+                    .min(crate::process::NGROUPS_MAX);
+                if (size as usize) < cur {
+                    return Err(SyscallError::EINVAL);
+                }
+                if cur > staged.capacity() {
+                    return Ok(FillOutcome::Grow(cur));
+                }
+                for &gid in &creds.supplementary_groups[..cur] {
+                    staged
+                        .push_reserved(gid)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                Ok(FillOutcome::Done(cur))
+            };
+            let outcome = if let Some(proc_arc) = entry_proc {
+                fill_heap(proc_arc)?
+            } else {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, fill_heap).ok_or(SyscallError::ESRCH)??
+            };
+            match outcome {
+                FillOutcome::Done(n) => break n,
+                FillOutcome::Grow(new_len) => needed = new_len,
+            }
+        };
+        if actual > 0 {
+            if list.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let slice = staged.as_slice();
+            // lint-repr-c-copy: allow (u32 array, zero padding)
+            let raw =
+                unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), actual * 4) };
+            copy_to_user(list as *mut u8, raw)?;
+        }
+        return Ok(actual);
+    }
     if count > 0 {
         if list.is_null() {
             return Err(SyscallError::EFAULT);
         }
         // lint-repr-c-copy: allow (u32 array, zero padding)
-        let raw = unsafe { core::slice::from_raw_parts(gids.as_ptr().cast::<u8>(), count * 4) };
+        let raw =
+            unsafe { core::slice::from_raw_parts(inline_gids.as_ptr().cast::<u8>(), count * 4) };
         copy_to_user(list as *mut u8, raw)?;
     }
     Ok(count)
@@ -7174,24 +7229,49 @@ pub(super) fn sys_getgroups(
 
 /// `setgroups(116)`
 pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
+    const INLINE_GROUPS: usize = 64;
     if size > crate::process::NGROUPS_MAX {
         return Err(SyscallError::EINVAL);
     }
-    let mut gids = [0u32; crate::process::NGROUPS_MAX];
-    if size > 0 {
+    let mut inline_gids = [0u32; INLINE_GROUPS];
+    let heap_gids: Option<mm::AdmittedVec<u32>>;
+    let gids_slice: &[u32] = if size == 0 {
+        &[]
+    } else {
         if list.is_null() {
             return Err(SyscallError::EFAULT);
         }
-        let mut raw = [0u8; crate::process::NGROUPS_MAX * 4];
-        copy_from_user(&mut raw[..size * 4], list as *const u8)?;
-        for i in 0..size {
-            gids[i] =
-                u32::from_ne_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+        let byte_len = size.checked_mul(4).ok_or(SyscallError::EINVAL)?;
+        if size <= INLINE_GROUPS {
+            // lint-repr-c-copy: allow (u32 array, zero padding)
+            let raw = unsafe {
+                core::slice::from_raw_parts_mut(inline_gids.as_mut_ptr().cast::<u8>(), byte_len)
+            };
+            copy_from_user(raw, list as *const u8)?;
+            &inline_gids[..size]
+        } else {
+            let mut staged = mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
+            staged
+                .try_reserve_exact(size)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for _ in 0..size {
+                staged.push_reserved(0).map_err(|_| SyscallError::ENOMEM)?;
+            }
+            // lint-repr-c-copy: allow (u32 array, zero padding)
+            let raw = unsafe {
+                core::slice::from_raw_parts_mut(
+                    staged.as_mut_slice().as_mut_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
+            copy_from_user(raw, list as *const u8)?;
+            heap_gids = Some(staged);
+            heap_gids.as_ref().unwrap().as_slice()
         }
-    }
+    };
     if !lsm::is_permissive_noop() {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-        lsm::hook_task_setgroups(&ctx, &gids[..size]).map_err(lsm_error_to_syscall)?;
+        lsm::hook_task_setgroups(&ctx, gids_slice).map_err(lsm_error_to_syscall)?;
     }
     // Fast no-op path when setting empty groups on a privileged caller whose
     // supplementary group list is already empty (avoids global fast-cache flush).
@@ -7217,8 +7297,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
             }
         }
     }
-    crate::process::set_current_supplementary_groups(&gids[..size])
-        .map_err(creds_err_to_syscall)?;
+    crate::process::set_current_supplementary_groups(gids_slice).map_err(creds_err_to_syscall)?;
     crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }

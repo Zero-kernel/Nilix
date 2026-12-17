@@ -49,6 +49,7 @@
 //! task that must find its moved record scans its space under that lock.
 
 use alloc::sync::Weak;
+use alloc::vec::Vec;
 use alloc::{
     alloc::{AllocError, Allocator, Global},
     sync::Arc,
@@ -87,14 +88,19 @@ const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_WAITERS: u32 = 0x8000_0000;
 
 // A hostile task may publish a cyclic or arbitrarily long robust list.  The
-// fixed walk bound is additionally clamped to the per-space futex bucket
-// budget below, so exit work cannot exceed the metadata budget already
-// admitted for that address space.  CAS retries are bounded independently to prevent a
-// racing userspace writer from turning teardown into an unbounded loop.
-const MAX_ROBUST_LIST_ENTRIES: usize = 256;
+// fixed walk bound matches Linux's `ROBUST_LIST_LIMIT` (2048) and is
+// additionally clamped to the per-space futex bucket budget below, so exit work
+// cannot exceed the metadata budget already admitted for that address space.
+// CAS retries are bounded independently to prevent a racing userspace writer
+// from turning teardown into an unbounded loop.
+const MAX_ROBUST_LIST_ENTRIES: usize = 2048;
+/// Inline stack capacity for robust-list release/visited buffers; larger walks
+/// pre-allocate a fallible `Vec<usize>` BEFORE entering `IF=0` / CR3 switch.
+const ROBUST_INLINE_CAP: usize = 64;
 const MAX_ROBUST_CAS_RETRIES: usize = 4;
 const ROBUST_LIST_HEAD_SIZE: usize = 24;
 const _: () = assert!(MAX_ROBUST_LIST_ENTRIES > 0);
+const _: () = assert!(ROBUST_INLINE_CAP > 0 && ROBUST_INLINE_CAP <= MAX_ROBUST_LIST_ENTRIES);
 const _: () = assert!(MAX_ROBUST_CAS_RETRIES > 0);
 
 /// Futex 错误类型
@@ -1885,38 +1891,169 @@ enum RobustWalkOutcome {
     Fault,
 }
 
+/// Hybrid inline + pre-allocated open-addressed set used for `visited` cycle
+/// detection in the exit-time robust futex walk (`O(1)` lookup under `IF=0`).
+///
+/// For walks up to [`ROBUST_INLINE_CAP`] (64), uses the stack array only.
+/// For larger walks up to `MAX_ROBUST_LIST_ENTRIES` (2048), pre-allocates a
+/// power-of-2 open-addressed hash table (`0` = empty, since robust-list user
+/// pointers are always non-zero) BEFORE disabling interrupts. If pre-allocation
+/// hits OOM during exit, gracefully degrades to the 64 inline slots.
+struct RobustVisitedSet {
+    inline: [usize; ROBUST_INLINE_CAP],
+    table: Vec<usize>,
+    len: usize,
+    cap: usize,
+}
+
+impl RobustVisitedSet {
+    fn with_preallocated_capacity(total_cap: usize) -> Self {
+        let mut table = Vec::new();
+        let mut cap = ROBUST_INLINE_CAP;
+        if total_cap > ROBUST_INLINE_CAP {
+            // Load factor <= 0.5 guarantees short linear-probe chains.
+            let slots = (total_cap.saturating_mul(2)).next_power_of_two();
+            if table.try_reserve_exact(slots).is_ok() {
+                table.resize(slots, 0);
+                cap = total_cap;
+            }
+        }
+        Self {
+            inline: [0; ROBUST_INLINE_CAP],
+            table,
+            len: 0,
+            cap,
+        }
+    }
+
+    #[inline]
+    fn hash_slot(addr: usize, mask: usize) -> usize {
+        // SplitMix64-style avalanche for page/word-aligned user pointers.
+        let x = (addr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((x ^ (x >> 30)) as usize) & mask
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if !self.table.is_empty() {
+            self.table.fill(0);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, addr: usize) -> bool {
+        debug_assert!(addr != 0);
+        if self.table.is_empty() {
+            return self.inline[..self.len].contains(&addr);
+        }
+        let mask = self.table.len() - 1;
+        let mut idx = Self::hash_slot(addr, mask);
+        loop {
+            let slot = self.table[idx];
+            if slot == 0 {
+                return false;
+            }
+            if slot == addr {
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Insert a non-zero address without ever allocating. Returns `false` if
+    /// capacity is exhausted.
+    #[inline]
+    fn insert_no_alloc(&mut self, addr: usize) -> bool {
+        debug_assert!(addr != 0);
+        if self.table.is_empty() {
+            if self.inline[..self.len].contains(&addr) {
+                return true;
+            }
+            if self.len >= self.cap {
+                return false;
+            }
+            self.inline[self.len] = addr;
+            self.len += 1;
+            return true;
+        }
+        let mask = self.table.len() - 1;
+        let mut idx = Self::hash_slot(addr, mask);
+        loop {
+            let slot = self.table[idx];
+            if slot == 0 {
+                if self.len >= self.cap {
+                    return false;
+                }
+                self.table[idx] = addr;
+                self.len += 1;
+                return true;
+            }
+            if slot == addr {
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let inline_slice: &[usize] = if self.table.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &[]
+        };
+        inline_slice
+            .iter()
+            .copied()
+            .chain(self.table.iter().copied().filter(|&addr| addr != 0))
+    }
+}
+
 /// The non-PI robust futexes whose OWNER_DIED transition a walk published.
 /// Their waiters are woken after the walk ([`release_robust_futex`]), so the
 /// walk itself, which runs with interrupts disabled and possibly under the
-/// dying task's page tables, takes no futex table or bucket lock. Bounded by
-/// the walk budget; never allocates.
+/// dying task's page tables, takes no futex table or bucket lock, never
+/// allocates, and deduplicates in `O(1)` via [`RobustVisitedSet`].
 struct RobustReleases {
-    addrs: [usize; MAX_ROBUST_LIST_ENTRIES],
-    len: usize,
+    addrs: RobustVisitedSet,
 }
 
 impl RobustReleases {
-    const fn new() -> Self {
+    fn with_preallocated_capacity(cap: usize) -> Self {
         Self {
-            addrs: [0; MAX_ROBUST_LIST_ENTRIES],
-            len: 0,
+            addrs: RobustVisitedSet::with_preallocated_capacity(cap),
         }
     }
 
-    /// Record `uaddr` unless it is a PI futex. The walk visits at most
-    /// `MAX_ROBUST_LIST_ENTRIES` nodes in all, so a slot is always free.
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::with_preallocated_capacity(MAX_ROBUST_LIST_ENTRIES)
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.addrs.capacity()
+    }
+
+    /// Record `uaddr` unless it is a PI futex or already recorded (`O(1)`).
     fn push(&mut self, uaddr: usize, pi: bool) {
-        if pi || self.addrs[..self.len].contains(&uaddr) {
+        if pi || uaddr == 0 {
             return;
         }
-        if let Some(slot) = self.addrs.get_mut(self.len) {
-            *slot = uaddr;
-            self.len += 1;
-        }
+        let _ = self.addrs.insert_no_alloc(uaddr);
     }
 
-    fn as_slice(&self) -> &[usize] {
-        &self.addrs[..self.len]
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.addrs.iter()
     }
 }
 
@@ -1930,17 +2067,19 @@ fn robust_entry(raw: usize) -> (usize, bool) {
 }
 
 /// Walk one registered robust-list head.  This function performs no allocation:
-/// the visited-node array is fixed at the same bound as the work budget.  A
-/// malformed pointer, usercopy fault, or arithmetic overflow aborts the walk;
-/// entries already transitioned remain safely marked OWNER_DIED, matching
-/// Linux's fail-closed stop-on-fault behavior.
+/// `visited` and `releases` are pre-allocated by the caller before disabling
+/// interrupts.  A malformed pointer, usercopy fault, or arithmetic overflow
+/// aborts the walk; entries already transitioned remain safely marked
+/// OWNER_DIED, matching Linux's fail-closed stop-on-fault behavior.
 #[cfg(test)]
 fn walk_robust_list(
     head_addr: usize,
     owner_tids: [u32; 2],
     releases: &mut RobustReleases,
 ) -> (RobustWalkOutcome, usize) {
-    let (outcome, processed, _) = walk_robust_list_with_fault(head_addr, owner_tids, releases);
+    let mut visited = RobustVisitedSet::with_preallocated_capacity(MAX_ROBUST_LIST_ENTRIES);
+    let (outcome, processed, _) =
+        walk_robust_list_with_fault(head_addr, owner_tids, releases, &mut visited);
     (outcome, processed)
 }
 
@@ -1948,8 +2087,11 @@ fn walk_robust_list_with_fault(
     head_addr: usize,
     owner_tids: [u32; 2],
     releases: &mut RobustReleases,
+    visited: &mut RobustVisitedSet,
 ) -> (RobustWalkOutcome, usize, Option<(usize, usize, bool)>) {
     use kernel_core::usercopy::{read_user_u64_atomic, UserAddr};
+
+    visited.clear();
 
     if !robust_user_range(head_addr, ROBUST_LIST_HEAD_SIZE, align_of::<usize>()) {
         return (RobustWalkOutcome::Fault, 0, None);
@@ -1993,19 +2135,19 @@ fn walk_robust_list_with_fault(
         }
     };
 
-    // The per-space metadata budget is a hard upper bound even if the global
-    // robust-list cap is raised later.  MAX_FUTEX_BUCKETS_PER_SPACE is asserted
-    // non-zero at compile time above, so this bound always permits at least one
-    // well-formed node on a normally configured kernel.
-    let budget = MAX_ROBUST_LIST_ENTRIES.min(runtime_max_futex_buckets_per_space());
+    // The per-space metadata budget and BOTH pre-allocated capacities (`visited`
+    // and `releases`) are hard upper bounds so the IF=0 walk never allocates
+    // and never marks a non-PI futex OWNER_DIED without recording its wakeup.
+    let budget = MAX_ROBUST_LIST_ENTRIES
+        .min(runtime_max_futex_buckets_per_space())
+        .min(visited.capacity())
+        .min(releases.capacity());
     // Reserve one bounded work slot for `list_op_pending`.  Otherwise a
     // malicious list containing exactly `budget` linked entries could consume
     // the entire quota and silently skip the in-flight acquisition node that
     // Linux requires us to process separately.
     let pending_slot = if list_op_pending != 0 { 1 } else { 0 };
     let limit = budget.saturating_sub(pending_slot);
-    let mut visited = [0usize; MAX_ROBUST_LIST_ENTRIES];
-    let mut visited_len = 0usize;
     let mut processed = 0usize;
     let mut entry = list;
     let mut entry_pi = list_pi;
@@ -2015,20 +2157,19 @@ fn walk_robust_list_with_fault(
         // This walk runs with IF=0. A sibling may hold PT_LOCK while waiting
         // for this CPU's ACK; keep shootdowns progressing between nodes.
         mm::tlb_shootdown::handle_shootdown_ipi();
-        if visited_len >= limit {
+        if visited.len() >= limit {
             hit_limit = true;
             break;
         }
         if !robust_user_range(entry, size_of::<usize>(), align_of::<usize>()) {
             return (RobustWalkOutcome::Fault, processed, None);
         }
-        if visited[..visited_len].contains(&entry) {
+        if visited.contains(entry) {
             // A cyclic list is bounded and already fully visited up to the
             // cycle; stop without repeatedly waking the same futex.
             break;
         }
-        visited[visited_len] = entry;
-        visited_len += 1;
+        let _ = visited.insert_no_alloc(entry);
 
         let Some(futex_addr) = robust_futex_address(entry, futex_offset) else {
             return (RobustWalkOutcome::Fault, processed, None);
@@ -2068,10 +2209,9 @@ fn walk_robust_list_with_fault(
     // Linux separately handles the node involved in an in-flight lock acquire.
     // It may not be linked yet, so process it after the normal list while
     // retaining the same global bound and duplicate suppression.
-    let pending_needs_visit = list_op_pending != 0
-        && list_op_pending != head_addr
-        && !visited[..visited_len].contains(&list_op_pending);
-    if pending_needs_visit && visited_len >= budget {
+    let pending_needs_visit =
+        list_op_pending != 0 && list_op_pending != head_addr && !visited.contains(list_op_pending);
+    if pending_needs_visit && visited.len() >= budget {
         hit_limit = true;
     } else if pending_needs_visit {
         if !robust_user_range(list_op_pending, size_of::<usize>(), align_of::<usize>()) {
@@ -2185,7 +2325,9 @@ fn walk_dying_robust_list(
     // unsafe in nested PID namespaces: it can collide with a different live
     // thread's namespace-local TID and spuriously mark that mutex dead.
     let owner_tids = [(owner_tid as u64 & FUTEX_TID_MASK as u64) as u32, 0];
-    let mut releases = RobustReleases::new();
+    let prealloc_cap = MAX_ROBUST_LIST_ENTRIES.min(runtime_max_futex_buckets_per_space());
+    let mut releases = RobustReleases::with_preallocated_capacity(prealloc_cap);
+    let mut visited = RobustVisitedSet::with_preallocated_capacity(prealloc_cap);
     let Some(target_phys) = x86_64::PhysAddr::try_new(memory_space as u64).ok() else {
         return;
     };
@@ -2201,7 +2343,7 @@ fn walk_dying_robust_list(
     for _ in 0..MAX_SWAP_IN_RETRIES {
         let (step_outcome, step_processed, fault_hint) = unsafe {
             mm::tlb_shootdown::with_temporary_address_space(target_frame, || {
-                walk_robust_list_with_fault(head_addr, owner_tids, &mut releases)
+                walk_robust_list_with_fault(head_addr, owner_tids, &mut releases, &mut visited)
             })
         };
         outcome = step_outcome;
@@ -2235,7 +2377,7 @@ fn walk_dying_robust_list(
     // the caller's address space is back (no futex lock was taken inside).
     // For any robust futex residing in a `MAP_SHARED` VMA, also wake cross-process
     // waiters keyed on the backing object's stable `(space_id, byte_offset)` (N-24).
-    for &uaddr in releases.as_slice() {
+    for uaddr in releases.iter() {
         release_robust_futex(space, uaddr);
         enum SharedRobustTarget {
             Anon(usize, usize),

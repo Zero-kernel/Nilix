@@ -24,8 +24,22 @@ use kernel_core::process::{
 };
 use kernel_core::{FileDescriptor, FileOps, PreparedFileDescriptor, SyscallError, VfsStat};
 
-/// 默认管道缓冲区大小（16 KiB = 4× PIPE_BUF，允许读写双端跨核流水线吞吐）
+/// 默认管道缓冲区大小（1x 静态堆基线为 16 KiB；RAM 缩放时对齐 Linux 7.x 默认 64 KiB）
 pub const DEFAULT_PIPE_CAPACITY: usize = 16384;
+
+/// Linux 7.x 默认管道缓冲区大小 (`PIPE_DEF_BUFFERS * PAGE_SIZE = 64 KiB`)
+pub const LINUX_DEFAULT_PIPE_CAPACITY: usize = 65536;
+
+/// Runtime default pipe capacity: preserves 16 KiB on 1x (2 MiB) static heaps
+/// and uses Linux's 64 KiB default on RAM-scaled (`scale >= 2`) guests.
+#[inline]
+pub fn runtime_default_pipe_capacity() -> usize {
+    if mm::heap_admission::admission_scale() >= 2 {
+        LINUX_DEFAULT_PIPE_CAPACITY
+    } else {
+        DEFAULT_PIPE_CAPACITY
+    }
+}
 
 /// 最大管道缓冲区大小（1MB），防止无界内核内存分配
 pub const MAX_PIPE_CAPACITY: usize = 1024 * 1024;
@@ -128,6 +142,16 @@ impl PipeArcAllocator {
         drop(self.take_charge());
     }
 
+    fn owner_key(self) -> usize {
+        PIPE_ARC_CHARGES
+            .lock()
+            .slots
+            .get(self.slot as usize)
+            .filter(|entry| entry.generation() == Some(self.generation))
+            .and_then(|entry| entry.charge_ref())
+            .map_or(0, HeapCharge::owner_key)
+    }
+
     #[cfg(test)]
     fn charge_is_live_for_test(self) -> bool {
         PIPE_ARC_CHARGES
@@ -195,6 +219,8 @@ pub enum PipeError {
     PipeIdExhausted,
     /// 管道容量为零或超过允许的最大值
     InvalidCapacity,
+    /// 调整管道容量时缓冲区中已有更多未读数据或存在进行中的读操作 (`EBUSY`)
+    Busy,
     /// 无法为管道缓冲区分配内存
     NoMemory,
     /// (F2): 阻塞读/写期间检测到挂起的 kill —— 以 EINTR 中断（写已写出则返回短计数）。
@@ -278,9 +304,13 @@ struct PipeInner {
     /// pipe spinlock.
     read_inflight: bool,
     /// True once any payload byte has been written into `buffer` since creation
-    /// or last zero-scrub, letting unused recycled pipes skip a redundant 4 KiB
+    /// or last zero-scrub, letting unused recycled pipes skip a redundant
     /// memset while guaranteeing zero cross-pipe data residue.
     ever_written: bool,
+    /// Exact lifetime charge for `buffer`'s actual capacity. Declared AFTER
+    /// `buffer` so Rust's guaranteed field-drop order frees `buffer` before
+    /// releasing its heap admission charge.
+    buffer_charge: Option<HeapCharge>,
 }
 
 impl PipeInner {
@@ -300,6 +330,7 @@ impl PipeInner {
             len: 0,
             read_inflight: false,
             ever_written: false,
+            buffer_charge: None,
         })
     }
 
@@ -469,8 +500,9 @@ pub struct Pipe {
     /// `Release` on every read/write commit). Enables zero-lock `poll_status_*`
     /// probing for `epoll_wait` and bounded SMP pre-park adaptive polling.
     readable_len: AtomicUsize,
-    /// Immutable ring buffer capacity (mirrors `inner.capacity`).
-    capacity: usize,
+    /// Atomic mirror of `inner.capacity` (updated under `inner` lock with
+    /// `Release` on `F_SETPIPE_SZ` resize).
+    capacity: AtomicUsize,
     /// Last CPU observed writing to this pipe (`u8::MAX` = unknown).
     /// Used by `smp_pre_park_read_poll` to skip spinning when reader and writer
     /// share the same CPU (spinning would starve the co-located writer).
@@ -498,11 +530,6 @@ pub struct Pipe {
     read_wait: WaitQueue,
     /// 等待写入的进程队列
     write_wait: WaitQueue,
-    /// Exact lifetime charge for the allocator's actual pipe
-    /// buffer capacity. Stored in `Option` solely so `Drop for Pipe` can
-    /// transfer `(buffer, charge)` atomically into `PIPE_STORAGE_POOLS` while
-    /// preserving field-drop order (`inner` dropped before `buffer_charge`).
-    buffer_charge: Option<HeapCharge>,
     /// Allocator token used to reconstruct a raw poll strong owner without
     /// erasing the Arc allocator.
     arc_allocator: PipeArcAllocator,
@@ -532,7 +559,12 @@ impl RecycledPipeEntry {
     #[inline]
     fn owner_key(&self) -> usize {
         match self {
-            Self::Arc(pipe) => pipe.buffer_charge.as_ref().map_or(0, HeapCharge::owner_key),
+            Self::Arc(pipe) => pipe
+                .inner
+                .lock()
+                .buffer_charge
+                .as_ref()
+                .map_or(0, HeapCharge::owner_key),
             Self::Storage(s) => s.buffer_charge.owner_key(),
         }
     }
@@ -541,12 +573,14 @@ impl RecycledPipeEntry {
     fn drop_without_repush(mut self) {
         if let Self::Arc(ref mut pipe) = self {
             if let Some(p) = Arc::get_mut(pipe) {
-                let charge = p.buffer_charge.take();
-                {
+                let (buf, charge) = {
                     let mut inner = p.inner.lock();
-                    let buf = core::mem::take(&mut inner.buffer);
-                    drop(buf);
-                }
+                    (
+                        core::mem::take(&mut inner.buffer),
+                        inner.buffer_charge.take(),
+                    )
+                };
+                drop(buf);
                 drop(charge);
             }
         }
@@ -741,23 +775,32 @@ fn try_reserve_pipe_pool_slot() -> bool {
 }
 
 fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
+    let arc_owner = Arc::allocator(&pipe).owner_key();
     let Some(p) = Arc::get_mut(&mut pipe) else {
         drop(pipe);
         return;
     };
-    let owner_key = p.buffer_charge.as_ref().map_or(0, HeapCharge::owner_key);
-    if owner_key == 0
-        || mm::heap_admission::current_owner_key() != owner_key
-        || p.capacity != DEFAULT_PIPE_CAPACITY
-    {
+    let target_cap = runtime_default_pipe_capacity();
+    if p.capacity.load(Ordering::Acquire) != target_cap {
         drop(pipe);
         return;
     }
     {
         let mut inner = p.inner.lock();
-        if inner.capacity != DEFAULT_PIPE_CAPACITY
-            || inner.buffer.len() != DEFAULT_PIPE_CAPACITY
-            || inner.buffer.capacity() != DEFAULT_PIPE_CAPACITY
+        let owner_key = inner
+            .buffer_charge
+            .as_ref()
+            .map_or(0, HeapCharge::owner_key);
+        // Require the `PipeArc` allocator charge and buffer charge to belong to
+        // the SAME `HeapOwner` (if another process resized this pipe via
+        // `F_SETPIPE_SZ`, drop the `PipeArc` now so the original owner's
+        // `arc_charge` is released immediately instead of being pinned).
+        if owner_key == 0
+            || arc_owner != owner_key
+            || mm::heap_admission::current_owner_key() != owner_key
+            || inner.capacity != target_cap
+            || inner.buffer.len() != target_cap
+            || inner.buffer.capacity() != target_cap
         {
             drop(inner);
             drop(pipe);
@@ -797,13 +840,14 @@ fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
 }
 
 fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
+    let target_cap = runtime_default_pipe_capacity();
     let owner_key = storage.buffer_charge.owner_key();
     if owner_key == 0 || mm::heap_admission::current_owner_key() != owner_key {
         return;
     }
-    if storage.inner.capacity != DEFAULT_PIPE_CAPACITY
-        || storage.inner.buffer.len() != DEFAULT_PIPE_CAPACITY
-        || storage.inner.buffer.capacity() != DEFAULT_PIPE_CAPACITY
+    if storage.inner.capacity != target_cap
+        || storage.inner.buffer.len() != target_cap
+        || storage.inner.buffer.capacity() != target_cap
     {
         return;
     }
@@ -838,16 +882,18 @@ fn try_push_recycled_pipe_storage(mut storage: PreparedPipeStorage) {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        if let Some(charge) = self.buffer_charge.take() {
-            let owner_key = charge.owner_key();
-            if owner_key != 0
-                && mm::heap_admission::current_owner_key() == owner_key
-                && PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire) < PIPE_STORAGE_POOL_GLOBAL_CAP
-            {
-                let mut inner = self.inner.lock();
-                if inner.capacity == DEFAULT_PIPE_CAPACITY
-                    && inner.buffer.len() == DEFAULT_PIPE_CAPACITY
-                    && inner.buffer.capacity() == DEFAULT_PIPE_CAPACITY
+        let target_cap = runtime_default_pipe_capacity();
+        let (buf_and_charge, recycled) = {
+            let mut inner = self.inner.lock();
+            if let Some(charge) = inner.buffer_charge.take() {
+                let owner_key = charge.owner_key();
+                if owner_key != 0
+                    && mm::heap_admission::current_owner_key() == owner_key
+                    && PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire)
+                        < PIPE_STORAGE_POOL_GLOBAL_CAP
+                    && inner.capacity == target_cap
+                    && inner.buffer.len() == target_cap
+                    && inner.buffer.capacity() == target_cap
                 {
                     let buffer = core::mem::take(&mut inner.buffer);
                     let ever_written = inner.ever_written;
@@ -856,27 +902,34 @@ impl Drop for Pipe {
                     inner.len = 0;
                     inner.read_inflight = false;
                     inner.ever_written = false;
-                    drop(inner);
-                    try_push_recycled_pipe_storage(PreparedPipeStorage {
-                        inner: PipeInner {
-                            buffer,
-                            capacity: DEFAULT_PIPE_CAPACITY,
-                            read_pos: 0,
-                            len: 0,
-                            read_inflight: false,
-                            ever_written,
-                        },
-                        buffer_charge: charge,
-                    });
-                    return;
+                    (
+                        None,
+                        Some(PreparedPipeStorage {
+                            inner: PipeInner {
+                                buffer,
+                                capacity: target_cap,
+                                read_pos: 0,
+                                len: 0,
+                                read_inflight: false,
+                                ever_written,
+                                buffer_charge: None,
+                            },
+                            buffer_charge: charge,
+                        }),
+                    )
+                } else {
+                    let buf = core::mem::take(&mut inner.buffer);
+                    (Some((buf, charge)), None)
                 }
+            } else {
+                (None, None)
             }
-            // Non-recycled path: free buffer BEFORE dropping `charge`.
-            {
-                let mut inner = self.inner.lock();
-                let buf = core::mem::take(&mut inner.buffer);
-                drop(buf);
-            }
+        };
+        if let Some(storage) = recycled {
+            try_push_recycled_pipe_storage(storage);
+        } else if let Some((buf, charge)) = buf_and_charge {
+            // Non-recycled path: free buffer strictly BEFORE dropping `charge`.
+            drop(buf);
             drop(charge);
         }
     }
@@ -884,13 +937,14 @@ impl Drop for Pipe {
 
 impl Pipe {
     /// 创建新管道
-    fn new(id: PipeId, storage: PreparedPipeStorage, arc_allocator: PipeArcAllocator) -> Self {
+    fn new(id: PipeId, mut storage: PreparedPipeStorage, arc_allocator: PipeArcAllocator) -> Self {
         let capacity = storage.inner.capacity;
+        storage.inner.buffer_charge = Some(storage.buffer_charge);
         Pipe {
             id,
             inner: Mutex::new(storage.inner),
             readable_len: AtomicUsize::new(0),
-            capacity,
+            capacity: AtomicUsize::new(capacity),
             last_writer_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
             last_reader_cpu: core::sync::atomic::AtomicU8::new(u8::MAX),
             read_spin_skip: core::sync::atomic::AtomicU8::new(0),
@@ -901,9 +955,97 @@ impl Pipe {
             writers: AtomicUsize::new(1),
             read_wait: WaitQueue::new(HeapClass::Pipe),
             write_wait: WaitQueue::new(HeapClass::Pipe),
-            buffer_charge: Some(storage.buffer_charge),
             arc_allocator,
         }
+    }
+
+    /// Current pipe ring buffer capacity in bytes (`fcntl(F_GETPIPE_SZ)`).
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Acquire)
+    }
+
+    /// Resize the pipe ring buffer (`fcntl(F_SETPIPE_SZ)`), rounding up to a
+    /// power-of-two page multiple in `[PIPE_BUF, MAX_PIPE_CAPACITY]`.
+    pub fn set_capacity(&self, requested: usize) -> Result<usize, PipeError> {
+        let rounded = requested
+            .max(PIPE_BUF)
+            .checked_next_power_of_two()
+            .ok_or(PipeError::InvalidCapacity)?;
+        if rounded > MAX_PIPE_CAPACITY {
+            return Err(PipeError::InvalidCapacity);
+        }
+        {
+            let inner = self.inner.lock();
+            if inner.read_inflight || rounded < inner.len {
+                return Err(PipeError::Busy);
+            }
+            if rounded == inner.capacity {
+                return Ok(rounded);
+            }
+        }
+
+        // Reserve and allocate the replacement ring buffer strictly outside `inner`.
+        let est_bytes = vec_charge_bytes::<u8>(rounded).map_err(|_| PipeError::NoMemory)?;
+        let mut reservation =
+            try_reserve_heap(HeapClass::Pipe, est_bytes).map_err(|_| PipeError::NoMemory)?;
+        let mut new_buf = Vec::new();
+        new_buf
+            .try_reserve_exact(rounded)
+            .map_err(|_| PipeError::NoMemory)?;
+        new_buf.resize(rounded, 0);
+        let actual_bytes =
+            vec_charge_bytes::<u8>(new_buf.capacity()).map_err(|_| PipeError::NoMemory)?;
+        if actual_bytes != est_bytes {
+            reservation
+                .resize(actual_bytes)
+                .map_err(|_| PipeError::NoMemory)?;
+        }
+        let new_charge = reservation.commit().map_err(|_| PipeError::NoMemory)?;
+
+        let (old_buf, old_charge, grew) = {
+            let mut inner = self.inner.lock();
+            if inner.read_inflight || rounded < inner.len {
+                drop(inner);
+                drop(new_buf);
+                drop(new_charge);
+                return Err(PipeError::Busy);
+            }
+            let old_cap = inner.capacity;
+            if rounded == old_cap {
+                drop(inner);
+                drop(new_buf);
+                drop(new_charge);
+                return Ok(rounded);
+            }
+            // Linearize currently buffered unread bytes into `new_buf[0..len]`.
+            let len = inner.len;
+            if len > 0 {
+                let first = core::cmp::min(len, old_cap - inner.read_pos);
+                new_buf[..first]
+                    .copy_from_slice(&inner.buffer[inner.read_pos..inner.read_pos + first]);
+                if len > first {
+                    new_buf[first..len].copy_from_slice(&inner.buffer[..len - first]);
+                }
+            }
+            let old_buf = core::mem::replace(&mut inner.buffer, new_buf);
+            let old_charge = inner.buffer_charge.replace(new_charge);
+            inner.capacity = rounded;
+            inner.read_pos = 0;
+            if len > 0 {
+                inner.ever_written = true;
+            }
+            self.capacity.store(rounded, Ordering::Release);
+            (old_buf, old_charge, rounded > old_cap)
+        };
+        // Free old buffer strictly BEFORE releasing its admission charge.
+        drop(old_buf);
+        drop(old_charge);
+        if grew {
+            self.write_wait.wake_all();
+            kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Pipe(self.id));
+        }
+        Ok(rounded)
     }
 
     #[inline]
@@ -1017,7 +1159,7 @@ impl Pipe {
         let spin_start = kernel_core::time::read_tsc();
         for iter in 0..PIPE_SPIN_MAX_ITERS {
             let used = self.readable_len.load(Ordering::Acquire);
-            if self.capacity.saturating_sub(used) >= needed_space
+            if self.capacity.load(Ordering::Acquire).saturating_sub(used) >= needed_space
                 || self.readers.load(Ordering::Acquire) == 0
                 || self.write_wait.is_closed()
             {
@@ -1569,6 +1711,7 @@ impl Pipe {
     #[inline]
     pub fn available_write_space(&self) -> usize {
         self.capacity
+            .load(Ordering::Acquire)
             .saturating_sub(self.readable_len.load(Ordering::Acquire))
     }
 
@@ -2255,7 +2398,7 @@ impl kernel_core::poll::PollProbeOps for Pipe {
         let used = self.readable_len.load(Ordering::Acquire);
         let readers = self.readers.load(Ordering::Acquire);
         kernel_core::poll::PollStatus {
-            writable: used < self.capacity,
+            writable: used < self.capacity.load(Ordering::Acquire),
             err: readers == 0,
             readable: false,
             hup: false,
@@ -2798,6 +2941,16 @@ impl FileOps for PipeHandle {
         Some(self.pipe.available_read_bytes())
     }
 
+    fn pipe_size(&self) -> Result<usize, SyscallError> {
+        Ok(self.pipe.capacity())
+    }
+
+    fn set_pipe_size(&self, new_size: usize) -> Result<usize, SyscallError> {
+        self.pipe
+            .set_capacity(new_size)
+            .map_err(crate::pipe_error_to_syscall)
+    }
+
     fn pipe_read_opt_nonblock(
         &self,
         dst: &mut [u8],
@@ -3040,7 +3193,7 @@ impl FileOps for PipeHandle {
             if readers == 0 {
                 revents |= POLLERR;
             }
-            if used < self.pipe.capacity {
+            if used < self.pipe.capacity.load(Ordering::Acquire) {
                 revents |= events & (POLLOUT | POLLWRNORM);
             }
             Some(revents)
@@ -3142,7 +3295,7 @@ static NEXT_PIPE_ID: AtomicUsize = AtomicUsize::new(1);
 ///
 /// 返回 (读端句柄, 写端句柄)
 pub fn create_pipe(flags: PipeFlags) -> Result<(PipeHandle, PipeHandle), PipeError> {
-    create_pipe_with_capacity(DEFAULT_PIPE_CAPACITY, flags)
+    create_pipe_with_capacity(runtime_default_pipe_capacity(), flags)
 }
 
 /// 创建指定容量的管道
@@ -3156,23 +3309,34 @@ pub fn create_pipe_with_capacity(
         return Err(PipeError::InvalidCapacity);
     }
 
-    // Fast path: pop a scrubbed, pre-charged PipeArc or 4 KiB buffer owned by
+    // Fast path: pop a scrubbed, pre-charged PipeArc or buffer owned by
     // the same HeapOwner before falling back to heap admission + allocation.
-    let recycled_storage = if capacity == DEFAULT_PIPE_CAPACITY {
+    let recycled_storage = if capacity == runtime_default_pipe_capacity() {
         match try_pop_recycled_pipe_entry(mm::heap_admission::current_owner_key()) {
             Some(RecycledPipeEntry::Arc(mut pipe)) => {
-                let id = NEXT_PIPE_ID
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
-                    .map_err(|_| PipeError::PipeIdExhausted)? as PipeId;
-                if let Some(p) = Arc::get_mut(&mut pipe) {
-                    p.id = id;
-                    let read_handle = PipeHandle::new_read(pipe.clone(), flags);
-                    let write_handle = PipeHandle::new_write(pipe, flags);
-                    return Ok((read_handle, write_handle));
+                if pipe.capacity.load(Ordering::Acquire) == capacity {
+                    let id = NEXT_PIPE_ID
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+                        .map_err(|_| PipeError::PipeIdExhausted)?
+                        as PipeId;
+                    if let Some(p) = Arc::get_mut(&mut pipe) {
+                        p.id = id;
+                        let read_handle = PipeHandle::new_read(pipe.clone(), flags);
+                        let write_handle = PipeHandle::new_write(pipe, flags);
+                        return Ok((read_handle, write_handle));
+                    }
                 }
+                RecycledPipeEntry::Arc(pipe).drop_without_repush();
                 None
             }
-            Some(RecycledPipeEntry::Storage(storage)) => Some(storage),
+            Some(RecycledPipeEntry::Storage(storage)) => {
+                if storage.inner.capacity == capacity && storage.inner.buffer.len() == capacity {
+                    Some(storage)
+                } else {
+                    RecycledPipeEntry::Storage(storage).drop_without_repush();
+                    None
+                }
+            }
             None => None,
         }
     } else {
@@ -3585,6 +3749,56 @@ mod tests {
                 Some(Err(SyscallError::ESPIPE))
             );
         }
+        drop(read_end);
+        drop(write_end);
+        let _ = drain_all_recycled_pipe_storage();
+    }
+
+    #[test]
+    fn pipe_resize_f_setpipe_sz_linearizes_wrapped_ring_and_enforces_ebusy() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let (read_end, write_end) = create_pipe(PipeFlags::default()).expect("create pipe");
+        let init_cap = read_end.pipe_size().expect("F_GETPIPE_SZ");
+        assert_eq!(init_cap, runtime_default_pipe_capacity());
+
+        // Advance read/write heads past the middle, then wrap data around the ring end.
+        let fill = [0xAAu8; 4096];
+        assert_eq!(write_end.write(&fill).expect("w1"), 4096);
+        assert_eq!(write_end.write(&fill).expect("w2"), 4096);
+        let mut scratch = [0u8; 4096];
+        assert_eq!(read_end.read(&mut scratch).expect("r1"), 4096);
+        assert_eq!(read_end.read(&mut scratch).expect("r2"), 4096);
+
+        // Now head is at 8192; write a distinctive 5000-byte pattern that wraps
+        // when capacity is 16384 or shrinks below initial capacity.
+        let mut pattern = [0u8; 5000];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        assert_eq!(write_end.write(&pattern).expect("w_pat1"), 5000);
+        // Write another 4000 bytes so total unread = 9000 bytes and wraps around 16 KiB.
+        assert_eq!(write_end.write(&pattern[..4000]).expect("w_pat2"), 4000);
+
+        // Shrinking below 9000 unread bytes (e.g. 4096 -> rounds to 4096) MUST fail with EBUSY.
+        assert_eq!(write_end.set_pipe_size(4096), Err(SyscallError::EBUSY));
+        // Growing to 32768 (or non-power-of-two 20000 -> rounds up to 32768) linearizes wrapped bytes.
+        let new_cap = write_end.set_pipe_size(20_000).expect("grow pipe");
+        assert_eq!(new_cap, 32_768);
+        assert_eq!(read_end.pipe_size(), Ok(32_768));
+
+        // Verify exact byte order preserved across resize.
+        let mut out1 = [0u8; 5000];
+        let mut out2 = [0u8; 4000];
+        assert_eq!(read_end.read(&mut out1).expect("r_pat1"), 5000);
+        assert_eq!(read_end.read(&mut out2).expect("r_pat2"), 4000);
+        assert_eq!(out1, pattern);
+        assert_eq!(out2, pattern[..4000]);
+
+        // Shrinking an empty pipe down to PIPE_BUF (4096) succeeds.
+        assert_eq!(read_end.set_pipe_size(1), Ok(PIPE_BUF));
+        assert_eq!(write_end.pipe_size(), Ok(PIPE_BUF));
+
         drop(read_end);
         drop(write_end);
         let _ = drain_all_recycled_pipe_storage();

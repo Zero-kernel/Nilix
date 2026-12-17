@@ -17,8 +17,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
-/// Maximum concurrent active hrtimers per CPU (zero-alloc fixed slab + min-heap).
-pub const HRTIMERS_PER_CPU: usize = 64;
+/// Maximum concurrent active hrtimers per CPU (zero-alloc fixed slab + min-heap in `.bss`).
+pub const HRTIMERS_PER_CPU: usize = 256;
 
 /// Default timer slack (50 microseconds) for range coalescing on user sleeps.
 pub const DEFAULT_TIMER_SLACK_NS: u64 = 50_000;
@@ -168,14 +168,29 @@ pub struct HrTimerStats {
     pub remote_kicks: u64,
 }
 
-const HEAP_POS_NONE: u16 = u16::MAX;
+/// All-zero `.bss` encoding for heap position: `0` = not in heap, `pos + 1` = index `pos`.
+const HEAP_POS_NONE: u16 = 0;
+
+/// All-zero `.bss` encoding for optional nanosecond deadlines:
+/// `u64::MAX` ("empty / none") maps to bit pattern `0`, and every concrete
+/// deadline `ns in 0..u64::MAX` maps losslessly to `ns + 1`.
+#[inline]
+const fn encode_expiry_raw(ns: u64) -> u64 {
+    ns.wrapping_add(1)
+}
+
+#[inline]
+const fn decode_expiry_raw(raw: u64) -> u64 {
+    raw.wrapping_sub(1)
+}
 
 #[derive(Clone, Copy)]
 struct HrTimerSlot {
     active: bool,
     in_heap: bool,
     generation: u32,
-    heap_pos: u16,
+    /// `0` = not in heap, `pos + 1` = heap index `pos` (all-zero `.bss` default).
+    heap_pos_plus1: u16,
     soft_expires_ns: u64,
     hard_expires_ns: u64,
     slack_ns: u64,
@@ -189,13 +204,33 @@ impl HrTimerSlot {
             active: false,
             in_heap: false,
             generation: 0,
-            heap_pos: HEAP_POS_NONE,
+            heap_pos_plus1: HEAP_POS_NONE,
             soft_expires_ns: 0,
             hard_expires_ns: 0,
             slack_ns: 0,
             callback: None,
             arg: 0,
         }
+    }
+
+    #[inline]
+    const fn heap_pos(&self) -> Option<usize> {
+        if self.heap_pos_plus1 == HEAP_POS_NONE {
+            None
+        } else {
+            Some((self.heap_pos_plus1 - 1) as usize)
+        }
+    }
+
+    #[inline]
+    fn set_heap_pos(&mut self, pos: usize) {
+        debug_assert!(pos < HRTIMERS_PER_CPU);
+        self.heap_pos_plus1 = (pos + 1) as u16;
+    }
+
+    #[inline]
+    fn clear_heap_pos(&mut self) {
+        self.heap_pos_plus1 = HEAP_POS_NONE;
     }
 }
 
@@ -209,8 +244,9 @@ struct HrTimerQueue {
     /// Set by `hrtimer_try_to_cancel` if a cancel arrived while `running_id` was executing.
     running_cancel_requested: bool,
     /// N-25: Earliest hard-expiry deadline for reschedule wakeup timers that
-    /// overflowed `HRTIMERS_PER_CPU` slots (`u64::MAX` when none pending).
-    overflow_earliest_ns: u64,
+    /// overflowed `HRTIMERS_PER_CPU` slots, encoded via `encode_expiry_raw`
+    /// (`0` = `u64::MAX` / none pending, keeping `HRTIMER_BASES` in `.bss`).
+    overflow_earliest_raw: u64,
     started: u64,
     expired: u64,
     cancelled: u64,
@@ -228,7 +264,7 @@ impl HrTimerQueue {
             heap_len: 0,
             running_id: 0,
             running_cancel_requested: false,
-            overflow_earliest_ns: u64::MAX,
+            overflow_earliest_raw: encode_expiry_raw(u64::MAX),
             started: 0,
             expired: 0,
             cancelled: 0,
@@ -237,6 +273,16 @@ impl HrTimerQueue {
             reprogram_calls: 0,
             remote_kicks: 0,
         }
+    }
+
+    #[inline]
+    fn overflow_earliest_ns(&self) -> u64 {
+        decode_expiry_raw(self.overflow_earliest_raw)
+    }
+
+    #[inline]
+    fn set_overflow_earliest_ns(&mut self, ns: u64) {
+        self.overflow_earliest_raw = encode_expiry_raw(ns);
     }
 
     #[inline]
@@ -251,8 +297,8 @@ impl HrTimerQueue {
         self.heap.swap(i, j);
         let si = self.heap[i] as usize;
         let sj = self.heap[j] as usize;
-        self.slots[si].heap_pos = i as u16;
-        self.slots[sj].heap_pos = j as u16;
+        self.slots[si].set_heap_pos(i);
+        self.slots[sj].set_heap_pos(j);
     }
 
     fn sift_up(&mut self, mut pos: usize) {
@@ -295,7 +341,7 @@ impl HrTimerQueue {
         debug_assert!(self.heap_len < HRTIMERS_PER_CPU);
         let pos = self.heap_len;
         self.heap[pos] = slot_idx as u16;
-        self.slots[slot_idx].heap_pos = pos as u16;
+        self.slots[slot_idx].set_heap_pos(pos);
         self.slots[slot_idx].in_heap = true;
         self.heap_len += 1;
         self.sift_up(pos);
@@ -305,15 +351,16 @@ impl HrTimerQueue {
         debug_assert!(pos < self.heap_len);
         let removed_slot = self.heap[pos] as usize;
         self.slots[removed_slot].in_heap = false;
-        self.slots[removed_slot].heap_pos = HEAP_POS_NONE;
+        self.slots[removed_slot].clear_heap_pos();
         self.heap_len -= 1;
         if pos < self.heap_len {
             let moved_slot = self.heap[self.heap_len] as usize;
             self.heap[pos] = moved_slot as u16;
-            self.slots[moved_slot].heap_pos = pos as u16;
+            self.slots[moved_slot].set_heap_pos(pos);
             self.sift_up(pos);
-            let new_pos = self.slots[moved_slot].heap_pos as usize;
-            self.sift_down(new_pos);
+            if let Some(new_pos) = self.slots[moved_slot].heap_pos() {
+                self.sift_down(new_pos);
+            }
         }
         removed_slot
     }
@@ -334,7 +381,7 @@ impl HrTimerQueue {
     /// coalescing: when the interrupt fires at `min(hard_expires_ns)`, every
     /// timer whose `soft_expires_ns <= now_ns` expires in the same IRQ.
     fn compute_next_hard_expiry_ns(&self) -> u64 {
-        let mut earliest = self.overflow_earliest_ns;
+        let mut earliest = self.overflow_earliest_ns();
         for &slot_u16 in &self.heap[..self.heap_len] {
             let h = self.slots[slot_u16 as usize].hard_expires_ns;
             if h < earliest {
@@ -364,11 +411,12 @@ impl HrTimerQueue {
     }
 }
 
-/// Cache-line-aligned per-CPU hrtimer base.
+/// Cache-line-aligned per-CPU hrtimer base (all-zero `.bss` initial state).
 #[repr(align(64))]
 struct HrTimerCpuBase {
-    /// Lock-free mirror of the earliest hard deadline on this CPU (`u64::MAX` if empty).
-    next_expiry_ns: AtomicU64,
+    /// Lock-free mirror of the earliest hard deadline on this CPU, encoded via
+    /// `encode_expiry_raw` (`0` = `u64::MAX` / empty).
+    next_expiry_raw: AtomicU64,
     /// IRQ-masked spinlock protecting the per-CPU slab and min-heap.
     queue: Mutex<HrTimerQueue>,
 }
@@ -376,9 +424,19 @@ struct HrTimerCpuBase {
 impl HrTimerCpuBase {
     const fn new() -> Self {
         Self {
-            next_expiry_ns: AtomicU64::new(u64::MAX),
+            next_expiry_raw: AtomicU64::new(encode_expiry_raw(u64::MAX)),
             queue: Mutex::new(HrTimerQueue::new()),
         }
+    }
+
+    #[inline]
+    fn load_next_expiry_ns(&self, order: Ordering) -> u64 {
+        decode_expiry_raw(self.next_expiry_raw.load(order))
+    }
+
+    #[inline]
+    fn store_next_expiry_ns(&self, ns: u64, order: Ordering) {
+        self.next_expiry_raw.store(encode_expiry_raw(ns), order);
     }
 }
 
@@ -437,7 +495,7 @@ pub fn next_expiry_ns(cpu: usize) -> u64 {
     if cpu >= cpu_local::MAX_CPUS {
         return u64::MAX;
     }
-    HRTIMER_BASES[cpu].next_expiry_ns.load(Ordering::Acquire)
+    HRTIMER_BASES[cpu].load_next_expiry_ns(Ordering::Acquire)
 }
 
 /// Start a nanosecond hrtimer on `target_cpu` with soft monotonic deadline
@@ -457,7 +515,9 @@ pub fn hrtimer_start_on_cpu(
     if target_cpu >= cpu_local::MAX_CPUS {
         return Err(HrTimerError::InvalidCpu);
     }
-    let hard_expires_ns = soft_expires_ns.saturating_add(slack_ns);
+    // Clamp below `u64::MAX` so armed deadlines never collide with the
+    // all-zero `encode_expiry_raw(u64::MAX) == 0` empty sentinel.
+    let hard_expires_ns = soft_expires_ns.saturating_add(slack_ns).min(u64::MAX - 1);
 
     let (id, reprogram_delta_ns, kick_remote) = with_irq_disabled(|| {
         let base = &HRTIMER_BASES[target_cpu];
@@ -465,13 +525,13 @@ pub fn hrtimer_start_on_cpu(
         let Some(slot_idx) = q.alloc_slot() else {
             return Err(HrTimerError::NoSpace);
         };
-        let prev_next = base.next_expiry_ns.load(Ordering::Relaxed);
+        let prev_next = base.load_next_expiry_ns(Ordering::Relaxed);
         let gen = HrTimerQueue::next_generation(q.slots[slot_idx].generation);
         let slot = &mut q.slots[slot_idx];
         slot.active = true;
         slot.in_heap = false;
         slot.generation = gen;
-        slot.heap_pos = HEAP_POS_NONE;
+        slot.clear_heap_pos();
         slot.soft_expires_ns = soft_expires_ns;
         slot.hard_expires_ns = hard_expires_ns;
         slot.slack_ns = slack_ns;
@@ -481,7 +541,7 @@ pub fn hrtimer_start_on_cpu(
         q.heap_push(slot_idx);
         q.started = q.started.saturating_add(1);
         let new_next = q.compute_next_hard_expiry_ns();
-        base.next_expiry_ns.store(new_next, Ordering::Release);
+        base.store_next_expiry_ns(new_next, Ordering::Release);
 
         let moved_earlier = new_next < prev_next;
         let local_cpu = current_cpu_index();
@@ -563,19 +623,22 @@ pub fn hrtimer_try_to_cancel(id: HrTimerId) -> HrTimerCancelResult {
         if !slot.active || slot.generation != gen {
             return HrTimerCancelResult::NotActive;
         }
-        let pos = slot.heap_pos as usize;
-        if slot.in_heap && pos < q.heap_len {
-            let _ = q.heap_remove_at(pos);
+        if slot.in_heap {
+            if let Some(pos) = slot.heap_pos() {
+                if pos < q.heap_len {
+                    let _ = q.heap_remove_at(pos);
+                }
+            }
         }
         let slot_mut = &mut q.slots[slot_idx];
         slot_mut.active = false;
         slot_mut.in_heap = false;
-        slot_mut.heap_pos = HEAP_POS_NONE;
+        slot_mut.clear_heap_pos();
         slot_mut.callback = None;
         slot_mut.arg = 0;
         q.cancelled = q.cancelled.saturating_add(1);
         let new_next = q.compute_next_hard_expiry_ns();
-        base.next_expiry_ns.store(new_next, Ordering::Release);
+        base.store_next_expiry_ns(new_next, Ordering::Release);
         HrTimerCancelResult::Cancelled
     })
 }
@@ -605,7 +668,7 @@ pub fn reprogram_local_cpu(cpu: usize, now_mono_ns: u64) -> bool {
     if cpu >= cpu_local::MAX_CPUS {
         return false;
     }
-    let next = HRTIMER_BASES[cpu].next_expiry_ns.load(Ordering::Acquire);
+    let next = HRTIMER_BASES[cpu].load_next_expiry_ns(Ordering::Acquire);
     if next == u64::MAX {
         return false;
     }
@@ -653,7 +716,7 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
 
     // Fast path: lock-free empty check (`u64::MAX`) avoids taking the per-CPU
     // mutex on the common idle 1000 Hz tick when no hrtimers are armed.
-    if base.next_expiry_ns.load(Ordering::Acquire) == u64::MAX {
+    if base.load_next_expiry_ns(Ordering::Acquire) == u64::MAX {
         return None;
     }
 
@@ -666,17 +729,20 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
         let popped = with_irq_disabled(|| {
             let mut q = base.queue.lock();
             let Some(min_slot) = q.peek_min_slot() else {
-                base.next_expiry_ns.store(u64::MAX, Ordering::Release);
+                // Preserve any pending N-25 coalesced overflow deadline when the
+                // regular timer heap is empty so hardware stays programmed.
+                let next_hard = q.compute_next_hard_expiry_ns();
+                base.store_next_expiry_ns(next_hard, Ordering::Release);
                 return None;
             };
             if q.slots[min_slot].soft_expires_ns > now_mono_ns {
                 let next_hard = q.compute_next_hard_expiry_ns();
-                base.next_expiry_ns.store(next_hard, Ordering::Release);
+                base.store_next_expiry_ns(next_hard, Ordering::Release);
                 return None;
             }
             let _ = q.heap_remove_at(0);
             let next_after_pop = q.compute_next_hard_expiry_ns();
-            base.next_expiry_ns.store(next_after_pop, Ordering::Release);
+            base.store_next_expiry_ns(next_after_pop, Ordering::Release);
             let slot = &q.slots[min_slot];
             let gen = slot.generation;
             let cb = slot.callback;
@@ -714,11 +780,13 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
                     let slot = &mut q.slots[slot_idx];
                     if slot.active && slot.generation == gen {
                         slot.soft_expires_ns = next_soft_expires_ns;
-                        slot.hard_expires_ns = next_soft_expires_ns.saturating_add(slack_ns);
+                        slot.hard_expires_ns = next_soft_expires_ns
+                            .saturating_add(slack_ns)
+                            .min(u64::MAX - 1);
                         q.heap_push(slot_idx);
                         q.restarted = q.restarted.saturating_add(1);
                         let next_hard = q.compute_next_hard_expiry_ns();
-                        base.next_expiry_ns.store(next_hard, Ordering::Release);
+                        base.store_next_expiry_ns(next_hard, Ordering::Release);
                         return;
                     }
                 }
@@ -728,22 +796,22 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
             if slot.active && slot.generation == gen {
                 slot.active = false;
                 slot.in_heap = false;
-                slot.heap_pos = HEAP_POS_NONE;
+                slot.clear_heap_pos();
                 slot.callback = None;
                 slot.arg = 0;
             }
             let next_hard = q.compute_next_hard_expiry_ns();
-            base.next_expiry_ns.store(next_hard, Ordering::Release);
+            base.store_next_expiry_ns(next_hard, Ordering::Release);
         });
     }
 
     // N-25: Fire coalesced overflow reschedule wakeup if its deadline elapsed.
     let overflow_fired = with_irq_disabled(|| {
         let mut q = base.queue.lock();
-        if q.overflow_earliest_ns <= now_mono_ns {
-            q.overflow_earliest_ns = u64::MAX;
+        if q.overflow_earliest_ns() <= now_mono_ns {
+            q.set_overflow_earliest_ns(u64::MAX);
             let next_hard = q.compute_next_hard_expiry_ns();
-            base.next_expiry_ns.store(next_hard, Ordering::Release);
+            base.store_next_expiry_ns(next_hard, Ordering::Release);
             true
         } else {
             false
@@ -760,7 +828,7 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
         });
     }
 
-    let next_hard = base.next_expiry_ns.load(Ordering::Acquire);
+    let next_hard = base.load_next_expiry_ns(Ordering::Acquire);
     if next_hard == u64::MAX {
         None
     } else {
@@ -790,16 +858,16 @@ pub fn hrtimer_arm_wakeup_on_cpu(
             if target_cpu >= cpu_local::MAX_CPUS {
                 return Err(HrTimerError::InvalidCpu);
             }
-            let hard_expires_ns = soft_expires_ns.saturating_add(slack_ns);
-            let (reprogram_delta_ns, kick_remote) = with_irq_disabled(|| {
+            let hard_expires_ns = soft_expires_ns.saturating_add(slack_ns).min(u64::MAX - 1);
+            let kick_remote = with_irq_disabled(|| {
                 let base = &HRTIMER_BASES[target_cpu];
                 let mut q = base.queue.lock();
-                let prev_next = base.next_expiry_ns.load(Ordering::Relaxed);
-                if hard_expires_ns < q.overflow_earliest_ns {
-                    q.overflow_earliest_ns = hard_expires_ns;
+                let prev_next = base.load_next_expiry_ns(Ordering::Relaxed);
+                if hard_expires_ns < q.overflow_earliest_ns() {
+                    q.set_overflow_earliest_ns(hard_expires_ns);
                 }
                 let new_next = q.compute_next_hard_expiry_ns();
-                base.next_expiry_ns.store(new_next, Ordering::Release);
+                base.store_next_expiry_ns(new_next, Ordering::Release);
                 let moved_earlier = new_next < prev_next;
                 let local_cpu = current_cpu_index();
                 let mut reprogram_delta = None;
@@ -813,12 +881,19 @@ pub fn hrtimer_arm_wakeup_on_cpu(
                         q.remote_kicks = q.remote_kicks.saturating_add(1);
                     }
                 }
-                (reprogram_delta, need_remote_kick)
+                drop(q);
+                // Program local CPU's LAPIC TSC-deadline while local IRQs are
+                // still disabled so a racing local timer IRQ cannot observe a
+                // stale deadline or migrate this thread to another CPU.
+                if let Some(delta_ns) = reprogram_delta {
+                    if let Some(hooks) = ARCH_HOOKS.get() {
+                        let _ = (hooks.program_oneshot_ns)(target_cpu, delta_ns);
+                    }
+                }
+                need_remote_kick
             });
-            if let Some(hooks) = ARCH_HOOKS.get() {
-                if let Some(delta_ns) = reprogram_delta_ns {
-                    let _ = (hooks.program_oneshot_ns)(target_cpu, delta_ns);
-                } else if kick_remote {
+            if kick_remote {
+                if let Some(hooks) = ARCH_HOOKS.get() {
                     (hooks.kick_remote_cpu)(target_cpu);
                 }
             }
@@ -933,7 +1008,7 @@ pub fn cpu_stats(cpu: usize) -> HrTimerStats {
         let q = base.queue.lock();
         HrTimerStats {
             active_timers: q.heap_len,
-            next_expiry_ns: base.next_expiry_ns.load(Ordering::Acquire),
+            next_expiry_ns: base.load_next_expiry_ns(Ordering::Acquire),
             started: q.started,
             expired: q.expired,
             cancelled: q.cancelled,
@@ -961,7 +1036,7 @@ mod tests {
         let base = &HRTIMER_BASES[cpu];
         let mut q = base.queue.lock();
         *q = HrTimerQueue::new();
-        base.next_expiry_ns.store(u64::MAX, Ordering::Release);
+        base.store_next_expiry_ns(u64::MAX, Ordering::Release);
     }
 
     fn record_cb(_id: HrTimerId, _cpu: usize, arg: u64) -> HrTimerRestart {
@@ -1170,9 +1245,52 @@ mod tests {
         assert_eq!(next, Some(10_000_000_000));
         assert_eq!(next_expiry_ns(cpu), 10_000_000_000);
 
+        // Regression test (P0-1): an early IRQ when heap is empty MUST preserve
+        // a pending future overflow deadline rather than clobbering it to u64::MAX.
+        assert_eq!(hrtimer_arm_wakeup_on_cpu(cpu, 800_000, 0, 0), Ok(None));
         for &id in &ids {
             assert!(hrtimer_cancel(id));
         }
+        assert_eq!(next_expiry_ns(cpu), 800_000);
+        assert_eq!(hrtimer_interrupt(cpu, 400_000), Some(800_000));
+        assert_eq!(next_expiry_ns(cpu), 800_000);
+        assert_eq!(hrtimer_interrupt(cpu, 800_000), None);
         assert_eq!(next_expiry_ns(cpu), u64::MAX);
+
+        // Regression test (P2-13): u64::MAX deadline saturates to u64::MAX - 1
+        // so it never collides with the empty sentinel.
+        let far_id = hrtimer_start_on_cpu(cpu, u64::MAX, 100, record_cb, 1, 0).unwrap();
+        assert_eq!(next_expiry_ns(cpu), u64::MAX - 1);
+        assert!(hrtimer_cancel(far_id));
+        assert_eq!(next_expiry_ns(cpu), u64::MAX);
+    }
+
+    #[test]
+    fn hrtimer_zero_bss_encoding_roundtrip_and_256_slots() {
+        assert_eq!(HRTIMERS_PER_CPU, 256);
+        assert_eq!(encode_expiry_raw(u64::MAX), 0);
+        assert_eq!(decode_expiry_raw(0), u64::MAX);
+        assert_eq!(encode_expiry_raw(0), 1);
+        assert_eq!(decode_expiry_raw(1), 0);
+        assert_eq!(
+            decode_expiry_raw(encode_expiry_raw(123_456_789)),
+            123_456_789
+        );
+        assert_eq!(
+            decode_expiry_raw(encode_expiry_raw(u64::MAX - 1)),
+            u64::MAX - 1
+        );
+
+        // Verify HrTimerCpuBase::new() uses all-zero field values so the 64-CPU
+        // static table resides in `.bss` rather than inflating ELF `.data`.
+        let empty = HrTimerCpuBase::new();
+        assert_eq!(empty.next_expiry_raw.load(Ordering::Relaxed), 0);
+        let q = empty.queue.lock();
+        assert_eq!(q.overflow_earliest_raw, 0);
+        assert_eq!(q.heap_len, 0);
+        assert_eq!(q.slots[0].heap_pos_plus1, 0);
+        assert!(!q.slots[0].active);
+        assert!(!q.slots[0].in_heap);
+        assert!(q.slots[0].callback.is_none());
     }
 }

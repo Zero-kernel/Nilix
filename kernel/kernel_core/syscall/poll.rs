@@ -1294,12 +1294,65 @@ pub(super) fn sys_ppoll(
     }
 }
 
-/// Number of `u64` words required to hold `MAX_FD` select fd_set bits
-/// (16 words = 1024 bits = Linux `FD_SETSIZE`).
-const SELECT_FD_SET_WORDS: usize = (crate::process::MAX_FD as usize + 63) / 64;
+/// Inline `u64` words for standard `FD_SETSIZE = 1024` `select(2)` calls
+/// (16 words = 128 B on stack; larger `nfds` up to `MAX_FD = 65,536` spill
+/// fallibly to heap-admitted storage under `HeapClass::BlockingIo`).
+const SELECT_INLINE_WORDS: usize = 16;
 
-/// Copy in the three select fd_sets into fixed `[u64; SELECT_FD_SET_WORDS]`
-/// buffers (nb ≤ MAX_FD ⇒ words ≤ SELECT_FD_SET_WORDS), trimming stale bits ≥ nb.
+pub(super) enum SmallFdSet {
+    Inline {
+        buf: [u64; SELECT_INLINE_WORDS],
+        words: usize,
+    },
+    Heap(mm::AdmittedVec<u64>),
+}
+
+impl SmallFdSet {
+    fn try_zeroed(words: usize) -> Result<Self, SyscallError> {
+        if words <= SELECT_INLINE_WORDS {
+            Ok(Self::Inline {
+                buf: [0u64; SELECT_INLINE_WORDS],
+                words,
+            })
+        } else {
+            let mut v = mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
+            v.try_reserve_exact(words)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for _ in 0..words {
+                v.push_reserved(0).map_err(|_| SyscallError::ENOMEM)?;
+            }
+            Ok(Self::Heap(v))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { buf, words } => &buf[..*words],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline { buf, words } => &mut buf[..*words],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+impl core::ops::Deref for SmallFdSet {
+    type Target = [u64];
+
+    #[inline]
+    fn deref(&self) -> &[u64] {
+        self.as_slice()
+    }
+}
+
+/// Copy in the three select fd_sets into stack-inline (`<= 1024` FDs) or
+/// fallibly heap-admitted (`1025..=MAX_FD`) buffers, trimming stale bits ≥ nb.
 /// Preflights each non-NULL set WRITABLE (they are written back). Returns
 /// `(words, rset, wset, eset, has_r, has_w, has_e)`.
 #[allow(clippy::type_complexity)]
@@ -1308,24 +1361,13 @@ pub(super) fn select_copyin_sets(
     writefds: *mut u8,
     exceptfds: *mut u8,
     nb: usize,
-) -> Result<
-    (
-        usize,
-        [u64; SELECT_FD_SET_WORDS],
-        [u64; SELECT_FD_SET_WORDS],
-        [u64; SELECT_FD_SET_WORDS],
-        bool,
-        bool,
-        bool,
-    ),
-    SyscallError,
-> {
+) -> Result<(usize, SmallFdSet, SmallFdSet, SmallFdSet, bool, bool, bool), SyscallError> {
     let words = crate::poll::fd_set_words(nb);
-    let mut rset = [0u64; SELECT_FD_SET_WORDS];
-    let mut wset = [0u64; SELECT_FD_SET_WORDS];
-    let mut eset = [0u64; SELECT_FD_SET_WORDS];
+    let mut rset = SmallFdSet::try_zeroed(if readfds.is_null() { 0 } else { words })?;
+    let mut wset = SmallFdSet::try_zeroed(if writefds.is_null() { 0 } else { words })?;
+    let mut eset = SmallFdSet::try_zeroed(if exceptfds.is_null() { 0 } else { words })?;
     let bytes = words * 8;
-    let mut copy_one = |ptr: *mut u8, dst: &mut [u64]| -> Result<bool, SyscallError> {
+    let mut copy_one = |ptr: *mut u8, dst: &mut SmallFdSet| -> Result<bool, SyscallError> {
         if ptr.is_null() {
             return Ok(false);
         }
@@ -1333,10 +1375,11 @@ pub(super) fn select_copyin_sets(
             return Ok(true);
         }
         validate_user_ptr(ptr as *const u8, bytes)?;
+        let slice = dst.as_mut_slice();
         // lint-repr-c-copy: allow (fd_set u64[words] copy; user→kernel)
-        let db = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, bytes) };
+        let db = unsafe { core::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut u8, bytes) };
         copy_from_user(db, ptr as *const u8)?;
-        crate::poll::fd_set_trim(&mut dst[..words], nb);
+        crate::poll::fd_set_trim(&mut slice[..words], nb);
         Ok(true)
     };
     let has_r = copy_one(readfds, &mut rset)?;
@@ -1358,7 +1401,10 @@ pub(super) fn select_build_entries(
 ) -> Result<SmallPollEntries, SyscallError> {
     let mut active = 0usize;
     for w in 0..words {
-        active += (rset[w] | wset[w] | eset[w]).count_ones() as usize;
+        let rw = rset.get(w).copied().unwrap_or(0);
+        let ww = wset.get(w).copied().unwrap_or(0);
+        let ew = eset.get(w).copied().unwrap_or(0);
+        active += (rw | ww | ew).count_ones() as usize;
     }
     let active = core::cmp::min(active, nb);
     if active <= SMALL_POLL_INLINE {
@@ -1370,9 +1416,9 @@ pub(super) fn select_build_entries(
         });
         let mut len = 0usize;
         for w in 0..words {
-            let rw = rset[w];
-            let ww = wset[w];
-            let ew = eset[w];
+            let rw = rset.get(w).copied().unwrap_or(0);
+            let ww = wset.get(w).copied().unwrap_or(0);
+            let ew = eset.get(w).copied().unwrap_or(0);
             let mut combined = rw | ww | ew;
             while combined != 0 {
                 let bit = combined.trailing_zeros() as usize;
@@ -1406,9 +1452,9 @@ pub(super) fn select_build_entries(
 
     let mut entries = try_admitted_vec(mm::HeapClass::BlockingIo, active)?;
     for w in 0..words {
-        let rw = rset[w];
-        let ww = wset[w];
-        let ew = eset[w];
+        let rw = rset.get(w).copied().unwrap_or(0);
+        let ww = wset.get(w).copied().unwrap_or(0);
+        let ew = eset.get(w).copied().unwrap_or(0);
         let mut combined = rw | ww | ew;
         while combined != 0 {
             let bit = combined.trailing_zeros() as usize;
@@ -1459,23 +1505,23 @@ pub(super) fn select_writeback_sets(
     writefds: *mut u8,
     exceptfds: *mut u8,
 ) -> Result<usize, SyscallError> {
-    let mut orset = [0u64; SELECT_FD_SET_WORDS];
-    let mut owset = [0u64; SELECT_FD_SET_WORDS];
-    let mut oeset = [0u64; SELECT_FD_SET_WORDS];
+    let mut orset = SmallFdSet::try_zeroed(if has_r { words } else { 0 })?;
+    let mut owset = SmallFdSet::try_zeroed(if has_w { words } else { 0 })?;
+    let mut oeset = SmallFdSet::try_zeroed(if has_e { words } else { 0 })?;
     let mut total = 0usize;
     for e in entries {
         let (rd, wr, ex) = crate::poll::select_bits(e.revents);
         let fd = e.fd as usize;
         if rd && has_r && crate::poll::fd_set_test(&rset[..words], fd) {
-            crate::poll::fd_set_mark(&mut orset[..words], fd);
+            crate::poll::fd_set_mark(orset.as_mut_slice(), fd);
             total += 1;
         }
         if wr && has_w && crate::poll::fd_set_test(&wset[..words], fd) {
-            crate::poll::fd_set_mark(&mut owset[..words], fd);
+            crate::poll::fd_set_mark(owset.as_mut_slice(), fd);
             total += 1;
         }
         if ex && has_e && crate::poll::fd_set_test(&eset[..words], fd) {
-            crate::poll::fd_set_mark(&mut oeset[..words], fd);
+            crate::poll::fd_set_mark(oeset.as_mut_slice(), fd);
             total += 1;
         }
     }
@@ -1489,13 +1535,13 @@ pub(super) fn select_writeback_sets(
         copy_to_user(ptr, sb)
     };
     if has_r {
-        copy_out(readfds, &orset)?;
+        copy_out(readfds, orset.as_slice())?;
     }
     if has_w {
-        copy_out(writefds, &owset)?;
+        copy_out(writefds, owset.as_slice())?;
     }
     if has_e {
-        copy_out(exceptfds, &oeset)?;
+        copy_out(exceptfds, oeset.as_slice())?;
     }
     Ok(total)
 }
@@ -2098,4 +2144,27 @@ pub(super) fn sys_select_fast_on_cpu(
         }
     }
     Some(Ok(total))
+}
+
+#[cfg(test)]
+mod select_fdset_tests {
+    use super::*;
+
+    #[test]
+    fn small_fd_set_handles_inline_and_high_fd_above_1024() {
+        mm::publish_heap_budgets();
+        // <= 1024 FDs stay strictly inline.
+        let mut inline_set = SmallFdSet::try_zeroed(16).expect("inline 1024-fd set");
+        assert!(matches!(inline_set, SmallFdSet::Inline { .. }));
+        assert_eq!(inline_set.as_slice().len(), 16);
+        inline_set.as_mut_slice()[15] = 1u64 << 63;
+        assert_eq!(inline_set[15], 1u64 << 63);
+
+        // > 1024 FDs (up to 65_536 -> 1024 u64 words) spill to admitted BlockingIo heap.
+        let mut high_set = SmallFdSet::try_zeroed(1024).expect("heap 65536-fd set");
+        assert!(matches!(high_set, SmallFdSet::Heap(_)));
+        assert_eq!(high_set.as_slice().len(), 1024);
+        high_set.as_mut_slice()[1023] = 1u64 << 63; // FD 65535
+        assert_eq!(high_set[1023], 1u64 << 63);
+    }
 }

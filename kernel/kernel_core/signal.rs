@@ -221,8 +221,8 @@ pub const SS_AUTODISARM: u32 = 1 << 31;
 pub const MINSIGSTKSZ: usize = 2048;
 
 /// Bounded per-task and per-group real-time signal queue capacity
-/// (matches POSIX `_POSIX_SIGQUEUE_MAX = 32`, zero heap allocation on delivery).
-pub const MAX_QUEUED_RT_SIGNALS: usize = 32;
+/// (aligned with Linux `RLIMIT_SIGPENDING` baseline, zero heap allocation for 0..=1 signal).
+pub const MAX_QUEUED_RT_SIGNALS: usize = 1024;
 
 /// Linux x86-64 `SIGTRAP` `si_code` values for hardware/software traps.
 pub const TRAP_BRKPT: i32 = 1;
@@ -441,28 +441,20 @@ impl SigInfo {
 const RT_SIGQUEUE_OVERFLOW_CAP: usize = MAX_QUEUED_RT_SIGNALS - 1;
 
 /// Lazy overflow storage for queued signals beyond the 1 inline slot.
-/// Allocated fallibly via `Box::try_new` only when a process actually queues
-/// 2..=32 simultaneous signals, keeping `Process` and `ThreadGroup` compact.
-#[derive(Debug, Clone)]
+/// Allocated fallibly via `Box::try_new` + `AdmittedVec` (`HeapClass::CoreProcess`)
+/// only when a process actually queues `2..=MAX_QUEUED_RT_SIGNALS` simultaneous
+/// signals, keeping `Process` and `ThreadGroup` compact (48 bytes inline) while
+/// charging every overflow entry against `HeapAdmission`.
+#[derive(Debug)]
 struct RtSigQueueOverflow {
-    entries: [SigInfo; RT_SIGQUEUE_OVERFLOW_CAP],
-    len: usize,
+    entries: mm::AdmittedVec<SigInfo>,
 }
 
-impl RtSigQueueOverflow {
-    const fn new() -> Self {
-        Self {
-            entries: [SigInfo::EMPTY; RT_SIGQUEUE_OVERFLOW_CAP],
-            len: 0,
-        }
-    }
-}
-
-/// Compact bounded FIFO queue of pending signal payloads (40 bytes inline).
+/// Compact bounded FIFO queue of pending signal payloads (48 bytes inline).
 ///
 /// Stores the first pending payload inline (zero heap allocation for normal
-/// single-signal delivery and IRQ claims) and lazily allocates a bounded
-/// fallible overflow slab (`Box::try_new`) only when 2..=[`MAX_QUEUED_RT_SIGNALS`]
+/// single-signal delivery and IRQ claims) and lazily allocates a fallibly
+/// growing admitted overflow vector only when `2..=[MAX_QUEUED_RT_SIGNALS]`
 /// signals are simultaneously queued.
 #[derive(Debug)]
 pub struct RtSigQueue {
@@ -488,7 +480,7 @@ impl RtSigQueue {
         if self.first.signo == 0 {
             0
         } else {
-            1 + self.overflow.as_ref().map_or(0, |o| o.len)
+            1 + self.overflow.as_ref().map_or(0, |o| o.entries.len())
         }
     }
 
@@ -498,27 +490,31 @@ impl RtSigQueue {
     }
 
     /// Append `info` in FIFO order. Returns `Err(())` if the bounded queue is
-    /// full or if fallible overflow allocation fails (OOM).
+    /// full or if fallible heap-admitted overflow allocation fails (OOM).
     pub fn push(&mut self, info: SigInfo) -> Result<(), ()> {
         if self.first.signo == 0 {
             self.first = info;
             return Ok(());
         }
-        if self.overflow.is_none() {
-            let slab = alloc::boxed::Box::try_new(RtSigQueueOverflow::new()).map_err(|_| ())?;
-            self.overflow = Some(slab);
+        if let Some(ov) = self.overflow.as_mut() {
+            if ov.entries.len() >= RT_SIGQUEUE_OVERFLOW_CAP {
+                return Err(());
+            }
+            ov.entries.try_reserve(1).map_err(|_| ())?;
+            ov.entries.push_reserved(info).map_err(|_| ())?;
+            return Ok(());
         }
-        let ov = self.overflow.as_mut().unwrap();
-        if ov.len >= RT_SIGQUEUE_OVERFLOW_CAP {
-            return Err(());
-        }
-        ov.entries[ov.len] = info;
-        ov.len += 1;
+        let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        entries.try_reserve(4).map_err(|_| ())?;
+        entries.push_reserved(info).map_err(|_| ())?;
+        let slab = alloc::boxed::Box::try_new(RtSigQueueOverflow { entries }).map_err(|_| ())?;
+        self.overflow = Some(slab);
         Ok(())
     }
 
     /// Append `info` in FIFO order without allocating (IRQ-safe: uses the inline
-    /// slot or an already-allocated overflow slab, returning `Err(())` otherwise).
+    /// slot or spare capacity in an already-allocated overflow buffer, returning
+    /// `Err(())` otherwise).
     pub fn push_no_alloc(&mut self, info: SigInfo) -> Result<(), ()> {
         if self.first.signo == 0 {
             self.first = info;
@@ -527,11 +523,11 @@ impl RtSigQueue {
         let Some(ov) = self.overflow.as_mut() else {
             return Err(());
         };
-        if ov.len >= RT_SIGQUEUE_OVERFLOW_CAP {
+        if ov.entries.len() >= RT_SIGQUEUE_OVERFLOW_CAP || ov.entries.len() >= ov.entries.capacity()
+        {
             return Err(());
         }
-        ov.entries[ov.len] = info;
-        ov.len += 1;
+        ov.entries.push_reserved(info).map_err(|_| ())?;
         Ok(())
     }
 
@@ -548,7 +544,6 @@ impl RtSigQueue {
             .as_ref()?
             .entries
             .iter()
-            .take(self.overflow.as_ref()?.len)
             .copied()
             .find(|e| e.signo == target)
     }
@@ -563,15 +558,11 @@ impl RtSigQueue {
         if self.first.signo == target {
             let item = self.first;
             if let Some(ov) = self.overflow.as_mut() {
-                if ov.len > 0 {
-                    self.first = ov.entries[0];
-                    let mut i = 0usize;
-                    while i + 1 < ov.len {
-                        ov.entries[i] = ov.entries[i + 1];
-                        i += 1;
+                if let Some(next_first) = ov.entries.remove(0) {
+                    self.first = next_first;
+                    if ov.entries.is_empty() {
+                        self.overflow = None;
                     }
-                    ov.len -= 1;
-                    ov.entries[ov.len] = SigInfo::EMPTY;
                     return Some(item);
                 }
             }
@@ -579,17 +570,11 @@ impl RtSigQueue {
             return Some(item);
         }
         let ov = self.overflow.as_mut()?;
-        let pos = ov.entries[..ov.len]
-            .iter()
-            .position(|e| e.signo == target)?;
-        let item = ov.entries[pos];
-        let mut i = pos;
-        while i + 1 < ov.len {
-            ov.entries[i] = ov.entries[i + 1];
-            i += 1;
+        let pos = ov.entries.iter().position(|e| e.signo == target)?;
+        let item = ov.entries.remove(pos)?;
+        if ov.entries.is_empty() {
+            self.overflow = None;
         }
-        ov.len -= 1;
-        ov.entries[ov.len] = SigInfo::EMPTY;
         Some(item)
     }
 
@@ -604,7 +589,7 @@ impl RtSigQueue {
         }
         self.overflow
             .as_ref()
-            .is_some_and(|ov| ov.entries[..ov.len].iter().any(|e| e.signo == target))
+            .is_some_and(|ov| ov.entries.iter().any(|e| e.signo == target))
     }
 
     /// Remove all queued entries for `signal`.
@@ -614,29 +599,12 @@ impl RtSigQueue {
             return;
         }
         if let Some(ov) = self.overflow.as_mut() {
-            let mut write = 0usize;
-            for read in 0..ov.len {
-                if ov.entries[read].signo != target {
-                    ov.entries[write] = ov.entries[read];
-                    write += 1;
-                }
-            }
-            for i in write..ov.len {
-                ov.entries[i] = SigInfo::EMPTY;
-            }
-            ov.len = write;
+            ov.entries.retain(|e| e.signo != target);
         }
         if self.first.signo == target {
             if let Some(ov) = self.overflow.as_mut() {
-                if ov.len > 0 {
-                    self.first = ov.entries[0];
-                    let mut i = 0usize;
-                    while i + 1 < ov.len {
-                        ov.entries[i] = ov.entries[i + 1];
-                        i += 1;
-                    }
-                    ov.len -= 1;
-                    ov.entries[ov.len] = SigInfo::EMPTY;
+                if let Some(next_first) = ov.entries.remove(0) {
+                    self.first = next_first;
                 } else {
                     self.first = SigInfo::EMPTY;
                 }
@@ -644,7 +612,11 @@ impl RtSigQueue {
                 self.first = SigInfo::EMPTY;
             }
         }
-        if self.overflow.as_ref().is_some_and(|ov| ov.len == 0) {
+        if self
+            .overflow
+            .as_ref()
+            .is_some_and(|ov| ov.entries.is_empty())
+        {
             self.overflow = None;
         }
     }
@@ -664,23 +636,27 @@ impl RtSigQueue {
         }
         if let Some(ov) = self.overflow.as_mut() {
             let mut write = 0usize;
-            for read in 0..ov.len {
-                let entry = ov.entries[read];
+            let len = ov.entries.len();
+            for read in 0..len {
+                let entry = ov.entries.as_slice()[read];
                 if matches_mask(entry) {
                     let _ = dst.push(entry);
                 } else if self.first.signo == 0 {
                     self.first = entry;
                 } else {
-                    ov.entries[write] = entry;
+                    ov.entries.as_mut_slice()[write] = entry;
                     write += 1;
                 }
             }
-            for i in write..ov.len {
-                ov.entries[i] = SigInfo::EMPTY;
+            while ov.entries.len() > write {
+                let _ = ov.entries.pop();
             }
-            ov.len = write;
         }
-        if self.overflow.as_ref().is_some_and(|ov| ov.len == 0) {
+        if self
+            .overflow
+            .as_ref()
+            .is_some_and(|ov| ov.entries.is_empty())
+        {
             self.overflow = None;
         }
     }

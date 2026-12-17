@@ -1546,6 +1546,7 @@ mod timer_tests {
 
     #[test]
     fn real_itimer_and_overrun_advancement() {
+        mm::publish_heap_budgets();
         let tgid = 910_001usize;
         cleanup_all_timers_for_process(tgid);
         assert_eq!(get_real_itimer(tgid), (0, 0));
@@ -1571,6 +1572,7 @@ mod timer_tests {
 
     #[test]
     fn posix_timers_quota_lifecycle_and_exec_cleanup() {
+        mm::publish_heap_budgets();
         let tgid = 910_002usize;
         cleanup_all_timers_for_process(tgid);
 

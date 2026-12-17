@@ -75,22 +75,22 @@ pub const O_CLOEXEC_MQ: u32 = 0o200_0000;
 pub const SIGEV_SIGNAL: i32 = 0;
 pub const SIGEV_NONE: i32 = 1;
 
-// System-wide bounded limits
-pub const SHM_MAX_SEGMENTS: usize = 128;
-pub const SHM_MAX_SIZE: usize = 64 * 1024 * 1024; // 64 MiB per segment
-pub const SEM_MAX_ARRAYS: usize = 128;
-pub const SEM_MAX_NSEMS: usize = 256;
-pub const SEM_MAX_OPS: usize = 64;
+// System-wide bounded limits (aligned with Linux 7.x defaults)
+pub const SHM_MAX_SEGMENTS: usize = 4096;
+pub const SHM_MAX_SIZE: usize = 4 * 1024 * 1024 * 1024; // 4 GiB per segment (matches SharedAnonPages 1<<20 pages)
+pub const SEM_MAX_ARRAYS: usize = 32_000;
+pub const SEM_MAX_NSEMS: usize = 32_000;
+pub const SEM_MAX_OPS: usize = 500;
 pub const SEM_VMX: i32 = 32767;
-pub const MSG_MAX_QUEUES: usize = 128;
+pub const MSG_MAX_QUEUES: usize = 32_000;
 pub const MSG_MAX_SIZE: usize = 8192;
 pub const MSG_DEFAULT_QBYTES: usize = 16384;
-pub const MSG_HARD_QBYTES: usize = 1024 * 1024;
-pub const MQ_MAX_QUEUES: usize = 128;
+pub const MSG_HARD_QBYTES: usize = 16 * 1024 * 1024;
+pub const MQ_MAX_QUEUES: usize = 256;
 pub const MQ_DEFAULT_MAXMSG: usize = 10;
 pub const MQ_DEFAULT_MSGSIZE: usize = 8192;
-pub const MQ_HARD_MAXMSG: usize = 256;
-pub const MQ_HARD_MSGSIZE: usize = 65536;
+pub const MQ_HARD_MAXMSG: usize = 65_536;
+pub const MQ_HARD_MSGSIZE: usize = 16 * 1024 * 1024;
 pub const MQ_PRIO_MAX: u32 = 32768;
 
 // ============================================================================
@@ -703,7 +703,7 @@ pub fn shm_info_limits() -> ShmInfoLimits {
         shmmin: 1,
         shmmni: SHM_MAX_SEGMENTS as u64,
         shmseg: SHM_MAX_SEGMENTS as u64,
-        shmall: ((SHM_MAX_SEGMENTS * SHM_MAX_SIZE) / 4096) as u64,
+        shmall: (SHM_MAX_SEGMENTS as u64).saturating_mul(SHM_MAX_SIZE as u64) / 4096,
         _unused: [0; 4],
     }
 }
@@ -1274,6 +1274,25 @@ pub fn sem_timedop(
     let need_read = ops.iter().any(|op| op.sem_op == 0);
     let deadline_ns = timeout_rel_ns.map(|d| crate::time::monotonic_ns().saturating_add(d));
 
+    const INLINE_OPS: usize = 32;
+    let mut heap_touched: mm::AdmittedVec<(u16, i32)> =
+        mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
+    let mut heap_staged_undo: mm::AdmittedVec<(u16, i32)> =
+        mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
+    let mut heap_final_vals: mm::AdmittedVec<(u16, i32, bool)> =
+        mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
+    if ops.len() > INLINE_OPS {
+        heap_touched
+            .try_reserve_exact(ops.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        heap_staged_undo
+            .try_reserve_exact(ops.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        heap_final_vals
+            .try_reserve_exact(ops.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
     loop {
         let wait_epoch = arr.wait_q.wake_epoch();
         let mut block_info: Option<(usize, bool)> = None; // (sem_num, is_zero_wait)
@@ -1296,20 +1315,45 @@ pub fn sem_timedop(
             )?;
 
             let nsems = inner.sems.len();
-            // Simulate all operations atomically on a local stack copy so a
-            // partially-applicable batch never mutates state.
-            let mut vals = [0i32; SEM_MAX_NSEMS];
-            for (i, s) in inner.sems.as_slice().iter().enumerate() {
-                vals[i] = s.val;
-            }
+            // Simulate all operations atomically using ONLY touched semaphore
+            // slots (bounded by `ops.len() <= SEM_MAX_OPS = 500`, never
+            // allocating an `nsems`-sized 128 KiB buffer across blocking waits).
+            let mut inline_touched: [(u16, i32); INLINE_OPS] = [(0, 0); INLINE_OPS];
+            let mut touched_len = 0usize;
+            heap_touched.clear_retaining_capacity();
             let mut can_apply = true;
             for op in ops {
                 let idx = op.sem_num as usize;
                 if idx >= nsems {
                     return Err(SyscallError::EFBIG);
                 }
+                let cur_val = if ops.len() <= INLINE_OPS {
+                    if let Some(&(_, v)) = inline_touched[..touched_len]
+                        .iter()
+                        .find(|(num, _)| *num == op.sem_num)
+                    {
+                        v
+                    } else {
+                        let v = inner.sems.as_slice()[idx].val;
+                        inline_touched[touched_len] = (op.sem_num, v);
+                        touched_len += 1;
+                        v
+                    }
+                } else if let Some(&(_, v)) = heap_touched
+                    .as_slice()
+                    .iter()
+                    .find(|(num, _)| *num == op.sem_num)
+                {
+                    v
+                } else {
+                    let v = inner.sems.as_slice()[idx].val;
+                    let _ = heap_touched.push_reserved((op.sem_num, v));
+                    touched_len += 1;
+                    v
+                };
+
                 if op.sem_op == 0 {
-                    if vals[idx] != 0 {
+                    if cur_val != 0 {
                         if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
                             return Err(SyscallError::EAGAIN);
                         }
@@ -1318,7 +1362,7 @@ pub fn sem_timedop(
                         break;
                     }
                 } else {
-                    let next = vals[idx].saturating_add(op.sem_op as i32);
+                    let next = cur_val.saturating_add(op.sem_op as i32);
                     if next < 0 {
                         if (op.sem_flg & (IPC_NOWAIT as i16)) != 0 {
                             return Err(SyscallError::EAGAIN);
@@ -1330,34 +1374,65 @@ pub fn sem_timedop(
                     if next > SEM_VMX {
                         return Err(SyscallError::ERANGE);
                     }
-                    vals[idx] = next;
+                    if ops.len() <= INLINE_OPS {
+                        if let Some(slot) = inline_touched[..touched_len]
+                            .iter_mut()
+                            .find(|(num, _)| *num == op.sem_num)
+                        {
+                            slot.1 = next;
+                        }
+                    } else if let Some(slot) = heap_touched
+                        .as_mut_slice()
+                        .iter_mut()
+                        .find(|(num, _)| *num == op.sem_num)
+                    {
+                        slot.1 = next;
+                    }
                 }
             }
 
             if can_apply {
                 // Stage and validate ALL SEM_UNDO deltas atomically BEFORE
                 // mutating SEM_UNDO_TABLE or semaphore values.
-                let mut staged_undo: [(u16, i32); SEM_MAX_OPS] = [(0, 0); SEM_MAX_OPS];
+                let mut inline_undo: [(u16, i32); INLINE_OPS] = [(0, 0); INLINE_OPS];
+                let mut inline_final: [(u16, i32, bool); INLINE_OPS] = [(0, 0, false); INLINE_OPS];
+                heap_staged_undo.clear_retaining_capacity();
+                heap_final_vals.clear_retaining_capacity();
                 let mut staged_len = 0usize;
                 for op in ops {
                     if (op.sem_flg & SEM_UNDO) != 0 && op.sem_op != 0 {
-                        if let Some(slot) = staged_undo[..staged_len]
+                        if ops.len() <= INLINE_OPS {
+                            if let Some(slot) = inline_undo[..staged_len]
+                                .iter_mut()
+                                .find(|(num, _)| *num == op.sem_num)
+                            {
+                                slot.1 = slot.1.saturating_sub(op.sem_op as i32);
+                            } else {
+                                inline_undo[staged_len] = (op.sem_num, -(op.sem_op as i32));
+                                staged_len += 1;
+                            }
+                        } else if let Some(slot) = heap_staged_undo
+                            .as_mut_slice()
                             .iter_mut()
                             .find(|(num, _)| *num == op.sem_num)
                         {
                             slot.1 = slot.1.saturating_sub(op.sem_op as i32);
                         } else {
-                            staged_undo[staged_len] = (op.sem_num, -(op.sem_op as i32));
+                            let _ =
+                                heap_staged_undo.push_reserved((op.sem_num, -(op.sem_op as i32)));
                             staged_len += 1;
                         }
                     }
                 }
                 if staged_len > 0 {
                     let mut undo = SEM_UNDO_TABLE.lock();
-                    let mut final_vals: [(u16, i32, bool); SEM_MAX_OPS] =
-                        [(0, 0, false); SEM_MAX_OPS];
+                    let staged_slice: &[(u16, i32)] = if ops.len() <= INLINE_OPS {
+                        &inline_undo[..staged_len]
+                    } else {
+                        heap_staged_undo.as_slice()
+                    };
                     let mut new_keys = 0usize;
-                    for (i, &(sem_num, delta)) in staged_undo[..staged_len].iter().enumerate() {
+                    for (i, &(sem_num, delta)) in staged_slice.iter().enumerate() {
                         let key = (tgid, semid, sem_num);
                         let cur_opt = undo.get(&key).copied();
                         let cur = cur_opt.unwrap_or(0);
@@ -1369,14 +1444,23 @@ pub fn sem_timedop(
                         if !existed && next_adj != 0 {
                             new_keys += 1;
                         }
-                        final_vals[i] = (sem_num, next_adj, existed);
+                        if ops.len() <= INLINE_OPS {
+                            inline_final[i] = (sem_num, next_adj, existed);
+                        } else {
+                            let _ = heap_final_vals.push_reserved((sem_num, next_adj, existed));
+                        }
                     }
                     if new_keys > 0 {
                         undo.try_reserve(new_keys)
                             .map_err(|_| SyscallError::ENOMEM)?;
                     }
+                    let final_slice: &[(u16, i32, bool)] = if ops.len() <= INLINE_OPS {
+                        &inline_final[..staged_len]
+                    } else {
+                        heap_final_vals.as_slice()
+                    };
                     // All validations and reservations succeeded: commit atomically.
-                    for &(sem_num, next_adj, existed) in &final_vals[..staged_len] {
+                    for &(sem_num, next_adj, existed) in final_slice {
                         let key = (tgid, semid, sem_num);
                         if next_adj == 0 {
                             if undo.remove(&key).is_some() {
@@ -1395,11 +1479,17 @@ pub fn sem_timedop(
                     }
                 }
 
+                let touched_slice: &[(u16, i32)] = if ops.len() <= INLINE_OPS {
+                    &inline_touched[..touched_len]
+                } else {
+                    heap_touched.as_slice()
+                };
+                for &(sem_num, new_val) in touched_slice {
+                    inner.sems.as_mut_slice()[sem_num as usize].val = new_val;
+                }
                 for op in ops {
-                    let idx = op.sem_num as usize;
-                    inner.sems.as_mut_slice()[idx].val = vals[idx];
                     if op.sem_op != 0 {
-                        inner.sems.as_mut_slice()[idx].pid = tgid as i32;
+                        inner.sems.as_mut_slice()[op.sem_num as usize].pid = tgid as i32;
                     }
                 }
                 inner.otime = now_unix_sec();
@@ -3179,7 +3269,7 @@ pub fn mq_open_arc(
         drop(names);
         drop(table);
         recycle_or_drop_sysv(&MQ_RECYCLE_POOL, mq);
-        return Err(SyscallError::ENFILE);
+        return Err(SyscallError::ENOSPC);
     }
     let ret_mq = Arc::clone(&mq);
     if table.try_insert(id, mq).is_err() {
@@ -3875,5 +3965,19 @@ mod tests {
         mq_unlink(ns, "peer_audit_mq_notify_test", 1000, false).expect("mq_unlink");
         drop(mq);
         mq_release_handle(id);
+    }
+
+    #[test]
+    fn sysv_and_posix_mq_linux7_limits_match_contract() {
+        assert_eq!(SHM_MAX_SEGMENTS, 4096);
+        assert_eq!(SHM_MAX_SIZE, 4 * 1024 * 1024 * 1024);
+        assert_eq!(SEM_MAX_ARRAYS, 32_000);
+        assert_eq!(SEM_MAX_NSEMS, 32_000);
+        assert_eq!(SEM_MAX_OPS, 500);
+        assert_eq!(MSG_MAX_QUEUES, 32_000);
+        assert_eq!(MSG_HARD_QBYTES, 16 * 1024 * 1024);
+        assert_eq!(MQ_MAX_QUEUES, 256);
+        assert_eq!(MQ_HARD_MAXMSG, 65_536);
+        assert_eq!(MQ_HARD_MSGSIZE, 16 * 1024 * 1024);
     }
 }
