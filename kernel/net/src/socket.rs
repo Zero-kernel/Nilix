@@ -1782,6 +1782,8 @@ struct TcpListenState {
     /// with early-accepted detached children so `TCP_FASTOPEN` qlen remains enforced
     /// until each handshake completes or aborts).
     tfo_pending: Arc<AtomicU32, SocketArcAllocator>,
+    /// Owning listener socket ID (`0` until installed via `install_listen_state`).
+    listener_id: u64,
     /// Half-open IPv4 connections indexed by 4-tuple
     syn_queue: AdmittedMap<TcpLookupKey, PendingSyn>,
     /// Half-open IPv6 connections indexed by 4-tuple
@@ -1801,6 +1803,7 @@ impl TcpListenState {
             syn_backlog: TCP_MAX_SYN_BACKLOG.min(effective),
             accept_backlog: effective,
             tfo_pending: try_new_socket_arc(AtomicU32::new(0))?,
+            listener_id: 0,
             syn_queue: AdmittedMap::new(HeapClass::SocketObject),
             syn_queue_v6: AdmittedMap::new(HeapClass::SocketObject),
             accept_queue: AdmittedVec::new(HeapClass::SocketObject),
@@ -2023,8 +2026,10 @@ impl TcpListenState {
         // Mark this socket as counted so cleanup_tcp_connection()
         // only decrements for sockets that actually incremented the counter.
         sock.counted_in_active.store(true, Ordering::Release);
+        sock.set_accept_queue_listener(self.listener_id);
 
         if let Err(sock) = self.accept_queue.push_reserved(sock) {
+            sock.clear_accept_queue_listener();
             sock.counted_in_active.store(false, Ordering::Release);
             dec_active_conn();
             return false;
@@ -2041,7 +2046,9 @@ impl TcpListenState {
 
     /// Dequeue an established connection for accept().
     fn pop_accept(&mut self) -> Option<SocketArc> {
-        self.accept_queue.pop_front()
+        let sock = self.accept_queue.pop_front()?;
+        sock.clear_accept_queue_listener();
+        Some(sock)
     }
 
     /// Check if accept queue has pending connections.
@@ -2199,6 +2206,7 @@ enum KeepaliveTarget {
         dst: crate::ipv6::Ipv6Addr,
         hops: u8,
         tc: u8,
+        egress_route: Option<(u32, [u8; 6])>,
     },
 }
 
@@ -2247,6 +2255,8 @@ struct SocketMeta {
     remote_ip6: Option<[u8; 16]>,
     /// Remote IPv6 `sin6_scope_id` (interface index for link-local connected peers)
     remote_scope_id: u32,
+    /// Learned external IPv6 egress link `(ifindex, peer_mac)` for off-host peers.
+    v6_egress_route: Option<(u32, [u8; 6])>,
     /// True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
     ipv6_bound_v4: bool,
 }
@@ -2512,6 +2522,9 @@ pub struct SocketState {
     /// Checked in `cleanup_tcp_connection()` to avoid decrementing the counter
     /// for client-initiated connections that were never counted.
     counted_in_active: AtomicBool,
+    /// Listener socket ID while this passive child sits unaccepted in
+    /// `accept_queue` (`0` once dequeued by `accept()` or not a queued child).
+    accept_queue_listener: AtomicU64,
     /// Bytes received counter
     rx_bytes: AtomicU64,
     /// Bytes sent counter
@@ -2679,6 +2692,7 @@ impl SocketState {
             waiters: WaitQueue::new_for_socket(id),
             closed: AtomicBool::new(false),
             counted_in_active: AtomicBool::new(false),
+            accept_queue_listener: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             rx_datagrams: AtomicU64::new(0),
@@ -4145,8 +4159,32 @@ impl SocketState {
     // Listen State Helpers
     // -----------------------------------------------------------------------
 
+    /// Record the external link `(ifindex, peer_mac)` for an off-host IPv6 peer.
+    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6]) {
+        if ifindex != crate::route::IFINDEX_LO {
+            self.meta.lock().v6_egress_route = Some((ifindex, peer_mac));
+        }
+    }
+
+    #[inline]
+    fn accept_queue_listener_id(&self) -> u64 {
+        self.accept_queue_listener.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn set_accept_queue_listener(&self, listener_id: u64) {
+        self.accept_queue_listener
+            .store(listener_id, Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_accept_queue_listener(&self) {
+        self.accept_queue_listener.store(0, Ordering::Release);
+    }
+
     /// Install listen state for a listening socket.
-    fn install_listen_state(&self, state: TcpListenState) {
+    fn install_listen_state(&self, mut state: TcpListenState) {
+        state.listener_id = self.id;
         *self.listen.lock() = Some(state);
     }
 
@@ -8666,6 +8704,7 @@ impl SocketTable {
                 }
                 panic!("R180-11 cookie child was not the accept-queue tail");
             }
+            child.clear_accept_queue_listener();
             child.counted_in_active.store(false, Ordering::Release);
             dec_active_conn();
             sockets.remove(&id);
@@ -9559,6 +9598,10 @@ impl SocketTable {
                 }
             };
             if was_reset || candidate.is_closed() {
+                candidate.mark_closed();
+                if self.sockets.write().remove(&candidate.id).is_some() {
+                    self.dec_ns_count(candidate.net_ns_id);
+                }
                 continue;
             }
             if let Some(key) = syn_key {
@@ -11040,8 +11083,15 @@ impl SocketTable {
         sender_tcb.snd_nxt = sender_tcb.snd_nxt.wrapping_add(to_send as u32);
         sender_tcb.snd_una = sender_tcb.snd_nxt;
         sender_tcb.last_activity = now_ms;
+        sender_tcb.keepalive_probes_sent = 0;
+        sender_tcb.keepalive_last_probe_ms = 0;
+        sender_tcb.peer_ack_generation = sender_tcb.peer_ack_generation.wrapping_add(1);
+        sender_tcb.keepalive_ack_generation = sender_tcb.keepalive_ack_generation.wrapping_add(1);
         peer_tcb.rcv_nxt = peer_tcb.rcv_nxt.wrapping_add(to_send as u32);
         peer_tcb.last_activity = now_ms;
+        peer_tcb.keepalive_probes_sent = 0;
+        peer_tcb.keepalive_last_probe_ms = 0;
+        peer_tcb.keepalive_ack_generation = peer_tcb.keepalive_ack_generation.wrapping_add(1);
 
         let new_peer_adv = Self::current_adv_window(peer_tcb);
         sender_tcb.snd_wnd = decode_window(new_peer_adv, sender_tcb.effective_snd_wscale());
@@ -12649,6 +12699,7 @@ impl SocketTable {
                     }
                 }
                 while let Some(child) = listen_state.accept_queue.pop_front() {
+                    child.clear_accept_queue_listener();
                     child.mark_closed();
                     self.cleanup_tcp_connection(&child);
                 }
@@ -18263,13 +18314,30 @@ impl SocketTable {
                     net_ns_id,
                     DEFAULT_IP_TTL,
                 ),
-                KeepaliveTarget::V6 { src, dst, hops, tc } => {
+                KeepaliveTarget::V6 {
+                    src,
+                    dst,
+                    hops,
+                    tc,
+                    egress_route,
+                } => {
                     if dst.is_loopback() || self.is_bindable_ipv6(NamespaceId(net_ns_id), dst) {
                         crate::stack::deliver_loopback_v6_chain(
                             net_ns_id,
                             src,
                             dst,
                             crate::ipv6::IPV6_NEXT_TCP,
+                            hops,
+                            tc,
+                            packet.as_slice(),
+                        )
+                    } else if let Some((ifindex, peer_mac)) = egress_route {
+                        crate::stack::transmit_ipv6_unicast_tcp(
+                            net_ns_id,
+                            ifindex,
+                            crate::ethernet::EthAddr(peer_mac),
+                            src,
+                            dst,
                             hops,
                             tc,
                             packet.as_slice(),
@@ -19405,6 +19473,7 @@ impl SocketTable {
                                                     dst: remote_ip6,
                                                     hops: sock.ipv6_unicast_hops(),
                                                     tc: sock.ipv6_tclass(),
+                                                    egress_route: meta.v6_egress_route,
                                                 },
                                                 packet,
                                             )
@@ -19643,6 +19712,34 @@ impl SocketTable {
         // `mark_closed()` here (after `sockets_guard` is dropped) so waiter
         // wakeups (`PROCESS_TABLE` / `PCB`) can never invert against `sockets`.
         while let Some((sock, cleanup_kind)) = to_cleanup.pop() {
+            #[cfg(feature = "conntrack")]
+            let ct_close = if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
+                let meta = sock.meta_snapshot();
+                match (
+                    meta.local_ip.map(Ipv4Addr),
+                    meta.local_port,
+                    meta.remote_ip.map(Ipv4Addr),
+                    meta.remote_port,
+                ) {
+                    (Some(lip), Some(lp), Some(rip), Some(rp)) => {
+                        let (key, _) = crate::conntrack::FlowKey::from_packet(
+                            sock.net_ns_id.0,
+                            crate::conntrack::IPPROTO_TCP,
+                            lip,
+                            rip,
+                            lp,
+                            rp,
+                        );
+                        crate::conntrack::conntrack_table()
+                            .tcp_close_token(&key)
+                            .map(|token| (key, token))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
             match cleanup_kind {
                 TimerCleanupKind::Normal => {}
                 TimerCleanupKind::TimeoutClose => {
@@ -19650,9 +19747,36 @@ impl SocketTable {
                 }
                 TimerCleanupKind::KeepaliveTimeout => {
                     sock.set_pending_error(110); // ETIMEDOUT
+                                                 // If this child is still unaccepted in its listener's
+                                                 // `accept_queue`, retire it atomically under the listener
+                                                 // lock so its socket entry and namespace quota do not leak.
+                                                 // Already-accepted descriptors keep `!sock.is_closed()` so
+                                                 // userspace can observe `ETIMEDOUT` via `getsockopt(SO_ERROR)`.
+                    let lid = sock.accept_queue_listener_id();
+                    if lid != 0 {
+                        let listener_opt = self.sockets.read().get(&lid).cloned();
+                        if let Some(listener) = listener_opt {
+                            let mut listen_guard = listener.listen.lock();
+                            if let Some(lstate) = listen_guard.as_mut() {
+                                if let Some(pos) = lstate
+                                    .accept_queue
+                                    .iter()
+                                    .position(|c| Arc::ptr_eq(c, &sock))
+                                {
+                                    let _ = lstate.accept_queue.remove(pos);
+                                    sock.clear_accept_queue_listener();
+                                    sock.mark_closed();
+                                }
+                            }
+                        }
+                    }
                 }
             }
             self.cleanup_tcp_connection(&sock);
+            #[cfg(feature = "conntrack")]
+            if let Some((key, token)) = ct_close {
+                let _ = crate::conntrack::conntrack_table().commit_tcp_close(&key, token);
+            }
             if cleanup_kind == TimerCleanupKind::KeepaliveTimeout {
                 sock.waiters.wake_all();
             }
@@ -19874,6 +19998,7 @@ impl SocketTable {
             meta.remote_ip = None;
             meta.remote_ip6 = None;
             meta.remote_port = None;
+            meta.v6_egress_route = None;
         }
 
         // Close TCP waiters under lock, then wake them AFTER releasing `sock.tcp`
@@ -21180,6 +21305,7 @@ impl SocketTable {
         ctx.cap = Some(cap_id);
         hook_net_connect(current, &ctx).map_err(|_| SocketError::PermissionDenied)?;
 
+        let prev_local_ip6 = sock.meta_snapshot().local_ip6;
         let (src_ip6, src_port) = {
             let meta = sock.meta_snapshot();
             if let Some(p) = meta.local_port {
@@ -21216,11 +21342,20 @@ impl SocketTable {
         sock.apply_keepalive_to_tcb(&mut tcb);
         sock.attach_tcp(tcb)?;
         sock.sync_keepalive_to_attached_tcp();
-        sock.set_remote_v6(dst_ip6, dst_port);
+        {
+            let mut meta = sock.meta.lock();
+            meta.local_ip6 = Some(src_ip6.0);
+            meta.remote_ip6 = Some(dst_ip6.0);
+            meta.remote_port = Some(dst_port);
+        }
 
         let ckey = (sock.net_ns_id, src_ip6.0, src_port, dst_ip6.0, dst_port);
         if let Err(err) = self.try_insert_v6_tcp_conn_accounted(ckey, sock, true) {
             *sock.tcp.lock() = None;
+            let mut meta = sock.meta.lock();
+            meta.local_ip6 = prev_local_ip6;
+            meta.remote_ip6 = None;
+            meta.remote_port = None;
             return Err(err);
         }
 
@@ -21240,6 +21375,10 @@ impl SocketTable {
             Err(_) => {
                 self.remove_v6_tcp_conn_exact_owner(ckey, sock);
                 *sock.tcp.lock() = None;
+                let mut meta = sock.meta.lock();
+                meta.local_ip6 = prev_local_ip6;
+                meta.remote_ip6 = None;
+                meta.remote_port = None;
                 return Err(SocketError::NoMemory);
             }
         };
@@ -21260,6 +21399,10 @@ impl SocketTable {
             _ => {
                 self.remove_v6_tcp_conn_exact_owner(ckey, sock);
                 *sock.tcp.lock() = None;
+                let mut meta = sock.meta.lock();
+                meta.local_ip6 = prev_local_ip6;
+                meta.remote_ip6 = None;
+                meta.remote_port = None;
                 Err(SocketError::InvalidState)
             }
         }
@@ -21274,6 +21417,20 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
+    ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
+        self.handle_tcp_v6_segment_on_if(net_ns_id, src_ip6, dst_ip6, header, payload, None)
+    }
+
+    /// Process one incoming IPv6 TCP segment along with optional external link
+    /// provenance `(ingress_ifindex, peer_mac)` for off-host egress routing.
+    pub fn handle_tcp_v6_segment_on_if(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let conn_key = (
             net_ns_id,
@@ -21411,6 +21568,7 @@ impl SocketTable {
 
             let mut reply_flags: Option<(u32, u32, u8, u16)> = None;
             let mut enqueue_to_listener: Option<(u16, Option<u64>)> = None;
+            let mut refresh_egress_route = false;
 
             {
                 let mut tcp_guard = sock.tcp.lock();
@@ -21435,6 +21593,7 @@ impl SocketTable {
                             tcb.keepalive_last_probe_ms = 0;
                             tcb.keepalive_ack_generation =
                                 tcb.keepalive_ack_generation.wrapping_add(1);
+                            refresh_egress_route = true;
                             reply_flags =
                                 Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, cur_rcv_wnd as u16));
                         }
@@ -21467,6 +21626,7 @@ impl SocketTable {
                             tcb.keepalive_last_probe_ms = 0;
                             tcb.keepalive_ack_generation =
                                 tcb.keepalive_ack_generation.wrapping_add(1);
+                            refresh_egress_route = true;
                             let mut need_ack = false;
                             if !payload.is_empty() {
                                 let avail =
@@ -21567,6 +21727,7 @@ impl SocketTable {
                                 tcb.keepalive_ack_generation =
                                     tcb.keepalive_ack_generation.wrapping_add(1);
                                 tcb.last_activity = self.time_wait_now().max(1);
+                                refresh_egress_route = true;
                                 reply_flags = Some((
                                     tcb.snd_nxt,
                                     tcb.rcv_nxt,
@@ -21609,6 +21770,7 @@ impl SocketTable {
                             tcb.keepalive_ack_generation =
                                 tcb.keepalive_ack_generation.wrapping_add(1);
                             tcb.last_activity = self.time_wait_now().max(1);
+                            refresh_egress_route = true;
                             if seq_gt(header.ack_num, tcb.snd_una)
                                 && seq_le(header.ack_num, tcb.snd_nxt)
                             {
@@ -21728,6 +21890,12 @@ impl SocketTable {
                         }
                     }
                     _ => {}
+                }
+            }
+
+            if refresh_egress_route {
+                if let Some((ifindex, peer_mac)) = ingress_link {
+                    sock.set_v6_egress_route(ifindex, peer_mac.0);
                 }
             }
 
@@ -21895,6 +22063,9 @@ impl SocketTable {
                             }
                             child.bind_local_v6(dst_ip6, header.dst_port, false);
                             child.set_remote_v6(src_ip6, header.src_port);
+                            if let Some((ifindex, peer_mac)) = ingress_link {
+                                child.set_v6_egress_route(ifindex, peer_mac.0);
+                            }
                             let inserted_conn = self
                                 .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
                                 .is_ok();
@@ -27371,6 +27542,557 @@ mod tests {
 
         table.close(child.id);
         table.close(listener.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_unaccepted_child_retires_and_conntrack_closes() {
+        #[cfg(feature = "conntrack")]
+        let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7497);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        let listener = table
+            .create_tcp_socket(test_label(), ns)
+            .expect("create listener");
+        listener.set_keepalive(true);
+        listener.set_tcp_keepidle(10);
+        listener.set_tcp_keepintvl(5);
+        listener.set_tcp_keepcnt(1);
+        table
+            .bind_tcp(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(19_411),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind");
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen");
+
+        let count_before = table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0);
+        assert_eq!(count_before, 1);
+
+        // Helper to complete a stateful IPv4 passive handshake onto `listener`.
+        let complete_passive = |client_port: u16, client_ip: Ipv4Addr| -> u64 {
+            table.time_wait_clock.store(1_000, Ordering::Relaxed);
+            let syn = TcpHeader {
+                src_port: client_port,
+                dst_port: 19_411,
+                seq_num: 5_000,
+                ack_num: 0,
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_SYN,
+                window: TCP_DEFAULT_WINDOW,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let mut reply_binding = None;
+            let mut handshake_committed = false;
+            let mut ingress_closed = None;
+            let syn_ack_raw = table
+                .process_tcp_segment(
+                    ns,
+                    client_ip,
+                    Ipv4Addr::LOCALHOST,
+                    &syn,
+                    &[],
+                    &TcpOptions::default(),
+                    &mut reply_binding,
+                    &mut handshake_committed,
+                    &mut ingress_closed,
+                )
+                .expect("SYN-ACK");
+            let syn_ack = crate::tcp::parse_tcp_header(&syn_ack_raw).expect("parse SYN-ACK");
+            {
+                let mut op = table
+                    .lock_tcp_reply_operation(
+                        reply_binding.as_ref().expect("SYN-ACK binding"),
+                        &syn_ack,
+                    )
+                    .expect("lock SYN-ACK");
+                assert!(op.commit(&syn_ack, 1_000));
+            }
+            let ack = TcpHeader {
+                src_port: client_port,
+                dst_port: 19_411,
+                seq_num: 5_001,
+                ack_num: syn_ack.seq_num.wrapping_add(1),
+                data_offset: 5,
+                reserved: 0,
+                flags: TCP_FLAG_ACK,
+                window: TCP_DEFAULT_WINDOW,
+                checksum: 0,
+                urgent_ptr: 0,
+            };
+            let _ = table.process_tcp_segment(
+                ns,
+                client_ip,
+                Ipv4Addr::LOCALHOST,
+                &ack,
+                &[],
+                &TcpOptions::default(),
+                &mut reply_binding,
+                &mut handshake_committed,
+                &mut ingress_closed,
+            );
+            let guard = listener.listen.lock();
+            guard
+                .as_ref()
+                .expect("listen state")
+                .accept_queue
+                .as_slice()
+                .last()
+                .expect("queued child")
+                .id
+        };
+
+        // Child 1 stays UNACCEPTED in accept_queue; Child 2 is accepted by userspace.
+        let unaccepted_id = complete_passive(49_411, Ipv4Addr([10, 0, 9, 1]));
+        let unaccepted_sock = table
+            .sockets
+            .read()
+            .get(&unaccepted_id)
+            .cloned()
+            .expect("unaccepted child registered");
+        assert_eq!(unaccepted_sock.accept_queue_listener_id(), listener.id);
+
+        // Seed a tracked Established IPv4 conntrack entry for the unaccepted child.
+        #[cfg(feature = "conntrack")]
+        let ct_key_unaccepted = {
+            use crate::conntrack::{conntrack_table, CtEgressResult, FlowKey, L4Meta, IPPROTO_TCP};
+            let ct = conntrack_table();
+            ct.drain_ns(ns.0);
+            let (key, _) = FlowKey::from_packet(
+                ns.0,
+                IPPROTO_TCP,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr([10, 0, 9, 1]),
+                19_411,
+                49_411,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr([10, 0, 9, 1]),
+                    19_411,
+                    49_411,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    1_000,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            ct.update_on_packet(
+                ns.0,
+                IPPROTO_TCP,
+                Ipv4Addr([10, 0, 9, 1]),
+                Ipv4Addr::LOCALHOST,
+                49_411,
+                19_411,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                1_001,
+            );
+            assert!(matches!(
+                ct.update_on_egress_transaction(
+                    ns.0,
+                    IPPROTO_TCP,
+                    Ipv4Addr::LOCALHOST,
+                    Ipv4Addr([10, 0, 9, 1]),
+                    19_411,
+                    49_411,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    1_002,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert!(
+                ct.tcp_close_token(&key).is_some(),
+                "conntrack must hold an Established flow before keepalive timeout"
+            );
+            key
+        };
+
+        // Drive keepalive probe (t=11_000) and timeout (t=16_000) while unaccepted.
+        let run_ka = |now_ms: u64| {
+            table.run_tcp_timers_blocking_with_keepalive(now_ms, true, |work| {
+                table.finish_keepalive_with_queue(work, |_target, _pkt, _ns| true)
+            })
+        };
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+
+        // Unaccepted child must be removed from accept_queue, marked closed, and
+        // evicted from table.sockets with its per-namespace quota released.
+        assert!(unaccepted_sock.is_closed());
+        assert!(unaccepted_sock.tcp.lock().is_none());
+        assert!(!table.sockets.read().contains_key(&unaccepted_id));
+        assert_eq!(
+            table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0),
+            count_before,
+            "unaccepted timed-out child must release per-namespace socket quota"
+        );
+        assert!(
+            table
+                .poll_accept_ready(&listener)
+                .expect("poll accept")
+                .is_none(),
+            "listener accept_queue must not retain expired unaccepted child"
+        );
+
+        // Conntrack entry for the timed-out IPv4 flow must be retired from Established
+        // to TimeWait (replaceable) rather than pinning an Established slot for 5 days.
+        #[cfg(feature = "conntrack")]
+        {
+            let ct = crate::conntrack::conntrack_table();
+            let state = ct.lookup(&ct_key_unaccepted).map(|entry| entry.state);
+            assert_eq!(
+                state,
+                Some(crate::conntrack::CtProtoState::Tcp(
+                    crate::conntrack::TcpCtState::TimeWait
+                )),
+                "keepalive timeout must retire tracked IPv4 flow via commit_tcp_close"
+            );
+            ct.drain_ns(ns.0);
+        }
+
+        // Now accept Child 2 before keepalive expires and verify descriptor-owned
+        // socket still survives timeout with ETIMEDOUT (110).
+        let accepted_id = complete_passive(49_412, Ipv4Addr([10, 0, 9, 2]));
+        let accepted = table
+            .poll_accept_ready(&listener)
+            .expect("poll accept")
+            .expect("accepted child");
+        assert_eq!(accepted.id, accepted_id);
+        assert_eq!(accepted.accept_queue_listener_id(), 0);
+        assert!(run_ka(11_000));
+        assert!(run_ka(16_000));
+        assert!(accepted.tcp.lock().is_none());
+        assert!(!accepted.is_closed());
+        assert!(table.sockets.read().contains_key(&accepted_id));
+        assert_eq!(accepted.take_pending_error(), 110);
+
+        table.close(accepted.id);
+        table.close(listener.id);
+    }
+
+    #[test]
+    fn tcp_keepalive_ipv6_wildcard_bind_offhost_egress_and_loopback_fast_reset() {
+        #[cfg(feature = "conntrack")]
+        let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // 1. Wildcard IPv6 bind([::]:0) + connect([::1]:port) must persist concrete
+        // local_ip6 = ::1 so keepalive probes use ::1 (matching the server child's
+        // 4-tuple) and cleanup removes the concrete v6 tuple.
+        let global_table = socket_table();
+        let ns_v6 = NamespaceId(0);
+        let server_v6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 server");
+        global_table
+            .bind_tcp_v6(
+                &server_v6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                Some(19_612),
+                true,
+            )
+            .expect("bind v6 server");
+        global_table
+            .listen(&server_v6, &ctx, CapId::INVALID, 8, true)
+            .expect("listen v6 server");
+
+        let client_v6 = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_v6)
+            .expect("create v6 client");
+        client_v6.set_keepalive(true);
+        client_v6.set_tcp_keepidle(20);
+        client_v6.set_tcp_keepintvl(5);
+        client_v6.set_tcp_keepcnt(1);
+        global_table
+            .bind_tcp_v6(
+                &client_v6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                None,
+                true,
+            )
+            .expect("wildcard bind v6 client");
+        global_table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        global_table
+            .tcp_v6_connect_loopback(
+                &client_v6,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                19_612,
+            )
+            .expect("connect v6 loopback");
+        assert_eq!(
+            client_v6.meta_snapshot().local_ip6,
+            Some(crate::ipv6::Ipv6Addr::LOOPBACK.0),
+            "connect after wildcard [::] bind must record concrete local_ip6"
+        );
+        let accepted_v6 = global_table
+            .poll_accept_ready(&server_v6)
+            .expect("poll v6 accept")
+            .expect("v6 server child");
+        let saw_concrete_src = AtomicBool::new(false);
+        assert!(
+            global_table.run_tcp_timers_blocking_with_keepalive(21_000, true, |work| {
+                if work.sock.id == client_v6.id {
+                    if let KeepaliveTarget::V6 { src, dst, .. } = work.target {
+                        assert_eq!(src, crate::ipv6::Ipv6Addr::LOOPBACK);
+                        assert_eq!(dst, crate::ipv6::Ipv6Addr::LOOPBACK);
+                        saw_concrete_src.store(true, Ordering::Relaxed);
+                    }
+                }
+                global_table.finish_keepalive(work)
+            })
+        );
+        assert!(saw_concrete_src.load(Ordering::Relaxed));
+        // Live loopback server replied to the probe, so client refreshed liveness
+        // and reset keepalive_probes_sent to 0 (and did not time out).
+        {
+            let guard = client_v6.tcp.lock();
+            let ctl = &guard.as_ref().expect("client v6 tcb alive").control;
+            assert_eq!(ctl.state, TcpState::Established);
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.last_activity, 21_000);
+        }
+
+        // Cleanup on close must remove the concrete (::1, lport, ::1, 19612) v6 tuple.
+        let cport = client_v6.meta_snapshot().local_port.expect("client port");
+        let ckey = (
+            ns_v6,
+            crate::ipv6::Ipv6Addr::LOOPBACK.0,
+            cport,
+            crate::ipv6::Ipv6Addr::LOOPBACK.0,
+            19_612,
+        );
+        global_table.close(client_v6.id);
+        global_table.close(accepted_v6.id);
+        global_table.close(server_v6.id);
+        assert!(!global_table.v6_tcp_conns.lock().contains_key(&ckey));
+
+        let table = SocketTable::new();
+
+        // 2. Off-host IPv6 link-local peer accepted via external interface must route
+        // keepalive probes through IPv6 interface egress (`transmit_ipv6_unicast_tcp`).
+        let ns_a = 7495u64;
+        let ns_b = 7494u64;
+        let (va, vb) = crate::veth::create_veth_pair(ns_a, "ka6a", ns_b, "ka6b")
+            .expect("create veth pair for off-host IPv6 keepalive");
+        crate::veth::set_veth_flags(
+            ns_a,
+            va,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+        )
+        .expect("va up");
+        crate::veth::set_veth_flags(
+            ns_b,
+            vb,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+            crate::route::IFF_UP | crate::route::IFF_RUNNING,
+        )
+        .expect("vb up");
+        let va_snap = crate::veth::lookup_veth_by_index(ns_a, va).expect("va snap");
+        let vb_snap = crate::veth::lookup_veth_by_index(ns_b, vb).expect("vb snap");
+        let server_ll6 = crate::ipv6::Ipv6Addr::from_eui64(va_snap.mac).expect("server link-local");
+        let peer_ll6 = crate::ipv6::Ipv6Addr::from_eui64(vb_snap.mac).expect("peer link-local");
+
+        let ext_listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), NamespaceId(ns_a))
+            .expect("create off-host v6 listener");
+        ext_listener.set_keepalive(true);
+        ext_listener.set_tcp_keepidle(15);
+        ext_listener.set_tcp_keepintvl(5);
+        ext_listener.set_tcp_keepcnt(2);
+        table
+            .bind_tcp_v6(
+                &ext_listener,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                Some(19_613),
+                true,
+            )
+            .expect("bind off-host v6 listener");
+        table
+            .listen(&ext_listener, &ctx, CapId::INVALID, 8, true)
+            .expect("listen off-host v6");
+
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+        let syn_ext = TcpHeader {
+            src_port: 49_613,
+            dst_port: 19_613,
+            seq_num: 6_000,
+            ack_num: 0,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_SYN,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let (_, _, syn_ack_ext_raw) = table
+            .handle_tcp_v6_segment_on_if(
+                NamespaceId(ns_a),
+                peer_ll6,
+                server_ll6,
+                &syn_ext,
+                &[],
+                Some((va, vb_snap.mac)),
+            )
+            .expect("off-host v6 SYN-ACK");
+        let syn_ack_ext = crate::tcp::parse_tcp_header(&syn_ack_ext_raw).expect("parse SYN-ACK");
+        let ack_ext = TcpHeader {
+            src_port: 49_613,
+            dst_port: 19_613,
+            seq_num: 6_001,
+            ack_num: syn_ack_ext.seq_num.wrapping_add(1),
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: TCP_DEFAULT_WINDOW,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let _ = table.handle_tcp_v6_segment_on_if(
+            NamespaceId(ns_a),
+            peer_ll6,
+            server_ll6,
+            &ack_ext,
+            &[],
+            Some((va, vb_snap.mac)),
+        );
+        let ext_child = table
+            .poll_accept_ready(&ext_listener)
+            .expect("poll off-host accept")
+            .expect("off-host v6 child");
+        assert_eq!(
+            ext_child.meta_snapshot().v6_egress_route,
+            Some((va, vb_snap.mac.0))
+        );
+
+        let vb_rx_before = crate::veth::lookup_veth_by_index(ns_b, vb)
+            .expect("vb before")
+            .rx_packets;
+        // Run the real finish_keepalive path (no test mock): probe must egress va -> vb!
+        assert!(table.run_tcp_timers_blocking(16_000, true));
+        let vb_rx_after = crate::veth::lookup_veth_by_index(ns_b, vb)
+            .expect("vb after")
+            .rx_packets;
+        assert!(
+            vb_rx_after > vb_rx_before,
+            "off-host IPv6 keepalive probe must transmit over the peer's external interface"
+        );
+        table.close(ext_child.id);
+        table.close(ext_listener.id);
+        let _ = crate::veth::delete_veth_link(ns_a, va);
+
+        // 3. Direct IPv4 loopback fast delivery (`tcp_send_loopback_fast`) must reset
+        // keepalive probe state on both endpoints so an active connection is not closed.
+        let ns_lo = NamespaceId(7493);
+        let s1 = table
+            .create_tcp_socket(test_label(), ns_lo)
+            .expect("create lo s1");
+        let s2 = table
+            .create_tcp_socket(test_label(), ns_lo)
+            .expect("create lo s2");
+        let lo = Ipv4Addr::LOCALHOST;
+        s1.bind_local(lo, 42_001);
+        s1.set_remote(lo, 42_002);
+        s2.bind_local(lo, 42_002);
+        s2.set_remote(lo, 42_001);
+        let mut t1 = TcpControlBlock::new_client(lo, 42_001, lo, 42_002, 100);
+        t1.state = TcpState::Established;
+        t1.snd_una = 101;
+        t1.snd_nxt = 101;
+        t1.rcv_nxt = 201;
+        t1.last_activity = 1_000;
+        let mut t2 = TcpControlBlock::new_client(lo, 42_002, lo, 42_001, 200);
+        t2.state = TcpState::Established;
+        t2.snd_una = 201;
+        t2.snd_nxt = 201;
+        t2.rcv_nxt = 101;
+        t2.last_activity = 1_000;
+        s1.attach_tcp(t1).expect("attach s1");
+        s2.attach_tcp(t2).expect("attach s2");
+        {
+            let mut conns = table.tcp_conns.lock();
+            conns.ensure_capacity_for(2).expect("reserve conns");
+            conns
+                .insert_unique_reserved(
+                    tcp_map_key_from_parts(ns_lo, lo, 42_001, lo, 42_002),
+                    Arc::downgrade(&s1),
+                )
+                .expect("insert s1 conn");
+            conns
+                .insert_unique_reserved(
+                    tcp_map_key_from_parts(ns_lo, lo, 42_002, lo, 42_001),
+                    Arc::downgrade(&s2),
+                )
+                .expect("insert s2 conn");
+        }
+        for s in [&s1, &s2] {
+            s.set_keepalive(true);
+            s.set_tcp_keepidle(20);
+            s.set_tcp_keepintvl(5);
+            s.set_tcp_keepcnt(1);
+            let mut g = s.tcp.lock();
+            let ctl = &mut g.as_mut().expect("tcb").control;
+            ctl.keepalive_probes_sent = 1;
+            ctl.keepalive_last_probe_ms = 21_000;
+        }
+
+        // Before next interval (t=24_000), send data over fast loopback path.
+        table.time_wait_clock.store(24_000, Ordering::Relaxed);
+        let sent = table
+            .tcp_send_loopback_fast(&s1, &ctx, CapId::INVALID, b"ping")
+            .expect("fast loopback send");
+        assert_eq!(sent, Some(4));
+        for s in [&s1, &s2] {
+            let g = s.tcp.lock();
+            let ctl = &g.as_ref().expect("tcb").control;
+            assert_eq!(ctl.keepalive_probes_sent, 0);
+            assert_eq!(ctl.keepalive_last_probe_ms, 0);
+            assert_eq!(ctl.last_activity, 24_000);
+        }
+
+        // At t=26_000 (past old 21_000 + 5_000 deadline, well before new 24_000 + 20_000
+        // idle threshold): both endpoints must stay Established with zero probes sent.
+        let extra_probes = AtomicUsize::new(0);
+        assert!(
+            table.run_tcp_timers_blocking_with_keepalive(26_000, true, |work| {
+                extra_probes.fetch_add(1, Ordering::Relaxed);
+                table.finish_keepalive_with_queue(work, |_t, _p, _ns| true)
+            })
+        );
+        assert_eq!(extra_probes.load(Ordering::Relaxed), 0);
+        assert_eq!(s1.tcp_state(), Some(TcpState::Established));
+        assert_eq!(s2.tcp_state(), Some(TcpState::Established));
+
+        table.close(s1.id);
+        table.close(s2.id);
     }
 
     #[test]
