@@ -49,6 +49,18 @@ pub enum DmTargetKind {
     Error,
 }
 
+impl Drop for DmTargetKind {
+    fn drop(&mut self) {
+        if let DmTargetKind::Crypt { key, .. } = self {
+            // Volatile-zeroize dm-crypt key material before deallocation.
+            for byte in key.iter_mut() {
+                unsafe { core::ptr::write_volatile(byte, 0) };
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// One contiguous segment in a device-mapper mapping table.
 pub struct DmTableEntry {
     pub logical_start: u64,
@@ -235,7 +247,7 @@ impl DmTable {
                     for s in 0..chunk_sectors {
                         let s_off = (s as usize) * ssz;
                         let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
-                        crypt_transform_sector(key, iv, &mut slice[s_off..s_off + ssz]);
+                        crypt_decrypt_sector(key, iv, &mut slice[s_off..s_off + ssz]);
                     }
                 }
                 DmTargetKind::Zero => {
@@ -294,13 +306,14 @@ impl DmTable {
                     for s in 0..chunk_sectors {
                         let s_off = (s as usize) * ssz;
                         let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
-                        crypt_transform_sector(
-                            key,
-                            iv,
-                            &mut enc.as_mut_slice()[s_off..s_off + ssz],
-                        );
+                        crypt_encrypt_sector(key, iv, &mut enc.as_mut_slice()[s_off..s_off + ssz]);
                     }
-                    target.write_sync(start_sector + offset_in_entry, enc.as_slice())?;
+                    let res = target.write_sync(start_sector + offset_in_entry, enc.as_slice());
+                    for byte in enc.as_mut_slice().iter_mut() {
+                        unsafe { core::ptr::write_volatile(byte, 0) };
+                    }
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                    res?;
                 }
                 DmTargetKind::Zero => {}
                 DmTargetKind::Error => {
@@ -416,63 +429,231 @@ pub struct DmDevice {
     holder_gate: Mutex<DmHolderGate>,
 }
 
-/// Derive a deterministic 512-byte (or `sector_size`-byte) ChaCha-like sector
-/// keystream from `(key, sector_iv)` and XOR it in-place over `sector_buf`.
-/// Uses 8 quarter-rounds per 64-byte block (pure `no_std`, zero heap allocation).
-pub fn crypt_transform_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [u8]) {
-    #[inline]
-    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-        s[a] = s[a].wrapping_add(s[b]);
-        s[d] ^= s[a];
-        s[d] = s[d].rotate_left(16);
-        s[c] = s[c].wrapping_add(s[d]);
-        s[b] ^= s[c];
-        s[b] = s[b].rotate_left(12);
-        s[a] = s[a].wrapping_add(s[b]);
-        s[d] ^= s[a];
-        s[d] = s[d].rotate_left(8);
-        s[c] = s[c].wrapping_add(s[d]);
-        s[b] ^= s[c];
-        s[b] = s[b].rotate_left(7);
-    }
+// ============================================================================
+// IEEE 1619 AES-128-XTS Sector Encryption (pure `no_std`, zero heap alloc)
+// ============================================================================
 
-    let mut base = [0u32; 16];
-    base[0] = 0x6170_7865; // "expa"
-    base[1] = 0x3320_646e; // "nd 3"
-    base[2] = 0x7962_2d32; // "2-by"
-    base[3] = 0x6b20_6574; // "te k"
-    for i in 0..8 {
-        let off = i * 4;
-        base[4 + i] = u32::from_le_bytes([key[off], key[off + 1], key[off + 2], key[off + 3]]);
-    }
-    base[13] = (sector_iv & 0xffff_ffff) as u32;
-    base[14] = (sector_iv >> 32) as u32;
-    base[15] = 0x444d_4352; // "DMCR"
+#[rustfmt::skip]
+const AES_SBOX: [u8; 256] = [
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+];
 
-    for (blk_idx, chunk) in sector_buf.chunks_mut(64).enumerate() {
-        let mut init = base;
-        init[12] = blk_idx as u32;
-        let mut work = init;
-        for _ in 0..10 {
-            qr(&mut work, 0, 4, 8, 12);
-            qr(&mut work, 1, 5, 9, 13);
-            qr(&mut work, 2, 6, 10, 14);
-            qr(&mut work, 3, 7, 11, 15);
-            qr(&mut work, 0, 5, 10, 15);
-            qr(&mut work, 1, 6, 11, 12);
-            qr(&mut work, 2, 7, 8, 13);
-            qr(&mut work, 3, 4, 9, 14);
+#[rustfmt::skip]
+const AES_INV_SBOX: [u8; 256] = [
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d,
+];
+
+const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+#[inline]
+fn gf_xtime(a: u8) -> u8 {
+    (a << 1) ^ if (a & 0x80) != 0 { 0x1b } else { 0 }
+}
+
+#[inline]
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
         }
-        let mut ks = [0u8; 64];
+        a = gf_xtime(a);
+        b >>= 1;
+    }
+    p
+}
+
+fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
+    let mut rk = [[0u8; 16]; 11];
+    rk[0] = *key;
+    for r in 1..=10 {
+        let prev = rk[r - 1];
+        let mut t = [
+            AES_SBOX[prev[13] as usize] ^ AES_RCON[r - 1],
+            AES_SBOX[prev[14] as usize],
+            AES_SBOX[prev[15] as usize],
+            AES_SBOX[prev[12] as usize],
+        ];
+        for i in 0..4 {
+            t[i] ^= prev[i];
+            rk[r][i] = t[i];
+        }
+        for col in 1..4 {
+            let off = col * 4;
+            for i in 0..4 {
+                rk[r][off + i] = rk[r][off - 4 + i] ^ prev[off + i];
+            }
+        }
+    }
+    rk
+}
+
+fn aes128_encrypt_block(rk: &[[u8; 16]; 11], mut s: [u8; 16]) -> [u8; 16] {
+    for i in 0..16 {
+        s[i] ^= rk[0][i];
+    }
+    for round in 1..=10 {
+        for b in s.iter_mut() {
+            *b = AES_SBOX[*b as usize];
+        }
+        // ShiftRows
+        s = [
+            s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
+            s[1], s[6], s[11],
+        ];
+        if round < 10 {
+            // MixColumns
+            for c in 0..4 {
+                let i = c * 4;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                let t = a0 ^ a1 ^ a2 ^ a3;
+                s[i] ^= t ^ gf_xtime(a0 ^ a1);
+                s[i + 1] ^= t ^ gf_xtime(a1 ^ a2);
+                s[i + 2] ^= t ^ gf_xtime(a2 ^ a3);
+                s[i + 3] ^= t ^ gf_xtime(a3 ^ a0);
+            }
+        }
         for i in 0..16 {
-            let w = work[i].wrapping_add(init[i]).to_le_bytes();
-            ks[i * 4..i * 4 + 4].copy_from_slice(&w);
+            s[i] ^= rk[round][i];
         }
-        for (b, k) in chunk.iter_mut().zip(ks.iter()) {
-            *b ^= *k;
+    }
+    s
+}
+
+fn aes128_decrypt_block(rk: &[[u8; 16]; 11], mut s: [u8; 16]) -> [u8; 16] {
+    for i in 0..16 {
+        s[i] ^= rk[10][i];
+    }
+    for round in (0..10).rev() {
+        // InvShiftRows
+        s = [
+            s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
+            s[9], s[6], s[3],
+        ];
+        for b in s.iter_mut() {
+            *b = AES_INV_SBOX[*b as usize];
         }
+        for i in 0..16 {
+            s[i] ^= rk[round][i];
+        }
+        if round > 0 {
+            // InvMixColumns
+            for c in 0..4 {
+                let i = c * 4;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+                s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+                s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+                s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            }
+        }
+    }
+    s
+}
+
+#[inline]
+fn xts_mul_alpha(t: &mut [u8; 16]) {
+    let carry = (t[15] >> 7) & 1;
+    for i in (1..16).rev() {
+        t[i] = (t[i] << 1) | (t[i - 1] >> 7);
+    }
+    t[0] <<= 1;
+    if carry != 0 {
+        t[0] ^= 0x87;
     }
 }
+
+#[inline]
+fn zeroize_stack(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+fn xts_crypt_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [u8], encrypt: bool) {
+    let mut k1 = [0u8; 16];
+    let mut k2 = [0u8; 16];
+    k1.copy_from_slice(&key[0..16]);
+    k2.copy_from_slice(&key[16..32]);
+    let mut rk1 = aes128_expand_key(&k1);
+    let mut rk2 = aes128_expand_key(&k2);
+    zeroize_stack(&mut k1);
+    zeroize_stack(&mut k2);
+
+    let mut tweak_in = [0u8; 16];
+    tweak_in[0..8].copy_from_slice(&sector_iv.to_le_bytes());
+    let mut tweak = aes128_encrypt_block(&rk2, tweak_in);
+
+    for chunk in sector_buf.chunks_exact_mut(16) {
+        let mut blk = [0u8; 16];
+        for i in 0..16 {
+            blk[i] = chunk[i] ^ tweak[i];
+        }
+        blk = if encrypt {
+            aes128_encrypt_block(&rk1, blk)
+        } else {
+            aes128_decrypt_block(&rk1, blk)
+        };
+        for i in 0..16 {
+            chunk[i] = blk[i] ^ tweak[i];
+        }
+        xts_mul_alpha(&mut tweak);
+    }
+
+    zeroize_stack(&mut tweak);
+    for round in rk1.iter_mut() {
+        zeroize_stack(round);
+    }
+    for round in rk2.iter_mut() {
+        zeroize_stack(round);
+    }
+}
+
+/// Encrypt one disk sector in-place using IEEE 1619 AES-128-XTS (`key[0..16]` =
+/// data key, `key[16..32]` = tweak key, `sector_iv` = 64-bit tweak unit number).
+pub fn crypt_encrypt_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [u8]) {
+    xts_crypt_sector(key, sector_iv, sector_buf, true);
+}
+
+/// Decrypt one disk sector in-place using IEEE 1619 AES-128-XTS.
+pub fn crypt_decrypt_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [u8]) {
+    xts_crypt_sector(key, sector_iv, sector_buf, false);
+}
+
+/// Global graph serialization lock preventing concurrent `stage_inactive_table`
+/// calls on distinct `DmDevice` instances from forming an AB-BA cycle.
+static DM_GRAPH_LOCK: Mutex<()> = Mutex::new(());
 
 impl DmDevice {
     /// Construct an empty device-mapper block device (used by `DM_DEV_CREATE` so
@@ -691,6 +872,9 @@ impl DmDevice {
         read_only: bool,
         entries: Vec<DmTableEntry>,
     ) -> Result<(), BlockError> {
+        // Serialize graph cycle checks + inactive publication globally so two
+        // concurrent `stage_inactive_table` calls cannot form an AB-BA cycle.
+        let _graph_guard = DM_GRAPH_LOCK.lock();
         // Check for direct or indirect dependency cycles BEFORE acquiring our own write lock
         // (avoids self-deadlock if a target points directly back to `self`).
         if Self::entries_depend_on(&self.name, &entries, 0) {
@@ -998,6 +1182,27 @@ impl BlockDevice for DmDevice {
     }
 
     fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
+        // Enforce LSM file-permission hook identically to VirtioBlkDevice / Nvme / Ahci / UsbMsc.
+        if let Some(tag) = bio.sec_tag {
+            let task = lsm::ProcessCtx::new(
+                tag.pid as usize,
+                tag.pid as usize,
+                tag.uid,
+                tag.uid,
+                tag.uid,
+                tag.uid,
+            );
+            let access_mask = match bio.op {
+                BioOp::Read => 0x04,                                  // MAY_READ
+                BioOp::Write | BioOp::Discard | BioOp::Flush => 0x02, // MAY_WRITE
+            };
+            let file_ctx = lsm::FileCtx::new(tag.ino, tag.mode, tag.path_hash);
+            if lsm::hook_file_permission(&task, file_ctx.inode, access_mask).is_err() {
+                bio.complete(Err(BlockError::PermissionDenied));
+                return Err(BlockError::PermissionDenied);
+            }
+        }
+
         // Hold `rmw_lock` on Write BIOs (same lock order as `write_bytes_at`:
         // `rmw_lock` -> `state.read()`) so full-sector BIO writes serialize with
         // partial-sector read-modify-write updates; hold ONE table read lock
@@ -1011,61 +1216,115 @@ impl BlockDevice for DmDevice {
                 Err(BlockError::Busy)
             } else if let Some(table) = st.active.as_ref() {
                 let ssz = table.sector_size as usize;
-                match bio.op {
-                    BioOp::Flush => table.flush().map(|()| 0),
-                    BioOp::Read => {
-                        let mut cur_sector = bio.sector;
-                        let mut total = 0usize;
-                        let mut err = None;
-                        for vec in bio.vecs.as_mut_slice().iter_mut() {
-                            let len = vec.len();
+                // Pre-validate every BIO vector and sector span before executing
+                // any I/O so malformed trailing vectors never leave partial writes.
+                let precheck = (|| -> Result<(), BlockError> {
+                    if matches!(bio.op, BioOp::Read | BioOp::Write) {
+                        if bio.vecs.is_empty() {
+                            return Err(BlockError::Invalid);
+                        }
+                        if matches!(bio.op, BioOp::Write) && table.read_only {
+                            return Err(BlockError::ReadOnly);
+                        }
+                        let mut check_sector = bio.sector;
+                        let mut total_bytes = 0usize;
+                        for v in bio.vecs.as_slice().iter() {
+                            let len = v.len();
                             if len == 0 || (len % ssz) != 0 {
-                                err = Some(BlockError::Invalid);
-                                break;
+                                return Err(BlockError::Invalid);
                             }
-                            match table.read_sync(cur_sector, vec.as_mut_slice()) {
-                                Ok(n) => {
-                                    total += n;
-                                    cur_sector += (len / ssz) as u64;
-                                }
-                                Err(e) => {
-                                    err = Some(e);
-                                    break;
-                                }
+                            total_bytes =
+                                total_bytes.checked_add(len).ok_or(BlockError::TooLarge)?;
+                            let sectors = (len / ssz) as u64;
+                            let end_sector = check_sector
+                                .checked_add(sectors)
+                                .ok_or(BlockError::Invalid)?;
+                            if end_sector > table.total_sectors {
+                                return Err(BlockError::Invalid);
                             }
+                            check_sector = end_sector;
                         }
-                        match err {
-                            Some(e) => Err(e),
-                            None => Ok(total),
-                        }
+                        let _ = total_bytes;
                     }
-                    BioOp::Write => {
-                        let mut cur_sector = bio.sector;
-                        let mut total = 0usize;
-                        let mut err = None;
-                        for vec in bio.vecs.as_slice().iter() {
-                            let len = vec.len();
-                            if len == 0 || (len % ssz) != 0 {
-                                err = Some(BlockError::Invalid);
-                                break;
+                    Ok(())
+                })();
+                if let Err(e) = precheck {
+                    Err(e)
+                } else {
+                    match bio.op {
+                        BioOp::Flush => table.flush().map(|()| 0),
+                        BioOp::Read => {
+                            let mut cur_sector = bio.sector;
+                            let mut total = 0usize;
+                            let mut err = None;
+                            for vec in bio.vecs.as_mut_slice().iter_mut() {
+                                let len = vec.len();
+                                match table.read_sync(cur_sector, vec.as_mut_slice()) {
+                                    Ok(n) => {
+                                        total = match total.checked_add(n) {
+                                            Some(v) => v,
+                                            None => {
+                                                err = Some(BlockError::TooLarge);
+                                                break;
+                                            }
+                                        };
+                                        cur_sector =
+                                            match cur_sector.checked_add((len / ssz) as u64) {
+                                                Some(s) => s,
+                                                None => {
+                                                    err = Some(BlockError::Invalid);
+                                                    break;
+                                                }
+                                            };
+                                    }
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
                             }
-                            match table.write_sync(cur_sector, vec.as_slice()) {
-                                Ok(n) => {
-                                    total += n;
-                                    cur_sector += (len / ssz) as u64;
-                                }
-                                Err(e) => {
-                                    err = Some(e);
-                                    break;
-                                }
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(total),
                             }
                         }
-                        match err {
-                            Some(e) => Err(e),
-                            None => Ok(total),
+                        BioOp::Write => {
+                            let mut cur_sector = bio.sector;
+                            let mut total = 0usize;
+                            let mut err = None;
+                            for vec in bio.vecs.as_slice().iter() {
+                                let len = vec.len();
+                                match table.write_sync(cur_sector, vec.as_slice()) {
+                                    Ok(n) => {
+                                        total = match total.checked_add(n) {
+                                            Some(v) => v,
+                                            None => {
+                                                err = Some(BlockError::TooLarge);
+                                                break;
+                                            }
+                                        };
+                                        cur_sector =
+                                            match cur_sector.checked_add((len / ssz) as u64) {
+                                                Some(s) => s,
+                                                None => {
+                                                    err = Some(BlockError::Invalid);
+                                                    break;
+                                                }
+                                            };
+                                    }
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(total),
+                            }
                         }
+                        BioOp::Discard => Err(BlockError::NotSupported),
                     }
-                    BioOp::Discard => Err(BlockError::NotSupported),
                 }
             } else {
                 Err(BlockError::Offline)
@@ -1514,5 +1773,41 @@ mod tests {
         dm.read_sync(1, &mut still_active)
             .expect("new table after resume");
         assert!(still_active.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn dm_crypt_aes_xts_blocks_many_time_pad_and_tweaks_by_sector() {
+        let key = [0x42u8; 32];
+        let p1 = [0x11u8; 512];
+        let mut p2 = [0x11u8; 512];
+        p2[0] ^= 0x01; // Flip a single bit in block 0.
+
+        let mut c1 = p1;
+        let mut c2 = p2;
+        crypt_encrypt_sector(&key, 7, &mut c1);
+        crypt_encrypt_sector(&key, 7, &mut c2);
+
+        // Under AES-XTS, flipping 1 plaintext bit avalanches across the 16-byte
+        // cipher block, so `C1 ^ C2 != P1 ^ P2` (no stream-cipher keystream reuse).
+        let diff_bytes = (0..16)
+            .filter(|&i| (c1[i] ^ c2[i]) != (p1[i] ^ p2[i]))
+            .count();
+        assert!(
+            diff_bytes >= 8,
+            "expected AES block avalanche, got {diff_bytes}"
+        );
+
+        // Same plaintext on a different sector produces a different ciphertext.
+        let mut c_other_sector = p1;
+        crypt_encrypt_sector(&key, 8, &mut c_other_sector);
+        assert_ne!(c1, c_other_sector);
+
+        // Exact decryption roundtrip.
+        crypt_decrypt_sector(&key, 7, &mut c1);
+        crypt_decrypt_sector(&key, 7, &mut c2);
+        crypt_decrypt_sector(&key, 8, &mut c_other_sector);
+        assert_eq!(c1, p1);
+        assert_eq!(c2, p2);
+        assert_eq!(c_other_sector, p1);
     }
 }

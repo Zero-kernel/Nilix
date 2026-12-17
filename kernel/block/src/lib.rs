@@ -234,11 +234,8 @@ impl BioVec {
         if len > MAX_BIO_BYTES {
             return Err(BlockError::TooLarge);
         }
-        let mut data = AdmittedVec::new(HeapClass::BlockingIo);
-        data.try_reserve_exact(len).map_err(|_| BlockError::NoMem)?;
-        for _ in 0..len {
-            data.push_reserved(0).map_err(|_| BlockError::NoMem)?;
-        }
+        let data =
+            AdmittedVec::try_zeroed(HeapClass::BlockingIo, len).map_err(|_| BlockError::NoMem)?;
         Ok(Self { data })
     }
 
@@ -513,7 +510,8 @@ impl Bio {
 
 /// Fixed-capacity IRQ-safe ring for deferred BIO completions drained by
 /// `SoftirqVec::Block`. Zero heap allocation in completion/IRQ context.
-const ASYNC_BIO_COMPLETION_RING_CAP: usize = 64;
+const ASYNC_BIO_COMPLETION_RING_CAP: usize = 256;
+const ASYNC_BIO_DRAIN_BATCH_CAP: usize = 32;
 
 struct AsyncBioCompletionRing {
     slots: [Option<(Bio, BioResult)>; ASYNC_BIO_COMPLETION_RING_CAP],
@@ -625,22 +623,55 @@ pub fn pending_async_bio_completions() -> usize {
     ASYNC_BIO_PENDING.load(Ordering::Acquire)
 }
 
+/// Static overflow reserve used exclusively when `complete_bio_async` is
+/// called from hard-IRQ context (`IF == 0`) and the primary ring is full,
+/// ensuring zero heap deallocation inside hard-IRQ context.
+static ASYNC_BIO_IRQ_OVERFLOW: Mutex<AsyncBioCompletionRing> =
+    Mutex::new(AsyncBioCompletionRing::new());
+
 /// Enqueue a completed BIO for lock-free deferred completion in `SoftirqVec::Block`.
 ///
-/// Safe to call from hard-IRQ context (zero heap allocation). If the bounded
-/// ring is full, completes `bio` inline after releasing the ring lock so no
-/// completion can ever be lost.
+/// Safe to call from hard-IRQ context (zero heap allocation or deallocation).
+/// In process/softirq context (`IF == 1`), falls back to inline completion if
+/// the ring is full; in hard-IRQ context (`IF == 0`), spills into the static
+/// overflow reserve so `Bio::drop` never invokes the global heap allocator from
+/// an interrupt handler.
 pub fn complete_bio_async(bio: Bio, result: BioResult) {
     let overflow = with_completion_ring_irq_saved(|ring| match ring.push((bio, result)) {
         Ok(()) => {
-            ASYNC_BIO_PENDING.store(ring.len, Ordering::Release);
+            ASYNC_BIO_PENDING.fetch_add(1, Ordering::AcqRel);
             ASYNC_BIO_DEFERRED_ENQUEUED.fetch_add(1, Ordering::Relaxed);
             None
         }
         Err(item) => Some(item),
     });
     if let Some((bio, result)) = overflow {
-        bio.complete(result);
+        #[cfg(target_os = "none")]
+        let in_hard_irq = !x86_64::instructions::interrupts::are_enabled();
+        #[cfg(not(target_os = "none"))]
+        let in_hard_irq = false;
+
+        if in_hard_irq {
+            let spilled = {
+                let mut reserve = ASYNC_BIO_IRQ_OVERFLOW.lock();
+                match reserve.push((bio, result)) {
+                    Ok(()) => {
+                        ASYNC_BIO_PENDING.fetch_add(1, Ordering::AcqRel);
+                        ASYNC_BIO_DEFERRED_ENQUEUED.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                    Err(item) => Some(item),
+                }
+            };
+            if let Some(item) = spilled {
+                // Both 256-slot rings are completely saturated in hard-IRQ context;
+                // never invoke the global heap allocator (`Drop for Bio`) with IF=0.
+                core::mem::forget(item);
+            }
+            raise_block_softirq();
+        } else {
+            bio.complete(result);
+        }
     } else {
         raise_block_softirq();
     }
@@ -653,29 +684,38 @@ pub fn drain_async_bio_completions(budget: usize) -> usize {
     if budget == 0 || ASYNC_BIO_PENDING.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    let cap = budget.min(ASYNC_BIO_COMPLETION_RING_CAP);
-    let mut batch: [Option<(Bio, BioResult)>; ASYNC_BIO_COMPLETION_RING_CAP] =
-        [const { None }; ASYNC_BIO_COMPLETION_RING_CAP];
-    let mut count = 0usize;
-    with_completion_ring_irq_saved(|ring| {
-        while count < cap {
-            let Some(item) = ring.pop() else {
-                break;
-            };
-            batch[count] = Some(item);
-            count += 1;
+    let mut total_drained = 0usize;
+    while total_drained < budget {
+        let cap = (budget - total_drained).min(ASYNC_BIO_DRAIN_BATCH_CAP);
+        let mut batch: [Option<(Bio, BioResult)>; ASYNC_BIO_DRAIN_BATCH_CAP] =
+            [const { None }; ASYNC_BIO_DRAIN_BATCH_CAP];
+        let mut count = 0usize;
+        with_completion_ring_irq_saved(|ring| {
+            let mut reserve = ASYNC_BIO_IRQ_OVERFLOW.lock();
+            while count < cap {
+                let item = ring.pop().or_else(|| reserve.pop());
+                let Some(item) = item else {
+                    break;
+                };
+                batch[count] = Some(item);
+                count += 1;
+            }
+            ASYNC_BIO_PENDING.store(ring.len + reserve.len, Ordering::Release);
+        });
+        if count == 0 {
+            break;
         }
-        ASYNC_BIO_PENDING.store(ring.len, Ordering::Release);
-    });
-    for slot in batch.iter_mut().take(count) {
-        if let Some((bio, result)) = slot.take() {
-            bio.complete(result);
+        for slot in batch.iter_mut().take(count) {
+            if let Some((bio, result)) = slot.take() {
+                bio.complete(result);
+            }
         }
+        total_drained += count;
     }
-    if count > 0 {
-        ASYNC_BIO_DEFERRED_DRAINED.fetch_add(count as u64, Ordering::Relaxed);
+    if total_drained > 0 {
+        ASYNC_BIO_DEFERRED_DRAINED.fetch_add(total_drained as u64, Ordering::Relaxed);
     }
-    count
+    total_drained
 }
 
 /// Terminal callback invoked once every BIO in a [`BioChain`] finishes.
@@ -715,10 +755,31 @@ impl BioChainState {
         }
     }
 
+    #[inline]
+    fn with_on_complete_irq_saved<R>(
+        &self,
+        f: impl FnOnce(&mut Option<BioChainComplete>) -> R,
+    ) -> R {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut guard = self.on_complete.lock();
+                f(&mut guard)
+            })
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let mut guard = self.on_complete.lock();
+            f(&mut guard)
+        }
+    }
+
     fn release_ref(&self) {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.completed.store(true, Ordering::Release);
-            let cb = self.on_complete.lock().take();
+            let cb = self.with_on_complete_irq_saved(|slot| {
+                self.completed.store(true, Ordering::Release);
+                slot.take()
+            });
             if let Some(cb) = cb {
                 cb(self.result_snapshot());
             }
@@ -794,9 +855,20 @@ impl BioChain {
     }
 
     /// Install an optional terminal callback invoked once all chained BIOs
-    /// finish and [`Self::finish`] has been called.
+    /// finish and [`Self::finish`] has been called. If the chain has already
+    /// completed, invokes `cb` immediately outside the lock.
     pub fn set_completion(&self, cb: BioChainComplete) {
-        *self.state.on_complete.lock() = Some(cb);
+        let immediate = self.state.with_on_complete_irq_saved(|slot| {
+            if self.state.completed.load(Ordering::Acquire) {
+                Some(cb)
+            } else {
+                *slot = Some(cb);
+                None
+            }
+        });
+        if let Some(cb) = immediate {
+            cb(self.state.result_snapshot());
+        }
     }
 
     /// Attach `bio` to this chain and submit it asynchronously to `dev`.
@@ -1287,19 +1359,67 @@ impl BlockDeviceRegistry {
             .position(Option::is_none)
             .ok_or(BlockError::NoMem)?;
 
-        // Use fetch_update + checked_add to prevent minor number
-        // wrapping on overflow, following the R105-5 pattern.
-        let minor = self
-            .next_minor
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
-                (id <= u32::MAX as u64).then(|| id + 1)
-            })
-            .map_err(|_| BlockError::NoMem)?;
-        let minor = u32::try_from(minor).map_err(|_| BlockError::NoMem)?;
+        let minor = self.allocate_unique_minor(
+            &devices[..],
+            &[],
+            &[],
+            device.dev_major(),
+            device.dev_minor_override(),
+        )?;
 
         devices[slot] = Some(RegisteredDevice { device, minor });
 
         Ok(minor)
+    }
+
+    /// Allocate a monotonically increasing minor number for `(major, explicit_minor)`,
+    /// rejecting collisions on explicit overrides and skipping over minors already
+    /// reserved by explicit overrides when auto-assigning.
+    fn allocate_unique_minor(
+        &self,
+        devices: &[Option<RegisteredDevice>],
+        remove_names: &[&str],
+        planned: &[(u32, u32)],
+        major: u32,
+        explicit_minor: Option<u32>,
+    ) -> Result<u32, BlockError> {
+        let collides = |candidate_minor: u32| -> bool {
+            planned.contains(&(major, candidate_minor))
+                || devices.iter().flatten().any(|reg| {
+                    !remove_names.contains(&reg.device.name())
+                        && reg.device.dev_major() == major
+                        && reg.device.dev_minor_override().unwrap_or(reg.minor) == candidate_minor
+                })
+        };
+
+        if let Some(explicit) = explicit_minor {
+            if collides(explicit) {
+                return Err(BlockError::Invalid);
+            }
+            let minor = self
+                .next_minor
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
+                    (id <= u32::MAX as u64).then(|| id + 1)
+                })
+                .map_err(|_| BlockError::NoMem)?;
+            return u32::try_from(minor).map_err(|_| BlockError::NoMem);
+        }
+
+        // Auto-assigned minor: skip past any minor already claimed by an explicit
+        // override on the same major (bounded by MAX_BLOCK_DEVICES + 1).
+        for _ in 0..=MAX_BLOCK_DEVICES {
+            let minor = self
+                .next_minor
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
+                    (id <= u32::MAX as u64).then(|| id + 1)
+                })
+                .map_err(|_| BlockError::NoMem)?;
+            let minor = u32::try_from(minor).map_err(|_| BlockError::NoMem)?;
+            if !collides(minor) {
+                return Ok(minor);
+            }
+        }
+        Err(BlockError::NoMem)
     }
 
     /// Atomically replace `remove_names` with `add_devices` under a single
@@ -1319,6 +1439,10 @@ impl BlockDeviceRegistry {
             .map_err(|_| BlockError::NoMem)?;
         let mut minors: Vec<u32> = Vec::new();
         minors
+            .try_reserve_exact(add_devices.len())
+            .map_err(|_| BlockError::NoMem)?;
+        let mut planned_rdevs: Vec<(u32, u32)> = Vec::new();
+        planned_rdevs
             .try_reserve_exact(add_devices.len())
             .map_err(|_| BlockError::NoMem)?;
 
@@ -1352,15 +1476,20 @@ impl BlockDeviceRegistry {
             return Err(BlockError::NoMem);
         }
 
-        // Pre-allocate minor numbers atomically before mutating any slot.
-        for _ in 0..add_devices.len() {
-            let minor = self
-                .next_minor
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| {
-                    (id <= u32::MAX as u64).then(|| id + 1)
-                })
-                .map_err(|_| BlockError::NoMem)?;
-            let minor = u32::try_from(minor).map_err(|_| BlockError::NoMem)?;
+        // Pre-allocate collision-free minor numbers atomically before mutating any slot.
+        for dev in add_devices {
+            let major = dev.dev_major();
+            let explicit = dev.dev_minor_override();
+            let minor = self.allocate_unique_minor(
+                &devices[..],
+                remove_names,
+                &planned_rdevs,
+                major,
+                explicit,
+            )?;
+            let effective_minor = explicit.unwrap_or(minor);
+            // lint-fallible: PREALLOCATED(try_reserve_exact(add_devices.len()) above)
+            planned_rdevs.push((major, effective_minor));
             // lint-fallible: PREALLOCATED(try_reserve_exact(add_devices.len()) above)
             minors.push(minor);
         }
@@ -1411,6 +1540,12 @@ impl BlockDeviceRegistry {
                 devices[orig_idx] = Some(reg);
             } else if let Some(empty) = devices.iter_mut().find(|s| s.is_none()) {
                 *empty = Some(reg);
+            } else {
+                klog!(
+                    Error,
+                    "[block] restore_devices: registry full; could not restore /dev/{}",
+                    reg.device.name()
+                );
             }
         }
     }
@@ -1427,6 +1562,8 @@ impl BlockDeviceRegistry {
             })
             .ok_or(BlockError::NotFound)?;
         devices[pos] = None;
+        drop(devices);
+        BLOCK_QUEUE_POLICIES.lock().retain(|p| p.name != name);
         Ok(())
     }
 
@@ -1618,6 +1755,7 @@ pub fn set_device_scheduler(name: &str, sched_str: &str) -> Result<BlockSchedule
         .try_reserve_exact(name.len())
         .map_err(|_| BlockError::NoMem)?;
     owned.push_str(name);
+    policies.try_reserve(1).map_err(|_| BlockError::NoMem)?;
     policies.push(DeviceQueuePolicy {
         name: owned,
         scheduler: kind,
@@ -1932,8 +2070,8 @@ struct BlockMmioWindow {
 }
 
 struct BlockPciMmioMapping {
-    allocator: Option<spin::MutexGuard<'static, u64>>,
     reservation_start: u64,
+    reservation_end: u64,
     phys_anchor: u64,
     virt_anchor: u64,
     windows: [BlockMmioWindow; 4],
@@ -1945,16 +2083,12 @@ struct BlockPciMmioMapping {
 impl BlockPciMmioMapping {
     fn commit(mut self) {
         self.committed = true;
-        drop(self.allocator.take());
     }
 
     /// Preserve the VA reservation and live mappings for hardware whose DMA
-    /// quiescence is ambiguous, but release the allocator serialization guard.
-    /// Forgetting `self` would also forget that guard and permanently deadlock
-    /// every later block-device probe.
+    /// quiescence is ambiguous.
     fn quarantine(mut self) {
         self.committed = true;
-        drop(self.allocator.take());
     }
 }
 
@@ -1978,8 +2112,12 @@ impl Drop for BlockPciMmioMapping {
                 .unwrap_or_else(|_| panic!("RF186-4: virtio-blk MMIO rollback failed"));
             }
         }
-        if let Some(offset) = self.allocator.as_mut() {
-            **offset = self.reservation_start;
+        // Reclaim the bump-allocator VA span only if no subsequent reservation
+        // advanced `HIGH_MMIO_OFFSET`. Releasing `HIGH_MMIO_OFFSET` immediately
+        // after `map_block_pci_mmio` prevents ABBA inversion against `PCI_CONFIG_LOCK`.
+        let mut offset = HIGH_MMIO_OFFSET.lock();
+        if *offset == self.reservation_end {
+            *offset = self.reservation_start;
         }
     }
 }
@@ -2057,7 +2195,7 @@ unsafe fn map_block_pci_mmio(
     let span = span_end
         .checked_sub(phys_anchor)
         .ok_or(BlockError::Invalid)?;
-    let allocator = HIGH_MMIO_OFFSET.lock();
+    let mut allocator = HIGH_MMIO_OFFSET.lock();
     let reservation_start = *allocator;
     let reservation_end = reservation_start
         .checked_add(span)
@@ -2072,9 +2210,13 @@ unsafe fn map_block_pci_mmio(
     let virt_offset = virt_anchor
         .checked_sub(phys_anchor)
         .ok_or(BlockError::Invalid)?;
+    // Advance the bump cursor before releasing `HIGH_MMIO_OFFSET` so Drop can
+    // unwind cleanly without holding `HIGH_MMIO_OFFSET` across probe/PCI calls.
+    *allocator = reservation_end;
+    drop(allocator);
     let mut transaction = BlockPciMmioMapping {
-        allocator: Some(allocator),
         reservation_start,
+        reservation_end,
         phys_anchor,
         virt_anchor,
         windows,
@@ -2103,10 +2245,6 @@ unsafe fn map_block_pci_mmio(
         transaction.windows[transaction.window_count] = window;
         transaction.window_count += 1;
     }
-    **transaction
-        .allocator
-        .as_mut()
-        .expect("MMIO allocator guard") = reservation_end;
     Ok(transaction)
 }
 
@@ -2178,13 +2316,16 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
 
     // Then, try PCI transport (virtio-pci modern)
     klog_always!("[BLOCK-PROBE] pci scan begin");
-    if let Some((pci_id, pci_addrs, name)) = pci::probe_virtio_blk(iommu_required) {
+    if let Some((pci_id, pci_addrs, name, iommu_attached)) = pci::probe_virtio_blk(iommu_required) {
         klog_always!("[BLOCK-PROBE] pci capabilities ready; map begin");
         let mapping = match unsafe { map_block_pci_mmio(&pci_addrs) } {
             Ok(mapping) => mapping,
             Err(e) => {
                 if !pci::disable_memory_and_bus_master(pci_id) {
                     panic!("RF186-4: cannot fail closed after virtio-blk MMIO mapping failure");
+                }
+                if iommu_attached {
+                    let _ = iommu::detach_device(pci_id);
                 }
                 klog!(
                     Error,
@@ -2221,6 +2362,9 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
             Err(e) => {
                 if !pci::disable_memory_and_bus_master(pci_id) {
                     panic!("RF186-4: cannot fail closed after virtio-blk probe failure");
+                }
+                if iommu_attached {
+                    let _ = iommu::detach_device(pci_id);
                 }
                 klog!(Warn,
                     "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?} (bus master disabled)",

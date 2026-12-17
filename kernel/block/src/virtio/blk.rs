@@ -26,7 +26,7 @@ use super::{
     VirtioPciAddrs, VirtioPciTransport, VirtioTransport, VringAvail, VringDesc, VringUsed,
     VringUsedElem, VIRTIO_DEVICE_BLK, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE,
     VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
-    VIRTIO_VERSION_LEGACY, VIRTIO_VERSION_MODERN, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+    VIRTIO_VERSION_MODERN, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
 };
 use crate::{Bio, BioOp, BioResult, BlockDevice, BlockError, BlockGeometry};
 
@@ -807,9 +807,9 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotFound);
         }
 
-        // Check version
+        // Check version: modern VirtIO 1.0+ registers only.
         let version = transport.version();
-        if version != VIRTIO_VERSION_LEGACY && version != VIRTIO_VERSION_MODERN {
+        if version != VIRTIO_VERSION_MODERN {
             return Err(BlockError::NotSupported);
         }
 
@@ -839,12 +839,12 @@ impl VirtioBlkDevice {
         // Read device features
         let device_features = transport.device_features();
 
-        // Select features we want
-        let mut driver_features = 0u64;
-        // Modern virtio devices (1.0+) require VIRTIO_F_VERSION_1 to be acknowledged
-        if device_features & VIRTIO_F_VERSION_1 != 0 {
-            driver_features |= VIRTIO_F_VERSION_1;
+        // Modern virtio devices (1.0+) MUST offer VIRTIO_F_VERSION_1.
+        if device_features & VIRTIO_F_VERSION_1 == 0 {
+            Self::reset_probe_transport(transport, pci_id, "missing VIRTIO_F_VERSION_1")?;
+            return Err(BlockError::NotSupported);
         }
+        let mut driver_features = VIRTIO_F_VERSION_1;
         if device_features & blk_features::VIRTIO_BLK_F_RO != 0 {
             driver_features |= blk_features::VIRTIO_BLK_F_RO;
         }
@@ -990,7 +990,8 @@ impl VirtioBlkDevice {
                 return Err(error);
             }
         };
-        let queue_phys = virtqueue_dma.phys();
+        // Program DMA/IOMMU bus address (IOVA) for virtqueue rings.
+        let queue_phys = virtqueue_dma.iova();
 
         // Get notify offset for PCI transport
         let notify_off = transport.queue_notify_off(0);
@@ -1230,8 +1231,23 @@ impl VirtioBlkDevice {
             abandoned,
         } = meta;
 
-        // Read status from DMA buffer
-        let status = unsafe { core::ptr::read(header_status_dma.virt_ptr().add(header_size)) };
+        // Ensure DMA writes from the device are observed before reading the
+        // device-written status byte with volatile semantics, and validate
+        // `used.len` against the descriptor writable span.
+        rmb();
+        let raw_status =
+            unsafe { core::ptr::read_volatile(header_status_dma.virt_ptr().add(header_size)) };
+        let (status, protocol_violation) =
+            completion::validate_used_len(&kind, raw_status, used.len);
+        if protocol_violation {
+            klog!(
+                Error,
+                "[virtio-blk] SECURITY: used.len={} exceeded writable span for head={}; quarantining queue",
+                used.len,
+                head
+            );
+            self.queue.reject_unknown_completion(used.id);
+        }
 
         // Only owned DMA leaves completion. Caller copy-back happens
         // later through do_request's still-live mutable slice, never a raw address.
@@ -1443,6 +1459,23 @@ impl VirtioBlkDevice {
 
             let status = self.transport.status();
             self.transport.set_status(status | VIRTIO_STATUS_DRIVER);
+
+            // Re-read authoritative device features after reset and ensure the
+            // device did not drop negotiated features or toggle read-only state.
+            let reset_device_features = self.transport.device_features();
+            if (reset_device_features & driver_features) != driver_features
+                || (reset_device_features & blk_features::VIRTIO_BLK_F_RO)
+                    != (driver_features & blk_features::VIRTIO_BLK_F_RO)
+            {
+                self.transport.set_status(status | VIRTIO_STATUS_FAILED);
+                klog!(
+                    Error,
+                    "[virtio-blk] post-reset device feature set changed (wanted={:#x}, got={:#x})",
+                    driver_features,
+                    reset_device_features
+                );
+                return Err(BlockError::NotSupported);
+            }
 
             self.transport.write_driver_features(driver_features);
 
@@ -1717,8 +1750,8 @@ impl VirtioBlkDevice {
             );
             core::ptr::write(header_status_dma.virt_ptr().add(header_size), 0xFFu8);
         }
-        let header_phys = header_status_dma.phys();
-        let status_phys = header_status_dma.phys() + header_size as u64;
+        let header_phys = header_status_dma.iova();
+        let status_phys = header_status_dma.iova() + header_size as u64;
 
         // DMA bounce buffer for data with on-demand IOMMU mapping
         let data_dma = match self.acquire_dma_buffer(buf_len, false) {
@@ -1793,7 +1826,7 @@ impl VirtioBlkDevice {
 
             // Descriptor 1: Data buffer (use DMA bounce buffer)
             let d1 = self.queue.desc(desc1);
-            d1.addr = data_dma.phys();
+            d1.addr = data_dma.iova();
             d1.len = buf_len as u32;
             d1.flags = VRING_DESC_F_NEXT | if is_write { 0 } else { VRING_DESC_F_WRITE };
             d1.next = desc2;
@@ -2096,19 +2129,19 @@ impl VirtioBlkDevice {
                 }
                 let [desc0, desc1, desc2] = descs[i];
                 let d0 = self.queue.desc(desc0);
-                d0.addr = hdr_dma.phys();
+                d0.addr = hdr_dma.iova();
                 d0.len = header_size as u32;
                 d0.flags = VRING_DESC_F_NEXT;
                 d0.next = desc1;
 
                 let d1 = self.queue.desc(desc1);
-                d1.addr = data_dma.phys();
+                d1.addr = data_dma.iova();
                 d1.len = buf_len as u32;
                 d1.flags = VRING_DESC_F_NEXT;
                 d1.next = desc2;
 
                 let d2 = self.queue.desc(desc2);
-                d2.addr = hdr_dma.phys() + header_size as u64;
+                d2.addr = hdr_dma.iova() + header_size as u64;
                 d2.len = 1;
                 d2.flags = VRING_DESC_F_WRITE;
                 d2.next = 0;
@@ -2494,8 +2527,8 @@ impl BlockDevice for VirtioBlkDevice {
             );
             core::ptr::write(header_status_dma.virt_ptr().add(header_size), 0xFFu8);
         }
-        let header_phys = header_status_dma.phys();
-        let status_phys = header_status_dma.phys() + header_size as u64;
+        let header_phys = header_status_dma.iova();
+        let status_phys = header_status_dma.iova() + header_size as u64;
 
         // Allocate descriptors (header + status, no data buffer for flush)
         let desc0 = match self.queue.alloc_desc() {

@@ -239,9 +239,11 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                 }
                 let expected = transfer_len - residue;
                 if require_exact_data && (residue != 0 || transferred != transfer_len) {
+                    self.trigger_reset_recovery();
                     return Err(BotError::Block(BlockError::Io));
                 }
                 if transferred < expected {
+                    self.trigger_reset_recovery();
                     return Err(BotError::Block(BlockError::Io));
                 }
                 Ok(expected)
@@ -351,6 +353,11 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
         if inq_len < 8 {
             return Err(BlockError::Invalid);
         }
+        // Reject disconnected/unsupported LUNs via SCSI Peripheral Qualifier (bits 7:5).
+        let pq = (inq[0] >> 5) & 0x07;
+        if pq != 0 {
+            return Err(BlockError::NotFound);
+        }
         let pdt = inq[0] & 0x1F;
         let (dev_major, read_only) = match pdt {
             SCSI_PDT_DIRECT_ACCESS => (BLOCK_DEV_MAJOR, force_read_only),
@@ -404,9 +411,7 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
         let max_sectors_per_cmd = ((USB_MSC_MAX_XFER_BYTES / (sector_size as usize)).max(1)) as u32;
 
         let dev_minor_override = if dev_major == SR_DEV_MAJOR {
-            name.strip_prefix("sr")
-                .and_then(|s| s.parse::<u32>().ok())
-                .or(Some(0))
+            name.strip_prefix("sr").and_then(|s| s.parse::<u32>().ok())
         } else {
             None
         };
@@ -954,34 +959,35 @@ mod tests {
         assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Io));
         assert_eq!(state_ref.lock().reset_count, 2);
 
-        // Nonzero residue on READ (10) rejected fail-closed.
+        // Nonzero residue on READ (10) rejected fail-closed and triggers reset_recovery.
         state_ref.lock().fault = FaultMode::NonZeroResidue;
         assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Io));
+        assert_eq!(state_ref.lock().reset_count, 3);
 
         // Phase Error (CSW status = 2) with failed reset_recovery latches
         // recovery state and blocks further CBWs until reset succeeds.
         state_ref.lock().fault = FaultMode::PhaseError;
         state_ref.lock().fail_reset = true;
         assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Io));
-        assert_eq!(state_ref.lock().reset_count, 3);
+        assert_eq!(state_ref.lock().reset_count, 4);
         let cbws_after_phase = state_ref.lock().cbw_count;
 
         // Next command must NOT send a CBW while reset still fails.
         state_ref.lock().fault = FaultMode::None;
         assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Offline));
         assert_eq!(state_ref.lock().cbw_count, cbws_after_phase);
-        assert_eq!(state_ref.lock().reset_count, 4);
+        assert_eq!(state_ref.lock().reset_count, 5);
 
         // Once reset_recovery succeeds, transport resumes cleanly.
         state_ref.lock().fail_reset = false;
         assert_eq!(dev.read_sync(0, &mut sec), Ok(512));
-        assert_eq!(state_ref.lock().reset_count, 5);
+        assert_eq!(state_ref.lock().reset_count, 6);
 
         // Recoverable Bulk-IN STALL on first CSW read clears halt and succeeds
         // without triggering full Reset Recovery.
         state_ref.lock().stall_next_csw = true;
         assert_eq!(dev.read_sync(0, &mut sec), Ok(512));
         assert_eq!(state_ref.lock().clear_halt_count, 1);
-        assert_eq!(state_ref.lock().reset_count, 5);
+        assert_eq!(state_ref.lock().reset_count, 6);
     }
 }

@@ -38,6 +38,29 @@ fn status_result(status: u8) -> Result<(), BlockError> {
     }
 }
 
+/// Validate VirtIO `used.len` against the device-writable byte span of `kind`.
+///
+/// Returns `(effective_status, quarantine_queue)`:
+/// - `used_len > max_writable`: device violated descriptor length contract;
+///   overrides status to `VIRTIO_BLK_S_IOERR` and requests queue quarantine.
+/// - `status == OK && used_len < min_ok`: truncated completion (e.g. a Read
+///   claiming OK while writing 0 data bytes); overrides status to
+///   `VIRTIO_BLK_S_IOERR` so stale/zeroed bounce memory is never returned.
+pub(super) fn validate_used_len<B>(kind: &RequestKind<B>, status: u8, used_len: u32) -> (u8, bool) {
+    let expected_writable = match kind {
+        RequestKind::Read { data_len, .. } => data_len.saturating_add(1),
+        RequestKind::Write { .. } | RequestKind::Flush => 1,
+    };
+    let observed = used_len as usize;
+    if observed > expected_writable {
+        return (blk_status::VIRTIO_BLK_S_IOERR, true);
+    }
+    if status == blk_status::VIRTIO_BLK_S_OK && observed < expected_writable {
+        return (blk_status::VIRTIO_BLK_S_IOERR, false);
+    }
+    (status, false)
+}
+
 /// Used only after the device has completed this descriptor chain. Abandoned
 /// requests are reclaimed without producing caller-visible data or completion.
 pub(super) fn finish_request<B>(
@@ -115,6 +138,45 @@ mod tests {
         assert!(finish_request(pending, blk_status::VIRTIO_BLK_S_OK, true).is_none());
         assert_eq!(reused_destination, [0xa5; 512]);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn used_len_validation_rejects_short_read_and_quarantines_oversized_write() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let read = RequestKind::Read {
+            data_dma: OwnedPayload {
+                bytes: vec![0; 4096],
+                drops: drops.clone(),
+            },
+            data_len: 4096,
+        };
+        assert_eq!(
+            validate_used_len(&read, blk_status::VIRTIO_BLK_S_OK, 4097),
+            (blk_status::VIRTIO_BLK_S_OK, false)
+        );
+        // Short read (only status byte written) must fail closed with IOERR.
+        assert_eq!(
+            validate_used_len(&read, blk_status::VIRTIO_BLK_S_OK, 1),
+            (blk_status::VIRTIO_BLK_S_IOERR, false)
+        );
+        // Oversized used.len must quarantine the queue.
+        assert_eq!(
+            validate_used_len(&read, blk_status::VIRTIO_BLK_S_OK, 8192),
+            (blk_status::VIRTIO_BLK_S_IOERR, true)
+        );
+        let flush: RequestKind<OwnedPayload> = RequestKind::Flush;
+        assert_eq!(
+            validate_used_len(&flush, blk_status::VIRTIO_BLK_S_OK, 0),
+            (blk_status::VIRTIO_BLK_S_IOERR, false)
+        );
+        assert_eq!(
+            validate_used_len(&flush, blk_status::VIRTIO_BLK_S_OK, 1),
+            (blk_status::VIRTIO_BLK_S_OK, false)
+        );
+        assert_eq!(
+            validate_used_len(&flush, blk_status::VIRTIO_BLK_S_OK, 2),
+            (blk_status::VIRTIO_BLK_S_IOERR, true)
+        );
     }
 
     #[test]
