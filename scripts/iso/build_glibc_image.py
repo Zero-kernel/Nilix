@@ -75,15 +75,24 @@ DESKTOP_APPS_AND_RESCUE_PACKAGES: tuple[str, ...] = (
     + RESCUE_CLI_PACKAGES
 )
 
-def _block_overlay_text(block_id: str, target: str) -> str:
+def _block_overlay_text(
+    block_id: str, target: str, *, require_when_block: str | None = None
+) -> str:
     blk = DISTRO_REGISTRY.blocks[block_id]
     for mf in blk.files:
-        if mf.target == target and (not mf.substrates or _GLIBC_SUBSTRATE.id in mf.substrates):
-            return mf.source_abs.read_text(encoding="utf-8")
+        if mf.target != target:
+            continue
+        if mf.substrates and _GLIBC_SUBSTRATE.id not in mf.substrates:
+            continue
+        if require_when_block is not None and require_when_block not in mf.when_blocks:
+            continue
+        return mf.source_abs.read_text(encoding="utf-8")
     raise KeyError(f"missing overlay {target!r} in block {block_id!r} for {_GLIBC_SUBSTRATE.id}")
 
 
-POLISHED_WESTON_INI = _block_overlay_text("display.wayland", "/etc/xdg/weston/weston.ini")
+POLISHED_WESTON_INI = _block_overlay_text(
+    "display.wayland", "/etc/xdg/weston/weston.ini", require_when_block="desktop.apps"
+)
 GTK3_DARK_SETTINGS_INI = _block_overlay_text("desktop.apps", "/etc/gtk-3.0/settings.ini")
 FIREFOX_NILIX_PREFS_JS = _block_overlay_text("desktop.apps", "/etc/firefox-esr/nilix.js")
 FIREFOX_NILIX_WRAPPER = _block_overlay_text("desktop.apps", "/usr/bin/firefox-nilix")
@@ -1591,13 +1600,12 @@ def build_glibc_edition(
 
             layout: dict[str, object] | None = None
             if not rootfs_only:
-                # Seed matched-disk retention count and generation index for this 256 MiB GPT disk.
-                matched_keep = build_release_images.keep_generations_for_esp_mb(
-                    build_release_images.INSTALLED_ESP_MB
-                )
+                # Seed matched-disk retention count and generation index using the resolved ESP size.
+                esp_mb = preset_profile.esp_size_mb
+                matched_keep = build_release_images.keep_generations_for_esp_mb(esp_mb)
                 build_release_images.seed_rolling_kernel_policy(
                     rootfs,
-                    esp_mb=build_release_images.INSTALLED_ESP_MB,
+                    esp_mb=esp_mb,
                     channel=preset_profile.kernel_channel,
                     userspace_channel=preset_profile.userspace_channel,
                     auto_rollback=preset_profile.auto_rollback,
@@ -1630,7 +1638,7 @@ def build_glibc_edition(
                 )
                 build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
-                # 2. Deterministic FAT32 ESP (256 MiB default for rolling kernel generations)
+                # 2. Deterministic FAT32 ESP using resolved preset ESP capacity
                 nilix_cfg = tmp / "nilix.cfg"
                 nilix_cfg.write_text(
                     build_glibc_nilix_cfg(
@@ -1648,7 +1656,7 @@ def build_glibc_edition(
                     efi_bin=staged_efi,
                     kernel_elf=staged_kernel,
                     nilix_cfg=nilix_cfg,
-                    size_mb=build_release_images.INSTALLED_ESP_MB,
+                    size_mb=esp_mb,
                     build_epoch=build_epoch,
                 )
 

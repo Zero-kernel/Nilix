@@ -179,6 +179,8 @@ class ManagedFileSpec:
     owner_block: str
     sha256: str
     substrates: tuple[str, ...] = ()
+    when_blocks: tuple[str, ...] = ()
+    unless_blocks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -436,7 +438,7 @@ class DistroRegistry:
             if not isinstance(raw_files, list):
                 raise ValueError(f"{path}: [[files]] must be a list of tables")
             managed_files: list[ManagedFileSpec] = []
-            seen_targets_by_sub: dict[str, set[str]] = {}
+            seen_entries_by_sub: dict[str, dict[str, list[ManagedFileSpec]]] = {}
             for entry in raw_files:
                 if not isinstance(entry, dict):
                     raise ValueError(f"{path}: each [[files]] entry must be a table")
@@ -453,32 +455,44 @@ class DistroRegistry:
                             raise ValueError(
                                 f"{path}: [[files]].substrates references {fs!r} not in compatibility.substrates"
                             )
-                effective_subs = file_subs if file_subs else substrates
-                for fs in effective_subs:
-                    sub_seen = seen_targets_by_sub.setdefault(fs, set())
-                    if target in sub_seen:
-                        raise ValueError(
-                            f"{path}: duplicate [[files]] target {target!r} for substrate {fs!r}"
-                        )
-                    sub_seen.add(target)
+                when_blocks = _require_str_list(entry, "when_blocks", path)
+                unless_blocks = _require_str_list(entry, "unless_blocks", path)
+                if set(when_blocks) & set(unless_blocks):
+                    raise ValueError(
+                        f"{path}: [[files]] for {target!r} has overlapping when_blocks and unless_blocks"
+                    )
                 mode = _require_str(entry, "mode", path)
                 if not OCTAL_MODE_RE.fullmatch(mode):
                     raise ValueError(f"{path}: invalid octal mode {mode!r}")
                 strategy = entry.get("strategy", "if-unmodified")
                 if strategy not in VALID_STRATEGIES:
                     raise ValueError(f"{path}: invalid file strategy {strategy!r}")
-                managed_files.append(
-                    ManagedFileSpec(
-                        source=src,
-                        source_abs=src_abs,
-                        target=target,
-                        mode=mode.zfill(4),
-                        strategy=strategy,
-                        owner_block=bid,
-                        sha256=_sha256_file(src_abs),
-                        substrates=file_subs,
-                    )
+                mf_spec = ManagedFileSpec(
+                    source=src,
+                    source_abs=src_abs,
+                    target=target,
+                    mode=mode.zfill(4),
+                    strategy=strategy,
+                    owner_block=bid,
+                    sha256=_sha256_file(src_abs),
+                    substrates=file_subs,
+                    when_blocks=when_blocks,
+                    unless_blocks=unless_blocks,
                 )
+                effective_subs = file_subs if file_subs else substrates
+                for fs in effective_subs:
+                    prior_list = seen_entries_by_sub.setdefault(fs, {}).setdefault(target, [])
+                    for prev in prior_list:
+                        mutually_exclusive = bool(
+                            (set(prev.when_blocks) & set(mf_spec.unless_blocks))
+                            or (set(prev.unless_blocks) & set(mf_spec.when_blocks))
+                        )
+                        if not mutually_exclusive:
+                            raise ValueError(
+                                f"{path}: duplicate [[files]] target {target!r} for substrate {fs!r}"
+                            )
+                    prior_list.append(mf_spec)
+                managed_files.append(mf_spec)
 
             svc_tbl = doc.get("services") or {}
             if not isinstance(svc_tbl, dict):
@@ -533,6 +547,12 @@ class DistroRegistry:
                     raise ValueError(f"{blk.source_path}: unknown referenced block {dep!r}")
                 if dep == bid:
                     raise ValueError(f"{blk.source_path}: block {bid!r} cannot reference itself")
+            for mf in blk.files:
+                for cond_bid in (*mf.when_blocks, *mf.unless_blocks):
+                    if cond_bid not in self.blocks:
+                        raise ValueError(
+                            f"{blk.source_path}: [[files]] for {mf.target!r} references unknown block {cond_bid!r}"
+                        )
 
         # Validate acyclic `requires` graph across all blocks.
         state: dict[str, int] = {}
@@ -849,12 +869,16 @@ class DistroRegistry:
         for p in extra_install:
             _add_pkg(p, "system.extra")
 
-        # Managed overlay files (filter by substrate; reject duplicate target across blocks).
+        # Managed overlay files (filter by substrate + when/unless block predicates).
         managed_files: list[ManagedFileSpec] = []
         target_owners: dict[str, str] = {}
         for bid in resolved_order:
             for mf in self.blocks[bid].files:
                 if mf.substrates and substrate.id not in mf.substrates:
+                    continue
+                if mf.when_blocks and not all(b in resolved_set for b in mf.when_blocks):
+                    continue
+                if mf.unless_blocks and any(b in resolved_set for b in mf.unless_blocks):
                     continue
                 if mf.target in target_owners:
                     raise ValueError(

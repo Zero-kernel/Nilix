@@ -719,7 +719,7 @@ def validate_musl_exclusions(
 def _compute_apk_index_snapshot(cache_dir: Path) -> str:
     h = hashlib.sha256()
     for repo in _MUSL_SUBSTRATE.components:
-        idx_path = cache_dir / repo / "APKINDEX.tar.gz"
+        idx_path = cache_dir / f"APKINDEX-{repo}.tar.gz"
         if not idx_path.is_file():
             return f"unpinned:{_MUSL_SUBSTRATE.suite}/{_MUSL_SUBSTRATE.arch}"
         h.update(f"{repo}\0".encode("utf-8"))
@@ -971,6 +971,7 @@ def build_edition_images(
         edition_base_cmdline = " ".join(
             ["console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init", *preset_profile.cmdline_append]
         )
+        esp_mb = preset_profile.esp_size_mb
         build_release_images.seed_rolling_kernel_rootfs(
             rootfs,
             version=ver,
@@ -978,7 +979,7 @@ def build_edition_images(
             kernel_sha256=staged_kernel_sha256,
             base_cmdline=edition_base_cmdline,
             build_epoch=build_epoch,
-            esp_mb=build_release_images.INSTALLED_ESP_MB,
+            esp_mb=esp_mb,
             channel=preset_profile.kernel_channel,
             userspace_channel=preset_profile.userspace_channel,
             auto_rollback=preset_profile.auto_rollback,
@@ -1009,14 +1010,12 @@ def build_edition_images(
             kernel_version=ver,
             kernel_sha256=staged_kernel_sha256,
             resolved_packages=lock_pkgs,
-            keep_generations=build_release_images.keep_generations_for_esp_mb(
-                build_release_images.INSTALLED_ESP_MB
-            ),
+            keep_generations=build_release_images.keep_generations_for_esp_mb(esp_mb),
             snapshot=lock_snapshot,
         )
         build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
-        # Build FAT32 ESP partition (256 MiB default for rolling kernel generations)
+        # Build FAT32 ESP partition using resolved preset ESP capacity
         esp_img = td_p / "esp.img"
         cfg_file = td_p / "nilix.cfg"
         cfg_file.write_text(
@@ -1034,7 +1033,7 @@ def build_edition_images(
             staged_efi,
             staged_kernel,
             cfg_file,
-            build_release_images.INSTALLED_ESP_MB,
+            esp_mb,
             build_epoch,
         )
 

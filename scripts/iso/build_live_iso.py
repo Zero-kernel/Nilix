@@ -38,12 +38,29 @@ import registry as distro_registry  # noqa: E402
 
 _DISTRO_REGISTRY_CACHE: distro_registry.DistroRegistry | None = None
 
+# Must match the component IDs accepted by `nilix-install/src/payload.rs` (`--from-cmdline`).
+SUPPORTED_INSTALLER_COMPONENTS: frozenset[str] = frozenset(
+    {"wayland", "x11", "gcc", "rust", "python", "node", "go", "java"}
+)
+
+
+def validate_uefi_components(components: list[tuple[str, str, bool]]) -> list[tuple[str, str, bool]]:
+    unsupported = sorted(
+        cid for cid, _, _ in components if cid not in SUPPORTED_INSTALLER_COMPONENTS
+    )
+    if unsupported:
+        raise ValueError(
+            f"UEFI component ID(s) unsupported by nilix-install: {unsupported} "
+            f"(supported: {sorted(SUPPORTED_INSTALLER_COMPONENTS)})"
+        )
+    return components
+
 
 def _get_uefi_components() -> list[tuple[str, str, bool]]:
     global _DISTRO_REGISTRY_CACHE
     if _DISTRO_REGISTRY_CACHE is None:
         _DISTRO_REGISTRY_CACHE = distro_registry.DistroRegistry(REPO_ROOT / "distro")
-    return _DISTRO_REGISTRY_CACHE.uefi_components()
+    return validate_uefi_components(_DISTRO_REGISTRY_CACHE.uefi_components())
 
 DEFAULT_BUILD_EPOCH = 1700000000
 DEFAULT_VOLUME_ID = "NILIX_LIVE"

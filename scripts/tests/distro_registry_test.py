@@ -919,6 +919,43 @@ exclude = ["libssl3"]
                 prof_trans, [{"P": "libssl3", "V": "3.5.0"}]
             )
 
+        # APKINDEX snapshot reads `APKINDEX-{repo}.tar.gz` directly under cache_dir.
+        with tempfile.TemporaryDirectory(prefix="nilix-apk-idx-") as td:
+            cache_dir = Path(td)
+            (cache_dir / "APKINDEX-main.tar.gz").write_bytes(b"main-idx")
+            (cache_dir / "APKINDEX-community.tar.gz").write_bytes(b"comm-idx")
+            snap = build_desktop_image._compute_apk_index_snapshot(cache_dir)
+            self.assertTrue(snap.startswith("unpinned:sha256:"), snap)
+            self.assertEqual(len(snap.split(":")[-1]), 64)
+
+        # Unsupported UEFI installer component IDs are rejected by build_live_iso.
+        with self.assertRaisesRegex(ValueError, "unsupported by nilix-install"):
+            build_live_iso.validate_uefi_components([("rescue", "Rescue Toolkit", False)])
+
+        # Disabling `desktop.apps` on glibc-workstation selects minimal weston.ini without Firefox launcher.
+        ws_no_apps = self._write(
+            "presets/ws-no-apps.toml",
+            """schema_version = 1
+[meta]
+name = "ws-no-apps"
+extends = "presets/glibc-workstation.toml"
+[blocks]
+disable = ["desktop.apps"]
+""",
+        )
+        prof_no_apps = reg.resolve_config(ws_no_apps)
+        weston_mf = {mf.target: mf for mf in prof_no_apps.managed_files}["/etc/xdg/weston/weston.ini"]
+        self.assertTrue(weston_mf.source.endswith("weston-minimal.ini"))
+        weston_text = weston_mf.source_abs.read_text(encoding="utf-8")
+        self.assertIn("/usr/bin/foot", weston_text)
+        self.assertNotIn("/usr/bin/firefox-nilix", weston_text)
+        self.assertNotIn("/usr/bin/pcmanfm", weston_text)
+        lock_no_apps = distro_registry.build_lockfile(prof_no_apps)
+        lock_weston = {
+            f["target"]: f for f in lock_no_apps["userspace"]["managed_files"]
+        }["/etc/xdg/weston/weston.ini"]
+        self.assertEqual(lock_weston["sha256"], weston_mf.sha256)
+
 
 if __name__ == "__main__":
     unittest.main()
