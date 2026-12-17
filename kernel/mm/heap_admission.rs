@@ -1847,10 +1847,30 @@ pub struct NsByteBudget {
     used_bytes: AtomicU64,
     rejected: AtomicU64,
     closed: AtomicBool,
-    /// Optional charge for the retained `Arc<NsByteBudget>` allocation. Stored
-    /// in an all-zero [`BssChargeSlot`] so static arrays like `uid::BUDGETS`
-    /// reside in ELF `.bss` (`SHT_NOBITS`) instead of `.data`.
-    _arc_heap_charge: BssChargeSlot,
+    /// `true` iff `_arc_heap_charge` is initialized. Packed alongside `closed`
+    /// so `NsByteBudget` stays 56 bytes (zero size growth vs `Option<HeapCharge>`)
+    /// while remaining all-zero when empty so `uid::BUDGETS` resides in `.bss`.
+    has_arc_charge: bool,
+    /// Optional charge for the retained `Arc<NsByteBudget>` allocation.
+    _arc_heap_charge: core::mem::MaybeUninit<HeapCharge>,
+}
+
+// SAFETY: `HeapCharge` is `Send + Sync`-compatible via ownership; `_arc_heap_charge`
+// is written once before sharing (`retain_arc_heap_charge(mut self, ...)`) and
+// read only in `Drop::drop(&mut self)`.
+unsafe impl Send for NsByteBudget {}
+unsafe impl Sync for NsByteBudget {}
+
+impl Drop for NsByteBudget {
+    fn drop(&mut self) {
+        if self.has_arc_charge {
+            self.has_arc_charge = false;
+            // SAFETY: `_arc_heap_charge` is initialized iff `has_arc_charge` was `true`.
+            unsafe {
+                self._arc_heap_charge.assume_init_drop();
+            }
+        }
+    }
 }
 
 impl NsByteBudget {
@@ -1860,15 +1880,17 @@ impl NsByteBudget {
             used_bytes: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             closed: AtomicBool::new(false),
-            _arc_heap_charge: BssChargeSlot::empty(),
+            has_arc_charge: false,
+            _arc_heap_charge: core::mem::MaybeUninit::zeroed(),
         }
     }
 
     /// Attach the already-committed charge for the Arc allocation that will
     /// own this value. Intended for fallible retained-object constructors.
     pub fn retain_arc_heap_charge(mut self, charge: HeapCharge) -> Self {
-        debug_assert!(self._arc_heap_charge.is_empty());
-        self._arc_heap_charge.install(1, charge);
+        debug_assert!(!self.has_arc_charge);
+        self._arc_heap_charge.write(charge);
+        self.has_arc_charge = true;
         self
     }
 
