@@ -142,9 +142,23 @@ jobs:
       - name: Build GNU/glibc 2.41 rootfs payloads (Base, Wayland, GNOME, KDE)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          NILIX_KERNEL_SIGNING_KEY: ${{ secrets.NILIX_KERNEL_SIGNING_KEY }}
         run: |
-          rm -rf build/release-payloads
-          mkdir -p build/release-payloads
+          rm -rf build/release-payloads build/release-keys
+          mkdir -p build/release-payloads build/release-keys
+          pubkey_args=()
+          if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
+            key_tmp="$(mktemp --tmpdir nilix-rel-key-XXXXXX.pem)"
+            trap 'rm -f -- "$key_tmp"' EXIT
+            printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "$key_tmp"
+            chmod 0600 "$key_tmp"
+            python3 scripts/distro/nkpkg.py pubkey \
+              --key "$key_tmp" \
+              --name release \
+              --out build/release-keys/release.pub
+            rm -f -- "$key_tmp"
+            pubkey_args=(--release-pubkey build/release-keys/release.pub)
+          fi
           for edition in base wayland gnome kde; do
             ed_dir="build/release-payloads/${edition}"
             python3 scripts/iso/build_glibc_image.py \
@@ -154,7 +168,8 @@ jobs:
               --kernel-elf esp/kernel.elf \
               --userspace-dir target/userspace-dist \
               --out-dir "$ed_dir" \
-              --rootfs-only
+              --rootfs-only \
+              "${pubkey_args[@]}"
           done
           ls -lh build/release-payloads/*/*-rootfs.tar.gz
 
@@ -162,9 +177,13 @@ jobs:
         id: build_isos
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TAG_NAME: ${{ steps.meta.outputs.tag }}
           VOLUME_PREFIX: ${{ steps.meta.outputs.volume_prefix }}
           ISO_NAME: ${{ steps.meta.outputs.iso_name }}
           GIT_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          NILIX_KERNEL_SIGNING_KEY: ${{ secrets.NILIX_KERNEL_SIGNING_KEY }}
         run: |
           rm -rf dist build/iso-stage
           mkdir -p dist build/iso-stage
@@ -258,6 +277,71 @@ jobs:
           fi
           rm -f build/iso-stage/server-cli-repro.iso
 
+          # Build deterministic rolling kernel package (.nkpkg.tar.zst) with bundled
+          # BOOTX64.EFI + core native suite binaries and verify reproducibility.
+          nkpkg_name="nilix-kernel-${RELEASE_VERSION}-x86_64.nkpkg.tar.zst"
+          nkpkg_path="dist/${nkpkg_name}"
+          python3 scripts/distro/nkpkg.py pack \
+            --kernel esp/kernel.elf \
+            --bootloader esp/EFI/BOOT/BOOTX64.EFI \
+            --core-bin target/userspace-dist/sbin/nilix-init \
+            --core-bin target/userspace-dist/sbin/nilix-net \
+            --core-bin target/userspace-dist/sbin/nilix-install \
+            --core-bin target/userspace-dist/usr/bin/nilixctl \
+            --version "${RELEASE_VERSION}" \
+            --channel rolling \
+            --git-commit "${GIT_COMMIT}" \
+            --epoch "${SOURCE_DATE_EPOCH}" \
+            --out "${nkpkg_path}"
+          python3 scripts/distro/nkpkg.py pack \
+            --kernel esp/kernel.elf \
+            --bootloader esp/EFI/BOOT/BOOTX64.EFI \
+            --core-bin target/userspace-dist/sbin/nilix-init \
+            --core-bin target/userspace-dist/sbin/nilix-net \
+            --core-bin target/userspace-dist/sbin/nilix-install \
+            --core-bin target/userspace-dist/usr/bin/nilixctl \
+            --version "${RELEASE_VERSION}" \
+            --channel rolling \
+            --git-commit "${GIT_COMMIT}" \
+            --epoch "${SOURCE_DATE_EPOCH}" \
+            --out build/iso-stage/nkpkg-repro.tar.zst
+          nk_sha1="$(sha256sum "${nkpkg_path}" | awk '{print $1}')"
+          nk_sha2="$(sha256sum build/iso-stage/nkpkg-repro.tar.zst | awk '{print $1}')"
+          if [[ "$nk_sha1" != "$nk_sha2" ]]; then
+            echo "ERROR: .nkpkg.tar.zst build is not reproducible (${nk_sha1} != ${nk_sha2})" >&2
+            exit 1
+          fi
+          rm -f build/iso-stage/nkpkg-repro.tar.zst
+
+          # Verify installed rootfs release.pub (when signing key is configured) and
+          # run an ephemeral nkpkg index + sign + verify self-check here. Actual
+          # release channel signing and draft retry recovery run in publish-release
+          # where contents:write can read/recover draft releases and publish atomically.
+          nkpkg_sign_tmp="$(mktemp -d --tmpdir nilix-nkpkg-sign-XXXXXX)"
+          trap 'rm -rf -- "$nkpkg_sign_tmp"' EXIT
+          if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
+            installed_pub="dist/installed-release.pub"
+            tar -xzOf "build/release-payloads/base/nilix-${RELEASE_VERSION}-glibc-base-x86_64-rootfs.tar.gz" \
+              "./etc/nilix/keys/release.pub" > "$installed_pub" 2>/dev/null \
+              || tar -xzOf "build/release-payloads/base/nilix-${RELEASE_VERSION}-glibc-base-x86_64-rootfs.tar.gz" \
+                "etc/nilix/keys/release.pub" > "$installed_pub"
+            cmp -s build/release-keys/release.pub "$installed_pub"
+          fi
+          python3 scripts/distro/nkpkg.py keygen --out-dir "${nkpkg_sign_tmp}" --name ci-ephemeral
+          python3 scripts/distro/nkpkg.py index \
+            --channel rolling \
+            --sequence "${GITHUB_RUN_NUMBER}" \
+            --package "${nkpkg_path}" \
+            --key "${nkpkg_sign_tmp}/ci-ephemeral.key" \
+            --url "${nkpkg_name}" \
+            --out-dir "${nkpkg_sign_tmp}/channel"
+          python3 scripts/distro/nkpkg.py verify \
+            --index "${nkpkg_sign_tmp}/channel/index.json" \
+            --sig "${nkpkg_sign_tmp}/channel/index.json.sig" \
+            --pubkey "${nkpkg_sign_tmp}/ci-ephemeral.pub" \
+            --package "${nkpkg_path}" \
+            --channel rolling
+
           # Generate unified RELEASE_MANIFEST.json + SHA256SUMS.txt and assert every ISO < 2 GiB
           python3 - dist build/iso-stage build/release-payloads "$RELEASE_VERSION" "$GIT_COMMIT" <<'PY'
           import hashlib, json, sys
@@ -315,6 +399,40 @@ jobs:
                   "sha256": meta["sha256"],
               })
 
+          def file_sha256(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          nkpkg_fname = f"nilix-kernel-{ver}-x86_64.nkpkg.tar.zst"
+          nkpkg_fpath = dist_dir / nkpkg_fname
+          if not nkpkg_fpath.is_file():
+              raise FileNotFoundError(f"missing expected nkpkg artifact: {nkpkg_fpath}")
+          artifacts.append({
+              "name": nkpkg_fname,
+              "format": "nkpkg.tar.zst",
+              "role": "rolling-kernel-package",
+              "description": "Deterministic Rolling Kernel Package (kernel.elf + BOOTX64.EFI + core native suite)",
+              "bytes": nkpkg_fpath.stat().st_size,
+              "sha256": file_sha256(nkpkg_fpath),
+          })
+          for extra_name, extra_fmt, extra_role, extra_desc in (
+              ("channel-rolling-index.json", "json", "rolling-channel-index", "Signed rolling kernel channel index"),
+              ("channel-rolling-index.json.sig", "sig", "rolling-channel-sig", "Ed25519 detached signature for channel-rolling-index.json"),
+          ):
+              ep = dist_dir / extra_name
+              if ep.is_file():
+                  artifacts.append({
+                      "name": extra_name,
+                      "format": extra_fmt,
+                      "role": extra_role,
+                      "description": extra_desc,
+                      "bytes": ep.stat().st_size,
+                      "sha256": file_sha256(ep),
+                  })
+
           editions_meta = {}
           for ed in ("base", "wayland", "gnome", "kde"):
               em = json.loads((payloads_dir / ed / "MANIFEST.json").read_text(encoding="utf-8"))
@@ -339,7 +457,7 @@ jobs:
           PY
 
           (cd dist && sha256sum -c SHA256SUMS.txt)
-          rm -rf build/release-payloads build/iso-stage build/.cache
+          rm -rf build/release-payloads build/release-keys build/iso-stage build/.cache
 
           sha1="$(sha256sum "dist/${ISO_NAME}" | awk '{print $1}')"
           iso_bytes="$(stat -c%s "dist/${ISO_NAME}")"
@@ -419,6 +537,14 @@ jobs:
             --dist target/userspace-dist \
             --timeout 300
 
+      - name: Verify Bootloader Rollback & Rolling Kernel QEMU/OVMF gates (P0 + P1)
+        run: |
+          cargo build --release --manifest-path userspace/system/Cargo.toml --target x86_64-unknown-linux-gnu --bin nilixctl
+          python3 scripts/gates/boot/boot_rollback_gate.py --timeout 60
+          python3 scripts/gates/boot/kernel_rolling_gate.py \
+            --timeout 120 \
+            --nilixctl userspace/system/target/x86_64-unknown-linux-gnu/release/nilixctl
+
       - name: Upload ISO release artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -436,6 +562,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout nkpkg signing helper
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/distro/nkpkg.py
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Download verified ISO release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -457,10 +593,13 @@ jobs:
           ISO_BYTES: ${{ needs.build-and-verify-iso.outputs.iso_bytes }}
           GIT_COMMIT: ${{ github.sha }}
           REF_TYPE: ${{ github.ref_type }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          NILIX_KERNEL_SIGNING_KEY: ${{ secrets.NILIX_KERNEL_SIGNING_KEY }}
         run: |
           notes_file="$(mktemp --tmpdir nilix-release-notes-XXXXXX.md)"
           api_err="$(mktemp --tmpdir nilix-api-err-XXXXXX.txt)"
-          trap 'rm -f -- "$notes_file" "$api_err"' EXIT
+          sign_tmp="$(mktemp -d --tmpdir nilix-publish-sign-XXXXXX)"
+          trap 'rm -rf -- "$notes_file" "$api_err" "$sign_tmp"' EXIT
 
           resolve_tag_commit() {
             local ref_json obj_type obj_sha obj_json
@@ -518,6 +657,188 @@ jobs:
             prerelease_flag="--prerelease=true"
           else
             prerelease_flag="--prerelease=false"
+          fi
+
+          # Query existing draft/published release before signing so retries can
+          # recover any previously uploaded channel-rolling-index.json (+ .sig).
+          if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
+            release_exists=1
+          elif grep -qi "release not found" "$api_err"; then
+            release_exists=0
+            release_json='{"assets":[],"isDraft":true}'
+          else
+            echo "ERROR: failed to query release '${TAG_NAME}':" >&2
+            cat "$api_err" >&2
+            exit 1
+          fi
+
+          # Sign or recover channel-rolling-index.json + .sig when signing key is set.
+          # Sequence uses GitHub's strictly monotonic per-workflow GITHUB_RUN_NUMBER
+          # (guaranteed unique & increasing across concurrent tags on the same commit).
+          if [[ -n "${NILIX_KERNEL_SIGNING_KEY:-}" ]]; then
+            command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y zstd)
+            nkpkg_name="nilix-kernel-${RELEASE_VERSION}-x86_64.nkpkg.tar.zst"
+            nkpkg_path="dist/${nkpkg_name}"
+            nk_sha1="$(sha256sum "${nkpkg_path}" | awk '{print $1}')"
+            installed_pub="dist/installed-release.pub"
+            if [[ ! -f "$installed_pub" ]]; then
+              echo "ERROR: missing dist/installed-release.pub from build artifact" >&2
+              exit 1
+            fi
+            printf '%s\n' "$NILIX_KERNEL_SIGNING_KEY" > "${sign_tmp}/release.key"
+            chmod 0600 "${sign_tmp}/release.key"
+            python3 scripts/distro/nkpkg.py pubkey \
+              --key "${sign_tmp}/release.key" \
+              --name release \
+              --out "${sign_tmp}/derived.pub"
+            cmp -s "$installed_pub" "${sign_tmp}/derived.pub"
+
+            # For draft releases, enforce index expiry before publishing so an expired
+            # draft can never be promoted via `--draft=false`. Already-published releases
+            # retain `--ignore-expiry` for byte-identical retries of historical assets.
+            release_is_draft="$(jq -r '.isDraft != false' <<<"$release_json")"
+            verify_expiry_args=()
+            if [[ "$release_is_draft" == "false" ]]; then
+              verify_expiry_args=(--ignore-expiry)
+            fi
+
+            reused_existing=0
+            mkdir -p "${sign_tmp}/existing"
+            has_idx="$(jq '[.assets[] | select(.name == "channel-rolling-index.json")] | length' <<<"$release_json")"
+            has_sig="$(jq '[.assets[] | select(.name == "channel-rolling-index.json.sig")] | length' <<<"$release_json")"
+            if [[ "$has_idx" -gt 0 ]]; then
+              gh release download "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "channel-rolling-index.json" \
+                --dir "${sign_tmp}/existing"
+            fi
+            if [[ "$has_sig" -gt 0 ]]; then
+              gh release download "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "channel-rolling-index.json.sig" \
+                --dir "${sign_tmp}/existing"
+            fi
+
+            if [[ -f "${sign_tmp}/existing/channel-rolling-index.json" && -f "${sign_tmp}/existing/channel-rolling-index.json.sig" ]]; then
+              if python3 scripts/distro/nkpkg.py verify \
+                --index "${sign_tmp}/existing/channel-rolling-index.json" \
+                --sig "${sign_tmp}/existing/channel-rolling-index.json.sig" \
+                --pubkey "$installed_pub" \
+                --package "${nkpkg_path}" \
+                --channel rolling \
+                "${verify_expiry_args[@]}"; then
+                cp "${sign_tmp}/existing/channel-rolling-index.json" dist/channel-rolling-index.json
+                cp "${sign_tmp}/existing/channel-rolling-index.json.sig" dist/channel-rolling-index.json.sig
+                reused_existing=1
+                echo "Reused existing verified channel-rolling-index.json + .sig for ${TAG_NAME}."
+              elif [[ "$release_is_draft" == "true" ]]; then
+                echo "ERROR: existing draft channel-rolling-index.json for ${TAG_NAME} failed verification or expired; refusing to publish stale draft." >&2
+                exit 1
+              fi
+            elif [[ -f "${sign_tmp}/existing/channel-rolling-index.json" ]]; then
+              read -r existing_seq existing_pub_at existing_ttl < <(
+                python3 - "${sign_tmp}/existing/channel-rolling-index.json" "${nk_sha1}" "${RELEASE_VERSION}" "${nkpkg_name}" <<'PY'
+          import json, sys
+          from datetime import datetime, timezone
+          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          latest = doc.get("latest") or {}
+          if (
+              doc.get("channel") == "rolling"
+              and str(latest.get("sha256", "")).lower() == sys.argv[2].lower()
+              and latest.get("version") == sys.argv[3]
+              and latest.get("url") == sys.argv[4]
+          ):
+              pub = datetime.strptime(doc["published_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+              exp = datetime.strptime(doc["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+              ttl = max(1, int((exp - pub).total_seconds() // 86400))
+              print(f"{int(doc['sequence'])} {doc['published_at']} {ttl}")
+          PY
+              ) || true
+              if [[ -n "${existing_seq:-}" && -n "${existing_pub_at:-}" && -n "${existing_ttl:-}" ]]; then
+                python3 scripts/distro/nkpkg.py index \
+                  --channel rolling \
+                  --sequence "${existing_seq}" \
+                  --published-at "${existing_pub_at}" \
+                  --ttl-days "${existing_ttl}" \
+                  --package "${nkpkg_path}" \
+                  --key "${sign_tmp}/release.key" \
+                  --url "${nkpkg_name}" \
+                  --out-dir "${sign_tmp}/recovered"
+                if cmp -s "${sign_tmp}/existing/channel-rolling-index.json" "${sign_tmp}/recovered/index.json"; then
+                  python3 scripts/distro/nkpkg.py verify \
+                    --index "${sign_tmp}/recovered/index.json" \
+                    --sig "${sign_tmp}/recovered/index.json.sig" \
+                    --pubkey "$installed_pub" \
+                    --package "${nkpkg_path}" \
+                    --channel rolling \
+                    "${verify_expiry_args[@]}"
+                  cp "${sign_tmp}/recovered/index.json" dist/channel-rolling-index.json
+                  cp "${sign_tmp}/recovered/index.json.sig" dist/channel-rolling-index.json.sig
+                  reused_existing=1
+                  echo "Recovered byte-identical channel-rolling-index.json and signed missing .sig for ${TAG_NAME}."
+                fi
+              fi
+              if [[ "$reused_existing" -eq 0 && "$release_is_draft" == "true" ]]; then
+                echo "ERROR: existing draft channel-rolling-index.json for ${TAG_NAME} could not be recovered validly; refusing to publish stale draft." >&2
+                exit 1
+              fi
+            fi
+
+            if [[ "$reused_existing" -eq 0 ]]; then
+              python3 scripts/distro/nkpkg.py index \
+                --channel rolling \
+                --sequence "${GITHUB_RUN_NUMBER}" \
+                --package "${nkpkg_path}" \
+                --key "${sign_tmp}/release.key" \
+                --url "${nkpkg_name}" \
+                --out-dir "${sign_tmp}/channel"
+              python3 scripts/distro/nkpkg.py verify \
+                --index "${sign_tmp}/channel/index.json" \
+                --sig "${sign_tmp}/channel/index.json.sig" \
+                --pubkey "$installed_pub" \
+                --package "${nkpkg_path}" \
+                --channel rolling
+              cp "${sign_tmp}/channel/index.json" dist/channel-rolling-index.json
+              cp "${sign_tmp}/channel/index.json.sig" dist/channel-rolling-index.json.sig
+            fi
+
+            python3 - dist <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          dist_dir = Path(sys.argv[1])
+          manifest_path = dist_dir / "RELEASE_MANIFEST.json"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          artifacts = [
+              a for a in manifest.get("artifacts", [])
+              if a.get("name") not in ("channel-rolling-index.json", "channel-rolling-index.json.sig")
+          ]
+          def sha256_file(p: Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          for fname, fmt, role, desc in (
+              ("channel-rolling-index.json", "json", "rolling-channel-index", "Signed rolling kernel channel index"),
+              ("channel-rolling-index.json.sig", "sig", "rolling-channel-sig", "Ed25519 detached signature for channel-rolling-index.json"),
+          ):
+              fp = dist_dir / fname
+              artifacts.append({
+                  "name": fname,
+                  "format": fmt,
+                  "role": role,
+                  "description": desc,
+                  "bytes": fp.stat().st_size,
+                  "sha256": sha256_file(fp),
+              })
+          manifest["artifacts"] = artifacts
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          (dist_dir / "SHA256SUMS.txt").write_text(
+              "".join(f"{a['sha256']}  {a['name']}\n" for a in artifacts),
+              encoding="utf-8",
+          )
+          PY
+            (cd dist && sha256sum -c SHA256SUMS.txt)
           fi
 
           artifact_table="$(python3 - dist/RELEASE_MANIFEST.json <<'PY'
@@ -604,48 +925,62 @@ jobs:
           PY
           )
 
-          if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
-            # Preserve already-published assets on retries: compare SHA-256 digests,
-            # skip matching files, upload only missing files, and never --clobber
-            # a differing published asset.
-            missing_assets=()
-            for asset_path in "${release_assets[@]}"; do
-              asset_name="$(basename "$asset_path")"
-              local_digest="sha256:$(sha256sum "$asset_path" | awk '{print $1}')"
-              existing_count="$(jq --arg n "$asset_name" '[.assets[] | select(.name == $n)] | length' <<<"$release_json")"
-              if [[ "$existing_count" -eq 0 ]]; then
-                missing_assets+=("$asset_path")
-              else
-                existing_digest="$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release_json" | head -n 1)"
-                if [[ "$existing_digest" == "$local_digest" ]]; then
-                  echo "Asset ${asset_name} already published with matching digest (${local_digest}); skipping upload."
-                else
-                  echo "ERROR: existing release asset '${asset_name}' has digest '${existing_digest:-unknown}', expected '${local_digest}'; refusing destructive overwrite." >&2
-                  exit 1
-                fi
-              fi
-            done
-            if [[ "${#missing_assets[@]}" -gt 0 ]]; then
-              gh release upload "$TAG_NAME" \
-                --repo "$GITHUB_REPOSITORY" \
-                "${missing_assets[@]}"
-            fi
-            gh release edit "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Nilix OS ${RELEASE_VERSION}" \
-              --notes-file "$notes_file" \
-              --draft=false \
-              "$prerelease_flag"
-          elif grep -qi "release not found" "$api_err"; then
+          if [[ "$release_exists" -eq 0 ]]; then
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
-              "${release_assets[@]}" \
+              --draft \
               --title "Nilix OS ${RELEASE_VERSION}" \
               --notes-file "$notes_file" \
               --target "$GIT_COMMIT" \
               "$prerelease_flag"
-          else
-            echo "ERROR: failed to query release '${TAG_NAME}':" >&2
-            cat "$api_err" >&2
-            exit 1
+            release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft)"
           fi
+
+          # Preserve already-published assets on retries (never --clobber a differing digest)
+          # and upload missing assets in strict dependency stages so `channel-rolling-index.json`
+          # is always committed BEFORE its `.sig`, `SHA256SUMS.txt`, and `RELEASE_MANIFEST.json`.
+          stage1_payloads=()
+          stage2_index=()
+          stage3_sig=()
+          stage4_manifests=()
+          for asset_path in "${release_assets[@]}"; do
+            asset_name="$(basename "$asset_path")"
+            local_digest="sha256:$(sha256sum "$asset_path" | awk '{print $1}')"
+            existing_count="$(jq --arg n "$asset_name" '[.assets[] | select(.name == $n)] | length' <<<"$release_json")"
+            if [[ "$existing_count" -gt 0 ]]; then
+              existing_digest="$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release_json" | head -n 1)"
+              if [[ "$existing_digest" == "$local_digest" ]]; then
+                echo "Asset ${asset_name} already published with matching digest (${local_digest}); skipping upload."
+                continue
+              else
+                echo "ERROR: existing release asset '${asset_name}' has digest '${existing_digest:-unknown}', expected '${local_digest}'; refusing destructive overwrite." >&2
+                exit 1
+              fi
+            fi
+            case "$asset_name" in
+              channel-rolling-index.json) stage2_index+=("$asset_path") ;;
+              channel-rolling-index.json.sig) stage3_sig+=("$asset_path") ;;
+              SHA256SUMS.txt|RELEASE_MANIFEST.json) stage4_manifests+=("$asset_path") ;;
+              *) stage1_payloads+=("$asset_path") ;;
+            esac
+          done
+
+          if [[ "${#stage1_payloads[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage1_payloads[@]}"
+          fi
+          if [[ "${#stage2_index[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage2_index[@]}"
+          fi
+          if [[ "${#stage3_sig[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage3_sig[@]}"
+          fi
+          if [[ "${#stage4_manifests[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage4_manifests[@]}"
+          fi
+
+          gh release edit "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Nilix OS ${RELEASE_VERSION}" \
+            --notes-file "$notes_file" \
+            --draft=false \
+            "$prerelease_flag"

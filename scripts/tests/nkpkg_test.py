@@ -417,6 +417,105 @@ class NkpkgTests(unittest.TestCase):
                 nkpkg.MAX_FILE_BYTES = orig_file_lim
                 nkpkg.MAX_TOTAL_BYTES = orig_total_lim
 
+    def test_pack_core_suite_binaries_and_pubkey_derivation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nilix-nkpkg-core-") as td:
+            td_p = Path(td)
+            k = td_p / "kernel.elf"
+            k.write_bytes(make_fake_x86_64_elf(b"core-suite-kernel"))
+            core_dir = td_p / "core-dir"
+            core_dir.mkdir()
+            (core_dir / "nilix-init").write_bytes(b"\x7fELF-init-bin")
+            core_dir2 = td_p / "core-dir-2"
+            core_dir2.mkdir()
+            (core_dir2 / "nilix-net").write_bytes(b"\x7fELF-net-bin")
+            extra_bin = td_p / "nilixctl"
+            extra_bin.write_bytes(b"\x7fELF-nilixctl-bin")
+
+            out1 = td_p / "pkg-a.nkpkg.tar.zst"
+            out2 = td_p / "pkg-b.nkpkg.tar.zst"
+            for out in (out1, out2):
+                rc = nkpkg.main(
+                    [
+                        "pack",
+                        "--kernel",
+                        str(k),
+                        "--core-dir",
+                        str(core_dir),
+                        "--core-dir",
+                        str(core_dir2),
+                        "--core-bin",
+                        str(extra_bin),
+                        "--version",
+                        "1.6.0-rolling.1",
+                        "--epoch",
+                        "1700000000",
+                        "--out",
+                        str(out),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+            self.assertEqual(nkpkg.sha256_file(out1), nkpkg.sha256_file(out2))
+
+            manifest, members = nkpkg.extract_verified_nkpkg(out1)
+            self.assertIn("core/nilix-init", manifest["files"])
+            self.assertIn("core/nilix-net", manifest["files"])
+            self.assertIn("core/nilixctl", manifest["files"])
+            self.assertEqual(members["core/nilix-init"], b"\x7fELF-init-bin")
+            self.assertEqual(members["core/nilix-net"], b"\x7fELF-net-bin")
+            self.assertEqual(members["core/nilixctl"], b"\x7fELF-nilixctl-bin")
+
+            # Duplicate core binary name must be rejected.
+            dup_rc = nkpkg.main(
+                [
+                    "pack",
+                    "--kernel",
+                    str(k),
+                    "--core-dir",
+                    str(core_dir),
+                    "--core-bin",
+                    str(core_dir / "nilix-init"),
+                    "--version",
+                    "1.6.0-rolling.2",
+                    "--out",
+                    str(td_p / "dup.nkpkg.tar.zst"),
+                ]
+            )
+            self.assertNotEqual(dup_rc, 0)
+
+            # Pubkey derivation matches keygen output on both cryptography and OpenSSL backends.
+            keys_dir = td_p / "keys"
+            self.assertEqual(
+                nkpkg.main(["keygen", "--out-dir", str(keys_dir), "--name", "rel"]),
+                0,
+            )
+            derived_pub = td_p / "derived.pub"
+            self.assertEqual(
+                nkpkg.main(
+                    [
+                        "pubkey",
+                        "--key",
+                        str(keys_dir / "rel.key"),
+                        "--name",
+                        "rel",
+                        "--out",
+                        str(derived_pub),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                nkpkg.parse_pubkey_text(derived_pub.read_text(encoding="utf-8")),
+                nkpkg.parse_pubkey_text((keys_dir / "rel.pub").read_text(encoding="utf-8")),
+            )
+            if shutil.which("openssl"):
+                raw_ossl = nkpkg.ed25519_pubkey_from_pem(
+                    (keys_dir / "rel.key").read_bytes(), force_openssl=True
+                )
+                self.assertEqual(
+                    raw_ossl,
+                    nkpkg.parse_pubkey_text((keys_dir / "rel.pub").read_text(encoding="utf-8")),
+                )
+
 
 class RollingImageBuilderTests(unittest.TestCase):
     def test_esp_defaults_and_retention_policy(self) -> None:
@@ -543,6 +642,34 @@ class RollingImageBuilderTests(unittest.TestCase):
                 "keep_generations = 2",
                 (rootfs_legacy / "etc/nilix/kernel.toml").read_text(encoding="utf-8"),
             )
+            self.assertIn(
+                'confirm_mode = "auto"',
+                (rootfs_legacy / "etc/nilix/kernel.toml").read_text(encoding="utf-8"),
+            )
+
+            # Optional release_pubkey must be validated and installed into etc/nilix/keys/release.pub.
+            rel_pub = td_p / "release.pub"
+            rel_pub.write_text(
+                "# Release key\nnilix-ed25519-pub-v1:" + ("ab" * 32) + "\n",
+                encoding="utf-8",
+            )
+            build_release_images.seed_rolling_kernel_policy(
+                rootfs_legacy,
+                esp_mb=256,
+                release_pubkey=rel_pub,
+            )
+            self.assertEqual(
+                (rootfs_legacy / "etc/nilix/keys/release.pub").read_text(encoding="utf-8"),
+                rel_pub.read_text(encoding="utf-8"),
+            )
+            bad_pub = td_p / "bad.pub"
+            bad_pub.write_text("not-a-valid-key\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_release_images.seed_rolling_kernel_policy(
+                    rootfs_legacy,
+                    esp_mb=256,
+                    release_pubkey=bad_pub,
+                )
 
             # Verify FAT32 ESP layout when mtools is available.
             if shutil.which("mformat") and shutil.which("mdir"):

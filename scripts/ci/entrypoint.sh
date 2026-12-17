@@ -2,7 +2,7 @@
 # Shared local/Actions entrypoint. Each group owns a single artifact directory.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-group="${1:?usage: bash scripts/ci/entrypoint.sh quality|license|hosted|tools|build|runtime|strict|smp-32|musl|iommu|mitigation|qemu-fuzz|extended|extended-smp|extended-smp-32|extended-ext3|extended-stress}"
+group="${1:?usage: bash scripts/ci/entrypoint.sh quality|license|hosted|tools|build|runtime|strict|smp-32|musl|iommu|mitigation|qemu-fuzz|extended|extended-smp|extended-smp-32|extended-ext3|extended-distro|extended-stress}"
 out_root="${CI_ARTIFACTS:-target/ci/$group}"
 mkdir -p "$out_root"
 out="$(mktemp -d "$out_root/run.XXXXXX")"
@@ -280,6 +280,12 @@ PY
     extended-ext3)
         gate build -- make build
         extended_ext3
+        ;;
+    extended-distro)
+        gate build -- make build
+        gate nilixctl-build -- cargo build --release --manifest-path userspace/system/Cargo.toml --target x86_64-unknown-linux-gnu --bin nilixctl
+        check_guest boot-rollback -- python3 scripts/gates/boot/boot_rollback_gate.py --timeout 60
+        check_guest kernel-rolling -- python3 scripts/gates/boot/kernel_rolling_gate.py --timeout 120 --nilixctl userspace/system/target/x86_64-unknown-linux-gnu/release/nilixctl
         ;;
     conformance)
         check conformance-libc-test -- make conformance-libc-test

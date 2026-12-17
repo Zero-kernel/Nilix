@@ -1895,6 +1895,7 @@ def build_glibc_edition(
     compress_raw_xz: bool = False,
     drop_raw: bool = False,
     rootfs_only: bool = False,
+    release_pubkey: Path | None = None,
 ) -> dict[str, object]:
     if edition not in VALID_EDITIONS:
         raise ValueError(f"unsupported glibc edition: {edition!r} (expected one of {VALID_EDITIONS})")
@@ -2007,6 +2008,7 @@ def build_glibc_edition(
             build_release_images.seed_rolling_kernel_policy(
                 rootfs,
                 esp_mb=None,
+                release_pubkey=release_pubkey,
             )
             build_live_iso._set_tree_mtime(rootfs, build_epoch)
 
@@ -2019,6 +2021,7 @@ def build_glibc_edition(
                 build_release_images.seed_rolling_kernel_policy(
                     rootfs,
                     esp_mb=build_release_images.INSTALLED_ESP_MB,
+                    release_pubkey=release_pubkey,
                 )
                 build_release_images.seed_rolling_kernel_generation_index(
                     rootfs,
@@ -2179,6 +2182,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Build only the deterministic -rootfs.tar.gz payload + SHA256SUMS.txt + MANIFEST.json (skip GPT/Ext3/QCOW2 disk creation)",
     )
+    ap.add_argument(
+        "--release-pubkey",
+        type=Path,
+        default=None,
+        help="Optional Ed25519 release public key installed to /etc/nilix/keys/release.pub",
+    )
     return ap.parse_args(argv)
 
 
@@ -2204,6 +2213,7 @@ def main(argv: list[str] | None = None) -> int:
         compress_raw_xz=args.compress_raw_xz,
         drop_raw=args.drop_raw,
         rootfs_only=args.rootfs_only,
+        release_pubkey=args.release_pubkey,
     )
     return 0
 
