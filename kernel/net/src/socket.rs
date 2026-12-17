@@ -2522,6 +2522,12 @@ pub struct SocketState {
     opt_ipv6_recverr: AtomicBool,
     /// Socket option: TCP_CORK (default false)
     opt_tcp_cork: AtomicBool,
+    /// Socket option: TCP_KEEPIDLE in seconds (1..=32767, default 7200)
+    opt_tcp_keepidle: AtomicU32,
+    /// Socket option: TCP_KEEPINTVL in seconds (1..=32767, default 75)
+    opt_tcp_keepintvl: AtomicU32,
+    /// Socket option: TCP_KEEPCNT (1..=127, default 9)
+    opt_tcp_keepcnt: AtomicU8,
     /// Socket option: TCP_QUICKACK (default false)
     opt_tcp_quickack: AtomicBool,
     /// Socket option: TCP_USER_TIMEOUT in milliseconds (default 0)
@@ -2664,6 +2670,9 @@ impl SocketState {
             opt_ip_recverr: AtomicBool::new(false),
             opt_ipv6_recverr: AtomicBool::new(false),
             opt_tcp_cork: AtomicBool::new(false),
+            opt_tcp_keepidle: AtomicU32::new(7200),
+            opt_tcp_keepintvl: AtomicU32::new(75),
+            opt_tcp_keepcnt: AtomicU8::new(9),
             opt_tcp_quickack: AtomicBool::new(true),
             opt_tcp_user_timeout: AtomicU32::new(0),
             opt_tcp_syncnt: AtomicU8::new(6),
@@ -2863,6 +2872,42 @@ impl SocketState {
     #[inline]
     pub fn set_tcp_quickack(&self, enabled: bool) {
         self.opt_tcp_quickack.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `TCP_KEEPIDLE` option (seconds, 1..=32767).
+    #[inline]
+    pub fn tcp_keepidle(&self) -> u32 {
+        self.opt_tcp_keepidle.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_KEEPIDLE` option (seconds).
+    #[inline]
+    pub fn set_tcp_keepidle(&self, secs: u32) {
+        self.opt_tcp_keepidle.store(secs, Ordering::Relaxed);
+    }
+
+    /// `TCP_KEEPINTVL` option (seconds, 1..=32767).
+    #[inline]
+    pub fn tcp_keepintvl(&self) -> u32 {
+        self.opt_tcp_keepintvl.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_KEEPINTVL` option (seconds).
+    #[inline]
+    pub fn set_tcp_keepintvl(&self, secs: u32) {
+        self.opt_tcp_keepintvl.store(secs, Ordering::Relaxed);
+    }
+
+    /// `TCP_KEEPCNT` option (1..=127).
+    #[inline]
+    pub fn tcp_keepcnt(&self) -> u8 {
+        self.opt_tcp_keepcnt.load(Ordering::Relaxed)
+    }
+
+    /// Set `TCP_KEEPCNT` option.
+    #[inline]
+    pub fn set_tcp_keepcnt(&self, count: u8) {
+        self.opt_tcp_keepcnt.store(count, Ordering::Relaxed);
     }
 
     /// `TCP_USER_TIMEOUT` option (ms).
@@ -25703,6 +25748,15 @@ mod tests {
         assert!(sock.ipv6_recverr());
         sock.set_tcp_cork(true);
         assert!(sock.tcp_cork());
+        assert_eq!(sock.tcp_keepidle(), 7200);
+        assert_eq!(sock.tcp_keepintvl(), 75);
+        assert_eq!(sock.tcp_keepcnt(), 9);
+        sock.set_tcp_keepidle(60);
+        assert_eq!(sock.tcp_keepidle(), 60);
+        sock.set_tcp_keepintvl(10);
+        assert_eq!(sock.tcp_keepintvl(), 10);
+        sock.set_tcp_keepcnt(5);
+        assert_eq!(sock.tcp_keepcnt(), 5);
         assert!(sock.tcp_quickack());
         sock.set_tcp_quickack(false);
         assert!(!sock.tcp_quickack());
