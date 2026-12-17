@@ -21,7 +21,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-iso-${{ github.ref }}
+  # Serialize release builds through publication across all tags so rolling
+  # channel sequence allocation and publication can never race across tags.
+  group: release-iso-publish
   cancel-in-progress: false
 
 defaults:
@@ -327,21 +329,36 @@ jobs:
                 "etc/nilix/keys/release.pub" > "$installed_pub"
             cmp -s build/release-keys/release.pub "$installed_pub"
 
+            # Query repository releases fail-closed (no swallowed API errors) so
+            # retry recovery and strictly increasing sequence allocation across tags
+            # are always reliable.
+            releases_json="${nkpkg_sign_tmp}/releases.json"
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              | jq 'add // []' > "$releases_json"
+
             # On retry of an existing release for this tag + package digest:
             #  1) If both index.json and .sig already exist and verify, reuse both verbatim.
             #  2) If only index.json landed before a partial-upload failure, regenerate using
             #     its exact sequence/published_at/ttl_days, confirm byte-for-byte identity
             #     against the uploaded index.json, and emit the missing .sig so retry succeeds.
+            #  (publish-release uploads index.json strictly before .sig, SHA256SUMS.txt, and
+            #   RELEASE_MANIFEST.json, so .sig can never exist without index.json.)
             reused_existing=0
             mkdir -p "${nkpkg_sign_tmp}/existing"
-            gh release download "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --pattern "channel-rolling-index.json" \
-              --dir "${nkpkg_sign_tmp}/existing" 2>/dev/null || true
-            gh release download "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --pattern "channel-rolling-index.json.sig" \
-              --dir "${nkpkg_sign_tmp}/existing" 2>/dev/null || true
+            tag_has_index="$(jq --arg t "$TAG_NAME" '[.[] | select(.tag_name == $t) | .assets[] | select(.name == "channel-rolling-index.json")] | length' "$releases_json")"
+            tag_has_sig="$(jq --arg t "$TAG_NAME" '[.[] | select(.tag_name == $t) | .assets[] | select(.name == "channel-rolling-index.json.sig")] | length' "$releases_json")"
+            if [[ "$tag_has_index" -gt 0 ]]; then
+              gh release download "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "channel-rolling-index.json" \
+                --dir "${nkpkg_sign_tmp}/existing"
+            fi
+            if [[ "$tag_has_sig" -gt 0 ]]; then
+              gh release download "$TAG_NAME" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "channel-rolling-index.json.sig" \
+                --dir "${nkpkg_sign_tmp}/existing"
+            fi
 
             if [[ -f "${nkpkg_sign_tmp}/existing/channel-rolling-index.json" && -f "${nkpkg_sign_tmp}/existing/channel-rolling-index.json.sig" ]]; then
               if python3 scripts/distro/nkpkg.py verify \
@@ -408,20 +425,28 @@ jobs:
               chmod 0600 "${nkpkg_sign_tmp}/release.key"
               # Allocate a strictly increasing sequence across all prior published rolling
               # releases so distinct tags on the same commit (e.g. rc1 -> final) never collide.
+              # Any lookup or parse error fails the job instead of silently reusing a sequence.
               commit_seq="$(git show -s --format=%ct "${GIT_COMMIT}")"
               max_prev_seq=0
-              mapfile -t prior_tags < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 25 --json tagName --jq '.[].tagName' 2>/dev/null || true)
+              mapfile -t prior_tags < <(
+                jq -r --arg cur "$TAG_NAME" \
+                  '.[] | select(.tag_name != $cur and (.assets | any(.name == "channel-rolling-index.json"))) | .tag_name' \
+                  "$releases_json"
+              )
               for ptag in "${prior_tags[@]}"; do
-                [[ -z "$ptag" || "$ptag" == "$TAG_NAME" ]] && continue
+                [[ -z "$ptag" ]] && continue
                 rm -f "${nkpkg_sign_tmp}/prior-index.json"
-                if gh release download "$ptag" \
+                gh release download "$ptag" \
                   --repo "$GITHUB_REPOSITORY" \
                   --pattern "channel-rolling-index.json" \
-                  --output "${nkpkg_sign_tmp}/prior-index.json" 2>/dev/null; then
-                  pseq="$(jq -r '.sequence // 0' "${nkpkg_sign_tmp}/prior-index.json" 2>/dev/null || echo 0)"
-                  if [[ "$pseq" =~ ^[0-9]+$ ]] && (( pseq > max_prev_seq )); then
-                    max_prev_seq="$pseq"
-                  fi
+                  --output "${nkpkg_sign_tmp}/prior-index.json"
+                pseq="$(jq -er '.sequence' "${nkpkg_sign_tmp}/prior-index.json")"
+                if [[ ! "$pseq" =~ ^[0-9]+$ ]]; then
+                  echo "ERROR: prior release '${ptag}' has non-numeric channel-rolling-index.json sequence '${pseq}'" >&2
+                  exit 1
+                fi
+                if (( pseq > max_prev_seq )); then
+                  max_prev_seq="$pseq"
                 fi
               done
               next_seq="$commit_seq"
@@ -851,47 +876,66 @@ jobs:
           )
 
           if release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft 2>"$api_err")"; then
-            # Preserve already-published assets on retries: compare SHA-256 digests,
-            # skip matching files, upload only missing files, and never --clobber
-            # a differing published asset.
-            missing_assets=()
-            for asset_path in "${release_assets[@]}"; do
-              asset_name="$(basename "$asset_path")"
-              local_digest="sha256:$(sha256sum "$asset_path" | awk '{print $1}')"
-              existing_count="$(jq --arg n "$asset_name" '[.assets[] | select(.name == $n)] | length' <<<"$release_json")"
-              if [[ "$existing_count" -eq 0 ]]; then
-                missing_assets+=("$asset_path")
-              else
-                existing_digest="$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release_json" | head -n 1)"
-                if [[ "$existing_digest" == "$local_digest" ]]; then
-                  echo "Asset ${asset_name} already published with matching digest (${local_digest}); skipping upload."
-                else
-                  echo "ERROR: existing release asset '${asset_name}' has digest '${existing_digest:-unknown}', expected '${local_digest}'; refusing destructive overwrite." >&2
-                  exit 1
-                fi
-              fi
-            done
-            if [[ "${#missing_assets[@]}" -gt 0 ]]; then
-              gh release upload "$TAG_NAME" \
-                --repo "$GITHUB_REPOSITORY" \
-                "${missing_assets[@]}"
-            fi
-            gh release edit "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Nilix OS ${RELEASE_VERSION}" \
-              --notes-file "$notes_file" \
-              --draft=false \
-              "$prerelease_flag"
+            :
           elif grep -qi "release not found" "$api_err"; then
             gh release create "$TAG_NAME" \
               --repo "$GITHUB_REPOSITORY" \
-              "${release_assets[@]}" \
               --title "Nilix OS ${RELEASE_VERSION}" \
               --notes-file "$notes_file" \
               --target "$GIT_COMMIT" \
               "$prerelease_flag"
+            release_json="$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets,isDraft)"
           else
             echo "ERROR: failed to query release '${TAG_NAME}':" >&2
             cat "$api_err" >&2
             exit 1
           fi
+
+          # Preserve already-published assets on retries (never --clobber a differing digest)
+          # and upload missing assets in strict dependency stages so `channel-rolling-index.json`
+          # is always committed BEFORE its `.sig`, `SHA256SUMS.txt`, and `RELEASE_MANIFEST.json`.
+          stage1_payloads=()
+          stage2_index=()
+          stage3_sig=()
+          stage4_manifests=()
+          for asset_path in "${release_assets[@]}"; do
+            asset_name="$(basename "$asset_path")"
+            local_digest="sha256:$(sha256sum "$asset_path" | awk '{print $1}')"
+            existing_count="$(jq --arg n "$asset_name" '[.assets[] | select(.name == $n)] | length' <<<"$release_json")"
+            if [[ "$existing_count" -gt 0 ]]; then
+              existing_digest="$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release_json" | head -n 1)"
+              if [[ "$existing_digest" == "$local_digest" ]]; then
+                echo "Asset ${asset_name} already published with matching digest (${local_digest}); skipping upload."
+                continue
+              else
+                echo "ERROR: existing release asset '${asset_name}' has digest '${existing_digest:-unknown}', expected '${local_digest}'; refusing destructive overwrite." >&2
+                exit 1
+              fi
+            fi
+            case "$asset_name" in
+              channel-rolling-index.json) stage2_index+=("$asset_path") ;;
+              channel-rolling-index.json.sig) stage3_sig+=("$asset_path") ;;
+              SHA256SUMS.txt|RELEASE_MANIFEST.json) stage4_manifests+=("$asset_path") ;;
+              *) stage1_payloads+=("$asset_path") ;;
+            esac
+          done
+
+          if [[ "${#stage1_payloads[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage1_payloads[@]}"
+          fi
+          if [[ "${#stage2_index[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage2_index[@]}"
+          fi
+          if [[ "${#stage3_sig[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage3_sig[@]}"
+          fi
+          if [[ "${#stage4_manifests[@]}" -gt 0 ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${stage4_manifests[@]}"
+          fi
+
+          gh release edit "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Nilix OS ${RELEASE_VERSION}" \
+            --notes-file "$notes_file" \
+            --draft=false \
+            "$prerelease_flag"
