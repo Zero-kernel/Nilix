@@ -2422,6 +2422,29 @@ fn send_signal_inner_pinned(
     )
 }
 
+/// Hosted test helper exercising the process-directed self-signal fast path
+/// (`verified_self = true`, `SignalScope::Process`) directly against a fixture PCB.
+#[cfg(test)]
+pub(crate) fn send_signal_with_info_for_test_arc(
+    proc_arc: &ProcessArc,
+    signal: Signal,
+    explicit_info: Option<SigInfo>,
+) {
+    let pid = proc_arc.lock().pid;
+    let _ = send_signal_inner_with_arc(
+        pid,
+        Arc::clone(proc_arc),
+        signal,
+        false,
+        true,
+        SignalScope::Process,
+        explicit_info,
+        false,
+        None,
+        None,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_signal_inner_with_arc(
     pid: ProcessId,
@@ -2649,6 +2672,7 @@ fn send_signal_inner_with_arc(
             && matches!(scope, SignalScope::Process)
             && proc.thread_group.members() == 1
             && (proc.blocked & signal.bit()) == 0
+            && (proc.thread_group.shared_pending() & signal.bit()) == 0
             && proc.tracer_pid.is_none()
             && !signal.is_stop()
             && !signal.is_continue()

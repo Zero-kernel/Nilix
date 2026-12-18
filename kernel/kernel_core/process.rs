@@ -7999,16 +7999,15 @@ pub struct Process {
     /// `current_pid()` by the owner-checked mutable accessor after republish, so a
     /// stale/corrupt binding can never redirect another task's frame.
     pub saved_frame_owner: u64,
-    /// Handler-frame nesting depth: counts live signal handler frames delivered
-    /// to this task (incremented on handler frame commit, decremented on
-    /// `rt_sigreturn`, cleared on `exec` / `fork` / `clone`).
+    /// Live signal-handler frame tracker: tracks delivered handler frames and
+    /// their stack bounds so `rt_sigreturn` validates against a live frame
+    /// (SROP defense) while frames abandoned by `siglongjmp()` are retired once
+    /// the user stack unwinds past them.
     ///
     /// Nested signal delivery is gated exclusively by `proc.blocked` (matching
     /// Linux `kernel/signal.c` + `arch/x86/kernel/signal.c`), never by this
-    /// counter; `signal_handler_depth` validates that `rt_sigreturn` matches a
-    /// delivered frame (SROP defense) and keeps active handler execution out of
-    /// `FastLeafSlot`.
-    pub signal_handler_depth: u32,
+    /// tracker; `signal_frames.is_empty()` also gates `FastLeafSlot` caching.
+    pub signal_frames: crate::signal_frame::SignalFrameTracker,
 
     /// poll/select (ppoll/pselect6 TIF_RESTORE_SIGMASK analog): when a
     /// ppoll/pselect6 with a temporary signal mask is interrupted by a signal that
@@ -9321,7 +9320,7 @@ impl Process {
                 saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
-                signal_handler_depth: _,
+                signal_frames: _,
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
@@ -9514,7 +9513,7 @@ impl Process {
         // M0 #5 (1b-2): no live syscall-frame binding at birth.
         addr_of_mut!((*dst).saved_frame_ptr).write(0);
         addr_of_mut!((*dst).saved_frame_owner).write(0);
-        addr_of_mut!((*dst).signal_handler_depth).write(0);
+        addr_of_mut!((*dst).signal_frames).write(crate::signal_frame::SignalFrameTracker::new());
         // poll/select: no pending ppoll/pselect6 sigmask restore at birth.
         addr_of_mut!((*dst).poll_restore_blocked).write(None);
         // Alternate signal stack disabled and RT queue empty at birth.
@@ -12900,7 +12899,7 @@ fn try_pop_recycled_pcb_for_fork(
                 saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
-                signal_handler_depth: _,
+                signal_frames: _,
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
@@ -13091,7 +13090,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.saved_blocked = 0;
         proc.saved_frame_ptr = 0;
         proc.saved_frame_owner = 0;
-        proc.signal_handler_depth = 0;
+        proc.signal_frames.clear();
         proc.poll_restore_blocked = None;
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         // rt_sigqueue already reset on park
@@ -18271,9 +18270,16 @@ pub fn syscall_entry_prepare(
         proc.saved_frame_owner = owner;
         proc.ptrace_orig_rax = syscall_num;
         proc.ptrace_syscall_orig_valid = true;
+        #[cfg(all(target_os = "none", not(feature = "host_harness")))]
+        if !proc.signal_frames.is_empty() && frame_ptr != 0 && owner == pid as u64 {
+            // Retire any signal frames abandoned by `siglongjmp()` once user
+            // RSP has unwound past them, restoring FastLeafSlot eligibility.
+            let user_rsp = unsafe { (*(frame_ptr as *const crate::syscall::SyscallFrame)).rsp };
+            proc.signal_frames.retire_unwound(user_rsp);
+        }
     } else if want_snapshot
         || matches!(syscall_num, 15 | 59 | 322 | 517)
-        || proc.signal_handler_depth > 0
+        || !proc.signal_frames.is_empty()
         || proc.exec_handoff.is_some()
         || proc.tracer_pid.is_some()
         || proc.has_seccomp_or_pledge.load(Ordering::Relaxed)
@@ -18351,12 +18357,12 @@ pub fn syscall_entry_prepare(
     //    `maybe_deliver_signal` snapshots the live binding if it did not switch.
     // 3. `all_sigactions_dfl` and `sigactions_non_dfl_mask` stay exact in the
     //    slot for fast paths that depend on default dispositions (e.g. kill-self),
-    //    and `proc.signal_handler_depth == 0` keeps active handler execution uncached.
+    //    and `proc.signal_frames.is_empty()` keeps active handler execution uncached.
     let can_cache = entry_clean
         && no_pending_signals
         && Arc::strong_count(&proc.files) == 1
         && !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
-        && proc.signal_handler_depth == 0;
+        && proc.signal_frames.is_empty();
 
     let cache_base = if can_cache {
         match (creds, creds_extra, ns_tgid_opt, ns_tid_opt) {
@@ -22640,7 +22646,15 @@ mod thread_group_tests {
             assert_eq!(l.wait_pending_bits(), usr1.bit());
             // Inside a handler with usr1 still unblocked: remains eligible for
             // nested delivery (matching Linux).
-            l.signal_handler_depth = 1;
+            l.signal_frames.push(
+                0x7fff_f000,
+                crate::signal_frame::SignalFrameRecord::new(
+                    0x7fff_e808,
+                    0x7fff_0000,
+                    0x8000_0000,
+                    None,
+                ),
+            );
             assert!(!l.recalc_shared_signals(false));
             assert_eq!(l.shared_chosen, usr1.bit());
             // Blocking usr1 hands it back to the group.
@@ -22648,7 +22662,7 @@ mod thread_group_tests {
             assert!(l.recalc_shared_signals(false));
             assert_eq!(l.shared_chosen, 0);
             l.blocked &= !usr1.bit();
-            l.signal_handler_depth = 0;
+            l.signal_frames.clear();
             assert!(!l.recalc_shared_signals(true));
         }
 
@@ -23200,7 +23214,15 @@ mod thread_group_tests {
         // signal unblocked still receives it directly; blocking it prefers a
         // sibling that leaves it unblocked.
         leader.lock().blocked = 0;
-        live.lock().signal_handler_depth = 1;
+        live.lock().signal_frames.push(
+            0x7fff_f000,
+            crate::signal_frame::SignalFrameRecord::new(
+                0x7fff_e808,
+                0x7fff_0000,
+                0x8000_0000,
+                None,
+            ),
+        );
         assert_eq!(
             select_process_directed_target_locked(&table, 3, &group, BIT),
             3

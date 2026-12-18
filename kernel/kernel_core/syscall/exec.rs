@@ -1904,7 +1904,7 @@ pub(super) fn exec_from_bytes(
         proc.saved_blocked = 0;
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.
-        proc.signal_handler_depth = 0;
+        proc.signal_frames.clear();
         // Clear stale ptrace stop latch across image replacement, and if
         // this process is traced (`PTRACE_TRACEME` or attached), schedule the
         // mandatory post-exec stop (`PTRACE_EVENT_EXEC` if `PTRACE_O_TRACEEXEC`,
