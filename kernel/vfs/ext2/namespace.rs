@@ -2541,7 +2541,7 @@ impl Ext2Fs {
             bytes[19] = self.disk_dirent_type(EXT2_FT_DIR);
             bytes[20..22].copy_from_slice(b"..");
             let written = child
-                .write_mutation_inner(Ext2WriteMode::Positioned(0), bytes, true, None, false)?
+                .write_mutation_inner(Ext2WriteMode::Positioned(0), bytes, true, None, None)?
                 .0;
             if written != bytes.len() {
                 return Err(FsError::Io);
@@ -2553,7 +2553,7 @@ impl Ext2Fs {
                     target.as_bytes(),
                     true,
                     None,
-                    false,
+                    None,
                 )?
                 .0
                 != target.len()

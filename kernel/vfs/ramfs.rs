@@ -2260,8 +2260,8 @@ impl RamFsInode {
         }
     }
 
-    /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate.
-    fn zero_page_cache_range(&self, start: usize, end: usize) {
+    /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate or punch-hole.
+    fn zero_page_cache_range(&self, start: usize, end: usize, clear_discarded_tail: bool) {
         if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || start >= end {
             return;
         }
@@ -2285,9 +2285,10 @@ impl RamFsInode {
                     }
                 }
             }
-            // Only clear dirty when the entire page was zeroed; a partial tail
-            // zero (e.g. `ftruncate(fd, 2048)`) must preserve dirty bytes in `[0..from)`.
-            if from == 0 && to == mm::PAGE_SIZE {
+            // Clear dirty when the entire page was zeroed or when a shrink
+            // discards the page from offset 0 (no retained prefix below EOF);
+            // preserve dirty bytes in `[0..from)` for partial-page shrinks.
+            if from == 0 && (to == mm::PAGE_SIZE || clear_discarded_tail) {
                 mm::PAGE_CACHE.clear_dirty(&page);
             }
             page.put();
@@ -4377,7 +4378,7 @@ impl Inode for RamFsInode {
                         .fetch_sub(dropped_swapped, Ordering::AcqRel);
                 }
                 if new_len < old_len {
-                    self.zero_page_cache_range(new_len, old_len);
+                    self.zero_page_cache_range(new_len, old_len, true);
                 }
 
                 // Update metadata
@@ -4471,7 +4472,7 @@ impl Inode for RamFsInode {
                         state.claim_for_write()?;
                         self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
                         state.fill_zero(start, end);
-                        self.zero_page_cache_range(start, end);
+                        self.zero_page_cache_range(start, end, false);
                         mutated = true;
                     }
                 }

@@ -2068,7 +2068,7 @@ impl Ext2Fs {
                 scratch,
             )?;
             inode.size.store(new_size, Ordering::Release);
-            inode.zero_cached_range(old_size, new_size);
+            inode.zero_cached_range(old_size, new_size, false);
             return Ok(());
         }
 
@@ -2324,7 +2324,7 @@ impl Ext2Fs {
         )?;
         inode.discard_dirty_from_locked(self, new_size);
         inode.size.store(new_size, Ordering::Release);
-        inode.zero_cached_range(new_size, old_size);
+        inode.zero_cached_range(new_size, old_size, true);
         Ok(())
     }
 }
