@@ -414,8 +414,10 @@ struct NttyDiscipline {
     canon_chunks: CanonChunkRing,
     /// Bytes ready for the master to read (slave writes + input echoes).
     master_rx: ByteRing,
-    /// `TCXONC(TCOOFF)` output suspension flag (blocks master reads until `TCOON`).
+    /// `TCXONC(TCOOFF)` slave-output suspension flag (blocks master reads until `TCOON`).
     output_stopped: bool,
+    /// `TCXONC(TCOOFF)` master-output suspension flag (blocks slave reads until `TCOON`).
+    master_output_stopped: bool,
     /// `TCXONC(TCIOFF)` input suspension flag.
     input_stopped: bool,
 }
@@ -432,6 +434,7 @@ impl NttyDiscipline {
             canon_chunks: CanonChunkRing::new(),
             master_rx: ByteRing::try_new(PTY_QUEUE_CAP)?,
             output_stopped: false,
+            master_output_stopped: false,
             input_stopped: false,
         })
     }
@@ -915,7 +918,9 @@ impl PtyPair {
         } else {
             let master_hup = st.master_open_count == 0 || st.hungup;
             PollStatus {
-                readable: st.discipline.slave_has_readable() || master_hup,
+                readable: (!st.discipline.master_output_stopped
+                    && st.discipline.slave_has_readable())
+                    || master_hup,
                 writable: !master_hup && st.discipline.slave_can_write(),
                 hup: master_hup,
                 err: false,
@@ -1020,6 +1025,8 @@ impl PtyPair {
             } else {
                 st.discipline.master_rx.len()
             }
+        } else if st.discipline.master_output_stopped {
+            0
         } else {
             st.discipline.slave_readable_bytes()
         }
@@ -1060,12 +1067,21 @@ impl PtyPair {
             let mut st = self.inner.lock();
             match action {
                 TCOOFF => {
-                    st.discipline.output_stopped = true;
+                    if is_master {
+                        st.discipline.master_output_stopped = true;
+                    } else {
+                        st.discipline.output_stopped = true;
+                    }
                 }
                 TCOON => {
-                    st.discipline.output_stopped = false;
-                    wake_master = true;
-                    wake_slave = true;
+                    if is_master {
+                        st.discipline.master_output_stopped = false;
+                        wake_slave = true;
+                    } else {
+                        st.discipline.output_stopped = false;
+                        wake_master = true;
+                        wake_slave = true;
+                    }
                 }
                 TCIOFF | TCION => {
                     let stop_input = action == TCIOFF;
@@ -1368,8 +1384,17 @@ impl PtyPair {
                 let vmin = st.discipline.termios.c_cc[VMIN] as usize;
                 let vtime = st.discipline.termios.c_cc[VTIME] as u64;
                 let master_closed = st.master_open_count == 0 || st.hungup;
+                let stopped = st.discipline.master_output_stopped;
 
-                if is_canon {
+                if stopped {
+                    if master_closed || (!is_canon && !nonblock && vmin == 0 && vtime == 0) {
+                        Ok(Some((0, false)))
+                    } else if is_canon {
+                        Ok(None)
+                    } else {
+                        Err((vmin, vtime, 0))
+                    }
+                } else if is_canon {
                     if let Some((n, consumed_chunk)) = st.discipline.claim_slave_read(buf) {
                         Ok(Some((n, consumed_chunk)))
                     } else if master_closed {
@@ -2268,6 +2293,37 @@ pub fn check_console_job_control(is_read: bool) -> Result<(), SyscallError> {
         crate::process::ThreadGroup::CTTY_CONSOLE,
         crate::process::console_tty_owner,
     )
+}
+
+/// Non-blocking check returning `true` iff writing to the console currently
+/// requires background `SIGTTOU` job-control enforcement (`TOSTOP` enabled,
+/// console is caller's controlling terminal, caller is in a background process
+/// group, and `SIGTTOU` is neither blocked nor ignored). Safe to call inside a
+/// transactional pipe read callback so the caller can abort with zero bytes
+/// consumed and run `check_console_job_control(false)` outside transfer locks.
+pub fn console_write_needs_job_control() -> bool {
+    if !crate::tty::has_tostop() {
+        return false;
+    }
+    let Some(pid) = crate::process::current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return false;
+    };
+    let (tty_sid, fg_pgid) = crate::process::console_tty_owner();
+    let proc = proc_arc.lock();
+    let is_ctty = proc.thread_group.ctty_raw() == crate::process::ThreadGroup::CTTY_CONSOLE;
+    let sid = proc.thread_group.sid();
+    let pgid = proc.thread_group.pgid();
+    if !is_ctty || tty_sid != Some(sid) || fg_pgid == 0 || pgid == fg_pgid {
+        return false;
+    }
+    let sig = Signal::SIGTTOU;
+    let action = proc.sigactions.get((sig.as_u8() - 1) as usize);
+    let ignored = action.handler == crate::signal::SIG_IGN;
+    let blocked = (proc.blocked & sig.bit()) != 0;
+    !(ignored || blocked)
 }
 
 type PtyPeerOpenCallback = fn(u32, u64, u32) -> Result<crate::FileDescriptor, SyscallError>;

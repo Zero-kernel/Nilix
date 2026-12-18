@@ -5264,8 +5264,11 @@ where
                         ));
                         break;
                     }
-                    // Report WUNTRACED / WSTOPPED and WCONTINUED on live child leaders.
-                    if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                    // Report WUNTRACED / WSTOPPED and WCONTINUED on live child
+                    // thread groups, including groups whose leader called `SYS_exit`
+                    // (Zombie leader with `thread_group.live() > 0`).
+                    if child.state != ProcessState::Terminated
+                        && (child.state != ProcessState::Zombie || child.thread_group.live() > 0)
                         && child.ppid == pid
                         && child.tgid == *child_pid
                     {
@@ -5824,34 +5827,37 @@ where
                             .load(core::sync::atomic::Ordering::Acquire);
                     if !reapable {
                         transient |= reportable;
-                        continue;
+                        if child.thread_group.live() == 0 {
+                            continue;
+                        }
+                    } else {
+                        if !nowait
+                            && child
+                                .wait_claimed
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    core::sync::atomic::Ordering::AcqRel,
+                                    core::sync::atomic::Ordering::Acquire,
+                                )
+                                .is_err()
+                        {
+                            transient = true;
+                            continue;
+                        }
+                        let event = zombie_wait_event_locked(&child);
+                        let rusage = WaitChildRusage::from_child_locked(&child);
+                        found = Some((
+                            child_pid,
+                            event,
+                            view_pid,
+                            None,
+                            child.generation,
+                            Some(child.exit_uid),
+                            rusage,
+                        ));
+                        break;
                     }
-                    if !nowait
-                        && child
-                            .wait_claimed
-                            .compare_exchange(
-                                false,
-                                true,
-                                core::sync::atomic::Ordering::AcqRel,
-                                core::sync::atomic::Ordering::Acquire,
-                            )
-                            .is_err()
-                    {
-                        transient = true;
-                        continue;
-                    }
-                    let event = zombie_wait_event_locked(&child);
-                    let rusage = WaitChildRusage::from_child_locked(&child);
-                    found = Some((
-                        child_pid,
-                        event,
-                        view_pid,
-                        None,
-                        child.generation,
-                        Some(child.exit_uid),
-                        rusage,
-                    ));
-                    break;
                 }
                 // Report ptrace stops on any tracee owned by this thread group.
                 if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
@@ -5885,7 +5891,8 @@ where
                         break;
                     }
                 }
-                if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
+                if child.state != ProcessState::Terminated
+                    && (child.state != ProcessState::Zombie || child.thread_group.live() > 0)
                     && is_natural_child
                     && child.tgid == child_pid
                 {

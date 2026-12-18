@@ -6039,6 +6039,10 @@ fn sys_splice_resolved(
                         && (st.rdev == ((5 << 8) | 0) || st.rdev == ((5 << 8) | 1))
                 })));
 
+    if out_is_console && user_off_out.is_some() {
+        return Err(SyscallError::ESPIPE);
+    }
+
     let mut remaining = len.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
         return Ok((0, user_off_in, user_off_out));
@@ -6094,6 +6098,7 @@ fn sys_splice_resolved(
             // strictly non-blocking destination write (never holds `read_inflight`
             // across a blocking destination wait; SIGPIPE delivered outside).
             let mut commit_err: Option<SyscallError> = None;
+            let mut needs_console_job_control = false;
             let transferred = in_desc.pipe_read_with_partial_commit_opt_nonblock(
                 &mut buf[..chunk],
                 nonblock_now,
@@ -6106,6 +6111,12 @@ fn sys_splice_resolved(
                             Some(PinnedIoTarget::Console(c)) if c.readable
                         ) {
                             Err(SyscallError::EBADF)
+                        } else if crate::pty::console_write_needs_job_control() {
+                            // Foreground owner or TOSTOP changed while blocked in the
+                            // pipe read: abort with 0 bytes consumed so SIGTTOU and any
+                            // stop wait execute strictly outside `in_pipe.read_inflight`.
+                            needs_console_job_control = true;
+                            Err(SyscallError::EAGAIN)
                         } else {
                             let mut session = console_write_session();
                             write_console_lossy(&mut session, data);
@@ -6135,6 +6146,15 @@ fn sys_splice_resolved(
                     }
                 },
             );
+            if needs_console_job_control {
+                if let Err(e) = crate::pty::check_console_job_control(false) {
+                    if total > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+                continue;
+            }
             match transferred {
                 Ok(0) => break,
                 Ok(w) => {

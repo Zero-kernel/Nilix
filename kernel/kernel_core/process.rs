@@ -26214,7 +26214,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 }
             };
             if report {
-                notify_parent_of_group_exit(claimed_self_exit, pid, &group, self_exit_on_cpu);
+                notify_parent_of_group_exit(&claimed_self_exit, pid, &group, self_exit_on_cpu);
             }
         } else {
             // A non-leader thread has no parent to report to; the deferred
@@ -26428,7 +26428,7 @@ pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u
             }
         };
         if should_notify {
-            notify_parent_of_group_exit(claimed, child_pid, &group, false);
+            notify_parent_of_group_exit(&claimed, child_pid, &group, false);
         }
     }
 }
@@ -26518,8 +26518,9 @@ fn deliver_sigchld_to_parent(
 }
 
 /// Complete a group exit notification for a single- or multi-threaded parent.
+#[inline(never)]
 fn notify_parent_of_group_exit(
-    claimed: ClaimedGroupExit,
+    claimed: &ClaimedGroupExit,
     leader_pid: ProcessId,
     leader_group: &Arc<ThreadGroup>,
     self_exit_on_cpu: bool,
@@ -26566,7 +26567,7 @@ fn notify_parent_of_group_exit(
             });
         let (snap, live_leader) = match live {
             Some((updated, handle)) => (updated, Some(handle)),
-            None => (claimed, None),
+            None => (*claimed, None),
         };
         let parent_pid = snap.ppid;
         let parent_arc = table
@@ -28287,29 +28288,30 @@ fn resolve_reaper_locked(table: &[Option<ProcessArc>], cand: ProcessId) -> Optio
 struct ReaperCommitOutcome {
     woke: bool,
     autoreap_pid: Option<ProcessId>,
-    adopted_sigchld: Option<(ProcessId, ProcessId, ClaimedGroupExit)>,
+    has_adopted_sigchld: bool,
 }
 
+#[inline(never)]
 fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &Arc<ThreadGroup>) {
     const ROOT_INIT_PID: ProcessId = 1;
     // Bound on namespace nesting (root + MAX_PID_NS_LEVEL levels + optional subreaper)
     // ⇒ heap-free candidate buffer, so this teardown-path function never allocates.
     const MAX_REAPER_CANDS: usize = crate::pid_namespace::MAX_PID_NS_LEVEL as usize + 2;
-    // Process orphans in small heap-free chunks so neither `pdeathsig` nor
-    // adopted-zombie autoreap / `SIGCHLD` notifications can ever overflow or drop
-    // even when a process exits with hundreds of children.
-    const MAX_REAPER_BATCH: usize = 8;
+    // Process orphans in small heap-free bursts (stopping the burst early once an
+    // adopted zombie needs a 592-byte `ClaimedGroupExit` SIGCHLD payload) so
+    // `reparent_orphans` stays < 1.5 KiB on the kernel stack and never drops any
+    // `pdeathsig`, `autoreap`, or adopted-zombie `SIGCHLD` notification.
+    const MAX_REAPER_BATCH: usize = 16;
 
-    for chunk in orphans.chunks(MAX_REAPER_BATCH) {
+    let mut cursor = 0usize;
+    while cursor < orphans.len() {
         let mut pdeath_signals: [(ProcessId, u8); MAX_REAPER_BATCH] = [(0, 0); MAX_REAPER_BATCH];
         let mut pdeath_count: usize = 0;
         let mut autoreap_pids: [ProcessId; MAX_REAPER_BATCH] = [0; MAX_REAPER_BATCH];
         let mut autoreap_count: usize = 0;
-        let mut adopted_sigchlds: [Option<(ProcessId, ProcessId, ClaimedGroupExit)>;
-            MAX_REAPER_BATCH] = [None; MAX_REAPER_BATCH];
-        let mut adopted_sigchld_count: usize = 0;
+        let mut adopted_sigchld: Option<(ProcessId, ProcessId, ClaimedGroupExit)> = None;
 
-        // Single PROCESS_TABLE lock acquisition per chunk. The previous 3-lock-per-orphan
+        // Single PROCESS_TABLE lock acquisition per burst. The previous 3-lock-per-orphan
         // pattern had a race: between updating child.ppid and pushing to adopter.children,
         // the adopter could terminate on another CPU → child stuck with ppid pointing to a
         // dead process and never added to any children list → permanent zombie leak.
@@ -28333,8 +28335,11 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
         // first (Linux find_alive_thread), so they stay the process's children.
         let sibling = live_group_member_locked(&table, dying_group, dying_pid);
         let mut woke_adopter = false;
+        let burst_end = orphans.len().min(cursor.saturating_add(MAX_REAPER_BATCH));
 
-        for &child_pid in chunk {
+        while cursor < burst_end {
+            let child_pid = orphans[cursor];
+            cursor += 1;
             let child_arc = match table.get(child_pid).and_then(|s| s.clone()) {
                 Some(arc) => arc,
                 None => continue,
@@ -28351,9 +28356,14 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
             }
             if let Some(sibling) = sibling {
                 if sibling != child_pid {
-                    if let Some(outcome) =
-                        try_commit_reaper(&table, &child_arc, child_pid, sibling, false)
-                    {
+                    if let Some(outcome) = try_commit_reaper(
+                        &table,
+                        &child_arc,
+                        child_pid,
+                        sibling,
+                        false,
+                        &mut adopted_sigchld,
+                    ) {
                         woke_adopter |= outcome.woke;
                         continue;
                     }
@@ -28468,9 +28478,14 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                 if reaper == child_pid || reaper == dying_pid {
                     continue;
                 }
-                if let Some(outcome) =
-                    try_commit_reaper(&table, &child_arc, child_pid, reaper, true)
-                {
+                if let Some(outcome) = try_commit_reaper(
+                    &table,
+                    &child_arc,
+                    child_pid,
+                    reaper,
+                    true,
+                    &mut adopted_sigchld,
+                ) {
                     committed_outcome = Some(outcome);
                     break;
                 }
@@ -28494,7 +28509,16 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                 } else if let Some(outcome) =
                     resolve_reaper_locked(&table, root_init).and_then(|reaper| {
                         (reaper != child_pid && reaper != dying_pid)
-                            .then(|| try_commit_reaper(&table, &child_arc, child_pid, reaper, true))
+                            .then(|| {
+                                try_commit_reaper(
+                                    &table,
+                                    &child_arc,
+                                    child_pid,
+                                    reaper,
+                                    true,
+                                    &mut adopted_sigchld,
+                                )
+                            })
                             .flatten()
                     })
                 {
@@ -28514,11 +28538,10 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                         autoreap_count += 1;
                     }
                 }
-                if let Some(sigchld) = outcome.adopted_sigchld {
-                    if adopted_sigchld_count < MAX_REAPER_BATCH {
-                        adopted_sigchlds[adopted_sigchld_count] = Some(sigchld);
-                        adopted_sigchld_count += 1;
-                    }
+                if outcome.has_adopted_sigchld {
+                    // Deliver this adopted zombie's SIGCHLD outside `PROCESS_TABLE`
+                    // immediately so we only keep one `ClaimedGroupExit` on stack.
+                    break;
                 }
             }
         }
@@ -28529,8 +28552,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
             mark_thread_autoreap(pid);
         }
 
-        for item in adopted_sigchlds[..adopted_sigchld_count].iter().flatten() {
-            let (adopter_pid, child_pid, claimed) = *item;
+        if let Some((adopter_pid, child_pid, claimed)) = adopted_sigchld {
             let parent_meta = get_process(adopter_pid).map(|p| {
                 let parent = p.lock();
                 let chld = parent
@@ -28579,12 +28601,14 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
 /// against the adopter's own teardown (which sets Zombie and drains its children
 /// list under the same PCB lock): we either push before it drains (our child rides
 /// along and is re-reparented by the adopter) or observe Zombie and skip.
+#[inline(never)]
 fn try_commit_reaper(
     table: &[Option<ProcessArc>],
     child_arc: &ProcessArc,
     child_pid: ProcessId,
     cand: ProcessId,
     reset_exit_signal: bool,
+    adopted_sigchld_out: &mut Option<(ProcessId, ProcessId, ClaimedGroupExit)>,
 ) -> Option<ReaperCommitOutcome> {
     let adopter = match table.get(cand) {
         Some(Some(a)) => a.clone(),
@@ -28620,7 +28644,7 @@ fn try_commit_reaper(
             (false, false)
         }
     }; // adopter PCB lock dropped BEFORE the child lock — never both at once
-    let (zombie_reportable, still_switching_out, autoreap_pid, adopted_sigchld) = {
+    let (zombie_reportable, still_switching_out, autoreap_pid, has_adopted_sigchld) = {
         let mut child = child_arc.lock();
         child.ppid = cand;
         if reset_exit_signal {
@@ -28654,27 +28678,28 @@ fn try_commit_reaper(
             && !child.autoreap
             && child.thread_group.transfer_notified_parent_locked(cand);
         let mut autoreap_pid = None;
-        let mut adopted_sigchld = None;
+        let mut has_adopted_sigchld = false;
         if eligible_adopted_zombie {
             if adopter_sigchld_ign || adopter_nocldwait {
                 child.autoreap = true;
                 autoreap_pid = Some(child_pid);
             }
             if !adopter_sigchld_ign {
-                adopted_sigchld = Some((
+                *adopted_sigchld_out = Some((
                     cand,
                     child_pid,
                     ClaimedGroupExit::from_leader_locked(&child),
                 ));
+                has_adopted_sigchld = true;
             }
         }
-        (reportable, switching, autoreap_pid, adopted_sigchld)
+        (reportable, switching, autoreap_pid, has_adopted_sigchld)
     };
     if !zombie_reportable {
         return Some(ReaperCommitOutcome {
             woke: false,
             autoreap_pid: None,
-            adopted_sigchld: None,
+            has_adopted_sigchld: false,
         });
     }
 
@@ -28725,7 +28750,7 @@ fn try_commit_reaper(
     Some(ReaperCommitOutcome {
         woke,
         autoreap_pid,
-        adopted_sigchld,
+        has_adopted_sigchld,
     })
 }
 
@@ -29216,7 +29241,7 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
         // Report the group only after this thread is fully
         // gone, so the parent's reap of the leader never overlaps it.
         if let (Some(claimed), Some(group)) = (group_report, report_group) {
-            notify_parent_of_group_exit(claimed, tgid, &group, false);
+            notify_parent_of_group_exit(&claimed, tgid, &group, false);
         }
     }
 }

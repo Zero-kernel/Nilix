@@ -12489,9 +12489,6 @@ fn evict_map_fixed_overlaps(
 
         // Inspect all overlapping VMAs AND verify no untracked ELF/kernel-owned
         // leaf PTE exists in any uncovered sub-gap of `[base, end)`.
-        // Sample the resident high-water mark once before evicting overlaps so
-        // MAP_FIXED replacement (e.g. with PROT_NONE) preserves peak `ru_maxrss`.
-        let _ = mm.sample_hiwater_rss();
         let mut overlaps: vec::Vec<(usize, MmapEntry)> = vec::Vec::new();
         if let Some((&pb, &pe)) = mm.mmap_regions.range(..base).next_back() {
             let plen = mmap_region_len(pe);
@@ -12539,6 +12536,9 @@ fn evict_map_fixed_overlaps(
             return Ok(());
         }
 
+        // Sample the resident high-water mark once before evicting overlaps so
+        // MAP_FIXED replacement (e.g. with PROT_NONE) preserves peak `ru_maxrss`.
+        let _ = mm.sample_hiwater_rss();
         split_mmap_boundaries(&mut mm, base, end, true)?;
 
         let mut fast_remove: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
