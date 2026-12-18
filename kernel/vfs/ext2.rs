@@ -20015,7 +20015,10 @@ impl Ext2Inode {
                 // committed bytes and leave a stale Uptodate cache page.
                 let _io_lock = page.lock_io();
                 if page.is_uptodate() {
-                    hit_uptodate = true;
+                    // Detached frames do not increment `PAGE_CACHE.nr_dirty` on
+                    // `mark_dirty()`, so keep external dirty accounting in ext2
+                    // for buffered writes while still updating the mapped bytes.
+                    hit_uptodate = !(mark_dirty && page.is_detached());
                     #[cfg(not(any(test, feature = "host_harness")))]
                     if copy_bytes {
                         let page_virt =
@@ -21709,21 +21712,27 @@ impl Ext2Inode {
         }
 
         if truncate_limit.is_some() {
-            pages.drain(0..drain_count);
-            if flushed_count > drain_count {
-                if let Some(boundary) = pages.first_mut() {
-                    if !boundary.counted_external {
-                        boundary.counted_external = true;
-                        mm::page_cache::add_external_dirty_pages(1);
+            let drained_all = drain_count >= pages.len();
+            if !drained_all {
+                pages.drain(0..drain_count);
+                if flushed_count > drain_count {
+                    if let Some(boundary) = pages.first_mut() {
+                        if !boundary.counted_external {
+                            boundary.counted_external = true;
+                            mm::page_cache::add_external_dirty_pages(1);
+                        }
                     }
                 }
             }
             fs.dec_dirty_pages_total(drain_count);
-            let still_dirty = !pages.is_empty() || (saved_ts_dirty && !flushed_tx);
+            let still_dirty = !drained_all || (saved_ts_dirty && !flushed_tx);
             if still_dirty {
                 let mut dirty = self.dirty.write();
-                dirty.size_dirty = !pages.is_empty();
-                dirty.pages = pages;
+                dirty.size_dirty = !drained_all;
+                if !drained_all {
+                    dirty.pages = pages;
+                    pages = Vec::new();
+                }
                 dirty.logical_size = if dirty.size_dirty {
                     saved_logical_size
                 } else {
@@ -21735,8 +21744,11 @@ impl Ext2Inode {
             drop(journal_guard);
             drop(_meta);
             drop(raw_guard);
+            if drained_all {
+                Self::clear_flushed_page_cache_dirty(self.cache_id, &pages);
+            }
+            drop(pages);
             if !still_dirty {
-                PAGE_CACHE.clear_inode_dirty(self.cache_id);
                 fs.unregister_dirty_inode(self.cache_id);
             }
         } else {
@@ -21746,18 +21758,41 @@ impl Ext2Inode {
                 dirty.ts = saved_ts;
                 dirty.ts_dirty = true;
             }
-            drop(pages);
             fs.dec_dirty_pages_total(total_pages);
             drop(journal_guard);
             drop(_meta);
             drop(raw_guard);
-            PAGE_CACHE.clear_inode_dirty(self.cache_id);
+            Self::clear_flushed_page_cache_dirty(self.cache_id, &pages);
+            drop(pages);
             if !defer_ts {
                 fs.unregister_dirty_inode(self.cache_id);
             }
         }
         fs.ensure_io_healthy()?;
         Ok(flushed_tx)
+    }
+
+    /// Clear `PAGE_CACHE` dirty bits strictly for the sorted page indices that
+    /// were actually written back, preserving any concurrent dirty mapped pages
+    /// (including detached `MAP_SHARED` pages) not yet buffered for writeback.
+    fn clear_flushed_page_cache_dirty(cache_id: u64, flushed_pages: &[Ext2DirtyPage]) {
+        let mut iter = flushed_pages.iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let mut run_start = u64::from(first.block_index);
+        let mut run_end = run_start;
+        for page in iter {
+            let idx = u64::from(page.block_index);
+            if idx <= run_end.saturating_add(1) {
+                run_end = run_end.max(idx);
+            } else {
+                PAGE_CACHE.clear_inode_dirty_range(cache_id, run_start, run_end);
+                run_start = idx;
+                run_end = idx;
+            }
+        }
+        PAGE_CACHE.clear_inode_dirty_range(cache_id, run_start, run_end);
     }
 
     fn flush_dirty_holding_write_lock(&self, fs: &Ext2Fs) -> Result<bool, FsError> {

@@ -3741,6 +3741,28 @@ impl WaitEventKind {
     }
 }
 
+/// Compute the wait event for a reapable zombie leader under its PCB lock,
+/// consulting the thread group's recorded fatal signal if a non-leader died
+/// after the leader exited (closing any race window between `leave_locked` and
+/// `claim_group_exit_report_locked`).
+#[inline]
+fn zombie_wait_event_locked(child: &crate::process::Process) -> WaitEventKind {
+    if child.term_sig != 0 {
+        return WaitEventKind::Signaled {
+            sig: child.term_sig,
+            dumped: child.core_dumped,
+        };
+    }
+    let (grp_sig, grp_dumped) = child.thread_group.coredump_outcome();
+    if grp_sig != 0 {
+        return WaitEventKind::Signaled {
+            sig: grp_sig as u8,
+            dumped: grp_dumped,
+        };
+    }
+    WaitEventKind::Exited(child.exit_code.unwrap_or(0))
+}
+
 /// A reported child event, described both globally and as the caller sees it.
 pub(super) struct WaitOutcome {
     pub(super) global_pid: ProcessId,
@@ -4429,14 +4451,7 @@ where
                     {
                         return None;
                     }
-                    let event = if child.term_sig != 0 {
-                        WaitEventKind::Signaled {
-                            sig: child.term_sig,
-                            dumped: child.core_dumped,
-                        }
-                    } else {
-                        WaitEventKind::Exited(child.exit_code.unwrap_or(0))
-                    };
+                    let event = zombie_wait_event_locked(&child);
                     let outcome = WaitOutcome {
                         global_pid: want,
                         view_pid: want,
@@ -4985,14 +5000,7 @@ where
                         && child.tgid == *child_pid
                         && child.thread_group.members() == 1
                     {
-                        let event = if child.term_sig != 0 {
-                            WaitEventKind::Signaled {
-                                sig: child.term_sig,
-                                dumped: child.core_dumped,
-                            }
-                        } else {
-                            WaitEventKind::Exited(child.exit_code.unwrap_or(0))
-                        };
+                        let event = zombie_wait_event_locked(&child);
                         reported_child = Some((
                             *child_pid,
                             event,
@@ -5554,14 +5562,7 @@ where
                         transient = true;
                         continue;
                     }
-                    let event = if child.term_sig != 0 {
-                        WaitEventKind::Signaled {
-                            sig: child.term_sig,
-                            dumped: child.core_dumped,
-                        }
-                    } else {
-                        WaitEventKind::Exited(child.exit_code.unwrap_or(0))
-                    };
+                    let event = zombie_wait_event_locked(&child);
                     found = Some((
                         child_pid,
                         event,

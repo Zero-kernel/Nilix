@@ -4574,10 +4574,15 @@ impl Inode for RamFsInode {
                         core::ptr::copy_nonoverlapping(page_buf.as_ptr(), virt, copy_len);
                     }
                 }
+                // Publish Uptodate while `state_lock.read()` is still held so any
+                // concurrent `write_at`/`append_write` acquiring `state_lock.write()`
+                // afterwards sees `is_uptodate() == true` and updates this frame in place.
+                page_entry.set_state(mm::page_cache::PageState::Uptodate);
             }
             #[cfg(any(test, feature = "host_harness"))]
             {
-                let _ = (page_entry, state_lock);
+                let _state = state_lock.read();
+                page_entry.set_state(mm::page_cache::PageState::Uptodate);
             }
             Ok(())
         };
