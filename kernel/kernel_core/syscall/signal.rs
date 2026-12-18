@@ -355,6 +355,9 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             true,
         );
         proc.blocked = newmask & !uncatchable_mask();
+        if proc.sigaltstack.is_autodisarm() {
+            proc.sigaltstack = crate::signal::SigAltStack::disabled();
+        }
         if let Some(boxed) = staged_frame_state.take() {
             unused_frame_state = proc.signal_frames.install_heap_state(boxed);
         }
@@ -469,6 +472,20 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         Err(()) => terminate_bad_signal_frame(pid),
     };
 
+    let uc_stack_va = uc_va
+        .checked_add(crate::signal_frame::SIGRETURN_UC_STACK_FROM_UC)
+        .unwrap_or(0);
+    let mut uc_stack_uninit =
+        [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::UC_STACK_SIZE];
+    if crate::usercopy::copy_from_user_uninit(&mut uc_stack_uninit, uc_stack_va as *const u8)
+        .is_err()
+    {
+        terminate_bad_signal_frame(pid);
+    }
+    let uc_stack_bytes: &[u8; crate::signal_frame::UC_STACK_SIZE] =
+        unsafe { &*(uc_stack_uninit.as_ptr() as *const [u8; crate::signal_frame::UC_STACK_SIZE]) };
+    let restored_uc_stack = parse_uc_stack_bytes(uc_stack_bytes);
+
     let sigmask_va = uc_va
         .checked_add(crate::signal_frame::SIGRETURN_SIGMASK_FROM_UC)
         .unwrap_or(0);
@@ -541,6 +558,7 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
             proc.ptrace_irq_rip_rflags.clear();
         }
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
+        restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
@@ -1879,74 +1897,230 @@ pub(super) fn sys_rt_sigtimedwait(
         }
     });
 
+    let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+
+    // RAII guard clearing `sigwait_mask` and `sleep_until_tick` on every exit path.
+    struct SigtimedwaitGuard<'a> {
+        proc_arc: &'a ProcessArc,
+    }
+    impl Drop for SigtimedwaitGuard<'_> {
+        fn drop(&mut self) {
+            let mut proc = self.proc_arc.lock();
+            proc.sigwait_mask = 0;
+            proc.sleep_until_tick
+                .store(0, core::sync::atomic::Ordering::Release);
+            if proc.state == ProcessState::Blocked {
+                proc.enter_ready_at(crate::get_ticks());
+            }
+        }
+    }
+    let _guard = SigtimedwaitGuard {
+        proc_arc: &proc_arc,
+    };
+
     loop {
-        let (taken, other_deliverable) = {
-            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        // Phase 1: Atomically check pending target signals, other deliverable
+        // signals, abort/ptrace state, deadline expiry, and arm `sigwait_mask` +
+        // `Blocked` (infinite wait) or `sleep_until_tick` (timed wait) under
+        // IRQs-off + PCB lock to close any lost-wakeup window against `send_signal`.
+        enum SigwaitStep {
+            Taken((crate::signal::Signal, crate::signal::SigInfo)),
+            OtherDeliverable,
+            Abort,
+            Traced,
+            TimedOut,
+            ArmedBlocked,
+            ArmedTimed(u64),
+        }
+        let step = x86_64::instructions::interrupts::without_interrupts(|| {
             let mut proc = proc_arc.lock();
-            // Select lowest matching signal across both queued pending signals
-            // and any overflow-retained `ptrace_injected_sig`. Within the same
-            // signal number, consume older queued `rt_sigqueue` instances first
-            // to preserve strict POSIX/Linux real-time FIFO ordering.
             if let Some(pair) = proc.take_pending_for_sigwait(these) {
-                (Some(pair), false)
-            } else {
-                let actions = proc.sigactions.lock();
-                let ptrace_bit = proc.ptrace_pending_bits();
-                let other_deliverable = crate::signal::select_for_delivery(
-                    (proc.wait_pending_bits() | ptrace_bit)
-                        & !these
-                        & !crate::signal::uncatchable_mask(),
-                    proc.blocked,
-                    &actions,
-                    crate::signal::DeliveryMode::AnyActionable,
-                )
-                .is_some();
-                (None, other_deliverable)
+                proc.sigwait_mask = 0;
+                proc.sleep_until_tick
+                    .store(0, core::sync::atomic::Ordering::Release);
+                return SigwaitStep::Taken(pair);
             }
-        };
-
-        if let Some((sig, info)) = taken {
-            if !uinfo.is_null() {
-                let mut wire = [0u8; 128];
-                info.write_wire_bytes(&mut wire);
-                copy_to_user(uinfo, &wire)?;
+            if proc
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+                || proc.exec_handoff.is_some()
+            {
+                return SigwaitStep::Abort;
             }
-            return Ok(sig.as_u8() as usize);
-        }
-
-        if wait_should_abort(pid) {
-            return Err(SyscallError::EINTR);
-        }
-        match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-            super::ptrace::WaitPtraceAction::None => {}
-            super::ptrace::WaitPtraceAction::ContinueWait => continue,
-            super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
-                if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
-                    super::ptrace::save_ptrace_restart_deadline(pid, 128, dl);
+            if proc.tracer_pid.is_some()
+                && (proc.ptrace_request_stop_sig != 0 || proc.ptrace_pending_bits() != 0)
+            {
+                return SigwaitStep::Traced;
+            }
+            let actions = proc.sigactions.lock();
+            let ptrace_bit = proc.ptrace_pending_bits();
+            let other_deliverable = crate::signal::select_for_delivery(
+                (proc.wait_pending_bits() | ptrace_bit)
+                    & !these
+                    & !crate::signal::uncatchable_mask(),
+                proc.blocked,
+                &actions,
+                crate::signal::DeliveryMode::AnyActionable,
+            )
+            .is_some();
+            drop(actions);
+            if other_deliverable {
+                return SigwaitStep::OtherDeliverable;
+            }
+            let now = crate::time::get_ticks();
+            match deadline_tick {
+                Some(0) => return SigwaitStep::TimedOut,
+                Some(dl) if now >= dl => return SigwaitStep::TimedOut,
+                Some(dl) => {
+                    proc.sigwait_mask = these;
+                    proc.sleep_until_tick
+                        .store(dl, core::sync::atomic::Ordering::Release);
+                    SigwaitStep::ArmedTimed(dl)
                 }
+                None => {
+                    proc.sigwait_mask = these;
+                    proc.enter_blocked_at(now);
+                    SigwaitStep::ArmedBlocked
+                }
+            }
+        });
+
+        match step {
+            SigwaitStep::Taken((sig, info)) => {
+                if !uinfo.is_null() {
+                    let mut wire = [0u8; 128];
+                    info.write_wire_bytes(&mut wire);
+                    copy_to_user(uinfo, &wire)?;
+                }
+                return Ok(sig.as_u8() as usize);
+            }
+            SigwaitStep::Abort | SigwaitStep::OtherDeliverable => {
                 return Err(SyscallError::EINTR);
             }
-        }
-        if other_deliverable {
-            return Err(SyscallError::EINTR);
-        }
-
-        match deadline_tick {
-            Some(0) => return Err(SyscallError::EAGAIN),
-            Some(dl) if crate::time::get_ticks() >= dl => {
+            SigwaitStep::TimedOut => {
                 return Err(SyscallError::EAGAIN);
             }
-            _ => {}
+            SigwaitStep::Traced => {
+                if wait_should_abort(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::None => {}
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
+                            super::ptrace::save_ptrace_restart_deadline(pid, 128, dl);
+                        }
+                        return Err(SyscallError::EINTR);
+                    }
+                }
+                continue;
+            }
+            SigwaitStep::ArmedTimed(dl) => {
+                crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), dl);
+                crate::drain_and_force_reschedule();
+                let snap = crate::wait_kick::snapshot();
+                let should_halt = x86_64::instructions::interrupts::without_interrupts(|| {
+                    let proc = proc_arc.lock();
+                    let now = crate::time::get_ticks();
+                    now < dl
+                        && proc
+                            .sleep_until_tick
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            != 0
+                        && !proc
+                            .pending_kill
+                            .load(core::sync::atomic::Ordering::Acquire)
+                        && proc.exec_handoff.is_none()
+                        && ((proc.wait_pending_bits() | proc.ptrace_pending_bits())
+                            & (!proc.blocked | these))
+                            == 0
+                });
+                if should_halt {
+                    crate::wait_kick::halt_blocked_wait(snap);
+                }
+            }
+            SigwaitStep::ArmedBlocked => loop {
+                crate::drain_and_force_reschedule();
+                let snap = crate::wait_kick::snapshot();
+                let still_blocked = x86_64::instructions::interrupts::without_interrupts(|| {
+                    let mut proc = proc_arc.lock();
+                    if proc
+                        .pending_kill
+                        .load(core::sync::atomic::Ordering::Acquire)
+                        || proc.exec_handoff.is_some()
+                        || ((proc.wait_pending_bits() | proc.ptrace_pending_bits())
+                            & (!proc.blocked | these))
+                            != 0
+                    {
+                        if proc.state == ProcessState::Blocked {
+                            proc.enter_ready_at(crate::get_ticks());
+                        }
+                        return false;
+                    }
+                    proc.state == ProcessState::Blocked
+                });
+                if !still_blocked {
+                    break;
+                }
+                crate::wait_kick::halt_blocked_wait(snap);
+                let woke = x86_64::instructions::interrupts::without_interrupts(|| {
+                    let mut proc = proc_arc.lock();
+                    if proc
+                        .pending_kill
+                        .load(core::sync::atomic::Ordering::Acquire)
+                        || proc.exec_handoff.is_some()
+                        || ((proc.wait_pending_bits() | proc.ptrace_pending_bits())
+                            & (!proc.blocked | these))
+                            != 0
+                    {
+                        if proc.state == ProcessState::Blocked {
+                            proc.enter_ready_at(crate::get_ticks());
+                        }
+                        return true;
+                    }
+                    proc.state != ProcessState::Blocked
+                });
+                if woke {
+                    break;
+                }
+            },
         }
+    }
+}
 
-        crate::reschedule_if_needed();
-        debug_assert!(
-            x86_64::instructions::interrupts::are_enabled(),
-            "rt_sigtimedwait wait loop must hlt with IRQs enabled"
-        );
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
+/// Decode a raw 24-byte `ucontext.uc_stack` (`stack_t`) snapshot copied from
+/// user memory during `rt_sigreturn(2)`.
+#[inline]
+pub(super) fn parse_uc_stack_bytes(bytes: &[u8; crate::signal_frame::UC_STACK_SIZE]) -> StackT {
+    let ss_sp = u64::from_ne_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let ss_flags = i32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let ss_size = u64::from_ne_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]) as usize;
+    StackT {
+        ss_sp,
+        ss_flags,
+        _pad: 0,
+        ss_size,
+    }
+}
+
+/// Apply Linux `restore_altstack(&uc->uc_stack)` semantics during `rt_sigreturn(2)`:
+/// strips `SS_ONSTACK`, evaluates against the restored user RSP (not the handler RSP),
+/// and ignores non-EFAULT validation errors (e.g. returning onto an active altstack
+/// or a synthetic user ucontext) just like Linux `kernel/signal.c`.
+#[inline]
+pub(super) fn restore_uc_stack_locked(
+    current: &mut crate::signal::SigAltStack,
+    restored_rsp: u64,
+    mut uc_stack: StackT,
+) {
+    uc_stack.ss_flags &= !(crate::signal::SS_ONSTACK as i32);
+    if let Ok((next, _)) = apply_sigaltstack_update(*current, restored_rsp, Some(uc_stack)) {
+        *current = next;
     }
 }
 
@@ -1956,7 +2130,7 @@ pub(super) fn apply_sigaltstack_update(
     user_rsp: u64,
     new_req: Option<StackT>,
 ) -> Result<(crate::signal::SigAltStack, StackT), SyscallError> {
-    use crate::signal::{SigAltStack, MINSIGSTKSZ, SS_DISABLE};
+    use crate::signal::{SigAltStack, MINSIGSTKSZ, SS_AUTODISARM, SS_DISABLE};
 
     let on_stack = current.on_stack(user_rsp);
     let (old_sp, old_flags, old_size) = current.as_stack_t_fields(user_rsp);
@@ -1973,10 +2147,16 @@ pub(super) fn apply_sigaltstack_update(
             if on_stack {
                 return Err(SyscallError::EPERM);
             }
-            if req.ss_flags != 0 && req.ss_flags != SS_DISABLE as i32 {
+            let raw_flags = req.ss_flags as u32;
+            let mode = raw_flags & !SS_AUTODISARM;
+            let autodisarm = raw_flags & SS_AUTODISARM;
+            if mode != 0 && mode != SS_DISABLE {
                 return Err(SyscallError::EINVAL);
             }
-            if req.ss_flags == SS_DISABLE as i32 {
+            if mode == SS_DISABLE {
+                if autodisarm != 0 {
+                    return Err(SyscallError::EINVAL);
+                }
                 SigAltStack::disabled()
             } else {
                 if req.ss_size < MINSIGSTKSZ {
@@ -1995,7 +2175,7 @@ pub(super) fn apply_sigaltstack_update(
                 SigAltStack {
                     sp: req.ss_sp,
                     size: req.ss_size as u64,
-                    flags: 0,
+                    flags: autodisarm,
                 }
             }
         }
@@ -2090,11 +2270,13 @@ pub(super) fn sys_sigaltstack(
 
 /// Pure Linux `signal(7)` restartability predicate for `SA_RESTART`.
 ///
-/// Only blocking I/O, wait, socket accept/send/recv, and timeout-less
-/// `FUTEX_WAIT`/`FUTEX_WAIT_BITSET` restart when returning `EINTR` into an
-/// `SA_RESTART` handler. Time-bounded waits (`nanosleep`, `poll`, `ppoll`,
-/// `select`, `pselect6`, `rt_sigsuspend`, `rt_sigtimedwait`) and `connect`
-/// NEVER restart.
+/// Only blocking I/O, wait, socket accept/send/recv (when no `SO_RCVTIMEO` /
+/// `SO_SNDTIMEO` is armed — checked by [`should_restart_syscall`]), `flock`,
+/// blocking `ioctl`, blocking FIFO `open`/`openat`, SysV/POSIX IPC without
+/// timeout, `fcntl(F_*SETLKW)`, and timeout-less `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`
+/// restart when returning `EINTR` into an `SA_RESTART` handler. Time-bounded
+/// waits (`nanosleep`, `poll`, `ppoll`, `select`, `pselect6`, `rt_sigsuspend`,
+/// `rt_sigtimedwait`, `recvmmsg`) and `connect` NEVER restart.
 #[inline]
 pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool {
     use seccomp::syscall_table as st;
@@ -2103,6 +2285,13 @@ pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool 
         | st::SYS_WRITE
         | st::SYS_READV
         | st::SYS_WRITEV
+        | st::SYS_OPEN
+        | st::SYS_OPENAT
+        | st::SYS_IOCTL
+        | st::SYS_FLOCK
+        | st::SYS_SEMOP
+        | st::SYS_MSGSND
+        | st::SYS_MSGRCV
         | st::SYS_WAIT4
         | st::SYS_WAITID
         | st::SYS_ACCEPT
@@ -2112,6 +2301,10 @@ pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool 
         | st::SYS_SENDMSG
         | st::SYS_RECVMSG
         | st::SYS_SENDMMSG => true,
+        st::SYS_MQ_TIMEDSEND | st::SYS_MQ_TIMEDRECEIVE => {
+            // Restartable only when abs_timeout (arg4) is NULL.
+            args[4] == 0
+        }
         st::SYS_FUTEX => {
             let op = (args[1] as u32) & 0x7f;
             let timeout_ptr = args[3];
@@ -2123,6 +2316,81 @@ pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool 
             matches!(args[1] as i32, 7 | 38)
         }
         _ => false,
+    }
+}
+
+/// Check whether `fd` in the current process is a socket with an active
+/// `SO_RCVTIMEO` (`is_send == false`) or `SO_SNDTIMEO` (`is_send == true`).
+/// Per Linux `signal(7)`, socket I/O syscalls on sockets with a timeout set
+/// must NOT be restarted under `SA_RESTART`.
+fn fd_has_socket_timeout(fd: i32, is_send: bool) -> bool {
+    enum SockLookup {
+        Inet(u64),
+        Unix(u64, Option<Arc<crate::unix_socket::UnixSocketState>>),
+        Packet(Option<Arc<crate::packet_sock::PacketSocketState>>),
+    }
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let lookup = crate::process::with_process_ref(pid, |p| {
+        let proc = p.lock();
+        let desc = proc.get_fd(fd)?;
+        let any = desc.as_any();
+        if let Some(sf) = any.downcast_ref::<SocketFile>() {
+            Some(SockLookup::Inet(sf.socket_id))
+        } else if let Some(usf) = any.downcast_ref::<UnixSocketFile>() {
+            Some(SockLookup::Unix(usf.unix_id, usf.cached_sock_upgrade()))
+        } else if !is_send {
+            any.downcast_ref::<PacketSocketFile>()
+                .map(|pkt| SockLookup::Packet(pkt.cached_sock_upgrade()))
+        } else {
+            None
+        }
+    })
+    .flatten();
+    match lookup {
+        Some(SockLookup::Inet(socket_id)) => {
+            net::socket_table().get(socket_id).is_some_and(|sock| {
+                if is_send {
+                    sock.sndtimeo_us() > 0
+                } else {
+                    sock.rcvtimeo_us() > 0
+                }
+            })
+        }
+        Some(SockLookup::Unix(unix_id, cached)) => cached
+            .or_else(|| crate::unix_socket::get_unix_socket(unix_id))
+            .is_some_and(|sock| {
+                if is_send {
+                    sock.sndtimeo_us() > 0
+                } else {
+                    sock.rcvtimeo_us() > 0
+                }
+            }),
+        Some(SockLookup::Packet(Some(sock))) => sock.rcvtimeo_us() > 0,
+        _ => false,
+    }
+}
+
+/// Full Linux `signal(7)` `SA_RESTART` check, excluding socket I/O calls whose
+/// target FD has `SO_RCVTIMEO` or `SO_SNDTIMEO` configured.
+#[inline]
+pub(super) fn should_restart_syscall(syscall_num: u64, args: &[u64; 6]) -> bool {
+    if !is_restartable_syscall(syscall_num, args) {
+        return false;
+    }
+    use seccomp::syscall_table as st;
+    match syscall_num {
+        st::SYS_READ
+        | st::SYS_READV
+        | st::SYS_RECVFROM
+        | st::SYS_RECVMSG
+        | st::SYS_ACCEPT
+        | st::SYS_ACCEPT4 => !fd_has_socket_timeout(args[0] as i32, false),
+        st::SYS_WRITE | st::SYS_WRITEV | st::SYS_SENDTO | st::SYS_SENDMSG | st::SYS_SENDMMSG => {
+            !fd_has_socket_timeout(args[0] as i32, true)
+        }
+        _ => true,
     }
 }
 
@@ -2277,9 +2545,40 @@ pub(super) fn sys_rt_sigreturn(
         }
     };
 
+    // Copy uc_stack from user ucontext so `rt_sigreturn(2)` re-arms
+    // `SS_AUTODISARM` or restores an alternate signal stack modified before return.
+    let uc_stack_va = uc_va
+        .checked_add(crate::signal_frame::SIGRETURN_UC_STACK_FROM_UC)
+        .unwrap_or(0);
+    let mut uc_stack_uninit =
+        [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::UC_STACK_SIZE];
+    if crate::usercopy::copy_from_user_uninit(&mut uc_stack_uninit, uc_stack_va as *const u8)
+        .is_err()
+    {
+        drop(proc_arc);
+        terminate_bad_signal_frame(pid);
+    }
+    let uc_stack_bytes: &[u8; crate::signal_frame::UC_STACK_SIZE] =
+        unsafe { &*(uc_stack_uninit.as_ptr() as *const [u8; crate::signal_frame::UC_STACK_SIZE]) };
+    let restored_uc_stack = parse_uc_stack_bytes(uc_stack_bytes);
+
     // Copy uc_sigmask from user ucontext so handlers that modify uc_sigmask
     // (such as musl's SIGCANCEL handler during pthread_cancel) have their
     // updated signal mask installed atomically on return (SIGKILL/SIGSTOP stripped).
+    let uc_stack_va = uc_va
+        .checked_add(crate::signal_frame::SIGRETURN_UC_STACK_FROM_UC)
+        .unwrap_or(0);
+    let mut uc_stack_uninit =
+        [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::UC_STACK_SIZE];
+    if crate::usercopy::copy_from_user_uninit(&mut uc_stack_uninit, uc_stack_va as *const u8)
+        .is_err()
+    {
+        terminate_bad_signal_frame(pid);
+    }
+    let uc_stack_bytes: &[u8; crate::signal_frame::UC_STACK_SIZE] =
+        unsafe { &*(uc_stack_uninit.as_ptr() as *const [u8; crate::signal_frame::UC_STACK_SIZE]) };
+    let restored_uc_stack = parse_uc_stack_bytes(uc_stack_bytes);
+
     let sigmask_va = uc_va
         .checked_add(crate::signal_frame::SIGRETURN_SIGMASK_FROM_UC)
         .unwrap_or(0);
@@ -2361,6 +2660,7 @@ pub(super) fn sys_rt_sigreturn(
             proc.ptrace_irq_rip_rflags.clear();
         }
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
+        restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
@@ -2968,13 +3268,50 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
     }
 }
 
+/// Rewind the current task's live `SyscallFrame` RIP by 2 bytes (`syscall`
+/// instruction length) and reload `syscall_num` into `ret_val` when a
+/// kernel-internal `ERESTARTNOINTR` unwind did not install a signal handler.
+pub(super) fn commit_unconditional_syscall_restart(
+    pid: ProcessId,
+    syscall_num: u64,
+    ret_val: &mut i64,
+) {
+    let Some(proc_arc) = get_process(pid) else {
+        return;
+    };
+    let mut proc = proc_arc.lock();
+    if proc.saved_frame_ptr == 0
+        || proc.saved_frame_owner != pid as u64
+        || proc.pending_kill.load(AtomicOrdering::Acquire)
+    {
+        return;
+    }
+    if let Some((ov_rip, _)) = proc.ptrace_irq_rip_rflags.rip_rflags_mut() {
+        let rip = *ov_rip;
+        if rip >= 2 && crate::signal_frame::is_canonical_user_addr(rip - 2) {
+            *ov_rip = rip - 2;
+            *ret_val = syscall_num as i64;
+        }
+    } else {
+        let fp = proc.saved_frame_ptr as *mut SyscallFrame;
+        // SAFETY: current task's own live syscall frame under PCB lock.
+        unsafe {
+            let rip = (*fp).rcx;
+            if rip >= 2 && crate::signal_frame::is_canonical_user_addr(rip - 2) {
+                (*fp).rcx = rip - 2;
+                *ret_val = syscall_num as i64;
+            }
+        }
+    }
+}
+
 /// Complete any unlocked Phase 2/3 signal delivery or pending-kill/default step
 /// returned by [`maybe_deliver_pending_signal`].
 #[cold]
 pub(super) fn finish_signal_tail_step(
     pid: ProcessId,
     result: &mut i64,
-    mut restart_nr: Option<u64>,
+    mut restart_nr: Option<(u64, bool)>,
     proc_arc: crate::process::ProcessArc,
     step: SignalTailStep,
 ) -> bool {
@@ -3039,9 +3376,14 @@ pub(super) fn finish_signal_tail_step(
                 (frame.rax as i64, post_overlay_rip.unwrap_or(frame.rcx))
             }) {
                 *result = post_rax;
+                let expected_rax = if restart_nr.is_some_and(|(_, uncond)| uncond) {
+                    SyscallError::ERESTARTNOINTR.as_i64()
+                } else {
+                    SyscallError::EINTR.as_i64()
+                };
                 if post_rax != pre_rax
                     || pre_rip.is_some_and(|r| post_rip != r)
-                    || post_rax != SyscallError::EINTR.as_i64()
+                    || post_rax != expected_rax
                 {
                     restart_nr = None;
                 }
@@ -3130,13 +3472,13 @@ pub(super) fn finish_signal_tail_step(
         let (interrupted_rip, interrupted_rflags) =
             syscall_overlay.unwrap_or((frame.rcx, frame.r11));
         let should_restart = restart_nr
-            .filter(|_| (sa_flags & crate::signal::SA_RESTART) != 0)
+            .filter(|&(_, uncond)| uncond || (sa_flags & crate::signal::SA_RESTART) != 0)
             .filter(|_| {
                 interrupted_rip >= 2
                     && crate::signal_frame::is_canonical_user_addr(interrupted_rip - 2)
             });
         let (saved_rax, saved_rip) = match should_restart {
-            Some(nr) => (nr, interrupted_rip - 2),
+            Some((nr, _)) => (nr, interrupted_rip - 2),
             None => (*result as u64, interrupted_rip),
         };
         let fp_dst = crate::signal_frame::AlignedSigframe::fpstate_ptr_uninit(&mut staged);
@@ -3301,6 +3643,9 @@ pub(super) fn finish_signal_tail_step(
                 newmask |= sig.bit();
             }
             proc.blocked = newmask & !crate::signal::uncatchable_mask();
+            if proc.sigaltstack.is_autodisarm() {
+                proc.sigaltstack = crate::signal::SigAltStack::disabled();
+            }
             crate::process::bump_syscall_slow_event_seq();
             let frame_rec = build_signal_frame_record_locked(
                 ctx.rsp,
@@ -3990,6 +4335,9 @@ fn try_deliver_signal_on_irq_return_inner(
         newmask |= sig.bit();
     }
     proc.blocked = newmask & !crate::signal::uncatchable_mask();
+    if proc.sigaltstack.is_autodisarm() {
+        proc.sigaltstack = crate::signal::SigAltStack::disabled();
+    }
     crate::process::bump_syscall_slow_event_seq();
     if sa_flags & crate::signal::SA_RESETHAND != 0 {
         sigactions.clear_action_locked(&mut actions, index);
@@ -4443,6 +4791,9 @@ fn deliver_exception_signal_on_return_inner(
                     newmask |= sig.bit();
                 }
                 proc.blocked = newmask & !crate::signal::uncatchable_mask();
+                if proc.sigaltstack.is_autodisarm() {
+                    proc.sigaltstack = crate::signal::SigAltStack::disabled();
+                }
                 crate::process::bump_syscall_slow_event_seq();
                 if sa.flags & crate::signal::SA_RESETHAND != 0 {
                     sigactions.clear_action_locked(&mut actions, index);
@@ -4711,6 +5062,7 @@ pub fn deliver_forced_trap_signal_on_exception_return(
     sig: crate::signal::Signal,
     si_code: i32,
     trap_nr: u64,
+    error_code: u64,
     fault_addr: u64,
     interrupted_rip: u64,
     interrupted_rsp: u64,
@@ -4755,7 +5107,7 @@ pub fn deliver_forced_trap_signal_on_exception_return(
         interrupted_r15,
         fpu_state,
         Some((sig, siginfo)),
-        Some((0, trap_nr, 0)),
+        Some((error_code, trap_nr, 0)),
     )
 }
 
@@ -5546,5 +5898,86 @@ mod signal_tests {
         assert!(p.claim_pending(sigusr2));
         p.consume_own_pending(sigusr2);
         assert_eq!(p.pending_bits() & sigusr2.bit(), 0);
+    }
+
+    #[test]
+    fn sigaltstack_supports_ss_autodisarm_and_rt_sigreturn_restores_uc_stack() {
+        use crate::signal::SS_AUTODISARM;
+
+        let req = StackT {
+            ss_sp: 0x30_0000,
+            ss_flags: SS_AUTODISARM as i32,
+            _pad: 0,
+            ss_size: 0x4000,
+        };
+        let (armed, old) =
+            apply_sigaltstack_update(SigAltStack::disabled(), 0x7fff_0000, Some(req))
+                .expect("SS_AUTODISARM must be accepted");
+        assert_eq!(old.ss_flags, SS_DISABLE as i32);
+        assert!(armed.is_enabled());
+        assert!(armed.is_autodisarm());
+        assert_eq!(armed.flags, SS_AUTODISARM);
+
+        // SS_DISABLE | SS_AUTODISARM must be rejected with EINVAL.
+        let bad = StackT {
+            ss_sp: 0,
+            ss_flags: (SS_DISABLE | SS_AUTODISARM) as i32,
+            _pad: 0,
+            ss_size: 0,
+        };
+        assert_eq!(
+            apply_sigaltstack_update(armed, 0x7fff_0000, Some(bad)),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Simulate handler entry disarming SS_AUTODISARM after saving uc_stack.
+        let saved_fields = armed.as_stack_t_fields(0x7fff_0000);
+        let mut uc_bytes = [0u8; crate::signal_frame::UC_STACK_SIZE];
+        uc_bytes[0..8].copy_from_slice(&saved_fields.0.to_ne_bytes());
+        uc_bytes[8..12].copy_from_slice(&saved_fields.1.to_ne_bytes());
+        uc_bytes[16..24].copy_from_slice(&saved_fields.2.to_ne_bytes());
+
+        let mut live = SigAltStack::disabled();
+        restore_uc_stack_locked(&mut live, 0x7fff_0000, parse_uc_stack_bytes(&uc_bytes));
+        assert_eq!(
+            live, armed,
+            "rt_sigreturn must re-arm SS_AUTODISARM from uc_stack"
+        );
+    }
+
+    #[test]
+    fn sa_restart_includes_flock_ioctl_fifo_open_and_ipc_without_timeout() {
+        use seccomp::syscall_table as st;
+        let z = [0u64; 6];
+        for nr in [
+            st::SYS_FLOCK,
+            st::SYS_IOCTL,
+            st::SYS_OPEN,
+            st::SYS_OPENAT,
+            st::SYS_SEMOP,
+            st::SYS_MSGSND,
+            st::SYS_MSGRCV,
+        ] {
+            assert!(
+                is_restartable_syscall(nr, &z),
+                "syscall {nr} must be restartable under SA_RESTART"
+            );
+        }
+        assert!(is_restartable_syscall(
+            st::SYS_MQ_TIMEDSEND,
+            &[0, 0, 0, 0, 0, 0]
+        ));
+        assert!(!is_restartable_syscall(
+            st::SYS_MQ_TIMEDSEND,
+            &[0, 0, 0, 0, 0x1000, 0]
+        ));
+        assert!(is_restartable_syscall(
+            st::SYS_MQ_TIMEDRECEIVE,
+            &[0, 0, 0, 0, 0, 0]
+        ));
+        assert!(!is_restartable_syscall(
+            st::SYS_MQ_TIMEDRECEIVE,
+            &[0, 0, 0, 0, 0x1000, 0]
+        ));
     }
 }

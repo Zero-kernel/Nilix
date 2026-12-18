@@ -713,15 +713,24 @@ impl SigAltStack {
         }
     }
 
+    /// True if `SS_AUTODISARM` is armed on an enabled alternate signal stack.
+    #[inline]
+    pub const fn is_autodisarm(self) -> bool {
+        self.is_enabled() && (self.flags & SS_AUTODISARM) != 0
+    }
+
     /// Format `(ss_sp, ss_flags, ss_size)` for `old_ss` or `ucontext.uc_stack`.
     #[inline]
     pub const fn as_stack_t_fields(self, current_rsp: u64) -> (u64, u32, u64) {
         if !self.is_enabled() {
             (0, SS_DISABLE, 0)
-        } else if self.on_stack(current_rsp) {
-            (self.sp, SS_ONSTACK, self.size)
         } else {
-            (self.sp, 0, self.size)
+            let autodisarm = self.flags & SS_AUTODISARM;
+            if self.on_stack(current_rsp) {
+                (self.sp, SS_ONSTACK | autodisarm, self.size)
+            } else {
+                (self.sp, autodisarm, self.size)
+            }
         }
     }
 }
@@ -1677,6 +1686,28 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
         .is_some()
 }
 
+fn pending_fatal_signal_in_mask(
+    pending_bits: u64,
+    blocked: u64,
+    actions: &[SigAction; MAX_SIGNAL as usize],
+) -> Option<u8> {
+    let mut unblocked = pending_bits & !(blocked & !Signal::SIGKILL.bit());
+    while unblocked != 0 {
+        let bit = unblocked.trailing_zeros() as u8;
+        unblocked &= unblocked - 1;
+        let Some(sig) = Signal::from_index(bit + 1) else {
+            continue;
+        };
+        if matches!(
+            resolve_disposition(actions, sig),
+            Disposition::Default(SignalAction::Terminate)
+        ) {
+            return Some(sig.as_u8());
+        }
+    }
+    None
+}
+
 /// Return the signal number of a pending unblocked fatal signal (`SIGKILL` or
 /// any signal resolving to `Terminate` / `CoreDump`), or `None` if no fatal
 /// signal is pending. Used by blocking `#PF` waits (`userfaultfd`) to terminate
@@ -1691,21 +1722,7 @@ pub fn pending_fatal_signal(pid: ProcessId) -> Option<u8> {
         return Some(Signal::SIGKILL.as_u8());
     }
     let actions = proc.sigactions.lock();
-    let mut unblocked = proc.wait_pending_bits() & !(proc.blocked & !Signal::SIGKILL.bit());
-    while unblocked != 0 {
-        let bit = unblocked.trailing_zeros() as u8;
-        unblocked &= unblocked - 1;
-        let Some(sig) = Signal::from_index(bit) else {
-            continue;
-        };
-        if matches!(
-            resolve_disposition(&actions, sig),
-            Disposition::Default(SignalAction::Terminate)
-        ) {
-            return Some(sig.as_u8());
-        }
-    }
-    None
+    pending_fatal_signal_in_mask(proc.wait_pending_bits(), proc.blocked, &actions)
 }
 
 /// Returns `true` iff `SIGKILL` (or `pending_kill` fatal-abort) is pending for
@@ -2141,6 +2158,16 @@ pub fn send_signal_kernel_thread_with_info_for_identity(
             expected_mm_exec_gen,
         }),
     )
+}
+
+/// Kernel-authoritative thread-directed signal (e.g. synchronous `SIGPIPE` on
+/// broken pipe/FIFO/socket writes). Queues strictly on the faulting thread
+/// (`SignalScope::Thread`) so per-thread masks prevent killing sibling threads.
+pub fn send_signal_kernel_thread(
+    tid: ProcessId,
+    signal: Signal,
+) -> Result<SignalAction, SignalError> {
+    send_signal_inner(tid, signal, false, SignalScope::Thread, None, false, None)
 }
 
 /// Kernel-authoritative thread-directed signal with explicit `SigInfo`
@@ -2756,11 +2783,13 @@ fn send_signal_inner_with_arc(
                 && !proc.sleep_uninterruptible.load(Ordering::Acquire)
                 && !proc.stopped
                 && !proc.ptrace_stopped;
+            let sigwait_match = (proc.sigwait_mask & signal.bit()) != 0;
             let should_wake = matches!(disposition, Disposition::Handler { .. })
                 && (proc.state == ProcessState::Blocked || wake_sleeping)
                 && !proc.stopped
                 && (signal_is_deliverable(proc.pending_bits(), proc.blocked, &sa)
-                    || wake_for_ptrace);
+                    || wake_for_ptrace
+                    || sigwait_match);
             (disposition, should_wake)
         };
         match disposition {
@@ -2831,10 +2860,27 @@ fn send_signal_inner_with_arc(
                 }
             }
             Disposition::Default(_)
-                if proc.blocked & signal.bit() != 0 && uncatchable_mask() & signal.bit() == 0 =>
+                if (proc.blocked & signal.bit() != 0 || proc.sigwait_mask & signal.bit() != 0)
+                    && uncatchable_mask() & signal.bit() == 0 =>
             {
-                // Delivery is deferred. SIGCONT's generation-time resume is
-                // committed below regardless of its mask or disposition.
+                // Delivery is deferred while blocked or awaited by `rt_sigtimedwait`.
+                // Wake a task actively awaiting this signal in `rt_sigtimedwait`.
+                if (proc.sigwait_mask & signal.bit()) != 0 && !proc.stopped && !proc.ptrace_stopped
+                {
+                    let is_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                        && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+                    if proc.state == ProcessState::Blocked || is_sleeping {
+                        if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+                            proc.sleep_until_tick.store(0, Ordering::Release);
+                        }
+                        if proc.state == ProcessState::Blocked {
+                            proc.enter_ready_at(crate::get_ticks());
+                        } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
+                            crate::wait_kick::note_ready_on(queue_cpu);
+                        }
+                        needs_kick = true;
+                    }
+                }
             }
             Disposition::Default(default) => match default {
                 SignalAction::Terminate => {
@@ -3358,6 +3404,56 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
         }),
     );
     assert!(itimer_after_exec.is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn pending_fatal_signal_maps_1_based_signal_numbers() {
+    let actions = [SigAction::default_action(); MAX_SIGNAL as usize];
+    // Bit 0 is SIGHUP (1, default Terminate) — previously skipped by off-by-one.
+    assert_eq!(
+        pending_fatal_signal_in_mask(Signal::SIGHUP.bit(), 0, &actions),
+        Some(Signal::SIGHUP.as_u8())
+    );
+    // SIGCHLD (17) and SIGWINCH (28) default to Ignore and must NOT report fatal.
+    assert_eq!(
+        pending_fatal_signal_in_mask(Signal::SIGCHLD.bit() | Signal::SIGWINCH.bit(), 0, &actions),
+        None
+    );
+    // SIGTERM (15) reports fatal unless blocked or handled.
+    assert_eq!(
+        pending_fatal_signal_in_mask(Signal::SIGTERM.bit(), 0, &actions),
+        Some(Signal::SIGTERM.as_u8())
+    );
+    assert_eq!(
+        pending_fatal_signal_in_mask(Signal::SIGTERM.bit(), Signal::SIGTERM.bit(), &actions),
+        None
+    );
+    // SIGKILL (9) cannot be blocked.
+    assert_eq!(
+        pending_fatal_signal_in_mask(Signal::SIGKILL.bit(), !0u64, &actions),
+        Some(Signal::SIGKILL.as_u8())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn sigaltstack_fields_preserve_ss_autodisarm() {
+    let stack = SigAltStack {
+        sp: 0x20_0000,
+        size: 0x4000,
+        flags: SS_AUTODISARM,
+    };
+    assert!(stack.is_enabled());
+    assert!(stack.is_autodisarm());
+    assert_eq!(
+        stack.as_stack_t_fields(0x7fff_0000),
+        (0x20_0000, SS_AUTODISARM, 0x4000)
+    );
+    assert_eq!(
+        stack.as_stack_t_fields(0x20_2000),
+        (0x20_0000, SS_ONSTACK | SS_AUTODISARM, 0x4000)
+    );
 }
 
 /// Get signal name for debugging

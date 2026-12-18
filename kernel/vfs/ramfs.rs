@@ -1779,7 +1779,7 @@ impl FifoEnd {
             if g.readers == 0 {
                 drop(g);
                 if let Some(pid) = kernel_core::current_pid() {
-                    let _ = kernel_core::signal::send_signal_kernel(
+                    let _ = kernel_core::signal::send_signal_kernel_thread(
                         pid,
                         kernel_core::signal::Signal::SIGPIPE,
                     );

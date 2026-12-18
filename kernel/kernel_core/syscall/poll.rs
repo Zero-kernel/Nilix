@@ -1260,14 +1260,23 @@ pub(super) fn sys_ppoll(
 
     // Restore-or-stash the original mask, BEFORE any write-back.
     if let Some((proc_arc, old)) = mask_state {
-        let mut p = proc_arc.lock();
-        if matches!(r, Err(SyscallError::EINTR)) && crate::signal::has_deliverable_signal_locked(&p)
-        {
-            p.poll_restore_blocked = Some(old);
-            crate::process::bump_syscall_slow_event_seq();
-        } else {
-            p.blocked = old;
-            crate::process::bump_syscall_slow_event_seq();
+        let retarget = {
+            let mut p = proc_arc.lock();
+            if matches!(r, Err(SyscallError::EINTR))
+                && crate::signal::has_deliverable_signal_locked(&p)
+            {
+                p.poll_restore_blocked = Some(old);
+                crate::process::bump_syscall_slow_event_seq();
+                None
+            } else {
+                p.blocked = old;
+                crate::process::bump_syscall_slow_event_seq();
+                let released = p.recalc_shared_signals_mask(false);
+                (released != 0).then(|| (Arc::clone(&p.thread_group), released))
+            }
+        };
+        if let Some((group, released)) = retarget {
+            crate::process::retarget_shared_signals_mask(pid, &group, released);
         }
     }
 
@@ -1882,14 +1891,23 @@ pub(super) fn sys_pselect6(
 
     // Restore-or-stash the original mask (see sys_ppoll).
     if let Some((proc_arc, old)) = mask_state {
-        let mut p = proc_arc.lock();
-        if matches!(r, Err(SyscallError::EINTR)) && crate::signal::has_deliverable_signal_locked(&p)
-        {
-            p.poll_restore_blocked = Some(old);
-            crate::process::bump_syscall_slow_event_seq();
-        } else {
-            p.blocked = old;
-            crate::process::bump_syscall_slow_event_seq();
+        let retarget = {
+            let mut p = proc_arc.lock();
+            if matches!(r, Err(SyscallError::EINTR))
+                && crate::signal::has_deliverable_signal_locked(&p)
+            {
+                p.poll_restore_blocked = Some(old);
+                crate::process::bump_syscall_slow_event_seq();
+                None
+            } else {
+                p.blocked = old;
+                crate::process::bump_syscall_slow_event_seq();
+                let released = p.recalc_shared_signals_mask(false);
+                (released != 0).then(|| (Arc::clone(&p.thread_group), released))
+            }
+        };
+        if let Some((group, released)) = retarget {
+            crate::process::retarget_shared_signals_mask(pid, &group, released);
         }
     }
 

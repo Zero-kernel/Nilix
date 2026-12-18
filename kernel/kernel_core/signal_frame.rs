@@ -78,6 +78,10 @@ const OFF_UC_FLAGS: u64 = OFF_UC; // +0
 const OFF_UC_STACK_SP: u64 = OFF_UC + 16; // ss_sp within uc_stack
 const OFF_UC_STACK_FLAGS: u64 = OFF_UC + 24; // ss_flags within uc_stack (SS_DISABLE)
 const OFF_UC_STACK_SIZE: u64 = OFF_UC + 32; // ss_size within uc_stack
+/// Offset from `ucontext` (`rt_sigreturn` user RSP) to the 24-byte `uc_stack`.
+pub const SIGRETURN_UC_STACK_FROM_UC: u64 = OFF_UC_STACK_SP - OFF_UC; // 16
+/// Size of `ucontext.uc_stack` (`stack_t`: `ss_sp` + `ss_flags` + pad + `ss_size`).
+pub const UC_STACK_SIZE: usize = 24;
 /// sigcontext (uc_mcontext) starts 40 bytes into the ucontext.
 const OFF_MCONTEXT: u64 = OFF_UC + 40; // 48
 /// uc_sigmask (8-byte kernel sigset_t) sits immediately after the 256-byte sigcontext.
@@ -1004,13 +1008,22 @@ pub fn is_canonical_user_addr(addr: u64) -> bool {
     sext == addr && (addr & (1u64 << 47)) == 0
 }
 
-/// Sanitize a user-provided RFLAGS for resumption: clear all privileged/dangerous
+/// Sanitize a user-provided RFLAGS for handler entry: clear all privileged/dangerous
 /// bits (IOPL/NT/RF/VM/AC/VIF/VIP via the SYSRET clear set, plus TF and DF) and force IF on.
 /// Both syscall-return and IRQ-return signal delivery MUST use this helper so
 /// handler-entry flags cannot diverge between the two paths.
 #[inline]
 pub fn sanitize_user_rflags(raw: u64) -> u64 {
     (raw & RFLAGS_SANITIZE_AND) | RFLAGS_IF
+}
+
+/// Sanitize a user-provided RFLAGS for `rt_sigreturn` resumption: clear all
+/// privileged/dangerous bits (`RFLAGS_USER_CLEAR`: IOPL/NT/RF/VM/AC/VIF/VIP)
+/// and force IF on, while preserving user-controlled `DF` (0x400, e.g. backward
+/// `rep movsb` in `memmove`) and `TF` (0x100, single-step debugging).
+#[inline]
+pub fn sanitize_sigreturn_rflags(raw: u64) -> u64 {
+    (raw & !RFLAGS_USER_CLEAR) | RFLAGS_IF
 }
 
 /// Defense-in-depth predicate for a handler-entry RFLAGS value.  Callers that
@@ -1085,8 +1098,9 @@ pub fn parse_and_validate_mcontext(mc: &[u8; MCONTEXT_SIZE]) -> Result<SavedUser
         r14: read_u64_at(mc, MCI_R14),
         r15: read_u64_at(mc, MCI_R15),
         rip,
-        // Sanitized here: the resumed RFLAGS can never carry IOPL/TF/DF/etc.
-        rflags: sanitize_user_rflags(read_u64_at(mc, MCI_EFLAGS)),
+        // Sanitized for rt_sigreturn: strips privileged bits (IOPL/NT/RF/VM/AC/VIF/VIP)
+        // and forces IF while preserving user DF and TF.
+        rflags: sanitize_sigreturn_rflags(read_u64_at(mc, MCI_EFLAGS)),
     })
 }
 
@@ -1344,7 +1358,7 @@ fn selftest_mcontext_roundtrip() {
     ctx.rax = 0xFFFF_FFFF_FFFF_FFFC; // -4
     ctx.rdi = 0xAABB;
     ctx.r15 = 0xDEAD_BEEF;
-    ctx.rflags = 0x3 | 0x3000 /*IOPL*/ | 0x100 /*TF*/; // dirty: must be sanitized on parse.
+    ctx.rflags = 0x3 | 0x3000 /*IOPL*/ | 0x100 /*TF*/ | 0x400 /*DF*/;
     let fx = [0u8; FXSAVE_SIZE];
     let mut buf = [0u8; SIGFRAME_SIZE];
     assemble_sigframe(&layout, &ctx, &fx, 11, 0xCAFE, 0xBEEF, &mut buf).expect("assemble");
@@ -1362,9 +1376,10 @@ fn selftest_mcontext_roundtrip() {
     );
     assert_eq!(restored.rdi, 0xAABB, "RDI round-trip");
     assert_eq!(restored.r15, 0xDEAD_BEEF, "R15 round-trip");
-    // RFLAGS must be sanitized on the way back (IF forced, IOPL/TF cleared).
+    // RFLAGS on rt_sigreturn: IF forced, privileged bits (IOPL) cleared, DF and TF preserved.
     assert_eq!(restored.rflags & 0x200, 0x200, "IF forced on restore");
-    assert_eq!(restored.rflags & 0x100, 0, "TF cleared on restore");
+    assert_eq!(restored.rflags & 0x100, 0x100, "TF preserved on restore");
+    assert_eq!(restored.rflags & 0x400, 0x400, "DF preserved on restore");
     assert_eq!(restored.rflags & 0x3000, 0, "IOPL cleared on restore");
 
     // Forged high-half (kernel) RIP must be rejected (SROP gate).

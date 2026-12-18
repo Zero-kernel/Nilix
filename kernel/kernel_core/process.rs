@@ -8017,6 +8017,10 @@ pub struct Process {
     /// `signal_frames`.
     pub poll_restore_blocked: Option<u64>,
 
+    /// Bitmask of signals actively awaited by `rt_sigtimedwait(2)` (`0` when not waiting).
+    /// Born clean; never inherited on fork/clone and cleared on exec/return.
+    pub sigwait_mask: u64,
+
     /// per-task alternate signal stack (`sigaltstack(2)`). Inherited on
     /// `fork`, disabled on `clone(CLONE_VM)` (without `CLONE_VFORK`) and `execve`.
     pub sigaltstack: crate::signal::SigAltStack,
@@ -9316,6 +9320,7 @@ impl Process {
                 saved_frame_owner: _,
                 signal_frames: _,
                 poll_restore_blocked: _,
+                sigwait_mask: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
                 tracer_pid: _,
@@ -9509,6 +9514,7 @@ impl Process {
         addr_of_mut!((*dst).signal_frames).write(crate::signal_frame::SignalFrameTracker::new());
         // poll/select: no pending ppoll/pselect6 sigmask restore at birth.
         addr_of_mut!((*dst).poll_restore_blocked).write(None);
+        addr_of_mut!((*dst).sigwait_mask).write(0);
         // Alternate signal stack disabled and RT queue empty at birth.
         addr_of_mut!((*dst).sigaltstack).write(crate::signal::SigAltStack::disabled());
         addr_of_mut!((*dst).rt_sigqueue).write(crate::signal::RtSigQueue::new());
@@ -10371,7 +10377,9 @@ impl Process {
         if self.pending_kill.load(Ordering::Acquire)
             || self.ptrace_request_stop_sig != 0
             || self.exec_handoff.is_some()
-            || ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0
+            || ((self.wait_pending_bits() | self.ptrace_pending_bits())
+                & (!self.blocked | self.sigwait_mask))
+                != 0
         {
             return None;
         }
@@ -12904,6 +12912,7 @@ fn try_pop_recycled_pcb_for_fork(
                 saved_frame_owner: _,
                 signal_frames: _,
                 poll_restore_blocked: _,
+                sigwait_mask: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
                 tracer_pid: _,
@@ -13094,6 +13103,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.saved_frame_owner = 0;
         proc.signal_frames.clear();
         proc.poll_restore_blocked = None;
+        proc.sigwait_mask = 0;
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         // rt_sigqueue already reset on park
         proc.tracer_pid = None;
@@ -26299,8 +26309,9 @@ fn select_process_directed_target_locked(
             continue;
         }
         // Linux `wants_signal()`: any live thread that leaves the signal
-        // unblocked can deliver it (even while inside another signal handler).
-        let unblocked = proc.blocked & bit == 0;
+        // unblocked — or is actively awaiting it in `rt_sigtimedwait` — can
+        // take delivery (even while inside another signal handler).
+        let unblocked = (proc.blocked & bit == 0) || (proc.sigwait_mask & bit != 0);
         drop(proc);
         if member == pid {
             if unblocked {

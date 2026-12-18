@@ -518,6 +518,10 @@ pub enum SyscallError {
     EKEYREVOKED = -128, // 密钥已被撤销
     ESTALE = -116,      // Stale file handle
     ECANCELED = -125,   // Operation canceled
+    // Kernel-internal unconditional syscall restart (Linux -ERESTARTNOINTR = -513).
+    // Never exposed to Ring 3: `finish_syscall_tail_raw` rewinds RIP by 2 bytes
+    // and reloads the syscall number whether or not a signal handler runs.
+    ERESTARTNOINTR = -513,
 }
 
 impl SyscallError {
@@ -615,9 +619,14 @@ fn finish_fast_leaf_err(
     let ret = err.as_i64();
     if crate::process::syscall_slow_event_seq() != slot.event_seq {
         increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
-        let restart_nr = (ret == SyscallError::EINTR.as_i64()
-            && is_restartable_syscall(syscall_num, &args))
-        .then_some(syscall_num);
+        let restart_nr = if ret == SyscallError::ERESTARTNOINTR.as_i64() {
+            Some((syscall_num, true))
+        } else if ret == SyscallError::EINTR.as_i64() && should_restart_syscall(syscall_num, &args)
+        {
+            Some((syscall_num, false))
+        } else {
+            None
+        };
         return finish_syscall_tail_raw(ret, false, restart_nr, None, false, slot.event_seq);
     }
     let exit_idle = (cpu_local::syscall_fast_blockers()
@@ -6081,9 +6090,14 @@ fn try_dispatch_tier1_leaf(
     };
     if crate::process::syscall_slow_event_seq() != slot.event_seq {
         increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
-        let restart_nr = (ret == SyscallError::EINTR.as_i64()
-            && is_restartable_syscall(syscall_num, &args))
-        .then_some(syscall_num);
+        let restart_nr = if ret == SyscallError::ERESTARTNOINTR.as_i64() {
+            Some((syscall_num, true))
+        } else if ret == SyscallError::EINTR.as_i64() && should_restart_syscall(syscall_num, &args)
+        {
+            Some((syscall_num, false))
+        } else {
+            None
+        };
         return Some(finish_syscall_tail_raw(
             ret,
             false,
@@ -6480,7 +6494,7 @@ fn syscall_dispatcher_full(
                     return finish_syscall_tail_raw(
                         SyscallError::EINTR.as_i64(),
                         false,
-                        Some(syscall_num),
+                        Some((syscall_num, false)),
                         get_process(pid),
                         false,
                         entry_event_seq,
@@ -7866,10 +7880,16 @@ fn finish_syscall(
         audit_syscall_exit(syscall_num, args, audit_pid, audit_creds, lsm_ctx, &result);
     }
     let voluntary_yield = dispatched && syscall_num == 24 && result.is_ok();
-    let restart_nr = (dispatched
+    let restart_nr = if dispatched && matches!(result, Err(SyscallError::ERESTARTNOINTR)) {
+        Some((syscall_num, true))
+    } else if dispatched
         && matches!(result, Err(SyscallError::EINTR))
-        && is_restartable_syscall(syscall_num, args))
-    .then_some(syscall_num);
+        && should_restart_syscall(syscall_num, args)
+    {
+        Some((syscall_num, false))
+    } else {
+        None
+    };
     finish_syscall_tail(
         result,
         voluntary_yield,
@@ -7944,7 +7964,7 @@ fn audit_syscall_exit(
 fn finish_syscall_tail(
     result: SyscallResult,
     voluntary_yield: bool,
-    restart_nr: Option<u64>,
+    restart_nr: Option<(u64, bool)>,
     entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
     entry_event_seq: u64,
@@ -7974,12 +7994,15 @@ fn finish_syscall_tail(
 fn finish_syscall_tail_raw(
     mut ret_val: i64,
     mut voluntary_yield: bool,
-    mut restart_nr: Option<u64>,
+    mut restart_nr: Option<(u64, bool)>,
     mut entry_proc: Option<ProcessArc>,
     fast_clean_tail: bool,
     entry_event_seq: u64,
 ) -> i64 {
-    if fast_clean_tail && crate::process::syscall_slow_event_seq() == entry_event_seq {
+    if fast_clean_tail
+        && ret_val != SyscallError::ERESTARTNOINTR.as_i64()
+        && crate::process::syscall_slow_event_seq() == entry_event_seq
+    {
         drop(entry_proc);
         if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
             crate::scheduler_hook::reschedule_if_needed_syscall_return();
@@ -8017,12 +8040,18 @@ fn finish_syscall_tail_raw(
             };
             if is_traced {
                 drop(entry_proc.take());
+                let mut ptrace_restart = restart_nr.map(|(nr, _)| nr);
                 if let Some(exit_code) =
-                    ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut restart_nr)
+                    ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut ptrace_restart)
                 {
                     increment_counter(TraceCounter::SyscallExit, 1);
                     terminate_self_and_halt(pid, exit_code);
                 }
+                restart_nr = match (ptrace_restart, restart_nr) {
+                    (Some(nr), Some((_, uncond))) => Some((nr, uncond)),
+                    (Some(nr), None) => Some((nr, false)),
+                    (None, _) => None,
+                };
             }
         }
         let mut installed_handler_frame = false;
@@ -8093,8 +8122,13 @@ fn finish_syscall_tail_raw(
                     }
                 }
                 other => {
-                    let effective_restart =
-                        restart_nr.filter(|_| ret_val == SyscallError::EINTR.as_i64());
+                    let effective_restart = restart_nr.filter(|&(_, uncond)| {
+                        if uncond {
+                            ret_val == SyscallError::ERESTARTNOINTR.as_i64()
+                        } else {
+                            ret_val == SyscallError::EINTR.as_i64()
+                        }
+                    });
                     installed_handler_frame = finish_signal_tail_step(
                         pid,
                         &mut ret_val,
@@ -8103,6 +8137,15 @@ fn finish_syscall_tail_raw(
                         other,
                     );
                 }
+            }
+        }
+        // Kernel-internal ERESTARTNOINTR must never leak to Ring 3 even when no
+        // signal handler frame was installed (e.g. signal consumed by a sibling
+        // or disposition changed to SIG_IGN before syscall return): rewind RIP
+        // by 2 bytes and reload the syscall number so userspace retries cleanly.
+        if !installed_handler_frame && ret_val == SyscallError::ERESTARTNOINTR.as_i64() {
+            if let Some((nr, true)) = restart_nr {
+                commit_unconditional_syscall_restart(pid, nr, &mut ret_val);
             }
         }
         // If `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`

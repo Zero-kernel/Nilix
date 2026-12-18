@@ -1565,6 +1565,13 @@ fn read_slow_buffered(
     Ok(bytes_read.min(effective_count))
 }
 
+#[inline]
+fn write_direct_checked(direct: &crate::poll::OwnedDirectRw, slice: &[u8]) -> SyscallResult {
+    direct.write(slice).inspect_err(|&e| {
+        deliver_sigpipe_if_epipe(e);
+    })
+}
+
 #[inline(never)]
 fn write_direct_buffered(
     direct: &crate::poll::OwnedDirectRw,
@@ -1572,7 +1579,7 @@ fn write_direct_buffered(
     count: usize,
 ) -> SyscallResult {
     let tmp = IoScratchBuffer::try_from_user(buf, count)?;
-    let n = direct.write(tmp.as_slice())?.min(count);
+    let n = write_direct_checked(direct, tmp.as_slice())?.min(count);
     if n > 0 && direct.is_buffered_file() {
         crate::bdi_flush::balance_dirty_pages();
     }
@@ -1618,7 +1625,7 @@ fn write_slow_buffered(
         {
             coverage::trace_pc(1013); // sys_write fd callback path
         }
-        let bytes_written = direct.write(tmp.as_slice())?.min(count);
+        let bytes_written = write_direct_checked(&direct, tmp.as_slice())?.min(count);
         if bytes_written > 0 && direct.is_buffered_file() {
             crate::bdi_flush::balance_dirty_pages();
         }
@@ -1633,7 +1640,11 @@ fn write_slow_buffered(
         let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
 
         // 在锁外执行写入
-        let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)?.min(count);
+        let bytes_written = write_fn(fd, tmp.as_slice(), entry_proc)
+            .inspect_err(|&e| {
+                deliver_sigpipe_if_epipe(e);
+            })?
+            .min(count);
         if bytes_written > 0 {
             crate::bdi_flush::balance_dirty_pages();
         }
@@ -2035,7 +2046,7 @@ fn sys_write_inner(
                     // lint-repr-c-copy: allow (initialized u8 byte slice)
                     let slice =
                         unsafe { core::slice::from_raw_parts(small.as_ptr().cast::<u8>(), count) };
-                    let n = direct.write(slice)?.min(count);
+                    let n = write_direct_checked(&direct, slice)?.min(count);
                     if n > 0 && direct.is_buffered_file() {
                         crate::bdi_flush::balance_dirty_pages();
                     }
@@ -2174,14 +2185,24 @@ fn sys_write_inner(
             {
                 coverage::trace_pc(1013);
             }
-            (direct.write(slice)?.min(count), direct.is_buffered_file())
+            (
+                write_direct_checked(&direct, slice)?.min(count),
+                direct.is_buffered_file(),
+            )
         } else {
             #[cfg(feature = "kcov")]
             {
                 coverage::trace_pc(1013);
             }
             let write_fn = get_fd_write_callback().ok_or(SyscallError::EBADF)?;
-            (write_fn(fd, slice, entry_proc)?.min(count), true)
+            (
+                write_fn(fd, slice, entry_proc)
+                    .inspect_err(|&e| {
+                        deliver_sigpipe_if_epipe(e);
+                    })?
+                    .min(count),
+                true,
+            )
         };
         if bytes_written > 0 && is_buffered {
             crate::bdi_flush::balance_dirty_pages();
@@ -2579,7 +2600,7 @@ fn writev_direct_small(
         }
     }
     let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
-    let written = direct.write(tmp.as_slice())?;
+    let written = write_direct_checked(direct, tmp.as_slice())?;
     Ok(written.min(total_req))
 }
 
@@ -2629,7 +2650,7 @@ fn writev_direct_stream(
                     return Err(e);
                 }
             };
-            match direct.write(&buf.as_slice()[..copied]) {
+            match write_direct_checked(direct, &buf.as_slice()[..copied]) {
                 Ok(w) => {
                     let w = w.min(copied);
                     total_written = total_written
@@ -5479,7 +5500,7 @@ fn check_fd_access(
 fn deliver_sigpipe_if_epipe(err: SyscallError) {
     if matches!(err, SyscallError::EPIPE) {
         if let Some(pid) = current_pid() {
-            let _ = crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+            let _ = crate::signal::send_signal_kernel_thread(pid, crate::signal::Signal::SIGPIPE);
         }
     }
 }

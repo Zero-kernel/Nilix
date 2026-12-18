@@ -1967,6 +1967,7 @@ pub(super) fn exec_from_bytes(
         // poll/select: a live ppoll/pselect6 mask stash cannot survive the
         // address-space replacement (the syscall that set it is being replaced).
         proc.poll_restore_blocked = None;
+        proc.sigwait_mask = 0;
         if proc.ptrace_restart_deadline.take().is_some() {
             crate::process::dec_active_ptrace_restart_deadlines();
         }

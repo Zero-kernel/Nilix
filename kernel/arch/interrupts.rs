@@ -768,19 +768,16 @@ macro_rules! define_paranoid_idt_stub_err {
     };
 }
 
-// Normal exceptions without hardware error code (#DE/#DB/#BP/#UD use paranoid GPR stubs below)
+// Normal exceptions without hardware error code (#DE/#DB/#BP/#UD/#MF/#XM use paranoid GPR stubs below)
 define_idt_stub_no_err!(overflow_stub, overflow_handler);
 define_idt_stub_no_err!(bound_range_exceeded_stub, bound_range_exceeded_handler);
 define_idt_stub_no_err!(device_not_available_stub, device_not_available_handler);
-define_idt_stub_no_err!(x87_floating_point_stub, x87_floating_point_handler);
-define_idt_stub_no_err!(simd_floating_point_stub, simd_floating_point_handler);
 define_idt_stub_no_err!(virtualization_stub, virtualization_handler);
 
-// Normal exceptions with hardware error code (6 vectors)
+// Normal exceptions with hardware error code (#PF/#GP/#AC use GPR-preserving stubs below)
 define_idt_stub_err!(invalid_tss_stub, invalid_tss_handler);
 define_idt_stub_err!(segment_not_present_stub, segment_not_present_handler);
 define_idt_stub_err!(stack_segment_fault_stub, stack_segment_fault_handler);
-define_idt_stub_err!(alignment_check_stub, alignment_check_handler);
 
 macro_rules! define_idt_stub_err_with_gprs {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
@@ -912,6 +909,7 @@ define_idt_stub_err_with_gprs!(
     general_protection_fault_stub,
     general_protection_fault_handler
 );
+define_idt_stub_err_with_gprs!(alignment_check_stub, alignment_check_handler);
 
 /// Saved GPR frame layout pushed by `define_paranoid_idt_stub_no_err_with_gprs!`.
 #[repr(C)]
@@ -1110,6 +1108,8 @@ define_paranoid_idt_stub_no_err_with_gprs!(divide_error_stub, divide_error_handl
 define_paranoid_idt_stub_no_err_with_gprs!(debug_stub, debug_handler);
 define_paranoid_idt_stub_no_err_with_gprs!(breakpoint_stub, breakpoint_handler);
 define_paranoid_idt_stub_no_err_with_gprs!(invalid_opcode_stub, invalid_opcode_handler);
+define_paranoid_idt_stub_no_err_with_gprs!(x87_floating_point_stub, x87_floating_point_handler);
+define_paranoid_idt_stub_no_err_with_gprs!(simd_floating_point_stub, simd_floating_point_handler);
 define_paranoid_idt_stub_no_err!(nmi_stub, nmi_handler);
 define_paranoid_idt_stub_no_err!(machine_check_stub, machine_check_handler);
 define_paranoid_idt_stub_err!(double_fault_stub, double_fault_handler);
@@ -1800,6 +1800,7 @@ extern "C" fn divide_error_handler(
                 kernel_core::signal::Signal::SIGFPE,
                 FPE_INTDIV,
                 X86_TRAP_DE,
+                0,
                 fault_rip,
                 fault_rip,
                 stack_frame.stack_pointer.as_u64(),
@@ -2406,6 +2407,7 @@ extern "C" fn invalid_opcode_handler(
                 kernel_core::signal::Signal::SIGILL,
                 ILL_ILLOPC,
                 X86_TRAP_UD,
+                0,
                 fault_rip,
                 fault_rip,
                 stack_frame.stack_pointer.as_u64(),
@@ -2723,6 +2725,7 @@ extern "C" fn general_protection_fault_handler(
                 kernel_core::signal::Signal::SIGSEGV,
                 SI_KERNEL,
                 X86_TRAP_GP,
+                error_code,
                 0,
                 stack_frame.instruction_pointer.as_u64(),
                 stack_frame.stack_pointer.as_u64(),
@@ -3553,32 +3556,169 @@ extern "C" fn page_fault_handler(
     );
 }
 
+/// Decode x87 FSW / SSE MXCSR exception flags into Linux `FPE_*` `si_code`.
+#[inline]
+fn decode_fp_si_code(status_bits: u32, mask_bits: u32) -> i32 {
+    const FPE_FLTDIV: i32 = 3;
+    const FPE_FLTOVF: i32 = 4;
+    const FPE_FLTUND: i32 = 5;
+    const FPE_FLTRES: i32 = 6;
+    const FPE_FLTINV: i32 = 7;
+    const SI_KERNEL: i32 = 0x80;
+    let active = status_bits & !mask_bits;
+    if active & (1 << 0) != 0 {
+        FPE_FLTINV
+    } else if active & (1 << 2) != 0 {
+        FPE_FLTDIV
+    } else if active & (1 << 3) != 0 {
+        FPE_FLTOVF
+    } else if active & (1 << 4) != 0 {
+        FPE_FLTUND
+    } else if active & (1 << 5) != 0 {
+        FPE_FLTRES
+    } else {
+        SI_KERNEL
+    }
+}
+
 /// #MF - x87 Floating-Point Exception (x87浮点异常)
 ///
-/// User-mode FP exception terminates process with SIGFPE instead of kernel panic.
-extern "C" fn x87_floating_point_handler(stack_frame: &mut InterruptStackFrameValue) {
+/// Delivers `SIGFPE` to user-installed handlers in Ring 3, falling back to
+/// group-fatal termination (128 + 8 = 136).
+extern "C" fn x87_floating_point_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
-    // User-mode #MF → terminate process with SIGFPE (128 + 8 = 136)
-    if handle_user_exception(stack_frame, 136) {
-        return;
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        if let Some(pid) = kernel_core::process::current_pid() {
+            crate::syscall::assert_kernel_gs_base();
+            let mut fpu_state = AlignedFpuBuf::zeroed();
+            unsafe {
+                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            }
+            const X86_TRAP_MF: u64 = 16;
+            let fcw = u16::from_le_bytes([fpu_state.0[0], fpu_state.0[1]]) as u32;
+            let fsw = u16::from_le_bytes([fpu_state.0[2], fpu_state.0[3]]) as u32;
+            let si_code = decode_fp_si_code(fsw & 0x3f, fcw & 0x3f);
+            let fault_rip = stack_frame.instruction_pointer.as_u64();
+            x86_64::instructions::interrupts::enable();
+            let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
+                pid as u64,
+                kernel_core::signal::Signal::SIGFPE,
+                si_code,
+                X86_TRAP_MF,
+                0,
+                fault_rip,
+                fault_rip,
+                stack_frame.stack_pointer.as_u64(),
+                stack_frame.cpu_flags.bits(),
+                gprs.rax,
+                gprs.rbx,
+                gprs.rcx,
+                gprs.rdx,
+                gprs.rsi,
+                gprs.rdi,
+                gprs.rbp,
+                gprs.r8,
+                gprs.r9,
+                gprs.r10,
+                gprs.r11,
+                gprs.r12,
+                gprs.r13,
+                gprs.r14,
+                gprs.r15,
+                &fpu_state.0,
+            );
+            x86_64::instructions::interrupts::disable();
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                    return;
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                }
+            }
+        }
+        if handle_user_exception(stack_frame, 136) {
+            return;
+        }
     }
     panic!("x87 floating-point exception");
 }
 
 /// #AC - Alignment Check (对齐检查)
 ///
-/// User-mode alignment check terminates process with SIGBUS instead of kernel panic.
+/// Delivers `SIGBUS` (`BUS_ADRALN`) to user-installed handlers in Ring 3,
+/// falling back to group-fatal termination (128 + 7 = 135).
 extern "C" fn alignment_check_handler(
     stack_frame: &mut InterruptStackFrameValue,
-    _error_code: u64,
+    error_code: u64,
+    gprs: &mut ParanoidGprFrame,
 ) {
     clac_if_smap();
     INTERRUPT_STATS
         .alignment_check
         .fetch_add(1, Ordering::Relaxed);
-    // User-mode #AC → terminate process with SIGBUS (128 + 7 = 135)
-    if handle_user_exception(stack_frame, 135) {
-        return;
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        if let Some(pid) = kernel_core::process::current_pid() {
+            crate::syscall::assert_kernel_gs_base();
+            let mut fpu_state = AlignedFpuBuf::zeroed();
+            unsafe {
+                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            }
+            const BUS_ADRALN: i32 = 1;
+            const X86_TRAP_AC: u64 = 17;
+            let fault_rip = stack_frame.instruction_pointer.as_u64();
+            x86_64::instructions::interrupts::enable();
+            let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
+                pid as u64,
+                kernel_core::signal::Signal::SIGBUS,
+                BUS_ADRALN,
+                X86_TRAP_AC,
+                error_code,
+                fault_rip,
+                fault_rip,
+                stack_frame.stack_pointer.as_u64(),
+                stack_frame.cpu_flags.bits(),
+                gprs.rax,
+                gprs.rbx,
+                gprs.rcx,
+                gprs.rdx,
+                gprs.rsi,
+                gprs.rdi,
+                gprs.rbp,
+                gprs.r8,
+                gprs.r9,
+                gprs.r10,
+                gprs.r11,
+                gprs.r12,
+                gprs.r13,
+                gprs.r14,
+                gprs.r15,
+                &fpu_state.0,
+            );
+            x86_64::instructions::interrupts::disable();
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                    return;
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, 135);
+                }
+            }
+        }
+        if handle_user_exception(stack_frame, 135) {
+            return;
+        }
     }
     panic!("Alignment check failed");
 }
@@ -3594,15 +3734,77 @@ extern "C" fn machine_check_handler(_stack_frame: &mut InterruptStackFrameValue)
 
 /// #XM - SIMD Floating-Point Exception (SIMD浮点异常)
 ///
-/// User-mode SIMD FP exception terminates process with SIGFPE instead of kernel panic.
-extern "C" fn simd_floating_point_handler(stack_frame: &mut InterruptStackFrameValue) {
+/// Delivers `SIGFPE` (decoded from MXCSR status/mask bits) to user-installed
+/// handlers in Ring 3, falling back to group-fatal termination (128 + 8 = 136).
+extern "C" fn simd_floating_point_handler(
+    stack_frame: &mut InterruptStackFrameValue,
+    gprs: &mut ParanoidGprFrame,
+) {
     clac_if_smap();
     INTERRUPT_STATS
         .simd_floating_point
         .fetch_add(1, Ordering::Relaxed);
-    // User-mode #XM → terminate process with SIGFPE (128 + 8 = 136)
-    if handle_user_exception(stack_frame, 136) {
-        return;
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        if let Some(pid) = kernel_core::process::current_pid() {
+            crate::syscall::assert_kernel_gs_base();
+            let mut fpu_state = AlignedFpuBuf::zeroed();
+            unsafe {
+                capture_irq_sigframe_fpu(pid, &mut fpu_state);
+            }
+            const X86_TRAP_XF: u64 = 19;
+            let mxcsr = u32::from_le_bytes([
+                fpu_state.0[24],
+                fpu_state.0[25],
+                fpu_state.0[26],
+                fpu_state.0[27],
+            ]);
+            let si_code = decode_fp_si_code(mxcsr & 0x3f, (mxcsr >> 7) & 0x3f);
+            let fault_rip = stack_frame.instruction_pointer.as_u64();
+            x86_64::instructions::interrupts::enable();
+            let outcome = kernel_core::syscall::deliver_forced_trap_signal_on_exception_return(
+                pid as u64,
+                kernel_core::signal::Signal::SIGFPE,
+                si_code,
+                X86_TRAP_XF,
+                0,
+                fault_rip,
+                fault_rip,
+                stack_frame.stack_pointer.as_u64(),
+                stack_frame.cpu_flags.bits(),
+                gprs.rax,
+                gprs.rbx,
+                gprs.rcx,
+                gprs.rdx,
+                gprs.rsi,
+                gprs.rdi,
+                gprs.rbp,
+                gprs.r8,
+                gprs.r9,
+                gprs.r10,
+                gprs.r11,
+                gprs.r12,
+                gprs.r13,
+                gprs.r14,
+                gprs.r15,
+                &fpu_state.0,
+            );
+            x86_64::instructions::interrupts::disable();
+            match outcome {
+                kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    apply_paranoid_sig_redirect(stack_frame, gprs, redir);
+                    return;
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                }
+                kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
+                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                }
+            }
+        }
+        if handle_user_exception(stack_frame, 136) {
+            return;
+        }
     }
     panic!("SIMD floating-point exception");
 }
