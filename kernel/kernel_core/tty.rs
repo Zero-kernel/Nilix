@@ -303,42 +303,61 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
         return;
     }
     let cur_pid = crate::process::current_pid();
-    let mut targets = [0usize; 64];
-    let mut count = 0usize;
     let mut self_tgid: Option<ProcessId> = None;
-    {
-        let table = PROCESS_TABLE.read();
-        let caller_tgid = cur_pid.and_then(|cp| {
-            table
-                .get(cp)
-                .and_then(|slot| slot.as_ref())
-                .map(|arc| arc.lock().tgid)
-        });
-        for (slot_pid, slot) in table.iter().enumerate() {
-            let Some(arc) = slot else { continue };
-            let p = arc.lock();
-            // Include surviving thread groups even if the group leader itself
-            // called `SYS_exit` and is now a `Zombie` (`thread_group.live() > 0`):
-            // process-directed signal delivery selects a live worker thread.
-            if p.tgid == slot_pid
-                && p.state != ProcessState::Terminated
-                && p.thread_group.live() > 0
-                && p.thread_group.pgid() == pgid
-            {
-                if caller_tgid == Some(slot_pid) {
-                    self_tgid = Some(slot_pid);
-                } else if count < targets.len() {
-                    targets[count] = slot_pid;
-                    count += 1;
+    let mut next_slot = 0usize;
+    // Scan PROCESS_TABLE in bounded allocation-free batches and deliver outside
+    // the table lock so jobs with >64 processes still signal every peer before
+    // stopping the calling thread group last.
+    loop {
+        let mut targets = [0usize; 64];
+        let mut count = 0usize;
+        let done;
+        {
+            let table = PROCESS_TABLE.read();
+            let caller_tgid = cur_pid.and_then(|cp| {
+                table
+                    .get(cp)
+                    .and_then(|slot| slot.as_ref())
+                    .map(|arc| arc.lock().tgid)
+            });
+            let table_len = table.len();
+            while next_slot < table_len {
+                let slot_pid = next_slot;
+                next_slot += 1;
+                let Some(arc) = &table[slot_pid] else {
+                    continue;
+                };
+                let p = arc.lock();
+                // Include surviving thread groups even if the group leader itself
+                // called `SYS_exit` and is now a `Zombie` (`thread_group.live() > 0`):
+                // process-directed signal delivery selects a live worker thread.
+                if p.tgid == slot_pid
+                    && p.state != ProcessState::Terminated
+                    && p.thread_group.live() > 0
+                    && p.thread_group.pgid() == pgid
+                {
+                    if caller_tgid == Some(slot_pid) {
+                        self_tgid = Some(slot_pid);
+                    } else {
+                        targets[count] = slot_pid;
+                        count += 1;
+                        if count == targets.len() {
+                            break;
+                        }
+                    }
                 }
             }
+            done = next_slot >= table_len;
         }
-    }
-    // Deliver to sibling processes in the job BEFORE the calling thread group
-    // so a synchronous self-stop (e.g. default SIGTTIN/SIGTTOU) does not leave
-    // other pipeline members running until SIGCONT resumes the caller.
-    for &tgid in &targets[..count] {
-        let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
+        // Deliver to sibling processes in the job BEFORE the calling thread group
+        // so a synchronous self-stop (e.g. default SIGTTIN/SIGTTOU) does not leave
+        // other pipeline members running until SIGCONT resumes the caller.
+        for &tgid in &targets[..count] {
+            let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
+        }
+        if done {
+            break;
+        }
     }
     if let Some(tgid) = self_tgid {
         let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
