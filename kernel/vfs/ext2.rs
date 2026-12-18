@@ -21115,6 +21115,7 @@ impl Ext2Inode {
                 inode_target,
                 &mut scratch,
                 old_size,
+                prev_logical,
                 new_size,
                 now.sec as u32,
             );

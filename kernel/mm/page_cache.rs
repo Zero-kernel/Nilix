@@ -2448,18 +2448,18 @@ impl GlobalPageCache {
             return None;
         }
         let indexed = self.index.next_inode_page(inode_id, first, last);
-        let detached = self.detached.next_inode_page(inode_id, first, last);
-        match (indexed, detached) {
-            (Some((i_idx, i_page)), Some((d_idx, d_page))) => {
-                if i_idx <= d_idx {
-                    Some(i_page)
-                } else {
-                    Some(d_page)
-                }
+        if let Some((i_idx, i_page)) = indexed {
+            if i_idx == first {
+                return Some(i_page);
             }
-            (Some((_, page)), None) | (None, Some((_, page))) => Some(page),
-            (None, None) => None,
+            if let Some((_, d_page)) = self.detached.next_inode_page(inode_id, first, i_idx - 1) {
+                return Some(d_page);
+            }
+            return Some(i_page);
         }
+        self.detached
+            .next_inode_page(inode_id, first, last)
+            .map(|(_, page)| page)
     }
 
     /// Evict clean, unpinned cached pages of `inode_id` in `[first, last]`
