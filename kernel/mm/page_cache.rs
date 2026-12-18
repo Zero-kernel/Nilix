@@ -14,8 +14,9 @@
 //! ```
 
 use alloc::collections::TryReserveError;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::ops::{Index, IndexMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::{Mutex, RwLock};
 use x86_64::{structures::paging::PhysFrame, PhysAddr};
@@ -159,8 +160,11 @@ pub struct PageCacheEntry {
     /// Page index within the inode
     pub index: PageIndex,
 
-    /// Whether the page has been modified since last writeback
-    dirty: AtomicBool,
+    /// Packed dirty flag (bit 0) and monotonic dirty generation (bits 1..64).
+    /// Each `mark_dirty` / `set_dirty` advances the generation while setting bit 0,
+    /// enabling writeback paths to clear only the exact dirty snapshot they flushed
+    /// without wiping concurrent post-snapshot `MAP_SHARED` writes.
+    dirty_state: AtomicU64,
 
     /// Linux `PG_readahead` marker: hitting this page on sequential read triggers
     /// the next asynchronous readahead window.
@@ -217,7 +221,7 @@ impl PageCacheEntry {
             pfn: AtomicU64::new(pfn),
             inode_id,
             index,
-            dirty: AtomicBool::new(false),
+            dirty_state: AtomicU64::new(0),
             readahead: AtomicBool::new(false),
             dirty_since_ms: AtomicU64::new(0),
             refcount: AtomicU32::new(0), // Start with 0 (no active pins)
@@ -244,7 +248,7 @@ impl PageCacheEntry {
             pfn: AtomicU64::new(pfn),
             inode_id,
             index,
-            dirty: AtomicBool::new(false),
+            dirty_state: AtomicU64::new(0),
             readahead: AtomicBool::new(false),
             dirty_since_ms: AtomicU64::new(0),
             refcount: AtomicU32::new(0),
@@ -286,19 +290,31 @@ impl PageCacheEntry {
     /// Check if the page is dirty
     #[inline]
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        (self.dirty_state.load(Ordering::Acquire) & 1) != 0
     }
 
-    /// Mark the page as dirty
+    /// Return the current dirty generation if this page is currently dirty.
+    #[inline]
+    pub fn dirty_generation(&self) -> Option<u64> {
+        let state = self.dirty_state.load(Ordering::Acquire);
+        ((state & 1) != 0).then_some(state >> 1)
+    }
+
+    /// Mark the page as dirty and advance its dirty generation.
     #[inline]
     pub fn set_dirty(&self) {
-        self.dirty.store(true, Ordering::Release);
+        let _ = self
+            .dirty_state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | 1)
+            });
     }
 
     /// Clear the dirty flag
     #[inline]
     pub fn clear_dirty(&self) {
-        self.dirty.store(false, Ordering::Release);
+        let _ = self.dirty_state.fetch_and(!1u64, Ordering::AcqRel);
         self.dirty_since_ms.store(0, Ordering::Release);
     }
 
@@ -608,10 +624,121 @@ enum SweepPhase {
     Active,
 }
 
+/// Chunk geometry for [`ChunkedLruEntries`]: `1024` entries × `32 B = 32 KiB`
+/// per chunk (always `<< 4 MiB` buddy `MAX_ORDER` ceiling), eliminating the flat
+/// `Vec<LruEntry>` 4 MiB reallocation cliff at 131,072 pages (512 MiB cached).
+const LRU_CHUNK_SHIFT: usize = 10;
+const LRU_CHUNK_SIZE: usize = 1 << LRU_CHUNK_SHIFT;
+const LRU_CHUNK_MASK: usize = LRU_CHUNK_SIZE - 1;
+
+/// Two-level chunked LRU entry arena backed by bounded <=32 KiB chunks.
+struct ChunkedLruEntries {
+    chunks: Vec<Vec<LruEntry>>,
+    len: usize,
+}
+
+impl ChunkedLruEntries {
+    const fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&LruEntry> {
+        if idx >= self.len {
+            return None;
+        }
+        self.chunks
+            .get(idx >> LRU_CHUNK_SHIFT)
+            .and_then(|chunk| chunk.get(idx & LRU_CHUNK_MASK))
+    }
+
+    fn try_push(&mut self, entry: LruEntry, max_entries: usize) -> Result<u64, TryReserveError> {
+        let idx = self.len;
+        let chunk_idx = idx >> LRU_CHUNK_SHIFT;
+        let chunk_base = chunk_idx << LRU_CHUNK_SHIFT;
+        let chunk_limit = LRU_CHUNK_SIZE
+            .min(max_entries.saturating_sub(chunk_base))
+            .max(1);
+
+        if chunk_idx == self.chunks.len() {
+            if self.chunks.len() == self.chunks.capacity() {
+                let max_chunks = max_entries.div_ceil(LRU_CHUNK_SIZE).max(1);
+                let rem_chunks = max_chunks.saturating_sub(self.chunks.len());
+                let grow_chunks = self.chunks.len().max(8).min(rem_chunks).max(1);
+                if let Err(err) = self.chunks.try_reserve_exact(grow_chunks) {
+                    if grow_chunks == 1 {
+                        return Err(err);
+                    }
+                    self.chunks.try_reserve_exact(1)?;
+                }
+            }
+            let initial = if chunk_idx == 0 {
+                64usize.min(chunk_limit).max(1)
+            } else {
+                chunk_limit
+            };
+            let mut chunk = Vec::new();
+            if let Err(err) = chunk.try_reserve_exact(initial) {
+                if initial == 1 {
+                    return Err(err);
+                }
+                chunk.try_reserve_exact(1)?;
+            }
+            chunk.push(entry);
+            self.chunks.push(chunk);
+        } else {
+            let chunk = &mut self.chunks[chunk_idx];
+            if chunk.len() == chunk.capacity() {
+                let remaining = chunk_limit.saturating_sub(chunk.len());
+                let grow = chunk.len().max(64).min(remaining).max(1);
+                if let Err(err) = chunk.try_reserve_exact(grow) {
+                    if grow == 1 {
+                        return Err(err);
+                    }
+                    chunk.try_reserve_exact(1)?;
+                }
+            }
+            chunk.push(entry);
+        }
+
+        self.len += 1;
+        Ok(idx as u64)
+    }
+}
+
+impl Index<usize> for ChunkedLruEntries {
+    type Output = LruEntry;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        &self.chunks[idx >> LRU_CHUNK_SHIFT][idx & LRU_CHUNK_MASK]
+    }
+}
+
+impl IndexMut<usize> for ChunkedLruEntries {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        &mut self.chunks[idx >> LRU_CHUNK_SHIFT][idx & LRU_CHUNK_MASK]
+    }
+}
+
 /// O(1) Two-List Active/Inactive LRU for tracking page access order and residency.
 struct LruList {
-    /// Array of LRU entries
-    entries: Vec<LruEntry>,
+    /// Chunked array of LRU entries (max 32 KiB per chunk)
+    entries: ChunkedLruEntries,
     /// Inactive list MRU head / LRU tail / count
     inactive_head: u64,
     inactive_tail: u64,
@@ -648,7 +775,7 @@ impl LruList {
     /// policy maximum; each later growth is guarded by `try_reserve`.
     fn new(max_entries: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: ChunkedLruEntries::new(),
             inactive_head: u64::MAX,
             inactive_tail: u64::MAX,
             inactive_count: 0,
@@ -800,30 +927,16 @@ impl LruList {
             if self.entries.len() >= self.max_entries {
                 return Ok(None);
             }
-            if self.entries.len() == self.entries.capacity() {
-                let remaining = self.max_entries.saturating_sub(self.entries.len());
-                // Grow in bounded doubling chunks capped at `self.max_entries`
-                // so cold sequential loads do O(log N) reallocations instead of
-                // O(N^2) single-element copies. Fall back to a 1-slot reserve
-                // under tight heap pressure so admission fails closed only when
-                // truly out of memory.
-                let grow = self.entries.len().max(64).min(remaining).max(1);
-                if let Err(err) = self.entries.try_reserve_exact(grow) {
-                    if grow == 1 {
-                        return Err(err);
-                    }
-                    self.entries.try_reserve_exact(1)?;
-                }
-            }
-            let idx = self.entries.len() as u64;
-            self.entries.push(LruEntry {
-                entry: None,
-                prev: u64::MAX,
-                next: u64::MAX,
-                active: false,
-                referenced: false,
-            });
-            idx
+            self.entries.try_push(
+                LruEntry {
+                    entry: None,
+                    prev: u64::MAX,
+                    next: u64::MAX,
+                    active: false,
+                    referenced: false,
+                },
+                self.max_entries,
+            )?
         };
 
         let mut activate = false;
@@ -1631,6 +1744,253 @@ impl PageCacheIndex {
     }
 }
 
+/// Cache-line-isolated weak-reference overflow bucket for detached `MAP_SHARED`
+/// pages. Never holds strong references (so physical frames still free the
+/// instant the last `SharedFilePages` drops) and guarantees every `MAP_SHARED`,
+/// `read(2)`, `write(2)`, and `truncate(2)` path observes the single canonical
+/// physical frame even when `PAGE_CACHE` is saturated.
+#[repr(align(64))]
+struct ShardedDetachedBucket {
+    map: RwLock<FallibleOrderedMap<(InodeId, PageIndex), Weak<PageCacheEntry>>>,
+}
+
+impl ShardedDetachedBucket {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(FallibleOrderedMap::new()),
+        }
+    }
+}
+
+/// Sharded weak-reference side index for detached `MAP_SHARED` overflow pages.
+///
+/// Lock hierarchy: strictly below `PageCacheIndex::buckets[b]` and never
+/// acquires `index`, `lru`, or `pfn_buckets`.
+struct DetachedPageIndex {
+    buckets: [ShardedDetachedBucket; PAGE_CACHE_INDEX_BUCKETS],
+    total_slots: AtomicUsize,
+}
+
+impl DetachedPageIndex {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { ShardedDetachedBucket::new() }; PAGE_CACHE_INDEX_BUCKETS],
+            total_slots: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn has_slots(&self) -> bool {
+        self.total_slots.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    fn bucket(
+        &self,
+        bucket_idx: usize,
+    ) -> &RwLock<FallibleOrderedMap<(InodeId, PageIndex), Weak<PageCacheEntry>>> {
+        &self.buckets[bucket_idx].map
+    }
+
+    #[inline]
+    fn find_live(&self, key: (InodeId, PageIndex)) -> Option<Arc<PageCacheEntry>> {
+        if !self.has_slots() {
+            return None;
+        }
+        let b = PageCacheIndex::bucket_index(key);
+        let expired = {
+            let guard = self.buckets[b].map.read();
+            match guard.get(&key) {
+                Some(weak) => {
+                    if let Some(page) = weak.upgrade() {
+                        return Some(page);
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if expired {
+            if let Some(mut guard) = self.buckets[b].map.try_write() {
+                if guard.get(&key).is_some_and(|w| w.strong_count() == 0) {
+                    let _ = guard.remove(&key);
+                    self.total_slots.fetch_sub(1, Ordering::AcqRel);
+                    guard.release_empty_capacity();
+                }
+            }
+        }
+        None
+    }
+
+    /// Prune expired weak entries in bucket `b` and, if still at capacity,
+    /// fallibly grow the bucket strictly outside `PageCacheIndex` locks.
+    fn ensure_bucket_space(&self, b: usize) -> bool {
+        let mut guard = self.buckets[b].map.write();
+        if guard.len() < guard.capacity() {
+            return true;
+        }
+        let before = guard.len();
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let removed = before.saturating_sub(guard.len());
+        if removed > 0 {
+            self.total_slots.fetch_sub(removed, Ordering::AcqRel);
+        }
+        if guard.len() < guard.capacity() {
+            return true;
+        }
+        let grow = guard.capacity().max(16).min(256);
+        if guard.try_reserve_exact(grow).is_ok() {
+            return true;
+        }
+        guard.try_reserve_exact(1).is_ok()
+    }
+
+    fn remove_if_ptr_eq(&self, key: (InodeId, PageIndex), page: &Arc<PageCacheEntry>) {
+        if !self.has_slots() {
+            return;
+        }
+        let b = PageCacheIndex::bucket_index(key);
+        let mut guard = self.buckets[b].map.write();
+        // Only remove a live entry if this caller holds the sole strong ref;
+        // another waiter on `page.lock_io()` may still retry and succeed.
+        let should_remove = guard.get(&key).is_some_and(|w| {
+            w.strong_count() == 0
+                || (Arc::strong_count(page) == 1 && core::ptr::eq(w.as_ptr(), Arc::as_ptr(page)))
+        });
+        if should_remove {
+            let _ = guard.remove(&key);
+            self.total_slots.fetch_sub(1, Ordering::AcqRel);
+            guard.release_empty_capacity();
+        }
+    }
+
+    /// Scan one detached bucket for the first live entry of `inode_id` in
+    /// `[lo..=hi]`, bulk-pruning any expired weak run encountered so repeated
+    /// range walks never rescan dead slots.
+    fn first_live_in_bucket(
+        &self,
+        bucket_idx: usize,
+        inode_id: InodeId,
+        lo: PageIndex,
+        hi: PageIndex,
+    ) -> Option<(PageIndex, Arc<PageCacheEntry>)> {
+        if lo > hi {
+            return None;
+        }
+        let mut hit: Option<(PageIndex, Arc<PageCacheEntry>)> = None;
+        let mut dead_bounds: Option<(PageIndex, PageIndex)> = None;
+        {
+            let guard = self.buckets[bucket_idx].map.read();
+            if guard.is_empty() {
+                return None;
+            }
+            for (&(_, page_idx), weak) in guard.range((inode_id, lo)..=(inode_id, hi)) {
+                if let Some(page) = weak.upgrade() {
+                    hit = Some((page_idx, page));
+                    break;
+                }
+                dead_bounds = match dead_bounds {
+                    Some((d_lo, _)) => Some((d_lo, page_idx)),
+                    None => Some((page_idx, page_idx)),
+                };
+            }
+        }
+        if let Some((d_lo, d_hi)) = dead_bounds {
+            let mut guard = self.buckets[bucket_idx].map.write();
+            let removed = guard.retain_range((inode_id, d_lo)..=(inode_id, d_hi), |_, w| {
+                w.strong_count() > 0
+            });
+            if removed > 0 {
+                self.total_slots.fetch_sub(removed, Ordering::AcqRel);
+                guard.release_empty_capacity();
+            }
+        }
+        hit
+    }
+
+    fn next_inode_page(
+        &self,
+        inode_id: InodeId,
+        first: PageIndex,
+        last: PageIndex,
+    ) -> Option<(PageIndex, Arc<PageCacheEntry>)> {
+        if first > last || !self.has_slots() {
+            return None;
+        }
+        // Always probe `first_stripe` first in order so sequential walks over a
+        // dense detached prefix finish in O(log n) on one bucket without ever
+        // falling into the all-bucket scan.
+        let first_stripe = first >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
+        let first_stripe_hi = last
+            .min((first_stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT) | PAGE_CACHE_INDEX_STRIPE_MASK);
+        let first_bucket = PageCacheIndex::bucket_index_for_stripe(inode_id, first_stripe);
+        if let Some(hit) = self.first_live_in_bucket(first_bucket, inode_id, first, first_stripe_hi)
+        {
+            return Some(hit);
+        }
+        let Some(next_lo) = first_stripe_hi.checked_add(1) else {
+            return None;
+        };
+        if next_lo > last {
+            return None;
+        }
+        let next_stripe = next_lo >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
+        let last_stripe = last >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
+        if last_stripe - next_stripe < PAGE_CACHE_INDEX_BUCKETS as u64 {
+            for stripe in next_stripe..=last_stripe {
+                let stripe_lo = next_lo.max(stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT);
+                let stripe_hi = last
+                    .min((stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT) | PAGE_CACHE_INDEX_STRIPE_MASK);
+                let bucket_idx = PageCacheIndex::bucket_index_for_stripe(inode_id, stripe);
+                if let Some(hit) =
+                    self.first_live_in_bucket(bucket_idx, inode_id, stripe_lo, stripe_hi)
+                {
+                    return Some(hit);
+                }
+            }
+            None
+        } else {
+            let mut best: Option<(PageIndex, Arc<PageCacheEntry>)> = None;
+            for bucket_idx in 0..PAGE_CACHE_INDEX_BUCKETS {
+                let hi = match best {
+                    Some((best_idx, _)) => match best_idx.checked_sub(1) {
+                        Some(bound) if bound >= next_lo => bound,
+                        _ => break,
+                    },
+                    None => last,
+                };
+                if let Some((page_idx, page)) =
+                    self.first_live_in_bucket(bucket_idx, inode_id, next_lo, hi)
+                {
+                    best = Some((page_idx, page));
+                }
+            }
+            best
+        }
+    }
+
+    fn retire_inode(&self, inode_id: InodeId) {
+        if !self.has_slots() {
+            return;
+        }
+        let key_range = (inode_id, 0)..=(inode_id, u64::MAX);
+        for bucket in &self.buckets {
+            {
+                let guard = bucket.map.read();
+                if guard.is_empty() || guard.range(key_range.clone()).next().is_none() {
+                    continue;
+                }
+            }
+            let mut guard = bucket.map.write();
+            let removed = guard.remove_range(key_range.clone());
+            if removed > 0 {
+                self.total_slots.fetch_sub(removed, Ordering::AcqRel);
+                guard.release_empty_capacity();
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Global Page Cache
 // ============================================================================
@@ -1640,6 +2000,9 @@ pub struct GlobalPageCache {
     /// Per-bucket `RwLock`-sharded index with aggregate retained-capacity
     /// enforcement and O(1) PFN reverse lookup table.
     index: PageCacheIndex,
+    /// Sharded weak-reference side index for detached `MAP_SHARED` overflow
+    /// frames so multiple mappings and VFS read/write/truncate remain coherent.
+    detached: DetachedPageIndex,
     /// LRU list for reclamation
     lru: Mutex<LruList>,
     /// Total number of cached pages
@@ -1754,7 +2117,7 @@ impl Drop for CacheCharge {
 enum CacheInsertResult {
     Inserted(Arc<PageCacheEntry>),
     Existing(Arc<PageCacheEntry>),
-    OutOfMemory,
+    OutOfMemory(Arc<PageCacheEntry>),
 }
 
 impl GlobalPageCache {
@@ -1763,6 +2126,7 @@ impl GlobalPageCache {
         let max_pages = requested_max_pages.min(runtime_page_cache_max_pages());
         Self {
             index: PageCacheIndex::new(),
+            detached: DetachedPageIndex::new(),
             lru: Mutex::new(LruList::new(max_pages as usize)),
             nr_pages: AtomicU64::new(0),
             nr_active: AtomicUsize::new(0),
@@ -1978,7 +2342,8 @@ impl GlobalPageCache {
 
             Some(page.clone())
         } else {
-            None
+            drop(bucket);
+            self.detached.find_live((inode_id, index))
         }
     }
 
@@ -1997,25 +2362,28 @@ impl GlobalPageCache {
         loop {
             let mut bucket = self.index.bucket(b).write();
 
-            // Check if page already exists
+            // Check if page already exists in primary index or detached overflow.
             if let Some(existing) = bucket.get(&key) {
                 let existing = existing.clone();
                 drop(bucket);
                 drop(page); // exact cgroup/frame rollback via PageCacheEntry::drop
                 return CacheInsertResult::Existing(existing);
             }
+            if let Some(existing) = self.detached.find_live(key) {
+                drop(bucket);
+                drop(page);
+                return CacheInsertResult::Existing(existing);
+            }
 
             if self.index.len() >= max_pages {
                 drop(bucket);
-                drop(page);
-                return CacheInsertResult::OutOfMemory;
+                return CacheInsertResult::OutOfMemory(page);
             }
 
             if bucket.len() >= bucket.capacity() {
                 drop(bucket);
                 if !self.index.reserve_bucket_capacity_unlocked(b, max_pages) {
-                    drop(page);
-                    return CacheInsertResult::OutOfMemory;
+                    return CacheInsertResult::OutOfMemory(page);
                 }
                 continue;
             }
@@ -2029,8 +2397,7 @@ impl GlobalPageCache {
                 Ok(None) | Err(_) => {
                     drop(lru);
                     drop(bucket);
-                    drop(page);
-                    return CacheInsertResult::OutOfMemory;
+                    return CacheInsertResult::OutOfMemory(page);
                 }
             };
 
@@ -2063,8 +2430,7 @@ impl GlobalPageCache {
                     self.sync_lru_counts(&lru);
                     drop(lru);
                     drop(bucket);
-                    drop(page);
-                    return CacheInsertResult::OutOfMemory;
+                    return CacheInsertResult::OutOfMemory(page);
                 }
             }
         }
@@ -2133,7 +2499,17 @@ impl GlobalPageCache {
         if first > last {
             return None;
         }
-        self.index
+        let indexed = self.index.next_inode_page(inode_id, first, last);
+        if let Some((i_idx, i_page)) = indexed {
+            if i_idx == first {
+                return Some(i_page);
+            }
+            if let Some((_, d_page)) = self.detached.next_inode_page(inode_id, first, i_idx - 1) {
+                return Some(d_page);
+            }
+            return Some(i_page);
+        }
+        self.detached
             .next_inode_page(inode_id, first, last)
             .map(|(_, page)| page)
     }
@@ -2206,10 +2582,17 @@ impl GlobalPageCache {
     /// Return `true` if `(inode_id, page_index)` is currently resident and `Uptodate`.
     #[inline]
     pub fn is_page_uptodate(&self, inode_id: InodeId, page_index: PageIndex) -> bool {
-        self.index
+        if self
+            .index
             .bucket_for((inode_id, page_index))
             .read()
             .get(&(inode_id, page_index))
+            .is_some_and(|p| p.is_uptodate())
+        {
+            return true;
+        }
+        self.detached
+            .find_live((inode_id, page_index))
             .is_some_and(|p| p.is_uptodate())
     }
 
@@ -2279,6 +2662,7 @@ impl GlobalPageCache {
                 first = next;
             }
         }
+        self.detached.retire_inode(inode_id);
         let mut lru = self.lru.lock();
         lru.workingset.erase_inode(inode_id);
     }
@@ -2290,15 +2674,23 @@ impl GlobalPageCache {
 
     /// Mark a page as dirty with an explicit monotonic timestamp (ms).
     pub fn mark_dirty_at(&self, page: &PageCacheEntry, now_ms: u64) {
+        let prev = page
+            .dirty_state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | 1)
+            })
+            .unwrap_or(0);
+        let was_dirty = (prev & 1) != 0;
         if page.detached {
-            if !page.dirty.swap(true, Ordering::AcqRel) {
+            if !was_dirty {
                 page.dirty_since_ms.store(now_ms, Ordering::Release);
             }
             return;
         }
-        // Swap, rather than a load followed by a store, so two writers cannot
-        // both increment the global dirty count for the same page.
-        if !page.dirty.swap(true, Ordering::AcqRel) {
+        // Only increment global dirty count on a clean -> dirty transition while
+        // still advancing the dirty generation on every re-dirty.
+        if !was_dirty {
             page.dirty_since_ms.store(now_ms, Ordering::Release);
             let new_dirty = self
                 .nr_dirty
@@ -2317,16 +2709,37 @@ impl GlobalPageCache {
         }
     }
 
-    /// Clear dirty flag on a page
+    /// Clear dirty flag on a page unconditionally.
     pub fn clear_dirty(&self, page: &PageCacheEntry) {
-        if page.detached {
-            if page.dirty.swap(false, Ordering::AcqRel) {
-                page.dirty_since_ms.store(0, Ordering::Release);
-            }
-            return;
-        }
-        if page.dirty.swap(false, Ordering::AcqRel) {
+        let prev = page.dirty_state.fetch_and(!1u64, Ordering::AcqRel);
+        if (prev & 1) != 0 {
             page.dirty_since_ms.store(0, Ordering::Release);
+            if !page.detached {
+                self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
+                self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
+                self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
+                if let Some(mut lru) = self.lru.try_lock() {
+                    lru.clear_exhausted();
+                }
+            }
+        }
+    }
+
+    /// Clear dirty flag on `page` ONLY if its current dirty generation still
+    /// matches `expected_gen`. Preserves any newer dirty mark made after the
+    /// writeback snapshot was taken.
+    pub fn clear_dirty_if_gen(&self, page: &PageCacheEntry, expected_gen: u64) -> bool {
+        let expected = (expected_gen << 1) | 1;
+        let cleared = expected_gen << 1;
+        if page
+            .dirty_state
+            .compare_exchange(expected, cleared, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        page.dirty_since_ms.store(0, Ordering::Release);
+        if !page.detached {
             self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
             self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
             self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
@@ -2334,6 +2747,34 @@ impl GlobalPageCache {
                 lru.clear_exhausted();
             }
         }
+        true
+    }
+
+    /// Query the current dirty generation for `(inode_id, page_index)` if
+    /// resident (cached or detached) and dirty.
+    pub fn page_dirty_generation(&self, inode_id: InodeId, page_index: PageIndex) -> Option<u64> {
+        let page = self.find_get_page(inode_id, page_index)?;
+        let gen = page.dirty_generation();
+        page.put();
+        gen
+    }
+
+    /// Clear dirty state for `(inode_id, page_index)` strictly if its dirty
+    /// generation still equals `expected_gen`.
+    pub fn clear_page_dirty_if_gen(
+        &self,
+        inode_id: InodeId,
+        page_index: PageIndex,
+        expected_gen: u64,
+    ) -> bool {
+        let Some(page) = self.find_get_page(inode_id, page_index) else {
+            return false;
+        };
+        let _io = page.lock_io();
+        let cleared = self.clear_dirty_if_gen(&page, expected_gen);
+        drop(_io);
+        page.put();
+        cleared
     }
 
     /// Clear dirty state across all resident
@@ -2354,9 +2795,11 @@ impl GlobalPageCache {
         while let Some(page) = self.next_inode_page(inode_id, cursor, last) {
             let page_index = page.index;
             let _io = page.lock_io();
-            if page.dirty.swap(false, Ordering::AcqRel) {
+            if (page.dirty_state.fetch_and(!1u64, Ordering::AcqRel) & 1) != 0 {
                 page.dirty_since_ms.store(0, Ordering::Release);
-                self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
+                if !page.detached {
+                    self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
+                }
                 cleared += 1;
             }
             drop(_io);
@@ -3576,15 +4019,26 @@ where
     // SAFETY: The line immediately above initialized `page_uninit`.
     let page = unsafe { page_uninit.assume_init() };
 
-    // Try to add to cache
-    match cache.add_to_cache(inode_id, index, page) {
-        CacheInsertResult::Inserted(page) => {
-            admission.commit();
-            Some(page)
+    // Try to add to cache. If metadata growth hits transient heap pressure,
+    // reclaim a clean entry (recycling its LRU node onto `free_head`) and retry.
+    let mut pending = page;
+    for attempt in 0..=4 {
+        match cache.add_to_cache(inode_id, index, pending) {
+            CacheInsertResult::Inserted(page) => {
+                admission.commit();
+                return Some(page);
+            }
+            CacheInsertResult::Existing(existing) => return Some(existing),
+            CacheInsertResult::OutOfMemory(returned) => {
+                if attempt == 4 || cache.shrink(1) == 0 {
+                    drop(returned);
+                    return None;
+                }
+                pending = returned;
+            }
         }
-        CacheInsertResult::Existing(existing) => Some(existing),
-        CacheInsertResult::OutOfMemory => None,
     }
+    None
 }
 
 /// Read a page from cache, or load from disk if not cached
@@ -3647,14 +4101,45 @@ where
     }
 }
 
-/// Allocate and populate a detached (non-indexed) `PageCacheEntry` backed by
-/// a buddy frame and charged to `owner_cgroup_id`.
+/// Allocate and populate a detached (overflow) `PageCacheEntry` backed by
+/// a buddy frame, charged to `owner_cgroup_id`, and registered in
+/// `PAGE_CACHE.detached` via a `Weak` reference.
 ///
 /// Used as a `MAP_SHARED` overflow path when a file mapping exceeds the global
 /// `PAGE_CACHE` metadata-slot ceiling (e.g. a 20 MiB Go linker output binary
 /// mapped on a 15 MiB page cache) so `SharedFilePages` can still back the VMA
-/// cleanly from buddy RAM and sync/free every frame on `msync`/`munmap`/`Drop`.
+/// cleanly from buddy RAM, share the exact canonical physical frame across
+/// multiple `MAP_SHARED` mappings and `read(2)`/`write(2)`/`truncate(2)`, and
+/// sync/free every frame automatically when the last `SharedFilePages` drops.
 pub fn read_detached_page<F, C, A>(
+    inode_id: InodeId,
+    index: PageIndex,
+    owner_cgroup_id: u64,
+    try_charge_cgroup: C,
+    uncharge_cgroup: PageCacheUnchargeFn,
+    alloc_pfn: A,
+    read_from_disk: F,
+) -> Option<Arc<PageCacheEntry>>
+where
+    F: FnOnce(&PageCacheEntry) -> Result<(), ()>,
+    C: FnMut(u64, u64) -> bool,
+    A: FnOnce() -> Option<u64>,
+{
+    read_detached_page_in(
+        &PAGE_CACHE,
+        inode_id,
+        index,
+        owner_cgroup_id,
+        try_charge_cgroup,
+        uncharge_cgroup,
+        alloc_pfn,
+        read_from_disk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_detached_page_in<F, C, A>(
+    cache: &GlobalPageCache,
     inode_id: InodeId,
     index: PageIndex,
     owner_cgroup_id: u64,
@@ -3668,30 +4153,113 @@ where
     C: FnMut(u64, u64) -> bool,
     A: FnOnce() -> Option<u64>,
 {
-    let mut owner_reclaims = 0u64;
-    while !try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
-        if owner_reclaims >= PAGE_CACHE.max_pages() {
-            return None;
+    let key = (inode_id, index);
+    let page = if let Some(existing) = cache.find_get_page(inode_id, index) {
+        existing
+    } else {
+        let mut owner_reclaims = 0u64;
+        while !try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
+            if let Some(existing) = cache.find_get_page(inode_id, index) {
+                return finish_read_detached_page(cache, key, existing, read_from_disk);
+            }
+            if owner_reclaims >= cache.max_pages() {
+                return None;
+            }
+            if cache.shrink_owner(owner_cgroup_id, 1) == 0 {
+                return None;
+            }
+            owner_reclaims += 1;
         }
-        if PAGE_CACHE.shrink_owner(owner_cgroup_id, 1) == 0 {
-            return None;
+        let charge = CacheCharge::new(owner_cgroup_id, uncharge_cgroup);
+        if let Some(existing) = cache.find_get_page(inode_id, index) {
+            return finish_read_detached_page(cache, key, existing, read_from_disk);
         }
-        owner_reclaims += 1;
+        let pfn = alloc_pfn()?;
+        let entry = charge.into_detached_entry(pfn, inode_id, index);
+        let Ok(candidate) = Arc::try_new(entry) else {
+            return None;
+        };
+
+        let b = PageCacheIndex::bucket_index(key);
+        let published = loop {
+            let needs_space = {
+                let db = cache.detached.bucket(b).read();
+                db.len() >= db.capacity() && !db.contains_key(&key)
+            };
+            if needs_space && !cache.detached.ensure_bucket_space(b) {
+                return None;
+            }
+            let idx_bucket = cache.index.bucket(b).read();
+            if let Some(existing) = idx_bucket.get(&key) {
+                let existing = existing.clone();
+                drop(idx_bucket);
+                drop(candidate);
+                break existing;
+            }
+            let mut db = cache.detached.bucket(b).write();
+            if let Some(existing) = db.get(&key).and_then(|w| w.upgrade()) {
+                drop(db);
+                drop(idx_bucket);
+                drop(candidate);
+                break existing;
+            }
+            if db.contains_key(&key) {
+                let _ = db.remove(&key);
+                cache.detached.total_slots.fetch_sub(1, Ordering::AcqRel);
+            } else if db.len() >= db.capacity() {
+                drop(db);
+                drop(idx_bucket);
+                continue;
+            }
+            if db.try_insert(key, Arc::downgrade(&candidate)).is_ok() {
+                cache.detached.total_slots.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (detached weak slot count)
+                drop(db);
+                drop(idx_bucket);
+                break candidate;
+            }
+            drop(db);
+            drop(idx_bucket);
+            return None;
+        };
+        published
+    };
+
+    finish_read_detached_page(cache, key, page, read_from_disk)
+}
+
+fn finish_read_detached_page<F>(
+    cache: &GlobalPageCache,
+    key: (InodeId, PageIndex),
+    page: Arc<PageCacheEntry>,
+    read_from_disk: F,
+) -> Option<Arc<PageCacheEntry>>
+where
+    F: FnOnce(&PageCacheEntry) -> Result<(), ()>,
+{
+    if page.is_uptodate() {
+        return Some(page);
     }
-    let charge = CacheCharge::new(owner_cgroup_id, uncharge_cgroup);
-    let Some(pfn) = alloc_pfn() else {
-        return None;
+    let success = {
+        let _io_lock = page.lock_io();
+        if page.is_uptodate() {
+            true
+        } else {
+            page.set_state(PageState::Reading);
+            if read_from_disk(&page).is_ok() {
+                page.set_state(PageState::Uptodate);
+                true
+            } else {
+                page.set_state(PageState::Error);
+                false
+            }
+        }
     };
-    let entry = charge.into_detached_entry(pfn, inode_id, index);
-    let Ok(page) = Arc::try_new(entry) else {
-        return None;
-    };
-    page.set_state(PageState::Reading);
-    if read_from_disk(&page).is_ok() {
-        page.set_state(PageState::Uptodate);
+    if success {
         Some(page)
     } else {
-        page.set_state(PageState::Error);
+        if page.detached {
+            cache.detached.remove_if_ptr_eq(key, &page);
+        }
         None
     }
 }
@@ -6093,5 +6661,147 @@ mod tests {
         assert!(cache.remove_from_cache(inode, 3));
         assert!(!cache.is_clean_migratable_pfn(dst_pfn));
         assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn chunked_lru_scales_across_multiple_chunks_and_recycles() {
+        let mut lru = LruList::new(LRU_CHUNK_SIZE * 2 + 128);
+        assert_eq!(lru.entries.capacity(), 0);
+        let mut indices = Vec::new();
+        for i in 0..(LRU_CHUNK_SIZE + 256) {
+            let entry = Arc::new(PageCacheEntry::new_charged(
+                0x5000 + i as u64,
+                0x9900,
+                i as u64,
+                0,
+                PAGE_CACHE_CGROUP_CHARGE_BYTES,
+                |_, _| {},
+            ));
+            let idx = lru
+                .try_push_front(entry)
+                .expect("chunked push must not fail")
+                .expect("within max_entries");
+            indices.push(idx);
+        }
+        assert_eq!(lru.len(), LRU_CHUNK_SIZE + 256);
+        assert_eq!(lru.entries.chunks.len(), 2);
+        assert!(lru
+            .entries
+            .chunks
+            .iter()
+            .all(|c| c.capacity() <= LRU_CHUNK_SIZE));
+
+        // Remove entries and verify free_head recycles without growing capacity.
+        let cap_before = lru.entries.capacity();
+        for &idx in &indices[..64] {
+            assert!(lru.remove(idx).is_some());
+        }
+        for i in 0..64 {
+            let entry = Arc::new(PageCacheEntry::new_charged(
+                0x9000 + i as u64,
+                0x9901,
+                i as u64,
+                0,
+                PAGE_CACHE_CGROUP_CHARGE_BYTES,
+                |_, _| {},
+            ));
+            let _ = lru.try_push_front(entry).expect("recycle").expect("slot");
+        }
+        assert_eq!(lru.entries.capacity(), cap_before);
+        assert_eq!(lru.len(), LRU_CHUNK_SIZE + 256);
+    }
+
+    #[test]
+    fn detached_map_shared_pages_share_canonical_frame_and_cleanup() {
+        let cache = GlobalPageCache::new(4);
+        let inode = 0x7700_0042;
+        let mut alloc_calls = 0usize;
+        let mut read_calls = 0usize;
+
+        let p1 = read_detached_page_in(
+            &cache,
+            inode,
+            7,
+            0,
+            |_, _| true,
+            |_, _| {},
+            || {
+                alloc_calls += 1;
+                Some(0x6100)
+            },
+            |_| {
+                read_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("first detached page");
+        assert!(p1.is_detached());
+        assert!(p1.is_uptodate());
+        assert_eq!((alloc_calls, read_calls), (1, 1));
+
+        // Second MAP_SHARED mapping on the same (inode, page_index) must share the
+        // exact canonical Arc/frame without allocating a duplicate PFN.
+        let p2 = read_detached_page_in(
+            &cache,
+            inode,
+            7,
+            0,
+            |_, _| true,
+            |_, _| {},
+            || {
+                alloc_calls += 1;
+                Some(0x6200)
+            },
+            |_| {
+                read_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("second detached page");
+        assert!(Arc::ptr_eq(&p1, &p2));
+        assert_eq!(p2.pfn(), 0x6100);
+        assert_eq!((alloc_calls, read_calls), (1, 1));
+
+        // VFS read/write (`find_get_page`), truncate (`next_inode_page`), and
+        // `find_or_create_page_in` must all resolve to the same live frame.
+        let found = cache
+            .find_get_page(inode, 7)
+            .expect("find_get_page sees detached");
+        assert!(Arc::ptr_eq(&p1, &found));
+        assert!(cache.is_page_uptodate(inode, 7));
+
+        let next = cache
+            .next_inode_page(inode, 0, 16)
+            .expect("next_inode_page sees detached");
+        assert!(Arc::ptr_eq(&p1, &next));
+
+        let via_primary =
+            find_or_create_page_in(&cache, inode, 7, 0, |_, _| true, |_, _| {}, || Some(0x6300))
+                .expect("find_or_create returns live detached");
+        assert!(Arc::ptr_eq(&p1, &via_primary));
+
+        // Clearing dirty state across inode must not underflow nr_dirty on detached pages,
+        // and generation-checked clear must preserve post-snapshot re-dirties.
+        cache.mark_dirty(&p1);
+        let snap_gen = p1.dirty_generation().expect("dirty gen after mark");
+        cache.mark_dirty(&p1);
+        assert!(!cache.clear_page_dirty_if_gen(inode, 7, snap_gen));
+        assert!(
+            p1.is_dirty(),
+            "post-snapshot mark_dirty must survive stale clear"
+        );
+        let latest_gen = p1.dirty_generation().expect("latest dirty gen");
+        assert!(cache.clear_page_dirty_if_gen(inode, 7, latest_gen));
+        assert!(!p1.is_dirty());
+        cache.mark_dirty(&p1);
+        assert_eq!(cache.stats().nr_dirty, 0);
+        assert_eq!(cache.clear_inode_dirty(inode), 1);
+        assert_eq!(cache.stats().nr_dirty, 0);
+        assert!(!p1.is_dirty());
+
+        // Drop all strong references: Weak expires and lookup prunes the dead slot.
+        drop((p1, p2, found, next, via_primary));
+        assert!(cache.find_get_page(inode, 7).is_none());
+        assert_eq!(cache.detached.total_slots.load(Ordering::Acquire), 0);
     }
 }

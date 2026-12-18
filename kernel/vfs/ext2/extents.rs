@@ -1712,6 +1712,8 @@ impl Ext2Fs {
         chunk: &[u8],
         published_size: u64,
         ts: u32,
+        preserve_mapped_cache: bool,
+        expected_dirty_gen: Option<u64>,
     ) -> Result<(), FsError> {
         let block_size = self.block_size as usize;
 
@@ -1797,7 +1799,12 @@ impl Ext2Fs {
                     }
                     let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
                     inode.size.store(logical_size, Ordering::Release);
-                    inode.publish_cached_write(cursor, chunk, false);
+                    let _ = inode.publish_cached_write_inner(
+                        cursor,
+                        chunk,
+                        super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
+                        !preserve_mapped_cache,
+                    );
                     return Ok(());
                 }
 
@@ -1867,7 +1874,12 @@ impl Ext2Fs {
                 )?;
                 let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
                 inode.size.store(logical_size, Ordering::Release);
-                inode.publish_cached_write(cursor, chunk, false);
+                let _ = inode.publish_cached_write_inner(
+                    cursor,
+                    chunk,
+                    super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
+                    !preserve_mapped_cache,
+                );
                 return Ok(());
             }
 
@@ -1953,7 +1965,12 @@ impl Ext2Fs {
 
             let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
             inode.size.store(logical_size, Ordering::Release);
-            inode.publish_cached_write(cursor, chunk, false);
+            let _ = inode.publish_cached_write_inner(
+                cursor,
+                chunk,
+                super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
+                !preserve_mapped_cache,
+            );
             return Ok(());
         }
 
@@ -1973,6 +1990,7 @@ impl Ext2Fs {
         inode_target: InodeWriteTarget,
         scratch: &mut Ext2MutationScratch,
         old_size: u64,
+        prev_logical: u64,
         new_size: u64,
         ts: u32,
     ) -> Result<(), FsError> {
@@ -2050,8 +2068,12 @@ impl Ext2Fs {
                 None,
                 scratch,
             )?;
+            inode.discard_dirty_from_locked(self, new_size);
             inode.size.store(new_size, Ordering::Release);
-            inode.zero_cached_range(old_size, new_size);
+            inode.zero_cached_range(old_size, new_size, false);
+            if prev_logical > new_size {
+                inode.zero_cached_range(new_size, prev_logical, true);
+            }
             return Ok(());
         }
 
@@ -2307,7 +2329,10 @@ impl Ext2Fs {
         )?;
         inode.discard_dirty_from_locked(self, new_size);
         inode.size.store(new_size, Ordering::Release);
-        inode.zero_cached_range(new_size, old_size);
+        let zero_end = old_size.max(prev_logical);
+        if zero_end > new_size {
+            inode.zero_cached_range(new_size, zero_end, true);
+        }
         Ok(())
     }
 }

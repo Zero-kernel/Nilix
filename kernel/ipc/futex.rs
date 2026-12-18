@@ -122,6 +122,10 @@ pub enum FutexError {
     OwnerDied,
     /// (F3): 等待期间检测到挂起的 kill —— 以 EINTR 中断 futex 等待。
     Interrupted,
+    /// Handler signal interrupted a PI wait (`FUTEX_LOCK_PI` / pre-requeue
+    /// `FUTEX_WAIT_REQUEUE_PI`): unwind to deliver the handler and restart the
+    /// syscall unconditionally (`ERESTARTNOINTR`, never exposed to userspace).
+    RestartNoIntr,
     /// Futex metadata admission/allocation failed -> ENOMEM. This includes the
     /// heap-derived global/per-space bucket budget and fallible queue/PI metadata growth.
     TooManyBuckets,
@@ -4424,10 +4428,18 @@ fn lock_pi_attempts(
                         caller.pid,
                         deadline,
                     )?;
+                    if kernel_core::signal::has_deliverable_signal(caller.pid) {
+                        return Err(FutexError::RestartNoIntr);
+                    }
                     false
                 }
                 // Past the per-futex waiter bound: poll for a slot once a tick.
-                PiLockAttempt::Full => true,
+                PiLockAttempt::Full => {
+                    if kernel_core::signal::has_deliverable_signal(caller.pid) {
+                        return Err(FutexError::RestartNoIntr);
+                    }
+                    true
+                }
             };
         pi_pause(caller.pid, deadline, &mut round, sleep)?;
     }
@@ -4716,7 +4728,13 @@ fn pi_block(
         return Ok(true);
     }
     match outcome {
-        WaitOutcome::Woken => Ok(false),
+        WaitOutcome::Woken => {
+            if kernel_core::signal::has_deliverable_signal(pid) {
+                Err(FutexError::RestartNoIntr)
+            } else {
+                Ok(false)
+            }
+        }
         WaitOutcome::TimedOut => Err(FutexError::TimedOut),
         // A kill (the task is exiting) or an exec handoff (the exec's result
         // replaces this one).
@@ -5158,7 +5176,7 @@ fn requeue_pi_wait_state(
 ) -> Option<Result<usize, FutexError>> {
     enum Source {
         Left,
-        StillWaiting,
+        RestartSignal,
         Moved,
     }
 
@@ -5171,8 +5189,12 @@ fn requeue_pi_wait_state(
             Source::Moved
         } else {
             match b.record_position(pid as u32) {
-                // Linux restarts the call (ERESTARTNOINTR) and waits again.
-                Some(_) if signal && !give_up => Source::StillWaiting,
+                // Linux unwinds to deliver the signal handler and restarts the
+                // syscall unconditionally via ERESTARTNOINTR (never leaking EINTR).
+                Some(index) if signal => {
+                    b.waiters.remove_retaining_capacity(index);
+                    Source::RestartSignal
+                }
                 Some(index) => {
                     b.waiters.remove_retaining_capacity(index);
                     Source::Left
@@ -5184,7 +5206,7 @@ fn requeue_pi_wait_state(
     };
     drop(retired);
     match source_state {
-        Source::StillWaiting => return None,
+        Source::RestartSignal => return Some(Err(FutexError::RestartNoIntr)),
         Source::Left => return Some(Err(early_requeue_pi_error(outcome))),
         Source::Moved => {}
     }
@@ -9134,15 +9156,19 @@ mod tests {
         let record = FutexWaiterRecord::requeue_pi(key2, pid as u32);
         queue_records(&mut source.lock(), &[record]);
 
-        // Review D2-2, before the requeue: a handler signal keeps the waiter
-        // waiting on the source (Linux restarts the call and waits again),
-        // up to the give-up bound; a wake for no reason is EAGAIN and a
-        // timeout ETIMEDOUT, and either takes the record off.
-        assert_eq!(wait_state(WaitOutcome::Woken, true, false), None);
-        assert!(on_source());
+        // Before the requeue: a handler signal cleanly unqueues the waiter from
+        // the source and returns RestartNoIntr so the kernel delivers the signal
+        // handler and unconditionally restarts FUTEX_WAIT_REQUEUE_PI (ERESTARTNOINTR);
+        // a wake for no reason is EAGAIN and a timeout ETIMEDOUT.
+        assert_eq!(
+            wait_state(WaitOutcome::Woken, true, false),
+            Some(Err(FutexError::RestartNoIntr))
+        );
+        assert!(!on_source());
+        queue_records(&mut source.lock(), &[record]);
         assert_eq!(
             wait_state(WaitOutcome::Woken, true, true),
-            Some(Err(FutexError::WouldBlock))
+            Some(Err(FutexError::RestartNoIntr))
         );
         assert!(!on_source());
         queue_records(&mut source.lock(), &[record]);

@@ -1779,7 +1779,7 @@ impl FifoEnd {
             if g.readers == 0 {
                 drop(g);
                 if let Some(pid) = kernel_core::current_pid() {
-                    let _ = kernel_core::signal::send_signal_kernel(
+                    let _ = kernel_core::signal::send_signal_kernel_thread(
                         pid,
                         kernel_core::signal::Signal::SIGPIPE,
                     );
@@ -2260,8 +2260,8 @@ impl RamFsInode {
         }
     }
 
-    /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate.
-    fn zero_page_cache_range(&self, start: usize, end: usize) {
+    /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate or punch-hole.
+    fn zero_page_cache_range(&self, start: usize, end: usize, clear_discarded_tail: bool) {
         if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || start >= end {
             return;
         }
@@ -2272,12 +2272,12 @@ impl RamFsInode {
         while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, next, last) {
             let page_index = page.index;
             next = page_index + 1;
+            let page_start = page_index * mm::PAGE_SIZE as u64;
+            let from = (start_u64.max(page_start) - page_start) as usize;
+            let to = (end_u64.min(page_start + mm::PAGE_SIZE as u64) - page_start) as usize;
             if page.is_uptodate() {
                 #[cfg(not(any(test, feature = "host_harness")))]
                 {
-                    let page_start = page_index * mm::PAGE_SIZE as u64;
-                    let from = (start_u64.max(page_start) - page_start) as usize;
-                    let to = (end_u64.min(page_start + mm::PAGE_SIZE as u64) - page_start) as usize;
                     let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
                         as *mut u8;
                     unsafe {
@@ -2285,7 +2285,12 @@ impl RamFsInode {
                     }
                 }
             }
-            mm::PAGE_CACHE.clear_dirty(&page);
+            // Clear dirty when the entire page was zeroed or when a shrink
+            // discards the page from offset 0 (no retained prefix below EOF);
+            // preserve dirty bytes in `[0..from)` for partial-page shrinks.
+            if from == 0 && (to == mm::PAGE_SIZE || clear_discarded_tail) {
+                mm::PAGE_CACHE.clear_dirty(&page);
+            }
             page.put();
         }
     }
@@ -4373,7 +4378,7 @@ impl Inode for RamFsInode {
                         .fetch_sub(dropped_swapped, Ordering::AcqRel);
                 }
                 if new_len < old_len {
-                    self.zero_page_cache_range(new_len, old_len);
+                    self.zero_page_cache_range(new_len, old_len, true);
                 }
 
                 // Update metadata
@@ -4467,7 +4472,7 @@ impl Inode for RamFsInode {
                         state.claim_for_write()?;
                         self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
                         state.fill_zero(start, end);
-                        self.zero_page_cache_range(start, end);
+                        self.zero_page_cache_range(start, end, false);
                         mutated = true;
                     }
                 }
@@ -4574,10 +4579,15 @@ impl Inode for RamFsInode {
                         core::ptr::copy_nonoverlapping(page_buf.as_ptr(), virt, copy_len);
                     }
                 }
+                // Publish Uptodate while `state_lock.read()` is still held so any
+                // concurrent `write_at`/`append_write` acquiring `state_lock.write()`
+                // afterwards sees `is_uptodate() == true` and updates this frame in place.
+                page_entry.set_state(mm::page_cache::PageState::Uptodate);
             }
             #[cfg(any(test, feature = "host_harness"))]
             {
-                let _ = (page_entry, state_lock);
+                let _state = state_lock.read();
+                page_entry.set_state(mm::page_cache::PageState::Uptodate);
             }
             Ok(())
         };
@@ -4641,15 +4651,6 @@ impl Inode for RamFsInode {
             NodeKind::File { state } => state,
             _ => return Ok(()),
         };
-        let mut tmp = [0u8; mm::PAGE_SIZE];
-        #[cfg(not(any(test, feature = "host_harness")))]
-        {
-            let virt =
-                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
-            }
-        }
         let page_start = usize::try_from(page_index.saturating_mul(mm::PAGE_SIZE as u64))
             .map_err(|_| FsError::Invalid)?;
         let mut state = loop {
@@ -4667,6 +4668,19 @@ impl Inode for RamFsInode {
             }
             break guard;
         };
+        // Sample dirty generation and snapshot the live frame while holding
+        // `state_lock.write()` so concurrent unmaps serialize their `FileState`
+        // updates and any later dirty mark survives via `clear_dirty_if_gen`.
+        let snap_gen = page.dirty_generation();
+        let mut tmp = [0u8; mm::PAGE_SIZE];
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+        }
         if page_start < state.len() {
             let valid_len = (state.len() - page_start).min(mm::PAGE_SIZE);
             if valid_len > 0 {
@@ -4679,7 +4693,9 @@ impl Inode for RamFsInode {
                 meta.ctime = now;
             }
         }
-        mm::PAGE_CACHE.clear_dirty(page);
+        if let Some(gen) = snap_gen {
+            let _ = mm::PAGE_CACHE.clear_dirty_if_gen(page, gen);
+        }
         Ok(())
     }
 

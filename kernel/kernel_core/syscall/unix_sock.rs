@@ -406,7 +406,7 @@ fn resolve_unix_target(
 fn maybe_deliver_sigpipe(flags: u32) {
     if (flags & MSG_NOSIGNAL) == 0 {
         if let Some(pid) = current_pid() {
-            let _ = crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+            let _ = crate::signal::send_signal_kernel_thread(pid, crate::signal::Signal::SIGPIPE);
         }
     }
 }

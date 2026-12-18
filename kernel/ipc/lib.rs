@@ -1197,6 +1197,8 @@ fn futex_error_to_syscall(error: FutexError) -> SyscallError {
         FutexError::OwnerDied => SyscallError::EOWNERDEAD,
         // Pending kill interrupted the futex wait -> EINTR.
         FutexError::Interrupted => SyscallError::EINTR,
+        // Handler signal interrupted a PI wait -> kernel-internal ERESTARTNOINTR.
+        FutexError::RestartNoIntr => SyscallError::ERESTARTNOINTR,
         // per-space futex-bucket budget exhausted -> ENOMEM.
         FutexError::TooManyBuckets => SyscallError::ENOMEM,
         // PI parity: FUTEX_UNLOCK_PI by a task the word does not name.

@@ -489,8 +489,11 @@ mod tests {
             if let Ok(restored) = parsed {
                 assert_eq!(restored.rip, rip);
                 assert_eq!(restored.rsp, rsp);
-                // Privileged flags + TF/DF forbidden; IF mandatory.
-                assert_eq!(restored.rflags & 0x1f7500, 0);
+                // Privileged flags (`RFLAGS_USER_CLEAR` = 0x1f7000) forbidden;
+                // IF mandatory; user-controlled TF (0x100) and DF (0x400) preserved
+                // across `rt_sigreturn` (handler entry separately clears TF/DF).
+                assert_eq!(restored.rflags & 0x1f7000, 0);
+                assert_eq!(restored.rflags & 0x500, seed & 0x500);
                 assert_eq!(restored.rflags & 0x200, 0x200);
                 assert_eq!(restored.rax, 0xa5a5a5a5a5a5a5a5);
             }

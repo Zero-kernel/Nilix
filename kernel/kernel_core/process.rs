@@ -7245,6 +7245,16 @@ impl ThreadGroup {
         self.group_term_sig.store(sig, Ordering::Release);
     }
 
+    /// Record a fatal terminating signal on the thread group if none has been
+    /// recorded yet, so the leader zombie exposes `WIFSIGNALED` / `CLD_KILLED`
+    /// even when a non-leader died from a non-coredumping signal (e.g. `SIGPIPE`).
+    #[inline]
+    pub fn record_term_sig_if_unset(&self, sig: u32) {
+        let _ = self
+            .group_term_sig
+            .compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Read `(group_term_sig, group_core_dumped)` recorded for this thread group.
     #[inline]
     pub fn coredump_outcome(&self) -> (u32, bool) {
@@ -8016,6 +8026,10 @@ pub struct Process {
     /// fork/CLONE_VM (stays `None` via `Process::new`), cleared on exec — exactly like
     /// `signal_frames`.
     pub poll_restore_blocked: Option<u64>,
+
+    /// Bitmask of signals actively awaited by `rt_sigtimedwait(2)` (`0` when not waiting).
+    /// Born clean; never inherited on fork/clone and cleared on exec/return.
+    pub sigwait_mask: u64,
 
     /// per-task alternate signal stack (`sigaltstack(2)`). Inherited on
     /// `fork`, disabled on `clone(CLONE_VM)` (without `CLONE_VFORK`) and `execve`.
@@ -9316,6 +9330,7 @@ impl Process {
                 saved_frame_owner: _,
                 signal_frames: _,
                 poll_restore_blocked: _,
+                sigwait_mask: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
                 tracer_pid: _,
@@ -9509,6 +9524,7 @@ impl Process {
         addr_of_mut!((*dst).signal_frames).write(crate::signal_frame::SignalFrameTracker::new());
         // poll/select: no pending ppoll/pselect6 sigmask restore at birth.
         addr_of_mut!((*dst).poll_restore_blocked).write(None);
+        addr_of_mut!((*dst).sigwait_mask).write(0);
         // Alternate signal stack disabled and RT queue empty at birth.
         addr_of_mut!((*dst).sigaltstack).write(crate::signal::SigAltStack::disabled());
         addr_of_mut!((*dst).rt_sigqueue).write(crate::signal::RtSigQueue::new());
@@ -10371,7 +10387,9 @@ impl Process {
         if self.pending_kill.load(Ordering::Acquire)
             || self.ptrace_request_stop_sig != 0
             || self.exec_handoff.is_some()
-            || ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0
+            || ((self.wait_pending_bits() | self.ptrace_pending_bits())
+                & (!self.blocked | self.sigwait_mask))
+                != 0
         {
             return None;
         }
@@ -11302,9 +11320,9 @@ impl Process {
     /// and must hand off via `retarget_shared_signals_mask` after releasing the
     /// PCB lock.
     pub(crate) fn recalc_shared_signals_mask(&mut self, mark: bool) -> u64 {
-        let returned = self.return_claimed_signals(self.blocked);
+        let returned = self.return_claimed_signals(self.blocked & !self.sigwait_mask);
         let shared = self.thread_group.shared_pending();
-        let takeable = shared & !self.blocked;
+        let takeable = shared & (!self.blocked | self.sigwait_mask);
         let given_up = self.shared_chosen & shared & !takeable;
         self.shared_chosen = if mark {
             takeable
@@ -12904,6 +12922,7 @@ fn try_pop_recycled_pcb_for_fork(
                 saved_frame_owner: _,
                 signal_frames: _,
                 poll_restore_blocked: _,
+                sigwait_mask: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
                 tracer_pid: _,
@@ -13094,6 +13113,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.saved_frame_owner = 0;
         proc.signal_frames.clear();
         proc.poll_restore_blocked = None;
+        proc.sigwait_mask = 0;
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         // rt_sigqueue already reset on park
         proc.tracer_pid = None;
@@ -19244,7 +19264,10 @@ pub fn resume_job_control_locked(
         proc.ptrace_stop_event_code = ev;
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
-        || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
+        || (proc.state == ProcessState::Blocked
+            && (crate::signal::should_abort_pending_block(proc)
+                || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
+                    != 0));
     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
@@ -19282,7 +19305,10 @@ pub(crate) fn resume_ptrace_stop_locked(
         return false;
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
-        || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
+        || (proc.state == ProcessState::Blocked
+            && (crate::signal::should_abort_pending_block(proc)
+                || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
+                    != 0));
     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
@@ -22691,6 +22717,92 @@ mod thread_group_tests {
     }
 
     #[test]
+    fn retarget_shared_signals_wakes_sigwait_member_with_signal_blocked() {
+        mm::publish_heap_budgets();
+        let leader = pcb(1, 1);
+        let waiter = pcb(2, 0);
+        let group = Arc::clone(&leader.lock().thread_group);
+        let usr1 = crate::signal::Signal::SIGUSR1;
+
+        group.join_locked();
+        let (leader_pid, waiter_pid) = {
+            let mut table = PROCESS_TABLE.lock();
+            let l_idx = table.len();
+            table.try_push(Some(Arc::clone(&leader))).unwrap();
+            let w_idx = table.len();
+            table.try_push(Some(Arc::clone(&waiter))).unwrap();
+            {
+                let mut l = leader.lock();
+                l.pid = l_idx;
+                l.tgid = l_idx;
+                l.group_live = true;
+                l.blocked = usr1.bit();
+            }
+            {
+                let mut w = waiter.lock();
+                w.pid = w_idx;
+                w.tgid = l_idx;
+                w.thread_group = Arc::clone(&group);
+                w.group_live = true;
+                w.blocked = usr1.bit();
+                w.sigwait_mask = usr1.bit();
+                w.state = ProcessState::Blocked;
+            }
+            (l_idx, w_idx)
+        };
+        struct SlotCleanup(usize, usize);
+        impl Drop for SlotCleanup {
+            fn drop(&mut self) {
+                let mut table = PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+                if let Some(s) = table.get_mut(self.1) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = SlotCleanup(leader_pid, waiter_pid);
+
+        group.queue_shared(usr1.bit());
+        let kicked = retarget_shared_signals_mask(leader_pid, &group, usr1.bit());
+        assert!(
+            kicked,
+            "retarget_shared_signals_mask must wake sibling awaiting blocked signal in sigwait_mask"
+        );
+        let w = waiter.lock();
+        assert_eq!(w.shared_chosen & usr1.bit(), usr1.bit());
+        assert_eq!(w.state, ProcessState::Ready);
+    }
+
+    #[test]
+    fn resume_job_control_wakes_blocked_sigwait_waiter() {
+        mm::publish_heap_budgets();
+        let waiter = pcb(52130, 1);
+        let usr1 = crate::signal::Signal::SIGUSR1;
+        let gen = {
+            let mut p = waiter.lock();
+            p.blocked = usr1.bit();
+            p.sigwait_mask = usr1.bit();
+            p.state = ProcessState::Blocked;
+            p.stopped = true;
+            p.pending_signals.set(usr1);
+            p.generation
+        };
+        let woke = {
+            let mut p = waiter.lock();
+            resume_job_control_locked(&mut p, 52130, gen)
+        };
+        assert!(
+            woke,
+            "SIGCONT resume must wake a stopped thread awaiting a pending blocked signal in sigwait_mask"
+        );
+        let p = waiter.lock();
+        assert_eq!(p.state, ProcessState::Ready);
+        assert!(!p.stopped);
+    }
+
+    #[test]
     fn seccomp_fast_path_flag_syncs_and_enforces_strict_filter() {
         mm::publish_heap_budgets();
         let proc_arc = pcb(52101, 1);
@@ -25187,11 +25299,19 @@ fn claim_group_exit_report_locked(
     group: &Arc<ThreadGroup>,
 ) -> Option<ProcessId> {
     let leader = table.get(leader_pid)?.as_ref()?;
-    let leader = leader.lock();
-    let reportable = Arc::ptr_eq(&leader.thread_group, group)
-        && leader.state == ProcessState::Zombie
-        && !leader.ptrace_exit_pending_reap
-        && leader.teardown_done.load(Ordering::Acquire);
+    let mut leader = leader.lock();
+    if !Arc::ptr_eq(&leader.thread_group, group) || leader.state != ProcessState::Zombie {
+        return None;
+    }
+    if leader.term_sig == 0 {
+        let (grp_sig, grp_dumped) = group.coredump_outcome();
+        if grp_sig != 0 {
+            leader.term_sig = grp_sig as u8;
+            leader.core_dumped = grp_dumped;
+        }
+    }
+    let reportable =
+        !leader.ptrace_exit_pending_reap && leader.teardown_done.load(Ordering::Acquire);
     (reportable && group.claim_parent_notification()).then_some(leader.ppid)
 }
 
@@ -26299,8 +26419,9 @@ fn select_process_directed_target_locked(
             continue;
         }
         // Linux `wants_signal()`: any live thread that leaves the signal
-        // unblocked can deliver it (even while inside another signal handler).
-        let unblocked = proc.blocked & bit == 0;
+        // unblocked — or is actively awaiting it in `rt_sigtimedwait` — can
+        // take delivery (even while inside another signal handler).
+        let unblocked = (proc.blocked & bit == 0) || (proc.sigwait_mask & bit != 0);
         drop(proc);
         if member == pid {
             if unblocked {
@@ -26408,15 +26529,27 @@ pub(crate) fn retarget_shared_signals_mask(
             {
                 continue;
             }
-            let accepted = remaining & !proc.blocked;
+            let accepted = remaining & (!proc.blocked | proc.sigwait_mask);
             if accepted == 0 {
                 continue;
             }
             proc.shared_chosen |= accepted;
             remaining &= !accepted;
             retargeted_any = true;
-            if proc.state == ProcessState::Blocked && !proc.stopped {
-                proc.enter_ready_at(now_tick);
+            let is_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+            if (proc.state == ProcessState::Blocked || is_sleeping)
+                && !proc.stopped
+                && !proc.ptrace_stopped
+            {
+                if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
+                    proc.sleep_until_tick.store(0, Ordering::Release);
+                }
+                if proc.state == ProcessState::Blocked {
+                    proc.enter_ready_at(now_tick);
+                } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(member) {
+                    crate::wait_kick::note_ready_on(queue_cpu);
+                }
                 kick = true;
             }
         }

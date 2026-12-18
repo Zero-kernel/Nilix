@@ -5041,6 +5041,11 @@ pub(super) fn sys_sendto_resolved(
             }
         }
     }
+    if matches!(send_res, Err(SyscallError::EPIPE)) && (flag_bits & MSG_NOSIGNAL) == 0 {
+        if let Some(pid) = current_pid() {
+            let _ = crate::signal::send_signal_kernel_thread(pid, crate::signal::Signal::SIGPIPE);
+        }
+    }
     send_res
 }
 
@@ -6390,6 +6395,11 @@ fn sys_sendmsg_inner(
             if sent > 0 {
                 let _ = socket.record_zerocopy_send(true);
             }
+        }
+    }
+    if matches!(send_res, Err(SyscallError::EPIPE)) && (flag_bits & MSG_NOSIGNAL) == 0 {
+        if let Some(pid) = current_pid() {
+            let _ = crate::signal::send_signal_kernel_thread(pid, crate::signal::Signal::SIGPIPE);
         }
     }
     send_res.map(|sent| (sent, is_tcp && sent < requested_len))
@@ -9835,8 +9845,10 @@ impl ResolvedSocketFd {
                 );
                 if matches!(res, Err(SyscallError::EPIPE)) {
                     if let Some(pid) = current_pid() {
-                        let _ =
-                            crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+                        let _ = crate::signal::send_signal_kernel_thread(
+                            pid,
+                            crate::signal::Signal::SIGPIPE,
+                        );
                     }
                 }
                 res
@@ -9879,7 +9891,7 @@ impl ResolvedSocketFd {
                         Err(e) => {
                             if matches!(e, SyscallError::EPIPE) {
                                 if let Some(pid) = current_pid() {
-                                    let _ = crate::signal::send_signal_kernel(
+                                    let _ = crate::signal::send_signal_kernel_thread(
                                         pid,
                                         crate::signal::Signal::SIGPIPE,
                                     );
@@ -9903,8 +9915,10 @@ impl ResolvedSocketFd {
                 );
                 if matches!(res, Err(SyscallError::EPIPE)) {
                     if let Some(pid) = current_pid() {
-                        let _ =
-                            crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGPIPE);
+                        let _ = crate::signal::send_signal_kernel_thread(
+                            pid,
+                            crate::signal::Signal::SIGPIPE,
+                        );
                     }
                 }
                 res
