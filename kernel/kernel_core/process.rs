@@ -26347,24 +26347,29 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
     kick
 }
 
-/// G7 (review D3, Linux `retarget_shared_pending`): choose another live
-/// member of `pid`'s group that does not block one of the group's pending
-/// signals, mark it as the chosen member and wake it if it waits. Called when
-/// the chosen task exits or blocks the signals it was chosen for.
+/// G7 (review D3, Linux `retarget_shared_pending`): choose live members of
+/// `pid`'s group that do not block the group's pending signals, mark each
+/// accepted signal bit on a recipient and wake blocked recipients. Continues
+/// scanning until every pending signal bit has a recipient or the table is
+/// exhausted so multiple siblings waiting on disjoint signals all wake up.
 pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) -> bool {
     // A lone task has no one to hand to; skip the table scan.
     if group.exiting.load(Ordering::Acquire) || group.members() <= 1 {
         return false;
     }
-    let pending = group.shared_pending();
-    if pending == 0 {
+    let mut remaining = group.shared_pending();
+    if remaining == 0 {
         return false;
     }
     let mut kick = false;
+    let mut retargeted_any = false;
     {
         let table = PROCESS_TABLE.read();
         let now_tick = crate::get_ticks();
         for (member, slot) in table.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
             if member == pid {
                 continue;
             }
@@ -26379,17 +26384,24 @@ pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) 
                     proc.state,
                     ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
                 )
-                || pending & !proc.blocked == 0
             {
                 continue;
             }
-            proc.shared_chosen |= pending & !proc.blocked;
+            let accepted = remaining & !proc.blocked;
+            if accepted == 0 {
+                continue;
+            }
+            proc.shared_chosen |= accepted;
+            remaining &= !accepted;
+            retargeted_any = true;
             if proc.state == ProcessState::Blocked && !proc.stopped {
                 proc.enter_ready_at(now_tick);
                 kick = true;
             }
-            break;
         }
+    }
+    if retargeted_any {
+        bump_syscall_slow_event_seq();
     }
     if kick {
         let _ = crate::signal::kernel_kick_published();
