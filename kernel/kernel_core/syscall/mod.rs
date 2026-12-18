@@ -8111,12 +8111,18 @@ fn finish_syscall_tail_raw(
                             let handoff_proc = handoff_arc.lock();
                             maybe_deliver_pending_signal(pid, &handoff_arc, handoff_proc)
                         };
-                        installed_handler_frame =
-                            finish_signal_tail_step(pid, &mut ret_val, None, handoff_arc, step);
+                        let mut no_restart = None;
+                        installed_handler_frame = finish_signal_tail_step(
+                            pid,
+                            &mut ret_val,
+                            &mut no_restart,
+                            handoff_arc,
+                            step,
+                        );
                     }
                 }
                 other => {
-                    let effective_restart = restart_nr.filter(|&(_, uncond)| {
+                    let mut effective_restart = restart_nr.filter(|&(_, uncond)| {
                         if uncond {
                             ret_val == SyscallError::ERESTARTNOINTR.as_i64()
                         } else {
@@ -8126,10 +8132,13 @@ fn finish_syscall_tail_raw(
                     installed_handler_frame = finish_signal_tail_step(
                         pid,
                         &mut ret_val,
-                        effective_restart,
+                        &mut effective_restart,
                         proc_arc,
                         other,
                     );
+                    if effective_restart.is_none() {
+                        restart_nr = None;
+                    }
                 }
             }
         }
@@ -8137,11 +8146,15 @@ fn finish_syscall_tail_raw(
         // signal handler frame was installed (e.g. signal consumed by a sibling
         // or disposition changed to SIG_IGN before syscall return): rewind RIP
         // by 2 bytes and reload the syscall number so userspace retries cleanly.
+        // If a tracer canceled restart by editing RIP without replacing RAX,
+        // convert the internal `-513` to `-EINTR` without rewinding the new RIP.
         let mut committed_unconditional_restart = false;
         if !installed_handler_frame && ret_val == SyscallError::ERESTARTNOINTR.as_i64() {
             if let Some((nr, true)) = restart_nr {
                 commit_unconditional_syscall_restart(pid, nr, &mut ret_val);
                 committed_unconditional_restart = true;
+            } else {
+                ret_val = SyscallError::EINTR.as_i64();
             }
         }
         // If `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`

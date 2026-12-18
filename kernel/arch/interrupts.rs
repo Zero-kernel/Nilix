@@ -1825,6 +1825,9 @@ extern "C" fn divide_error_handler(
             x86_64::instructions::interrupts::disable();
             match outcome {
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    unsafe {
+                        reset_user_fpu_for_sig_handler(pid);
+                    }
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                     return;
                 }
@@ -2432,6 +2435,9 @@ extern "C" fn invalid_opcode_handler(
             x86_64::instructions::interrupts::disable();
             match outcome {
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    unsafe {
+                        reset_user_fpu_for_sig_handler(pid);
+                    }
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                     return;
                 }
@@ -2750,6 +2756,9 @@ extern "C" fn general_protection_fault_handler(
             x86_64::instructions::interrupts::disable();
             match outcome {
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    unsafe {
+                        reset_user_fpu_for_sig_handler(pid);
+                    }
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                     return;
                 }
@@ -3470,6 +3479,9 @@ extern "C" fn page_fault_handler(
             x86_64::instructions::interrupts::disable();
             match outcome {
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    unsafe {
+                        reset_user_fpu_for_sig_handler(pid);
+                    }
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                     return;
                 }
@@ -3572,12 +3584,56 @@ fn decode_fp_si_code(status_bits: u32, mask_bits: u32) -> i32 {
         FPE_FLTDIV
     } else if active & (1 << 3) != 0 {
         FPE_FLTOVF
-    } else if active & (1 << 4) != 0 {
+    } else if active & 0x12 != 0 {
+        // Underflow (bit 4) or denormal operand (bit 1), matching Linux x86
+        // `fpu__exception_code()`.
         FPE_FLTUND
     } else if active & (1 << 5) != 0 {
         FPE_FLTRES
     } else {
         SI_KERNEL
+    }
+}
+
+/// Reset the live floating-point environment to architectural defaults before
+/// entering a Ring-3 `SIGFPE` handler after saving the faulting FPU image into
+/// the signal frame (matching Linux `fpu__clear_user_states()` on signal entry).
+///
+/// Must be called with interrupts disabled (`IF == 0`) immediately before
+/// `apply_paranoid_sig_redirect` + `IRETQ`. Updates `proc.context.fx` and,
+/// when this CPU's hardware FPU currently belongs to `pid`, loads the clean
+/// default image directly so x87/SSE instructions in the handler do not
+/// immediately re-fault on sticky exception bits.
+unsafe fn reset_user_fpu_for_sig_handler(pid: usize) {
+    let mut clean = AlignedFpuBuf::zeroed();
+    clean
+        .0
+        .copy_from_slice(&kernel_core::syscall::default_fxsave_area());
+    loop {
+        if current_cpu().get_fpu_owner() == pid {
+            let cr0 = Cr0::read();
+            if cr0.contains(Cr0Flags::TASK_SWITCHED) {
+                Cr0::write(cr0 & !Cr0Flags::TASK_SWITCHED);
+            }
+            kernel_core::fpu::restore_fpu_state(clean.0.as_ptr());
+            return;
+        }
+        match kernel_core::process::try_get_process(pid) {
+            Some(Some(arc)) => {
+                if let Some(mut pcb) = arc.try_lock() {
+                    pcb.context.fx.data.copy_from_slice(&clean.0);
+                    pcb.fpu_used = true;
+                    return;
+                }
+            }
+            Some(None) => return,
+            None => {}
+        }
+        // Contended on `PROCESS_TABLE` or PCB lock while `IF == 0`:
+        // briefly re-enable interrupts so SMP TLB shootdown IPIs drain.
+        x86_64::instructions::interrupts::enable();
+        core::hint::spin_loop();
+        x86_64::instructions::interrupts::disable();
     }
 }
 
@@ -3633,6 +3689,9 @@ extern "C" fn x87_floating_point_handler(
             x86_64::instructions::interrupts::disable();
             match outcome {
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    unsafe {
+                        reset_user_fpu_for_sig_handler(pid);
+                    }
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                     return;
                 }
@@ -3705,6 +3764,9 @@ extern "C" fn alignment_check_handler(
             x86_64::instructions::interrupts::disable();
             match outcome {
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    unsafe {
+                        reset_user_fpu_for_sig_handler(pid);
+                    }
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                     return;
                 }
@@ -3791,6 +3853,9 @@ extern "C" fn simd_floating_point_handler(
             x86_64::instructions::interrupts::disable();
             match outcome {
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    unsafe {
+                        reset_user_fpu_for_sig_handler(pid);
+                    }
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                     return;
                 }

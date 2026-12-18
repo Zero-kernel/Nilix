@@ -2163,11 +2163,28 @@ pub fn send_signal_kernel_thread_with_info_for_identity(
 /// Kernel-authoritative thread-directed signal (e.g. synchronous `SIGPIPE` on
 /// broken pipe/FIFO/socket writes). Queues strictly on the faulting thread
 /// (`SignalScope::Thread`) so per-thread masks prevent killing sibling threads.
+///
+/// Fatal self-termination is deferred to the syscall return safe point
+/// (`defer_self_terminate = true`) so write/send callers unwind and drop
+/// scratch buffers and file/pipe `Arc` references cleanly before exiting.
 pub fn send_signal_kernel_thread(
     tid: ProcessId,
     signal: Signal,
 ) -> Result<SignalAction, SignalError> {
-    send_signal_inner(tid, signal, false, SignalScope::Thread, None, false, None)
+    let process_arc = process::get_process(tid).ok_or(SignalError::NoSuchProcess)?;
+    send_signal_inner_with_arc(
+        tid,
+        process_arc,
+        signal,
+        false,
+        false,
+        SignalScope::Thread,
+        None,
+        false,
+        None,
+        None,
+        true,
+    )
 }
 
 /// Kernel-authoritative thread-directed signal with explicit `SigInfo`
@@ -2394,6 +2411,7 @@ pub(crate) fn send_signal_self_fast(
         fail_on_queue_full,
         expected_group,
         None,
+        false,
     )
 }
 
@@ -2446,6 +2464,7 @@ fn send_signal_inner_pinned(
         fail_on_queue_full,
         expected_group,
         target_pin,
+        false,
     )
 }
 
@@ -2469,6 +2488,7 @@ pub(crate) fn send_signal_with_info_for_test_arc(
         false,
         None,
         None,
+        false,
     );
 }
 
@@ -2484,6 +2504,7 @@ fn send_signal_inner_with_arc(
     fail_on_queue_full: bool,
     expected_group: Option<&Arc<process::ThreadGroup>>,
     target_pin: Option<SignalTargetPin>,
+    defer_self_terminate: bool,
 ) -> Result<SignalAction, SignalError> {
     // 注意：我们需要调用调度器的 resume_stopped，它在 sched crate 中
     // 由于循环依赖的限制，我们通过回调机制实现
@@ -2894,8 +2915,12 @@ fn send_signal_inner_with_arc(
                     // A fatal default action is process-wide;
                     // this task's teardown ends the rest of its group.
                     proc.group_fatal = true;
-                    if proc.tracer_pid.is_some() && proc.term_sig == 0 {
-                        proc.term_sig = signal.as_u8();
+                    if proc.tracer_pid.is_some() || signal == Signal::SIGPIPE {
+                        if proc.term_sig == 0 {
+                            proc.term_sig = signal.as_u8();
+                        }
+                        proc.thread_group
+                            .record_term_sig_if_unset(signal.as_u8() as u32);
                     }
                 }
                 SignalAction::Stop => {
@@ -2982,13 +3007,20 @@ fn send_signal_inner_with_arc(
     //   the target self-terminates at its next syscall return safe point.
     if let Some(code) = terminate_code {
         if process::current_pid() == Some(pid) {
-            // Self: terminate directly (safe — we are on the target's CPU).
-            // Drop the Arc before entering the no-return path to avoid a
-            // permanent refcount leak (Codex review feedback).
-            drop(process_arc);
-            // Use centralized terminate_self_and_halt() which
-            // disables interrupts and switches to boot CR3 before halting.
-            process::terminate_group_self_and_halt(pid, code);
+            if !defer_self_terminate {
+                // Self: terminate directly (safe — we are on the target's CPU).
+                // Drop the Arc before entering the no-return path to avoid a
+                // permanent refcount leak (Codex review feedback).
+                drop(process_arc);
+                // Use centralized terminate_self_and_halt() which
+                // disables interrupts and switches to boot CR3 before halting.
+                process::terminate_group_self_and_halt(pid, code);
+            }
+            // Deferred self-termination (e.g. synchronous SIGPIPE from write/send):
+            // `request_process_exit_locked` already published `pending_kill`,
+            // `pending_exit_code`, `group_fatal`, `term_sig`, and bumped
+            // `SYSCALL_SLOW_EVENT_SEQ`. Unwind normally so callers drop scratch
+            // buffers and `Arc` references before syscall-return termination.
         } else {
             // The exact authorized PCB was already posted under its guard.
             let _ = process::finish_process_exit_request(fatal_post);
@@ -3321,6 +3353,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
             expected_generation: None,
             expected_mm_exec_gen: Some(mm_exec_gen),
         }),
+        false,
     );
     assert_eq!(wrong_group, Err(SignalError::NoSuchProcess));
 
@@ -3340,6 +3373,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
             expected_generation: Some(task_gen.wrapping_add(1)),
             expected_mm_exec_gen: Some(mm_exec_gen),
         }),
+        false,
     );
     assert_eq!(wrong_gen, Err(SignalError::NoSuchProcess));
 
@@ -3359,6 +3393,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
             expected_generation: None,
             expected_mm_exec_gen: Some(mm_exec_gen),
         }),
+        false,
     );
     assert!(ok_before_exec.is_ok());
 
@@ -3385,6 +3420,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
             expected_generation: None,
             expected_mm_exec_gen: Some(mm_exec_gen),
         }),
+        false,
     );
     assert_eq!(stale_after_exec, Err(SignalError::NoSuchProcess));
 
@@ -3403,8 +3439,49 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
             expected_generation: None,
             expected_mm_exec_gen: None,
         }),
+        false,
     );
     assert!(itimer_after_exec.is_ok());
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn sigpipe_deferred_thread_signal_records_term_sig_and_group_term_sig() {
+    mm::publish_heap_budgets();
+    let proc_arc = process::Process::try_new_pcb(
+        88_110,
+        1,
+        process::ProcessNameSnapshot::from_parts("sigpipe-t", ""),
+        120,
+    )
+    .expect("create pcb");
+    proc_arc.lock().state = ProcessState::Ready;
+    let res = send_signal_inner_with_arc(
+        88_110,
+        Arc::clone(&proc_arc),
+        Signal::SIGPIPE,
+        false,
+        false,
+        SignalScope::Thread,
+        None,
+        false,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(res, Ok(SignalAction::Terminate));
+    let p = proc_arc.lock();
+    assert!(p.pending_kill.load(Ordering::Acquire));
+    assert_eq!(
+        p.pending_exit_code.load(Ordering::Acquire),
+        128 + Signal::SIGPIPE.as_i32()
+    );
+    assert!(p.group_fatal);
+    assert_eq!(p.term_sig, Signal::SIGPIPE.as_u8());
+    assert_eq!(
+        p.thread_group.coredump_outcome().0,
+        Signal::SIGPIPE.as_u8() as u32
+    );
 }
 
 #[cfg(test)]

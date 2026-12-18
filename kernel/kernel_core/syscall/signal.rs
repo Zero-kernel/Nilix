@@ -3357,7 +3357,7 @@ pub(super) fn commit_unconditional_syscall_restart(
 pub(super) fn finish_signal_tail_step(
     pid: ProcessId,
     result: &mut i64,
-    mut restart_nr: Option<(u64, bool)>,
+    restart_nr: &mut Option<(u64, bool)>,
     proc_arc: crate::process::ProcessArc,
     step: SignalTailStep,
 ) -> bool {
@@ -3431,7 +3431,7 @@ pub(super) fn finish_signal_tail_step(
                     || pre_rip.is_some_and(|r| post_rip != r)
                     || post_rax != expected_rax
                 {
-                    restart_nr = None;
+                    *restart_nr = None;
                 }
                 if post_rax != pre_rax || pre_rip.is_some_and(|r| post_rip != r) {
                     if let Some(re_arc) = get_process(pid) {
@@ -3874,7 +3874,8 @@ pub(super) fn deliver_seccomp_trap_signal(
     // Linux `syscall_rollback()`: expose `orig_ax` (`syscall_num`) in `REG_RAX`
     // inside the `SIGSYS` handler's `ucontext_t`.
     let mut result = syscall_num as i64;
-    let installed = finish_signal_tail_step(pid, &mut result, None, proc_arc, step);
+    let mut no_restart = None;
+    let installed = finish_signal_tail_step(pid, &mut result, &mut no_restart, proc_arc, step);
     if !installed && !is_traced {
         let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
         crate::process::terminate_group_self_and_halt(pid, 128 + 31);

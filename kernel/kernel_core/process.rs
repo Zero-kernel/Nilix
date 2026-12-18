@@ -7245,6 +7245,16 @@ impl ThreadGroup {
         self.group_term_sig.store(sig, Ordering::Release);
     }
 
+    /// Record a fatal terminating signal on the thread group if none has been
+    /// recorded yet, so the leader zombie exposes `WIFSIGNALED` / `CLD_KILLED`
+    /// even when a non-leader died from a non-coredumping signal (e.g. `SIGPIPE`).
+    #[inline]
+    pub fn record_term_sig_if_unset(&self, sig: u32) {
+        let _ = self
+            .group_term_sig
+            .compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Read `(group_term_sig, group_core_dumped)` recorded for this thread group.
     #[inline]
     pub fn coredump_outcome(&self) -> (u32, bool) {
@@ -19254,7 +19264,10 @@ pub fn resume_job_control_locked(
         proc.ptrace_stop_event_code = ev;
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
-        || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
+        || (proc.state == ProcessState::Blocked
+            && (crate::signal::should_abort_pending_block(proc)
+                || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
+                    != 0));
     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
@@ -19292,7 +19305,10 @@ pub(crate) fn resume_ptrace_stop_locked(
         return false;
     }
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
-        || (proc.state == ProcessState::Blocked && crate::signal::should_abort_pending_block(proc));
+        || (proc.state == ProcessState::Blocked
+            && (crate::signal::should_abort_pending_block(proc)
+                || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
+                    != 0));
     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
@@ -22757,6 +22773,33 @@ mod thread_group_tests {
         let w = waiter.lock();
         assert_eq!(w.shared_chosen & usr1.bit(), usr1.bit());
         assert_eq!(w.state, ProcessState::Ready);
+    }
+
+    #[test]
+    fn resume_job_control_wakes_blocked_sigwait_waiter() {
+        mm::publish_heap_budgets();
+        let waiter = pcb(52130, 1);
+        let usr1 = crate::signal::Signal::SIGUSR1;
+        let gen = {
+            let mut p = waiter.lock();
+            p.blocked = usr1.bit();
+            p.sigwait_mask = usr1.bit();
+            p.state = ProcessState::Blocked;
+            p.stopped = true;
+            p.pending_signals.set(usr1);
+            p.generation
+        };
+        let woke = {
+            let mut p = waiter.lock();
+            resume_job_control_locked(&mut p, 52130, gen)
+        };
+        assert!(
+            woke,
+            "SIGCONT resume must wake a stopped thread awaiting a pending blocked signal in sigwait_mask"
+        );
+        let p = waiter.lock();
+        assert_eq!(p.state, ProcessState::Ready);
+        assert!(!p.stopped);
     }
 
     #[test]
