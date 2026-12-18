@@ -1062,6 +1062,7 @@ impl PtyPair {
     /// and wake peer readers (POSIX `tcflow(3)` / Linux `n_tty` `send_xchar`).
     pub fn flow_control(&self, action: u64, is_master: bool) -> Result<(), SyscallError> {
         let mut wake_master = false;
+        let mut wake_master_tx = false;
         let mut wake_slave = false;
         {
             let mut st = self.inner.lock();
@@ -1076,6 +1077,7 @@ impl PtyPair {
                 TCOON => {
                     if is_master {
                         st.discipline.master_output_stopped = false;
+                        wake_master_tx = true;
                         wake_slave = true;
                     } else {
                         st.discipline.output_stopped = false;
@@ -1116,6 +1118,9 @@ impl PtyPair {
         if wake_master {
             self.wake_master_rx();
         }
+        if wake_master_tx {
+            self.wake_master_tx();
+        }
         if wake_slave {
             self.wake_slave_tx();
             self.wake_slave_rx();
@@ -1124,21 +1129,30 @@ impl PtyPair {
     }
 
     /// Interruptible output drain for `TCSBRK` (`tcdrain(3)`).
+    ///
+    /// PTY writes synchronously deliver bytes into the peer's receive queue
+    /// (`slave_rx` / `master_rx`), matching Linux `pty_chars_in_buffer() == 0`.
+    /// Bytes already visible to the peer do not block `tcdrain()` (avoiding
+    /// deadlocks with raw `VMIN > 1` peer reads); only output held back by
+    /// `TCXONC(TCOOFF)` waits until resumed via `TCOON` or peer hangup.
     pub fn drain_output(&self, is_master: bool) -> Result<(), SyscallError> {
         loop {
             let (wait_epoch, seq, done) = if is_master {
                 let wait_epoch = self.master_tx_wait.wake_epoch();
                 let seq = self.master_tx_seq.load(Ordering::SeqCst);
                 let st = self.inner.lock();
-                let done = st.discipline.slave_rx.is_empty()
+                let done = !st.discipline.master_output_stopped
+                    || st.discipline.slave_rx.is_empty()
                     || (st.slave_ever_opened && st.slave_open_count == 0);
                 (wait_epoch, seq, done)
             } else {
                 let wait_epoch = self.slave_tx_wait.wake_epoch();
                 let seq = self.slave_tx_seq.load(Ordering::SeqCst);
                 let st = self.inner.lock();
-                let done =
-                    st.discipline.master_rx.is_empty() || st.master_open_count == 0 || st.hungup;
+                let done = !st.discipline.output_stopped
+                    || st.discipline.master_rx.is_empty()
+                    || st.master_open_count == 0
+                    || st.hungup;
                 (wait_epoch, seq, done)
             };
             if done {
