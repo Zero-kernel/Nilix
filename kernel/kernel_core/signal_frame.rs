@@ -421,6 +421,33 @@ impl SignalFrameTracker {
         None
     }
 
+    /// Attach a lazily allocated [`SignalFrameStateBox`] immediately after an
+    /// IRQ-context delivery pushed the outermost frame inline (`inline_depth == 1`).
+    /// Promotes that frame's bounds into `frames[0]` so a subsequent `siglongjmp()`
+    /// out of an IRQ-delivered handler (e.g. in a forked child with inherited
+    /// dispositions) can retire it back to `depth == 0`.
+    #[inline]
+    pub fn install_heap_state_with_inline_record(
+        &mut self,
+        mut boxed: SignalFrameStateBox,
+        inline_rec: SignalFrameRecord,
+    ) -> Option<SignalFrameStateBox> {
+        if self.state.is_some() {
+            return Some(boxed);
+        }
+        if self.inline_depth == 1 {
+            boxed.frames[0] = inline_rec;
+            boxed.len = 1;
+            boxed.overflow_depth = 0;
+            self.inline_depth = 0;
+        } else if self.inline_depth > 1 {
+            boxed.overflow_depth = boxed.overflow_depth.saturating_add(self.inline_depth);
+            self.inline_depth = 0;
+        }
+        self.state = Some(boxed);
+        None
+    }
+
     /// Reset all active frame counts and detach any heap-backed state so the
     /// caller can drop it outside PCB locks (used by `execve` and PCB parking).
     #[inline]

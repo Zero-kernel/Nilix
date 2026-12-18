@@ -3601,6 +3601,15 @@ pub struct IrqSignalRedirect {
     pub rdi: u64,
     pub rsi: u64,
     pub rdx: u64,
+    /// True when the task belongs to a multi-threaded group and the newly
+    /// installed handler mask may now block a group-shared signal that must be
+    /// recalculated and handed off to an eligible sibling in the IRQ-enabled
+    /// exit section before returning to Ring 3.
+    pub retarget_shared: bool,
+    /// Present when this IRQ-context delivery pushed the outermost frame inline
+    /// without a heap-backed tracker state; promoted into `frames[0]` in the
+    /// IRQ-enabled exit section before entering the handler.
+    pub promote_frame: Option<crate::signal_frame::SignalFrameRecord>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3995,7 +4004,9 @@ fn try_deliver_signal_on_irq_return_inner(
         &proc,
         true,
     );
+    let promote_frame = (!proc.signal_frames.has_heap_state()).then_some(frame_rec);
     proc.signal_frames.push(interrupted_rsp, frame_rec);
+    let retarget_shared = proc.thread_group.members() > 1;
     drop(proc);
     // The PCB still owns a reference, so this is never the final drop.
     drop(sigactions);
@@ -4007,7 +4018,54 @@ fn try_deliver_signal_on_irq_return_inner(
         rdi: sig.as_u8() as u64,
         rsi: layout.siginfo_va,
         rdx: layout.uc_va,
+        retarget_shared,
+        promote_frame,
     })
+}
+
+/// Complete IRQ-enabled post-delivery bookkeeping before returning to Ring 3
+/// after `try_deliver_signal_on_irq_return` redirected the interrupted context:
+/// 1. Lazily promote an inline outermost frame into heap-backed tracker storage
+///    so `siglongjmp()` from an IRQ-delivered handler (e.g. inherited across
+///    `fork`) can retire it cleanly.
+/// 2. Recalculate and hand off any group-shared signals newly masked by the
+///    handler's `sa_mask` to an unmasked sibling thread.
+///
+/// Must be called with interrupts enabled, `irq_count == 0`, and no PCB locks
+/// held (the CPL3 soft-progress exit section in `arch/interrupts.rs`).
+pub fn finish_irq_signal_delivery(
+    pid: ProcessId,
+    retarget_shared: bool,
+    promote_frame: Option<crate::signal_frame::SignalFrameRecord>,
+) {
+    if !retarget_shared && promote_frame.is_none() {
+        return;
+    }
+    let Some(proc_arc) = get_process(pid) else {
+        return;
+    };
+    let staged_frame_state =
+        promote_frame.and_then(|_| crate::signal_frame::try_alloc_signal_frame_state());
+    let (retarget, unused_frame_state) = {
+        let mut proc = proc_arc.lock();
+        let unused = match (promote_frame, staged_frame_state) {
+            (Some(rec), Some(boxed)) => proc
+                .signal_frames
+                .install_heap_state_with_inline_record(boxed, rec),
+            (_, staged) => staged,
+        };
+        let retarget = retarget_shared
+            .then(|| {
+                proc.recalc_shared_signals(false)
+                    .then(|| Arc::clone(&proc.thread_group))
+            })
+            .flatten();
+        (retarget, unused)
+    };
+    drop(unused_frame_state);
+    if let Some(group) = retarget {
+        crate::process::retarget_shared_signals(pid, &group);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4424,6 +4482,8 @@ fn deliver_exception_signal_on_return_inner(
                 rdi: sig.as_u8() as u64,
                 rsi: layout.siginfo_va,
                 rdx: layout.uc_va,
+                retarget_shared: false,
+                promote_frame: None,
             });
         }
         // Sibling concurrently mutated sigactions/sigaltstack before commit; retry.
@@ -5303,10 +5363,20 @@ mod signal_tests {
         assert!(tracker.pop_on_sigreturn());
         assert!(tracker.is_empty());
 
-        // Attach lazily allocated heap state (16-slot stack-bounds tracker).
+        // First IRQ delivery on a task with inherited handlers (no heap state yet):
+        // promoting the inline outermost frame before Ring-3 return lets a
+        // subsequent siglongjmp() retire it cleanly back to depth 0.
+        tracker.push(caller_rsp, frame1);
+        assert_eq!(tracker.depth(), 1);
+        assert!(!tracker.has_heap_state());
         let state = try_alloc_signal_frame_state().expect("alloc SignalFrameState");
-        assert!(tracker.install_heap_state(state).is_none());
+        assert!(tracker
+            .install_heap_state_with_inline_record(state, frame1)
+            .is_none());
         assert!(tracker.has_heap_state());
+        assert_eq!(tracker.depth(), 1);
+        assert_eq!(tracker.retire_unwound(caller_rsp), 1);
+        assert!(tracker.is_empty());
 
         // Deliver outer frame; syscalls inside handler (e.g. rt_sigprocmask) and
         // its rt_sigreturn trampoline (rsp == frame_base + 8) must keep it live.

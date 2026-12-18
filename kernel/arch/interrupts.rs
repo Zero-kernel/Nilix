@@ -4103,6 +4103,12 @@ extern "C" fn timer_irq_exit_user(
         }
     }
 
+    let mut irq_signal_post: Option<(
+        kernel_core::process::ProcessId,
+        bool,
+        Option<kernel_core::signal_frame::SignalFrameRecord>,
+    )> = None;
+
     {
         // IRQ-context signal delivery hook.
         // INVARIANT FOR FUTURE EDITS (FIX B): This hook site requires: (1) the
@@ -4208,6 +4214,10 @@ extern "C" fn timer_irq_exit_user(
                         stack_frame.stack_pointer = x86_64::VirtAddr::new(redir.handler_rsp);
                         stack_frame.cpu_flags =
                             x86_64::registers::rflags::RFlags::from_bits_truncate(redir.new_rflags);
+                        if redir.retarget_shared || redir.promote_frame.is_some() {
+                            irq_signal_post =
+                                Some((pid, redir.retarget_shared, redir.promote_frame));
+                        }
                         // Do NOT call request_resched_from_irq — we just redirected the return.
                         // Fall through to irq_restore_fpu and IRETQ.
                     } else {
@@ -4256,6 +4266,13 @@ extern "C" fn timer_irq_exit_user(
         x86_interrupts::enable();
         debug_assert!(x86_interrupts::are_enabled());
         kernel_core::drain_requested_soft_progress();
+        if let Some((sig_pid, retarget_shared, promote_frame)) = irq_signal_post {
+            kernel_core::syscall::finish_irq_signal_delivery(
+                sig_pid,
+                retarget_shared,
+                promote_frame,
+            );
+        }
         // Deliver pending per-thread PTRACE_ATTACH / PTRACE_INTERRUPT
         // stops to CPU-bound Ring-3 tracees at this safe CPL3 progress point
         // (EOI/FPU done, irq_count == 0, IRQs enabled, no kernel locks held).
