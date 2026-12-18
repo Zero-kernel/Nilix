@@ -5212,7 +5212,7 @@ pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option
         if mm.fork_in_progress {
             return Some(Err(SyscallError::EAGAIN));
         }
-        if (mm.mlockall_flags & (MCL_FUTURE as u32)) != 0 {
+        if (mm.mlockall_flags & (MCL_FUTURE as u8)) != 0 {
             return None;
         }
         let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
@@ -5931,8 +5931,8 @@ pub(super) fn sys_mmap(
         };
 
         let lock_future =
-            (mm.mlockall_flags & (MCL_FUTURE as u32)) != 0 && !is_prot_none && !is_shared;
-        let lock_onfault = (mm.mlockall_flags & (MCL_ONFAULT as u32)) != 0;
+            (mm.mlockall_flags & (MCL_FUTURE as u8)) != 0 && !is_prot_none && !is_shared;
+        let lock_onfault = (mm.mlockall_flags & (MCL_ONFAULT as u8)) != 0;
         if lock_future {
             check_mlock_limit(&proc, &mm, length_aligned as u64)?;
         }
@@ -7052,6 +7052,14 @@ fn sys_munmap_impl(
                     {
                         mm.lazy_anon_resident_bytes =
                             mm.lazy_anon_resident_bytes.saturating_sub(0x1000);
+                    } else if removed_leaf_count > 0
+                        && file_region
+                            .as_ref()
+                            .is_some_and(|fr| !fr.shared && fr.is_demand_paged())
+                    {
+                        mm.private_file_resident_pages = mm
+                            .private_file_resident_pages
+                            .saturating_sub(removed_leaf_count as u32);
                     }
                     total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
                 } else if was_present
@@ -7514,6 +7522,14 @@ fn sys_munmap_impl(
                 mm.lazy_anon_resident_bytes = mm
                     .lazy_anon_resident_bytes
                     .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
+            } else if removed_leaf_count > 0
+                && file_region
+                    .as_ref()
+                    .is_some_and(|fr| !fr.shared && fr.is_demand_paged())
+            {
+                mm.private_file_resident_pages = mm
+                    .private_file_resident_pages
+                    .saturating_sub(removed_leaf_count as u32);
             }
             total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
         } else if was_present
@@ -8412,7 +8428,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 } else if !entry_copy.is_file()
                     && !entry_copy.is_shared()
                     && !entry_copy.is_mlocked()
-                    && (mm.mlockall_flags & (MCL_FUTURE as u32)) == 0
+                    && (mm.mlockall_flags & (MCL_FUTURE as u8)) == 0
                     && {
                         #[cfg(feature = "syscall_test")]
                         {
@@ -8495,7 +8511,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             Some(fr) => {
                                 if !fr.shared
                                     && !entry_copy.is_mlocked()
-                                    && (mm.mlockall_flags & (MCL_FUTURE as u32)) == 0
+                                    && (mm.mlockall_flags & (MCL_FUTURE as u8)) == 0
                                     && fr.backing.mmio_phys_range().is_none()
                                 {
                                     if mm
@@ -8682,8 +8698,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         if let Some(eof) = refreshed_file_eof {
                             if let Some(fr) = mm.file_regions.get_mut(&region_base) {
                                 fr.mapped_eof = eof;
-                                if demand_private_file {
-                                    fr.set_demand_paged(true);
+                                if !fr.shared {
+                                    fr.set_demand_paged(demand_private_file);
                                 }
                             }
                         }
@@ -9067,6 +9083,17 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             mm.lazy_anon_resident_bytes = mm
                                 .lazy_anon_resident_bytes
                                 .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
+                        } else if old.is_file()
+                            && !old.is_shared()
+                            && removed_leaf_count > 0
+                            && mm
+                                .file_regions
+                                .get(&region_base)
+                                .is_some_and(|fr| !fr.shared && fr.is_demand_paged())
+                        {
+                            mm.private_file_resident_pages = mm
+                                .private_file_resident_pages
+                                .saturating_sub(removed_leaf_count as u32);
                         }
                         if old.is_mlocked() {
                             mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(live_len as u64);
@@ -10125,6 +10152,7 @@ fn sys_mremap_shared_file(
     let old_fr = {
         let proc = process.lock();
         let mut mm = mm_arc.lock();
+        let _ = mm.sample_hiwater_rss();
         mm.mmap_regions.remove(&old_base);
         if mode == SharedFileMremapMode::GrowInPlace && reserved_base != 0 {
             mm.mmap_regions.remove(&reserved_base);
@@ -12461,6 +12489,9 @@ fn evict_map_fixed_overlaps(
 
         // Inspect all overlapping VMAs AND verify no untracked ELF/kernel-owned
         // leaf PTE exists in any uncovered sub-gap of `[base, end)`.
+        // Sample the resident high-water mark once before evicting overlaps so
+        // MAP_FIXED replacement (e.g. with PROT_NONE) preserves peak `ru_maxrss`.
+        let _ = mm.sample_hiwater_rss();
         let mut overlaps: vec::Vec<(usize, MmapEntry)> = vec::Vec::new();
         if let Some((&pb, &pe)) = mm.mmap_regions.range(..base).next_back() {
             let plen = mmap_region_len(pe);
@@ -12684,6 +12715,14 @@ fn evict_map_fixed_overlaps(
                     mm.lazy_anon_resident_bytes = mm
                         .lazy_anon_resident_bytes
                         .saturating_sub((removed_leaf_count as u64).saturating_mul(0x1000));
+                } else if removed_leaf_count > 0
+                    && file_region
+                        .as_ref()
+                        .is_some_and(|fr| !fr.shared && fr.is_demand_paged())
+                {
+                    mm.private_file_resident_pages = mm
+                        .private_file_resident_pages
+                        .saturating_sub(removed_leaf_count as u32);
                 }
                 cgroup::uncharge_memory(cgroup_id, vma_len as u64);
             }
@@ -12837,6 +12876,7 @@ fn populate_absent_file_pages_in_range(
     page_flags: x86_64::structures::paging::PageTableFlags,
     pt_frames_out: &mut vec::Vec<x86_64::structures::paging::PhysFrame>,
     unledgered_pt_frames: &mut usize,
+    installed_out: &mut usize,
 ) -> Result<(), SyscallError> {
     use mm::page_table::with_current_manager;
     use x86_64::structures::paging::Page;
@@ -12944,6 +12984,8 @@ fn populate_absent_file_pages_in_range(
             };
             if !installed {
                 mm::buddy_allocator::free_physical_pages(frame, 1);
+            } else {
+                *installed_out = installed_out.saturating_add(1);
             }
             let chunk_pt = recorder.take_pt_frames();
             if pt_frames_out.try_reserve(chunk_pt.len()).is_ok() {
@@ -13579,10 +13621,10 @@ pub(super) fn sys_madvise_on_cpu(
             // `MADV_DONTNEED` on a `MAP_PRIVATE` file-backed VMA discards
             // private modifications by unmapping the range; subsequent faults
             // materialize fresh bytes from the backing file on demand.
-            let discard_res: Result<u64, SyscallError> = (|| {
+            let discard_res: Result<(u64, usize), SyscallError> = (|| {
                 let eof = fr.backing.file_size()?;
-                let _ = unmap_vma_pt_range(clip_start, clip_len, false)?;
-                Ok(eof)
+                let (removed, _tables) = unmap_vma_pt_range(clip_start, clip_len, false)?;
+                Ok((eof, removed))
             })();
             let _proc = process.lock();
             let mut mm = mm_arc.lock();
@@ -13590,11 +13632,22 @@ pub(super) fn sys_madvise_on_cpu(
                 slot.clear_pending_mprotect();
             }
             match discard_res {
-                Ok(eof) => {
+                Ok((eof, removed)) => {
                     if let Some(live_fr) = mm.file_regions.get_mut(&vma_base) {
                         live_fr.mapped_eof = eof;
                         if !live_fr.shared && live_fr.backing.mmio_phys_range().is_none() {
+                            let was_demand = live_fr.is_demand_paged();
                             live_fr.set_demand_paged(true);
+                            if !was_demand {
+                                let remaining = (vma_len / 0x1000).saturating_sub(removed);
+                                mm.private_file_resident_pages = mm
+                                    .private_file_resident_pages
+                                    .saturating_add(remaining as u32);
+                            } else {
+                                mm.private_file_resident_pages = mm
+                                    .private_file_resident_pages
+                                    .saturating_sub(removed as u32);
+                            }
                         }
                     }
                 }
@@ -13970,6 +14023,8 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
         }
     }
 
+    let mut file_newly_installed = 0usize;
+    let mut file_prev_resident = 0usize;
     if pop_err.is_none() {
         for &(vma_base, vma_len, vma_flags, ref fr) in &file_to_populate {
             let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -13979,23 +14034,38 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                 pflags |= PageTableFlags::NO_EXECUTE;
             }
-            if let Err(e) = populate_absent_file_pages_in_range(
+            let mut installed = 0usize;
+            let res = populate_absent_file_pages_in_range(
                 vma_base,
                 vma_len,
                 fr,
                 pflags,
                 &mut pt_frames_total,
                 &mut unledgered_pt_frames,
-            ) {
+                &mut installed,
+            );
+            file_newly_installed = file_newly_installed.saturating_add(installed);
+            if let Err(e) = res {
                 pop_err = Some(e);
                 break;
             }
+            file_prev_resident =
+                file_prev_resident.saturating_add((vma_len / 0x1000).saturating_sub(installed));
         }
     }
 
     let final_res = {
         let proc = process.lock();
         let mut mm = mm_arc.lock();
+        if pop_err.is_some() {
+            mm.private_file_resident_pages = mm
+                .private_file_resident_pages
+                .saturating_add(file_newly_installed as u32);
+        } else {
+            mm.private_file_resident_pages = mm
+                .private_file_resident_pages
+                .saturating_sub(file_prev_resident as u32);
+        }
         if populated_pages > 0 {
             mm.lazy_anon_resident_bytes = mm
                 .lazy_anon_resident_bytes
@@ -14404,7 +14474,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
             return Err(SyscallError::EAGAIN);
         }
         if !lock_current {
-            mm.mlockall_flags = flags as u32;
+            mm.mlockall_flags = flags as u8;
             return Ok(0);
         }
 
@@ -14462,7 +14532,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                 }
             }
             mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(delta_bytes);
-            mm.mlockall_flags = flags as u32;
+            mm.mlockall_flags = flags as u8;
             return Ok(0);
         }
 
@@ -14523,6 +14593,8 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         }
     }
 
+    let mut file_newly_installed = 0usize;
+    let mut file_prev_resident = 0usize;
     if pop_err.is_none() {
         for &(vma_base, vma_len, vma_flags, ref fr) in &file_to_populate {
             let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -14532,23 +14604,38 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
             if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                 pflags |= PageTableFlags::NO_EXECUTE;
             }
-            if let Err(e) = populate_absent_file_pages_in_range(
+            let mut installed = 0usize;
+            let res = populate_absent_file_pages_in_range(
                 vma_base,
                 vma_len,
                 fr,
                 pflags,
                 &mut pt_frames_total,
                 &mut unledgered_pt_frames,
-            ) {
+                &mut installed,
+            );
+            file_newly_installed = file_newly_installed.saturating_add(installed);
+            if let Err(e) = res {
                 pop_err = Some(e);
                 break;
             }
+            file_prev_resident =
+                file_prev_resident.saturating_add((vma_len / 0x1000).saturating_sub(installed));
         }
     }
 
     let final_res = {
         let proc = process.lock();
         let mut mm = mm_arc.lock();
+        if pop_err.is_some() {
+            mm.private_file_resident_pages = mm
+                .private_file_resident_pages
+                .saturating_add(file_newly_installed as u32);
+        } else {
+            mm.private_file_resident_pages = mm
+                .private_file_resident_pages
+                .saturating_sub(file_prev_resident as u32);
+        }
         if populated_pages > 0 {
             mm.lazy_anon_resident_bytes = mm
                 .lazy_anon_resident_bytes
@@ -14604,7 +14691,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                 }
             }
             mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
-            mm.mlockall_flags = flags as u32;
+            mm.mlockall_flags = flags as u8;
             Ok(0)
         }
     };

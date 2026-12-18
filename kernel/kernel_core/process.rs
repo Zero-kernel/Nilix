@@ -1465,6 +1465,27 @@ impl SharedFilePages {
         })
     }
 
+    /// Count materialized `PageCacheEntry` slots intersecting `[file_offset, file_offset + len)`.
+    /// Clamping to the VMA's byte span avoids double-counting when split sibling
+    /// VMAs share one `Arc<SharedFilePages>`.
+    pub fn resident_pages_for_range(&self, file_offset: u64, len: usize) -> usize {
+        let vma_start = file_offset / 0x1000;
+        let vma_pages = len / 0x1000;
+        let region_start = self.base_file_page;
+        let region_end = region_start.saturating_add(self.pages.len() as u64);
+        let from = vma_start.max(region_start);
+        let to = vma_start.saturating_add(vma_pages as u64).min(region_end);
+        if from >= to {
+            return 0;
+        }
+        let start_slot = (from - region_start) as usize;
+        let end_slot = (to - region_start) as usize;
+        self.pages[start_slot..end_slot]
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+
     /// Upgrade a read-only `MAP_SHARED` mapping on an `O_RDWR` fd to
     /// writable after `mprotect(..., PROT_WRITE)`, enforcing memfd write seals
     /// atomically and pinning pages dirty in LRU.
@@ -3216,7 +3237,7 @@ pub struct MmState {
     /// Active self-exit teardown reservations inhibiting new background swap-out
     /// on this `MmState` while `clear_child_tid` and `robust_list` pages are
     /// kept resident across the `Zombie` transition.
-    pub swap_out_inhibit: u32,
+    pub swap_out_inhibit: u16,
 
     /// Immutable page-aligned `[start, end)` spans of loaded ELF `PT_LOAD`
     /// segments (main executable + optional `PT_INTERP` dynamic linker), shared
@@ -3262,13 +3283,19 @@ pub struct MmState {
     /// Sampled before shrinking/unmapping VMAs, on `getrusage`, `exec`, and exit.
     pub hiwater_rss_kb: u32,
 
+    /// Materialized 4 KiB page count across demand-paged `MAP_PRIVATE` regular-file
+    /// VMAs (`FileMmapRegion::is_demand_paged()`). Mirrors `lazy_anon_resident_bytes`
+    /// so untouched demand-paged file mappings do not inflate OOM RSS or `ru_maxrss`
+    /// and VMA splits preserve exact process-wide resident counts without walking PTs.
+    pub private_file_resident_pages: u32,
+
     /// Total bytes of VMAs currently pinned with `mlock()`/`mlockall()`.
     /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
     pub locked_vm_bytes: u64,
 
     /// Active `mlockall()` flags (`MCL_CURRENT` / `MCL_FUTURE` / `MCL_ONFAULT`).
     /// Cleared on `munlockall()`, `fork()`, and `exec()`.
-    pub mlockall_flags: u32,
+    pub mlockall_flags: u8,
 
     /// Per-address-space `membarrier(2)` registration bitmask
     /// (`PRIVATE_EXPEDITED`, `PRIVATE_EXPEDITED_SYNC_CORE`, `GLOBAL_EXPEDITED`).
@@ -4799,6 +4826,7 @@ impl MmState {
             vm_charged_bytes: 0,
             lazy_anon_resident_bytes: 0,
             hiwater_rss_kb: 0,
+            private_file_resident_pages: 0,
             locked_vm_bytes: 0,
             mlockall_flags: 0,
             membarrier_state: 0,
@@ -4846,6 +4874,7 @@ impl MmState {
     pub fn sample_hiwater_rss(&mut self) -> u32 {
         if self.hiwater_rss_kb > 0
             && self.shared_regions.is_empty()
+            && self.file_regions.is_empty()
             && (self.mmap_regions.is_empty() || self.vm_charged_bytes > 0)
         {
             let ceil_pages = |bytes: usize| (bytes / 4096) as u64 + u64::from(bytes % 4096 != 0);
@@ -26057,6 +26086,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let still_reserved = proc.ptrace_exit_pending_reap;
             if precheck_autoreap
                 && !still_reserved
+                && !proc.ptrace_exited_to_parent
                 && proc.tracer_pid.is_none()
                 && proc.exit_signal == crate::signal::Signal::SIGCHLD.as_u8()
                 && !proc.wait_claimed.load(Ordering::Acquire)
@@ -26203,6 +26233,7 @@ fn claim_group_exit_report_locked(
         }
         let check_autoreap = leader.ppid != 0
             && leader.ppid != leader_pid
+            && !leader.ptrace_exited_to_parent
             && leader.tracer_pid.is_none()
             && leader.exit_signal == crate::signal::Signal::SIGCHLD.as_u8()
             && !leader.wait_claimed.load(Ordering::Acquire);
@@ -26227,6 +26258,7 @@ fn claim_group_exit_report_locked(
             let mut leader = leader_arc.lock();
             if Arc::ptr_eq(&leader.thread_group, group)
                 && leader.state == ProcessState::Zombie
+                && !leader.ptrace_exited_to_parent
                 && leader.tracer_pid.is_none()
                 && !leader.wait_claimed.load(Ordering::Acquire)
             {
@@ -26268,6 +26300,7 @@ pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u
         if parent_autoreaps
             && child.tgid == child_pid
             && child.state == ProcessState::Zombie
+            && !child.ptrace_exited_to_parent
             && child.tracer_pid.is_none()
             && child.exit_signal == crate::signal::Signal::SIGCHLD.as_u8()
             && !child.wait_claimed.load(Ordering::Acquire)
@@ -26332,6 +26365,57 @@ fn notify_parent_pcb_for_child_exit(
     (woke, group, single)
 }
 
+/// Send a namespace-mapped `SIGCHLD` (`CLD_EXITED` / `CLD_KILLED` / `CLD_DUMPED`)
+/// for an exited child to `parent_pid` unless `parent_pid` ignores `SIGCHLD`.
+/// Caller must hold no `PROCESS_TABLE` or PCB lock.
+fn deliver_sigchld_to_parent(
+    parent_pid: ProcessId,
+    leader_pid: ProcessId,
+    snap: &ClaimedGroupExit,
+    parent_meta: Option<&(
+        bool,
+        bool,
+        Arc<crate::user_namespace::UserNamespace>,
+        Option<u64>,
+    )>,
+) {
+    let is_sigchld_ign = parent_meta.map(|(ign, _, _, _)| *ign).unwrap_or(false);
+    if is_sigchld_ign {
+        return;
+    }
+    let (view_pid, view_uid) = if let Some((_, _, parent_user_ns, parent_pid_ns_id)) = parent_meta {
+        let vp = match parent_pid_ns_id {
+            Some(ns_id) => snap.exit_pid_identity.pid_in(*ns_id).unwrap_or(0),
+            None => leader_pid,
+        };
+        let vu = snap
+            .host_uid
+            .and_then(|kuid| parent_user_ns.map_uid_to_ns(kuid))
+            .unwrap_or(65534);
+        (vp, vu)
+    } else {
+        (leader_pid, 65534)
+    };
+    let (si_code, si_status) = if snap.term_sig != 0 {
+        (
+            if snap.core_dumped {
+                crate::signal::CLD_DUMPED
+            } else {
+                crate::signal::CLD_KILLED
+            },
+            snap.term_sig as i32,
+        )
+    } else {
+        (crate::signal::CLD_EXITED, snap.exit_code & 0xff)
+    };
+    let siginfo = crate::signal::SigInfo::sigchld(si_code, view_pid as i32, view_uid, si_status);
+    let _ = crate::signal::send_signal_kernel_with_info(
+        parent_pid,
+        crate::signal::Signal::SIGCHLD,
+        siginfo,
+    );
+}
+
 /// Complete a group exit notification for a single- or multi-threaded parent.
 fn notify_parent_of_group_exit(
     claimed: ClaimedGroupExit,
@@ -26360,6 +26444,7 @@ fn notify_parent_of_group_exit(
                 let updated = ClaimedGroupExit::from_leader_locked(&leader);
                 let can_autoreap = leader.state == ProcessState::Zombie
                     && leader.tgid == leader_pid
+                    && !leader.ptrace_exited_to_parent
                     && leader.tracer_pid.is_none()
                     && !leader.ptrace_exit_pending_reap
                     && !leader.wait_claimed.load(Ordering::Acquire);
@@ -26397,8 +26482,14 @@ fn notify_parent_of_group_exit(
         let is_sigchld_ign = chld.handler == crate::signal::SIG_IGN;
         let is_nocldwait = (chld.flags & crate::signal::SA_NOCLDWAIT) != 0;
         let parent_user_ns = Arc::clone(&parent.user_ns);
-        let parent_pid_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain);
-        (is_sigchld_ign, is_nocldwait, parent_user_ns, parent_pid_ns)
+        let parent_pid_ns_id =
+            crate::pid_namespace::owning_namespace(&parent.pid_ns_chain).map(|ns| ns.id().raw());
+        (
+            is_sigchld_ign,
+            is_nocldwait,
+            parent_user_ns,
+            parent_pid_ns_id,
+        )
     });
 
     let exit_signal = snap.exit_signal;
@@ -26423,6 +26514,7 @@ fn notify_parent_of_group_exit(
                     && leader.generation == claimed.leader_generation
                     && leader.state == ProcessState::Zombie
                     && leader.tgid == leader_pid
+                    && !leader.ptrace_exited_to_parent
                     && leader.tracer_pid.is_none()
                     && !leader.ptrace_exit_pending_reap
                     && !leader.wait_claimed.load(Ordering::Acquire)
@@ -26441,47 +26533,13 @@ fn notify_parent_of_group_exit(
 
     // Build full POSIX `SIGCHLD` siginfo (mapped into parent's PID & user namespaces).
     if exit_signal == crate::signal::Signal::SIGCHLD.as_u8() {
-        if !is_sigchld_ign {
-            let (view_pid, view_uid) =
-                if let Some((_, _, parent_user_ns, parent_pid_ns)) = &parent_meta {
-                    let vp = match parent_pid_ns {
-                        Some(ns) => snap.exit_pid_identity.pid_in(ns.id().raw()).unwrap_or(0),
-                        None => leader_pid,
-                    };
-                    let vu = snap
-                        .host_uid
-                        .and_then(|kuid| parent_user_ns.map_uid_to_ns(kuid))
-                        .unwrap_or(65534);
-                    (vp, vu)
-                } else {
-                    (leader_pid, 65534)
-                };
-            let (si_code, si_status) = if snap.term_sig != 0 {
-                (
-                    if snap.core_dumped {
-                        crate::signal::CLD_DUMPED
-                    } else {
-                        crate::signal::CLD_KILLED
-                    },
-                    snap.term_sig as i32,
-                )
-            } else {
-                (crate::signal::CLD_EXITED, snap.exit_code & 0xff)
-            };
-            let siginfo =
-                crate::signal::SigInfo::sigchld(si_code, view_pid as i32, view_uid, si_status);
-            let _ = crate::signal::send_signal_kernel_with_info(
-                parent_pid,
-                crate::signal::Signal::SIGCHLD,
-                siginfo,
-            );
-        }
+        deliver_sigchld_to_parent(parent_pid, leader_pid, &snap, parent_meta.as_ref());
     } else if exit_signal != 0 {
         if let Some(sig) = crate::signal::Signal::from_index(exit_signal) {
             let (view_pid, view_uid) =
-                if let Some((_, _, parent_user_ns, parent_pid_ns)) = &parent_meta {
-                    let vp = match parent_pid_ns {
-                        Some(ns) => snap.exit_pid_identity.pid_in(ns.id().raw()).unwrap_or(0),
+                if let Some((_, _, parent_user_ns, parent_pid_ns_id)) = &parent_meta {
+                    let vp = match parent_pid_ns_id {
+                        Some(ns_id) => snap.exit_pid_identity.pid_in(*ns_id).unwrap_or(0),
                         None => leader_pid,
                     };
                     let vu = snap
@@ -28108,225 +28166,284 @@ fn resolve_reaper_locked(table: &[Option<ProcessArc>], cand: ProcessId) -> Optio
     live_group_member_locked(table, &group, cand)
 }
 
+/// Deferred actions collected inside `try_commit_reaper` while holding
+/// `PROCESS_TABLE` and executed strictly after releasing `PROCESS_TABLE`.
+struct ReaperCommitOutcome {
+    woke: bool,
+    autoreap_pid: Option<ProcessId>,
+    adopted_sigchld: Option<(ProcessId, ProcessId, ClaimedGroupExit)>,
+}
+
 fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &Arc<ThreadGroup>) {
     const ROOT_INIT_PID: ProcessId = 1;
     // Bound on namespace nesting (root + MAX_PID_NS_LEVEL levels + optional subreaper)
     // ⇒ heap-free candidate buffer, so this teardown-path function never allocates.
     const MAX_REAPER_CANDS: usize = crate::pid_namespace::MAX_PID_NS_LEVEL as usize + 2;
-    const MAX_PDEATHSIG_BATCH: usize = 64;
-    let mut pdeath_signals: [(ProcessId, u8); MAX_PDEATHSIG_BATCH] = [(0, 0); MAX_PDEATHSIG_BATCH];
-    let mut pdeath_count: usize = 0;
+    // Process orphans in small heap-free chunks so neither `pdeathsig` nor
+    // adopted-zombie autoreap / `SIGCHLD` notifications can ever overflow or drop
+    // even when a process exits with hundreds of children.
+    const MAX_REAPER_BATCH: usize = 8;
 
-    // Single PROCESS_TABLE lock acquisition for the entire
-    // reparenting batch. The previous 3-lock-per-orphan pattern had a race:
-    // between updating child.ppid and pushing to adopter.children, the adopter
-    // could terminate on another CPU → child stuck with ppid pointing to a dead
-    // process and never added to any children list → permanent zombie leak.
-    //
-    // Rewritten to resolve a LIVE reaper.
-    // INVARIANTS (lock discipline — the residual-KILL fix):
-    //   * NEVER hold the child PCB lock and an adopter PCB lock simultaneously.
-    //     Holding both self-deadlocks deterministically when the orphan IS global
-    //     pid 1 (`table.get(1)` returns the same `Arc<Mutex<Process>>` as the
-    //     child), wedging PROCESS_TABLE for every CPU.
-    //   * Skip any adopter candidate equal to the orphan itself (no self-parent)
-    //     or to `dying_pid` (it has already drained its own children list).
-    //   * Adopter liveness is "present AND not Zombie/Terminated", checked under
-    //     the adopter lock in `try_commit_reaper`.
-    // Candidates are the orphan's per-namespace inits, nearest first (leaf → root),
-    // snapshotted under the child lock which is then DROPPED before any adopter is
-    // touched; namespaces that are shutting down are skipped.
-    let table = PROCESS_TABLE.lock();
+    for chunk in orphans.chunks(MAX_REAPER_BATCH) {
+        let mut pdeath_signals: [(ProcessId, u8); MAX_REAPER_BATCH] = [(0, 0); MAX_REAPER_BATCH];
+        let mut pdeath_count: usize = 0;
+        let mut autoreap_pids: [ProcessId; MAX_REAPER_BATCH] = [0; MAX_REAPER_BATCH];
+        let mut autoreap_count: usize = 0;
+        let mut adopted_sigchlds: [Option<(ProcessId, ProcessId, ClaimedGroupExit)>;
+            MAX_REAPER_BATCH] = [None; MAX_REAPER_BATCH];
+        let mut adopted_sigchld_count: usize = 0;
 
-    // G8: a thread's children go to a surviving thread of its group
-    // first (Linux find_alive_thread), so they stay the process's children.
-    let sibling = live_group_member_locked(&table, dying_group, dying_pid);
-    let mut woke_adopter = false;
+        // Single PROCESS_TABLE lock acquisition per chunk. The previous 3-lock-per-orphan
+        // pattern had a race: between updating child.ppid and pushing to adopter.children,
+        // the adopter could terminate on another CPU → child stuck with ppid pointing to a
+        // dead process and never added to any children list → permanent zombie leak.
+        //
+        // Rewritten to resolve a LIVE reaper.
+        // INVARIANTS (lock discipline — the residual-KILL fix):
+        //   * NEVER hold the child PCB lock and an adopter PCB lock simultaneously.
+        //     Holding both self-deadlocks deterministically when the orphan IS global
+        //     pid 1 (`table.get(1)` returns the same `Arc<Mutex<Process>>` as the
+        //     child), wedging PROCESS_TABLE for every CPU.
+        //   * Skip any adopter candidate equal to the orphan itself (no self-parent)
+        //     or to `dying_pid` (it has already drained its own children list).
+        //   * Adopter liveness is "present AND not Zombie/Terminated", checked under
+        //     the adopter lock in `try_commit_reaper`.
+        // Candidates are the orphan's per-namespace inits, nearest first (leaf → root),
+        // snapshotted under the child lock which is then DROPPED before any adopter is
+        // touched; namespaces that are shutting down are skipped.
+        let table = PROCESS_TABLE.lock();
 
-    for &child_pid in orphans {
-        let child_arc = match table.get(child_pid).and_then(|s| s.clone()) {
-            Some(arc) => arc,
-            None => continue,
-        };
-        // G8 (review D2): a thread of the group may have reaped this
-        // child after the snapshot, and its pid may have been reused. Only a
-        // child that still names the dying task (and is not already queued for
-        // `SIGCHLD = SIG_IGN`/`SA_NOCLDWAIT` auto-reaping) is ours to move.
-        {
-            let child = child_arc.lock();
-            if child.ppid != dying_pid || child.autoreap {
-                continue;
-            }
-        }
-        if let Some(sibling) = sibling {
-            if sibling != child_pid {
-                if let Some(woke) = try_commit_reaper(&table, &child_arc, child_pid, sibling, false)
-                {
-                    woke_adopter |= woke;
+        // G8: a thread's children go to a surviving thread of its group
+        // first (Linux find_alive_thread), so they stay the process's children.
+        let sibling = live_group_member_locked(&table, dying_group, dying_pid);
+        let mut woke_adopter = false;
+
+        for &child_pid in chunk {
+            let child_arc = match table.get(child_pid).and_then(|s| s.clone()) {
+                Some(arc) => arc,
+                None => continue,
+            };
+            // G8 (review D2): a thread of the group may have reaped this
+            // child after the snapshot, and its pid may have been reused. Only a
+            // child that still names the dying task (and is not already queued for
+            // `SIGCHLD = SIG_IGN`/`SA_NOCLDWAIT` auto-reaping) is ours to move.
+            {
+                let child = child_arc.lock();
+                if child.ppid != dying_pid || child.autoreap {
                     continue;
                 }
             }
-        }
+            if let Some(sibling) = sibling {
+                if sibling != child_pid {
+                    if let Some(outcome) =
+                        try_commit_reaper(&table, &child_arc, child_pid, sibling, false)
+                    {
+                        woke_adopter |= outcome.woke;
+                        continue;
+                    }
+                }
+            }
 
-        // STEP 1: heap-free candidate snapshot (leaf → root); child lock dropped
-        // before any adopter is resolved.
-        let mut cands: [Option<ProcessId>; MAX_REAPER_CANDS] = [None; MAX_REAPER_CANDS];
-        let mut n = 0usize;
-        let (child_pdeathsig, child_has_subreaper, child_leaf_ns_id) = {
-            let child = child_arc.lock();
-            let leaf_ns = child.pid_ns_chain.last().map(|m| m.ns.id());
-            for m in child.pid_ns_chain.iter().rev() {
-                if n >= cands.len() {
-                    break;
+            // STEP 1: heap-free candidate snapshot (leaf → root); child lock dropped
+            // before any adopter is resolved.
+            let mut cands: [Option<ProcessId>; MAX_REAPER_CANDS] = [None; MAX_REAPER_CANDS];
+            let mut n = 0usize;
+            let (child_pdeathsig, child_has_subreaper, child_leaf_ns_id) = {
+                let child = child_arc.lock();
+                let leaf_ns = child.pid_ns_chain.last().map(|m| m.ns.id());
+                for m in child.pid_ns_chain.iter().rev() {
+                    if n >= cands.len() {
+                        break;
+                    }
+                    if m.ns.is_shutting_down() {
+                        continue; // never adopt onto a namespace that is tearing down
+                    }
+                    if let Some(c) = m.ns.init_global_pid() {
+                        cands[n] = Some(c);
+                        n += 1;
+                    }
                 }
-                if m.ns.is_shutting_down() {
-                    continue; // never adopt onto a namespace that is tearing down
+                let child_alive =
+                    !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated);
+                (
+                    if child_alive { child.pdeathsig } else { 0 },
+                    child.has_child_subreaper,
+                    leaf_ns,
+                )
+            }; // child PCB lock dropped here
+
+            if child_pdeathsig != 0 && pdeath_count < MAX_REAPER_BATCH {
+                pdeath_signals[pdeath_count] = (child_pid, child_pdeathsig);
+                pdeath_count += 1;
+            }
+
+            // PR_SET_CHILD_SUBREAPER: if an ancestor in the same PID namespace is a
+            // live subreaper, insert it at the front of `cands` ahead of namespace init.
+            if child_has_subreaper && n < cands.len() {
+                let leaf_init = cands[0];
+                let mut cur_anc = table
+                    .get(dying_pid)
+                    .and_then(|s| s.as_ref())
+                    .map(|a| a.lock().ppid)
+                    .unwrap_or(0);
+                let mut found_subreaper: Option<ProcessId> = None;
+                for _ in 0..64 {
+                    if cur_anc == 0 || cur_anc == child_pid || cur_anc == dying_pid {
+                        break;
+                    }
+                    if Some(cur_anc) == leaf_init {
+                        break;
+                    }
+                    let Some(anc_arc) = table.get(cur_anc).and_then(|s| s.clone()) else {
+                        break;
+                    };
+                    let (anc_is_subreaper, anc_next_ppid, anc_same_ns, anc_alive) = {
+                        let anc = anc_arc.lock();
+                        let anc_ns = anc.pid_ns_chain.last().map(|m| m.ns.id());
+                        let alive =
+                            !matches!(anc.state, ProcessState::Zombie | ProcessState::Terminated);
+                        (
+                            anc.is_child_subreaper,
+                            anc.ppid,
+                            anc_ns == child_leaf_ns_id,
+                            alive,
+                        )
+                    };
+                    if !anc_same_ns {
+                        break;
+                    }
+                    if anc_is_subreaper && anc_alive {
+                        found_subreaper = Some(cur_anc);
+                        break;
+                    }
+                    if anc_next_ppid == cur_anc {
+                        break;
+                    }
+                    cur_anc = anc_next_ppid;
                 }
-                if let Some(c) = m.ns.init_global_pid() {
-                    cands[n] = Some(c);
+                if let Some(sr) = found_subreaper {
+                    // Shift existing candidates right by 1 and place subreaper first.
+                    let mut i = n;
+                    while i > 0 {
+                        cands[i] = cands[i - 1];
+                        i -= 1;
+                    }
+                    cands[0] = Some(sr);
                     n += 1;
                 }
             }
-            let child_alive =
-                !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated);
-            (
-                if child_alive { child.pdeathsig } else { 0 },
-                child.has_child_subreaper,
-                leaf_ns,
-            )
-        }; // child PCB lock dropped here
 
-        if child_pdeathsig != 0 && pdeath_count < MAX_PDEATHSIG_BATCH {
-            pdeath_signals[pdeath_count] = (child_pid, child_pdeathsig);
-            pdeath_count += 1;
-        }
-
-        // PR_SET_CHILD_SUBREAPER: if an ancestor in the same PID namespace is a
-        // live subreaper, insert it at the front of `cands` ahead of namespace init.
-        if child_has_subreaper && n < cands.len() {
-            let leaf_init = cands[0];
-            let mut cur_anc = table
-                .get(dying_pid)
-                .and_then(|s| s.as_ref())
-                .map(|a| a.lock().ppid)
-                .unwrap_or(0);
-            let mut found_subreaper: Option<ProcessId> = None;
-            for _ in 0..64 {
-                if cur_anc == 0 || cur_anc == child_pid || cur_anc == dying_pid {
-                    break;
-                }
-                if Some(cur_anc) == leaf_init {
-                    break;
-                }
-                let Some(anc_arc) = table.get(cur_anc).and_then(|s| s.clone()) else {
-                    break;
+            // STEP 2: commit to the first LIVE candidate that is neither the orphan
+            // itself nor the dying parent.
+            let mut committed_outcome: Option<ReaperCommitOutcome> = None;
+            for slot in cands.iter().take(n) {
+                let cand = match *slot {
+                    Some(c) => c,
+                    None => continue,
                 };
-                let (anc_is_subreaper, anc_next_ppid, anc_same_ns, anc_alive) = {
-                    let anc = anc_arc.lock();
-                    let anc_ns = anc.pid_ns_chain.last().map(|m| m.ns.id());
-                    let alive =
-                        !matches!(anc.state, ProcessState::Zombie | ProcessState::Terminated);
-                    (
-                        anc.is_child_subreaper,
-                        anc.ppid,
-                        anc_ns == child_leaf_ns_id,
-                        alive,
-                    )
+                if cand == child_pid || cand == dying_pid {
+                    continue;
+                }
+                // G8: a multi-threaded init whose leader already exited is
+                // still the reaper; one of its live threads adopts.
+                let Some(reaper) = resolve_reaper_locked(&table, cand) else {
+                    continue;
                 };
-                if !anc_same_ns {
+                if reaper == child_pid || reaper == dying_pid {
+                    continue;
+                }
+                if let Some(outcome) =
+                    try_commit_reaper(&table, &child_arc, child_pid, reaper, true)
+                {
+                    committed_outcome = Some(outcome);
                     break;
                 }
-                if anc_is_subreaper && anc_alive {
-                    found_subreaper = Some(cur_anc);
-                    break;
+            }
+
+            // STEP 3: root-init fallback — SAME one-lock-at-a-time protocol.
+            //
+            // Prefer the root namespace's REGISTERED init (published by
+            // `assign_pid_chain` when root pid 1 is created) over the bare
+            // ROOT_INIT_PID constant. The registration is identity-checked and
+            // cleared on detach, so it cannot name a recycled pid; the constant is
+            // only a last resort for very early boot, before pid 1 exists.
+            let root_init = crate::pid_namespace::ROOT_PID_NAMESPACE
+                .init_global_pid()
+                .unwrap_or(ROOT_INIT_PID);
+
+            if committed_outcome.is_none() {
+                if child_pid == root_init {
+                    // pid 1 can never be its own reaper.
+                    reparent_logged_leak(&child_arc, child_pid, root_init);
+                } else if let Some(outcome) =
+                    resolve_reaper_locked(&table, root_init).and_then(|reaper| {
+                        (reaper != child_pid && reaper != dying_pid)
+                            .then(|| try_commit_reaper(&table, &child_arc, child_pid, reaper, true))
+                            .flatten()
+                    })
+                {
+                    committed_outcome = Some(outcome);
+                } else {
+                    // root init absent / Zombie / Terminated: fail SAFE (deterministic
+                    // ppid, no dead-slot push) rather than panic — a panic on the teardown
+                    // path would re-open the abandonment class this slice closes.
+                    reparent_logged_leak(&child_arc, child_pid, root_init);
                 }
-                if anc_next_ppid == cur_anc {
-                    break;
+            }
+            if let Some(outcome) = committed_outcome {
+                woke_adopter |= outcome.woke;
+                if let Some(pid) = outcome.autoreap_pid {
+                    if autoreap_count < MAX_REAPER_BATCH {
+                        autoreap_pids[autoreap_count] = pid;
+                        autoreap_count += 1;
+                    }
                 }
-                cur_anc = anc_next_ppid;
-            }
-            if let Some(sr) = found_subreaper {
-                // Shift existing candidates right by 1 and place subreaper first.
-                let mut i = n;
-                while i > 0 {
-                    cands[i] = cands[i - 1];
-                    i -= 1;
+                if let Some(sigchld) = outcome.adopted_sigchld {
+                    if adopted_sigchld_count < MAX_REAPER_BATCH {
+                        adopted_sigchlds[adopted_sigchld_count] = Some(sigchld);
+                        adopted_sigchld_count += 1;
+                    }
                 }
-                cands[0] = Some(sr);
-                n += 1;
             }
         }
 
-        // STEP 2: commit to the first LIVE candidate that is neither the orphan
-        // itself nor the dying parent.
-        let mut committed = false;
-        let mut woke_any_adopter = false;
-        for slot in cands.iter().take(n) {
-            let cand = match *slot {
-                Some(c) => c,
-                None => continue,
-            };
-            if cand == child_pid || cand == dying_pid {
-                continue;
-            }
-            // G8: a multi-threaded init whose leader already exited is
-            // still the reaper; one of its live threads adopts.
-            let Some(reaper) = resolve_reaper_locked(&table, cand) else {
-                continue;
-            };
-            if reaper == child_pid || reaper == dying_pid {
-                continue;
-            }
-            if let Some(woke) = try_commit_reaper(&table, &child_arc, child_pid, reaper, true) {
-                committed = true;
-                woke_any_adopter |= woke;
-                break;
-            }
+        drop(table);
+
+        for &pid in &autoreap_pids[..autoreap_count] {
+            mark_thread_autoreap(pid);
         }
 
-        // STEP 3: root-init fallback — SAME one-lock-at-a-time protocol.
-        //
-        // Prefer the root namespace's REGISTERED init (published by
-        // `assign_pid_chain` when root pid 1 is created) over the bare
-        // ROOT_INIT_PID constant. The registration is identity-checked and
-        // cleared on detach, so it cannot name a recycled pid; the constant is
-        // only a last resort for very early boot, before pid 1 exists.
-        let root_init = crate::pid_namespace::ROOT_PID_NAMESPACE
-            .init_global_pid()
-            .unwrap_or(ROOT_INIT_PID);
+        for item in adopted_sigchlds[..adopted_sigchld_count].iter().flatten() {
+            let (adopter_pid, child_pid, claimed) = *item;
+            let parent_meta = get_process(adopter_pid).map(|p| {
+                let parent = p.lock();
+                let chld = parent
+                    .sigactions
+                    .get((crate::signal::Signal::SIGCHLD.as_u8() - 1) as usize);
+                let is_sigchld_ign = chld.handler == crate::signal::SIG_IGN;
+                let is_nocldwait = (chld.flags & crate::signal::SA_NOCLDWAIT) != 0;
+                let parent_user_ns = Arc::clone(&parent.user_ns);
+                let parent_pid_ns_id = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain)
+                    .map(|ns| ns.id().raw());
+                (
+                    is_sigchld_ign,
+                    is_nocldwait,
+                    parent_user_ns,
+                    parent_pid_ns_id,
+                )
+            });
+            deliver_sigchld_to_parent(adopter_pid, child_pid, &claimed, parent_meta.as_ref());
+        }
 
-        if !committed {
-            if child_pid == root_init {
-                // pid 1 can never be its own reaper.
-                reparent_logged_leak(&child_arc, child_pid, root_init);
-            } else if let Some(woke) = resolve_reaper_locked(&table, root_init).and_then(|reaper| {
-                (reaper != child_pid && reaper != dying_pid)
-                    .then(|| try_commit_reaper(&table, &child_arc, child_pid, reaper, true))
-                    .flatten()
-            }) {
-                woke_any_adopter |= woke;
-            } else {
-                // root init absent / Zombie / Terminated: fail SAFE (deterministic
-                // ppid, no dead-slot push) rather than panic — a panic on the teardown
-                // path would re-open the abandonment class this slice closes.
-                reparent_logged_leak(&child_arc, child_pid, root_init);
+        for &(target_pid, sig_num) in &pdeath_signals[..pdeath_count] {
+            if let Ok(sig) = crate::signal::Signal::from_raw(sig_num as i32) {
+                let _ = crate::signal::send_signal_kernel(target_pid, sig);
             }
         }
-        if woke_any_adopter {
-            woke_adopter = true;
+
+        if woke_adopter {
+            let _ = crate::signal::kernel_kick_published();
         }
-    }
-
-    drop(table);
-
-    for &(target_pid, sig_num) in &pdeath_signals[..pdeath_count] {
-        if let Ok(sig) = crate::signal::Signal::from_raw(sig_num as i32) {
-            let _ = crate::signal::send_signal_kernel(target_pid, sig);
-        }
-    }
-
-    if woke_adopter {
-        let _ = crate::signal::kernel_kick_published();
     }
 
     if !orphans.is_empty() {
@@ -28338,8 +28455,9 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
 /// set the child's ppid — each under its OWN PCB lock, NEVER both held at once (the
 /// residual-KILL fix). Returns `None` (⇒ advance the candidate cursor) if `cand` is
 /// absent from the table or is not a live reaper (Zombie/Terminated), or
-/// `Some(woke)` on adoption indicating whether an adopter waiter was woken for an
-/// already-reapable zombie.
+/// `Some(ReaperCommitOutcome)` on adoption indicating whether an adopter waiter was
+/// woken and any post-table-lock autoreap / `SIGCHLD` actions for an already-exited
+/// zombie adopted across process boundaries.
 ///
 /// The liveness check and the children push are one adopter-lock hold, atomic
 /// against the adopter's own teardown (which sets Zombie and drains its children
@@ -28351,12 +28469,12 @@ fn try_commit_reaper(
     child_pid: ProcessId,
     cand: ProcessId,
     reset_exit_signal: bool,
-) -> Option<bool> {
+) -> Option<ReaperCommitOutcome> {
     let adopter = match table.get(cand) {
         Some(Some(a)) => a.clone(),
         _ => return None,
     };
-    {
+    let (adopter_sigchld_ign, adopter_nocldwait) = {
         let mut adopter_proc = adopter.lock();
         if matches!(
             adopter_proc.state,
@@ -28374,15 +28492,29 @@ fn try_commit_reaper(
                 adopter_proc.children_incomplete = true;
             }
         }
-    } // adopter PCB lock dropped BEFORE the child lock — never both at once
-    let (zombie_reportable, still_switching_out) = {
+        if reset_exit_signal {
+            let chld = adopter_proc
+                .sigactions
+                .get((crate::signal::Signal::SIGCHLD.as_u8() - 1) as usize);
+            (
+                chld.handler == crate::signal::SIG_IGN,
+                (chld.flags & crate::signal::SA_NOCLDWAIT) != 0,
+            )
+        } else {
+            (false, false)
+        }
+    }; // adopter PCB lock dropped BEFORE the child lock — never both at once
+    let (zombie_reportable, still_switching_out, autoreap_pid, adopted_sigchld) = {
         let mut child = child_arc.lock();
         child.ppid = cand;
         if reset_exit_signal {
             // Linux `reparent_leader`: when adopted by a different process
             // (subreaper or init), reset exit_signal to SIGCHLD so the new
             // reaper receives SIGCHLD and ordinary `waitpid(-1, ...)` reaps it.
+            // Also clear `ptrace_exited_to_parent` because the original natural
+            // parent/tracer has exited and `cand` was never its tracer.
             child.exit_signal = crate::signal::Signal::SIGCHLD.as_u8();
+            child.ptrace_exited_to_parent = false;
         }
         bump_syscall_slow_event_seq();
         let reportable = child.state == ProcessState::Zombie
@@ -28391,10 +28523,42 @@ fn try_commit_reaper(
             && child.thread_group.members() == 1;
         let switching = child.on_cpu.load(Ordering::Acquire)
             || child.switch_reap_pending.load(Ordering::Acquire);
-        (reportable, switching)
+        // For cross-process adoption of an already-notified, unclaimed zombie
+        // with no active tracer reservation, apply the new parent's SIGCHLD
+        // disposition (SIG_IGN / SA_NOCLDWAIT auto-reap + SIGCHLD delivery).
+        // If `parent_notified` is still false, the child's own exit path has
+        // not yet claimed notification and will see our updated `ppid` and
+        // `exit_signal` once we release `PROCESS_TABLE`.
+        let eligible_adopted_zombie = reset_exit_signal
+            && reportable
+            && !child.ptrace_exit_pending_reap
+            && child.tracer_pid.is_none()
+            && !child.wait_claimed.load(Ordering::Acquire)
+            && !child.autoreap
+            && child.thread_group.parent_notified.load(Ordering::Acquire);
+        let mut autoreap_pid = None;
+        let mut adopted_sigchld = None;
+        if eligible_adopted_zombie {
+            if adopter_sigchld_ign || adopter_nocldwait {
+                child.autoreap = true;
+                autoreap_pid = Some(child_pid);
+            }
+            if !adopter_sigchld_ign {
+                adopted_sigchld = Some((
+                    cand,
+                    child_pid,
+                    ClaimedGroupExit::from_leader_locked(&child),
+                ));
+            }
+        }
+        (reportable, switching, autoreap_pid, adopted_sigchld)
     };
     if !zombie_reportable {
-        return Some(false);
+        return Some(ReaperCommitOutcome {
+            woke: false,
+            autoreap_pid: None,
+            adopted_sigchld: None,
+        });
     }
 
     // Adoption of a torn-down zombie leader:
@@ -28441,7 +28605,11 @@ fn try_commit_reaper(
             }
         }
     }
-    Some(woke)
+    Some(ReaperCommitOutcome {
+        woke,
+        autoreap_pid,
+        adopted_sigchld,
+    })
 }
 
 /// No live reaper exists. Set a deterministic ppid
@@ -29454,6 +29622,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         mm.pt_charged_frames.clear();
         mm.shared_fault_pt_frames.clear();
         mm.lazy_anon_resident_bytes = 0;
+        mm.private_file_resident_pages = 0;
         mm.locked_vm_bytes = 0;
         mm.mlockall_flags = 0;
         mm.membarrier_state = 0;
@@ -30711,17 +30880,33 @@ fn oom_resident_pages(state: &MmState) -> u64 {
             if entry.is_prot_none() {
                 total
             } else if entry.is_shared() {
-                // Shared-anonymous regions are demand-paged; charge
-                // only materialized resident pages to OOM selection.
-                let resident = state
-                    .shared_regions
-                    .get(&base)
-                    .map(|region| region.resident_pages())
-                    .unwrap_or(0);
+                // Shared-anonymous regions and `SharedFilePages`-backed `MAP_SHARED`
+                // file mappings count only materialized resident pages. Read-only
+                // demand-paged `MAP_SHARED` file pages (`shared_pages == None`) are
+                // accounted in `state.elf_charged_bytes` upon fault.
+                let resident = if let Some(region) = state.shared_regions.get(&base) {
+                    region.resident_pages()
+                } else if let Some(fr) = state.file_regions.get(&base) {
+                    fr.shared_pages
+                        .as_ref()
+                        .map(|sfp| sfp.resident_pages_for_range(fr.file_offset, fr.len))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 total.saturating_add(resident.saturating_mul(4096))
             } else if entry.is_lazy_anon() {
                 // Lazy private-anonymous regions track materialized resident
                 // pages in `state.lazy_anon_resident_bytes` below.
+                total
+            } else if entry.is_file()
+                && state
+                    .file_regions
+                    .get(&base)
+                    .is_some_and(|fr| fr.is_demand_paged())
+            {
+                // Demand-paged private regular-file regions track materialized
+                // resident pages in `state.private_file_resident_pages` below.
                 total
             } else {
                 total.saturating_add(crate::syscall::mmap_region_len(entry))
@@ -30737,6 +30922,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
     (rss_bytes as u64)
         .saturating_sub(eager_mremap_uncharged)
         .saturating_add(state.lazy_anon_resident_bytes)
+        .saturating_add((state.private_file_resident_pages as u64).saturating_mul(4096))
         .saturating_add(heap_pages.saturating_mul(4096))
         .saturating_add(state.elf_charged_bytes)
         .saturating_add(state.pt_charged_bytes)

@@ -2228,6 +2228,9 @@ fn fork_prepare_child_state(
             parent_mm.mbind_policies.as_slice(),
         )
         .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        let child_has_demand_private_file = child_file_regions
+            .values()
+            .any(|fr| !fr.shared && fr.is_demand_paged());
         let mut child_mm = crate::process::MmState {
             // next-phase #11 / R165-14 (CLOSED, was AD-02 tech-debt): the
             // child's region map is now a `FallibleOrderedMap`, adopted in
@@ -2270,6 +2273,11 @@ fn fork_prepare_child_state(
                 .saturating_sub(dontfork_vm_charged),
             lazy_anon_resident_bytes: parent_mm.lazy_anon_resident_bytes,
             hiwater_rss_kb: 0,
+            private_file_resident_pages: if child_has_demand_private_file {
+                parent_mm.private_file_resident_pages
+            } else {
+                0
+            },
             // POSIX mlock(2): memory locks are not inherited across fork().
             locked_vm_bytes: 0,
             mlockall_flags: 0,
@@ -4830,6 +4838,9 @@ pub fn handle_elf_demand_page_fault(
                     Some(MapStep::Ok) => {
                         if needs_per_page_charge {
                             mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_add(4096);
+                        } else if matches!(demand_source, DemandSource::PrivateFile { .. }) {
+                            mm.private_file_resident_pages =
+                                mm.private_file_resident_pages.saturating_add(1);
                         }
                         InstallOutcome::Mapped(is_current_as)
                     }

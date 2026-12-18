@@ -2196,15 +2196,23 @@ where
         } else {
             Signal::SIGTTOU
         };
-        let (sid, pgid, is_ctty, ignored_or_blocked) = {
+        let (sid, pgid, is_ctty, ignored_or_blocked, is_caught) = {
             let proc = proc_arc.lock();
             let ctty_raw = proc.thread_group.ctty_raw();
             let sid = proc.thread_group.sid();
             let pgid = proc.thread_group.pgid();
             let action = proc.sigactions.get((sig.as_u8() - 1) as usize);
             let ignored = action.handler == crate::signal::SIG_IGN;
+            let caught = action.handler != crate::signal::SIG_DFL
+                && action.handler != crate::signal::SIG_IGN;
             let blocked = (proc.blocked & sig.bit()) != 0;
-            (sid, pgid, ctty_raw == tty_ctty_id, ignored || blocked)
+            (
+                sid,
+                pgid,
+                ctty_raw == tty_ctty_id,
+                ignored || blocked,
+                caught,
+            )
         };
         if !is_ctty || tty_sid != Some(sid) || fg_pgid == 0 || pgid == fg_pgid {
             return Ok(());
@@ -2226,13 +2234,17 @@ where
         // If another thread in our group was selected to apply the job-control
         // stop and marked us `stopped`, park here with `defer_fatal = true` so
         // SIGKILL still unwinds the caller's cloned FileHandle before exit.
-        let stop_gen = {
+        let (stop_gen, caught_now) = {
             let proc = proc_arc.lock();
-            if proc.stopped && !proc.pending_kill.load(Ordering::Acquire) {
+            let act = proc.sigactions.get((sig.as_u8() - 1) as usize);
+            let caught_now =
+                act.handler != crate::signal::SIG_DFL && act.handler != crate::signal::SIG_IGN;
+            let stop_gen = if proc.stopped && !proc.pending_kill.load(Ordering::Acquire) {
                 Some(proc.generation)
             } else {
                 None
-            }
+            };
+            (stop_gen, caught_now)
         };
         if let Some(gen) = stop_gen {
             #[cfg(target_os = "none")]
@@ -2240,7 +2252,10 @@ where
             #[cfg(not(target_os = "none"))]
             let _ = gen;
         }
-        if crate::syscall::should_interrupt_blocking_wait(pid) {
+        // Unwind with EINTR when a signal is pending/fatal OR when SIGTTIN/SIGTTOU
+        // is handled (another thread may have claimed `shared_chosen` without
+        // stopping the group, so retrying in-kernel would spin and rebroadcast).
+        if is_caught || caught_now || crate::syscall::should_interrupt_blocking_wait(pid) {
             return Err(SyscallError::EINTR);
         }
         #[cfg(not(target_os = "none"))]
