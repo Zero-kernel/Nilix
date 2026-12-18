@@ -25299,11 +25299,19 @@ fn claim_group_exit_report_locked(
     group: &Arc<ThreadGroup>,
 ) -> Option<ProcessId> {
     let leader = table.get(leader_pid)?.as_ref()?;
-    let leader = leader.lock();
-    let reportable = Arc::ptr_eq(&leader.thread_group, group)
-        && leader.state == ProcessState::Zombie
-        && !leader.ptrace_exit_pending_reap
-        && leader.teardown_done.load(Ordering::Acquire);
+    let mut leader = leader.lock();
+    if !Arc::ptr_eq(&leader.thread_group, group) || leader.state != ProcessState::Zombie {
+        return None;
+    }
+    if leader.term_sig == 0 {
+        let (grp_sig, grp_dumped) = group.coredump_outcome();
+        if grp_sig != 0 {
+            leader.term_sig = grp_sig as u8;
+            leader.core_dumped = grp_dumped;
+        }
+    }
+    let reportable =
+        !leader.ptrace_exit_pending_reap && leader.teardown_done.load(Ordering::Acquire);
     (reportable && group.claim_parent_notification()).then_some(leader.ppid)
 }
 

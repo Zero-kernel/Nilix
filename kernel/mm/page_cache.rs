@@ -1906,14 +1906,16 @@ impl DetachedPageIndex {
         if !self.has_slots() {
             return;
         }
+        let key_range = (inode_id, 0)..=(inode_id, u64::MAX);
         for bucket in &self.buckets {
-            let mut guard = bucket.map.write();
-            if guard.is_empty() {
-                continue;
+            {
+                let guard = bucket.map.read();
+                if guard.is_empty() || guard.range(key_range.clone()).next().is_none() {
+                    continue;
+                }
             }
-            let before = guard.len();
-            guard.retain(|&(id, _), weak| id != inode_id && weak.strong_count() > 0);
-            let removed = before.saturating_sub(guard.len());
+            let mut guard = bucket.map.write();
+            let removed = guard.remove_range(key_range.clone());
             if removed > 0 {
                 self.total_slots.fetch_sub(removed, Ordering::AcqRel);
                 guard.release_empty_capacity();

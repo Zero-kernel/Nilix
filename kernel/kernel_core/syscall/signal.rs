@@ -2784,8 +2784,12 @@ pub(super) fn apply_default_at_safepoint(
         match action {
             SignalAction::Terminate => {
                 // Self-termination immediately follows after releasing all PCB owners.
-                if proc.tracer_pid.is_some() && proc.term_sig == 0 {
-                    proc.term_sig = sig.as_u8();
+                if proc.tracer_pid.is_some() || sig == crate::signal::Signal::SIGPIPE {
+                    if proc.term_sig == 0 {
+                        proc.term_sig = sig.as_u8();
+                    }
+                    proc.thread_group
+                        .record_term_sig_if_unset(sig.as_u8() as u32);
                 }
                 let _ = crate::process::request_process_exit_locked(
                     &mut proc,
@@ -3422,7 +3426,8 @@ pub(super) fn finish_signal_tail_step(
                 (frame.rax as i64, post_overlay_rip.unwrap_or(frame.rcx))
             }) {
                 *result = post_rax;
-                let expected_rax = if restart_nr.is_some_and(|(_, uncond)| uncond) {
+                let was_uncond = restart_nr.is_some_and(|(_, uncond)| uncond);
+                let expected_rax = if was_uncond {
                     SyscallError::ERESTARTNOINTR.as_i64()
                 } else {
                     SyscallError::EINTR.as_i64()
@@ -3432,6 +3437,14 @@ pub(super) fn finish_signal_tail_step(
                     || post_rax != expected_rax
                 {
                     *restart_nr = None;
+                    if was_uncond && post_rax == SyscallError::ERESTARTNOINTR.as_i64() {
+                        // Tracer edited RIP without replacing internal `-513`:
+                        // translate to `-EINTR` before saving any signal frame or returning.
+                        *result = SyscallError::EINTR.as_i64();
+                        let _ = with_current_syscall_frame_mut(pid, |frame, _| {
+                            frame.rax = *result as u64;
+                        });
+                    }
                 }
                 if post_rax != pre_rax || pre_rip.is_some_and(|r| post_rip != r) {
                     if let Some(re_arc) = get_process(pid) {

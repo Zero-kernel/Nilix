@@ -2833,7 +2833,9 @@ fn send_signal_inner_with_arc(
                 // is applied. Retain pending and wake if unblocked.
                 let is_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
                     && !proc.sleep_uninterruptible.load(Ordering::Acquire);
-                if (proc.blocked & signal.bit() == 0 || uncatchable_mask() & signal.bit() != 0)
+                if (proc.blocked & signal.bit() == 0
+                    || uncatchable_mask() & signal.bit() != 0
+                    || proc.sigwait_mask & signal.bit() != 0)
                     && (proc.state == ProcessState::Blocked || is_sleeping)
                     && !proc.stopped
                     && !proc.ptrace_stopped

@@ -2825,17 +2825,26 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
                             .map(|(r, _)| r)
                             .unwrap_or(frame_rcx);
                         *ret_val = post_rax;
-                        let expected_restart_rax =
-                            if restart_nr.is_some_and(|(_, unconditional)| unconditional) {
-                                SyscallError::ERESTARTNOINTR.as_i64()
-                            } else {
-                                SyscallError::EINTR.as_i64()
-                            };
+                        let was_unconditional =
+                            restart_nr.is_some_and(|(_, unconditional)| unconditional);
+                        let expected_restart_rax = if was_unconditional {
+                            SyscallError::ERESTARTNOINTR.as_i64()
+                        } else {
+                            SyscallError::EINTR.as_i64()
+                        };
                         if post_rax != pre_req_ret
                             || post_rip != pre_req_rip
                             || post_rax != expected_restart_rax
                         {
                             *restart_nr = None;
+                            if was_unconditional
+                                && post_rax == SyscallError::ERESTARTNOINTR.as_i64()
+                            {
+                                *ret_val = SyscallError::EINTR.as_i64();
+                                unsafe {
+                                    (*fp).rax = *ret_val as u64;
+                                }
+                            }
                         }
                         if proc.ptrace_interrupt_restart
                             && (post_rax != pre_req_ret || post_rip != pre_req_rip)
@@ -2986,14 +2995,20 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
                 .map(|(r, _)| r)
                 .unwrap_or(frame_rcx);
             *ret_val = post_rax;
-            let expected_restart_rax = if restart_nr.is_some_and(|(_, unconditional)| unconditional)
-            {
+            let was_unconditional = restart_nr.is_some_and(|(_, unconditional)| unconditional);
+            let expected_restart_rax = if was_unconditional {
                 SyscallError::ERESTARTNOINTR.as_i64()
             } else {
                 SyscallError::EINTR.as_i64()
             };
             if post_rax != pre_ret || post_rip != pre_stop_rip || post_rax != expected_restart_rax {
                 *restart_nr = None;
+                if was_unconditional && post_rax == SyscallError::ERESTARTNOINTR.as_i64() {
+                    *ret_val = SyscallError::EINTR.as_i64();
+                    unsafe {
+                        (*fp).rax = *ret_val as u64;
+                    }
+                }
             }
             if proc.ptrace_interrupt_restart && (post_rax != pre_ret || post_rip != pre_stop_rip) {
                 proc.ptrace_interrupt_restart = false;

@@ -350,6 +350,19 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
         self.entries.retain(|(key, value)| keep(key, value));
     }
 
+    /// Remove all entries whose keys lie within `range`, returning the count
+    /// removed. Uses O(log n) binary search on the ordered backing and never
+    /// scans keys outside the matching range.
+    pub fn remove_range<R: RangeBounds<K>>(&mut self, range: R) -> usize {
+        let (lo, hi) = self.bounds_to_indices(&range);
+        if lo >= hi {
+            return 0;
+        }
+        let removed = hi - lo;
+        self.entries.drain(lo..hi);
+        removed
+    }
+
     /// Iterate `(&K, &V)` in ascending key order.
     #[inline]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {

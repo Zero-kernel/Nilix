@@ -8026,6 +8026,7 @@ fn finish_syscall_tail_raw(
     // + poll_restore_sigmask_tail into ONE PCB lock, reusing `entry_proc` from
     // syscall entry so normal syscalls never re-acquire `PROCESS_TABLE`.
     let mut rseq_pid: Option<ProcessId> = None;
+    let orig_unconditional_restart = matches!(restart_nr, Some((_, true)));
     if let Some(pid) = current_pid() {
         // Wave 4 (Linux syscall-exit order): run tracee-side ptrace syscall-exit
         // stops (`PTRACE_EVENT_EXEC`, `ATTACH`/`INTERRUPT`, `PTRACE_SYSCALL` exit)
@@ -8149,7 +8150,10 @@ fn finish_syscall_tail_raw(
         // If a tracer canceled restart by editing RIP without replacing RAX,
         // convert the internal `-513` to `-EINTR` without rewinding the new RIP.
         let mut committed_unconditional_restart = false;
-        if !installed_handler_frame && ret_val == SyscallError::ERESTARTNOINTR.as_i64() {
+        if orig_unconditional_restart
+            && !installed_handler_frame
+            && ret_val == SyscallError::ERESTARTNOINTR.as_i64()
+        {
             if let Some((nr, true)) = restart_nr {
                 commit_unconditional_syscall_restart(pid, nr, &mut ret_val);
                 committed_unconditional_restart = true;
