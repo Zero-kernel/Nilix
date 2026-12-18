@@ -4205,7 +4205,9 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
                 return Err(SyscallError::EINVAL);
             }
             crate::pty::check_console_job_control(false)?;
-            Ok(0)
+            // Raw kernel console has no suspendable TX/RX flow-control queue;
+            // report unsupported rather than silently succeeding as a no-op.
+            Err(SyscallError::EOPNOTSUPP)
         }
         crate::pty::TCFLSH if console.is_some() => {
             crate::pty::check_console_job_control(false)?;

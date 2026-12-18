@@ -4838,8 +4838,31 @@ impl MmState {
     }
 
     /// Update and return this address space's resident high-water mark (KiB).
+    ///
+    /// Fast-paths in O(1) when the current conservative upper bound on resident
+    /// bytes cannot exceed the already-recorded high-water mark, avoiding
+    /// repeated `mmap_regions` scans while shrinking/unmapping fragmented arenas.
     #[inline]
     pub fn sample_hiwater_rss(&mut self) -> u32 {
+        if self.hiwater_rss_kb > 0
+            && self.shared_regions.is_empty()
+            && (self.mmap_regions.is_empty() || self.vm_charged_bytes > 0)
+        {
+            let ceil_pages = |bytes: usize| (bytes / 4096) as u64 + u64::from(bytes % 4096 != 0);
+            let heap_bytes = ceil_pages(self.brk)
+                .saturating_sub(ceil_pages(self.brk_start))
+                .saturating_mul(4096);
+            let upper_kb = self
+                .vm_charged_bytes
+                .saturating_add(self.lazy_anon_resident_bytes)
+                .saturating_add(heap_bytes)
+                .saturating_add(self.elf_charged_bytes)
+                .saturating_add(self.pt_charged_bytes)
+                / 1024;
+            if upper_kb <= self.hiwater_rss_kb as u64 {
+                return self.hiwater_rss_kb;
+            }
+        }
         let cur_kb = oom_resident_pages(self)
             .saturating_mul(4)
             .min(u32::MAX as u64) as u32;
@@ -7127,8 +7150,6 @@ struct CpuItimerState {
 
 struct CpuItimerSlot {
     state: Mutex<CpuItimerState>,
-    virt_debt_ns: AtomicU64,
-    prof_debt_ns: AtomicU64,
 }
 
 impl CpuItimerSlot {
@@ -7141,10 +7162,26 @@ impl CpuItimerSlot {
                 prof_rem_ns: 0,
                 prof_iv_ns: 0,
             }),
-            virt_debt_ns: AtomicU64::new(0),
-            prof_debt_ns: AtomicU64::new(0),
         }
     }
+}
+
+#[inline]
+fn add_packed_itimer_debt_ms(atom: &core::sync::atomic::AtomicU32, virt_ms: u32, prof_ms: u32) {
+    if virt_ms == 0 && prof_ms == 0 {
+        return;
+    }
+    let _ = atom.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let v = ((cur & 0xFFFF) as u16).saturating_add(virt_ms.min(u16::MAX as u32) as u16);
+        let p = ((cur >> 16) as u16).saturating_add(prof_ms.min(u16::MAX as u32) as u16);
+        Some((v as u32) | ((p as u32) << 16))
+    });
+}
+
+#[inline]
+fn clear_packed_itimer_debt_lane(atom: &core::sync::atomic::AtomicU32, is_prof: bool) {
+    let mask = if is_prof { 0x0000_FFFF } else { 0xFFFF_0000 };
+    atom.fetch_and(mask, Ordering::AcqRel);
 }
 
 static CPU_ITIMER_ALLOC_LOCK: Mutex<()> = Mutex::new(());
@@ -7241,13 +7278,13 @@ pub struct ThreadGroup {
     /// Bit-packed unreported job-control wait events:
     /// bits 0..8 = unreported stop signal (non-zero => WUNTRACED/WSTOPPED pending),
     /// bit 8     = unreported SIGCONT resume (1 => WCONTINUED pending).
-    job_wait_state: core::sync::atomic::AtomicU32,
+    job_wait_state: core::sync::atomic::AtomicU16,
     /// Single-winner atomic claim preventing concurrent SMP sibling threads from
     /// racing to write duplicate core dumps on the same thread group.
     core_dump_claimed: AtomicBool,
     /// Fatal signal recorded for the thread group (propagated to leader on exit
     /// so `wait4`/`waitid` observes `WIFSIGNALED`/`WCOREDUMP` even if a non-leader crashed).
-    group_term_sig: core::sync::atomic::AtomicU32,
+    group_term_sig: core::sync::atomic::AtomicU8,
     /// True iff a core dump succeeded for this thread group.
     group_core_dumped: AtomicBool,
     /// Accumulated user/system ticks (ms) from already-exited non-leader threads in this group.
@@ -7259,6 +7296,11 @@ pub struct ThreadGroup {
     children_maxrss_kb: core::sync::atomic::AtomicU32,
     /// Peak resident memory (KiB) captured for this thread group before teardown.
     exit_maxrss_kb: core::sync::atomic::AtomicU32,
+    /// Owner-bound deferred CPU-itimer tick debt (milliseconds) accumulated when
+    /// an IRQ tick contended on `CPU_ITIMER_SLOTS[slot].state`:
+    /// low 16 bits = `ITIMER_VIRTUAL` ms, high 16 bits = `ITIMER_PROF` ms.
+    /// Stored on the owning `ThreadGroup` so slot reuse can never charge another group.
+    itimer_debt_ms: core::sync::atomic::AtomicU32,
     /// Slot index in `CPU_ITIMER_SLOTS` (`CPU_ITIMER_SLOT_NONE` when both CPU itimers are disarmed).
     cpu_itimer_slot: core::sync::atomic::AtomicU8,
     /// Pending CPU-itimer delivery bits (`CPU_ITIMER_SIG_VTALRM` / `CPU_ITIMER_SIG_PROF`).
@@ -7304,9 +7346,9 @@ impl ThreadGroup {
             sid: core::sync::atomic::AtomicU32::new(0),
             has_execed: AtomicBool::new(false),
             ctty: AtomicU64::new(0),
-            job_wait_state: core::sync::atomic::AtomicU32::new(0),
+            job_wait_state: core::sync::atomic::AtomicU16::new(0),
             core_dump_claimed: AtomicBool::new(false),
-            group_term_sig: core::sync::atomic::AtomicU32::new(0),
+            group_term_sig: core::sync::atomic::AtomicU8::new(0),
             group_core_dumped: AtomicBool::new(false),
             exited_utime_ticks: core::sync::atomic::AtomicU32::new(0),
             exited_stime_ticks: core::sync::atomic::AtomicU32::new(0),
@@ -7314,6 +7356,7 @@ impl ThreadGroup {
             children_stime_ticks: core::sync::atomic::AtomicU32::new(0),
             children_maxrss_kb: core::sync::atomic::AtomicU32::new(0),
             exit_maxrss_kb: core::sync::atomic::AtomicU32::new(0),
+            itimer_debt_ms: core::sync::atomic::AtomicU32::new(0),
             cpu_itimer_slot: core::sync::atomic::AtomicU8::new(CPU_ITIMER_SLOT_NONE),
             itimer_pending_sigs: core::sync::atomic::AtomicU8::new(0),
         }
@@ -7463,18 +7506,17 @@ impl ThreadGroup {
     }
 
     fn apply_slot_deltas_locked(
-        slot: &CpuItimerSlot,
+        &self,
         st: &mut CpuItimerState,
         extra_user_ns: u64,
         extra_sys_ns: u64,
     ) -> u8 {
-        let virt_delta = slot
-            .virt_debt_ns
-            .swap(0, Ordering::AcqRel)
+        let packed = self.itimer_debt_ms.swap(0, Ordering::AcqRel);
+        let virt_delta = ((packed & 0xFFFF) as u64)
+            .saturating_mul(1_000_000)
             .saturating_add(extra_user_ns);
-        let prof_delta = slot
-            .prof_debt_ns
-            .swap(0, Ordering::AcqRel)
+        let prof_delta = ((packed >> 16) as u64)
+            .saturating_mul(1_000_000)
             .saturating_add(extra_user_ns)
             .saturating_add(extra_sys_ns);
         let mut fired = 0u8;
@@ -7501,7 +7543,7 @@ impl ThreadGroup {
                 if st.group_id != gid {
                     return None;
                 }
-                let fired = Self::apply_slot_deltas_locked(slot, st, 0, 0);
+                let fired = self.apply_slot_deltas_locked(st, 0, 0);
                 let pair = if is_prof {
                     (st.prof_iv_ns, st.prof_rem_ns)
                 } else {
@@ -7540,6 +7582,7 @@ impl ThreadGroup {
             let idx = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
             if idx >= MAX_CPU_ITIMERS {
                 if value_ns == 0 {
+                    clear_packed_itimer_debt_lane(&self.itimer_debt_ms, is_prof);
                     return Ok((0, 0));
                 }
                 let allocated = with_irq_safe_lock(&CPU_ITIMER_ALLOC_LOCK, |_| {
@@ -7557,8 +7600,7 @@ impl ThreadGroup {
                                 prof_rem_ns: if is_prof { value_ns } else { 0 },
                                 prof_iv_ns: if is_prof { interval_ns } else { 0 },
                             };
-                            slot.virt_debt_ns.store(0, Ordering::Release);
-                            slot.prof_debt_ns.store(0, Ordering::Release);
+                            self.itimer_debt_ms.store(0, Ordering::Release);
                             self.cpu_itimer_slot.store(i as u8, Ordering::Release);
                             return Ok(Some((0u64, 0u64)));
                         }
@@ -7575,7 +7617,7 @@ impl ThreadGroup {
                 if st.group_id != gid {
                     return None;
                 }
-                let fired = Self::apply_slot_deltas_locked(slot, st, 0, 0);
+                let fired = self.apply_slot_deltas_locked(st, 0, 0);
                 let prev = if is_prof {
                     let old = (st.prof_iv_ns, st.prof_rem_ns);
                     if value_ns == 0 {
@@ -7585,7 +7627,7 @@ impl ThreadGroup {
                         st.prof_rem_ns = value_ns;
                         st.prof_iv_ns = interval_ns;
                     }
-                    slot.prof_debt_ns.store(0, Ordering::Release);
+                    clear_packed_itimer_debt_lane(&self.itimer_debt_ms, true);
                     old
                 } else {
                     let old = (st.virt_iv_ns, st.virt_rem_ns);
@@ -7596,7 +7638,7 @@ impl ThreadGroup {
                         st.virt_rem_ns = value_ns;
                         st.virt_iv_ns = interval_ns;
                     }
-                    slot.virt_debt_ns.store(0, Ordering::Release);
+                    clear_packed_itimer_debt_lane(&self.itimer_debt_ms, false);
                     old
                 };
                 let both_disarmed = st.virt_rem_ns == 0 && st.prof_rem_ns == 0;
@@ -7619,6 +7661,10 @@ impl ThreadGroup {
 
     /// Hard-IRQ-safe tick accounting for `ITIMER_VIRTUAL` (user ns) and
     /// `ITIMER_PROF` (user + sys ns). Never blocks or allocates.
+    ///
+    /// When the slot lock is contended, debt is recorded on this owning
+    /// `ThreadGroup` (never on the shared slot) and a deferred drain is
+    /// scheduled so the final tick still fires even if all threads block.
     pub fn account_cpu_itimer_tick(&self, tgid: ProcessId, user_ns: u64, sys_ns: u64) {
         let idx = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
         if idx >= MAX_CPU_ITIMERS || (user_ns == 0 && sys_ns == 0) {
@@ -7626,23 +7672,71 @@ impl ThreadGroup {
         }
         let gid = self.id();
         let slot = &CPU_ITIMER_SLOTS[idx];
+        let mut contended = false;
         let fired = if let Some(mut st) = slot.state.try_lock() {
             if st.group_id != gid {
-                return;
+                // Slot was released/reused concurrently; recheck if this group
+                // acquired another slot and defer if still armed.
+                if (self.cpu_itimer_slot.load(Ordering::Acquire) as usize) < MAX_CPU_ITIMERS {
+                    contended = true;
+                }
+                0
+            } else {
+                self.apply_slot_deltas_locked(&mut st, user_ns, sys_ns)
             }
-            Self::apply_slot_deltas_locked(slot, &mut st, user_ns, sys_ns)
         } else {
-            if user_ns != 0 {
-                slot.virt_debt_ns.fetch_add(user_ns, Ordering::AcqRel);
-            }
-            let total_ns = user_ns.saturating_add(sys_ns);
-            if total_ns != 0 {
-                slot.prof_debt_ns.fetch_add(total_ns, Ordering::AcqRel);
-            }
+            contended = true;
             0
         };
+        if contended {
+            let user_ms = user_ns.saturating_add(999_999) / 1_000_000;
+            let total_ms = user_ns.saturating_add(sys_ns).saturating_add(999_999) / 1_000_000;
+            add_packed_itimer_debt_ms(
+                &self.itimer_debt_ms,
+                user_ms.min(u16::MAX as u64) as u32,
+                total_ms.min(u16::MAX as u64) as u32,
+            );
+            mark_cpu_itimer_pending(tgid);
+            return;
+        }
         if fired != 0 {
             self.enqueue_cpu_itimer_fire(tgid, fired);
+        }
+    }
+
+    /// Apply any owner-bound deferred tick debt under the validated slot lock.
+    fn flush_cpu_itimer_debt(&self) {
+        if self.itimer_debt_ms.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let gid = self.id();
+        loop {
+            let idx = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
+            if idx >= MAX_CPU_ITIMERS {
+                self.itimer_debt_ms.store(0, Ordering::Release);
+                return;
+            }
+            let slot = &CPU_ITIMER_SLOTS[idx];
+            let res = with_irq_safe_lock(&slot.state, |st| {
+                if st.group_id != gid {
+                    return None;
+                }
+                Some(self.apply_slot_deltas_locked(st, 0, 0))
+            });
+            match res {
+                Some(fired) => {
+                    if fired != 0 {
+                        self.itimer_pending_sigs.fetch_or(fired, Ordering::AcqRel);
+                    }
+                    return;
+                }
+                None => {
+                    if self.cpu_itimer_slot.load(Ordering::Acquire) as usize == idx {
+                        self.itimer_debt_ms.store(0, Ordering::Release);
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -7670,8 +7764,7 @@ impl ThreadGroup {
                 self.cpu_itimer_slot
                     .store(CPU_ITIMER_SLOT_NONE, Ordering::Release);
                 *st = CpuItimerState::default();
-                slot.virt_debt_ns.store(0, Ordering::Release);
-                slot.prof_debt_ns.store(0, Ordering::Release);
+                self.itimer_debt_ms.store(0, Ordering::Release);
             }
         });
     }
@@ -7680,6 +7773,7 @@ impl ThreadGroup {
     /// thread-group exit, recycle, or drop).
     pub fn disarm_cpu_itimers(&self) {
         self.itimer_pending_sigs.store(0, Ordering::Release);
+        self.itimer_debt_ms.store(0, Ordering::Release);
         let idx = self
             .cpu_itimer_slot
             .swap(CPU_ITIMER_SLOT_NONE, Ordering::AcqRel) as usize;
@@ -7692,8 +7786,6 @@ impl ThreadGroup {
             let mut st = slot.state.lock();
             if st.group_id == gid {
                 *st = CpuItimerState::default();
-                slot.virt_debt_ns.store(0, Ordering::Release);
-                slot.prof_debt_ns.store(0, Ordering::Release);
             }
         });
     }
@@ -7711,7 +7803,7 @@ impl ThreadGroup {
     #[inline]
     pub fn record_coredump_outcome(&self, sig: u32, dumped: bool) {
         self.group_core_dumped.store(dumped, Ordering::Release);
-        self.group_term_sig.store(sig, Ordering::Release);
+        self.group_term_sig.store(sig as u8, Ordering::Release);
     }
 
     /// Record a fatal terminating signal on the thread group if none has been
@@ -7719,23 +7811,23 @@ impl ThreadGroup {
     /// even when a non-leader died from a non-coredumping signal (e.g. `SIGPIPE`).
     #[inline]
     pub fn record_term_sig_if_unset(&self, sig: u32) {
-        let _ = self
-            .group_term_sig
-            .compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+        let _ =
+            self.group_term_sig
+                .compare_exchange(0, sig as u8, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Read `(group_term_sig, group_core_dumped)` recorded for this thread group.
     #[inline]
     pub fn coredump_outcome(&self) -> (u32, bool) {
-        let sig = self.group_term_sig.load(Ordering::Acquire);
+        let sig = self.group_term_sig.load(Ordering::Acquire) as u32;
         let dumped = self.group_core_dumped.load(Ordering::Acquire);
         (sig, dumped)
     }
 
     // ── N2.5: Process group, session, ctty, and job-control wait ledger ──
 
-    const JOB_WAIT_STOP_MASK: u32 = 0xFF;
-    const JOB_WAIT_CONTINUED_BIT: u32 = 1 << 8;
+    const JOB_WAIT_STOP_MASK: u16 = 0xFF;
+    const JOB_WAIT_CONTINUED_BIT: u16 = 1 << 8;
 
     /// Initialize default PGID/SID to `tgid` if not yet bound (boot/init/standalone PCB).
     #[inline]
@@ -7886,7 +7978,7 @@ impl ThreadGroup {
     #[inline]
     pub fn record_stop_event(&self, stop_sig: u8) {
         self.job_wait_state.store(
-            (stop_sig as u32) & Self::JOB_WAIT_STOP_MASK,
+            (stop_sig as u16) & Self::JOB_WAIT_STOP_MASK,
             Ordering::Release,
         );
     }
@@ -8871,6 +8963,11 @@ pub struct Process {
     /// True once `notify_parent_of_group_exit` marked this zombie leader for automatic
     /// reaping under `SIGCHLD = SIG_IGN` or `SA_NOCLDWAIT`.
     pub autoreap: bool,
+    /// True when this exiting child was ptrace-traced by its natural parent's
+    /// thread group (e.g. `PTRACE_TRACEME` on a zero-signal clone), preserving
+    /// implicit `__WALL` wait eligibility through final reap after teardown clears
+    /// `tracer_pid`.
+    pub ptrace_exited_to_parent: bool,
 
     /// 等待时间计数器（调度器tick数）
     ///
@@ -9899,6 +9996,7 @@ impl Process {
                 sys_ticks: _,
                 exit_signal: _,
                 autoreap: _,
+                ptrace_exited_to_parent: _,
                 wait_ticks: _,
                 wait_age_tick: _,
                 allowed_cpus: _,
@@ -10112,6 +10210,7 @@ impl Process {
         addr_of_mut!((*dst).sys_ticks).write(0);
         addr_of_mut!((*dst).exit_signal).write(crate::signal::Signal::SIGCHLD.as_u8());
         addr_of_mut!((*dst).autoreap).write(false);
+        addr_of_mut!((*dst).ptrace_exited_to_parent).write(false);
         // No deferred quota debt at birth.
         addr_of_mut!((*dst).cpu_quota_debt_ns).write(0);
         addr_of_mut!((*dst).cpu_quota_debt_cgid).write(0);
@@ -13497,6 +13596,7 @@ fn try_pop_recycled_pcb_for_fork(
                 sys_ticks: _,
                 exit_signal: _,
                 autoreap: _,
+                ptrace_exited_to_parent: _,
                 wait_ticks: _,
                 wait_age_tick: _,
                 allowed_cpus: _,
@@ -13688,6 +13788,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.sys_ticks = 0;
         proc.exit_signal = crate::signal::Signal::SIGCHLD.as_u8();
         proc.autoreap = false;
+        proc.ptrace_exited_to_parent = false;
         proc.cpu_quota_debt_ns = 0;
         proc.cpu_quota_debt_cgid = 0;
         proc.wait_ticks = 0;
@@ -19581,6 +19682,14 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
 /// Interrupts may be enabled while waiting; the entry IF state is restored on
 /// return. No scheduler-state rewrite may discard an unrelated I/O wait here.
 pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
+    wait_for_job_control_resume_opts(pid, generation, false);
+}
+
+/// Wait until a job-control or ptrace stop resumes (or is superseded by a fatal
+/// signal). When `defer_fatal` is true, observing `StopBarrierState::Fatal`
+/// restores interrupts and returns so callers holding cloned handles/guards
+/// (e.g. TTY/PTY I/O paths) unwind cleanly before syscall-return termination.
+pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, defer_fatal: bool) {
     use x86_64::instructions::interrupts;
 
     let entered_with_interrupts = interrupts::are_enabled();
@@ -19686,7 +19795,15 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
                 }
                 return;
             }
-            StopBarrierState::Fatal(code) => terminate_self_and_halt(pid, code),
+            StopBarrierState::Fatal(code) => {
+                if defer_fatal {
+                    if entered_with_interrupts {
+                        interrupts::enable();
+                    }
+                    return;
+                }
+                terminate_self_and_halt(pid, code);
+            }
             StopBarrierState::Wait => {}
         }
         if attempted_schedule {
@@ -22993,20 +23110,23 @@ mod thread_group_tests {
 
         // The leader is still running: the last thread leaving reports nothing.
         assert_eq!(group.leave_locked(), 1);
-        assert_eq!(claim_group_exit_report_locked(&table, 1, &group), None);
+        assert!(claim_group_exit_report_locked(&table, 1, &group).is_none());
 
         // A zombie leader whose teardown is not published is not reportable.
         leader.lock().state = ProcessState::Zombie;
-        assert_eq!(claim_group_exit_report_locked(&table, 1, &group), None);
+        assert!(claim_group_exit_report_locked(&table, 1, &group).is_none());
 
         // Torn down: reported to the leader's parent, exactly once.
         leader.lock().teardown_done.store(true, Ordering::Release);
-        assert_eq!(claim_group_exit_report_locked(&table, 1, &group), Some(7));
-        assert_eq!(claim_group_exit_report_locked(&table, 1, &group), None);
+        assert_eq!(
+            claim_group_exit_report_locked(&table, 1, &group).map(|c| c.ppid),
+            Some(7)
+        );
+        assert!(claim_group_exit_report_locked(&table, 1, &group).is_none());
 
         // A different group at the leader's pid is never reported.
         let other = Arc::new(ThreadGroup::new());
-        assert_eq!(claim_group_exit_report_locked(&table, 1, &other), None);
+        assert!(claim_group_exit_report_locked(&table, 1, &other).is_none());
 
         for pid in 0..4 {
             *table.get_mut(pid).unwrap() = None;
@@ -23040,12 +23160,10 @@ mod thread_group_tests {
         assert_eq!(group.get_cpu_itimer(99, false), (2_000_000, 2_000_000));
         assert_eq!(group.get_cpu_itimer(99, true), (0, 0));
 
-        // Disarming clears any pending debt so a fresh re-arm does not fire early.
+        // Disarming clears any pending owner-bound debt so a fresh re-arm does not fire early.
         let slot_idx = group.cpu_itimer_slot.load(Ordering::Acquire) as usize;
         assert!(slot_idx < MAX_CPU_ITIMERS);
-        CPU_ITIMER_SLOTS[slot_idx]
-            .virt_debt_ns
-            .store(5_000_000, Ordering::Release);
+        group.itimer_debt_ms.store(5, Ordering::Release);
         let prev = group.set_cpu_itimer(99, false, 0, 0).expect("disarm");
         assert_eq!(prev.0, 2_000_000);
         let _ = group.itimer_pending_sigs.swap(0, Ordering::AcqRel);
@@ -25168,6 +25286,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             Arc<crate::user_namespace::UserNamespace>,
             u8,
             bool,
+            u64,
+            u64,
+            i64,
         )>;
         let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
         let mut captured_exit_uid: Option<u32> = None;
@@ -25367,6 +25488,19 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 None
             };
             detached_tracer = tracer_handoff_meta.map(|(tpid, tgen)| {
+                let self_s = proc.sys_ticks as u64;
+                let self_u = proc.cpu_time.saturating_sub(self_s);
+                let (rep_u, rep_s, rep_maxrss) = if proc.tgid == pid {
+                    let (eu, es) = proc.thread_group.exited_member_ticks();
+                    let (cu, cs, cmax) = proc.thread_group.children_rusage();
+                    (
+                        self_u.saturating_add(eu).saturating_add(cu),
+                        self_s.saturating_add(es).saturating_add(cs),
+                        proc.thread_group.exit_maxrss_kb().max(cmax),
+                    )
+                } else {
+                    (self_u, self_s, proc.thread_group.exit_maxrss_kb())
+                };
                 (
                     tpid,
                     tgen,
@@ -25375,6 +25509,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     Arc::clone(&proc.user_ns),
                     proc.term_sig,
                     proc.core_dumped,
+                    rep_u,
+                    rep_s,
+                    rep_maxrss,
                 )
             });
             // G8: leave the live set exactly once. A leader that exits
@@ -25810,6 +25947,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // translate `si_uid` into the waiting tracer's user namespace.
         let mut notify_nonchild_tracer: Option<(ProcessId, ProcessId, u32, i32, i32)> = None;
         let mut reserved_for_nonchild_tracer = false;
+        let mut traced_by_natural_parent = false;
         if let Some((
             tpid,
             tgen,
@@ -25818,6 +25956,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             tracee_user_ns,
             term_sig,
             core_dumped,
+            rep_user_ticks,
+            rep_sys_ticks,
+            rep_maxrss_kb,
         )) = detached_tracer
         {
             let parent_tgid = get_process(parent_pid)
@@ -25861,6 +26002,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             term_sig,
                             core_dumped,
                             host_uid,
+                            user_ticks: rep_user_ticks,
+                            sys_ticks: rep_sys_ticks,
+                            maxrss_kb: rep_maxrss_kb,
                             claimed: false,
                         };
                         if tracer.ptrace_exit_reports.try_push(report).is_ok() {
@@ -25868,6 +26012,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             notify_nonchild_tracer =
                                 Some((tpid, view_pid, view_uid, cld_code, cld_status));
                         }
+                    } else {
+                        traced_by_natural_parent = true;
                     }
                 }
             }
@@ -25898,10 +26044,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         } else {
             false
         };
-        let (group, self_exit_on_cpu, still_reserved_for_tracer) = {
+        let (group, self_exit_on_cpu, still_reserved_for_tracer, claimed_self_exit) = {
             let mut proc = process.lock();
             proc.exit_uid = final_exit_uid;
             proc.ptrace_exit_tracer = None;
+            if traced_by_natural_parent {
+                proc.ptrace_exited_to_parent = true;
+            }
             if !reserved_for_nonchild_tracer {
                 proc.ptrace_exit_pending_reap = false;
             }
@@ -25915,6 +26064,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             {
                 proc.autoreap = true;
             }
+            let claimed_exit = ClaimedGroupExit::from_leader_locked(&proc);
             proc.teardown_done.store(true, Ordering::Release);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
@@ -25922,6 +26072,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 Arc::clone(&proc.thread_group),
                 self_exit_on_cpu,
                 still_reserved,
+                claimed_exit,
             )
         };
 
@@ -25953,7 +26104,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 group.members() == 1 && group.claim_parent_notification()
             };
             if report {
-                notify_parent_of_group_exit(parent_pid, pid, &group, self_exit_on_cpu);
+                notify_parent_of_group_exit(claimed_self_exit, pid, &group, self_exit_on_cpu);
             }
         } else {
             // A non-leader thread has no parent to report to; the deferred
@@ -25982,16 +26133,58 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     }
 }
 
+/// Exit metadata captured while holding the exiting leader's PCB lock at the
+/// moment parent notification is claimed, so a concurrent polling `wait` that
+/// reaps the leader before `notify_parent_of_group_exit` runs cannot lose its
+/// `exit_signal`, exit status, terminating signal, or namespace identities.
+#[derive(Clone, Copy, Debug)]
+struct ClaimedGroupExit {
+    ppid: ProcessId,
+    leader_generation: u64,
+    exit_signal: u8,
+    exit_code: i32,
+    term_sig: u8,
+    core_dumped: bool,
+    exit_pid_identity: crate::pid_namespace::ExitPidIdentity,
+    host_uid: Option<u32>,
+    already_autoreap: bool,
+}
+
+impl ClaimedGroupExit {
+    fn from_leader_locked(leader: &Process) -> Self {
+        let mut term_sig = leader.term_sig;
+        let mut core_dumped = leader.core_dumped;
+        if term_sig == 0 {
+            let (grp_sig, grp_dumped) = leader.thread_group.coredump_outcome();
+            if grp_sig != 0 {
+                term_sig = grp_sig as u8;
+                core_dumped = grp_dumped;
+            }
+        }
+        Self {
+            ppid: leader.ppid,
+            leader_generation: leader.generation,
+            exit_signal: leader.exit_signal,
+            exit_code: leader.exit_code.unwrap_or(0),
+            term_sig,
+            core_dumped,
+            exit_pid_identity: leader.exit_pid_identity,
+            host_uid: leader.user_ns.map_uid_from_ns(leader.exit_uid),
+            already_autoreap: leader.autoreap,
+        }
+    }
+}
+
 /// With `PROCESS_TABLE` held and the group's last non-leader
 /// just removed, claim the single report of the group's exit if the leader is a
-/// torn-down zombie of the same group. Returns the leader's parent.
+/// torn-down zombie of the same group. Returns the captured exit claim.
 fn claim_group_exit_report_locked(
     table: &AdmittedVec<Option<ProcessArc>>,
     leader_pid: ProcessId,
     group: &Arc<ThreadGroup>,
-) -> Option<ProcessId> {
+) -> Option<ClaimedGroupExit> {
     let leader_arc = table.get(leader_pid)?.as_ref()?;
-    let (ppid, check_autoreap) = {
+    let (mut claimed, check_autoreap) = {
         let mut leader = leader_arc.lock();
         if !Arc::ptr_eq(&leader.thread_group, group) || leader.state != ProcessState::Zombie {
             return None;
@@ -26013,17 +26206,23 @@ fn claim_group_exit_report_locked(
             && leader.tracer_pid.is_none()
             && leader.exit_signal == crate::signal::Signal::SIGCHLD.as_u8()
             && !leader.wait_claimed.load(Ordering::Acquire);
-        (leader.ppid, check_autoreap)
+        (
+            ClaimedGroupExit::from_leader_locked(&leader),
+            check_autoreap,
+        )
     };
     if check_autoreap {
-        let parent_autoreaps = table.get(ppid).and_then(Option::as_ref).is_some_and(|p| {
-            let parent = p.lock();
-            let chld = parent
-                .sigactions
-                .get((crate::signal::Signal::SIGCHLD.as_u8() - 1) as usize);
-            chld.handler == crate::signal::SIG_IGN
-                || (chld.flags & crate::signal::SA_NOCLDWAIT) != 0
-        });
+        let parent_autoreaps = table
+            .get(claimed.ppid)
+            .and_then(Option::as_ref)
+            .is_some_and(|p| {
+                let parent = p.lock();
+                let chld = parent
+                    .sigactions
+                    .get((crate::signal::Signal::SIGCHLD.as_u8() - 1) as usize);
+                chld.handler == crate::signal::SIG_IGN
+                    || (chld.flags & crate::signal::SA_NOCLDWAIT) != 0
+            });
         if parent_autoreaps {
             let mut leader = leader_arc.lock();
             if Arc::ptr_eq(&leader.thread_group, group)
@@ -26032,10 +26231,11 @@ fn claim_group_exit_report_locked(
                 && !leader.wait_claimed.load(Ordering::Acquire)
             {
                 leader.autoreap = true;
+                claimed.already_autoreap = true;
             }
         }
     }
-    Some(ppid)
+    Some(claimed)
 }
 
 /// Release a zombie leader's non-child tracer reservation once the
@@ -26080,18 +26280,21 @@ pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u
             && child.tgid == child_pid
             && child.teardown_done.load(Ordering::Acquire);
         if ready {
-            Some((child.ppid, Arc::clone(&child.thread_group)))
+            Some((
+                ClaimedGroupExit::from_leader_locked(&child),
+                Arc::clone(&child.thread_group),
+            ))
         } else {
             None
         }
     };
-    if let Some((parent_pid, group)) = notify {
+    if let Some((claimed, group)) = notify {
         let should_notify = {
             let _table = PROCESS_TABLE.read();
             group.members() == 1 && group.claim_parent_notification()
         };
         if should_notify {
-            notify_parent_of_group_exit(parent_pid, child_pid, &group, false);
+            notify_parent_of_group_exit(claimed, child_pid, &group, false);
         }
     }
 }
@@ -26131,71 +26334,54 @@ fn notify_parent_pcb_for_child_exit(
 
 /// Complete a group exit notification for a single- or multi-threaded parent.
 fn notify_parent_of_group_exit(
-    reported_parent: ProcessId,
+    claimed: ClaimedGroupExit,
     leader_pid: ProcessId,
     leader_group: &Arc<ThreadGroup>,
     self_exit_on_cpu: bool,
 ) {
-    struct ChildExitSnapshot {
+    struct LiveLeaderHandle {
         leader_arc: ProcessArc,
-        ppid: ProcessId,
-        exit_signal: u8,
-        exit_code: i32,
-        term_sig: u8,
-        core_dumped: bool,
-        exit_pid_identity: crate::pid_namespace::ExitPidIdentity,
-        host_uid: Option<u32>,
         can_autoreap: bool,
         already_autoreap: bool,
     }
 
-    let (parent_pid, parent_arc, child_snap) = {
+    let (parent_pid, parent_arc, snap, live_leader) = {
         let table = PROCESS_TABLE.lock();
-        let child_snap = table
+        let live = table
             .get(leader_pid)
             .and_then(Option::as_ref)
             .and_then(|leader_arc| {
                 let leader = leader_arc.lock();
-                if !Arc::ptr_eq(&leader.thread_group, leader_group) {
+                if !Arc::ptr_eq(&leader.thread_group, leader_group)
+                    || leader.generation != claimed.leader_generation
+                {
                     return None;
                 }
-                let mut term_sig = leader.term_sig;
-                let mut core_dumped = leader.core_dumped;
-                if term_sig == 0 {
-                    let (grp_sig, grp_dumped) = leader.thread_group.coredump_outcome();
-                    if grp_sig != 0 {
-                        term_sig = grp_sig as u8;
-                        core_dumped = grp_dumped;
-                    }
-                }
-                let host_uid = leader.user_ns.map_uid_from_ns(leader.exit_uid);
+                let updated = ClaimedGroupExit::from_leader_locked(&leader);
                 let can_autoreap = leader.state == ProcessState::Zombie
                     && leader.tgid == leader_pid
                     && leader.tracer_pid.is_none()
                     && !leader.ptrace_exit_pending_reap
                     && !leader.wait_claimed.load(Ordering::Acquire);
-                Some(ChildExitSnapshot {
-                    leader_arc: Arc::clone(leader_arc),
-                    ppid: leader.ppid,
-                    exit_signal: leader.exit_signal,
-                    exit_code: leader.exit_code.unwrap_or(0),
-                    term_sig,
-                    core_dumped,
-                    exit_pid_identity: leader.exit_pid_identity,
-                    host_uid,
-                    can_autoreap,
-                    already_autoreap: leader.autoreap,
-                })
+                Some((
+                    updated,
+                    LiveLeaderHandle {
+                        leader_arc: Arc::clone(leader_arc),
+                        can_autoreap,
+                        already_autoreap: leader.autoreap,
+                    },
+                ))
             });
-        let parent_pid = child_snap
-            .as_ref()
-            .map(|s| s.ppid)
-            .unwrap_or(reported_parent);
+        let (snap, live_leader) = match live {
+            Some((updated, handle)) => (updated, Some(handle)),
+            None => (claimed, None),
+        };
+        let parent_pid = snap.ppid;
         let parent_arc = table
             .get(parent_pid)
             .and_then(Option::as_ref)
             .map(Arc::clone);
-        (parent_pid, parent_arc, child_snap)
+        (parent_pid, parent_arc, snap, live_leader)
     };
     if parent_pid == 0 {
         return;
@@ -26215,10 +26401,7 @@ fn notify_parent_of_group_exit(
         (is_sigchld_ign, is_nocldwait, parent_user_ns, parent_pid_ns)
     });
 
-    let exit_signal = child_snap
-        .as_ref()
-        .map(|s| s.exit_signal)
-        .unwrap_or(crate::signal::Signal::SIGCHLD.as_u8());
+    let exit_signal = snap.exit_signal;
     let (is_sigchld_ign, is_nocldwait) = parent_meta
         .as_ref()
         .map(|(ign, nocldwait, _, _)| (*ign, *nocldwait))
@@ -26227,16 +26410,17 @@ fn notify_parent_of_group_exit(
     // POSIX / Linux `do_notify_parent`: when `exit_signal == SIGCHLD` and the
     // parent has `SIGCHLD = SIG_IGN` or `SA_NOCLDWAIT` (and no ptrace tracer),
     // automatically reap the exiting child instead of leaving a zombie.
-    if let Some(snap) = &child_snap {
-        if snap.already_autoreap {
+    if let Some(live) = &live_leader {
+        if live.already_autoreap {
             mark_thread_autoreap(leader_pid);
-        } else if snap.can_autoreap
+        } else if live.can_autoreap
             && exit_signal == crate::signal::Signal::SIGCHLD.as_u8()
             && (is_sigchld_ign || is_nocldwait)
         {
             let marked = {
-                let mut leader = snap.leader_arc.lock();
+                let mut leader = live.leader_arc.lock();
                 if Arc::ptr_eq(&leader.thread_group, leader_group)
+                    && leader.generation == claimed.leader_generation
                     && leader.state == ProcessState::Zombie
                     && leader.tgid == leader_pid
                     && leader.tracer_pid.is_none()
@@ -26258,38 +26442,34 @@ fn notify_parent_of_group_exit(
     // Build full POSIX `SIGCHLD` siginfo (mapped into parent's PID & user namespaces).
     if exit_signal == crate::signal::Signal::SIGCHLD.as_u8() {
         if !is_sigchld_ign {
-            let siginfo = if let (Some(snap), Some((_, _, parent_user_ns, parent_pid_ns))) =
-                (&child_snap, &parent_meta)
-            {
-                let view_pid = match parent_pid_ns {
-                    Some(ns) => snap.exit_pid_identity.pid_in(ns.id().raw()).unwrap_or(0),
-                    None => leader_pid,
-                };
-                let view_uid = snap
-                    .host_uid
-                    .and_then(|kuid| parent_user_ns.map_uid_to_ns(kuid))
-                    .unwrap_or(65534);
-                let (si_code, si_status) = if snap.term_sig != 0 {
-                    (
-                        if snap.core_dumped {
-                            crate::signal::CLD_DUMPED
-                        } else {
-                            crate::signal::CLD_KILLED
-                        },
-                        snap.term_sig as i32,
-                    )
+            let (view_pid, view_uid) =
+                if let Some((_, _, parent_user_ns, parent_pid_ns)) = &parent_meta {
+                    let vp = match parent_pid_ns {
+                        Some(ns) => snap.exit_pid_identity.pid_in(ns.id().raw()).unwrap_or(0),
+                        None => leader_pid,
+                    };
+                    let vu = snap
+                        .host_uid
+                        .and_then(|kuid| parent_user_ns.map_uid_to_ns(kuid))
+                        .unwrap_or(65534);
+                    (vp, vu)
                 } else {
-                    (crate::signal::CLD_EXITED, snap.exit_code & 0xff)
+                    (leader_pid, 65534)
                 };
-                crate::signal::SigInfo::sigchld(si_code, view_pid as i32, view_uid, si_status)
-            } else {
-                crate::signal::SigInfo::sigchld(
-                    crate::signal::CLD_EXITED,
-                    leader_pid as i32,
-                    65534,
-                    0,
+            let (si_code, si_status) = if snap.term_sig != 0 {
+                (
+                    if snap.core_dumped {
+                        crate::signal::CLD_DUMPED
+                    } else {
+                        crate::signal::CLD_KILLED
+                    },
+                    snap.term_sig as i32,
                 )
+            } else {
+                (crate::signal::CLD_EXITED, snap.exit_code & 0xff)
             };
+            let siginfo =
+                crate::signal::SigInfo::sigchld(si_code, view_pid as i32, view_uid, si_status);
             let _ = crate::signal::send_signal_kernel_with_info(
                 parent_pid,
                 crate::signal::Signal::SIGCHLD,
@@ -26299,9 +26479,7 @@ fn notify_parent_of_group_exit(
     } else if exit_signal != 0 {
         if let Some(sig) = crate::signal::Signal::from_index(exit_signal) {
             let (view_pid, view_uid) =
-                if let (Some(snap), Some((_, _, parent_user_ns, parent_pid_ns))) =
-                    (&child_snap, &parent_meta)
-                {
+                if let Some((_, _, parent_user_ns, parent_pid_ns)) = &parent_meta {
                     let vp = match parent_pid_ns {
                         Some(ns) => snap.exit_pid_identity.pid_in(ns.id().raw()).unwrap_or(0),
                         None => leader_pid,
@@ -27159,6 +27337,10 @@ pub struct PtraceExitReport {
     /// Host-mapped global KUID captured at tracee exit so `waitid` translates
     /// `si_uid` into the waiting tracer's user namespace even after reap.
     pub host_uid: Option<u32>,
+    /// Resource-usage snapshot captured at tracee exit for non-child ptrace `wait4`/`waitid`.
+    pub user_ticks: u64,
+    pub sys_ticks: u64,
+    pub maxrss_kb: i64,
     /// Atomically claimed by a consuming waiter before copying status to
     /// userspace (restored on copyout error; untouched by `WNOWAIT`).
     pub claimed: bool,
@@ -27667,13 +27849,16 @@ pub fn drain_cpu_itimers() {
             let Some(proc_arc) = get_process(tgid) else {
                 continue;
             };
-            let (group, group_id, sigs) = {
+            let (group, group_id) = {
                 let proc = proc_arc.lock();
                 let group = Arc::clone(&proc.thread_group);
-                let sigs = group.itimer_pending_sigs.swap(0, Ordering::AcqRel);
                 let gid = group.id();
-                (group, gid, sigs)
+                (group, gid)
             };
+            // Flush any owner-bound contended tick debt before reading pending
+            // signals and releasing idle one-shot slots.
+            group.flush_cpu_itimer_debt();
+            let sigs = group.itimer_pending_sigs.swap(0, Ordering::AcqRel);
             // Return idle CPU itimer slots once one-shot expirations leave both
             // timers disarmed; concurrent rearms stay intact under slot lock.
             group.disarm_cpu_itimers_keep_pending();
@@ -27975,7 +28160,8 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
         }
         if let Some(sibling) = sibling {
             if sibling != child_pid {
-                if let Some(woke) = try_commit_reaper(&table, &child_arc, child_pid, sibling) {
+                if let Some(woke) = try_commit_reaper(&table, &child_arc, child_pid, sibling, false)
+                {
                     woke_adopter |= woke;
                     continue;
                 }
@@ -28091,7 +28277,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
             if reaper == child_pid || reaper == dying_pid {
                 continue;
             }
-            if let Some(woke) = try_commit_reaper(&table, &child_arc, child_pid, reaper) {
+            if let Some(woke) = try_commit_reaper(&table, &child_arc, child_pid, reaper, true) {
                 committed = true;
                 woke_any_adopter |= woke;
                 break;
@@ -28115,7 +28301,7 @@ fn reparent_orphans(orphans: &[ProcessId], dying_pid: ProcessId, dying_group: &A
                 reparent_logged_leak(&child_arc, child_pid, root_init);
             } else if let Some(woke) = resolve_reaper_locked(&table, root_init).and_then(|reaper| {
                 (reaper != child_pid && reaper != dying_pid)
-                    .then(|| try_commit_reaper(&table, &child_arc, child_pid, reaper))
+                    .then(|| try_commit_reaper(&table, &child_arc, child_pid, reaper, true))
                     .flatten()
             }) {
                 woke_any_adopter |= woke;
@@ -28164,6 +28350,7 @@ fn try_commit_reaper(
     child_arc: &ProcessArc,
     child_pid: ProcessId,
     cand: ProcessId,
+    reset_exit_signal: bool,
 ) -> Option<bool> {
     let adopter = match table.get(cand) {
         Some(Some(a)) => a.clone(),
@@ -28191,6 +28378,12 @@ fn try_commit_reaper(
     let (zombie_reportable, still_switching_out) = {
         let mut child = child_arc.lock();
         child.ppid = cand;
+        if reset_exit_signal {
+            // Linux `reparent_leader`: when adopted by a different process
+            // (subreaper or init), reset exit_signal to SIGCHLD so the new
+            // reaper receives SIGCHLD and ordinary `waitpid(-1, ...)` reaps it.
+            child.exit_signal = crate::signal::Signal::SIGCHLD.as_u8();
+        }
         bump_syscall_slow_event_seq();
         let reportable = child.state == ProcessState::Zombie
             && child.teardown_done.load(Ordering::Acquire)
@@ -28737,8 +28930,8 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
 
         // Report the group only after this thread is fully
         // gone, so the parent's reap of the leader never overlaps it.
-        if let (Some(parent_pid), Some(group)) = (group_report, report_group) {
-            notify_parent_of_group_exit(parent_pid, tgid, &group, false);
+        if let (Some(claimed), Some(group)) = (group_report, report_group) {
+            notify_parent_of_group_exit(claimed, tgid, &group, false);
         }
     }
 }

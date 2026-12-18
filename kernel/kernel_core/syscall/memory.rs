@@ -6722,6 +6722,11 @@ fn sys_munmap_impl(
         if mm.is_range_sealed(addr, end) {
             return Err(SyscallError::EPERM);
         }
+        // Sample the resident high-water mark once at the top-level munmap entry
+        // rather than rescanning `mmap_regions` for every VMA in a multi-VMA range.
+        if allow_multi {
+            let _ = mm.sample_hiwater_rss();
+        }
 
         let exact_match = mm
             .mmap_regions
@@ -7003,7 +7008,6 @@ fn sys_munmap_impl(
                 let mut mm = mm_arc.lock();
                 let cgroup_id = proc.cgroup_id;
 
-                let _ = mm.sample_hiwater_rss();
                 let was_present = mm.mmap_regions.remove(&addr).is_some();
                 let uffd_removed = if was_present {
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
@@ -7468,7 +7472,6 @@ fn sys_munmap_impl(
 
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
-        let _ = mm.sample_hiwater_rss();
         let was_present = mm.mmap_regions.remove(&addr).is_some();
         let uffd_removed = if was_present {
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
@@ -12651,7 +12654,6 @@ fn evict_map_fixed_overlaps(
             let proc = process.lock();
             let mut mm = mm_arc.lock();
             let cgroup_id = proc.cgroup_id;
-            let _ = mm.sample_hiwater_rss();
             let was_present = mm.mmap_regions.remove(&vma_base).is_some();
             let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
@@ -13551,6 +13553,10 @@ pub(super) fn sys_madvise_on_cpu(
                 slot.set_pending_mprotect();
             }
         }
+        // Batch resident peak sampling once before discarding pages across targets.
+        if !targets.is_empty() {
+            let _ = mm.sample_hiwater_rss();
+        }
 
         drop(mm);
         (tgid, mm_root_phys, mm_arc, targets)
@@ -13619,7 +13625,6 @@ pub(super) fn sys_madvise_on_cpu(
         };
         let _proc = process.lock();
         let mut mm = mm_arc.lock();
-        let _ = mm.sample_hiwater_rss();
         if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
             if slot.is_pending_mprotect() {
                 let full_vma = clip_start == vma_base && clip_len == vma_len;

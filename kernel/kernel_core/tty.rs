@@ -334,10 +334,10 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
     // so a synchronous self-stop (e.g. default SIGTTIN/SIGTTOU) does not leave
     // other pipeline members running until SIGCONT resumes the caller.
     for &tgid in &targets[..count] {
-        let _ = crate::signal::send_signal_kernel(tgid, signal);
+        let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
     }
     if let Some(tgid) = self_tgid {
-        let _ = crate::signal::send_signal_kernel(tgid, signal);
+        let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
     }
 }
 

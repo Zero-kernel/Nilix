@@ -2223,6 +2223,23 @@ where
             }
         }
         crate::tty::deliver_signal_to_pgid(pgid, sig);
+        // If another thread in our group was selected to apply the job-control
+        // stop and marked us `stopped`, park here with `defer_fatal = true` so
+        // SIGKILL still unwinds the caller's cloned FileHandle before exit.
+        let stop_gen = {
+            let proc = proc_arc.lock();
+            if proc.stopped && !proc.pending_kill.load(Ordering::Acquire) {
+                Some(proc.generation)
+            } else {
+                None
+            }
+        };
+        if let Some(gen) = stop_gen {
+            #[cfg(target_os = "none")]
+            crate::process::wait_for_job_control_resume_opts(pid, gen, true);
+            #[cfg(not(target_os = "none"))]
+            let _ = gen;
+        }
         if crate::syscall::should_interrupt_blocking_wait(pid) {
             return Err(SyscallError::EINTR);
         }

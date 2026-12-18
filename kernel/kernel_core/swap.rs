@@ -1481,6 +1481,9 @@ fn swap_out_user_range_inner(
         }
     }
     let _swap_out_guard = SwapOutGuard(Arc::clone(&pinned_mm));
+    // Capture the address space's resident high-water mark once for the range
+    // instead of scanning `mmap_regions` on every swapped-out page.
+    let _ = pinned_mm.lock().sample_hiwater_rss();
 
     let mut owned_stage_buf;
     let stage_buf: &mut mm::AdmittedVec<u8> = match shared_stage_buf {
@@ -1894,7 +1897,6 @@ fn swap_out_user_range_inner(
                     }
                     .flatten();
                     if let Some(frame) = committed {
-                        let _ = mm_guard.sample_hiwater_rss();
                         if entry.is_lazy_anon() {
                             mm_guard.lazy_anon_resident_bytes =
                                 mm_guard.lazy_anon_resident_bytes.saturating_sub(0x1000);

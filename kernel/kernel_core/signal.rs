@@ -2134,6 +2134,16 @@ pub fn send_signal_kernel(pid: ProcessId, signal: Signal) -> Result<SignalAction
     send_process_signal(pid, signal, false, None, false, None)
 }
 
+/// Kernel-authoritative process-directed signal that defers fatal
+/// self-termination (and unwinds self-stop waits on fatal exit) so callers
+/// holding cloned file handles or softirq guards clean up before exit.
+pub fn send_signal_kernel_deferred(
+    pid: ProcessId,
+    signal: Signal,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(pid, signal, false, None, false, None, None, true)
+}
+
 /// Kernel-authoritative process-directed signal with explicit `SigInfo`
 /// (e.g. `ITIMER_REAL` / POSIX `timer_create(SIGEV_SIGNAL)` with `SI_TIMER`).
 pub fn send_signal_kernel_with_info(
@@ -3155,7 +3165,7 @@ fn send_signal_inner_with_arc(
     // a just-woken syscall may be Ready+on_cpu; it must not bypass self-stop.
     drop(process_arc);
     if needs_reschedule {
-        process::wait_for_job_control_resume(pid, target_generation);
+        process::wait_for_job_control_resume_opts(pid, target_generation, defer_self_terminate);
     }
 
     Ok(action)

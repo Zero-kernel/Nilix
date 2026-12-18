@@ -1314,30 +1314,9 @@ pub(super) fn sys_getrusage(
         return Err(SyscallError::EFAULT);
     }
 
-    let (tgid, self_u, self_s, exited_u, exited_s, maxrss_kb, single_member, group) = match entry_proc
-    {
-        Some(proc_arc) => {
-            let p = proc_arc.lock();
-            let mm_peak = p.mm.lock().sample_hiwater_rss();
-            p.thread_group.record_exit_maxrss_kb(mm_peak);
-            let maxrss = p.thread_group.exit_maxrss_kb() as i64;
-            let s = p.sys_ticks as u64;
-            let u = p.cpu_time.saturating_sub(s);
-            let (eu, es) = p.thread_group.exited_member_ticks();
-            (
-                p.tgid,
-                u,
-                s,
-                eu,
-                es,
-                maxrss,
-                p.thread_group.members() <= 1,
-                Arc::clone(&p.thread_group),
-            )
-        }
-        None => {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            crate::process::with_process_ref(pid, |proc_arc| {
+    let (tgid, self_u, self_s, exited_u, exited_s, maxrss_kb, single_member, group) =
+        match entry_proc {
+            Some(proc_arc) => {
                 let p = proc_arc.lock();
                 let mm_peak = p.mm.lock().sample_hiwater_rss();
                 p.thread_group.record_exit_maxrss_kb(mm_peak);
@@ -1355,16 +1334,40 @@ pub(super) fn sys_getrusage(
                     p.thread_group.members() <= 1,
                     Arc::clone(&p.thread_group),
                 )
-            })
-            .ok_or(SyscallError::ESRCH)?
-        }
-    };
+            }
+            None => {
+                let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+                crate::process::with_process_ref(pid, |proc_arc| {
+                    let p = proc_arc.lock();
+                    let mm_peak = p.mm.lock().sample_hiwater_rss();
+                    p.thread_group.record_exit_maxrss_kb(mm_peak);
+                    let maxrss = p.thread_group.exit_maxrss_kb() as i64;
+                    let s = p.sys_ticks as u64;
+                    let u = p.cpu_time.saturating_sub(s);
+                    let (eu, es) = p.thread_group.exited_member_ticks();
+                    (
+                        p.tgid,
+                        u,
+                        s,
+                        eu,
+                        es,
+                        maxrss,
+                        p.thread_group.members() <= 1,
+                        Arc::clone(&p.thread_group),
+                    )
+                })
+                .ok_or(SyscallError::ESRCH)?
+            }
+        };
 
     let mut rusage = Rusage::default();
     match who {
         RUSAGE_SELF => {
             let (total_u, total_s) = if single_member {
-                (self_u.saturating_add(exited_u), self_s.saturating_add(exited_s))
+                (
+                    self_u.saturating_add(exited_u),
+                    self_s.saturating_add(exited_s),
+                )
             } else {
                 thread_group_user_sys_ticks_total(tgid, &group)
             };

@@ -3829,15 +3829,65 @@ impl WaitChildRusage {
         let self_u = child.cpu_time.saturating_sub(self_s);
         let (exited_u, exited_s) = child.thread_group.exited_member_ticks();
         let (cu, cs, cmaxrss) = child.thread_group.children_rusage();
-        let recorded_rss = child.thread_group.exit_maxrss_kb();
-        let self_rss = if recorded_rss > 0 {
-            recorded_rss
+        let self_rss = if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated) {
+            let mm_peak = child.mm.lock().sample_hiwater_rss();
+            child.thread_group.record_exit_maxrss_kb(mm_peak);
+            child.thread_group.exit_maxrss_kb()
         } else {
-            (crate::process::compute_cgroup_charged_bytes(child) / 1024) as i64
+            let recorded_rss = child.thread_group.exit_maxrss_kb();
+            if recorded_rss > 0 {
+                recorded_rss
+            } else {
+                (crate::process::compute_cgroup_charged_bytes(child) / 1024) as i64
+            }
         };
         Self {
             utime_ticks: self_u.saturating_add(exited_u).saturating_add(cu),
             stime_ticks: self_s.saturating_add(exited_s).saturating_add(cs),
+            maxrss_kb: self_rss.max(cmaxrss),
+        }
+    }
+
+    /// Snapshot the entire live child thread group's CPU ticks (all live
+    /// members + already-reaped members + reaped grandchildren) and refreshed
+    /// resident high-water mark for `WUNTRACED`/`WCONTINUED`/ptrace-stop reports.
+    /// Must be called with NO `PROCESS_TABLE` or PCB lock held.
+    pub(super) fn refresh_live_group(child_pid: ProcessId, child_gen: u64, fallback: Self) -> Self {
+        let table = crate::process::PROCESS_TABLE.lock();
+        let Some(target_arc) = table.get(child_pid).and_then(|s| s.as_ref()) else {
+            return fallback;
+        };
+        let (child_tgid, group, self_rss) = {
+            let child = target_arc.lock();
+            if child.generation != child_gen {
+                return fallback;
+            }
+            let mm_peak = child.mm.lock().sample_hiwater_rss();
+            child.thread_group.record_exit_maxrss_kb(mm_peak);
+            (
+                child.tgid,
+                Arc::clone(&child.thread_group),
+                child.thread_group.exit_maxrss_kb(),
+            )
+        };
+        let mut live_u = 0u64;
+        let mut live_s = 0u64;
+        for slot in table.iter() {
+            if let Some(arc) = slot {
+                let p = arc.lock();
+                if p.tgid == child_tgid && Arc::ptr_eq(&p.thread_group, &group) {
+                    let s = p.sys_ticks as u64;
+                    let u = p.cpu_time.saturating_sub(s);
+                    live_u = live_u.saturating_add(u);
+                    live_s = live_s.saturating_add(s);
+                }
+            }
+        }
+        let (exited_u, exited_s) = group.exited_member_ticks();
+        let (cu, cs, cmaxrss) = group.children_rusage();
+        Self {
+            utime_ticks: live_u.saturating_add(exited_u).saturating_add(cu),
+            stime_ticks: live_s.saturating_add(exited_s).saturating_add(cs),
             maxrss_kb: self_rss.max(cmaxrss),
         }
     }
@@ -4548,7 +4598,8 @@ where
                 let child = child_proc.lock();
                 if child.ppid == pid
                     && !child.autoreap
-                    && matches_clone_filter(opts.clone_filter, child.exit_signal)
+                    && (child.ptrace_exited_to_parent
+                        || matches_clone_filter(opts.clone_filter, child.exit_signal))
                     && child.wait_pid_in_namespace(&parent_namespace) == Some(want)
                     && child.state == ProcessState::Zombie
                     && child
@@ -4923,7 +4974,11 @@ where
                     view_pid: rep.view_pid,
                     event,
                     host_uid: Some(rep.host_uid),
-                    rusage: WaitChildRusage::default(),
+                    rusage: WaitChildRusage {
+                        utime_ticks: rep.user_ticks,
+                        stime_ticks: rep.sys_ticks,
+                        maxrss_kb: rep.maxrss_kb,
+                    },
                 };
                 if let Err(e) = publish(&outcome) {
                     let mut proc = parent.lock();
@@ -5095,6 +5150,7 @@ where
                     }
                     if !is_ptraced_by_me
                         && !is_ptrace_exited_for_me
+                        && !(child.ppid == pid && child.ptrace_exited_to_parent)
                         && !matches_clone_filter(opts.clone_filter, child.exit_signal)
                     {
                         continue;
@@ -5276,6 +5332,16 @@ where
             rusage,
         )) = reported_child
         {
+            let rusage = if matches!(
+                event,
+                WaitEventKind::Stopped(_)
+                    | WaitEventKind::Continued
+                    | WaitEventKind::PtraceEvent { .. }
+            ) {
+                WaitChildRusage::refresh_live_group(child_pid, child_gen, rusage)
+            } else {
+                rusage
+            };
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid: parent_view_pid,
@@ -5698,6 +5764,7 @@ where
                 }
                 if ptrace_live_owner.is_none()
                     && ptrace_exit_owner.is_none()
+                    && !(is_natural_child && child.ptrace_exited_to_parent)
                     && !matches_clone_filter(opts.clone_filter, child.exit_signal)
                 {
                     continue;
@@ -5882,7 +5949,11 @@ where
                 view_pid: rep.view_pid,
                 event,
                 host_uid: Some(rep.host_uid),
-                rusage: WaitChildRusage::default(),
+                rusage: WaitChildRusage {
+                    utime_ticks: rep.user_ticks,
+                    stime_ticks: rep.sys_ticks,
+                    maxrss_kb: rep.maxrss_kb,
+                },
             };
             if let Err(e) = publish(&outcome) {
                 if !nowait {
@@ -5933,6 +6004,16 @@ where
         if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, _cached_uid, rusage)) =
             found
         {
+            let rusage = if matches!(
+                event,
+                WaitEventKind::Stopped(_)
+                    | WaitEventKind::Continued
+                    | WaitEventKind::PtraceEvent { .. }
+            ) {
+                WaitChildRusage::refresh_live_group(child_pid, child_gen, rusage)
+            } else {
+                rusage
+            };
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid,
