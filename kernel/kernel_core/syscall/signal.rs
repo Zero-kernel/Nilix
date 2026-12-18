@@ -1899,22 +1899,33 @@ pub(super) fn sys_rt_sigtimedwait(
 
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    // RAII guard clearing `sigwait_mask` and `sleep_until_tick` on every exit path.
+    // RAII guard clearing `sigwait_mask` and `sleep_until_tick` on every exit path,
+    // and retargeting any blocked group-shared signals that were directed to this
+    // thread solely because of `sigwait_mask`.
     struct SigtimedwaitGuard<'a> {
+        pid: ProcessId,
         proc_arc: &'a ProcessArc,
     }
     impl Drop for SigtimedwaitGuard<'_> {
         fn drop(&mut self) {
-            let mut proc = self.proc_arc.lock();
-            proc.sigwait_mask = 0;
-            proc.sleep_until_tick
-                .store(0, core::sync::atomic::Ordering::Release);
-            if proc.state == ProcessState::Blocked {
-                proc.enter_ready_at(crate::get_ticks());
+            let retarget = {
+                let mut proc = self.proc_arc.lock();
+                proc.sigwait_mask = 0;
+                proc.sleep_until_tick
+                    .store(0, core::sync::atomic::Ordering::Release);
+                if proc.state == ProcessState::Blocked {
+                    proc.enter_ready_at(crate::get_ticks());
+                }
+                let released = proc.recalc_shared_signals_mask(false);
+                (released != 0).then(|| (Arc::clone(&proc.thread_group), released))
+            };
+            if let Some((group, released)) = retarget {
+                crate::process::retarget_shared_signals_mask(self.pid, &group, released);
             }
         }
     }
     let _guard = SigtimedwaitGuard {
+        pid,
         proc_arc: &proc_arc,
     };
 
@@ -1948,7 +1959,8 @@ pub(super) fn sys_rt_sigtimedwait(
                 return SigwaitStep::Abort;
             }
             if proc.tracer_pid.is_some()
-                && (proc.ptrace_request_stop_sig != 0 || proc.ptrace_pending_bits() != 0)
+                && (proc.ptrace_request_stop_sig != 0
+                    || crate::signal::has_ptrace_stop_signal_locked(&proc))
             {
                 return SigwaitStep::Traced;
             }
@@ -2005,8 +2017,15 @@ pub(super) fn sys_rt_sigtimedwait(
                     return Err(SyscallError::EINTR);
                 }
                 match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                    super::ptrace::WaitPtraceAction::None => {}
-                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::None => {
+                        if let Some(dl) = deadline_tick {
+                            if dl == 0 || crate::time::get_ticks() >= dl {
+                                return Err(SyscallError::EAGAIN);
+                            }
+                        }
+                        crate::drain_and_force_reschedule();
+                    }
+                    super::ptrace::WaitPtraceAction::ContinueWait => {}
                     super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
                         if let Some(dl) = deadline_tick.filter(|&d| d > 0) {
                             super::ptrace::save_ptrace_restart_deadline(pid, 128, dl);
@@ -2032,9 +2051,9 @@ pub(super) fn sys_rt_sigtimedwait(
                             .pending_kill
                             .load(core::sync::atomic::Ordering::Acquire)
                         && proc.exec_handoff.is_none()
-                        && ((proc.wait_pending_bits() | proc.ptrace_pending_bits())
-                            & (!proc.blocked | these))
-                            == 0
+                        && proc.ptrace_request_stop_sig == 0
+                        && (proc.wait_pending_bits() & (!proc.blocked | these)) == 0
+                        && (proc.ptrace_pending_bits() & these) == 0
                 });
                 if should_halt {
                     crate::wait_kick::halt_blocked_wait(snap);
@@ -2049,9 +2068,9 @@ pub(super) fn sys_rt_sigtimedwait(
                         .pending_kill
                         .load(core::sync::atomic::Ordering::Acquire)
                         || proc.exec_handoff.is_some()
-                        || ((proc.wait_pending_bits() | proc.ptrace_pending_bits())
-                            & (!proc.blocked | these))
-                            != 0
+                        || proc.ptrace_request_stop_sig != 0
+                        || (proc.wait_pending_bits() & (!proc.blocked | these)) != 0
+                        || (proc.ptrace_pending_bits() & these) != 0
                     {
                         if proc.state == ProcessState::Blocked {
                             proc.enter_ready_at(crate::get_ticks());
@@ -2070,9 +2089,9 @@ pub(super) fn sys_rt_sigtimedwait(
                         .pending_kill
                         .load(core::sync::atomic::Ordering::Acquire)
                         || proc.exec_handoff.is_some()
-                        || ((proc.wait_pending_bits() | proc.ptrace_pending_bits())
-                            & (!proc.blocked | these))
-                            != 0
+                        || proc.ptrace_request_stop_sig != 0
+                        || (proc.wait_pending_bits() & (!proc.blocked | these)) != 0
+                        || (proc.ptrace_pending_bits() & these) != 0
                     {
                         if proc.state == ProcessState::Blocked {
                             proc.enter_ready_at(crate::get_ticks());
@@ -2272,11 +2291,12 @@ pub(super) fn sys_sigaltstack(
 ///
 /// Only blocking I/O, wait, socket accept/send/recv (when no `SO_RCVTIMEO` /
 /// `SO_SNDTIMEO` is armed — checked by [`should_restart_syscall`]), `flock`,
-/// blocking `ioctl`, blocking FIFO `open`/`openat`, SysV/POSIX IPC without
-/// timeout, `fcntl(F_*SETLKW)`, and timeout-less `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`
-/// restart when returning `EINTR` into an `SA_RESTART` handler. Time-bounded
-/// waits (`nanosleep`, `poll`, `ppoll`, `select`, `pselect6`, `rt_sigsuspend`,
-/// `rt_sigtimedwait`, `recvmmsg`) and `connect` NEVER restart.
+/// blocking `ioctl`, blocking FIFO `open`/`openat`, POSIX message-queue waits
+/// without timeout, `fcntl(F_*SETLKW)`, and timeout-less
+/// `FUTEX_WAIT`/`FUTEX_WAIT_BITSET` restart when returning `EINTR` into an
+/// `SA_RESTART` handler. Time-bounded waits (`nanosleep`, `poll`, `ppoll`,
+/// `select`, `pselect6`, `rt_sigsuspend`, `rt_sigtimedwait`, `recvmmsg`),
+/// System V IPC (`semop`, `msgsnd`, `msgrcv`), and `connect` NEVER restart.
 #[inline]
 pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool {
     use seccomp::syscall_table as st;
@@ -2289,9 +2309,6 @@ pub(super) fn is_restartable_syscall(syscall_num: u64, args: &[u64; 6]) -> bool 
         | st::SYS_OPENAT
         | st::SYS_IOCTL
         | st::SYS_FLOCK
-        | st::SYS_SEMOP
-        | st::SYS_MSGSND
-        | st::SYS_MSGRCV
         | st::SYS_WAIT4
         | st::SYS_WAITID
         | st::SYS_ACCEPT
@@ -2431,6 +2448,52 @@ pub(super) fn choose_altstack_target(
 }
 
 #[inline]
+fn active_sigframe_stack_for_rsp(
+    rsp: u64,
+    signal_frames: &crate::signal_frame::SignalFrameTracker,
+) -> Option<crate::signal_frame::SigframeStack> {
+    let (floor, ceiling) = signal_frames.active_stack_bounds_for_rsp(rsp)?;
+    Some(crate::signal_frame::SigframeStack::AltStack {
+        floor,
+        ceiling,
+        on_main_stack: main_sigframe_stack(floor).is_some(),
+    })
+}
+
+/// Resolve stack provenance for a non-switching signal delivery while holding
+/// the task's PCB lock, falling back to active tracked signal-frame stack
+/// bounds when `SS_AUTODISARM` (or a replacement `sigaltstack(2)`) disarmed a
+/// `.bss` or heap alternate signal stack while an outer handler still runs on it.
+#[inline]
+fn resolve_sigframe_stack_locked(
+    rsp: u64,
+    proc: &crate::process::Process,
+) -> crate::signal_frame::SigframeStack {
+    if let Some(main) = main_sigframe_stack(rsp) {
+        return main;
+    }
+    let vma = {
+        let mm = proc.mm.lock();
+        locate_sigframe_vma(rsp, &mm.mmap_regions)
+    };
+    if let Some(active) = active_sigframe_stack_for_rsp(rsp, &proc.signal_frames) {
+        match vma {
+            crate::signal_frame::SigframeStack::Unlocatable => return active,
+            crate::signal_frame::SigframeStack::Mmap {
+                floor: vf,
+                ceiling: vc,
+            } => {
+                if active.layout_floor(rsp) >= vf && active.layout_ceiling(rsp) <= vc {
+                    return active;
+                }
+            }
+            _ => {}
+        }
+    }
+    vma
+}
+
+#[inline]
 fn build_signal_frame_record_locked(
     interrupted_rsp: u64,
     frame_base: u64,
@@ -2441,13 +2504,10 @@ fn build_signal_frame_record_locked(
     irq_context: bool,
 ) -> crate::signal_frame::SignalFrameRecord {
     let switched_from = if !skip_red_zone {
-        let caller_stack = match main_sigframe_stack(interrupted_rsp) {
-            Some(main) => main,
-            None if irq_context => resolve_sigframe_stack_irq(interrupted_rsp, proc),
-            None => {
-                let mm = proc.mm.lock();
-                locate_sigframe_vma(interrupted_rsp, &mm.mmap_regions)
-            }
+        let caller_stack = if irq_context {
+            resolve_sigframe_stack_irq(interrupted_rsp, proc)
+        } else {
+            resolve_sigframe_stack_locked(interrupted_rsp, proc)
         };
         match caller_stack {
             crate::signal_frame::SigframeStack::Unlocatable => None,
@@ -2565,20 +2625,6 @@ pub(super) fn sys_rt_sigreturn(
     // Copy uc_sigmask from user ucontext so handlers that modify uc_sigmask
     // (such as musl's SIGCANCEL handler during pthread_cancel) have their
     // updated signal mask installed atomically on return (SIGKILL/SIGSTOP stripped).
-    let uc_stack_va = uc_va
-        .checked_add(crate::signal_frame::SIGRETURN_UC_STACK_FROM_UC)
-        .unwrap_or(0);
-    let mut uc_stack_uninit =
-        [core::mem::MaybeUninit::<u8>::uninit(); crate::signal_frame::UC_STACK_SIZE];
-    if crate::usercopy::copy_from_user_uninit(&mut uc_stack_uninit, uc_stack_va as *const u8)
-        .is_err()
-    {
-        terminate_bad_signal_frame(pid);
-    }
-    let uc_stack_bytes: &[u8; crate::signal_frame::UC_STACK_SIZE] =
-        unsafe { &*(uc_stack_uninit.as_ptr() as *const [u8; crate::signal_frame::UC_STACK_SIZE]) };
-    let restored_uc_stack = parse_uc_stack_bytes(uc_stack_bytes);
-
     let sigmask_va = uc_va
         .checked_add(crate::signal_frame::SIGRETURN_SIGMASK_FROM_UC)
         .unwrap_or(0);
@@ -3544,8 +3590,7 @@ pub(super) fn finish_signal_tail_step(
                 Some(main) => main,
                 None => {
                     let proc = proc_arc.lock();
-                    let mm = proc.mm.lock();
-                    locate_sigframe_vma(ctx.rsp, &mm.mmap_regions)
+                    resolve_sigframe_stack_locked(ctx.rsp, &proc)
                 }
             };
             (ctx.rsp, true, s)
@@ -3855,10 +3900,25 @@ pub(super) fn resolve_sigframe_stack_irq(
     if let Some(main) = main_sigframe_stack(rsp) {
         return main;
     }
-    match proc.mm.try_lock() {
+    let vma = match proc.mm.try_lock() {
         Some(mm) => locate_sigframe_vma(rsp, &mm.mmap_regions),
-        None => crate::signal_frame::SigframeStack::Unlocatable,
+        None => return crate::signal_frame::SigframeStack::Unlocatable,
+    };
+    if let Some(active) = active_sigframe_stack_for_rsp(rsp, &proc.signal_frames) {
+        match vma {
+            crate::signal_frame::SigframeStack::Unlocatable => return active,
+            crate::signal_frame::SigframeStack::Mmap {
+                floor: vf,
+                ceiling: vc,
+            } => {
+                if active.layout_floor(rsp) >= vf && active.layout_ceiling(rsp) <= vc {
+                    return active;
+                }
+            }
+            _ => {}
+        }
     }
+    vma
 }
 
 /// SLICE 3b + N3.5: FPU/XSAVE state helpers for IRQ signal delivery.
@@ -4611,14 +4671,11 @@ fn deliver_exception_signal_on_return_inner(
                 if let Some(alt) = choose_altstack_target(interrupted_rsp, sa.flags, altstack) {
                     alt
                 } else {
-                    let s = match main_sigframe_stack(interrupted_rsp) {
-                        Some(main) => main,
-                        None => {
-                            let mm = proc_guard.mm.lock();
-                            locate_sigframe_vma(interrupted_rsp, &mm.mmap_regions)
-                        }
-                    };
-                    (interrupted_rsp, true, s)
+                    (
+                        interrupted_rsp,
+                        true,
+                        resolve_sigframe_stack_locked(interrupted_rsp, &proc_guard),
+                    )
                 };
             let rseq_info =
                 (proc_guard.rseq_addr != 0).then_some((proc_guard.rseq_addr, proc_guard.rseq_sig));
@@ -4752,14 +4809,8 @@ fn deliver_exception_signal_on_return_inner(
             {
                 proc.sigaltstack == altstack && alt_s == stack
             } else {
-                let cur_s = match main_sigframe_stack(interrupted_rsp) {
-                    Some(main) => main,
-                    None => {
-                        let mm = proc.mm.lock();
-                        locate_sigframe_vma(interrupted_rsp, &mm.mmap_regions)
-                    }
-                };
-                proc.sigaltstack == altstack && cur_s == stack
+                proc.sigaltstack == altstack
+                    && resolve_sigframe_stack_locked(interrupted_rsp, &proc) == stack
             };
             let sigactions = Arc::clone(&proc.sigactions);
             let mut actions = sigactions.lock();
@@ -5946,21 +5997,93 @@ mod signal_tests {
     }
 
     #[test]
+    fn nested_signal_on_disarmed_bss_altstack_stays_bounded_and_deliverable() {
+        use crate::signal::{SigAltStack, SA_ONSTACK, SS_AUTODISARM};
+
+        mm::publish_heap_budgets();
+        let bss_floor = 0x0040_8000u64;
+        let bss_size = 0x8000u64;
+        let bss_top = bss_floor + bss_size;
+        let req = StackT {
+            ss_sp: bss_floor,
+            ss_flags: SS_AUTODISARM as i32,
+            _pad: 0,
+            ss_size: bss_size as usize,
+        };
+        let (armed, _) = apply_sigaltstack_update(
+            SigAltStack::disabled(),
+            crate::elf_loader::USER_STACK_TOP as u64 - 0x400,
+            Some(req),
+        )
+        .expect("valid .bss SS_AUTODISARM altstack");
+
+        // Outer SA_ONSTACK delivery switches onto the .bss altstack.
+        let main_rsp = crate::elf_loader::USER_STACK_TOP as u64 - 0x400;
+        let (outer_rsp, outer_rz, outer_stack) =
+            choose_altstack_target(main_rsp, SA_ONSTACK, armed).expect("outer altstack");
+        assert_eq!(outer_rsp, bss_top);
+        assert!(!outer_rz);
+        let outer_layout = crate::signal_frame::compute_sigframe_layout_with_redzone(
+            outer_rsp,
+            outer_stack.layout_floor(outer_rsp),
+            outer_rz,
+        )
+        .expect("outer layout");
+
+        let mut tracker = crate::signal_frame::SignalFrameTracker::new();
+        let state = crate::signal_frame::try_alloc_signal_frame_state().expect("tracker state");
+        assert!(tracker.install_heap_state(state).is_none());
+        let outer_rec = crate::signal_frame::SignalFrameRecord::new(
+            outer_layout.frame_base,
+            bss_floor,
+            bss_top,
+            Some((main_rsp, crate::elf_loader::USER_STACK_TOP as u64)),
+        );
+        tracker.push(main_rsp, outer_rec);
+
+        // SS_AUTODISARM clears proc.sigaltstack upon outer handler entry.
+        let disarmed = SigAltStack::disabled();
+        let nested_rsp = outer_layout.frame_base - 0x80;
+        assert!(choose_altstack_target(nested_rsp, SA_ONSTACK, disarmed).is_none());
+        assert!(main_sigframe_stack(nested_rsp).is_none());
+
+        // Fallback stack resolution recovers the active .bss altstack bounds
+        // instead of failing closed as Unlocatable -> SIGSEGV.
+        let nested_stack = active_sigframe_stack_for_rsp(nested_rsp, &tracker)
+            .expect("nested delivery on disarmed .bss altstack must recover active bounds");
+        assert_eq!(
+            nested_stack,
+            crate::signal_frame::SigframeStack::AltStack {
+                floor: bss_floor,
+                ceiling: bss_top,
+                on_main_stack: false,
+            }
+        );
+        let nested_layout = crate::signal_frame::compute_sigframe_layout_with_redzone(
+            nested_rsp,
+            nested_stack.layout_floor(nested_rsp),
+            true,
+        )
+        .expect("nested layout must fit inside .bss altstack while preserving red zone");
+        assert!(nested_layout.frame_base >= bss_floor);
+        assert!(nested_layout.frame_base + nested_layout.len as u64 <= nested_rsp - 128);
+    }
+
+    #[test]
     fn sa_restart_includes_flock_ioctl_fifo_open_and_ipc_without_timeout() {
         use seccomp::syscall_table as st;
         let z = [0u64; 6];
-        for nr in [
-            st::SYS_FLOCK,
-            st::SYS_IOCTL,
-            st::SYS_OPEN,
-            st::SYS_OPENAT,
-            st::SYS_SEMOP,
-            st::SYS_MSGSND,
-            st::SYS_MSGRCV,
-        ] {
+        for nr in [st::SYS_FLOCK, st::SYS_IOCTL, st::SYS_OPEN, st::SYS_OPENAT] {
             assert!(
                 is_restartable_syscall(nr, &z),
                 "syscall {nr} must be restartable under SA_RESTART"
+            );
+        }
+        // Per Linux signal(7), System V IPC waits are never restarted even with SA_RESTART.
+        for nr in [st::SYS_SEMOP, st::SYS_MSGSND, st::SYS_MSGRCV] {
+            assert!(
+                !is_restartable_syscall(nr, &z),
+                "SysV IPC syscall {nr} must never be restarted under SA_RESTART"
             );
         }
         assert!(is_restartable_syscall(

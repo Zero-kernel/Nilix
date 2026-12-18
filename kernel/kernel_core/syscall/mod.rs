@@ -8040,18 +8040,12 @@ fn finish_syscall_tail_raw(
             };
             if is_traced {
                 drop(entry_proc.take());
-                let mut ptrace_restart = restart_nr.map(|(nr, _)| nr);
                 if let Some(exit_code) =
-                    ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut ptrace_restart)
+                    ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut restart_nr)
                 {
                     increment_counter(TraceCounter::SyscallExit, 1);
                     terminate_self_and_halt(pid, exit_code);
                 }
-                restart_nr = match (ptrace_restart, restart_nr) {
-                    (Some(nr), Some((_, uncond))) => Some((nr, uncond)),
-                    (Some(nr), None) => Some((nr, false)),
-                    (None, _) => None,
-                };
             }
         }
         let mut installed_handler_frame = false;
@@ -8102,7 +8096,7 @@ fn finish_syscall_tail_raw(
                         Err(err) => err.as_i64(),
                     };
                     if crate::process::active_ptrace_count() > 0 {
-                        let mut no_restart = None;
+                        let mut no_restart: Option<(u64, bool)> = None;
                         if let Some(exit_code) = ptrace::maybe_ptrace_syscall_exit_stop(
                             pid,
                             &mut ret_val,
@@ -8143,9 +8137,11 @@ fn finish_syscall_tail_raw(
         // signal handler frame was installed (e.g. signal consumed by a sibling
         // or disposition changed to SIG_IGN before syscall return): rewind RIP
         // by 2 bytes and reload the syscall number so userspace retries cleanly.
+        let mut committed_unconditional_restart = false;
         if !installed_handler_frame && ret_val == SyscallError::ERESTARTNOINTR.as_i64() {
             if let Some((nr, true)) = restart_nr {
                 commit_unconditional_syscall_restart(pid, nr, &mut ret_val);
+                committed_unconditional_restart = true;
             }
         }
         // If `PTRACE_INTERRUPT` unwound an interruptible wait under `PTRACE_SYSCALL`
@@ -8158,7 +8154,7 @@ fn finish_syscall_tail_raw(
             ptrace::maybe_commit_ptrace_interrupt_restart(
                 pid,
                 &mut ret_val,
-                installed_handler_frame,
+                installed_handler_frame || committed_unconditional_restart,
             );
         }
     } else {

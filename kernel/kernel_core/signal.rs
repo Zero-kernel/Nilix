@@ -2939,6 +2939,7 @@ fn send_signal_inner_with_arc(
             && proc.thread_group.members() > 1
             && proc.thread_group.shared_pending() & signal.bit() != 0
             && proc.blocked & signal.bit() != 0
+            && proc.sigwait_mask & signal.bit() == 0
         {
             proc.shared_chosen &= !signal.bit();
             retarget_group = Some(Arc::clone(&proc.thread_group));

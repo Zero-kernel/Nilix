@@ -475,6 +475,28 @@ impl SignalFrameTracker {
         self.depth() == 0
     }
 
+    /// Return `(stack_floor, stack_ceiling)` if `rsp` currently lies inside an
+    /// active (non-unwound) tracked signal frame's stack range.
+    ///
+    /// Preserves nested signal delivery on `.bss` or heap alternate signal
+    /// stacks after `SS_AUTODISARM` (or a replacement `sigaltstack(2)`) clears
+    /// `Process::sigaltstack` while the outer handler is still running on it.
+    #[inline]
+    pub fn active_stack_bounds_for_rsp(&self, rsp: u64) -> Option<(u64, u64)> {
+        let s = self.state.as_deref()?;
+        for i in (0..s.len as usize).rev() {
+            let rec = s.frames[i];
+            if rec.stack_floor < rec.stack_ceiling
+                && rsp > rec.stack_floor
+                && rsp <= rec.stack_ceiling
+                && !rec.is_unwound_by(rsp)
+            {
+                return Some((rec.stack_floor, rec.stack_ceiling));
+            }
+        }
+        None
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         self.inline_depth = 0;
