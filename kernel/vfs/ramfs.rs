@@ -2272,12 +2272,12 @@ impl RamFsInode {
         while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, next, last) {
             let page_index = page.index;
             next = page_index + 1;
+            let page_start = page_index * mm::PAGE_SIZE as u64;
+            let from = (start_u64.max(page_start) - page_start) as usize;
+            let to = (end_u64.min(page_start + mm::PAGE_SIZE as u64) - page_start) as usize;
             if page.is_uptodate() {
                 #[cfg(not(any(test, feature = "host_harness")))]
                 {
-                    let page_start = page_index * mm::PAGE_SIZE as u64;
-                    let from = (start_u64.max(page_start) - page_start) as usize;
-                    let to = (end_u64.min(page_start + mm::PAGE_SIZE as u64) - page_start) as usize;
                     let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
                         as *mut u8;
                     unsafe {
@@ -2285,7 +2285,11 @@ impl RamFsInode {
                     }
                 }
             }
-            mm::PAGE_CACHE.clear_dirty(&page);
+            // Only clear dirty when the entire page was zeroed; a partial tail
+            // zero (e.g. `ftruncate(fd, 2048)`) must preserve dirty bytes in `[0..from)`.
+            if from == 0 && to == mm::PAGE_SIZE {
+                mm::PAGE_CACHE.clear_dirty(&page);
+            }
             page.put();
         }
     }

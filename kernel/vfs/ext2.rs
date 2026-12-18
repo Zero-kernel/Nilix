@@ -20855,11 +20855,11 @@ impl Ext2Inode {
             if !page.is_uptodate() {
                 continue;
             }
+            let page_start = page_index * PAGE_SIZE as u64;
+            let from = start.max(page_start) - page_start;
+            let to = end.min(page_start + PAGE_SIZE as u64) - page_start;
             #[cfg(not(any(test, feature = "host_harness")))]
             {
-                let page_start = page_index * PAGE_SIZE as u64;
-                let from = start.max(page_start) - page_start;
-                let to = end.min(page_start + PAGE_SIZE as u64) - page_start;
                 let page_virt = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
                 // SAFETY: the page is resident and uptodate, `from..to` lies inside its
                 // PAGE_SIZE bytes, and the raw write guard plus the page I/O lock exclude
@@ -20868,7 +20868,11 @@ impl Ext2Inode {
                     core::ptr::write_bytes(page_virt.add(from as usize), 0, (to - from) as usize);
                 }
             }
-            PAGE_CACHE.clear_dirty(&page);
+            // Only clear dirty when the entire page was zeroed; a partial tail
+            // zero (e.g. `ftruncate(fd, 2048)`) must preserve dirty bytes in `[0..from)`.
+            if from == 0 && to == PAGE_SIZE as u64 {
+                PAGE_CACHE.clear_dirty(&page);
+            }
         }
     }
 
@@ -21953,6 +21957,7 @@ impl Ext2Inode {
         written: usize,
         cursor: u64,
         remaining: &[u8],
+        preserve_mapped_cache: bool,
     ) -> Result<(usize, u64), FsError> {
         let finish_err = |error: FsError| -> Result<(usize, u64), FsError> {
             if written == 0 {
@@ -22030,7 +22035,7 @@ impl Ext2Inode {
             cursor,
             remaining,
             None,
-            false,
+            preserve_mapped_cache,
             false,
             None,
         ) {
@@ -22143,7 +22148,13 @@ impl Ext2Inode {
                             fs.flush_all_dirty_inodes()?;
                             continue;
                         }
-                        return self.write_mutation(mode, data);
+                        return self.write_mutation_inner(
+                            mode,
+                            data,
+                            false,
+                            None,
+                            preserve_mapped_cache,
+                        );
                     }
                 }
             }
@@ -22197,6 +22208,7 @@ impl Ext2Inode {
                         written,
                         cursor,
                         &data[written..],
+                        preserve_mapped_cache,
                     );
                     drop(inode_guard);
                     return result;
@@ -22212,6 +22224,7 @@ impl Ext2Inode {
                             written,
                             cursor,
                             &data[written..],
+                            preserve_mapped_cache,
                         );
                         drop(inode_guard);
                         return result;
