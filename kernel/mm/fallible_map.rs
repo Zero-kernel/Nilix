@@ -363,6 +363,38 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
         removed
     }
 
+    /// Retain only entries in `range` for which `keep` returns true, returning
+    /// the count removed. Preserves strict ascending order and never scans
+    /// entries outside `[lo, hi)`.
+    pub fn retain_range<R, F>(&mut self, range: R, mut keep: F) -> usize
+    where
+        R: RangeBounds<K>,
+        F: FnMut(&K, &V) -> bool,
+    {
+        let (lo, hi) = self.bounds_to_indices(&range);
+        if lo >= hi {
+            return 0;
+        }
+        let mut write = lo;
+        for read in lo..hi {
+            let keep_entry = {
+                let (k, v) = &self.entries[read];
+                keep(k, v)
+            };
+            if keep_entry {
+                if write != read {
+                    self.entries.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        let removed = hi - write;
+        if removed > 0 {
+            self.entries.drain(write..hi);
+        }
+        removed
+    }
+
     /// Iterate `(&K, &V)` in ascending key order.
     #[inline]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {

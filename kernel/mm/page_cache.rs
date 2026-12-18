@@ -1864,6 +1864,50 @@ impl DetachedPageIndex {
         }
     }
 
+    /// Scan one detached bucket for the first live entry of `inode_id` in
+    /// `[lo..=hi]`, bulk-pruning any expired weak run encountered so repeated
+    /// range walks never rescan dead slots.
+    fn first_live_in_bucket(
+        &self,
+        bucket_idx: usize,
+        inode_id: InodeId,
+        lo: PageIndex,
+        hi: PageIndex,
+    ) -> Option<(PageIndex, Arc<PageCacheEntry>)> {
+        if lo > hi {
+            return None;
+        }
+        let mut hit: Option<(PageIndex, Arc<PageCacheEntry>)> = None;
+        let mut dead_bounds: Option<(PageIndex, PageIndex)> = None;
+        {
+            let guard = self.buckets[bucket_idx].map.read();
+            if guard.is_empty() {
+                return None;
+            }
+            for (&(_, page_idx), weak) in guard.range((inode_id, lo)..=(inode_id, hi)) {
+                if let Some(page) = weak.upgrade() {
+                    hit = Some((page_idx, page));
+                    break;
+                }
+                dead_bounds = match dead_bounds {
+                    Some((d_lo, _)) => Some((d_lo, page_idx)),
+                    None => Some((page_idx, page_idx)),
+                };
+            }
+        }
+        if let Some((d_lo, d_hi)) = dead_bounds {
+            let mut guard = self.buckets[bucket_idx].map.write();
+            let removed = guard.retain_range((inode_id, d_lo)..=(inode_id, d_hi), |_, w| {
+                w.strong_count() > 0
+            });
+            if removed > 0 {
+                self.total_slots.fetch_sub(removed, Ordering::AcqRel);
+                guard.release_empty_capacity();
+            }
+        }
+        hit
+    }
+
     fn next_inode_page(
         &self,
         inode_id: InodeId,
@@ -1873,44 +1917,52 @@ impl DetachedPageIndex {
         if first > last || !self.has_slots() {
             return None;
         }
+        // Always probe `first_stripe` first in order so sequential walks over a
+        // dense detached prefix finish in O(log n) on one bucket without ever
+        // falling into the all-bucket scan.
         let first_stripe = first >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
+        let first_stripe_hi = last
+            .min((first_stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT) | PAGE_CACHE_INDEX_STRIPE_MASK);
+        let first_bucket = PageCacheIndex::bucket_index_for_stripe(inode_id, first_stripe);
+        if let Some(hit) = self.first_live_in_bucket(first_bucket, inode_id, first, first_stripe_hi)
+        {
+            return Some(hit);
+        }
+        let Some(next_lo) = first_stripe_hi.checked_add(1) else {
+            return None;
+        };
+        if next_lo > last {
+            return None;
+        }
+        let next_stripe = next_lo >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
         let last_stripe = last >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
-        if last_stripe - first_stripe < PAGE_CACHE_INDEX_BUCKETS as u64 {
-            for stripe in first_stripe..=last_stripe {
-                let stripe_lo = first.max(stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT);
+        if last_stripe - next_stripe < PAGE_CACHE_INDEX_BUCKETS as u64 {
+            for stripe in next_stripe..=last_stripe {
+                let stripe_lo = next_lo.max(stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT);
                 let stripe_hi = last
                     .min((stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT) | PAGE_CACHE_INDEX_STRIPE_MASK);
                 let bucket_idx = PageCacheIndex::bucket_index_for_stripe(inode_id, stripe);
-                let guard = self.buckets[bucket_idx].map.read();
-                if guard.is_empty() {
-                    continue;
-                }
-                for (&(_, page_idx), weak) in
-                    guard.range((inode_id, stripe_lo)..=(inode_id, stripe_hi))
+                if let Some(hit) =
+                    self.first_live_in_bucket(bucket_idx, inode_id, stripe_lo, stripe_hi)
                 {
-                    if let Some(page) = weak.upgrade() {
-                        return Some((page_idx, page));
-                    }
+                    return Some(hit);
                 }
             }
             None
         } else {
             let mut best: Option<(PageIndex, Arc<PageCacheEntry>)> = None;
-            for bucket in &self.buckets {
-                let guard = bucket.map.read();
-                if guard.is_empty() {
-                    continue;
-                }
-                for (&(_, page_idx), weak) in guard.range((inode_id, first)..=(inode_id, last)) {
-                    if let Some(page) = weak.upgrade() {
-                        if best
-                            .as_ref()
-                            .map_or(true, |(best_idx, _)| page_idx < *best_idx)
-                        {
-                            best = Some((page_idx, page));
-                        }
-                        break;
-                    }
+            for bucket_idx in 0..PAGE_CACHE_INDEX_BUCKETS {
+                let hi = match best {
+                    Some((best_idx, _)) => match best_idx.checked_sub(1) {
+                        Some(bound) if bound >= next_lo => bound,
+                        _ => break,
+                    },
+                    None => last,
+                };
+                if let Some((page_idx, page)) =
+                    self.first_live_in_bucket(bucket_idx, inode_id, next_lo, hi)
+                {
+                    best = Some((page_idx, page));
                 }
             }
             best
