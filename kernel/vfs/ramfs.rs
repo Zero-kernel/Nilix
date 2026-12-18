@@ -4646,15 +4646,6 @@ impl Inode for RamFsInode {
             NodeKind::File { state } => state,
             _ => return Ok(()),
         };
-        let mut tmp = [0u8; mm::PAGE_SIZE];
-        #[cfg(not(any(test, feature = "host_harness")))]
-        {
-            let virt =
-                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
-            }
-        }
         let page_start = usize::try_from(page_index.saturating_mul(mm::PAGE_SIZE as u64))
             .map_err(|_| FsError::Invalid)?;
         let mut state = loop {
@@ -4672,6 +4663,19 @@ impl Inode for RamFsInode {
             }
             break guard;
         };
+        // Sample dirty generation and snapshot the live frame while holding
+        // `state_lock.write()` so concurrent unmaps serialize their `FileState`
+        // updates and any later dirty mark survives via `clear_dirty_if_gen`.
+        let snap_gen = page.dirty_generation();
+        let mut tmp = [0u8; mm::PAGE_SIZE];
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            let virt =
+                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            }
+        }
         if page_start < state.len() {
             let valid_len = (state.len() - page_start).min(mm::PAGE_SIZE);
             if valid_len > 0 {
@@ -4684,7 +4688,9 @@ impl Inode for RamFsInode {
                 meta.ctime = now;
             }
         }
-        mm::PAGE_CACHE.clear_dirty(page);
+        if let Some(gen) = snap_gen {
+            let _ = mm::PAGE_CACHE.clear_dirty_if_gen(page, gen);
+        }
         Ok(())
     }
 

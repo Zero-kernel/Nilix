@@ -20546,8 +20546,13 @@ impl Ext2Inode {
         // Flush any dirty buffered pages and evict clean cache pages before writing.
         let _ = self.flush_dirty_to_disk_with_fs(&fs)?;
         let _ = PAGE_CACHE.invalidate_range(self.cache_id, first_page, last_page);
-        let (written, _) =
-            self.write_mutation_inner(Ext2WriteMode::Positioned(offset), data, false, Some(align))?;
+        let (written, _) = self.write_mutation_inner(
+            Ext2WriteMode::Positioned(offset),
+            data,
+            false,
+            Some(align),
+            false,
+        )?;
         // Post-invalidate catches any reader that populated cache concurrently.
         let _ = PAGE_CACHE.invalidate_range(self.cache_id, first_page, last_page);
         if sync {
@@ -20579,7 +20584,7 @@ impl Ext2Inode {
             return Ok((0, self.size.load(Ordering::Acquire)));
         }
         let (written, end_offset) =
-            self.write_mutation_inner(Ext2WriteMode::Append, data, false, Some(align))?;
+            self.write_mutation_inner(Ext2WriteMode::Append, data, false, Some(align), false)?;
         if written > 0 {
             let start_off = end_offset.saturating_sub(written as u64);
             let first_page = start_off / PAGE_SIZE as u64;
@@ -22043,6 +22048,15 @@ impl Ext2Inode {
         mode: Ext2WriteMode,
         data: &[u8],
     ) -> Result<(usize, u64), FsError> {
+        self.write_buffered_mutation_inner(mode, data, false)
+    }
+
+    fn write_buffered_mutation_inner(
+        &self,
+        mode: Ext2WriteMode,
+        data: &[u8],
+        preserve_mapped_cache: bool,
+    ) -> Result<(usize, u64), FsError> {
         if !self.is_file_inner() {
             return Err(FsError::IsDir);
         }
@@ -22056,7 +22070,7 @@ impl Ext2Inode {
             return Ok((0, offset));
         }
         if !fs.buffered_writeback_enabled() {
-            return self.write_mutation(mode, data);
+            return self.write_mutation_inner(mode, data, false, None, preserve_mapped_cache);
         }
         if fs.dev.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -22114,7 +22128,7 @@ impl Ext2Inode {
                 drop(raw_guard);
                 let _ = self.flush_dirty_holding_write_lock(&fs)?;
                 drop(inode_guard);
-                return self.write_mutation(mode, data);
+                return self.write_mutation_inner(mode, data, false, None, preserve_mapped_cache);
             }
 
             // Pin canonical Arc in `fs.dirty_inodes` while linked so
@@ -22290,7 +22304,13 @@ impl Ext2Inode {
                 dirty.ts_dirty = true;
             }
             self.size.store(new_size, Ordering::Release);
-            let cached_dirty = {
+            let cached_dirty = if preserve_mapped_cache {
+                // Writeback snapshot originated from a live `MAP_SHARED` page:
+                // never copy the snapshot back over its source frame (which could
+                // erase newer concurrent stores) and keep external dirty accounting
+                // so `mmap_sync_page` can clear its sampled generation cleanly.
+                false
+            } else {
                 #[cfg(not(any(test, feature = "host_harness")))]
                 let page_copy_opt = {
                     let dirty = self.dirty.read();
@@ -22340,7 +22360,7 @@ impl Ext2Inode {
     /// per allocated block. Unsupported geometry is found before the first write. Earlier durable chunks are returned as a POSIX
     /// short-write prefix if a later chunk fails.
     fn write_mutation(&self, mode: Ext2WriteMode, data: &[u8]) -> Result<(usize, u64), FsError> {
-        self.write_mutation_inner(mode, data, false, None)
+        self.write_mutation_inner(mode, data, false, None, false)
     }
 
     fn write_mutation_inner(
@@ -22349,6 +22369,7 @@ impl Ext2Inode {
         data: &[u8],
         initializing: bool,
         direct_align: Option<usize>,
+        preserve_mapped_cache: bool,
     ) -> Result<(usize, u64), FsError> {
         if !initializing && !self.is_file_inner() {
             return Err(FsError::IsDir);
@@ -22482,7 +22503,7 @@ impl Ext2Inode {
             offset,
             data,
             None,
-            false,
+            preserve_mapped_cache,
             false,
             None,
         )
@@ -23436,6 +23457,8 @@ impl Ext2Inode {
                     &data[written..written + to_copy],
                     published_size,
                     ts,
+                    preserve_mapped_cache,
+                    expected_dirty_gen,
                 ) {
                     return fail(error, written);
                 }
@@ -24337,13 +24360,23 @@ impl Inode for Ext2Inode {
         let valid_len = file_size.saturating_sub(page_off).min(PAGE_SIZE as u64) as usize;
         if valid_len > 0 {
             if sync_to_disk {
-                let _ = self.write_at(page_off, &tmp[..valid_len])?;
+                let _ = self.write_mutation_inner(
+                    Ext2WriteMode::Positioned(page_off),
+                    &tmp[..valid_len],
+                    false,
+                    None,
+                    true,
+                )?;
                 if let Some(gen) = snap_gen {
                     let _ = PAGE_CACHE.clear_dirty_if_gen(page, gen);
                 }
                 mm::page_cache::record_pages_written(1);
             } else {
-                let _ = self.write_buffered_at(page_off, &tmp[..valid_len])?;
+                let _ = self.write_buffered_mutation_inner(
+                    Ext2WriteMode::Positioned(page_off),
+                    &tmp[..valid_len],
+                    true,
+                )?;
                 if let Some(gen) = snap_gen {
                     let _ = PAGE_CACHE.clear_dirty_if_gen(page, gen);
                 }

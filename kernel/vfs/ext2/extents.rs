@@ -1712,6 +1712,8 @@ impl Ext2Fs {
         chunk: &[u8],
         published_size: u64,
         ts: u32,
+        preserve_mapped_cache: bool,
+        expected_dirty_gen: Option<u64>,
     ) -> Result<(), FsError> {
         let block_size = self.block_size as usize;
 
@@ -1797,7 +1799,12 @@ impl Ext2Fs {
                     }
                     let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
                     inode.size.store(logical_size, Ordering::Release);
-                    inode.publish_cached_write(cursor, chunk, false);
+                    let _ = inode.publish_cached_write_inner(
+                        cursor,
+                        chunk,
+                        super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
+                        !preserve_mapped_cache,
+                    );
                     return Ok(());
                 }
 
@@ -1867,7 +1874,12 @@ impl Ext2Fs {
                 )?;
                 let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
                 inode.size.store(logical_size, Ordering::Release);
-                inode.publish_cached_write(cursor, chunk, false);
+                let _ = inode.publish_cached_write_inner(
+                    cursor,
+                    chunk,
+                    super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
+                    !preserve_mapped_cache,
+                );
                 return Ok(());
             }
 
@@ -1953,7 +1965,12 @@ impl Ext2Fs {
 
             let logical_size = inode.size.load(Ordering::Acquire).max(published_size);
             inode.size.store(logical_size, Ordering::Release);
-            inode.publish_cached_write(cursor, chunk, false);
+            let _ = inode.publish_cached_write_inner(
+                cursor,
+                chunk,
+                super::DirtyPublishMode::ClearIfGen(expected_dirty_gen),
+                !preserve_mapped_cache,
+            );
             return Ok(());
         }
 

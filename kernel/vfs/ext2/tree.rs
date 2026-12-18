@@ -722,6 +722,8 @@ impl Ext2Fs {
                 &empty_dir,
                 u64::from(size),
                 ts,
+                false,
+                None,
             );
         }
         self.ensure_tree_path(parent, raw, logical, journal, scratch, None)?;
