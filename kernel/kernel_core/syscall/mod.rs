@@ -476,6 +476,7 @@ pub enum SyscallError {
     EROFS = -30,        // 只读文件系统 (read-only filesystem)
     ENAMETOOLONG = -36, // 文件名过长 (filename too long)
     ENOLCK = -37,       // 无可用记录锁 (no record locks available)
+    EUSERS = -87,       // 用户数过多 (too many users / userns nesting depth)
     // Socket-related errors (Linux ABI)
     ENOTSOCK = -88,        // 套接字操作目标不是套接字
     EDESTADDRREQ = -89,    // 需要目标地址
@@ -499,6 +500,7 @@ pub enum SyscallError {
     ECONNABORTED = -103,   // 连接被中止 (accept on closed listener)
     ECONNRESET = -104,     // 连接被对端重置
     ENOBUFS = -105,        // No network buffer space available
+    ETOOMANYREFS = -109,   // Too many references: cannot splice / SCM_RIGHTS inflight cap
     // PI: Robust futex error
     EOWNERDEAD = -130, // PI: Robust futex - 锁持有者已退出
     EDEADLK = -35,     // PI parity: FUTEX_LOCK_PI on a lock the caller owns

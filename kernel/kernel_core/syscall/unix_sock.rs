@@ -454,19 +454,19 @@ fn parse_sendmsg_control(
     if msg_control.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    // Bound control buffer to prevent oversized staging allocations.
-    const MAX_CONTROL_BYTES: usize = 4096;
+    // Bound control buffer to prevent oversized staging allocations (Linux
+    // `sysctl_optmem_max = 81920`, returning ENOBUFS when exceeded).
+    const MAX_CONTROL_BYTES: usize = 81_920;
     if msg_controllen > MAX_CONTROL_BYTES {
-        return Err(SyscallError::EINVAL);
+        return Err(SyscallError::ENOBUFS);
     }
     validate_user_ptr(msg_control, msg_controllen)?;
     let mut buf = try_admitted_zeroed_buffer(HeapClass::SocketPayload, msg_controllen)?;
     copy_from_user(&mut buf, msg_control)?;
 
     // First pass: decode cmsg headers and collect raw fd numbers without holding
-    // Process lock.
-    let mut raw_fds = [0i32; SCM_MAX_FD];
-    let mut fd_count = 0usize;
+    // Process lock (heap-backed so SCM_MAX_FD = 253 adds zero stack frame bloat).
+    let mut raw_fds: AdmittedVec<i32> = AdmittedVec::new(HeapClass::SocketPayload);
     let mut explicit_cred: Option<UnixPeerCred> = None;
     let mut offset = 0usize;
 
@@ -508,17 +508,17 @@ fn parse_sendmsg_control(
                     return Err(SyscallError::EINVAL);
                 }
                 let n = data.len() / 4;
-                if fd_count.saturating_add(n) > SCM_MAX_FD {
+                if raw_fds.len().saturating_add(n) > SCM_MAX_FD {
                     return Err(SyscallError::EINVAL);
                 }
+                raw_fds.try_reserve(n).map_err(|_| SyscallError::ENOMEM)?;
                 for i in 0..n {
                     let b = i * 4;
                     let fd = i32::from_ne_bytes([data[b], data[b + 1], data[b + 2], data[b + 3]]);
                     if fd < 0 {
                         return Err(SyscallError::EBADF);
                     }
-                    raw_fds[fd_count] = fd;
-                    fd_count += 1;
+                    raw_fds.try_push(fd).map_err(|_| SyscallError::ENOMEM)?;
                 }
             }
             (SOL_SOCKET, SCM_CREDENTIALS) => {
@@ -559,6 +559,7 @@ fn parse_sendmsg_control(
         offset += step;
     }
 
+    let fd_count = raw_fds.len();
     if fd_count == 0 {
         return Ok((rights, explicit_cred));
     }
@@ -570,13 +571,16 @@ fn parse_sendmsg_control(
     // Second pass: under ONE Process lock, validate every FD + capability
     // (rejecting CapFlags::NOXFER), create fresh CapEntry snapshots (refcount=1),
     // and collect source CapIds for LSM DELEGATE mediation outside Process lock.
-    let mut delegate_caps = [cap::CapId::INVALID; SCM_MAX_FD];
-    let mut delegate_count = 0usize;
+    // Pre-reserve outside Process lock so no heap allocation happens under lock.
+    let mut delegate_caps: AdmittedVec<cap::CapId> = AdmittedVec::new(HeapClass::SocketPayload);
+    delegate_caps
+        .try_reserve_exact(fd_count)
+        .map_err(|_| SyscallError::ENOMEM)?;
     let mut leftover_fd: Option<InFlightFd> = None;
     let collect_err = {
         let proc = process.lock();
         let mut err: Option<SyscallError> = None;
-        for &fd in &raw_fds[..fd_count] {
+        for &fd in raw_fds.as_slice() {
             let Some(fd_obj) = proc.get_fd(fd) else {
                 err = Some(SyscallError::EBADF);
                 break;
@@ -588,8 +592,10 @@ fn parse_sendmsg_control(
                             err = Some(SyscallError::EPERM);
                             break;
                         }
-                        delegate_caps[delegate_count] = cid;
-                        delegate_count += 1;
+                        if delegate_caps.try_push(cid).is_err() {
+                            err = Some(SyscallError::ENOMEM);
+                            break;
+                        }
                         // Fresh CapEntry starts with refcount = 1 (never inherit
                         // the sender's dup refcount, which would leak the receiver's
                         // capability slot on close).
@@ -641,7 +647,7 @@ fn parse_sendmsg_control(
     }
 
     // Mandatory LSM mediation for every delegated capability (outside Process lock).
-    for &cid in &delegate_caps[..delegate_count] {
+    for &cid in delegate_caps.as_slice() {
         if let Err(e) = lsm::hook_task_cap_modify(proc_ctx, cid, lsm::cap_op::DELEGATE) {
             drop(rights);
             return Err(lsm_error_to_syscall(e));
@@ -2314,7 +2320,8 @@ pub(super) fn recv_unix_into_iovecs(
         // Serialize ancillary control messages (using the pre-reserved FD
         // numbers) and copy to user msg_control BEFORE committing reservations.
         if out_controllen > 0 {
-            let mut cmsg_buf = [0u8; CRED_CMSG_SPACE + CMSG_HDR_LEN + SCM_MAX_FD * 4 + 8];
+            let mut cmsg_buf =
+                try_admitted_zeroed_buffer(HeapClass::SocketPayload, out_controllen)?;
             if emit_cred {
                 let ucred = translate_peer_cred_for_caller(staged.chunk().sender_cred)?;
                 cmsg_buf[0..8].copy_from_slice(&CRED_CMSG_LEN.to_ne_bytes());

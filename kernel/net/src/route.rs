@@ -29,9 +29,9 @@ pub const RTF_GATEWAY: u16 = 0x0002;
 pub const RTF_HOST: u16 = 0x0004;
 
 /// Maximum IPv4 routes per network namespace (bounded to prevent DoS).
-pub const MAX_ROUTES_V4: usize = 64;
+pub const MAX_ROUTES_V4: usize = 1024;
 /// Maximum IPv6 routes per network namespace (bounded to prevent DoS).
-pub const MAX_ROUTES_V6: usize = 64;
+pub const MAX_ROUTES_V6: usize = 1024;
 
 /// Default MTU values.
 pub const DEFAULT_LO_MTU: u32 = 65536;
@@ -655,12 +655,29 @@ impl AtomicFibV6Slot {
 ///
 /// Readers execute [`Self::try_lookup_v4`] / [`Self::try_lookup_v6`] with zero
 /// locks, zero atomic writes, zero heap allocations, and zero `unsafe`.
+/// Writer-side scratch for [`FibRcuTable::publish`] kept inside `publish_lock`
+/// (in `.bss`) so publishing 1,024 IPv4/IPv6 routes puts zero arrays on the
+/// kernel stack.
+struct FibRcuPublishScratch {
+    v4_order: [u16; MAX_ROUTES_V4],
+    v6_order: [u16; MAX_ROUTES_V6],
+}
+
+impl FibRcuPublishScratch {
+    const fn zeroed() -> Self {
+        Self {
+            v4_order: [0u16; MAX_ROUTES_V4],
+            v6_order: [0u16; MAX_ROUTES_V6],
+        }
+    }
+}
+
 pub struct FibRcuTable {
     /// Generation sequence: `0` = unpublished, odd = writer active,
     /// even `>= 2` = published and consistent.
     seq: AtomicU64,
-    /// Serializes concurrent `publish(&self, ..)` writers without blocking readers.
-    publish_lock: spin::Mutex<()>,
+    /// Serializes concurrent `publish(&self, ..)` writers and owns sort scratch.
+    publish_lock: spin::Mutex<FibRcuPublishScratch>,
     v4_len: AtomicUsize,
     v6_len: AtomicUsize,
     v4: [AtomicFibV4Slot; MAX_ROUTES_V4],
@@ -672,7 +689,7 @@ impl FibRcuTable {
     pub const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            publish_lock: spin::Mutex::new(()),
+            publish_lock: spin::Mutex::new(FibRcuPublishScratch::zeroed()),
             v4_len: AtomicUsize::new(0),
             v6_len: AtomicUsize::new(0),
             v4: [const { AtomicFibV4Slot::zeroed() }; MAX_ROUTES_V4],
@@ -690,11 +707,10 @@ impl FibRcuTable {
     ///
     /// Serializes concurrent writers via `publish_lock`; readers remain lockless.
     pub fn publish(&self, table: &RouteTable) {
-        let _writer_guard = self.publish_lock.lock();
-        // Stable insertion sort by `(prefix_len DESC, metric ASC)` into tiny stack
-        // index arrays (`<= 64` bytes each) so equal `(prefix_len, metric)` ties
-        // preserve `RouteTable`'s first-inserted precedence.
-        let mut v4_order = [0u8; MAX_ROUTES_V4];
+        let mut scratch = self.publish_lock.lock();
+        // Stable insertion sort by `(prefix_len DESC, metric ASC)` into lock-owned
+        // u16 index scratch so equal `(prefix_len, metric)` ties preserve
+        // `RouteTable`'s first-inserted precedence with zero stack arrays.
         let v4_n = table.v4.len().min(MAX_ROUTES_V4);
         let mut v4_out = 0usize;
         for (i, r) in table.v4.iter().take(v4_n).enumerate() {
@@ -703,21 +719,20 @@ impl FibRcuTable {
             }
             let mut pos = v4_out;
             while pos > 0 {
-                let prev = &table.v4[v4_order[pos - 1] as usize];
+                let prev = &table.v4[scratch.v4_order[pos - 1] as usize];
                 let comes_before = r.prefix_len > prev.prefix_len
                     || (r.prefix_len == prev.prefix_len && r.metric < prev.metric);
                 if comes_before {
-                    v4_order[pos] = v4_order[pos - 1];
+                    scratch.v4_order[pos] = scratch.v4_order[pos - 1];
                     pos -= 1;
                 } else {
                     break;
                 }
             }
-            v4_order[pos] = i as u8;
+            scratch.v4_order[pos] = i as u16;
             v4_out += 1;
         }
 
-        let mut v6_order = [0u8; MAX_ROUTES_V6];
         let v6_n = table.v6.len().min(MAX_ROUTES_V6);
         let mut v6_out = 0usize;
         for (i, r) in table.v6.iter().take(v6_n).enumerate() {
@@ -726,17 +741,17 @@ impl FibRcuTable {
             }
             let mut pos = v6_out;
             while pos > 0 {
-                let prev = &table.v6[v6_order[pos - 1] as usize];
+                let prev = &table.v6[scratch.v6_order[pos - 1] as usize];
                 let comes_before = r.prefix_len > prev.prefix_len
                     || (r.prefix_len == prev.prefix_len && r.metric < prev.metric);
                 if comes_before {
-                    v6_order[pos] = v6_order[pos - 1];
+                    scratch.v6_order[pos] = scratch.v6_order[pos - 1];
                     pos -= 1;
                 } else {
                     break;
                 }
             }
-            v6_order[pos] = i as u8;
+            scratch.v6_order[pos] = i as u16;
             v6_out += 1;
         }
 
@@ -746,12 +761,12 @@ impl FibRcuTable {
         self.seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
 
-        for (dst_idx, &src_idx) in v4_order.iter().take(v4_out).enumerate() {
+        for (dst_idx, &src_idx) in scratch.v4_order.iter().take(v4_out).enumerate() {
             self.v4[dst_idx].store(table.v4[src_idx as usize]);
         }
         self.v4_len.store(v4_out, Ordering::Relaxed);
 
-        for (dst_idx, &src_idx) in v6_order.iter().take(v6_out).enumerate() {
+        for (dst_idx, &src_idx) in scratch.v6_order.iter().take(v6_out).enumerate() {
             self.v6[dst_idx].store(table.v6[src_idx as usize]);
         }
         self.v6_len.store(v6_out, Ordering::Relaxed);
@@ -1123,6 +1138,40 @@ mod tests {
             fib.try_lookup_v4(Ipv4Addr([172, 16, 5, 9]), Some(cfg.our_ip)),
             Some(RouteLookupV4::Gateway {
                 gw: Ipv4Addr([10, 0, 2, 50]),
+                ifindex: IFINDEX_ETH0,
+            })
+        );
+    }
+
+    #[test]
+    fn fib_rcu_publish_handles_more_than_256_routes_without_u8_wrap() {
+        let mut rt = RouteTable::new_loopback_only();
+        for i in 0..300u32 {
+            let b1 = ((i >> 8) & 0xff) as u8;
+            let b2 = (i & 0xff) as u8;
+            rt.add_v4(Ipv4RouteEntry {
+                dst: Ipv4Addr([10, b1, b2, 0]),
+                prefix_len: 24,
+                gateway: Some(Ipv4Addr([192, 168, b1, b2])),
+                ifindex: IFINDEX_ETH0,
+                metric: 100,
+                flags: RTF_UP | RTF_GATEWAY,
+            })
+            .expect("add route");
+        }
+        let fib = alloc::boxed::Box::new(FibRcuTable::new());
+        fib.publish(&rt);
+        assert_eq!(
+            fib.try_lookup_v4(Ipv4Addr([10, 1, 43, 9]), None),
+            Some(RouteLookupV4::Gateway {
+                gw: Ipv4Addr([192, 168, 1, 43]),
+                ifindex: IFINDEX_ETH0,
+            })
+        );
+        assert_eq!(
+            fib.try_lookup_v4(Ipv4Addr([10, 0, 0, 7]), None),
+            Some(RouteLookupV4::Gateway {
+                gw: Ipv4Addr([192, 168, 0, 0]),
                 ifindex: IFINDEX_ETH0,
             })
         );

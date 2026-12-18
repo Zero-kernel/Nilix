@@ -262,7 +262,7 @@ const RT_AF_UNSPEC: u8 = 0;
 const RT_AF_INET: u8 = 2;
 
 /// Maximum live Netlink sockets globally.
-const MAX_NETLINK_SOCKETS: usize = 256;
+const MAX_NETLINK_SOCKETS: usize = 2048;
 /// Maximum queued response datagrams per Netlink socket.
 const MAX_NETLINK_RX_MSGS: usize = 64;
 /// Maximum total queued bytes per Netlink socket (128 KiB).
@@ -3295,40 +3295,72 @@ fn handle_audit_request(
             let rate_limit = u32::from_ne_bytes([body[16], body[17], body[18], body[19]]);
             let backlog_limit = u32::from_ne_bytes([body[20], body[21], body[22], body[23]]);
 
-            let mut st = AUDIT_NETLINK_STATE.lock();
             const LOCKED_MUTATION_MASK: u32 = AUDIT_STATUS_ENABLED
                 | AUDIT_STATUS_FAILURE
                 | AUDIT_STATUS_PID
                 | AUDIT_STATUS_RATE_LIMIT
                 | AUDIT_STATUS_BACKLOG_LIMIT;
-            if st.enabled == 2 && (mask & LOCKED_MUTATION_MASK) != 0 {
-                // Immutable locked mode forbids ANY audit configuration mutation until reboot.
-                return Err(SyscallError::EPERM);
-            }
-            // Validate all requested fields BEFORE mutating any state so a failed
-            // `AUDIT_SET` is completely atomic (e.g. cannot lock `enabled = 2` on EINVAL).
+            // Validate all requested fields BEFORE allocating or mutating state
+            // so a failed `AUDIT_SET` is completely atomic (e.g. cannot lock
+            // `enabled = 2` on EINVAL or ENOMEM).
             if (mask & AUDIT_STATUS_ENABLED) != 0 && enabled > 2 {
                 return Err(SyscallError::EINVAL);
             }
             if (mask & AUDIT_STATUS_FAILURE) != 0 && failure > 2 {
                 return Err(SyscallError::EINVAL);
             }
-            if (mask & AUDIT_STATUS_ENABLED) != 0 {
-                st.enabled = enabled;
-            }
-            if (mask & AUDIT_STATUS_FAILURE) != 0 {
-                st.failure = failure;
-            }
-            if (mask & AUDIT_STATUS_PID) != 0 {
-                st.pid = pid;
-            }
-            if (mask & AUDIT_STATUS_RATE_LIMIT) != 0 {
-                st.rate_limit = rate_limit;
-            }
-            if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
-                st.backlog_limit = backlog_limit;
-            }
-            drop(st);
+
+            // Pre-allocate audit ring backlog buffer strictly OUTSIDE
+            // `AUDIT_NETLINK_STATE` lock if `AUDIT_STATUS_BACKLOG_LIMIT` is requested.
+            let prepared_backlog = if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
+                if AUDIT_NETLINK_STATE.lock().enabled == 2 {
+                    return Err(SyscallError::EPERM);
+                }
+                let max_cap = audit::DEFAULT_CAPACITY
+                    .saturating_mul(mm::heap_admission::admission_scale())
+                    .min(audit::MAX_CAPACITY);
+                let (buf, effective_cap) =
+                    audit::prepare_backlog_buffer(backlog_limit as usize, max_cap)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                Some((buf, effective_cap))
+            } else {
+                None
+            };
+
+            let displaced_backlog = {
+                let mut st = AUDIT_NETLINK_STATE.lock();
+                if st.enabled == 2 && (mask & LOCKED_MUTATION_MASK) != 0 {
+                    // Immutable locked mode forbids ANY audit configuration mutation until reboot.
+                    drop(st);
+                    drop(prepared_backlog);
+                    return Err(SyscallError::EPERM);
+                }
+                let displaced = if let Some((buf, effective_cap)) = prepared_backlog {
+                    let old = audit::install_backlog_buffer(buf);
+                    st.backlog_limit = if backlog_limit == 0 {
+                        0
+                    } else {
+                        effective_cap as u32
+                    };
+                    old
+                } else {
+                    None
+                };
+                if (mask & AUDIT_STATUS_ENABLED) != 0 {
+                    st.enabled = enabled;
+                }
+                if (mask & AUDIT_STATUS_FAILURE) != 0 {
+                    st.failure = failure;
+                }
+                if (mask & AUDIT_STATUS_PID) != 0 {
+                    st.pid = pid;
+                }
+                if (mask & AUDIT_STATUS_RATE_LIMIT) != 0 {
+                    st.rate_limit = rate_limit;
+                }
+                displaced
+            };
+            drop(displaced_backlog);
             if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
                 let ack = build_nlmsg_error(hdr, 0, port_id)?;
                 sock.enqueue_response(ack)?;

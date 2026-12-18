@@ -29,7 +29,7 @@ pub const MAX_UTS_NS_LEVEL: u8 = 32;
 pub const CLONE_NEWUTS: u64 = 0x0400_0000;
 
 /// Maximum number of UTS namespaces allowed system-wide.
-pub const MAX_UTS_NS_COUNT: u32 = 1024;
+pub const MAX_UTS_NS_COUNT: u32 = 4096;
 
 /// Current UTS namespace count (root starts at 1).
 static UTS_NS_COUNT: AtomicU32 = AtomicU32::new(1);

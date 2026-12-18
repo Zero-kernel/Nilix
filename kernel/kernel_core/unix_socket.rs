@@ -40,24 +40,23 @@ use crate::syscall::SyscallError;
 // ============================================================================
 
 /// Maximum simultaneously live `AF_UNIX` sockets globally.
-pub const UNIX_MAX_SOCKETS: usize = 256;
-/// Maximum pending connections in one listening socket's accept queue.
-pub const UNIX_MAX_BACKLOG: usize = 128;
-/// Default socket send/receive queue byte limit (64 KiB).
-pub const UNIX_DEFAULT_BUF_BYTES: usize = 64 * 1024;
+pub const UNIX_MAX_SOCKETS: usize = 4096;
+/// Maximum pending connections in one listening socket's accept queue (`net.core.somaxconn`).
+pub const UNIX_MAX_BACKLOG: usize = 4096;
+/// Default socket send/receive queue byte limit (Linux `rmem_default`/`wmem_default` = 212,992 B).
+pub const UNIX_DEFAULT_BUF_BYTES: usize = 212_992;
 /// Minimum configurable `SO_RCVBUF`/`SO_SNDBUF` (4 KiB).
 pub const UNIX_MIN_BUF_BYTES: usize = 4 * 1024;
-/// Maximum configurable `SO_RCVBUF`/`SO_SNDBUF` (256 KiB).
-pub const UNIX_MAX_BUF_BYTES: usize = 256 * 1024;
-/// Maximum single datagram / seqpacket / write payload (64 KiB).
-pub const UNIX_MAX_MSG_BYTES: usize = 64 * 1024;
-/// Maximum queued messages per socket receive queue.
-pub const UNIX_MAX_QUEUE_MSGS: usize = 64;
-/// Maximum `SCM_RIGHTS` file descriptors in a single `sendmsg(2)` call
-/// (must exceed `libwayland`'s `MAX_FDS_OUT = 28` batch limit).
-pub const SCM_MAX_FD: usize = 64;
+/// Maximum configurable `SO_RCVBUF`/`SO_SNDBUF` (4 MiB).
+pub const UNIX_MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single datagram / seqpacket / write payload (256 KiB).
+pub const UNIX_MAX_MSG_BYTES: usize = 256 * 1024;
+/// Maximum queued messages per socket receive queue (Linux `unix_max_dgram_qlen` = 512).
+pub const UNIX_MAX_QUEUE_MSGS: usize = 512;
+/// Maximum `SCM_RIGHTS` file descriptors in a single `sendmsg(2)` call (Linux `SCM_MAX_FD` = 253).
+pub const SCM_MAX_FD: usize = 253;
 /// Maximum simultaneously in-flight `SCM_RIGHTS` descriptors across the kernel.
-pub const UNIX_MAX_INFLIGHT_FDS: usize = 256;
+pub const UNIX_MAX_INFLIGHT_FDS: usize = 4096;
 /// Maximum `sun_path` length (Linux `UNIX_PATH_MAX`).
 pub const UNIX_PATH_MAX: usize = 108;
 /// Maximum abstract name length (`sun_path[1..108]`).
@@ -301,7 +300,7 @@ impl InFlightQuotaGuard {
                 }
             })
             .map(|_| Self)
-            .map_err(|_| SyscallError::ENFILE)
+            .map_err(|_| SyscallError::ETOOMANYREFS)
     }
 }
 
@@ -664,9 +663,9 @@ struct UnixInner {
     staged_front_len: Option<usize>,
     /// `AF_UNIX` socket IDs currently held in an active staged receive's
     /// `SCM_RIGHTS` array (visible to `check_rights_acyclic` until commit or
-    /// rollback releases ownership).
-    staged_unix_ids: [u64; SCM_MAX_FD],
-    staged_unix_len: u8,
+    /// rollback releases ownership). Heap-allocated lazily so sockets without
+    /// in-flight `AF_UNIX` FDs pay zero bytes for `SCM_MAX_FD = 253`.
+    staged_unix_ids: AdmittedVec<u64>,
 }
 
 impl UnixInner {
@@ -689,8 +688,7 @@ impl UnixInner {
             rx_in_progress: false,
             staged_slots: 0,
             staged_front_len: None,
-            staged_unix_ids: [0u64; SCM_MAX_FD],
-            staged_unix_len: 0,
+            staged_unix_ids: AdmittedVec::new(HeapClass::SocketPayload),
         }
     }
 }
@@ -1040,7 +1038,11 @@ impl UnixSocketState {
     #[inline]
     pub fn set_rcvbuf(&self, val: u32) {
         let clamped = val.clamp(UNIX_MIN_BUF_BYTES as u32, UNIX_MAX_BUF_BYTES as u32);
-        self.rcvbuf.store(clamped, Ordering::Release);
+        let prev = self.rcvbuf.swap(clamped, Ordering::AcqRel);
+        if clamped > prev {
+            let peer_id = self.inner.lock().peer_id;
+            self.notify_tx_capacity_growth(peer_id);
+        }
     }
 
     #[inline]
@@ -1359,24 +1361,16 @@ impl UnixSocketState {
                         let rcvbuf = peer.rcvbuf() as usize;
                         let self_flags = self.fast_flags.load(Ordering::Acquire);
                         let pflags = peer.fast_flags.load(Ordering::Acquire);
-                        let stream_ring_active = peer.ty == UnixSockType::Stream
-                            && (pflags & FAST_RING_READY) != 0
-                            && (pflags & FAST_SLOW_PATH) == 0
-                            && !peer.passcred()
-                            && !peer.has_bpf_filter();
                         let dgram_ring_active = peer.ty == UnixSockType::Dgram
                             && (pflags & FAST_RING_READY) != 0
                             && (pflags & (FAST_SLOW_PATH | FAST_DGRAM_RETARGETED)) == 0
                             && (self_flags & FAST_DGRAM_RETARGETED) == 0
                             && !peer.passcred()
                             && !peer.has_bpf_filter();
-                        let eff_cap = if stream_ring_active || dgram_ring_active {
-                            rcvbuf.min(UNIX_STREAM_RING_CAP)
-                        } else {
-                            rcvbuf
-                        };
+                        let eff_cap = rcvbuf;
                         let queued_bytes = peer.total_queued_bytes(&p);
-                        let has_byte_space = if dgram_ring_active {
+                        let has_byte_space = if dgram_ring_active && rcvbuf <= UNIX_STREAM_RING_CAP
+                        {
                             // Framed SOCK_DGRAM records use a 4-byte LE header; require room
                             // for at least a 1-byte datagram (or empty ring fallback).
                             queued_bytes == 0 || queued_bytes.saturating_add(4) < eff_cap
@@ -1483,6 +1477,7 @@ impl UnixSocketTable {
 }
 
 struct RightsGraphScratch {
+    seeds: [u64; SCM_MAX_FD],
     stack: [u64; UNIX_MAX_SOCKETS],
     visited: [u64; UNIX_MAX_SOCKETS],
     children: [u64; UNIX_MAX_SOCKETS],
@@ -1491,6 +1486,7 @@ struct RightsGraphScratch {
 impl RightsGraphScratch {
     const fn new() -> Self {
         Self {
+            seeds: [0u64; SCM_MAX_FD],
             stack: [0u64; UNIX_MAX_SOCKETS],
             visited: [0u64; UNIX_MAX_SOCKETS],
             children: [0u64; UNIX_MAX_SOCKETS],
@@ -2143,7 +2139,7 @@ pub fn close_unix_socket(id: u64) {
     // that caller finishes and drops the last `Arc<UnixSocketState>`.
     sock.set_fast_bits(FAST_CLOSED | FAST_SHUT_RD | FAST_SHUT_WR);
 
-    let (peer_id, drained_msgs, drained_children, drained_ring) = {
+    let (peer_id, drained_msgs, drained_children, drained_ring, drained_staged_ids) = {
         let mut inner = sock.inner.lock();
         inner.state = UnixConnState::Closed;
         inner.shut_flags = SHUT_RD_BIT | SHUT_WR_BIT;
@@ -2165,13 +2161,23 @@ pub fn close_unix_socket(id: u64) {
         );
         inner.queued_bytes = 0;
         inner.staged_slots = 0;
-        inner.staged_unix_len = 0;
+        let drained_staged_ids = core::mem::replace(
+            &mut inner.staged_unix_ids,
+            AdmittedVec::new(HeapClass::SocketPayload),
+        );
         let drained_children = core::mem::replace(
             &mut inner.accept_queue,
             AdmittedDeque::new(HeapClass::SocketObject),
         );
-        (peer_id, drained_msgs, drained_children, drained_ring)
+        (
+            peer_id,
+            drained_msgs,
+            drained_children,
+            drained_ring,
+            drained_staged_ids,
+        )
     };
+    drop(drained_staged_ids);
     drop(drained_ring);
 
     // Close and wake all local wait queues.
@@ -2239,19 +2245,46 @@ fn check_rights_acyclic(
     target_unix_id: u64,
     rights: &[InFlightFd],
 ) -> Result<(), SyscallError> {
-    let mut seeds = [0u64; SCM_MAX_FD];
     let mut slen = 0usize;
     for fd in rights {
         if let Some(uid) = fd.unix_id {
-            if slen < seeds.len() {
-                seeds[slen] = uid;
+            if slen < scratch.seeds.len() {
+                scratch.seeds[slen] = uid;
                 slen += 1;
             } else {
                 return Err(SyscallError::ELOOP);
             }
         }
     }
-    check_rights_acyclic_seeds(scratch, target_unix_id, &seeds[..slen])
+    check_rights_acyclic_from_scratch_seeds(scratch, target_unix_id, slen)
+}
+
+#[inline(never)]
+fn check_rights_acyclic_from_scratch_seeds(
+    scratch: &mut RightsGraphScratch,
+    target_unix_id: u64,
+    slen: usize,
+) -> Result<(), SyscallError> {
+    const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
+    let mut sp = 0usize;
+    let mut vlen = 0usize;
+
+    for i in 0..slen {
+        let uid = scratch.seeds[i];
+        if uid == target_unix_id {
+            return Err(SyscallError::ELOOP);
+        }
+        if !scratch.visited[..vlen].contains(&uid) {
+            if vlen >= GRAPH_CAP || sp >= GRAPH_CAP {
+                return Err(SyscallError::ELOOP);
+            }
+            scratch.visited[vlen] = uid;
+            vlen += 1;
+            scratch.stack[sp] = uid;
+            sp += 1;
+        }
+    }
+    check_rights_acyclic_dfs(scratch, target_unix_id, sp, vlen)
 }
 
 #[inline(never)]
@@ -2278,6 +2311,17 @@ fn check_rights_acyclic_seeds(
             sp += 1;
         }
     }
+    check_rights_acyclic_dfs(scratch, target_unix_id, sp, vlen)
+}
+
+#[inline(never)]
+fn check_rights_acyclic_dfs(
+    scratch: &mut RightsGraphScratch,
+    target_unix_id: u64,
+    mut sp: usize,
+    mut vlen: usize,
+) -> Result<(), SyscallError> {
+    const GRAPH_CAP: usize = UNIX_MAX_SOCKETS;
 
     while sp > 0 {
         sp -= 1;
@@ -2313,7 +2357,7 @@ fn check_rights_acyclic_seeds(
             for &child_uid in inner.accept_queue.iter() {
                 push_edge(child_uid)?;
             }
-            for &child_uid in &inner.staged_unix_ids[..inner.staged_unix_len as usize] {
+            for &child_uid in inner.staged_unix_ids.as_slice() {
                 push_edge(child_uid)?;
             }
         }
@@ -2914,6 +2958,14 @@ where
         }
 
         drop(tx_guard);
+        // When `SO_RCVBUF > ring.cap` (including the 212,992-byte Linux default),
+        // spill seamlessly to `send_unix_message` so the 64 KiB ring flushes into
+        // `rx_queue` and honors the full `SO_RCVBUF` budget without spurious
+        // `EAGAIN` or premature blocking. Once `rx_queue` drains empty,
+        // `sync_slow_flag` automatically re-enables the lock-free ring.
+        if used < rcvbuf {
+            return Ok(None);
+        }
         if timeout_ns == Some(0) {
             return Err(SyscallError::EAGAIN);
         }
@@ -3349,10 +3401,14 @@ where
 
     if avail < rec_len || msg_tail.wrapping_sub(msg_head) >= UNIX_MAX_QUEUE_MSGS {
         drop(tx_guard);
-        // If the ring is empty and only the 4-byte ring header / ring capacity
-        // rejected a payload that the queue path would admit (e.g. `len >= rcvbuf`),
-        // fall back to the queue path instead of returning spurious `EAGAIN`.
-        if used == 0 && avail < rec_len {
+        let msg_count = msg_tail.wrapping_sub(msg_head);
+        let payload_used = used.saturating_sub(msg_count.saturating_mul(4));
+        // Fall back to `send_unix_message` whenever the queue path can admit this
+        // datagram: either the ring is empty and only the 4-byte framing header
+        // rejected it, OR `SO_RCVBUF > ring.cap` still has payload & slot headroom.
+        if msg_count < UNIX_MAX_QUEUE_MSGS
+            && (used == 0 || payload_used.saturating_add(len) <= rcvbuf)
+        {
             return Ok(None);
         }
         if timeout_ns == Some(0) {
@@ -3579,14 +3635,19 @@ pub fn begin_unix_recv(
     impl Drop for RxProgressGuard<'_> {
         fn drop(&mut self) {
             if self.armed {
-                {
+                let drained_ids = {
                     let mut inner = self.sock.inner.lock();
                     inner.rx_in_progress = false;
                     inner.staged_slots = 0;
                     inner.staged_front_len = None;
-                    inner.staged_unix_len = 0;
+                    let ids = core::mem::replace(
+                        &mut inner.staged_unix_ids,
+                        AdmittedVec::new(HeapClass::SocketPayload),
+                    );
                     self.sock.sync_slow_flag(&inner);
-                }
+                    ids
+                };
+                drop(drained_ids);
                 self.sock.rx_wait.wake_one();
             }
         }
@@ -3752,18 +3813,32 @@ pub fn begin_unix_recv(
                         }
                         // Record staged slot + in-flight AF_UNIX rights before unlock
                         // so concurrent sends preserve deque capacity and see cycle edges.
-                        inner.staged_slots = 1;
-                        inner.staged_front_len = Some(full_len);
-                        let mut slen = 0usize;
-                        for r in rights.as_slice() {
-                            if let Some(uid) = r.unix_id {
-                                if slen < SCM_MAX_FD {
-                                    inner.staged_unix_ids[slen] = uid;
-                                    slen += 1;
+                        let unix_id_count = rights
+                            .as_slice()
+                            .iter()
+                            .filter(|r| r.unix_id.is_some())
+                            .count()
+                            .min(SCM_MAX_FD);
+                        let mut staged_ids = AdmittedVec::new(HeapClass::SocketPayload);
+                        if unix_id_count > 0 {
+                            if staged_ids.try_reserve_exact(unix_id_count).is_err() {
+                                if let Some(mut restored) = rollback_msgs.pop() {
+                                    restored.rights = rights;
+                                    let _ = inner.rx_queue.try_push_front(restored);
+                                }
+                                return Err(SyscallError::ENOMEM);
+                            }
+                            for r in rights.as_slice() {
+                                if let Some(uid) = r.unix_id {
+                                    if staged_ids.len() < SCM_MAX_FD {
+                                        let _ = staged_ids.try_push(uid);
+                                    }
                                 }
                             }
                         }
-                        inner.staged_unix_len = slen as u8;
+                        inner.staged_slots = 1;
+                        inner.staged_front_len = Some(full_len);
+                        inner.staged_unix_ids = staged_ids;
                         Step::Ready(StagedUnixRecv {
                             chunk: UnixRecvChunk {
                                 data: out,
@@ -3959,17 +4034,36 @@ pub fn begin_unix_recv(
                         }
 
                         // Record staged slots + in-flight AF_UNIX rights before unlock.
-                        inner.staged_slots = rollback_msgs.len();
-                        let mut slen = 0usize;
-                        for r in rights.as_slice() {
-                            if let Some(uid) = r.unix_id {
-                                if slen < SCM_MAX_FD {
-                                    inner.staged_unix_ids[slen] = uid;
-                                    slen += 1;
+                        let unix_id_count = rights
+                            .as_slice()
+                            .iter()
+                            .filter(|r| r.unix_id.is_some())
+                            .count()
+                            .min(SCM_MAX_FD);
+                        let mut staged_ids = AdmittedVec::new(HeapClass::SocketPayload);
+                        if unix_id_count > 0 {
+                            if staged_ids.try_reserve_exact(unix_id_count).is_err() {
+                                while let Some(mut m) = rollback_msgs.pop() {
+                                    if rollback_msgs.is_empty() && !rights.is_empty() {
+                                        m.rights = core::mem::replace(
+                                            &mut rights,
+                                            AdmittedVec::new(HeapClass::SocketPayload),
+                                        );
+                                    }
+                                    let _ = inner.rx_queue.try_push_front(m);
+                                }
+                                return Err(SyscallError::ENOMEM);
+                            }
+                            for r in rights.as_slice() {
+                                if let Some(uid) = r.unix_id {
+                                    if staged_ids.len() < SCM_MAX_FD {
+                                        let _ = staged_ids.try_push(uid);
+                                    }
                                 }
                             }
                         }
-                        inner.staged_unix_len = slen as u8;
+                        inner.staged_slots = rollback_msgs.len();
+                        inner.staged_unix_ids = staged_ids;
 
                         let orig_len = out.len();
                         Step::Ready(StagedUnixRecv {
@@ -4071,8 +4165,9 @@ pub fn begin_unix_recv(
 pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv) {
     let freed_slot = !staged.is_peek && !staged.rollback_msgs.is_empty();
     let mut overflow_drop: Option<UnixMessage> = None;
-    let peer_id = {
+    let (peer_id, drained_staged_ids) = {
         let mut inner = sock.inner.lock();
+        let mut drained_ids = AdmittedVec::new(HeapClass::SocketPayload);
         if !staged.is_peek {
             if inner.state != UnixConnState::Closed {
                 if let Some(rem) = staged.commit_remainder.take() {
@@ -4084,12 +4179,16 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
             }
             inner.staged_slots = 0;
             inner.staged_front_len = None;
-            inner.staged_unix_len = 0;
+            drained_ids = core::mem::replace(
+                &mut inner.staged_unix_ids,
+                AdmittedVec::new(HeapClass::SocketPayload),
+            );
         }
         inner.rx_in_progress = false;
         sock.sync_slow_flag(&inner);
-        inner.peer_id
+        (inner.peer_id, drained_ids)
     };
+    drop(drained_staged_ids);
 
     // Wake any concurrent reader waiting for `rx_in_progress` to clear.
     sock.rx_wait.wake_one();
@@ -4120,8 +4219,9 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
 /// and `SCM_RIGHTS` FDs drop cleanly outside `sock.inner.lock()`).
 pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv) {
     let mut overflow_drop: Option<UnixMessage> = None;
-    {
+    let drained_staged_ids = {
         let mut inner = sock.inner.lock();
+        let mut drained_ids = AdmittedVec::new(HeapClass::SocketPayload);
         if !staged.is_peek {
             if inner.state != UnixConnState::Closed {
                 let mut rights = core::mem::replace(
@@ -4146,14 +4246,19 @@ pub fn rollback_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRec
             }
             inner.staged_slots = 0;
             inner.staged_front_len = None;
-            inner.staged_unix_len = 0;
+            drained_ids = core::mem::replace(
+                &mut inner.staged_unix_ids,
+                AdmittedVec::new(HeapClass::SocketPayload),
+            );
         }
         inner.rx_in_progress = false;
         sock.sync_slow_flag(&inner);
-    }
+        drained_ids
+    };
     // Wake any other reader waiting on this socket and drop any un-restored
     // messages / SCM_RIGHTS FDs strictly outside all locks.
     sock.rx_wait.wake_one();
+    drop(drained_staged_ids);
     drop(overflow_drop);
     drop(staged);
 }

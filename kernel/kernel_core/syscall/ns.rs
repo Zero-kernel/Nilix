@@ -229,8 +229,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 match e {
                     crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
                     | crate::pid_namespace::PidNamespaceError::MaxNamespaces
-                    | crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown
                     | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                        SyscallError::ENOSPC
+                    }
+                    crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
                         SyscallError::EAGAIN
                     }
                     _ => SyscallError::ENOMEM,
@@ -247,10 +249,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         Some(
             crate::user_namespace::clone_user_namespace(current_user_ns.clone()).map_err(|e| {
                 match e {
-                    crate::user_namespace::UserNsError::MaxDepthExceeded
-                    | crate::user_namespace::UserNsError::MaxNamespaces
+                    crate::user_namespace::UserNsError::MaxDepthExceeded => SyscallError::EUSERS,
+                    crate::user_namespace::UserNsError::MaxNamespaces
                     | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
-                        SyscallError::EAGAIN
+                        SyscallError::ENOSPC
                     }
                     _ => SyscallError::ENOMEM,
                 }
@@ -278,8 +280,10 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 );
                 match e {
                     crate::mount_namespace::MountNsError::MaxDepthExceeded
-                    | crate::mount_namespace::MountNsError::MaxCountExceeded
-                    | crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
+                    | crate::mount_namespace::MountNsError::MaxCountExceeded => {
+                        SyscallError::ENOSPC
+                    }
+                    crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
                         SyscallError::EAGAIN
                     }
                     _ => SyscallError::ENOMEM,
@@ -326,7 +330,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 |e| match e {
                     crate::uts_namespace::UtsNsError::MaxDepthExceeded
                     | crate::uts_namespace::UtsNsError::MaxNamespaces
-                    | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => SyscallError::EAGAIN,
+                    | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
                     crate::uts_namespace::UtsNsError::OutOfMemory => SyscallError::ENOMEM,
                 },
             )?,
@@ -341,7 +345,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 |e| match e {
                     crate::ipc_namespace::IpcNsError::MaxDepthExceeded
                     | crate::ipc_namespace::IpcNsError::MaxNamespaces
-                    | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => SyscallError::EAGAIN,
+                    | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
                     _ => SyscallError::ENOMEM,
                 },
             )?,
@@ -356,7 +360,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 |e| match e {
                     crate::net_namespace::NetNsError::MaxDepthExceeded
                     | crate::net_namespace::NetNsError::MaxNamespaces
-                    | crate::net_namespace::NetNsError::NamespaceIdOverflow => SyscallError::EAGAIN,
+                    | crate::net_namespace::NetNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
                     _ => SyscallError::ENOMEM,
                 },
             )?,
@@ -372,7 +376,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
                 | crate::cgroup_namespace::CgroupNsError::MaxNamespaces
                 | crate::cgroup_namespace::CgroupNsError::NamespaceIdOverflow => {
-                    SyscallError::EAGAIN
+                    SyscallError::ENOSPC
                 }
                 crate::cgroup_namespace::CgroupNsError::OutOfMemory => SyscallError::ENOMEM,
             })?,
@@ -394,7 +398,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             .map_err(|e| match e {
                 crate::time_namespace::TimeNsError::MaxDepthExceeded
                 | crate::time_namespace::TimeNsError::MaxNamespaces
-                | crate::time_namespace::TimeNsError::NamespaceIdOverflow => SyscallError::EAGAIN,
+                | crate::time_namespace::TimeNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
                 crate::time_namespace::TimeNsError::OutOfMemory => SyscallError::ENOMEM,
             })?,
         )

@@ -38,10 +38,10 @@ use crate::udp::compute_udp_checksum;
 pub const MAX_NAT_RULES_PER_NS: usize = 64;
 
 /// Maximum active NAT translation bindings across all namespaces.
-pub const MAX_NAT_ENTRIES: usize = 1024;
+pub const MAX_NAT_ENTRIES: usize = 16_384;
 
 /// Per-namespace NAT binding quota for non-root namespaces (root reserves the remainder).
-pub const MAX_NAT_ENTRIES_PER_NS: usize = 128;
+pub const MAX_NAT_ENTRIES_PER_NS: usize = 4096;
 
 /// Aggregate cap for all non-root namespaces combined so root (`ns_id == 0`) always
 /// retains at least `MAX_NAT_ENTRIES_PER_NS` dedicated NAT binding slots.

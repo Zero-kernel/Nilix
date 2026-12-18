@@ -54,7 +54,7 @@ pub const CLONE_NEWIPC: u64 = 0x0800_0000;
 
 /// Maximum number of IPC namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
-pub const MAX_IPC_NS_COUNT: u32 = 1024;
+pub const MAX_IPC_NS_COUNT: u32 = 4096;
 
 /// Current IPC namespace count (root starts at 1).
 static IPC_NS_COUNT: AtomicU32 = AtomicU32::new(1);

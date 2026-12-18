@@ -90,17 +90,16 @@ pub fn finalize_boot_sha_ni() -> bool {
 // Configuration
 // ============================================================================
 
-/// Default ring buffer capacity (number of events)
+/// Default ring buffer capacity (number of events).
+///
+/// Boot-time default stays at 256 so 1x small-RAM machines remain strictly
+/// within the arbiter hard floor (`mm::AUDIT_RING_HARD_BYTES` = 64 KiB).
 pub const DEFAULT_CAPACITY: usize = 256;
 
-/// Maximum capacity accepted by [`init`].
-///
-/// Capped at DEFAULT_CAPACITY so retained audit ring memory stays within
-/// the arbiter hard floor (`mm::AUDIT_RING_HARD_BYTES` = 64 KiB). Larger
-/// historical MAX_CAPACITY (8192) could retain multi-MiB and re-open the
-/// independent over-commit class. Opportunistic export staging remains separate
-/// and fallible (`try_reserve_exact`).
-pub const MAX_CAPACITY: usize = DEFAULT_CAPACITY;
+/// Maximum runtime capacity accepted by [`init`] / [`prepare_backlog_buffer`]
+/// (matches Linux `auditctl -b 8192`). Callers on RAM-constrained machines
+/// clamp requested limits via `DEFAULT_CAPACITY * admission_scale()`.
+pub const MAX_CAPACITY: usize = 8192;
 
 /// Maximum number of records returned by one cursor export.
 const MAX_EXPORT_BATCH: usize = 1000;
@@ -1366,6 +1365,32 @@ impl AuditRing {
             content_version: 0,
             hmac_key: HmacKey::empty(), // Initialize empty key
         })
+    }
+
+    /// Replace the ring backing buffer in place, keeping the newest `min(len, new_cap)`
+    /// events in chronological order while preserving hash-chain continuity.
+    fn resize_with(&mut self, mut new_buf: Vec<Option<AuditEvent>>) -> Vec<Option<AuditEvent>> {
+        let new_cap = new_buf.len();
+        let old_cap = self.buf.len();
+        let keep = self.len.min(new_cap);
+        let evicted = self.len.saturating_sub(keep);
+        if old_cap > 0 && keep > 0 {
+            let start = (self.head + evicted) % old_cap;
+            for i in 0..keep {
+                let src_idx = (start + i) % old_cap;
+                new_buf[i] = self.buf[src_idx].take();
+            }
+        }
+        if evicted > 0 {
+            let evicted_u64 = evicted as u64;
+            self.dropped_total = self.dropped_total.saturating_add(evicted_u64);
+            self.dropped_since_snapshot = self.dropped_since_snapshot.saturating_add(evicted_u64);
+            self.dropped_pending = self.dropped_pending.saturating_add(evicted_u64);
+        }
+        self.head = 0;
+        self.len = keep;
+        self.content_version = self.content_version.wrapping_add(1);
+        core::mem::replace(&mut self.buf, new_buf)
     }
 
     /// Set the HMAC key for audit log integrity
@@ -3852,6 +3877,60 @@ pub fn init(capacity: usize) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Pre-allocated ring backing buffer for lock-outside fallible backlog resize.
+pub struct PreparedAuditBacklogBuffer {
+    buf: Vec<Option<AuditEvent>>,
+}
+
+/// Fallibly allocate a replacement audit ring buffer of `capacity` slots
+/// (`1..=max_cap.min(MAX_CAPACITY)`) strictly OUTSIDE `AUDIT_RING` and with
+/// interrupts enabled.
+pub fn prepare_backlog_buffer(
+    requested: usize,
+    max_cap: usize,
+) -> Result<(PreparedAuditBacklogBuffer, usize), AuditError> {
+    let ceiling = max_cap.clamp(1, MAX_CAPACITY);
+    let capacity = if requested == 0 {
+        ceiling
+    } else {
+        requested.clamp(1, ceiling)
+    };
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(capacity)
+        .map_err(|_| AuditError::NoMemory)?;
+    buf.resize(capacity, None);
+    Ok((PreparedAuditBacklogBuffer { buf }, capacity))
+}
+
+/// Atomically install a pre-allocated backlog buffer into the active audit ring,
+/// preserving the newest retained events in chronological order and maintaining
+/// the cryptographic hash chain (`next_id`, `prev_hash`, `hmac_key`).
+///
+/// Returns the displaced ring buffer so the caller drops it strictly OUTSIDE
+/// any spinlock or interrupt-disabled section.
+pub fn install_backlog_buffer(
+    prepared: PreparedAuditBacklogBuffer,
+) -> Option<PreparedAuditBacklogBuffer> {
+    interrupts::without_interrupts(|| {
+        let mut guard = AUDIT_RING.lock();
+        let Some(ring) = guard.as_mut() else {
+            // Audit subsystem not yet initialized (e.g. hosted netlink unit test).
+            return Some(prepared);
+        };
+        let old_buf = ring.resize_with(prepared.buf);
+        Some(PreparedAuditBacklogBuffer { buf: old_buf })
+    })
+}
+
+/// Resize the audit ring buffer in one convenience call (allocating and dropping
+/// buffers outside `AUDIT_RING` / IRQ-off sections).
+pub fn set_backlog_limit(requested: usize, max_cap: usize) -> Result<usize, AuditError> {
+    let (prepared, cap) = prepare_backlog_buffer(requested, max_cap)?;
+    let old = install_backlog_buffer(prepared);
+    drop(old);
+    Ok(cap)
+}
+
 /// Set the HMAC key for audit log integrity verification
 ///
 /// This function sets a cryptographic key that will be used to compute
@@ -6296,5 +6375,44 @@ mod tests {
             Ok(())
         );
         assert_eq!(syscall_audit_mode(), SyscallAuditMode::SecurityRelevant);
+    }
+
+    #[test]
+    fn test_backlog_limit_resize_preserves_chain_and_ordering() {
+        assert_eq!(MAX_CAPACITY, 8192);
+        let (prep_zero, cap_zero) = prepare_backlog_buffer(0, 1024).expect("zero -> ceiling");
+        assert_eq!(cap_zero, 1024);
+        drop(prep_zero);
+        let (prep_clamped, cap_clamped) =
+            prepare_backlog_buffer(99_999, 512).expect("clamped to max_cap");
+        assert_eq!(cap_clamped, 512);
+        drop(prep_clamped);
+
+        let mut ring = AuditRing::with_capacity(4).expect("ring");
+        for i in 0..6u64 {
+            ring.push(private_test_event(i));
+        }
+        assert_eq!(ring.len, 4);
+        let prev_hash_before = ring.prev_hash;
+
+        // Grow 4 -> 8: all 4 retained events survive in order, zero new drops.
+        let (grow_buf, _) = prepare_backlog_buffer(8, MAX_CAPACITY).expect("grow");
+        let old_small = ring.resize_with(grow_buf.buf);
+        drop(old_small);
+        assert_eq!(ring.buf.len(), 8);
+        assert_eq!(ring.len, 4);
+        assert_eq!(ring.prev_hash, prev_hash_before);
+
+        // Shrink 8 -> 2: keeps newest 2 events and accounts 2 newly evicted events.
+        let drops_before = ring.dropped_total;
+        let (shrink_buf, _) = prepare_backlog_buffer(2, MAX_CAPACITY).expect("shrink");
+        let old_big = ring.resize_with(shrink_buf.buf);
+        drop(old_big);
+        assert_eq!(ring.buf.len(), 2);
+        assert_eq!(ring.len, 2);
+        assert_eq!(ring.dropped_total, drops_before + 2);
+        assert_eq!(ring.buf[0].as_ref().unwrap().id, 4);
+        assert_eq!(ring.buf[1].as_ref().unwrap().id, 5);
+        assert_eq!(ring.prev_hash, prev_hash_before);
     }
 }

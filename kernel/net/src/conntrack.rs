@@ -107,12 +107,10 @@ const CT_HEAP_BUDGET_BYTES: usize = mm::hard_floor_bytes(mm::HeapBudgetId::Connt
 /// derived from the heap-budget arbiter.
 pub const CT_MAX_ENTRIES: usize = CT_HEAP_BUDGET_BYTES / CT_FLOW_CHARGE_BYTES;
 
-/// Upper cap on runtime-scaled conntrack capacity for larger VMs (512M+ RAM).
-///
-/// Kept within `CONNTRACK_HARD_BYTES` (256 KiB): 1024 entries (~160 B/entry incl.
-/// BTreeMap node overhead) remain safely inside the audited 256 KiB hard ceiling
-/// while quadrupling the 1 MiB boot-floor 256-entry cap on larger VMs.
-pub const CT_MAX_SCALED_ENTRIES: usize = 1024;
+/// Upper cap on runtime-scaled conntrack capacity for larger VMs (Linux
+/// `nf_conntrack_max` = 65,536). On 1x small-RAM guests `runtime_ct_max_entries()`
+/// remains strictly at `CT_MAX_ENTRIES` (256).
+pub const CT_MAX_SCALED_ENTRIES: usize = 65_536;
 
 /// Effective runtime conntrack table capacity.
 ///

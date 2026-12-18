@@ -74,7 +74,7 @@ pub const MAX_USER_NS_LEVEL: u8 = 32;
 /// - Map single user to root (1 extent)
 /// - Map user range + nobody (2-3 extents)
 /// - Complex multi-tenant scenarios (up to 5 extents)
-pub const MAX_MAPPINGS: usize = 5;
+pub const MAX_MAPPINGS: usize = 340;
 
 /// Maximum bytes accepted by the procfs uid_map/gid_map writers.  The map
 /// itself is capped at five extents; this bound also prevents a malformed
@@ -84,7 +84,7 @@ pub const MAX_MAPPING_TEXT_BYTES: usize = 4096;
 /// Maximum number of user namespaces system-wide.
 ///
 /// Prevents DoS via unbounded namespace creation.
-pub const MAX_USER_NS_COUNT: u32 = 1024;
+pub const MAX_USER_NS_COUNT: u32 = 4096;
 
 /// CLONE_NEWUSER flag value (Linux x86_64 ABI).
 ///
@@ -143,9 +143,10 @@ pub fn parse_mapping_text(data: &[u8]) -> Result<Vec<UidGidMapping>, UserNsError
         return Err(UserNsError::InvalidMapping);
     }
     let text = core::str::from_utf8(data).map_err(|_| UserNsError::InvalidMapping)?;
+    let line_count = text.lines().count().min(MAX_MAPPINGS);
     let mut mappings = Vec::new();
     mappings
-        .try_reserve_exact(MAX_MAPPINGS)
+        .try_reserve_exact(line_count)
         .map_err(|_| UserNsError::OutOfMemory)?;
     for line in text.lines() {
         let line = line.trim();
@@ -1238,9 +1239,13 @@ mod tests {
         assert!(parse_mapping_text(b"0 1000").is_err());
         assert!(parse_mapping_text(b"0 1000 0").is_err());
         assert!(parse_mapping_text(b"0 1000 1 extra").is_err());
-        let too_many = b"0 1000 1\n1 1001 1\n2 1002 1\n3 1003 1\n4 1004 1\n5 1005 1\n";
+        let mut too_many = alloc::string::String::new();
+        for i in 0..=MAX_MAPPINGS {
+            use core::fmt::Write;
+            let _ = writeln!(too_many, "{} {} 1", i, 1000 + i);
+        }
         assert_eq!(
-            parse_mapping_text(too_many),
+            parse_mapping_text(too_many.as_bytes()),
             Err(UserNsError::TooManyMappings)
         );
         assert!(parse_mapping_text(b"\xff").is_err());

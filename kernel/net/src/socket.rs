@@ -1076,6 +1076,11 @@ const MAX_RX_QUEUE_BYTES: usize = 128 * 1024;
 /// allocations (INV-RES-02).
 const MAX_GLOBAL_UDP_QUEUED_BYTES: usize = HeapClass::SocketPayload.limit_bytes() / 2;
 
+#[inline]
+fn runtime_max_global_udp_queued_bytes() -> usize {
+    (HeapClass::SocketPayload.runtime_limit_bytes() / 2).max(MAX_GLOBAL_UDP_QUEUED_BYTES)
+}
+
 // INV-RES-02: declared UDP byte budgets fit the admitting heap class, and one
 // maximal datagram fits an empty socket.
 const _: () = assert!(MAX_GLOBAL_UDP_QUEUED_BYTES <= HeapClass::SocketPayload.limit_bytes());
@@ -1093,10 +1098,10 @@ const PRIVILEGED_PORT_LIMIT: u16 = 1024;
 
 /// Minimum SO_RCVBUF / SO_SNDBUF value (4 KiB).
 pub const SOCK_BUF_MIN: u32 = 4096;
-/// Default SO_RCVBUF / SO_SNDBUF value (64 KiB).
-pub const SOCK_BUF_DEFAULT: u32 = 65_536;
-/// Maximum SO_RCVBUF / SO_SNDBUF value (256 KiB, matching TCP_MAX_SEND_BUFFER_BYTES).
-pub const SOCK_BUF_MAX: u32 = 262_144;
+/// Default SO_RCVBUF / SO_SNDBUF value (Linux `rmem_default`/`wmem_default` = 212,992 B).
+pub const SOCK_BUF_DEFAULT: u32 = 212_992;
+/// Maximum configurable SO_RCVBUF / SO_SNDBUF value (4 MiB).
+pub const SOCK_BUF_MAX: u32 = 4 * 1024 * 1024;
 /// Default IPv4 TTL for outbound packets (RFC 1700 / Linux default).
 pub const DEFAULT_IP_TTL: u8 = 64;
 
@@ -4287,10 +4292,11 @@ impl SocketState {
 
         // Enforce global UDP queued bytes cap via atomic CAS loop.
         // Prevents aggregate memory exhaustion across all UDP sockets.
+        let global_udp_cap = runtime_max_global_udp_queued_bytes();
         if GLOBAL_UDP_QUEUED_BYTES
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 let new_total = current.saturating_add(pkt_len);
-                if new_total <= MAX_GLOBAL_UDP_QUEUED_BYTES {
+                if new_total <= global_udp_cap {
                     Some(new_total)
                 } else {
                     None
@@ -4371,10 +4377,11 @@ impl SocketState {
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        let global_udp_cap = runtime_max_global_udp_queued_bytes();
         let reserved =
             GLOBAL_UDP_QUEUED_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let next = cur.checked_add(pkt_len)?;
-                (next <= MAX_GLOBAL_UDP_QUEUED_BYTES).then_some(next)
+                (next <= global_udp_cap).then_some(next)
             });
         if reserved.is_err() {
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);

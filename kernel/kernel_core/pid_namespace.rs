@@ -132,7 +132,7 @@ mod exit_identity_tests {
 /// Maximum number of PID namespaces allowed system-wide (including root).
 /// Prevents DoS via namespace exhaustion. Value chosen to allow reasonable containerization
 /// while preventing memory exhaustion attacks.
-pub const MAX_PID_NS_COUNT: u32 = 1024;
+pub const MAX_PID_NS_COUNT: u32 = 4096;
 
 /// Current PID namespace count (root starts at 1).
 /// Atomic counter to enforce MAX_PID_NS_COUNT limit.
@@ -178,15 +178,76 @@ impl Drop for PidNamespaceCountPermit {
 const PID_NAMESPACE_ARC_SLOTS: usize = MAX_PID_NS_COUNT as usize;
 const _: () = assert!(PID_NAMESPACE_ARC_SLOTS <= u16::MAX as usize + 1);
 
+/// All-zero `.bss` slot for exact-lifetime PID namespace `Arc` charges.
+/// `generation == 0` marks an empty slot so `[PidNamespaceArcChargeSlot::empty(); N]`
+/// lives in ELF `.bss` (0 bytes on disk) even at `MAX_PID_NS_COUNT = 4096`.
 struct PidNamespaceArcChargeSlot {
     generation: u64,
     allocated: bool,
-    _charge: Option<HeapCharge>,
+    has_charge: bool,
+    charge: core::mem::MaybeUninit<HeapCharge>,
 }
 
-static PID_NAMESPACE_ARC_CHARGES: Mutex<
-    [Option<PidNamespaceArcChargeSlot>; PID_NAMESPACE_ARC_SLOTS],
-> = Mutex::new([const { None }; PID_NAMESPACE_ARC_SLOTS]);
+// SAFETY: `HeapCharge` is `Send`, and access is synchronized by `PID_NAMESPACE_ARC_CHARGES`.
+unsafe impl Send for PidNamespaceArcChargeSlot {}
+
+impl PidNamespaceArcChargeSlot {
+    const fn empty() -> Self {
+        Self {
+            generation: 0,
+            allocated: false,
+            has_charge: false,
+            charge: core::mem::MaybeUninit::zeroed(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.generation == 0
+    }
+
+    fn install(&mut self, generation: u64, charge: Option<HeapCharge>) {
+        assert!(
+            generation != 0,
+            "PID namespace Arc generation must be non-zero"
+        );
+        assert!(self.generation == 0, "PID namespace Arc slot overwrite");
+        if let Some(c) = charge {
+            self.charge.write(c);
+            self.has_charge = true;
+        } else {
+            self.has_charge = false;
+        }
+        self.allocated = false;
+        self.generation = generation;
+    }
+
+    fn take_charge(&mut self) -> Option<HeapCharge> {
+        if self.generation == 0 {
+            return None;
+        }
+        let had = self.has_charge;
+        self.generation = 0;
+        self.allocated = false;
+        self.has_charge = false;
+        if had {
+            // SAFETY: `charge` was initialized iff `has_charge` was true; clearing
+            // `generation` and `has_charge` first guarantees at-most-once read.
+            Some(unsafe { self.charge.assume_init_read() })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PidNamespaceArcChargeSlot {
+    fn drop(&mut self) {
+        let _ = self.take_charge();
+    }
+}
+
+static PID_NAMESPACE_ARC_CHARGES: Mutex<[PidNamespaceArcChargeSlot; PID_NAMESPACE_ARC_SLOTS]> =
+    Mutex::new([const { PidNamespaceArcChargeSlot::empty() }; PID_NAMESPACE_ARC_SLOTS]);
 static NEXT_PID_NAMESPACE_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Default)]
@@ -236,12 +297,11 @@ impl PidNamespaceArcAllocator {
         let mut charge = Some(charge);
         let mut slots = PID_NAMESPACE_ARC_CHARGES.lock();
         for (index, slot) in slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(PidNamespaceArcChargeSlot {
+            if slot.is_empty() {
+                slot.install(
                     generation,
-                    allocated: false,
-                    _charge: charge.take().expect("PID namespace Arc charge moved once"),
-                });
+                    charge.take().expect("PID namespace Arc charge moved once"),
+                );
                 return Ok(Self {
                     slot: index as u16,
                     generation,
@@ -254,23 +314,21 @@ impl PidNamespaceArcAllocator {
         })
     }
 
-    fn take_slot(self, expected_allocated: bool) -> PidNamespaceArcChargeSlot {
+    fn take_slot(self, expected_allocated: bool) -> Option<HeapCharge> {
         let mut slots = PID_NAMESPACE_ARC_CHARGES.lock();
         let slot = slots
             .get_mut(self.slot as usize)
             .expect("RF180-43 PID namespace Arc slot out of range");
-        match slot.as_ref() {
-            Some(entry)
-                if entry.generation == self.generation && entry.allocated == expected_allocated => {
-            }
-            Some(entry) if entry.generation == self.generation => {
-                panic!("RF180-43 PID namespace Arc allocator state mismatch")
-            }
-            Some(_) => panic!("RF180-43 stale PID namespace Arc allocator generation"),
-            None => panic!("RF180-43 PID namespace Arc slot released twice"),
+        if slot.is_empty() {
+            panic!("RF180-43 PID namespace Arc slot released twice");
         }
-        slot.take()
-            .expect("validated PID namespace Arc charge disappeared")
+        if slot.generation != self.generation {
+            panic!("RF180-43 stale PID namespace Arc allocator generation");
+        }
+        if slot.allocated != expected_allocated {
+            panic!("RF180-43 PID namespace Arc allocator state mismatch");
+        }
+        slot.take_charge()
     }
 
     fn cancel_failed_allocation(self) {
@@ -282,10 +340,10 @@ unsafe impl Allocator for PidNamespaceArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         {
             let mut slots = PID_NAMESPACE_ARC_CHARGES.lock();
-            let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) else {
+            let Some(entry) = slots.get_mut(self.slot as usize) else {
                 return Err(AllocError);
             };
-            if entry.generation != self.generation || entry.allocated {
+            if entry.is_empty() || entry.generation != self.generation || entry.allocated {
                 return Err(AllocError);
             }
             entry.allocated = true;
@@ -293,8 +351,8 @@ unsafe impl Allocator for PidNamespaceArcAllocator {
 
         if self.fail_allocation {
             let mut slots = PID_NAMESPACE_ARC_CHARGES.lock();
-            if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
-                if entry.generation == self.generation {
+            if let Some(entry) = slots.get_mut(self.slot as usize) {
+                if !entry.is_empty() && entry.generation == self.generation {
                     entry.allocated = false;
                 }
             }
@@ -305,8 +363,8 @@ unsafe impl Allocator for PidNamespaceArcAllocator {
             Ok(allocation) => Ok(allocation),
             Err(error) => {
                 let mut slots = PID_NAMESPACE_ARC_CHARGES.lock();
-                if let Some(entry) = slots.get_mut(self.slot as usize).and_then(Option::as_mut) {
-                    if entry.generation == self.generation {
+                if let Some(entry) = slots.get_mut(self.slot as usize) {
+                    if !entry.is_empty() && entry.generation == self.generation {
                         entry.allocated = false;
                     }
                 }
@@ -326,7 +384,7 @@ fn active_pid_namespace_arc_slots() -> usize {
     PID_NAMESPACE_ARC_CHARGES
         .lock()
         .iter()
-        .filter(|slot| slot.is_some())
+        .filter(|slot| !slot.is_empty())
         .count()
 }
 

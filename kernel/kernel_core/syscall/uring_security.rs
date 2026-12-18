@@ -328,7 +328,7 @@ const IORING_ASYNC_CANCEL_SUPPORTED_FLAGS: u32 = IORING_ASYNC_CANCEL_ALL
     | IORING_ASYNC_CANCEL_ANY
     | IORING_ASYNC_CANCEL_FD_FIXED;
 
-const IORING_MAX_ASYNC_REQS: usize = 512;
+const IORING_MAX_ASYNC_REQS: usize = 8192;
 const IORING_IOWQ_WORKERS: usize = 4;
 
 const IORING_TIMEOUT_ABS: u32 = 1 << 0;
@@ -349,9 +349,9 @@ const IORING_REGISTER_IOWQ_MAX_WORKERS: u32 = 19;
 const IORING_REGISTER_PBUF_RING: u32 = 22;
 const IORING_UNREGISTER_PBUF_RING: u32 = 23;
 
-const IORING_MAX_REGISTERED_FILES: usize = 256;
-const IORING_MAX_REGISTERED_BUFFERS: usize = 64;
-const IORING_MAX_PROVIDED_BUFFERS: usize = 1024;
+const IORING_MAX_REGISTERED_FILES: usize = 65_536;
+const IORING_MAX_REGISTERED_BUFFERS: usize = 16_384;
+const IORING_MAX_PROVIDED_BUFFERS: usize = 65_536;
 const IORING_MAX_PROVIDED_GROUPS: usize = 64;
 const IORING_MAX_PBUF_RINGS: usize = 64;
 const IORING_MAX_PBUF_RING_ENTRIES: u32 = 32_768;
@@ -6449,18 +6449,20 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
     {
         return Err(SyscallError::EPERM);
     }
+    const IORING_MAX_ENTRIES: u32 = 32_768;
+    const IORING_MAX_CQ_ENTRIES: u32 = 65_536;
     let clamp = (params.flags & IORING_SETUP_CLAMP) != 0;
-    if entries == 0 || (!clamp && entries > 4096) {
+    if entries == 0 || (!clamp && entries > IORING_MAX_ENTRIES) {
         return Err(SyscallError::EINVAL);
     }
-    let sq_entries = round_up_pow2_clamped(entries, 4096)?;
+    let sq_entries = round_up_pow2_clamped(entries, IORING_MAX_ENTRIES)?;
     let cq_entries = if (params.flags & IORING_SETUP_CQSIZE) != 0 {
-        if params.cq_entries < sq_entries || (!clamp && params.cq_entries > 8192) {
+        if params.cq_entries < sq_entries || (!clamp && params.cq_entries > IORING_MAX_CQ_ENTRIES) {
             return Err(SyscallError::EINVAL);
         }
-        round_up_pow2_clamped(params.cq_entries, 8192)?
+        round_up_pow2_clamped(params.cq_entries, IORING_MAX_CQ_ENTRIES)?
     } else {
-        (sq_entries.saturating_mul(2)).min(8192)
+        (sq_entries.saturating_mul(2)).min(IORING_MAX_CQ_ENTRIES)
     };
 
     let cqe_bytes = (cq_entries as usize)
@@ -9718,7 +9720,7 @@ const PERF_MMAP_OFF_DATA_HEAD: usize = 1024;
 const PERF_MMAP_OFF_DATA_TAIL: usize = 1032;
 const PERF_MMAP_OFF_DATA_OFFSET: usize = 1040;
 const PERF_MMAP_OFF_DATA_SIZE: usize = 1048;
-const PERF_RING_MAX_DATA_PAGES: usize = 16;
+const PERF_RING_MAX_DATA_PAGES: usize = 128;
 
 const PERF_FLAG_FD_NO_GROUP: u64 = 1 << 0;
 const PERF_FLAG_FD_OUTPUT: u64 = 1 << 1;
@@ -9774,7 +9776,7 @@ fn read_tsc_u64() -> u64 {
 /// pages `1..=data_pages` = circular sample ring).
 pub struct PerfRingBacking {
     pub pages: Arc<crate::fork::SharedAnonPages>,
-    page_vas: [usize; 1 + PERF_RING_MAX_DATA_PAGES],
+    page_vas: mm::AdmittedVec<usize>,
     data_pages: usize,
     data_size: u64,
     /// Kernel-private monotonic ring head (mirrored to user-visible mmap page 0
@@ -9798,16 +9800,22 @@ impl PerfRingBacking {
         pages
             .ensure_all_pages_allocated(owner_cgroup)
             .map_err(|_| SyscallError::ENOMEM)?;
-        let mut page_vas = [0usize; 1 + PERF_RING_MAX_DATA_PAGES];
+        let mut page_vas: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        page_vas
+            .try_reserve_exact(total_pages)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..total_pages {
+            page_vas.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
+        }
         let count = pages
-            .snapshot_direct_map_vas(&mut page_vas[..total_pages])
+            .snapshot_direct_map_vas(page_vas.as_mut_slice())
             .map_err(|_| SyscallError::ENOMEM)?;
         if count != total_pages {
             return Err(SyscallError::ENOMEM);
         }
         let data_size = (data_pages as u64) * 4096;
         // Initialize Linux `struct perf_event_mmap_page` metadata page (page 0).
-        let meta = page_vas[0] as *mut u8;
+        let meta = page_vas.as_slice()[0] as *mut u8;
         unsafe {
             // data_offset (1040) = 4096, data_size (1048) = data_pages * 4096
             // lint-repr-c-copy: allow (explicit little-endian u64 byte array into zeroed mmap page)
@@ -9835,12 +9843,12 @@ impl PerfRingBacking {
 
     #[inline]
     fn meta_head_atomic(&self) -> &AtomicU64 {
-        unsafe { &*((self.page_vas[0] + PERF_MMAP_OFF_DATA_HEAD) as *const AtomicU64) }
+        unsafe { &*((self.page_vas.as_slice()[0] + PERF_MMAP_OFF_DATA_HEAD) as *const AtomicU64) }
     }
 
     #[inline]
     fn meta_tail_atomic(&self) -> &AtomicU64 {
-        unsafe { &*((self.page_vas[0] + PERF_MMAP_OFF_DATA_TAIL) as *const AtomicU64) }
+        unsafe { &*((self.page_vas.as_slice()[0] + PERF_MMAP_OFF_DATA_TAIL) as *const AtomicU64) }
     }
 
     #[inline]
@@ -9927,7 +9935,7 @@ impl PerfRingBacking {
                 let pg_off = pos % 4096;
                 let chunk = (4096 - pg_off).min(len - done);
                 if pg_idx <= self.data_pages {
-                    let dst = (self.page_vas[pg_idx] + pg_off) as *mut u8;
+                    let dst = (self.page_vas.as_slice()[pg_idx] + pg_off) as *mut u8;
                     unsafe {
                         // lint-repr-c-copy: allow (explicitly serialized byte buffer into perf ring page)
                         core::ptr::copy_nonoverlapping(record.as_ptr().add(done), dst, chunk);
@@ -11559,9 +11567,9 @@ const BPF_LINK_TYPE_XDP: u32 = 6;
 const BTF_MAGIC: u16 = 0xeb9f;
 const BTF_VERSION: u8 = 1;
 const BTF_HEADER_MIN_LEN: usize = 24;
-const BPF_MAX_BTF_SIZE: usize = 256 * 1024;
+const BPF_MAX_BTF_SIZE: usize = 8 * 1024 * 1024;
 const BPF_MAX_BTF_OBJECTS: usize = 64;
-const BPF_MAX_BTF_TYPES: usize = 4096;
+const BPF_MAX_BTF_TYPES: usize = 65_536;
 const VMLINUX_BTF_ID: u32 = 1;
 
 // Linux UAPI `enum btf_kind` (include/uapi/linux/btf.h)
@@ -11617,7 +11625,7 @@ const BPF_RB_AVAIL_DATA: u64 = 0;
 const BPF_RB_RING_SIZE: u64 = 1;
 const BPF_RB_CONS_POS: u64 = 2;
 const BPF_RB_PROD_POS: u64 = 3;
-const BPF_MAX_LIVE_OBJECTS: usize = 256;
+const BPF_MAX_LIVE_OBJECTS: usize = 2048;
 const BPF_RINGBUF_MAX_RECORDS: usize = 1024;
 const BPF_PERCPU_MAX_STORAGE_BYTES: usize = 65536;
 
@@ -11635,7 +11643,7 @@ const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
 const BPF_EXIST: u64 = 2;
 
-const BPF_MAX_ENTRIES_CAP: u32 = 4096;
+const BPF_MAX_ENTRIES_CAP: u32 = 65_536;
 const BPF_MAX_KEY_BYTES: u32 = 256;
 const BPF_MAX_VAL_BYTES: u32 = 4096;
 const BPF_MAX_INSNS: u32 = 4096;

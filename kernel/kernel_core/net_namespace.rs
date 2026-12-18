@@ -64,7 +64,7 @@ pub const CLONE_NEWNET: u64 = 0x4000_0000;
 
 /// Maximum number of network namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
-pub const MAX_NET_NS_COUNT: u32 = 1024;
+pub const MAX_NET_NS_COUNT: u32 = 4096;
 
 /// Current network namespace count (root starts at 1).
 static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);
@@ -294,6 +294,22 @@ static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(1);
 /// budgets bound per-ns blast radius, they do not guarantee availability).
 pub const NETNS_CONFIG_BUDGET_BYTES: usize = 16 * 1024;
 
+/// Effective per-namespace `NetnsConfig` byte ceiling, scaled in lockstep with
+/// `net::arp::runtime_cache_max_entries()` (`16 KiB` @ 1x for 256 entries,
+/// `32 KiB` @ 2x..3x for 512 entries, `64 KiB` @ 4x+ for 1024 entries) so
+/// `AdmittedVec` doubling always fits before LRU eviction engages.
+#[inline]
+pub fn runtime_netns_config_budget_bytes() -> usize {
+    let scale = mm::heap_admission::admission_scale();
+    if scale >= 4 {
+        NETNS_CONFIG_BUDGET_BYTES * 4
+    } else if scale >= 2 {
+        NETNS_CONFIG_BUDGET_BYTES * 2
+    } else {
+        NETNS_CONFIG_BUDGET_BYTES
+    }
+}
+
 pub struct NetNamespace {
     /// Unique namespace identifier
     id: NamespaceId,
@@ -401,7 +417,7 @@ impl NetNamespace {
     fn new_root() -> Self {
         // D3 NETNS-SUBBUDGET-1: root gets the same ceiling as children —
         // no exemption, so a root-ns dataplane leak is bounded identically.
-        let config_budget = Arc::new(mm::NsByteBudget::new(NETNS_CONFIG_BUDGET_BYTES));
+        let config_budget = Arc::new(mm::NsByteBudget::new(runtime_netns_config_budget_bytes()));
         Self {
             id: NamespaceId::new(0),
             parent: None,
@@ -477,7 +493,7 @@ impl NetNamespace {
         // child so the cache can hold its clone from birth.
         let config_budget_charge = reserve_netns_arc_charge::<mm::NsByteBudget>()?;
         let config_budget = Arc::try_new(
-            mm::NsByteBudget::new(NETNS_CONFIG_BUDGET_BYTES)
+            mm::NsByteBudget::new(runtime_netns_config_budget_bytes())
                 .retain_arc_heap_charge(config_budget_charge),
         )
         .map_err(|_| NetNsError::OutOfMemory)?;

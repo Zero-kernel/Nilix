@@ -32,7 +32,7 @@ pub const MAX_TIME_NS_LEVEL: u8 = 32;
 pub const CLONE_NEWTIME: u64 = 0x0000_0080;
 
 /// Maximum number of time namespaces allowed system-wide.
-pub const MAX_TIME_NS_COUNT: u32 = 1024;
+pub const MAX_TIME_NS_COUNT: u32 = 4096;
 
 /// Maximum absolute seconds offset allowed in `/proc/<pid>/timens_offsets`
 /// (bounded well inside `i64` nanosecond arithmetic without overflow).

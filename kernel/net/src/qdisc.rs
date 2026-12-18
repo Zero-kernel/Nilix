@@ -11,7 +11,7 @@ use crate::ipv4::Ipv4Addr;
 use spin::Mutex;
 
 /// Maximum concurrent active flow buckets per FQ qdisc instance.
-pub const FQ_MAX_FLOWS: usize = 64;
+pub const FQ_MAX_FLOWS: usize = 1024;
 /// Maximum concurrent active flow buckets for a single non-root namespace.
 pub const FQ_MAX_FLOWS_PER_NS: usize = FQ_MAX_FLOWS / 4; // 16
 /// Flow buckets reserved for the root namespace (`net_ns_id == 0`).
@@ -19,7 +19,7 @@ pub const FQ_ROOT_RESERVE_FLOWS: usize = FQ_MAX_FLOWS / 4; // 16
 /// Default maximum queued packets per individual flow.
 pub const FQ_DEFAULT_FLOW_PLIMIT: usize = 64;
 /// Default global maximum queued packets across all flows in one qdisc.
-pub const FQ_DEFAULT_PLIMIT: usize = 512;
+pub const FQ_DEFAULT_PLIMIT: usize = 4096;
 /// Maximum queued packets for a single non-root namespace (1/4 of default plimit).
 pub const FQ_MAX_PACKETS_PER_NS: usize = FQ_DEFAULT_PLIMIT / 4; // 128
 /// Global packet slots reserved for the root namespace (`net_ns_id == 0`).

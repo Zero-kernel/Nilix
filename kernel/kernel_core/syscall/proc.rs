@@ -1478,8 +1478,13 @@ fn sys_clone_with_extra(
             Some(
                 crate::user_namespace::clone_user_namespace(p_user_ns_for_children.clone())
                     .map_err(|e| match e {
-                        crate::user_namespace::UserNsError::MaxDepthExceeded
-                        | crate::user_namespace::UserNsError::MaxNamespaces => SyscallError::EAGAIN,
+                        crate::user_namespace::UserNsError::MaxDepthExceeded => {
+                            SyscallError::EUSERS
+                        }
+                        crate::user_namespace::UserNsError::MaxNamespaces
+                        | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
+                            SyscallError::ENOSPC
+                        }
                         _ => SyscallError::ENOMEM,
                     })?,
             )
@@ -1498,7 +1503,13 @@ fn sys_clone_with_extra(
                     owner_user_ns,
                 )
                 .map_err(|e| match e {
-                    crate::mount_namespace::MountNsError::MaxDepthExceeded => SyscallError::EAGAIN,
+                    crate::mount_namespace::MountNsError::MaxDepthExceeded
+                    | crate::mount_namespace::MountNsError::MaxCountExceeded => {
+                        SyscallError::ENOSPC
+                    }
+                    crate::mount_namespace::MountNsError::NamespaceShuttingDown => {
+                        SyscallError::EAGAIN
+                    }
                     _ => SyscallError::ENOMEM,
                 })?;
                 materialize_namespace(&p_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
@@ -1528,7 +1539,10 @@ fn sys_clone_with_extra(
                 crate::ipc_namespace::clone_ipc_namespace(p_ipc_ns_for_children.clone()).map_err(
                     |e| match e {
                         crate::ipc_namespace::IpcNsError::MaxDepthExceeded
-                        | crate::ipc_namespace::IpcNsError::MaxNamespaces => SyscallError::EAGAIN,
+                        | crate::ipc_namespace::IpcNsError::MaxNamespaces
+                        | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => {
+                            SyscallError::ENOSPC
+                        }
                         _ => SyscallError::ENOMEM,
                     },
                 )?,
@@ -1544,7 +1558,7 @@ fn sys_clone_with_extra(
                         crate::uts_namespace::UtsNsError::MaxDepthExceeded
                         | crate::uts_namespace::UtsNsError::MaxNamespaces
                         | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => {
-                            SyscallError::EAGAIN
+                            SyscallError::ENOSPC
                         }
                         _ => SyscallError::ENOMEM,
                     },
@@ -1565,7 +1579,7 @@ fn sys_clone_with_extra(
                     crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
                     | crate::cgroup_namespace::CgroupNsError::MaxNamespaces
                     | crate::cgroup_namespace::CgroupNsError::NamespaceIdOverflow => {
-                        SyscallError::EAGAIN
+                        SyscallError::ENOSPC
                     }
                     _ => SyscallError::ENOMEM,
                 })?,
@@ -1579,7 +1593,10 @@ fn sys_clone_with_extra(
                 crate::net_namespace::clone_net_namespace(p_net_ns_for_children.clone()).map_err(
                     |e| match e {
                         crate::net_namespace::NetNsError::MaxDepthExceeded
-                        | crate::net_namespace::NetNsError::MaxNamespaces => SyscallError::EAGAIN,
+                        | crate::net_namespace::NetNsError::MaxNamespaces
+                        | crate::net_namespace::NetNsError::NamespaceIdOverflow => {
+                            SyscallError::ENOSPC
+                        }
                         _ => SyscallError::ENOMEM,
                     },
                 )?,
@@ -1593,7 +1610,11 @@ fn sys_clone_with_extra(
                 crate::pid_namespace::PidNamespace::new_child(Arc::clone(&p_pid_ns_for_children))
                     .map_err(|e| match e {
                     crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
-                    | crate::pid_namespace::PidNamespaceError::MaxNamespaces => {
+                    | crate::pid_namespace::PidNamespaceError::MaxNamespaces
+                    | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                        SyscallError::ENOSPC
+                    }
+                    crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
                         SyscallError::EAGAIN
                     }
                     _ => SyscallError::ENOMEM,
@@ -2004,14 +2025,17 @@ fn sys_clone_with_extra(
                     Error,
                     "[sys_clone] Failed to create user namespace: max depth exceeded"
                 );
-                return Err(SyscallError::EAGAIN);
+                return Err(SyscallError::EUSERS);
             }
-            Err(crate::user_namespace::UserNsError::MaxNamespaces) => {
+            Err(
+                crate::user_namespace::UserNsError::MaxNamespaces
+                | crate::user_namespace::UserNsError::NamespaceIdOverflow,
+            ) => {
                 klog!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max namespaces exceeded"
                 );
-                return Err(SyscallError::EAGAIN);
+                return Err(SyscallError::ENOSPC);
             }
             Err(e) => {
                 klog!(
@@ -2075,11 +2099,17 @@ fn sys_clone_with_extra(
                         Some(bindings.permit),
                     )
                 }
-                Err(crate::mount_namespace::MountNsError::MaxDepthExceeded) => {
+                Err(
+                    crate::mount_namespace::MountNsError::MaxDepthExceeded
+                    | crate::mount_namespace::MountNsError::MaxCountExceeded,
+                ) => {
                     klog!(
                         Error,
-                        "[sys_clone] Failed to create mount namespace: max depth exceeded"
+                        "[sys_clone] Failed to create mount namespace: limit exceeded"
                     );
+                    return Err(SyscallError::ENOSPC);
+                }
+                Err(crate::mount_namespace::MountNsError::NamespaceShuttingDown) => {
                     return Err(SyscallError::EAGAIN);
                 }
                 Err(e) => {
@@ -2117,15 +2147,17 @@ fn sys_clone_with_extra(
                     Error,
                     "[sys_clone] Failed to create IPC namespace: max depth exceeded"
                 );
-                return Err(SyscallError::EAGAIN);
+                return Err(SyscallError::ENOSPC);
             }
-            // Map MaxNamespaces to EAGAIN (retriable resource limit)
-            Err(crate::ipc_namespace::IpcNsError::MaxNamespaces) => {
+            Err(
+                crate::ipc_namespace::IpcNsError::MaxNamespaces
+                | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow,
+            ) => {
                 klog!(
                     Error,
                     "[sys_clone] Failed to create IPC namespace: max namespaces exceeded"
                 );
-                return Err(SyscallError::EAGAIN);
+                return Err(SyscallError::ENOSPC);
             }
             Err(e) => {
                 klog!(Error, "[sys_clone] Failed to create IPC namespace: {:?}", e);
@@ -2144,7 +2176,7 @@ fn sys_clone_with_extra(
                 crate::uts_namespace::UtsNsError::MaxDepthExceeded
                 | crate::uts_namespace::UtsNsError::MaxNamespaces
                 | crate::uts_namespace::UtsNsError::NamespaceIdOverflow,
-            ) => return Err(SyscallError::EAGAIN),
+            ) => return Err(SyscallError::ENOSPC),
             Err(_) => return Err(SyscallError::ENOMEM),
         }
     } else {
@@ -2163,7 +2195,7 @@ fn sys_clone_with_extra(
                 crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
                 | crate::cgroup_namespace::CgroupNsError::MaxNamespaces
                 | crate::cgroup_namespace::CgroupNsError::NamespaceIdOverflow,
-            ) => return Err(SyscallError::EAGAIN),
+            ) => return Err(SyscallError::ENOSPC),
             Err(_) => return Err(SyscallError::ENOMEM),
         }
     } else {
@@ -2193,15 +2225,17 @@ fn sys_clone_with_extra(
                     Error,
                     "[sys_clone] Failed to create network namespace: max depth exceeded"
                 );
-                return Err(SyscallError::EAGAIN);
+                return Err(SyscallError::ENOSPC);
             }
-            // Map MaxNamespaces to EAGAIN (retriable resource limit)
-            Err(crate::net_namespace::NetNsError::MaxNamespaces) => {
+            Err(
+                crate::net_namespace::NetNsError::MaxNamespaces
+                | crate::net_namespace::NetNsError::NamespaceIdOverflow,
+            ) => {
                 klog!(
                     Error,
                     "[sys_clone] Failed to create network namespace: max namespaces exceeded"
                 );
-                return Err(SyscallError::EAGAIN);
+                return Err(SyscallError::ENOSPC);
             }
             Err(e) => {
                 klog!(
@@ -2230,11 +2264,12 @@ fn sys_clone_with_extra(
                     // Gate diagnostic println behind debug_assertions.
                     kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
                     match e {
-                        crate::pid_namespace::PidNamespaceError::MaxDepthExceeded => {
-                            SyscallError::EAGAIN
+                        crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
+                        | crate::pid_namespace::PidNamespaceError::MaxNamespaces
+                        | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                            SyscallError::ENOSPC
                         }
-                        // Map MaxNamespaces to EAGAIN (retriable resource limit)
-                        crate::pid_namespace::PidNamespaceError::MaxNamespaces => {
+                        crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
                             SyscallError::EAGAIN
                         }
                         _ => SyscallError::ENOMEM,
