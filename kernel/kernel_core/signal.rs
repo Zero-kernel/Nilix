@@ -133,6 +133,8 @@ impl Signal {
     pub const SIGTTIN: Signal = Signal(21); // Background read from tty
     pub const SIGTTOU: Signal = Signal(22); // Background write to tty
     pub const SIGURG: Signal = Signal(23); // Urgent condition on socket (POSIX/Linux default: Ignore)
+    pub const SIGVTALRM: Signal = Signal(26); // Virtual alarm clock (ITIMER_VIRTUAL)
+    pub const SIGPROF: Signal = Signal(27); // Profiling timer expired (ITIMER_PROF)
     pub const SIGWINCH: Signal = Signal(28); // Terminal window size change
     pub const SIGSYS: Signal = Signal(31); // Bad system call (seccomp-BPF SECCOMP_RET_TRAP)
 
@@ -235,6 +237,14 @@ pub const BUS_ADRERR: i32 = 2;
 
 /// Linux x86-64 `SIGSYS` `si_code` value for seccomp-BPF `SECCOMP_RET_TRAP`.
 pub const SYS_SECCOMP: i32 = 1;
+
+/// Linux x86-64 `SIGCHLD` `si_code` values (`uapi/asm-generic/siginfo.h`).
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const CLD_TRAPPED: i32 = 4;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
 
 /// Compact kernel representation of a signal's `siginfo_t` payload.
 /// `signo == 0` marks an empty slot in [`RtSigQueue`].
@@ -352,6 +362,27 @@ impl SigInfo {
         }
     }
 
+    /// Construct a `SIGCHLD` `SigInfo` carrying child PID, UID, `CLD_*` code, and status.
+    #[inline]
+    pub const fn sigchld(code: i32, pid: i32, uid: u32, status: i32) -> Self {
+        Self {
+            signo: Signal::SIGCHLD.0 as i32,
+            errno: 0,
+            code,
+            pid,
+            uid,
+            value: status as u32 as u64,
+            addr: 0,
+        }
+    }
+
+    /// True when this record uses the Linux `_sigchld` union layout
+    /// (`si_pid` at `16..20`, `si_uid` at `20..24`, `si_status` at `24..28`).
+    #[inline]
+    pub const fn is_sigchld_layout(&self) -> bool {
+        self.signo == Signal::SIGCHLD.0 as i32 && self.code > 0
+    }
+
     /// True when this record uses the Linux `_sigsys` union layout
     /// (`si_call_addr` at `16..24`, `si_syscall` at `24..28`, `si_arch` at `28..32`).
     #[inline]
@@ -386,6 +417,10 @@ impl SigInfo {
             out[28..32].copy_from_slice(&((self.value >> 32) as u32).to_ne_bytes());
         } else if self.is_sigfault_layout() {
             out[16..24].copy_from_slice(&self.addr.to_ne_bytes());
+        } else if self.is_sigchld_layout() {
+            out[16..20].copy_from_slice(&self.pid.to_ne_bytes());
+            out[20..24].copy_from_slice(&self.uid.to_ne_bytes());
+            out[24..28].copy_from_slice(&(self.value as i32).to_ne_bytes());
         } else {
             out[16..20].copy_from_slice(&self.pid.to_ne_bytes());
             out[20..24].copy_from_slice(&self.uid.to_ne_bytes());
@@ -2995,7 +3030,7 @@ fn send_signal_inner_with_arc(
 
     // Notify parent of WUNTRACED / WCONTINUED transition (respects SA_NOCLDSTOP).
     if let Some(stopped) = job_control_notify_stopped {
-        process::notify_parent_of_job_control_event(pid, stopped);
+        process::notify_parent_of_job_control_event(pid, stopped, signal.as_u8());
     }
 
     // Cross-CPU-safe fatal signal termination.
@@ -3536,6 +3571,52 @@ fn sigaltstack_fields_preserve_ss_autodisarm() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn sigchld_siginfo_wire_signalfd_and_itimer_signal_defaults() {
+    assert_eq!(default_action(Signal::SIGVTALRM), SignalAction::Terminate);
+    assert_eq!(default_action(Signal::SIGPROF), SignalAction::Terminate);
+    assert_eq!(signal_name(Signal::SIGVTALRM), "SIGVTALRM");
+    assert_eq!(signal_name(Signal::SIGPROF), "SIGPROF");
+
+    let cases = [
+        (CLD_EXITED, 42, 1000u32, 7),
+        (CLD_KILLED, 43, 0, Signal::SIGTERM.as_i32()),
+        (CLD_DUMPED, 44, 1001, Signal::SIGSEGV.as_i32()),
+        (CLD_STOPPED, 45, 1002, Signal::SIGTSTP.as_i32()),
+        (CLD_CONTINUED, 46, 1003, Signal::SIGCONT.as_i32()),
+    ];
+    for (code, pid, uid, status) in cases {
+        let si = SigInfo::sigchld(code, pid, uid, status);
+        assert!(si.is_sigchld_layout());
+        assert!(!si.is_sigfault_layout());
+        assert!(!si.is_sigsys_layout());
+
+        let mut wire = [0xAAu8; 128];
+        si.write_wire_bytes(&mut wire);
+        assert_eq!(i32::from_ne_bytes(wire[0..4].try_into().unwrap()), 17);
+        assert_eq!(i32::from_ne_bytes(wire[8..12].try_into().unwrap()), code);
+        assert_eq!(i32::from_ne_bytes(wire[16..20].try_into().unwrap()), pid);
+        assert_eq!(u32::from_ne_bytes(wire[20..24].try_into().unwrap()), uid);
+        assert_eq!(i32::from_ne_bytes(wire[24..28].try_into().unwrap()), status);
+        assert_eq!(&wire[28..32], &[0, 0, 0, 0]);
+
+        let mut sfd_buf = [0x55u8; crate::event_fd::SIGNALFD_SIGINFO_SIZE];
+        crate::event_fd::encode_signalfd_siginfo(Signal::SIGCHLD, si, &mut sfd_buf);
+        assert_eq!(u32::from_ne_bytes(sfd_buf[0..4].try_into().unwrap()), 17);
+        assert_eq!(i32::from_ne_bytes(sfd_buf[8..12].try_into().unwrap()), code);
+        assert_eq!(
+            u32::from_ne_bytes(sfd_buf[12..16].try_into().unwrap()),
+            pid as u32
+        );
+        assert_eq!(u32::from_ne_bytes(sfd_buf[16..20].try_into().unwrap()), uid);
+        assert_eq!(
+            i32::from_ne_bytes(sfd_buf[40..44].try_into().unwrap()),
+            status
+        );
+    }
+}
+
 /// Get signal name for debugging
 pub fn signal_name(signal: Signal) -> &'static str {
     match signal.as_u8() {
@@ -3561,6 +3642,8 @@ pub fn signal_name(signal: Signal) -> &'static str {
         21 => "SIGTTIN",
         22 => "SIGTTOU",
         23 => "SIGURG",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
         28 => "SIGWINCH",
         31 => "SIGSYS",
         _ => "SIG???",

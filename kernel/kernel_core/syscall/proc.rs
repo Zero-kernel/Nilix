@@ -1419,6 +1419,7 @@ fn sys_clone_with_extra(
                 } else {
                     0
                 },
+                exit_signal: (flags & CLONE_CSIGNAL_MASK) as u8,
             };
             match crate::fork::sys_fork_with_parent_and_tid(parent_arc, tid_config) {
                 Ok((_child_pid, parent_view_pid)) => return Ok(parent_view_pid),
@@ -1636,6 +1637,7 @@ fn sys_clone_with_extra(
                 } else {
                     0
                 },
+                exit_signal: (flags & CLONE_CSIGNAL_MASK) as u8,
             },
             stack_top: stack as u64,
             clone_parent: (flags & CLONE_PARENT) != 0,
@@ -2436,6 +2438,7 @@ fn sys_clone_with_extra(
                     child.tgid = parent_tgid;
                     child.ns_tgid = ns_tgid;
                     child.is_thread = true;
+                    child.exit_signal = 0;
                     if !thread_shared_preinstalled {
                         let displaced = core::mem::replace(
                             &mut child.thread_group,
@@ -2508,6 +2511,7 @@ fn sys_clone_with_extra(
             } else {
                 child.tgid = child_pid;
                 child.is_thread = false;
+                child.exit_signal = (flags & CLONE_CSIGNAL_MASK) as u8;
                 // POSIX/Linux clone(2) without CLONE_THREAD inherits parent's
                 // process group, session, and controlling terminal (same as fork).
                 child.thread_group.inherit_job_control(&parent_thread_group);
@@ -2558,6 +2562,7 @@ fn sys_clone_with_extra(
             } else {
                 child.tgid = child_pid;
                 child.is_thread = false;
+                child.exit_signal = (flags & CLONE_CSIGNAL_MASK) as u8;
                 // POSIX/Linux clone(2) without CLONE_THREAD inherits parent's
                 // process group, session, and controlling terminal (same as fork).
                 child.thread_group.inherit_job_control(&parent_thread_group);
@@ -3606,6 +3611,7 @@ pub(super) fn sys_wait4(
     pid_sel: i64,
     status: *mut i32,
     options: i32,
+    rusage: *mut u8,
     entry_proc: Option<ProcessArc>,
 ) -> SyscallResult {
     let opts = wait4_validate_options(options)?;
@@ -3641,16 +3647,19 @@ pub(super) fn sys_wait4(
         WaitTarget::Pgid(global_pgid)
     };
 
-    // The wstatus store is the core's `publish` step: it runs at the point the
-    // old inline code wrote it — after a child event is chosen, before the
-    // child is unlinked/cleaned up — so an EFAULT leaves the event reportable
-    // and restores the parent to Ready.
+    // The wstatus + rusage store is the core's `publish` step: it runs after a
+    // child event is chosen and before the child is unlinked/cleaned up, so an
+    // EFAULT leaves the event reportable and restores the parent to Ready.
     let publish = |outcome: &WaitOutcome| -> Result<(), SyscallError> {
-        if status.is_null() {
-            return Ok(());
+        if !rusage.is_null() {
+            let bytes = outcome.rusage.to_rusage().to_le_bytes();
+            copy_to_user(rusage, &bytes)?;
         }
-        let wstatus: i32 = outcome.event.encode_wstatus();
-        copy_to_user(status as *mut u8, &wstatus.to_ne_bytes())
+        if !status.is_null() {
+            let wstatus: i32 = outcome.event.encode_wstatus();
+            copy_to_user(status as *mut u8, &wstatus.to_ne_bytes())?;
+        }
+        Ok(())
     };
 
     match wait_reap_core_opts(target, opts, publish, entry_proc)? {
@@ -3663,21 +3672,56 @@ pub(super) fn sys_wait4(
 pub(super) const WNOHANG: i32 = 0x1;
 pub(super) const WUNTRACED: i32 = 0x2;
 pub(super) const WCONTINUED: i32 = 0x8;
+/// Linux `__WNOTHREAD` (`0x20000000`): wait only on direct children of the
+/// calling thread, not on children of sibling threads in the same thread group.
+pub(super) const __WNOTHREAD: i32 = 0x2000_0000;
 /// Linux `__WALL` (`0x40000000`): wait on all children regardless of clone type,
 /// including traced threads.
 pub(super) const __WALL: i32 = 0x4000_0000;
+/// Linux `__WCLONE` (`0x80000000`): wait only on clone children (`exit_signal != SIGCHLD`).
+pub(super) const __WCLONE: i32 = 0x8000_0000u32 as i32;
 
-/// Validate `wait4(2)` options mask, accepting `WNOHANG | WUNTRACED | WCONTINUED | __WALL`.
+/// Filter controlling which children match a wait call based on `exit_signal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitCloneFilter {
+    /// Default (`0`): only children whose `exit_signal == SIGCHLD`.
+    NonCloneOnly,
+    /// `__WCLONE`: only children whose `exit_signal != SIGCHLD`.
+    CloneOnly,
+    /// `__WALL`: all children regardless of `exit_signal`.
+    All,
+}
+
+#[inline]
+pub(super) const fn matches_clone_filter(filter: WaitCloneFilter, exit_signal: u8) -> bool {
+    match filter {
+        WaitCloneFilter::All => true,
+        WaitCloneFilter::NonCloneOnly => exit_signal == crate::signal::Signal::SIGCHLD.as_u8(),
+        WaitCloneFilter::CloneOnly => exit_signal != crate::signal::Signal::SIGCHLD.as_u8(),
+    }
+}
+
+/// Validate `wait4(2)` options mask, accepting
+/// `WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE`.
 pub(super) fn wait4_validate_options(options: i32) -> Result<WaitOptions, SyscallError> {
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED | __WALL) != 0 {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE) != 0 {
         return Err(SyscallError::EINVAL);
     }
+    let clone_filter = if options & __WALL != 0 {
+        WaitCloneFilter::All
+    } else if options & __WCLONE != 0 {
+        WaitCloneFilter::CloneOnly
+    } else {
+        WaitCloneFilter::NonCloneOnly
+    };
     Ok(WaitOptions {
         nohang: options & WNOHANG != 0,
         nowait: false,
         exited: true,
         stopped: options & WUNTRACED != 0,
         continued: options & WCONTINUED != 0,
+        clone_filter,
+        no_thread: options & __WNOTHREAD != 0,
     })
 }
 
@@ -3691,6 +3735,11 @@ pub(super) enum WaitTarget {
     /// Any child whose process group ID equals this global PGID
     /// (`wait4(0, ..)`, `wait4(-pgid, ..)`, `waitid(P_PGID, ..)`).
     Pgid(ProcessId),
+    /// Exactly this child pinned by `(global_tgid, generation)` (`waitid(P_PIDFD, ..)`).
+    PidFd {
+        global_tgid: ProcessId,
+        generation: u64,
+    },
 }
 
 /// Which state transitions a wait call is willing to observe.
@@ -3701,6 +3750,8 @@ pub(super) struct WaitOptions {
     pub(super) exited: bool,
     pub(super) stopped: bool,
     pub(super) continued: bool,
+    pub(super) clone_filter: WaitCloneFilter,
+    pub(super) no_thread: bool,
 }
 
 /// State transition reported by `wait4` / `waitid`.
@@ -3763,6 +3814,49 @@ fn zombie_wait_event_locked(child: &crate::process::Process) -> WaitEventKind {
     WaitEventKind::Exited(child.exit_code.unwrap_or(0))
 }
 
+/// Resource-usage snapshot captured from a waited-for child before cleanup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WaitChildRusage {
+    pub(super) utime_ticks: u64,
+    pub(super) stime_ticks: u64,
+    pub(super) maxrss_kb: i64,
+}
+
+impl WaitChildRusage {
+    #[inline]
+    pub(super) fn from_child_locked(child: &crate::process::Process) -> Self {
+        let self_s = child.sys_ticks as u64;
+        let self_u = child.cpu_time.saturating_sub(self_s);
+        let (exited_u, exited_s) = child.thread_group.exited_member_ticks();
+        let (cu, cs, cmaxrss) = child.thread_group.children_rusage();
+        let recorded_rss = child.thread_group.exit_maxrss_kb();
+        let self_rss = if recorded_rss > 0 {
+            recorded_rss
+        } else {
+            (crate::process::compute_cgroup_charged_bytes(child) / 1024) as i64
+        };
+        Self {
+            utime_ticks: self_u.saturating_add(exited_u).saturating_add(cu),
+            stime_ticks: self_s.saturating_add(exited_s).saturating_add(cs),
+            maxrss_kb: self_rss.max(cmaxrss),
+        }
+    }
+
+    #[inline]
+    pub(super) fn to_rusage(self) -> super::sys::Rusage {
+        let (u_sec, u_usec) = super::sys::ticks_to_timeval(self.utime_ticks);
+        let (s_sec, s_usec) = super::sys::ticks_to_timeval(self.stime_ticks);
+        super::sys::Rusage {
+            ru_utime_sec: u_sec,
+            ru_utime_usec: u_usec,
+            ru_stime_sec: s_sec,
+            ru_stime_usec: s_usec,
+            ru_maxrss: self.maxrss_kb,
+            ..Default::default()
+        }
+    }
+}
+
 /// A reported child event, described both globally and as the caller sees it.
 pub(super) struct WaitOutcome {
     pub(super) global_pid: ProcessId,
@@ -3772,6 +3866,8 @@ pub(super) struct WaitOutcome {
     /// caller's user namespace by `sys_waitid` for `si_uid` even after a non-child
     /// tracee is reaped by its natural parent).
     pub(super) host_uid: Option<Option<u32>>,
+    /// Child's accumulated CPU + peak-RSS usage snapshot for `wait4`/`waitid` `rusage`.
+    pub(super) rusage: WaitChildRusage,
 }
 
 /// Resolve the wake filter before publishing Blocked. A PID selector must
@@ -3813,10 +3909,30 @@ pub(super) fn prepare_child_wait_checked(
         WaitTarget::Pid(want) => children.iter().find_map(|&global| {
             let child = lookup(global)?;
             let child = child.lock();
+            if child.autoreap {
+                return None;
+            }
             let owned = child.ppid == pid
                 || (child.tracer_pid == Some(pid)
                     && parent_gen.is_some_and(|g| child.tracer_generation == g));
             (owned && child.wait_pid_in_namespace(namespace) == Some(want)).then_some(global)
+        }),
+        WaitTarget::PidFd {
+            global_tgid,
+            generation,
+        } => children.iter().find_map(|&global| {
+            if global != global_tgid {
+                return None;
+            }
+            let child = lookup(global)?;
+            let child = child.lock();
+            if child.autoreap || child.generation != generation {
+                return None;
+            }
+            let owned = child.ppid == pid
+                || (child.tracer_pid == Some(pid)
+                    && parent_gen.is_some_and(|g| child.tracer_generation == g));
+            owned.then_some(global)
         }),
     };
     let mut proc = parent.lock();
@@ -4333,6 +4449,8 @@ where
             exited: true,
             stopped: false,
             continued: false,
+            clone_filter: WaitCloneFilter::NonCloneOnly,
+            no_thread: false,
         },
         publish,
         entry_proc,
@@ -4356,6 +4474,10 @@ fn has_matching_ptrace_exit_report(
                 WaitTarget::Any => true,
                 WaitTarget::Pid(want) => rep.view_pid == want,
                 WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                WaitTarget::PidFd {
+                    global_tgid,
+                    generation,
+                } => rep.global_pid == global_tgid && rep.tracee_generation == generation,
             }
     })
 }
@@ -4390,7 +4512,7 @@ where
     }
     let fast_check = {
         let proc = parent.lock();
-        if proc.thread_group.members() > 1 {
+        if proc.thread_group.members() > 1 && !opts.no_thread {
             FastWaitCheck::MultiThread(Arc::clone(&proc.thread_group))
         } else if crate::signal::should_abort_pending_block(&proc) {
             FastWaitCheck::AbortEintr
@@ -4425,6 +4547,8 @@ where
             let direct_zombie = get_process(want).and_then(|child_proc| {
                 let child = child_proc.lock();
                 if child.ppid == pid
+                    && !child.autoreap
+                    && matches_clone_filter(opts.clone_filter, child.exit_signal)
                     && child.wait_pid_in_namespace(&parent_namespace) == Some(want)
                     && child.state == ProcessState::Zombie
                     && child
@@ -4452,11 +4576,13 @@ where
                         return None;
                     }
                     let event = zombie_wait_event_locked(&child);
+                    let rusage = WaitChildRusage::from_child_locked(&child);
                     let outcome = WaitOutcome {
                         global_pid: want,
                         view_pid: want,
                         event,
                         host_uid: Some(child.user_ns.map_uid_from_ns(child.exit_uid)),
+                        rusage,
                     };
                     drop(child);
                     Some((child_proc, outcome))
@@ -4480,6 +4606,11 @@ where
                 drop(child_proc);
                 {
                     let mut proc = parent.lock();
+                    proc.thread_group.accumulate_reaped_child_rusage(
+                        outcome.rusage.utime_ticks,
+                        outcome.rusage.stime_ticks,
+                        outcome.rusage.maxrss_kb,
+                    );
                     proc.children.retain(|&c| c != want);
                 }
                 cleanup_zombie(want);
@@ -4763,6 +4894,10 @@ where
                         WaitTarget::Any => true,
                         WaitTarget::Pid(want) => rep.view_pid == want,
                         WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                        WaitTarget::PidFd {
+                            global_tgid,
+                            generation,
+                        } => rep.global_pid == global_tgid && rep.tracee_generation == generation,
                     };
                     if matched {
                         if !nowait {
@@ -4788,6 +4923,7 @@ where
                     view_pid: rep.view_pid,
                     event,
                     host_uid: Some(rep.host_uid),
+                    rusage: WaitChildRusage::default(),
                 };
                 if let Err(e) = publish(&outcome) {
                     let mut proc = parent.lock();
@@ -4932,6 +5068,7 @@ where
             bool,
             u64,
             Option<u32>,
+            WaitChildRusage,
         )> = None;
         let mut stale_pids: vec::Vec<ProcessId> = vec::Vec::new();
 
@@ -4951,6 +5088,14 @@ where
                         }
                         continue;
                     }
+                    // Auto-reaped children (`SIGCHLD = SIG_IGN` / `SA_NOCLDWAIT`) are
+                    // invisible to `wait4`/`waitid` even before `drain_thread_autoreap` runs.
+                    if child.autoreap && !is_ptraced_by_me && !is_ptrace_exited_for_me {
+                        continue;
+                    }
+                    if !matches_clone_filter(opts.clone_filter, child.exit_signal) {
+                        continue;
+                    }
                     let Some(view_pid) = child.wait_pid_in_namespace(&parent_namespace) else {
                         continue;
                     };
@@ -4963,6 +5108,14 @@ where
                         }
                         WaitTarget::Pgid(want_pgid) => {
                             if child.thread_group.pgid() != want_pgid {
+                                continue;
+                            }
+                        }
+                        WaitTarget::PidFd {
+                            global_tgid,
+                            generation,
+                        } => {
+                            if *child_pid != global_tgid || child.generation != generation {
                                 continue;
                             }
                         }
@@ -5001,6 +5154,7 @@ where
                         && child.thread_group.members() == 1
                     {
                         let event = zombie_wait_event_locked(&child);
+                        let rusage = WaitChildRusage::from_child_locked(&child);
                         reported_child = Some((
                             *child_pid,
                             event,
@@ -5008,6 +5162,7 @@ where
                             false,
                             child.generation,
                             Some(child.exit_uid),
+                            rusage,
                         ));
                         break;
                     }
@@ -5038,8 +5193,16 @@ where
                             sig,
                             event: ev_code,
                         };
-                        reported_child =
-                            Some((*child_pid, kind, view_pid, true, child.generation, None));
+                        let rusage = WaitChildRusage::from_child_locked(&child);
+                        reported_child = Some((
+                            *child_pid,
+                            kind,
+                            view_pid,
+                            true,
+                            child.generation,
+                            None,
+                            rusage,
+                        ));
                         break;
                     }
                     // Report WUNTRACED / WSTOPPED and WCONTINUED on live child leaders.
@@ -5054,6 +5217,7 @@ where
                                 child.thread_group.take_stop_event()
                             };
                             if let Some(sig) = stop_sig {
+                                let rusage = WaitChildRusage::from_child_locked(&child);
                                 reported_child = Some((
                                     *child_pid,
                                     WaitEventKind::Stopped(sig),
@@ -5061,6 +5225,7 @@ where
                                     false,
                                     child.generation,
                                     None,
+                                    rusage,
                                 ));
                                 break;
                             }
@@ -5072,6 +5237,7 @@ where
                                 child.thread_group.take_continue_event()
                             };
                             if cont {
+                                let rusage = WaitChildRusage::from_child_locked(&child);
                                 reported_child = Some((
                                     *child_pid,
                                     WaitEventKind::Continued,
@@ -5079,6 +5245,7 @@ where
                                     false,
                                     child.generation,
                                     None,
+                                    rusage,
                                 ));
                                 break;
                             }
@@ -5096,14 +5263,22 @@ where
             }
         }
 
-        if let Some((child_pid, event, parent_view_pid, is_ptrace_stop, child_gen, cached_uid)) =
-            reported_child
+        if let Some((
+            child_pid,
+            event,
+            parent_view_pid,
+            is_ptrace_stop,
+            child_gen,
+            cached_uid,
+            rusage,
+        )) = reported_child
         {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid: parent_view_pid,
                 event,
                 host_uid: None,
+                rusage,
             };
 
             match event {
@@ -5231,6 +5406,11 @@ where
 
                     {
                         let mut proc = parent.lock();
+                        proc.thread_group.accumulate_reaped_child_rusage(
+                            outcome.rusage.utime_ticks,
+                            outcome.rusage.stime_ticks,
+                            outcome.rusage.maxrss_kb,
+                        );
                         proc.children.retain(|&c| c != child_pid);
                         proc.waiting_child = None;
                         proc.enter_ready_at(crate::get_ticks());
@@ -5355,6 +5535,8 @@ where
             exited: true,
             stopped: false,
             continued: false,
+            clone_filter: WaitCloneFilter::NonCloneOnly,
+            no_thread: false,
         },
         publish,
         pid,
@@ -5430,6 +5612,7 @@ where
             Option<(ProcessId, u64)>,
             u64,
             Option<u32>,
+            WaitChildRusage,
         )> = None;
         // Cached non-child ptrace exit report claimed from a member PCB.
         let mut cached_report: Option<(ProcessId, crate::process::PtraceExitReport)> = None;
@@ -5446,6 +5629,13 @@ where
                                 WaitTarget::Any => true,
                                 WaitTarget::Pid(want) => rep.view_pid == want,
                                 WaitTarget::Pgid(want_pgid) => rep.pgid == want_pgid,
+                                WaitTarget::PidFd {
+                                    global_tgid,
+                                    generation,
+                                } => {
+                                    rep.global_pid == global_tgid
+                                        && rep.tracee_generation == generation
+                                }
                             };
                             if !matched {
                                 continue;
@@ -5500,6 +5690,12 @@ where
                 if !is_natural_child && ptrace_live_owner.is_none() && ptrace_exit_owner.is_none() {
                     continue;
                 }
+                if child.autoreap && ptrace_live_owner.is_none() && ptrace_exit_owner.is_none() {
+                    continue;
+                }
+                if !matches_clone_filter(opts.clone_filter, child.exit_signal) {
+                    continue;
+                }
                 let Some(view_pid) = child.wait_pid_in_namespace(&parent_namespace) else {
                     continue;
                 };
@@ -5515,6 +5711,15 @@ where
                         if child.thread_group.pgid() != want_pgid {
                             continue;
                         }
+                    }
+                    WaitTarget::PidFd {
+                        global_tgid,
+                        generation,
+                    } => {
+                        if child_pid != global_tgid || child.generation != generation {
+                            continue;
+                        }
+                        wake_pid = child_pid;
                     }
                 }
                 selected_exists = true;
@@ -5563,6 +5768,7 @@ where
                         continue;
                     }
                     let event = zombie_wait_event_locked(&child);
+                    let rusage = WaitChildRusage::from_child_locked(&child);
                     found = Some((
                         child_pid,
                         event,
@@ -5570,6 +5776,7 @@ where
                         None,
                         child.generation,
                         Some(child.exit_uid),
+                        rusage,
                     ));
                     break;
                 }
@@ -5592,6 +5799,7 @@ where
                             sig,
                             event: ev_code,
                         };
+                        let rusage = WaitChildRusage::from_child_locked(&child);
                         found = Some((
                             child_pid,
                             kind,
@@ -5599,6 +5807,7 @@ where
                             Some(owner),
                             child.generation,
                             None,
+                            rusage,
                         ));
                         break;
                     }
@@ -5614,6 +5823,7 @@ where
                             child.thread_group.take_stop_event()
                         };
                         if let Some(sig) = stop_sig {
+                            let rusage = WaitChildRusage::from_child_locked(&child);
                             found = Some((
                                 child_pid,
                                 WaitEventKind::Stopped(sig),
@@ -5621,6 +5831,7 @@ where
                                 None,
                                 child.generation,
                                 None,
+                                rusage,
                             ));
                             break;
                         }
@@ -5632,6 +5843,7 @@ where
                             child.thread_group.take_continue_event()
                         };
                         if cont {
+                            let rusage = WaitChildRusage::from_child_locked(&child);
                             found = Some((
                                 child_pid,
                                 WaitEventKind::Continued,
@@ -5639,6 +5851,7 @@ where
                                 None,
                                 child.generation,
                                 None,
+                                rusage,
                             ));
                             break;
                         }
@@ -5663,6 +5876,7 @@ where
                 view_pid: rep.view_pid,
                 event,
                 host_uid: Some(rep.host_uid),
+                rusage: WaitChildRusage::default(),
             };
             if let Err(e) = publish(&outcome) {
                 if !nowait {
@@ -5710,12 +5924,15 @@ where
         #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
         selective_wait_tests::group_wait_phase(selective_wait_tests::GroupWaitPhase::Scanned);
 
-        if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, _cached_uid)) = found {
+        if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, _cached_uid, rusage)) =
+            found
+        {
             let outcome = WaitOutcome {
                 global_pid: child_pid,
                 view_pid,
                 event,
                 host_uid: None,
+                rusage,
             };
             match event {
                 WaitEventKind::Stopped(sig) => {
@@ -5791,6 +6008,11 @@ where
                     if nowait {
                         return Ok(Some(outcome));
                     }
+                    group.accumulate_reaped_child_rusage(
+                        outcome.rusage.utime_ticks,
+                        outcome.rusage.stime_ticks,
+                        outcome.rusage.maxrss_kb,
+                    );
                     // G8 (review D2): the child may have been reparented since
                     // the scan (its parent thread exited). Unlink it from its current
                     // parent; reparenting runs under the same table lock.
@@ -7575,6 +7797,8 @@ pub(super) const P_ALL: i32 = 0;
 pub(super) const P_PID: i32 = 1;
 /// `waitid(2)` idtype: wait for any child in a process group.
 pub(super) const P_PGID: i32 = 2;
+/// `waitid(2)` idtype: wait for one child referenced by a pidfd (`pidfd_open` / `CLONE_PIDFD`).
+pub(super) const P_PIDFD: i32 = 3;
 
 /// `waitid(2)` option: report children that have exited.
 pub(super) const WEXITED: i32 = 0x4;
@@ -7582,17 +7806,17 @@ pub(super) const WEXITED: i32 = 0x4;
 pub(super) const WNOWAIT: i32 = 0x0100_0000;
 
 /// `si_code` for a child that exited normally.
-pub(super) const CLD_EXITED: i32 = 1;
+pub(super) const CLD_EXITED: i32 = crate::signal::CLD_EXITED;
 /// `si_code` for a child killed by a signal (`CLD_KILLED`).
-pub(super) const CLD_KILLED: i32 = 2;
+pub(super) const CLD_KILLED: i32 = crate::signal::CLD_KILLED;
 /// `si_code` for a child killed by a signal with a core dump (`CLD_DUMPED`).
-pub(super) const CLD_DUMPED: i32 = 3;
+pub(super) const CLD_DUMPED: i32 = crate::signal::CLD_DUMPED;
 /// `si_code` for a traced child that hit a ptrace trap/event (`CLD_TRAPPED`).
-pub(super) const CLD_TRAPPED: i32 = 4;
+pub(super) const CLD_TRAPPED: i32 = crate::signal::CLD_TRAPPED;
 /// `si_code` for a child that stopped (N2.5 `WUNTRACED`/`WSTOPPED`).
-pub(super) const CLD_STOPPED: i32 = 5;
+pub(super) const CLD_STOPPED: i32 = crate::signal::CLD_STOPPED;
 /// `si_code` for a stopped child that resumed via `SIGCONT` (N2.5 `WCONTINUED`).
-pub(super) const CLD_CONTINUED: i32 = 6;
+pub(super) const CLD_CONTINUED: i32 = crate::signal::CLD_CONTINUED;
 
 // ============================================================================
 // Process Group & Session Syscalls (`setpgid`, `getpgid`, `getpgrp`,
@@ -7952,15 +8176,32 @@ pub(super) fn waitid_validate_args(
             // id == 0 means caller's own PGID (resolved by sys_waitid before scan).
             WaitTarget::Pgid(id as ProcessId)
         }
+        P_PIDFD => {
+            if id < 0 {
+                return Err(SyscallError::EBADF);
+            }
+            // Raw fd placeholder until `sys_waitid` resolves `(target_tgid, target_generation)`.
+            WaitTarget::PidFd {
+                global_tgid: id as ProcessId,
+                generation: 0,
+            }
+        }
         _ => return Err(SyscallError::EINVAL),
     };
 
+    let clone_filter = if options & __WALL != 0 {
+        WaitCloneFilter::All
+    } else {
+        WaitCloneFilter::NonCloneOnly
+    };
     let opts = WaitOptions {
         nohang: options & WNOHANG != 0,
         nowait: options & WNOWAIT != 0,
         exited: options & WEXITED != 0,
         stopped: options & WUNTRACED != 0,
         continued: options & WCONTINUED != 0,
+        clone_filter,
+        no_thread: false,
     };
     Ok((target, opts))
 }
@@ -7992,8 +8233,18 @@ pub(super) fn sys_waitid(
     id: i32,
     infop: *mut u8,
     options: i32,
+    rusage: *mut u8,
 ) -> Result<usize, SyscallError> {
     let (mut target, opts) = waitid_validate_args(idtype, id, options)?;
+    let mut pidfd_nonblock = false;
+    if idtype == P_PIDFD {
+        let pfd = super::event_fd::resolve_pidfd(id)?;
+        pidfd_nonblock = pfd.is_nonblock();
+        target = WaitTarget::PidFd {
+            global_tgid: pfd.target_tgid,
+            generation: pfd.target_generation,
+        };
+    }
     // Fast path: `waitid(P_ALL, ..., WNOHANG)` when caller has zero children and
     // zero ptrace tracees immediately returns `ECHILD` without locking `PROCESS_TABLE`.
     if matches!(target, WaitTarget::Any) && opts.nohang {
@@ -8042,6 +8293,10 @@ pub(super) fn sys_waitid(
 
     // Resolved while the child is still selected and before cleanup_zombie runs.
     let publish = |outcome: &WaitOutcome| -> Result<(), SyscallError> {
+        if !rusage.is_null() {
+            let bytes = outcome.rusage.to_rusage().to_le_bytes();
+            copy_to_user(rusage, &bytes)?;
+        }
         if infop.is_null() {
             // Linux accepts a NULL infop and reports only via the return value.
             return Ok(());
@@ -8076,10 +8331,24 @@ pub(super) fn sys_waitid(
         write_siginfo(outcome.view_pid, uid, si_code, si_status)
     };
 
-    match wait_reap_core_opts(target, opts, publish, None)? {
+    let effective_opts = if pidfd_nonblock && !opts.nohang {
+        WaitOptions {
+            nohang: true,
+            ..opts
+        }
+    } else {
+        opts
+    };
+
+    match wait_reap_core_opts(target, effective_opts, publish, None)? {
         Some(_) => Ok(0),
         None => {
-            // WNOHANG, nothing ready: zeroed siginfo so si_pid == 0.
+            // Linux `kernel_waitid`: when `P_PIDFD` has `PIDFD_NONBLOCK` and
+            // `WNOHANG` was NOT explicitly requested, return `EAGAIN` without
+            // zeroing `infop`. When `WNOHANG` IS set, zero `infop` and return 0.
+            if pidfd_nonblock && !opts.nohang {
+                return Err(SyscallError::EAGAIN);
+            }
             if !infop.is_null() {
                 write_siginfo(0, 0, 0, 0)?;
             }
@@ -8496,5 +8765,91 @@ mod waitid_oracle_tests {
             (1000, 1000, 1000, 1000, false)
         );
         assert_eq!(tr_nnp, None);
+    }
+
+    #[test]
+    fn wait4_and_waitid_pidfd_clone_and_nothread_validation() {
+        let default_w4 = wait4_validate_options(0).expect("default wait4");
+        assert_eq!(default_w4.clone_filter, WaitCloneFilter::NonCloneOnly);
+        assert!(!default_w4.no_thread);
+
+        let clone_w4 =
+            wait4_validate_options(__WCLONE | __WNOTHREAD).expect("__WCLONE|__WNOTHREAD");
+        assert_eq!(clone_w4.clone_filter, WaitCloneFilter::CloneOnly);
+        assert!(clone_w4.no_thread);
+
+        // Linux: `__WALL` overrides `__WCLONE` when both are specified.
+        let both_w4 = wait4_validate_options(__WALL | __WCLONE).expect("__WALL|__WCLONE");
+        assert_eq!(both_w4.clone_filter, WaitCloneFilter::All);
+
+        assert!(matches_clone_filter(
+            WaitCloneFilter::NonCloneOnly,
+            crate::signal::Signal::SIGCHLD.as_u8()
+        ));
+        assert!(!matches_clone_filter(WaitCloneFilter::NonCloneOnly, 0));
+        assert!(matches_clone_filter(WaitCloneFilter::CloneOnly, 0));
+        assert!(!matches_clone_filter(
+            WaitCloneFilter::CloneOnly,
+            crate::signal::Signal::SIGCHLD.as_u8()
+        ));
+        assert!(matches_clone_filter(WaitCloneFilter::All, 0));
+        assert!(matches_clone_filter(
+            WaitCloneFilter::All,
+            crate::signal::Signal::SIGCHLD.as_u8()
+        ));
+
+        // waitid P_PIDFD validation: negative fd -> EBADF; non-negative fd -> WaitTarget::PidFd.
+        assert_eq!(
+            waitid_validate_args(P_PIDFD, -1, WEXITED),
+            Err(SyscallError::EBADF)
+        );
+        let (target, opts) =
+            waitid_validate_args(P_PIDFD, 5, WEXITED | WNOHANG).expect("P_PIDFD valid");
+        assert_eq!(
+            target,
+            WaitTarget::PidFd {
+                global_tgid: 5,
+                generation: 0
+            }
+        );
+        assert!(opts.exited && opts.nohang);
+        // waitid still rejects wait4-only `__WCLONE` and `__WNOTHREAD`.
+        assert_eq!(
+            waitid_validate_args(P_ALL, 0, WEXITED | __WCLONE),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            waitid_validate_args(P_ALL, 0, WEXITED | __WNOTHREAD),
+            Err(SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn wait_child_rusage_captures_ticks_and_children_maxrss() {
+        mm::publish_heap_budgets();
+        let child = crate::process::Process::try_new_pcb(
+            910,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("rusage-child", ""),
+            120,
+        )
+        .expect("child pcb");
+        {
+            let mut c = child.lock();
+            c.cpu_time = 1750;
+            c.sys_ticks = 250;
+            c.thread_group.record_exit_maxrss_kb(4096);
+            c.thread_group.record_exited_member_ticks(500, 50);
+            c.thread_group
+                .accumulate_reaped_child_rusage(1000, 200, 8192);
+        }
+        let snap = WaitChildRusage::from_child_locked(&child.lock());
+        assert_eq!(snap.utime_ticks, 3000);
+        assert_eq!(snap.stime_ticks, 500);
+        assert_eq!(snap.maxrss_kb, 8192);
+        let ru = snap.to_rusage();
+        assert_eq!((ru.ru_utime_sec, ru.ru_utime_usec), (3, 0));
+        assert_eq!((ru.ru_stime_sec, ru.ru_stime_usec), (0, 500_000));
+        assert_eq!(ru.ru_maxrss, 8192);
     }
 }

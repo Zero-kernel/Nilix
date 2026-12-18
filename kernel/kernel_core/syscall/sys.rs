@@ -1099,7 +1099,7 @@ const _: () = assert!(core::mem::offset_of!(Rusage, ru_nvcsw) == 128);
 const _: () = assert!(core::mem::offset_of!(Rusage, ru_nivcsw) == 136);
 
 impl Rusage {
-    fn to_le_bytes(self) -> [u8; 144] {
+    pub(super) fn to_le_bytes(self) -> [u8; 144] {
         let mut out = [0u8; 144];
         let fields = [
             self.ru_utime_sec,
@@ -1273,20 +1273,25 @@ pub(super) fn check_setpriority_permission(
     Ok(())
 }
 
-/// Sum `cpu_time` across all live tasks belonging to `tgid` (using canonical
-/// `PROCESS_TABLE -> PCB` lock order).
-fn thread_group_cpu_ticks(tgid: ProcessId) -> u64 {
+/// Sum `(user_ticks, sys_ticks)` across all live tasks belonging to `tgid`
+/// (using canonical `PROCESS_TABLE -> PCB` lock order), falling back to
+/// `cpu_time` as user ticks if a task recorded only legacy `cpu_time`.
+fn thread_group_user_sys_ticks(tgid: ProcessId) -> (u64, u64) {
     let table = crate::process::PROCESS_TABLE.lock();
-    let mut total = 0u64;
+    let mut user_total = 0u64;
+    let mut sys_total = 0u64;
     for slot in table.iter() {
         if let Some(proc_arc) = slot {
             let p = proc_arc.lock();
             if p.tgid == tgid {
-                total = total.saturating_add(p.cpu_time);
+                let s = p.sys_ticks as u64;
+                let u = p.cpu_time.saturating_sub(s);
+                user_total = user_total.saturating_add(u);
+                sys_total = sys_total.saturating_add(s);
             }
         }
     }
-    total
+    (user_total, sys_total)
 }
 
 /// `getrusage(who, usage)` (Linux x86_64 syscall 98).
@@ -1302,15 +1307,19 @@ pub(super) fn sys_getrusage(
         return Err(SyscallError::EFAULT);
     }
 
-    let (tgid, self_ticks, maxrss_kb, single_member) = match entry_proc {
+    let (tgid, self_u, self_s, maxrss_kb, single_member, group) = match entry_proc {
         Some(proc_arc) => {
             let p = proc_arc.lock();
             let charged_bytes = crate::process::compute_cgroup_charged_bytes(&p);
+            let s = p.sys_ticks as u64;
+            let u = p.cpu_time.saturating_sub(s);
             (
                 p.tgid,
-                p.cpu_time,
+                u,
+                s,
                 (charged_bytes / 1024) as i64,
                 p.thread_group.members() <= 1,
+                Arc::clone(&p.thread_group),
             )
         }
         None => {
@@ -1318,11 +1327,15 @@ pub(super) fn sys_getrusage(
             crate::process::with_process_ref(pid, |proc_arc| {
                 let p = proc_arc.lock();
                 let charged_bytes = crate::process::compute_cgroup_charged_bytes(&p);
+                let s = p.sys_ticks as u64;
+                let u = p.cpu_time.saturating_sub(s);
                 (
                     p.tgid,
-                    p.cpu_time,
+                    u,
+                    s,
                     (charged_bytes / 1024) as i64,
                     p.thread_group.members() <= 1,
+                    Arc::clone(&p.thread_group),
                 )
             })
             .ok_or(SyscallError::ESRCH)?
@@ -1332,24 +1345,38 @@ pub(super) fn sys_getrusage(
     let mut rusage = Rusage::default();
     match who {
         RUSAGE_SELF => {
-            let total_ticks = if single_member {
-                self_ticks
+            let (live_u, live_s) = if single_member {
+                (self_u, self_s)
             } else {
-                thread_group_cpu_ticks(tgid)
+                thread_group_user_sys_ticks(tgid)
             };
-            let (sec, usec) = ticks_to_timeval(total_ticks);
-            rusage.ru_utime_sec = sec;
-            rusage.ru_utime_usec = usec;
+            let (exited_u, exited_s) = group.exited_member_ticks();
+            let (u_sec, u_usec) = ticks_to_timeval(live_u.saturating_add(exited_u));
+            let (s_sec, s_usec) = ticks_to_timeval(live_s.saturating_add(exited_s));
+            rusage.ru_utime_sec = u_sec;
+            rusage.ru_utime_usec = u_usec;
+            rusage.ru_stime_sec = s_sec;
+            rusage.ru_stime_usec = s_usec;
             rusage.ru_maxrss = maxrss_kb;
         }
         RUSAGE_THREAD => {
-            let (sec, usec) = ticks_to_timeval(self_ticks);
-            rusage.ru_utime_sec = sec;
-            rusage.ru_utime_usec = usec;
+            let (u_sec, u_usec) = ticks_to_timeval(self_u);
+            let (s_sec, s_usec) = ticks_to_timeval(self_s);
+            rusage.ru_utime_sec = u_sec;
+            rusage.ru_utime_usec = u_usec;
+            rusage.ru_stime_sec = s_sec;
+            rusage.ru_stime_usec = s_usec;
             rusage.ru_maxrss = maxrss_kb;
         }
         RUSAGE_CHILDREN => {
-            // Waited-for children accounting is zeroed when no child stats are accumulated.
+            let (cu, cs, cmaxrss) = group.children_rusage();
+            let (u_sec, u_usec) = ticks_to_timeval(cu);
+            let (s_sec, s_usec) = ticks_to_timeval(cs);
+            rusage.ru_utime_sec = u_sec;
+            rusage.ru_utime_usec = u_usec;
+            rusage.ru_stime_sec = s_sec;
+            rusage.ru_stime_usec = s_usec;
+            rusage.ru_maxrss = cmaxrss;
         }
         _ => unreachable!(),
     }
@@ -1459,27 +1486,35 @@ pub(super) fn sys_sysinfo(
 pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> SyscallResult {
     let now_ticks = crate::time::get_ticks();
     if !buf_ptr.is_null() {
-        let (tgid, self_ticks, single_member) =
+        let (tgid, self_u, self_s, single_member, exited_u, exited_s, cu, cs) =
             crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
-                (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
+                let s = p.sys_ticks as u64;
+                let u = p.cpu_time.saturating_sub(s);
+                let (eu, es) = p.thread_group.exited_member_ticks();
+                let (cu, cs, _) = p.thread_group.children_rusage();
+                (p.tgid, u, s, p.thread_group.members() <= 1, eu, es, cu, cs)
             })
             .or_else(|| {
                 crate::process::with_process_ref(pid, |proc_arc| {
                     let p = proc_arc.lock();
-                    (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
+                    let s = p.sys_ticks as u64;
+                    let u = p.cpu_time.saturating_sub(s);
+                    let (eu, es) = p.thread_group.exited_member_ticks();
+                    let (cu, cs, _) = p.thread_group.children_rusage();
+                    (p.tgid, u, s, p.thread_group.members() <= 1, eu, es, cu, cs)
                 })
             })
             .ok_or(SyscallError::ESRCH)?;
-        let group_ticks = if single_member {
-            self_ticks
+        let (live_u, live_s) = if single_member {
+            (self_u, self_s)
         } else {
-            thread_group_cpu_ticks(tgid)
+            thread_group_user_sys_ticks(tgid)
         };
         let tms = Tms {
-            tms_utime: group_ticks as i64,
-            tms_stime: 0,
-            tms_cutime: 0,
-            tms_cstime: 0,
+            tms_utime: live_u.saturating_add(exited_u) as i64,
+            tms_stime: live_s.saturating_add(exited_s) as i64,
+            tms_cutime: cu as i64,
+            tms_cstime: cs as i64,
         };
         let bytes = tms.to_le_bytes();
         crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf_ptr, &bytes)
@@ -1496,21 +1531,26 @@ pub(super) fn sys_times(buf_ptr: *mut u8) -> SyscallResult {
     let now_ticks = crate::time::get_ticks();
     if !buf_ptr.is_null() {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-        let (tgid, self_ticks, single_member) = crate::process::with_process_ref(pid, |proc_arc| {
-            let p = proc_arc.lock();
-            (p.tgid, p.cpu_time, p.thread_group.members() <= 1)
-        })
-        .ok_or(SyscallError::ESRCH)?;
-        let group_ticks = if single_member {
-            self_ticks
+        let (tgid, self_u, self_s, single_member, exited_u, exited_s, cu, cs) =
+            crate::process::with_process_ref(pid, |proc_arc| {
+                let p = proc_arc.lock();
+                let s = p.sys_ticks as u64;
+                let u = p.cpu_time.saturating_sub(s);
+                let (eu, es) = p.thread_group.exited_member_ticks();
+                let (cu, cs, _) = p.thread_group.children_rusage();
+                (p.tgid, u, s, p.thread_group.members() <= 1, eu, es, cu, cs)
+            })
+            .ok_or(SyscallError::ESRCH)?;
+        let (live_u, live_s) = if single_member {
+            (self_u, self_s)
         } else {
-            thread_group_cpu_ticks(tgid)
+            thread_group_user_sys_ticks(tgid)
         };
         let tms = Tms {
-            tms_utime: group_ticks as i64,
-            tms_stime: 0,
-            tms_cutime: 0,
-            tms_cstime: 0,
+            tms_utime: live_u.saturating_add(exited_u) as i64,
+            tms_stime: live_s.saturating_add(exited_s) as i64,
+            tms_cutime: cu as i64,
+            tms_cstime: cs as i64,
         };
         let bytes = tms.to_le_bytes();
         crate::usercopy::copy_to_user_safe(buf_ptr, &bytes).map_err(|_| SyscallError::EFAULT)?;

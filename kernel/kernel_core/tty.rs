@@ -202,6 +202,24 @@ pub fn fg_pgid() -> ProcessId {
     CONSOLE_FG_PGID.load(Ordering::Acquire)
 }
 
+/// Query whether `TOSTOP` is enabled in the console termios `c_lflag`.
+#[inline]
+pub fn has_tostop() -> bool {
+    (CONSOLE_TERMIOS.lock().c_lflag & crate::pty::TOSTOP) != 0
+}
+
+/// Flush console input and/or output queues (`TCFLSH`).
+pub fn flush_console_queues(selector: u64) -> Result<(), crate::syscall::SyscallError> {
+    match selector {
+        crate::pty::TCIFLUSH | crate::pty::TCIOFLUSH => {
+            flush_console_input();
+            Ok(())
+        }
+        crate::pty::TCOFLUSH => Ok(()),
+        _ => Err(crate::syscall::SyscallError::EINVAL),
+    }
+}
+
 /// Serialize the current console `struct termios` for `TCGETS` (36 bytes).
 pub fn get_termios_bytes() -> [u8; TERMIOS_SIZE] {
     CONSOLE_TERMIOS.lock().to_bytes()

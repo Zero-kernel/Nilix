@@ -1441,7 +1441,15 @@ pub(crate) fn advance_expired_timer(
     }
 }
 
-/// Process-context drain of expired `ITIMER_REAL` and POSIX timers.
+/// Wake the process-context timer drain for expired `ITIMER_VIRTUAL`/`ITIMER_PROF` signals.
+#[inline]
+pub(crate) fn notify_cpu_itimer_deferred() {
+    PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS);
+}
+
+/// Process-context drain of expired `ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`,
+/// and POSIX timers.
 ///
 /// Called from `scheduler_hook::process_deferred_work()` right next to
 /// `drain_deferred_tcp_timers()`. Never allocates on the heap and always drops
@@ -1622,6 +1630,9 @@ pub fn drain_deferred_process_timers() {
             }
         }
     }
+
+    // Drain any expired per-group CPU interval timers (`ITIMER_VIRTUAL`/`ITIMER_PROF`).
+    crate::process::drain_cpu_itimers();
 }
 
 #[cfg(test)]

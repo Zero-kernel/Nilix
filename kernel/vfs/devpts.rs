@@ -7,12 +7,14 @@ use crate::topology::MutationContext;
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, SetAttr, Stat, TimeSpec};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::any::Any;
 use core::fmt::Write as _;
 use kernel_core::pty::{self, DEVPTS_MAJOR, MAX_PTYS};
 use kernel_core::FileDescriptor;
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
+
+static PRIMARY_DEVPTS: spin::Mutex<Weak<DevPtsFs>> = spin::Mutex::new(Weak::new());
 
 /// `devpts` virtual filesystem exposing `/dev/pts/<N>` slave nodes.
 pub struct DevPtsFs {
@@ -38,13 +40,55 @@ impl DevPtsFs {
             _heap_charge: charge,
         })
         .map_err(|_| FsError::NoMem)?;
-        Arc::try_new(Self { fs_id, root }).map_err(|_| FsError::NoMem)
+        let fs = Arc::try_new(Self { fs_id, root }).map_err(|_| FsError::NoMem)?;
+        let mut primary = PRIMARY_DEVPTS.lock();
+        if primary.strong_count() == 0 {
+            *primary = Arc::downgrade(&fs);
+        }
+        Ok(fs)
     }
 
     /// Boot-time infallible wrapper (matches `DevFs::new` / `CgroupFs::new`).
     pub fn new() -> Arc<Self> {
         Self::try_new().expect("devpts: boot initialization failed")
     }
+}
+
+/// Open a PTY slave descriptor directly from `(index, generation, raw_flags)` for
+/// `ioctl(master_fd, TIOCGPTPEER, flags)` without resolving `/dev/pts/<N>`.
+pub fn open_slave_peer(
+    index: u32,
+    generation: u64,
+    raw_flags: u32,
+) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
+    use kernel_core::syscall::SyscallError;
+    let devpts = PRIMARY_DEVPTS.lock().upgrade();
+    let fs_id = devpts.as_ref().map(|fs| fs.fs_id).unwrap_or(0);
+    let charge_bytes = arc_charge_bytes::<DevPtsSlaveInode>().map_err(|_| SyscallError::ENOMEM)?;
+    let reservation =
+        try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| SyscallError::ENOMEM)?;
+    let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+    let inode = Arc::try_new(DevPtsSlaveInode {
+        fs_id,
+        index,
+        generation,
+        _heap_charge: charge,
+    })
+    .map_err(|_| SyscallError::ENOMEM)?;
+    let mut prepared = PreparedFileHandle::try_new().map_err(|_| SyscallError::ENOMEM)?;
+    if let Some(fs) = devpts {
+        prepared = prepared.bind_filesystem(fs);
+    }
+    let open_flags = OpenFlags::new(raw_flags);
+    inode.open(open_flags, prepared).map_err(|e| match e {
+        FsError::NoMem => SyscallError::ENOMEM,
+        FsError::NotFound => SyscallError::ENODEV,
+        FsError::PermDenied => SyscallError::EACCES,
+        FsError::NotPermitted => SyscallError::EPERM,
+        FsError::Io => SyscallError::EIO,
+        FsError::Invalid => SyscallError::EINVAL,
+        _ => SyscallError::EIO,
+    })
 }
 
 impl FileSystem for DevPtsFs {

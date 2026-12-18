@@ -1607,6 +1607,9 @@ fn write_slow_buffered(
         if console.readable {
             return Err(SyscallError::EBADF);
         }
+        if crate::tty::has_tostop() {
+            crate::pty::check_console_job_control(false)?;
+        }
         #[cfg(feature = "kcov")]
         {
             coverage::trace_pc(1011); // sys_write stdout/stderr path
@@ -1859,6 +1862,7 @@ fn sys_read_inner(
         if !console.readable {
             return Err(SyscallError::EBADF);
         }
+        crate::pty::check_console_job_control(true)?;
         if !crate::process::console_input_allowed() {
             return Err(SyscallError::EPERM);
         }
@@ -1872,6 +1876,7 @@ fn sys_read_inner(
         // keyboard wait and transactional copyout.
         let mut tmp = try_admitted_zeroed_io_buffer(count)?;
         loop {
+            crate::pty::check_console_job_control(true)?;
             if !crate::process::console_input_allowed() {
                 return Err(SyscallError::EPERM);
             }
@@ -2765,6 +2770,9 @@ pub(super) fn sys_writev_console(
     console: crate::process::ConsoleFile,
     iovs: &[Iovec],
 ) -> SyscallResult {
+    if !console.readable && crate::tty::has_tostop() {
+        crate::pty::check_console_job_control(false)?;
+    }
     let mut session = console_write_session();
     let mut total_written: usize = 0;
     for entry in iovs.iter().filter(|entry| entry.iov_len != 0) {
@@ -3006,11 +3014,13 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
             if !console.readable {
                 return Err(SyscallError::EBADF);
             }
+            crate::pty::check_console_job_control(true)?;
             if !crate::process::console_input_allowed() {
                 return Err(SyscallError::EPERM);
             }
             let mut tmp = try_admitted_zeroed_io_buffer(read_cap)?;
             loop {
+                crate::pty::check_console_job_control(true)?;
                 if !crate::process::console_input_allowed() {
                     return Err(SyscallError::EPERM);
                 }
@@ -4153,6 +4163,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             Ok(0)
         }
         TCSETS | TCSETSW | TCSETSF if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -4172,6 +4183,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             Ok(0)
         }
         crate::pty::TCSETS2 | crate::pty::TCSETSW2 | crate::pty::TCSETSF2 if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -4179,6 +4191,34 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             crate::usercopy::copy_from_user_safe(&mut termios2_buf, arg as *const u8)
                 .map_err(|_| SyscallError::EFAULT)?;
             crate::tty::set_termios2_bytes(&termios2_buf, cmd == crate::pty::TCSETSF2);
+            Ok(0)
+        }
+        crate::pty::TCSBRK if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
+            Ok(0)
+        }
+        crate::pty::TCXONC if console.is_some() => {
+            if !matches!(
+                arg,
+                crate::pty::TCOOFF | crate::pty::TCOON | crate::pty::TCIOFF | crate::pty::TCION
+            ) {
+                return Err(SyscallError::EINVAL);
+            }
+            crate::pty::check_console_job_control(false)?;
+            Ok(0)
+        }
+        crate::pty::TCFLSH if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
+            crate::tty::flush_console_queues(arg)?;
+            Ok(0)
+        }
+        crate::pty::TIOCOUTQ if console.is_some() => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let queued: i32 = 0;
+            crate::usercopy::copy_to_user_safe(arg as *mut u8, &queued.to_ne_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         TIOCGWINSZ if console.is_some() => {
@@ -4316,6 +4356,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             Ok(0)
         }
         TIOCSPGRP if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }

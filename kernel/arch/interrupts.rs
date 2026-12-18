@@ -26,7 +26,7 @@ use crate::gdt;
 use crate::ipi;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cpu_local::{current_cpu, CpuLocal, NO_FPU_OWNER};
-use kernel_core::on_scheduler_tick;
+use kernel_core::on_scheduler_tick_with_mode;
 use kernel_core::process::{current_pid, get_process, try_get_process};
 use mm::tlb_shootdown;
 use x86_64::instructions::interrupts as x86_interrupts;
@@ -4312,7 +4312,8 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         // 通过钩子调用调度器的时钟 tick 处理
         // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
         // All CPUs need scheduler ticks for time slice management
-        on_scheduler_tick();
+        let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
+        on_scheduler_tick_with_mode(in_user_mode);
     }
 
     // EOI handling: legacy BSP PIT IRQ0 sends to both PIC and LAPIC;

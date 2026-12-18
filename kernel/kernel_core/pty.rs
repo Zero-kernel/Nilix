@@ -77,10 +77,13 @@ pub const TCGETS2: u64 = 0x802C_542A;
 pub const TCSETS2: u64 = 0x402C_542B;
 pub const TCSETSW2: u64 = 0x402C_542C;
 pub const TCSETSF2: u64 = 0x402C_542D;
+pub const TCSBRK: u64 = 0x5409;
+pub const TCXONC: u64 = 0x540A;
 pub const TCFLSH: u64 = 0x540B;
 pub const TIOCSCTTY: u64 = 0x540E;
 pub const TIOCGPGRP: u64 = 0x540F;
 pub const TIOCSPGRP: u64 = 0x5410;
+pub const TIOCOUTQ: u64 = 0x5411;
 pub const TIOCGWINSZ: u64 = 0x5413;
 pub const TIOCSWINSZ: u64 = 0x5414;
 pub const FIONREAD: u64 = 0x541B;
@@ -89,6 +92,13 @@ pub const TIOCGSID: u64 = 0x5429;
 pub const TIOCGPTN: u64 = 0x8004_5430;
 pub const TIOCSPTLCK: u64 = 0x4004_5431;
 pub const TIOCGPTLCK: u64 = 0x8004_5439;
+pub const TIOCGPTPEER: u64 = 0x5441;
+
+// `TCXONC` flow-control actions
+pub const TCOOFF: u64 = 0;
+pub const TCOON: u64 = 1;
+pub const TCIOFF: u64 = 2;
+pub const TCION: u64 = 3;
 
 // `TCFLSH` selector arguments
 pub const TCIFLUSH: u64 = 0;
@@ -404,6 +414,10 @@ struct NttyDiscipline {
     canon_chunks: CanonChunkRing,
     /// Bytes ready for the master to read (slave writes + input echoes).
     master_rx: ByteRing,
+    /// `TCXONC(TCOOFF)` output suspension flag (blocks master reads until `TCOON`).
+    output_stopped: bool,
+    /// `TCXONC(TCIOFF)` input suspension flag.
+    input_stopped: bool,
 }
 
 impl NttyDiscipline {
@@ -417,6 +431,8 @@ impl NttyDiscipline {
             canon_edit_len: 0,
             canon_chunks: CanonChunkRing::new(),
             master_rx: ByteRing::try_new(PTY_QUEUE_CAP)?,
+            output_stopped: false,
+            input_stopped: false,
         })
     }
 
@@ -890,7 +906,7 @@ impl PtyPair {
         if is_master {
             let slave_hup = st.slave_ever_opened && st.slave_open_count == 0;
             PollStatus {
-                readable: !st.discipline.master_rx.is_empty(),
+                readable: !st.discipline.output_stopped && !st.discipline.master_rx.is_empty(),
                 writable: !slave_hup && st.discipline.master_can_write(),
                 hup: slave_hup,
                 err: false,
@@ -999,10 +1015,137 @@ impl PtyPair {
     pub fn readable_bytes(&self, is_master: bool) -> usize {
         let st = self.inner.lock();
         if is_master {
-            st.discipline.master_rx.len()
+            if st.discipline.output_stopped {
+                0
+            } else {
+                st.discipline.master_rx.len()
+            }
         } else {
             st.discipline.slave_readable_bytes()
         }
+    }
+
+    /// Pending output queue byte count for `TIOCOUTQ`.
+    pub fn output_queue_bytes(&self, is_master: bool) -> usize {
+        let st = self.inner.lock();
+        if is_master {
+            st.discipline.slave_rx.len()
+        } else {
+            st.discipline.master_rx.len()
+        }
+    }
+
+    /// Query whether `TOSTOP` is currently enabled in this PTY's termios `c_lflag`.
+    #[inline]
+    pub fn has_tostop(&self) -> bool {
+        (self.inner.lock().discipline.termios.c_lflag & TOSTOP) != 0
+    }
+
+    /// Snapshot `(output_stopped, input_stopped)` software flow-control state (`TCXONC`).
+    #[inline]
+    pub fn flow_state(&self) -> (bool, bool) {
+        let st = self.inner.lock();
+        (st.discipline.output_stopped, st.discipline.input_stopped)
+    }
+
+    /// Handle `TCXONC` software flow control (`TCOOFF`, `TCOON`, `TCIOFF`, `TCION`).
+    pub fn flow_control(&self, action: u64) -> Result<(), SyscallError> {
+        let mut wake_master = false;
+        let mut wake_slave = false;
+        {
+            let mut st = self.inner.lock();
+            match action {
+                TCOOFF => {
+                    st.discipline.output_stopped = true;
+                }
+                TCOON => {
+                    st.discipline.output_stopped = false;
+                    wake_master = true;
+                    wake_slave = true;
+                }
+                TCIOFF => {
+                    st.discipline.input_stopped = true;
+                }
+                TCION => {
+                    st.discipline.input_stopped = false;
+                    wake_slave = true;
+                }
+                _ => return Err(SyscallError::EINVAL),
+            }
+        }
+        if wake_master {
+            self.wake_master_rx();
+        }
+        if wake_slave {
+            self.wake_slave_tx();
+            self.wake_slave_rx();
+        }
+        Ok(())
+    }
+
+    /// Interruptible output drain for `TCSBRK` (`tcdrain(3)`).
+    pub fn drain_output(&self, is_master: bool) -> Result<(), SyscallError> {
+        loop {
+            let (wait_epoch, seq, done) = if is_master {
+                let wait_epoch = self.master_tx_wait.wake_epoch();
+                let seq = self.master_tx_seq.load(Ordering::SeqCst);
+                let st = self.inner.lock();
+                let done = st.discipline.slave_rx.is_empty()
+                    || (st.slave_ever_opened && st.slave_open_count == 0);
+                (wait_epoch, seq, done)
+            } else {
+                let wait_epoch = self.slave_tx_wait.wake_epoch();
+                let seq = self.slave_tx_seq.load(Ordering::SeqCst);
+                let st = self.inner.lock();
+                let done =
+                    st.discipline.master_rx.is_empty() || st.master_open_count == 0 || st.hungup;
+                (wait_epoch, seq, done)
+            };
+            if done {
+                return Ok(());
+            }
+            if let Some(pid) = crate::process::current_pid() {
+                if crate::syscall::should_interrupt_blocking_wait(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+            }
+            let cur_seq = if is_master {
+                self.master_tx_seq.load(Ordering::SeqCst)
+            } else {
+                self.slave_tx_seq.load(Ordering::SeqCst)
+            };
+            if cur_seq != seq {
+                continue;
+            }
+            crate::reschedule_if_needed();
+            let cur_seq = if is_master {
+                self.master_tx_seq.load(Ordering::SeqCst)
+            } else {
+                self.slave_tx_seq.load(Ordering::SeqCst)
+            };
+            if cur_seq != seq {
+                continue;
+            }
+            let wait_q = if is_master {
+                &self.master_tx_wait
+            } else {
+                &self.slave_tx_wait
+            };
+            match wait_q.wait_since(wait_epoch, None) {
+                net::WaitOutcome::Woken => continue,
+                net::WaitOutcome::TimedOut => return Ok(()),
+                net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                net::WaitOutcome::Closed => return Ok(()),
+                net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
+            }
+        }
+    }
+
+    /// Enforce POSIX background-process-group job control (`SIGTTIN` on read,
+    /// `SIGTTOU` on write with `TOSTOP` or mutating ioctl) for this PTY slave.
+    /// MUST be called with NO `PtyPair::inner` lock held.
+    pub fn check_slave_job_control(&self, is_read: bool) -> Result<(), SyscallError> {
+        check_tty_job_control(is_read, self.generation, || self.fg_pgid())
     }
 
     /// Controlling-terminal `TIOCSCTTY` attach on a PTY slave.
@@ -1129,7 +1272,7 @@ impl PtyPair {
             let seq = self.master_rx_seq.load(Ordering::SeqCst);
             let outcome = {
                 let mut st = self.inner.lock();
-                if !st.discipline.master_rx.is_empty() {
+                if !st.discipline.output_stopped && !st.discipline.master_rx.is_empty() {
                     let n = st.discipline.master_rx.pop_into(buf, buf.len());
                     Ok(Some(n))
                 } else if st.slave_ever_opened && st.slave_open_count == 0 {
@@ -1192,6 +1335,7 @@ impl PtyPair {
         let mut last_raw_avail: usize = 0;
 
         loop {
+            self.check_slave_job_control(true)?;
             let wait_epoch = self.slave_rx_wait.wake_epoch();
             let seq = self.slave_rx_seq.load(Ordering::SeqCst);
             let step = {
@@ -1414,6 +1558,9 @@ impl PtyPair {
 
     fn write_slave(&self, data: &[u8], nonblock: bool) -> Result<usize, SyscallError> {
         loop {
+            if self.has_tostop() {
+                self.check_slave_job_control(false)?;
+            }
             let wait_epoch = self.slave_tx_wait.wake_epoch();
             let seq = self.slave_tx_seq.load(Ordering::SeqCst);
             let (consumed, master_closed) = {
@@ -1993,6 +2140,101 @@ pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
     hung_any
 }
 
+/// POSIX TTY job-control check (IEEE Std 1003.1 §11.1.4) for background
+/// process groups performing `read` (`SIGTTIN`), `write` (when `TOSTOP`), or
+/// terminal-mutating `ioctl` (`SIGTTOU`).
+///
+/// Lock discipline: MUST be called with NO `PtyPair::inner` or `CONSOLE_TTY`
+/// lock held. Acquires only `current_process.lock()` briefly, drops it, then
+/// optionally checks `is_orphaned_pgrp` / calls `deliver_signal_to_pgid`.
+pub fn check_tty_job_control<F>(
+    is_read: bool,
+    tty_ctty_id: u64,
+    mut fetch_owner: F,
+) -> Result<(), SyscallError>
+where
+    F: FnMut() -> (Option<ProcessId>, ProcessId),
+{
+    loop {
+        let Some(pid) = crate::process::current_pid() else {
+            return Ok(());
+        };
+        let Some(proc_arc) = crate::process::get_process(pid) else {
+            return Ok(());
+        };
+        let (tty_sid, fg_pgid) = fetch_owner();
+        let sig = if is_read {
+            Signal::SIGTTIN
+        } else {
+            Signal::SIGTTOU
+        };
+        let (sid, pgid, is_ctty, ignored_or_blocked) = {
+            let proc = proc_arc.lock();
+            let ctty_raw = proc.thread_group.ctty_raw();
+            let sid = proc.thread_group.sid();
+            let pgid = proc.thread_group.pgid();
+            let action = proc.sigactions.get((sig.as_u8() - 1) as usize);
+            let ignored = action.handler == crate::signal::SIG_IGN;
+            let blocked = (proc.blocked & sig.bit()) != 0;
+            (sid, pgid, ctty_raw == tty_ctty_id, ignored || blocked)
+        };
+        if !is_ctty || tty_sid != Some(sid) || fg_pgid == 0 || pgid == fg_pgid {
+            return Ok(());
+        }
+        if is_read {
+            if ignored_or_blocked || crate::process::is_orphaned_pgrp(pgid, sid) {
+                return Err(SyscallError::EIO);
+            }
+        } else {
+            // POSIX: SIGTTOU ignored or blocked allows background write/ioctl.
+            if ignored_or_blocked {
+                return Ok(());
+            }
+            if crate::process::is_orphaned_pgrp(pgid, sid) {
+                return Err(SyscallError::EIO);
+            }
+        }
+        crate::tty::deliver_signal_to_pgid(pgid, sig);
+        if crate::syscall::should_interrupt_blocking_wait(pid) {
+            return Err(SyscallError::EINTR);
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            return Err(SyscallError::EINTR);
+        }
+    }
+}
+
+/// Convenience wrapper enforcing POSIX job control on the console controlling terminal.
+pub fn check_console_job_control(is_read: bool) -> Result<(), SyscallError> {
+    check_tty_job_control(
+        is_read,
+        crate::process::ThreadGroup::CTTY_CONSOLE,
+        crate::process::console_tty_owner,
+    )
+}
+
+type PtyPeerOpenCallback = fn(u32, u64, u32) -> Result<crate::FileDescriptor, SyscallError>;
+static PTY_PEER_OPEN_CB: spin::Once<PtyPeerOpenCallback> = spin::Once::new();
+
+/// Register the VFS `devpts` callback used by `ioctl(master_fd, TIOCGPTPEER, flags)`.
+pub fn register_pty_peer_open_callback(cb: PtyPeerOpenCallback) {
+    PTY_PEER_OPEN_CB.call_once(|| cb);
+}
+
+/// Open a new PTY slave `FileDescriptor` for `(index, generation, open_flags)` via `devpts`.
+pub(crate) fn open_slave_peer_descriptor(
+    index: u32,
+    generation: u64,
+    open_flags: u32,
+) -> Result<crate::FileDescriptor, SyscallError> {
+    let cb = PTY_PEER_OPEN_CB
+        .get()
+        .copied()
+        .ok_or(SyscallError::ENOTTY)?;
+    cb(index, generation, open_flags)
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -2318,6 +2560,155 @@ mod tests {
             Some(SyscallError::EIO)
         );
 
+        drop(slave);
+        drop(master);
+        drop(pair);
+    }
+
+    #[test]
+    fn pty_tiocoutq_tcxonc_and_tcsbrk_flow_control() {
+        let master = allocate_pty(0, 0).expect("allocate pty");
+        let gen = master.generation();
+        let pair = get_pty_by_generation(gen).expect("pair");
+        pair.set_locked(false);
+        let slave = open_slave(master.index(), gen).expect("open slave");
+
+        // Initially output queue is empty and TCSBRK drains immediately.
+        assert_eq!(pair.output_queue_bytes(false), 0);
+        assert_eq!(pair.drain_output(false), Ok(()));
+
+        // Slave write queues output visible in TIOCOUTQ (`output_queue_bytes(false)`).
+        assert_eq!(slave.write(b"abc", true), Ok(3));
+        assert_eq!(pair.output_queue_bytes(false), 3);
+        assert_eq!(pair.readable_bytes(true), 3);
+
+        // TCXONC(TCOOFF) pauses master reads & POLLIN without losing queued bytes.
+        assert_eq!(pair.flow_control(TCOOFF), Ok(()));
+        assert_eq!(pair.flow_state(), (true, false));
+        assert_eq!(pair.readable_bytes(true), 0);
+        assert!(!pair.poll_status(true).readable);
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            master.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+            Err(SyscallError::EAGAIN)
+        );
+
+        // TCXONC(TCOON) resumes output and master reads the buffered bytes cleanly.
+        assert_eq!(pair.flow_control(TCOON), Ok(()));
+        assert_eq!(pair.flow_state(), (false, false));
+        assert_eq!(pair.readable_bytes(true), 3);
+        assert!(pair.poll_status(true).readable);
+        let mut out = [0u8; 8];
+        let n = master
+            .read_with_commit(&mut buf, true, &mut |slice| {
+                out[..slice.len()].copy_from_slice(slice);
+                Ok(())
+            })
+            .expect("master read");
+        assert_eq!(&out[..n], b"abc");
+        assert_eq!(pair.output_queue_bytes(false), 0);
+        assert_eq!(pair.drain_output(false), Ok(()));
+
+        // TCIOFF/TCION toggle input_stopped; unknown actions fail EINVAL.
+        assert_eq!(pair.flow_control(TCIOFF), Ok(()));
+        assert_eq!(pair.flow_state(), (false, true));
+        assert_eq!(pair.flow_control(TCION), Ok(()));
+        assert_eq!(pair.flow_state(), (false, false));
+        assert_eq!(pair.flow_control(99), Err(SyscallError::EINVAL));
+
+        drop(slave);
+        drop(master);
+        drop(pair);
+    }
+
+    #[test]
+    fn pty_job_control_sigttin_sigttou_and_orphaned_pgrp() {
+        mm::publish_heap_budgets();
+        let master = allocate_pty(0, 0).expect("allocate pty");
+        let gen = master.generation();
+        let pair = get_pty_by_generation(gen).expect("pair");
+        pair.set_locked(false);
+        let slave = open_slave(master.index(), gen).expect("open slave");
+
+        let sid = 920usize;
+        let bg_pid = 921usize;
+        let fg_proc = crate::process::Process::try_new_pcb(
+            sid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("jc-fg", ""),
+            120,
+        )
+        .expect("fg pcb");
+        let bg_proc = crate::process::Process::try_new_pcb(
+            bg_pid,
+            sid,
+            crate::process::ProcessNameSnapshot::from_parts("jc-bg", ""),
+            120,
+        )
+        .expect("bg pcb");
+        {
+            let fg = &fg_proc.lock().thread_group;
+            fg.set_pgid(sid);
+            fg.set_sid(sid);
+        }
+        {
+            let bg = &bg_proc.lock().thread_group;
+            bg.set_pgid(bg_pid);
+            bg.set_sid(sid);
+        }
+        assert_eq!(pair.attach_session(sid, sid, false, false), Ok(None));
+        assert!(fg_proc.lock().thread_group.try_claim_ctty_pty(gen).is_ok());
+        assert!(bg_proc.lock().thread_group.try_claim_ctty_pty(gen).is_ok());
+
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            while table.len() <= bg_pid {
+                table.try_push(None).expect("table grow");
+            }
+            *table.get_mut(sid).unwrap() = Some(fg_proc.clone());
+            *table.get_mut(bg_pid).unwrap() = Some(bg_proc.clone());
+        }
+        let prev_cur = crate::process::current_pid();
+        crate::process::set_current_pid(Some(bg_pid));
+
+        // Non-orphaned background pgrp with SIGTTIN ignored -> EIO; SIGTTOU ignored -> allowed.
+        {
+            let bg = bg_proc.lock();
+            let mut actions = bg.sigactions.lock();
+            let ign = crate::signal::SigAction {
+                handler: crate::signal::SIG_IGN,
+                ..crate::signal::SigAction::default_action()
+            };
+            actions[(Signal::SIGTTIN.as_u8() - 1) as usize] = ign;
+            actions[(Signal::SIGTTOU.as_u8() - 1) as usize] = ign;
+        }
+        assert_eq!(pair.check_slave_job_control(true), Err(SyscallError::EIO));
+        assert_eq!(pair.check_slave_job_control(false), Ok(()));
+
+        // Reset to SIG_DFL and orphan the pgrp (parent dies): BOTH read and write fail EIO.
+        {
+            let bg = bg_proc.lock();
+            let mut actions = bg.sigactions.lock();
+            actions[(Signal::SIGTTIN.as_u8() - 1) as usize] =
+                crate::signal::SigAction::default_action();
+            actions[(Signal::SIGTTOU.as_u8() - 1) as usize] =
+                crate::signal::SigAction::default_action();
+        }
+        fg_proc.lock().state = crate::process::ProcessState::Zombie;
+        assert_eq!(pair.check_slave_job_control(true), Err(SyscallError::EIO));
+        assert_eq!(pair.check_slave_job_control(false), Err(SyscallError::EIO));
+
+        // Moving bg_pid into foreground allows both read and write immediately.
+        assert_eq!(pair.set_fg_pgid(sid, bg_pid), Ok(()));
+        assert_eq!(pair.check_slave_job_control(true), Ok(()));
+        assert_eq!(pair.check_slave_job_control(false), Ok(()));
+
+        crate::process::set_current_pid(prev_cur);
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            *table.get_mut(sid).unwrap() = None;
+            *table.get_mut(bg_pid).unwrap() = None;
+        }
         drop(slave);
         drop(master);
         drop(pair);

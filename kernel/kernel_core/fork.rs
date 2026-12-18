@@ -157,7 +157,7 @@ impl Default for ForkCloneConfig {
 /// Optional TID-address setup for non-`CLONE_VM` `clone(2)` / `clone3(2)` calls
 /// (notably glibc `_Fork()` / `fork()`, which passes
 /// `CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForkChildTidConfig {
     /// Non-zero when `CLONE_CHILD_SETTID` is set: write the child's own
     /// namespace-local TID into the child's address space before scheduling it.
@@ -165,6 +165,19 @@ pub(crate) struct ForkChildTidConfig {
     /// Non-zero when `CLONE_CHILD_CLEARTID` is set: record `clear_child_tid`
     /// on the child PCB so exit clears the word and wakes a futex waiter.
     pub clear_child_tid: u64,
+    /// Signal sent to parent when this child exits (`clone` flags low byte;
+    /// default `SIGCHLD = 17`, `0` = no exit signal / `__WCLONE` child).
+    pub exit_signal: u8,
+}
+
+impl Default for ForkChildTidConfig {
+    fn default() -> Self {
+        Self {
+            set_child_tid: 0,
+            clear_child_tid: 0,
+            exit_signal: crate::signal::Signal::SIGCHLD.as_u8(),
+        }
+    }
 }
 
 /// shared-MM transaction reservation spanning metadata snapshot
@@ -2452,6 +2465,7 @@ fn fork_prepare_child_state(
     // reserved queue entry is non-runnable until its permit is committed.
     child.clear_child_tid = clone_config.tid.clear_child_tid;
     child.set_child_tid = clone_config.tid.set_child_tid;
+    child.exit_signal = clone_config.tid.exit_signal;
     child.robust_list_head = 0;
     child.robust_list_len = 0;
     child.rseq_addr = 0;

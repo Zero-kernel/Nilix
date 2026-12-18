@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::pty::{
-    self, WinSize, FIONREAD, TCFLSH, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCGPGRP, TIOCGPTLCK,
-    TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
+    self, WinSize, FIONREAD, TCFLSH, TCGETS, TCSBRK, TCSETS, TCSETSF, TCSETSW, TCXONC, TIOCGPGRP,
+    TIOCGPTLCK, TIOCGPTN, TIOCGPTPEER, TIOCGSID, TIOCGWINSZ, TIOCNOTTY, TIOCOUTQ, TIOCSCTTY,
+    TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ,
 };
 
 /// Resolve a PTY endpoint reference under ONE `Process` lock without cloning
@@ -82,6 +83,9 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             Ok(0)
         }
         TCSETS | TCSETSW | TCSETSF => {
+            if !ep.is_master {
+                pair.check_slave_job_control(false)?;
+            }
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -99,6 +103,9 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             Ok(0)
         }
         crate::pty::TCSETS2 | crate::pty::TCSETSW2 | crate::pty::TCSETSF2 => {
+            if !ep.is_master {
+                pair.check_slave_job_control(false)?;
+            }
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -107,9 +114,65 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             pair.set_termios2_bytes(&termios2_buf, cmd == crate::pty::TCSETSF2);
             Ok(0)
         }
+        TCSBRK => {
+            if !ep.is_master {
+                pair.check_slave_job_control(false)?;
+            }
+            pair.drain_output(ep.is_master)?;
+            Ok(0)
+        }
+        TCXONC => {
+            if !ep.is_master {
+                pair.check_slave_job_control(false)?;
+            }
+            pair.flow_control(arg)?;
+            Ok(0)
+        }
         TCFLSH => {
+            if !ep.is_master {
+                pair.check_slave_job_control(false)?;
+            }
             pair.flush_queues(arg)?;
             Ok(0)
+        }
+        TIOCOUTQ => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let queued = pair.output_queue_bytes(ep.is_master).min(i32::MAX as usize) as i32;
+            copy_to_user(arg as *mut u8, &queued.to_ne_bytes())?;
+            Ok(0)
+        }
+        TIOCGPTPEER => {
+            if !ep.is_master {
+                return Err(SyscallError::ENOTTY);
+            }
+            if pair.is_locked() {
+                return Err(SyscallError::EIO);
+            }
+            const O_ACCMODE: u32 = 0o3;
+            const O_NOCTTY: u32 = 0o400;
+            const O_NONBLOCK: u32 = 0o4000;
+            const O_CLOEXEC: u32 = 0o2000000;
+            let raw_flags = arg as u32;
+            let cloexec = (raw_flags & O_CLOEXEC) != 0;
+            let open_flags = raw_flags & (O_ACCMODE | O_NOCTTY | O_NONBLOCK);
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
+            let descriptor =
+                pty::open_slave_peer_descriptor(pair.index(), ep.generation, open_flags)?;
+            let slave_ep = descriptor.pty_endpoint();
+            let new_fd = match fd_reservation.install(descriptor) {
+                Ok(fd) => fd,
+                Err(_) => return Err(SyscallError::EMFILE),
+            };
+            if let Some(slave_ref) = slave_ep {
+                if (open_flags & O_NOCTTY) == 0 {
+                    pty::maybe_auto_attach_ctty_by_ref(slave_ref);
+                }
+            }
+            Ok(new_fd as usize)
         }
         TIOCGWINSZ => {
             if arg == 0 {
@@ -246,6 +309,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             if ep.is_master {
                 return Err(SyscallError::ENOTTY);
             }
+            pair.check_slave_job_control(false)?;
             let mut raw = [0u8; 4];
             copy_from_user(&mut raw, arg as *const u8)?;
             let req_pgid = i32::from_ne_bytes(raw);

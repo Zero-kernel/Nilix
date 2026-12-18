@@ -1088,14 +1088,14 @@ impl core::ops::Deref for CacheAlignedAtomicBool {
 }
 
 /// The generation is load-bearing: a raw PID can be reaped and reused before
-/// the process-context drain runs.
+/// the process-context drain runs. Tracks `(pid, generation, user_ticks, sys_ticks)`.
 #[repr(align(64))]
-struct TickDebt(UnsafeCell<(Pid, u64, u64)>);
+struct TickDebt(UnsafeCell<(Pid, u64, u64, u64)>);
 unsafe impl Send for TickDebt {}
 unsafe impl Sync for TickDebt {}
 impl TickDebt {
     const fn new() -> Self {
-        Self(UnsafeCell::new((0, 0, 0)))
+        Self(UnsafeCell::new((0, 0, 0, 0)))
     }
 }
 static TICK_DEBT: [TickDebt; cpu_local::max_cpus()] =
@@ -1369,7 +1369,7 @@ fn terminal_needs_idle(state: ProcessState, teardown_done: bool, irq_kill_pendin
 }
 
 #[inline]
-fn defer_current_tick(pid: Pid) {
+fn defer_current_tick(pid: Pid, in_user_mode: bool) {
     let generation = CURRENT_GENERATION[current_cpu_id()].load(Ordering::Acquire);
     if generation == 0 {
         current_cpu().set_need_resched();
@@ -1380,7 +1380,11 @@ fn defer_current_tick(pid: Pid) {
     if slot.0 == 0 || (slot.0 == pid && slot.1 == generation) {
         slot.0 = pid;
         slot.1 = generation;
-        slot.2 = slot.2.saturating_add(1);
+        if in_user_mode {
+            slot.2 = slot.2.saturating_add(1);
+        } else {
+            slot.3 = slot.3.saturating_add(1);
+        }
         TICK_DEBT_PENDING[cpu_id].store(true, Ordering::Release);
         current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     } else {
@@ -1391,17 +1395,17 @@ fn defer_current_tick(pid: Pid) {
 }
 
 #[inline]
-fn take_current_tick_debt(pid: Pid, generation: u64) -> u64 {
+fn take_current_tick_debt(pid: Pid, generation: u64) -> (u64, u64) {
     let cpu_id = current_cpu_id();
     let slot = unsafe { &mut *TICK_DEBT[cpu_id].0.get() };
     if slot.0 == pid && slot.1 == generation {
-        let ticks = slot.2;
-        *slot = (0, 0, 0);
+        let pair = (slot.2, slot.3);
+        *slot = (0, 0, 0, 0);
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
-        ticks
+        pair
     } else {
-        0
+        (0, 0)
     }
 }
 
@@ -1412,7 +1416,8 @@ fn take_current_tick_debt(pid: Pid, generation: u64) -> u64 {
 fn drain_tick_debt_before_switch() -> bool {
     let cpu_id = current_cpu_id();
     let slot = unsafe { &mut *TICK_DEBT[cpu_id].0.get() };
-    let (pid, generation, ticks) = *slot;
+    let (pid, generation, user_ticks, sys_ticks) = *slot;
+    let ticks = user_ticks.saturating_add(sys_ticks);
     if pid == 0 || ticks == 0 {
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
@@ -1424,7 +1429,7 @@ fn drain_tick_debt_before_switch() -> bool {
             return false;
         }
         Some(None) => {
-            *slot = (0, 0, 0);
+            *slot = (0, 0, 0, 0);
             TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
             current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
             return true;
@@ -1438,18 +1443,26 @@ fn drain_tick_debt_before_switch() -> bool {
     if proc.generation != generation
         || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
     {
-        *slot = (0, 0, 0);
+        *slot = (0, 0, 0, 0);
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
         return true;
     }
     // Consume only after identity and lifecycle validation. Nothing below may
     // re-resolve the PID or resurrect a teardown state.
-    *slot = (0, 0, 0);
+    *slot = (0, 0, 0, 0);
     TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
     current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     let ns = TICK_NS.saturating_mul(ticks);
     proc.cpu_time = proc.cpu_time.saturating_add(ticks);
+    proc.sys_ticks = proc
+        .sys_ticks
+        .saturating_add(sys_ticks.min(u32::MAX as u64) as u32);
+    proc.thread_group.account_cpu_itimer_tick(
+        proc.tgid,
+        TICK_NS.saturating_mul(user_ticks),
+        TICK_NS.saturating_mul(sys_ticks),
+    );
     cgroup::account_cpu_time(proc.cgroup_id, ns);
     if proc.cpu_quota_debt_ns == 0 || proc.cpu_quota_debt_cgid == proc.cgroup_id {
         proc.cpu_quota_debt_cgid = proc.cgroup_id;
@@ -4609,9 +4622,10 @@ impl Scheduler {
                 return;
             }
             // 获取当前进程的 Arc 引用并更新时间片
+            let in_user_mode = kernel_core::current_tick_in_user_mode();
             let current_pcb = current_pid.and_then(|pid| process::try_get_process(pid).flatten());
             if current_pid.is_some() && current_pcb.is_none() {
-                defer_current_tick(current_pid.unwrap());
+                defer_current_tick(current_pid.unwrap(), in_user_mode);
                 return;
             }
             if let Some(pcb) = current_pcb {
@@ -4629,7 +4643,7 @@ impl Scheduler {
                 let mut proc = match pcb.try_lock() {
                     Some(guard) => guard,
                     None => {
-                        defer_current_tick(current_pid.unwrap());
+                        defer_current_tick(current_pid.unwrap(), in_user_mode);
                         return;
                     }
                 };
@@ -4645,13 +4659,23 @@ impl Scheduler {
                     return;
                 }
 
-                let accounted_ticks =
-                    1u64.saturating_add(take_current_tick_debt(proc.pid, proc.generation));
+                let (debt_user, debt_sys) = take_current_tick_debt(proc.pid, proc.generation);
+                let accounted_user = debt_user.saturating_add(u64::from(in_user_mode));
+                let accounted_sys = debt_sys.saturating_add(u64::from(!in_user_mode));
+                let accounted_ticks = accounted_user.saturating_add(accounted_sys);
                 let accounted_ns = TICK_NS.saturating_mul(accounted_ticks);
 
-                // Always account CPU time and hierarchical cgroup cpu.max quota
-                // (including for SCHED_FIFO tasks with unlimited time_slice).
+                // Always account CPU time, user/sys split, CPU itimers, and hierarchical
+                // cgroup cpu.max quota (including for SCHED_FIFO tasks with unlimited time_slice).
                 proc.cpu_time = proc.cpu_time.saturating_add(accounted_ticks);
+                proc.sys_ticks = proc
+                    .sys_ticks
+                    .saturating_add(accounted_sys.min(u32::MAX as u64) as u32);
+                proc.thread_group.account_cpu_itimer_tick(
+                    proc.tgid,
+                    TICK_NS.saturating_mul(accounted_user),
+                    TICK_NS.saturating_mul(accounted_sys),
+                );
                 cgroup::account_cpu_time(proc.cgroup_id, accounted_ns);
 
                 let debt_ns = if proc.cpu_quota_debt_cgid == proc.cgroup_id {

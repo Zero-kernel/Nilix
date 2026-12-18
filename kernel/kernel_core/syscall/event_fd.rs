@@ -665,7 +665,7 @@ pub(super) fn sys_signalfd4(
 /// Resolve and capability-verify a `PidFdInstance` from `pidfd`.
 ///
 /// Linux contract: invalid FD -> `EBADF`; valid FD that is not a pidfd -> `EINVAL`.
-fn resolve_pidfd(pidfd: i32) -> Result<Arc<event_fd::PidFdInstance>, SyscallError> {
+pub(super) fn resolve_pidfd(pidfd: i32) -> Result<Arc<event_fd::PidFdInstance>, SyscallError> {
     if pidfd < 0 {
         return Err(SyscallError::EBADF);
     }
