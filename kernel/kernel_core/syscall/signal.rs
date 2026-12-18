@@ -1253,12 +1253,13 @@ pub(super) fn sys_rt_sigprocmask(
             // `recalc_shared_signals(true)` first so `shared_chosen` / returned
             // claims stay updated even for single-member groups, and only wake
             // siblings when `members() > 1`.
-            let retarget = (proc.recalc_shared_signals(true) && proc.thread_group.members() > 1)
-                .then(|| Arc::clone(&proc.thread_group));
+            let released = proc.recalc_shared_signals_mask(true);
+            let retarget = (released != 0 && proc.thread_group.members() > 1)
+                .then(|| (Arc::clone(&proc.thread_group), released));
             (proc.pid, retarget)
         };
-        if let Some(group) = retarget {
-            crate::process::retarget_shared_signals(pid, &group);
+        if let Some((group, released)) = retarget {
+            crate::process::retarget_shared_signals_mask(pid, &group, released);
         }
     }
 
@@ -1716,9 +1717,8 @@ pub(super) fn sys_rt_sigsuspend(
         let old = p.blocked;
         p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, temp_mask);
         crate::process::bump_syscall_slow_event_seq();
-        let retarget = p
-            .recalc_shared_signals(true)
-            .then(|| Arc::clone(&p.thread_group));
+        let released = p.recalc_shared_signals_mask(true);
+        let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
         // Fast path: when a deliverable signal is already pending (and no
         // tracer stop or fatal kill needs the wait loop), arm
         // `poll_restore_blocked` in this same lock and return `EINTR` directly.
@@ -1730,8 +1730,8 @@ pub(super) fn sys_rt_sigsuspend(
         }
         (old, retarget, immediate)
     };
-    if let Some(group) = retarget {
-        crate::process::retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget {
+        crate::process::retarget_shared_signals_mask(pid, &group, released);
     }
     if immediate_deliverable {
         return Err(SyscallError::EINTR);
@@ -1748,12 +1748,12 @@ pub(super) fn sys_rt_sigsuspend(
         } else {
             p.blocked = old_mask & !crate::signal::uncatchable_mask();
             crate::process::bump_syscall_slow_event_seq();
-            p.recalc_shared_signals(false)
-                .then(|| Arc::clone(&p.thread_group))
+            let released = p.recalc_shared_signals_mask(false);
+            (released != 0).then(|| (Arc::clone(&p.thread_group), released))
         }
     };
-    if let Some(group) = retarget_after {
-        crate::process::retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget_after {
+        crate::process::retarget_shared_signals_mask(pid, &group, released);
     }
 
     Err(SyscallError::EINTR)
@@ -2791,10 +2791,11 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
     // G7 (review D3): a mask change since the last return (sigreturn,
     // a handler's mask, a ppoll mask) may block group signals this task was
     // chosen for; another member takes them over.
-    if proc.recalc_shared_signals(false) {
+    let released = proc.recalc_shared_signals_mask(false);
+    if released != 0 {
         let group = Arc::clone(&proc.thread_group);
         drop(proc);
-        crate::process::retarget_shared_signals(pid, &group);
+        crate::process::retarget_shared_signals_mask(pid, &group, released);
         proc = proc_arc.lock();
     }
     // G7 (review D3): a task with a posted fatal exit never takes a
@@ -3330,9 +3331,8 @@ pub(super) fn finish_signal_tail_step(
             }
             // G7 (review D3): the handler's mask may block group signals
             // this task was chosen for; another member takes them over.
-            let retarget = proc
-                .recalc_shared_signals(false)
-                .then(|| Arc::clone(&proc.thread_group));
+            let released = proc.recalc_shared_signals_mask(false);
+            let retarget = (released != 0).then(|| (Arc::clone(&proc.thread_group), released));
             let has_pending_kill = proc.pending_kill.load(AtomicOrdering::Acquire);
             Some((retarget, has_pending_kill, unused_frame_state))
         }
@@ -3341,8 +3341,8 @@ pub(super) fn finish_signal_tail_step(
         return false;
     };
     drop(unused_frame_state);
-    if let Some(group) = retarget {
-        crate::process::retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget {
+        crate::process::retarget_shared_signals_mask(pid, &group, released);
     }
 
     // smp-toctou: a SIGKILL could have raced in during the interrupt-enabled build
@@ -4056,15 +4056,15 @@ pub fn finish_irq_signal_delivery(
         };
         let retarget = retarget_shared
             .then(|| {
-                proc.recalc_shared_signals(false)
-                    .then(|| Arc::clone(&proc.thread_group))
+                let released = proc.recalc_shared_signals_mask(false);
+                (released != 0).then(|| (Arc::clone(&proc.thread_group), released))
             })
             .flatten();
         (retarget, unused)
     };
     drop(unused_frame_state);
-    if let Some(group) = retarget {
-        crate::process::retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget {
+        crate::process::retarget_shared_signals_mask(pid, &group, released);
     }
 }
 
@@ -4461,9 +4461,8 @@ fn deliver_exception_signal_on_return_inner(
                     .take()
                     .and_then(|s| proc.signal_frames.install_heap_state(s));
                 proc.signal_frames.push(interrupted_rsp, frame_rec);
-                let retarget = proc
-                    .recalc_shared_signals(false)
-                    .then(|| Arc::clone(&proc.thread_group));
+                let released = proc.recalc_shared_signals_mask(false);
+                let retarget = (released != 0).then(|| (Arc::clone(&proc.thread_group), released));
                 drop(proc);
                 drop(sigactions);
                 drop(unused_frame_state);
@@ -4472,8 +4471,8 @@ fn deliver_exception_signal_on_return_inner(
         };
 
         if let Some(retarget) = commit_res {
-            if let Some(group) = retarget {
-                crate::process::retarget_shared_signals(pid as ProcessId, &group);
+            if let Some((group, released)) = retarget {
+                crate::process::retarget_shared_signals_mask(pid as ProcessId, &group, released);
             }
             return ExceptionSignalOutcome::Redirected(IrqSignalRedirect {
                 handler_rip: sa.handler,

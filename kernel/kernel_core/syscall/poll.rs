@@ -1237,13 +1237,12 @@ pub(super) fn sys_ppoll(
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
             crate::process::bump_syscall_slow_event_seq();
-            let retarget = p
-                .recalc_shared_signals(true)
-                .then(|| Arc::clone(&p.thread_group));
+            let released = p.recalc_shared_signals_mask(true);
+            let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
         };
-        if let Some(group) = retarget {
-            crate::process::retarget_shared_signals(pid, &group);
+        if let Some((group, released)) = retarget {
+            crate::process::retarget_shared_signals_mask(pid, &group, released);
         }
         Some((proc_arc, old))
     } else {
@@ -1856,13 +1855,12 @@ pub(super) fn sys_pselect6(
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
             crate::process::bump_syscall_slow_event_seq();
-            let retarget = p
-                .recalc_shared_signals(true)
-                .then(|| Arc::clone(&p.thread_group));
+            let released = p.recalc_shared_signals_mask(true);
+            let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
         };
-        if let Some(group) = retarget {
-            crate::process::retarget_shared_signals(pid, &group);
+        if let Some((group, released)) = retarget {
+            crate::process::retarget_shared_signals_mask(pid, &group, released);
         }
         Some((proc_arc, old))
     } else {

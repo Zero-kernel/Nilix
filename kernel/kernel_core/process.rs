@@ -11297,7 +11297,11 @@ impl Process {
     /// mask for an already queued signal returns at once. Returns whether
     /// another member must be chosen for signals this task gave up or handed
     /// back: call `retarget_shared_signals` after the lock is released.
-    pub(crate) fn recalc_shared_signals(&mut self, mark: bool) -> bool {
+    /// Recalculate `shared_chosen` after a mask change and return the bitmask of
+    /// group-shared signals (`returned | given_up`) that this task just released
+    /// and must hand off via `retarget_shared_signals_mask` after releasing the
+    /// PCB lock.
+    pub(crate) fn recalc_shared_signals_mask(&mut self, mark: bool) -> u64 {
         let returned = self.return_claimed_signals(self.blocked);
         let shared = self.thread_group.shared_pending();
         let takeable = shared & !self.blocked;
@@ -11307,7 +11311,11 @@ impl Process {
         } else {
             self.shared_chosen & takeable
         };
-        returned != 0 || given_up != 0
+        returned | given_up
+    }
+
+    pub(crate) fn recalc_shared_signals(&mut self, mark: bool) -> bool {
+        self.recalc_shared_signals_mask(mark) != 0
     }
 
     /// G7 (review D3): put claimed-but-undelivered group signals in
@@ -18549,8 +18557,12 @@ pub fn syscall_entry_prepare(
     // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
     // group signals it can no longer take to another member before this call
     // can block.
-    let retarget =
-        (multi_member && proc.recalc_shared_signals(false)).then(|| Arc::clone(&proc.thread_group));
+    let retarget = if multi_member {
+        let released = proc.recalc_shared_signals_mask(false);
+        (released != 0).then(|| (Arc::clone(&proc.thread_group), released))
+    } else {
+        None
+    };
     let proc_arc = Arc::clone(proc_ref);
     drop(proc);
     let cache_payload = cache_base.map(|(c, ntgid, ntid, own_ppid, owning_ns, mut ext, line2)| {
@@ -18574,8 +18586,8 @@ pub fn syscall_entry_prepare(
         (c, ntgid, ntid, ext, line2)
     });
     drop(table);
-    if let Some(group) = retarget {
-        retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget {
+        retarget_shared_signals_mask(pid, &group, released);
     }
     let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
         cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
@@ -18627,11 +18639,15 @@ pub fn syscall_entry_safe_point(
     // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
     // group signals it can no longer take to another member before this call
     // can block.
-    let retarget =
-        (multi_member && proc.recalc_shared_signals(false)).then(|| Arc::clone(&proc.thread_group));
+    let retarget = if multi_member {
+        let released = proc.recalc_shared_signals_mask(false);
+        (released != 0).then(|| (Arc::clone(&proc.thread_group), released))
+    } else {
+        None
+    };
     drop(proc);
-    if let Some(group) = retarget {
-        retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget {
+        retarget_shared_signals_mask(pid, &group, released);
     }
     decision
 }
@@ -26353,11 +26369,23 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
 /// scanning until every pending signal bit has a recipient or the table is
 /// exhausted so multiple siblings waiting on disjoint signals all wake up.
 pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) -> bool {
+    retarget_shared_signals_mask(pid, group, u64::MAX)
+}
+
+/// Retarget only the group-shared signal bits in `mask` (typically the exact
+/// `returned | given_up` bits released by `recalc_shared_signals_mask`),
+/// intersecting with `group.shared_pending()` so signals still owned by the
+/// caller are never stolen by another thread.
+pub(crate) fn retarget_shared_signals_mask(
+    pid: ProcessId,
+    group: &Arc<ThreadGroup>,
+    mask: u64,
+) -> bool {
     // A lone task has no one to hand to; skip the table scan.
-    if group.exiting.load(Ordering::Acquire) || group.members() <= 1 {
+    if mask == 0 || group.exiting.load(Ordering::Acquire) || group.members() <= 1 {
         return false;
     }
-    let mut remaining = group.shared_pending();
+    let mut remaining = group.shared_pending() & mask;
     if remaining == 0 {
         return false;
     }

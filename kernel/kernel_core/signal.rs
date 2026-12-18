@@ -2906,7 +2906,7 @@ fn send_signal_inner_with_arc(
     }
 
     if let Some(group) = retarget_group {
-        if process::retarget_shared_signals(pid, &group) {
+        if process::retarget_shared_signals_mask(pid, &group, signal.bit()) {
             // C3 repair 3 audit fix (F3): retarget_shared_signals already
             // drained `published[this]` and kicked all CPUs published so far.
             needs_kick = false;
