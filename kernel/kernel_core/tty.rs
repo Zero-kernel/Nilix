@@ -61,6 +61,8 @@ pub const VKILL: usize = 3;
 pub const VEOF: usize = 4;
 pub const VTIME: usize = 5;
 pub const VMIN: usize = 6;
+pub const VSTART: usize = 8;
+pub const VSTOP: usize = 9;
 pub const VSUSP: usize = 10;
 
 // Pending signal latch bits in `PENDING_TTY_SIGNALS`.
@@ -99,6 +101,8 @@ impl ConsoleTermios {
         cc[VEOF] = 0x04; // ^D
         cc[VTIME] = 0;
         cc[VMIN] = 1;
+        cc[VSTART] = 0x11; // ^Q
+        cc[VSTOP] = 0x13; // ^S
         cc[VSUSP] = 0x1A; // ^Z
         Self {
             c_iflag: ICRNL,
@@ -298,10 +302,18 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
     if pgid == 0 {
         return;
     }
+    let cur_pid = crate::process::current_pid();
     let mut targets = [0usize; 64];
     let mut count = 0usize;
+    let mut self_tgid: Option<ProcessId> = None;
     {
         let table = PROCESS_TABLE.read();
+        let caller_tgid = cur_pid.and_then(|cp| {
+            table
+                .get(cp)
+                .and_then(|slot| slot.as_ref())
+                .map(|arc| arc.lock().tgid)
+        });
         for (slot_pid, slot) in table.iter().enumerate() {
             let Some(arc) = slot else { continue };
             let p = arc.lock();
@@ -309,14 +321,22 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
                 && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
                 && p.thread_group.pgid() == pgid
             {
-                if count < targets.len() {
+                if caller_tgid == Some(slot_pid) {
+                    self_tgid = Some(slot_pid);
+                } else if count < targets.len() {
                     targets[count] = slot_pid;
                     count += 1;
                 }
             }
         }
     }
+    // Deliver to sibling processes in the job BEFORE the calling thread group
+    // so a synchronous self-stop (e.g. default SIGTTIN/SIGTTOU) does not leave
+    // other pipeline members running until SIGCONT resumes the caller.
     for &tgid in &targets[..count] {
+        let _ = crate::signal::send_signal_kernel(tgid, signal);
+    }
+    if let Some(tgid) = self_tgid {
         let _ = crate::signal::send_signal_kernel(tgid, signal);
     }
 }

@@ -632,14 +632,26 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     if clone_config.clone_parent {
         let reparent_res: Result<(), ForkError> = {
             let table = crate::process::PROCESS_TABLE.read();
-            let (live_ppid, leaf_ns_id, leaf_init_pid) = {
+            let (live_ppid, leaf_ns_id, leaf_init_pid, caller_exit_signal) = {
                 let p = parent_process.lock();
                 let leaf = p.pid_ns_chain.last();
                 (
                     p.ppid,
                     leaf.map(|m| m.ns.id()),
                     leaf.and_then(|m| m.ns.init_global_pid()),
+                    p.exit_signal,
                 )
+            };
+            // Linux `copy_process`: CLONE_PARENT inherits the calling thread-group
+            // leader's exit_signal (clone3 requires args.exit_signal == 0).
+            let inherited_exit_signal = if parent_tgid == parent_pid {
+                caller_exit_signal
+            } else {
+                table
+                    .get(parent_tgid)
+                    .and_then(|s| s.as_ref())
+                    .map(|leader_arc| leader_arc.lock().exit_signal)
+                    .unwrap_or(caller_exit_signal)
             };
             // Build prioritized candidate list: live grandparent -> nearest alive
             // same-ns subreaper -> leaf namespace init -> root init.
@@ -727,7 +739,11 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
                 Err(ForkError::MemoryAllocationFailed)
             } else if let Some(final_ppid) = chosen {
                 parent_process.lock().children.retain(|&p| p != child_pid);
-                child_process.lock().ppid = final_ppid;
+                {
+                    let mut child = child_process.lock();
+                    child.ppid = final_ppid;
+                    child.exit_signal = inherited_exit_signal;
+                }
                 Ok(())
             } else {
                 Err(ForkError::InvalidCloneParent)
@@ -2253,6 +2269,7 @@ fn fork_prepare_child_state(
                 .vm_charged_bytes
                 .saturating_sub(dontfork_vm_charged),
             lazy_anon_resident_bytes: parent_mm.lazy_anon_resident_bytes,
+            hiwater_rss_kb: 0,
             // POSIX mlock(2): memory locks are not inherited across fork().
             locked_vm_bytes: 0,
             mlockall_flags: 0,
@@ -2617,11 +2634,15 @@ fn fork_inner(
     let mut child = child_process.lock();
     child.memory_space = child_memory_space;
     child.user_memory_space = child_user_memory_space;
-    if skipped_lazy_bytes > 0 {
+    {
         let mut child_mm = child.mm.lock();
-        child_mm.lazy_anon_resident_bytes = child_mm
-            .lazy_anon_resident_bytes
-            .saturating_sub(skipped_lazy_bytes);
+        if skipped_lazy_bytes > 0 {
+            child_mm.lazy_anon_resident_bytes = child_mm
+                .lazy_anon_resident_bytes
+                .saturating_sub(skipped_lazy_bytes);
+        }
+        let init_rss = child_mm.sample_hiwater_rss();
+        child.thread_group.record_exit_maxrss_kb(init_rss);
     }
     // Publish `CLONE_CHILD_SETTID` into the child's own address space using the
     // child's namespace-local TID (never mutating the parent's private COW page).

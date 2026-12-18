@@ -2837,6 +2837,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                 cgroup::uncharge_memory(rollback_cgroup_id, grow_size as u64);
                 return Ok(current_brk);
             }
+            let _ = mm.sample_hiwater_rss();
             mm.brk = addr;
             crate::process::bump_syscall_slow_event_seq();
             // saturating_sub to preserve concurrent brk pending.
@@ -3075,6 +3076,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                 }
                 return Ok(current_brk);
             }
+            let _ = mm.sample_hiwater_rss();
             mm.brk = addr;
             crate::process::bump_syscall_slow_event_seq();
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(shrink_size as u64);
@@ -5363,6 +5365,7 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
                 (triple, false)
             })
         };
+        let _ = mm.sample_hiwater_rss();
         let was_present = mm.mmap_regions.remove(&addr).is_some();
         if was_present && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 {
             mm.note_lazy_anon_removed(addr, LENGTH);
@@ -7000,6 +7003,7 @@ fn sys_munmap_impl(
                 let mut mm = mm_arc.lock();
                 let cgroup_id = proc.cgroup_id;
 
+                let _ = mm.sample_hiwater_rss();
                 let was_present = mm.mmap_regions.remove(&addr).is_some();
                 let uffd_removed = if was_present {
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
@@ -7464,6 +7468,7 @@ fn sys_munmap_impl(
 
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
+        let _ = mm.sample_hiwater_rss();
         let was_present = mm.mmap_regions.remove(&addr).is_some();
         let uffd_removed = if was_present {
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
@@ -8667,6 +8672,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // next-phase #11: `region_base` is present (matched just
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
+                        let _ = mm.sample_hiwater_rss();
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = new_entry;
                         }
@@ -8828,6 +8834,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         if let Some(sr) = mm.shared_regions.get(&region_base) {
                             sr.set_prot(PROT_NONE);
                         }
+                        let _ = mm.sample_hiwater_rss();
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = MmapEntry::from_len_flags(
                                 live_len,
@@ -9044,6 +9051,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // next-phase #11: `region_base` is present (matched just
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
+                        let _ = mm.sample_hiwater_rss();
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = if old.is_file() {
                                 MmapEntry::prot_none_file(live_len)
@@ -11118,6 +11126,7 @@ pub(super) fn sys_mremap(
         // cannot allocate and cannot fail.  ST-K3 Phase D style: the tag exists
         // to FALSIFY that annotation — if it ever fires, the VMA is left in its
         // transient state with no rollback, exactly like sys_mmap's E8 site.
+        let _ = mm.sample_hiwater_rss();
         let mut mremap_uffd_removed = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         if tx.moved {
             // The destination key is already present (Phase-1 reservation).
@@ -12642,6 +12651,7 @@ fn evict_map_fixed_overlaps(
             let proc = process.lock();
             let mut mm = mm_arc.lock();
             let cgroup_id = proc.cgroup_id;
+            let _ = mm.sample_hiwater_rss();
             let was_present = mm.mmap_regions.remove(&vma_base).is_some();
             let uffd_removed = if was_present {
                 mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
@@ -13078,6 +13088,7 @@ pub(super) fn sys_madvise_on_cpu(
                 })
             };
             let old_flags = entry.flags();
+            let _ = mm.sample_hiwater_rss();
             if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) == 0 {
                 let prot_bits = old_flags
                     & (MMAP_REGION_FLAG_PROT_READ
@@ -13608,6 +13619,7 @@ pub(super) fn sys_madvise_on_cpu(
         };
         let _proc = process.lock();
         let mut mm = mm_arc.lock();
+        let _ = mm.sample_hiwater_rss();
         if let Some(slot) = mm.mmap_regions.get_mut(&vma_base) {
             if slot.is_pending_mprotect() {
                 let full_vma = clip_start == vma_base && clip_len == vma_len;

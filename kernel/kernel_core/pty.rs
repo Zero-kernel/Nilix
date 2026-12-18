@@ -21,7 +21,7 @@ use crate::signal::Signal;
 use crate::syscall::SyscallError;
 use crate::tty::{
     ConsoleTermios, ECHO, ECHOE, ECHOK, ICANON, ICRNL, ISIG, ONLCR, OPOST, TERMIOS2_SIZE,
-    TERMIOS_SIZE, VEOF, VERASE, VINTR, VKILL, VMIN, VQUIT, VSUSP, VTIME,
+    TERMIOS_SIZE, VEOF, VERASE, VINTR, VKILL, VMIN, VQUIT, VSTART, VSTOP, VSUSP, VTIME,
 };
 use crate::wait_key::{self, WaitKey};
 use alloc::boxed::Box;
@@ -1049,11 +1049,16 @@ impl PtyPair {
     }
 
     /// Handle `TCXONC` software flow control (`TCOOFF`, `TCOON`, `TCIOFF`, `TCION`).
-    pub fn flow_control(&self, action: u64) -> Result<(), SyscallError> {
+    ///
+    /// For `TCIOFF`/`TCION`, when the corresponding `VSTOP`/`VSTART` control
+    /// character is non-zero, transmit it to the peer endpoint's receive queue
+    /// and wake peer readers (POSIX `tcflow(3)` / Linux `n_tty` `send_xchar`).
+    pub fn flow_control(&self, action: u64, is_master: bool) -> Result<(), SyscallError> {
         let mut wake_master = false;
         let mut wake_slave = false;
         {
             let mut st = self.inner.lock();
+            let mut xchar: Option<u8> = None;
             match action {
                 TCOOFF => {
                     st.discipline.output_stopped = true;
@@ -1065,12 +1070,35 @@ impl PtyPair {
                 }
                 TCIOFF => {
                     st.discipline.input_stopped = true;
+                    let ch = st.discipline.termios.c_cc[VSTOP];
+                    if ch != 0 {
+                        xchar = Some(ch);
+                    }
                 }
                 TCION => {
                     st.discipline.input_stopped = false;
                     wake_slave = true;
+                    let ch = st.discipline.termios.c_cc[VSTART];
+                    if ch != 0 {
+                        xchar = Some(ch);
+                    }
                 }
                 _ => return Err(SyscallError::EINVAL),
+            }
+            if let Some(ch) = xchar {
+                if is_master {
+                    let is_canon = (st.discipline.termios.c_lflag & ICANON) != 0;
+                    let can_enqueue = !st.discipline.slave_rx.is_full()
+                        && (!is_canon || !st.discipline.canon_chunks.is_full());
+                    if can_enqueue && st.discipline.slave_rx.push(ch) {
+                        if is_canon {
+                            let _ = st.discipline.canon_chunks.push_back(1);
+                        }
+                        wake_slave = true;
+                    }
+                } else if st.discipline.master_rx.push(ch) {
+                    wake_master = true;
+                }
             }
         }
         if wake_master {
@@ -2583,7 +2611,7 @@ mod tests {
         assert_eq!(pair.readable_bytes(true), 3);
 
         // TCXONC(TCOOFF) pauses master reads & POLLIN without losing queued bytes.
-        assert_eq!(pair.flow_control(TCOOFF), Ok(()));
+        assert_eq!(pair.flow_control(TCOOFF, false), Ok(()));
         assert_eq!(pair.flow_state(), (true, false));
         assert_eq!(pair.readable_bytes(true), 0);
         assert!(!pair.poll_status(true).readable);
@@ -2594,7 +2622,7 @@ mod tests {
         );
 
         // TCXONC(TCOON) resumes output and master reads the buffered bytes cleanly.
-        assert_eq!(pair.flow_control(TCOON), Ok(()));
+        assert_eq!(pair.flow_control(TCOON, false), Ok(()));
         assert_eq!(pair.flow_state(), (false, false));
         assert_eq!(pair.readable_bytes(true), 3);
         assert!(pair.poll_status(true).readable);
@@ -2609,12 +2637,31 @@ mod tests {
         assert_eq!(pair.output_queue_bytes(false), 0);
         assert_eq!(pair.drain_output(false), Ok(()));
 
-        // TCIOFF/TCION toggle input_stopped; unknown actions fail EINVAL.
-        assert_eq!(pair.flow_control(TCIOFF), Ok(()));
+        // TCIOFF/TCION toggle input_stopped AND transmit VSTOP/VSTART to the peer.
+        assert_eq!(pair.flow_control(TCIOFF, false), Ok(()));
         assert_eq!(pair.flow_state(), (false, true));
-        assert_eq!(pair.flow_control(TCION), Ok(()));
+        assert!(pair.poll_status(true).readable);
+        let mut xbuf = [0u8; 4];
+        let mut xout = [0u8; 4];
+        let xn = master
+            .read_with_commit(&mut xbuf, true, &mut |slice| {
+                xout[..slice.len()].copy_from_slice(slice);
+                Ok(())
+            })
+            .expect("master reads VSTOP");
+        assert_eq!(&xout[..xn], &[0x13]);
+
+        assert_eq!(pair.flow_control(TCION, false), Ok(()));
         assert_eq!(pair.flow_state(), (false, false));
-        assert_eq!(pair.flow_control(99), Err(SyscallError::EINVAL));
+        let xn = master
+            .read_with_commit(&mut xbuf, true, &mut |slice| {
+                xout[..slice.len()].copy_from_slice(slice);
+                Ok(())
+            })
+            .expect("master reads VSTART");
+        assert_eq!(&xout[..xn], &[0x11]);
+
+        assert_eq!(pair.flow_control(99, false), Err(SyscallError::EINVAL));
 
         drop(slave);
         drop(master);

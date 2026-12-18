@@ -5093,7 +5093,10 @@ where
                     if child.autoreap && !is_ptraced_by_me && !is_ptrace_exited_for_me {
                         continue;
                     }
-                    if !matches_clone_filter(opts.clone_filter, child.exit_signal) {
+                    if !is_ptraced_by_me
+                        && !is_ptrace_exited_for_me
+                        && !matches_clone_filter(opts.clone_filter, child.exit_signal)
+                    {
                         continue;
                     }
                     let Some(view_pid) = child.wait_pid_in_namespace(&parent_namespace) else {
@@ -5693,7 +5696,10 @@ where
                 if child.autoreap && ptrace_live_owner.is_none() && ptrace_exit_owner.is_none() {
                     continue;
                 }
-                if !matches_clone_filter(opts.clone_filter, child.exit_signal) {
+                if ptrace_live_owner.is_none()
+                    && ptrace_exit_owner.is_none()
+                    && !matches_clone_filter(opts.clone_filter, child.exit_signal)
+                {
                     continue;
                 }
                 let Some(view_pid) = child.wait_pid_in_namespace(&parent_namespace) else {

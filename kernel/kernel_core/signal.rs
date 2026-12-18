@@ -2010,11 +2010,34 @@ fn send_process_signal_pinned(
     expected_group: Option<&Arc<process::ThreadGroup>>,
     target_pin: Option<SignalTargetPin>,
 ) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(
+        pid,
+        signal,
+        enforce_permissions,
+        info,
+        fail_on_queue_full,
+        expected_group,
+        target_pin,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_process_signal_pinned_opts(
+    pid: ProcessId,
+    signal: Signal,
+    enforce_permissions: bool,
+    info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+    target_pin: Option<SignalTargetPin>,
+    defer_self_terminate: bool,
+) -> Result<SignalAction, SignalError> {
     const ATTEMPTS: usize = 4;
     let mut last = Err(SignalError::NoSuchProcess);
     for _ in 0..ATTEMPTS {
         let target = process::select_process_directed_target(pid, signal.bit());
-        last = send_signal_inner_pinned(
+        last = send_signal_inner_pinned_opts(
             target,
             signal,
             enforce_permissions,
@@ -2023,6 +2046,7 @@ fn send_process_signal_pinned(
             fail_on_queue_full,
             expected_group,
             target_pin,
+            defer_self_terminate,
         );
         if last != Err(SignalError::NoSuchProcess) || target == pid {
             return last;
@@ -2081,9 +2105,11 @@ pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
         let post = process::request_process_exit_locked(&mut proc, code, crate::get_ticks());
         if post != process::FatalExitPost::None {
             proc.group_fatal = true;
-            if proc.tracer_pid.is_some() && proc.term_sig == 0 {
+            if proc.term_sig == 0 {
                 proc.term_sig = Signal::SIGKILL.as_u8();
             }
+            proc.thread_group
+                .record_term_sig_if_unset(Signal::SIGKILL.as_u8() as u32);
         }
         post
     };
@@ -2140,6 +2166,33 @@ pub fn send_signal_kernel_for_identity(
             expected_generation: None,
             expected_mm_exec_gen,
         }),
+    )
+}
+
+/// Kernel-authoritative process-directed signal with explicit `SigInfo`,
+/// pinned to `expected_group_id` and optional `expected_mm_exec_gen`, with
+/// fatal self-termination deferred to the next safe point so softirq/timer
+/// drain guards unwind cleanly before exit.
+pub fn send_signal_kernel_with_info_for_identity_deferred(
+    pid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+    expected_group_id: u64,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(
+        pid,
+        signal,
+        false,
+        Some(info),
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(expected_group_id),
+            expected_generation: None,
+            expected_mm_exec_gen,
+        }),
+        true,
     )
 }
 
@@ -2487,6 +2540,31 @@ fn send_signal_inner_pinned(
     expected_group: Option<&Arc<process::ThreadGroup>>,
     target_pin: Option<SignalTargetPin>,
 ) -> Result<SignalAction, SignalError> {
+    send_signal_inner_pinned_opts(
+        pid,
+        signal,
+        enforce_permissions,
+        scope,
+        explicit_info,
+        fail_on_queue_full,
+        expected_group,
+        target_pin,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_signal_inner_pinned_opts(
+    pid: ProcessId,
+    signal: Signal,
+    enforce_permissions: bool,
+    scope: SignalScope,
+    explicit_info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+    target_pin: Option<SignalTargetPin>,
+    defer_self_terminate: bool,
+) -> Result<SignalAction, SignalError> {
     let process_arc = process::get_process(pid).ok_or(SignalError::NoSuchProcess)?;
     send_signal_inner_with_arc(
         pid,
@@ -2499,7 +2577,7 @@ fn send_signal_inner_pinned(
         fail_on_queue_full,
         expected_group,
         target_pin,
-        false,
+        defer_self_terminate,
     )
 }
 
@@ -2952,13 +3030,11 @@ fn send_signal_inner_with_arc(
                     // A fatal default action is process-wide;
                     // this task's teardown ends the rest of its group.
                     proc.group_fatal = true;
-                    if proc.tracer_pid.is_some() || signal == Signal::SIGPIPE {
-                        if proc.term_sig == 0 {
-                            proc.term_sig = signal.as_u8();
-                        }
-                        proc.thread_group
-                            .record_term_sig_if_unset(signal.as_u8() as u32);
+                    if proc.term_sig == 0 {
+                        proc.term_sig = signal.as_u8();
                     }
+                    proc.thread_group
+                        .record_term_sig_if_unset(signal.as_u8() as u32);
                 }
                 SignalAction::Stop => {
                     // Job-control stop is orthogonal to scheduler state.
@@ -3518,6 +3594,41 @@ fn sigpipe_deferred_thread_signal_records_term_sig_and_group_term_sig() {
     assert_eq!(
         p.thread_group.coredump_outcome().0,
         Signal::SIGPIPE.as_u8() as u32
+    );
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn untraced_fatal_sigterm_records_term_sig_and_group_term_sig() {
+    mm::publish_heap_budgets();
+    let proc_arc = process::Process::try_new_pcb(
+        88_111,
+        1,
+        process::ProcessNameSnapshot::from_parts("sigterm-t", ""),
+        120,
+    )
+    .expect("create pcb");
+    proc_arc.lock().state = ProcessState::Ready;
+    let res = send_signal_inner_with_arc(
+        88_111,
+        Arc::clone(&proc_arc),
+        Signal::SIGTERM,
+        false,
+        false,
+        SignalScope::Process,
+        None,
+        false,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(res, Ok(SignalAction::Terminate));
+    let p = proc_arc.lock();
+    assert!(p.tracer_pid.is_none());
+    assert_eq!(p.term_sig, Signal::SIGTERM.as_u8());
+    assert_eq!(
+        p.thread_group.coredump_outcome(),
+        (Signal::SIGTERM.as_u8() as u32, false)
     );
 }
 

@@ -125,7 +125,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             if !ep.is_master {
                 pair.check_slave_job_control(false)?;
             }
-            pair.flow_control(arg)?;
+            pair.flow_control(arg, ep.is_master)?;
             Ok(0)
         }
         TCFLSH => {

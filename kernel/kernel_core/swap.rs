@@ -1894,6 +1894,7 @@ fn swap_out_user_range_inner(
                     }
                     .flatten();
                     if let Some(frame) = committed {
+                        let _ = mm_guard.sample_hiwater_rss();
                         if entry.is_lazy_anon() {
                             mm_guard.lazy_anon_resident_bytes =
                                 mm_guard.lazy_anon_resident_bytes.saturating_sub(0x1000);

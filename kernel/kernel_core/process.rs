@@ -3257,6 +3257,11 @@ pub struct MmState {
     /// than untouched virtual reservations.
     pub lazy_anon_resident_bytes: u64,
 
+    /// Resident memory high-water mark for this address space in KiB (fills
+    /// an existing 4-byte alignment gap in `MmState` without growing it).
+    /// Sampled before shrinking/unmapping VMAs, on `getrusage`, `exec`, and exit.
+    pub hiwater_rss_kb: u32,
+
     /// Total bytes of VMAs currently pinned with `mlock()`/`mlockall()`.
     /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
     pub locked_vm_bytes: u64,
@@ -4793,6 +4798,7 @@ impl MmState {
             next_mmap_addr,
             vm_charged_bytes: 0,
             lazy_anon_resident_bytes: 0,
+            hiwater_rss_kb: 0,
             locked_vm_bytes: 0,
             mlockall_flags: 0,
             membarrier_state: 0,
@@ -4829,6 +4835,18 @@ impl MmState {
             lazy_pt_bound_slots: 0,
             mdwe_flags: 0,
         }
+    }
+
+    /// Update and return this address space's resident high-water mark (KiB).
+    #[inline]
+    pub fn sample_hiwater_rss(&mut self) -> u32 {
+        let cur_kb = oom_resident_pages(self)
+            .saturating_mul(4)
+            .min(u32::MAX as u64) as u32;
+        if cur_kb > self.hiwater_rss_kb {
+            self.hiwater_rss_kb = cur_kb;
+        }
+        self.hiwater_rss_kb
     }
 
     /// Install exec's access policy on the address space receiving the image.
@@ -7472,28 +7490,40 @@ impl ThreadGroup {
     /// Read `(interval_ns, remaining_ns)` for `ITIMER_VIRTUAL` (`is_prof == false`)
     /// or `ITIMER_PROF` (`is_prof == true`).
     pub fn get_cpu_itimer(&self, tgid: ProcessId, is_prof: bool) -> (u64, u64) {
-        let idx = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
-        if idx >= MAX_CPU_ITIMERS {
-            return (0, 0);
-        }
         let gid = self.id();
-        let slot = &CPU_ITIMER_SLOTS[idx];
-        let (pair, fired) = with_irq_safe_lock(&slot.state, |st| {
-            if st.group_id != gid {
-                return ((0, 0), 0);
+        loop {
+            let idx = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
+            if idx >= MAX_CPU_ITIMERS {
+                return (0, 0);
             }
-            let fired = Self::apply_slot_deltas_locked(slot, st, 0, 0);
-            let pair = if is_prof {
-                (st.prof_iv_ns, st.prof_rem_ns)
-            } else {
-                (st.virt_iv_ns, st.virt_rem_ns)
+            let slot = &CPU_ITIMER_SLOTS[idx];
+            let res = with_irq_safe_lock(&slot.state, |st| {
+                if st.group_id != gid {
+                    return None;
+                }
+                let fired = Self::apply_slot_deltas_locked(slot, st, 0, 0);
+                let pair = if is_prof {
+                    (st.prof_iv_ns, st.prof_rem_ns)
+                } else {
+                    (st.virt_iv_ns, st.virt_rem_ns)
+                };
+                let both_disarmed = st.virt_rem_ns == 0 && st.prof_rem_ns == 0;
+                Some((pair, fired, both_disarmed))
+            });
+            let Some((pair, fired, both_disarmed)) = res else {
+                if self.cpu_itimer_slot.load(Ordering::Acquire) as usize == idx {
+                    return (0, 0);
+                }
+                continue;
             };
-            (pair, fired)
-        });
-        if fired != 0 {
-            self.enqueue_cpu_itimer_fire(tgid, fired);
+            if both_disarmed {
+                self.disarm_cpu_itimers_keep_pending();
+            }
+            if fired != 0 {
+                self.enqueue_cpu_itimer_fire(tgid, fired);
+            }
+            return pair;
         }
-        pair
     }
 
     /// Set `ITIMER_VIRTUAL` / `ITIMER_PROF` to `(interval_ns, value_ns)` (`value_ns == 0`
@@ -7506,75 +7536,85 @@ impl ThreadGroup {
         value_ns: u64,
     ) -> Result<(u64, u64), crate::syscall::SyscallError> {
         let gid = self.id();
-        let mut idx = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
-        if idx >= MAX_CPU_ITIMERS {
-            if value_ns == 0 {
-                return Ok((0, 0));
-            }
-            let allocated = with_irq_safe_lock(&CPU_ITIMER_ALLOC_LOCK, |_| {
-                let existing = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
-                if existing < MAX_CPU_ITIMERS {
-                    return Ok(existing);
+        loop {
+            let idx = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
+            if idx >= MAX_CPU_ITIMERS {
+                if value_ns == 0 {
+                    return Ok((0, 0));
                 }
-                for (i, slot) in CPU_ITIMER_SLOTS.iter().enumerate() {
-                    let mut st = slot.state.lock();
-                    if st.group_id == 0 {
-                        *st = CpuItimerState {
-                            group_id: gid,
-                            virt_rem_ns: 0,
-                            virt_iv_ns: 0,
-                            prof_rem_ns: 0,
-                            prof_iv_ns: 0,
-                        };
-                        slot.virt_debt_ns.store(0, Ordering::Release);
-                        slot.prof_debt_ns.store(0, Ordering::Release);
-                        self.cpu_itimer_slot.store(i as u8, Ordering::Release);
-                        return Ok(i);
+                let allocated = with_irq_safe_lock(&CPU_ITIMER_ALLOC_LOCK, |_| {
+                    let existing = self.cpu_itimer_slot.load(Ordering::Acquire) as usize;
+                    if existing < MAX_CPU_ITIMERS {
+                        return Ok(None);
                     }
+                    for (i, slot) in CPU_ITIMER_SLOTS.iter().enumerate() {
+                        let mut st = slot.state.lock();
+                        if st.group_id == 0 {
+                            *st = CpuItimerState {
+                                group_id: gid,
+                                virt_rem_ns: if is_prof { 0 } else { value_ns },
+                                virt_iv_ns: if is_prof { 0 } else { interval_ns },
+                                prof_rem_ns: if is_prof { value_ns } else { 0 },
+                                prof_iv_ns: if is_prof { interval_ns } else { 0 },
+                            };
+                            slot.virt_debt_ns.store(0, Ordering::Release);
+                            slot.prof_debt_ns.store(0, Ordering::Release);
+                            self.cpu_itimer_slot.store(i as u8, Ordering::Release);
+                            return Ok(Some((0u64, 0u64)));
+                        }
+                    }
+                    Err(crate::syscall::SyscallError::ENOMEM)
+                })?;
+                if let Some(prev) = allocated {
+                    return Ok(prev);
                 }
-                Err(crate::syscall::SyscallError::ENOMEM)
-            })?;
-            idx = allocated;
-        }
-        let slot = &CPU_ITIMER_SLOTS[idx];
-        let (prev, fired, both_disarmed) = with_irq_safe_lock(&slot.state, |st| {
-            if st.group_id != gid {
-                return ((0, 0), 0, false);
+                continue;
             }
-            let fired = Self::apply_slot_deltas_locked(slot, st, 0, 0);
-            let prev = if is_prof {
-                let old = (st.prof_iv_ns, st.prof_rem_ns);
-                if value_ns == 0 {
-                    st.prof_rem_ns = 0;
-                    st.prof_iv_ns = 0;
-                } else {
-                    st.prof_rem_ns = value_ns;
-                    st.prof_iv_ns = interval_ns;
+            let slot = &CPU_ITIMER_SLOTS[idx];
+            let res = with_irq_safe_lock(&slot.state, |st| {
+                if st.group_id != gid {
+                    return None;
                 }
-                slot.prof_debt_ns.store(0, Ordering::Release);
-                old
-            } else {
-                let old = (st.virt_iv_ns, st.virt_rem_ns);
-                if value_ns == 0 {
-                    st.virt_rem_ns = 0;
-                    st.virt_iv_ns = 0;
+                let fired = Self::apply_slot_deltas_locked(slot, st, 0, 0);
+                let prev = if is_prof {
+                    let old = (st.prof_iv_ns, st.prof_rem_ns);
+                    if value_ns == 0 {
+                        st.prof_rem_ns = 0;
+                        st.prof_iv_ns = 0;
+                    } else {
+                        st.prof_rem_ns = value_ns;
+                        st.prof_iv_ns = interval_ns;
+                    }
+                    slot.prof_debt_ns.store(0, Ordering::Release);
+                    old
                 } else {
-                    st.virt_rem_ns = value_ns;
-                    st.virt_iv_ns = interval_ns;
-                }
-                slot.virt_debt_ns.store(0, Ordering::Release);
-                old
+                    let old = (st.virt_iv_ns, st.virt_rem_ns);
+                    if value_ns == 0 {
+                        st.virt_rem_ns = 0;
+                        st.virt_iv_ns = 0;
+                    } else {
+                        st.virt_rem_ns = value_ns;
+                        st.virt_iv_ns = interval_ns;
+                    }
+                    slot.virt_debt_ns.store(0, Ordering::Release);
+                    old
+                };
+                let both_disarmed = st.virt_rem_ns == 0 && st.prof_rem_ns == 0;
+                Some((prev, fired, both_disarmed))
+            });
+            let Some((prev, fired, both_disarmed)) = res else {
+                // Slot ownership changed concurrently (e.g. sibling disarmed the
+                // other timer and released the slot); retry lookup/allocation.
+                continue;
             };
-            let both_disarmed = st.virt_rem_ns == 0 && st.prof_rem_ns == 0;
-            (prev, fired, both_disarmed)
-        });
-        if both_disarmed {
-            self.disarm_cpu_itimers_keep_pending();
+            if both_disarmed {
+                self.disarm_cpu_itimers_keep_pending();
+            }
+            if fired != 0 {
+                self.enqueue_cpu_itimer_fire(tgid, fired);
+            }
+            return Ok(prev);
         }
-        if fired != 0 {
-            self.enqueue_cpu_itimer_fire(tgid, fired);
-        }
-        Ok(prev)
     }
 
     /// Hard-IRQ-safe tick accounting for `ITIMER_VIRTUAL` (user ns) and
@@ -23019,6 +23059,49 @@ mod thread_group_tests {
     }
 
     #[test]
+    fn cpu_itimer_oneshot_releases_slot_after_expiry_for_over_64_groups() {
+        mm::publish_heap_budgets();
+        let mut live_groups = alloc::vec::Vec::new();
+        for i in 0..(MAX_CPU_ITIMERS + 8) {
+            let g = ThreadGroup::new();
+            let tgid = 2000 + i;
+            assert_eq!(g.set_cpu_itimer(tgid, false, 0, 1_000_000), Ok((0, 0)));
+            assert!(g.cpu_itimer_slot.load(Ordering::Acquire) < MAX_CPU_ITIMERS as u8);
+            // Expire the one-shot and release via the deferred drain helper.
+            g.account_cpu_itimer_tick(tgid, 1_000_000, 0);
+            assert_eq!(
+                g.itimer_pending_sigs.swap(0, Ordering::AcqRel),
+                CPU_ITIMER_SIG_VTALRM
+            );
+            g.disarm_cpu_itimers_keep_pending();
+            assert_eq!(
+                g.cpu_itimer_slot.load(Ordering::Acquire),
+                CPU_ITIMER_SLOT_NONE
+            );
+            // Keep every ThreadGroup live so we prove slots were freed on expiry, not Drop.
+            live_groups.push(g);
+        }
+        drop(live_groups);
+    }
+
+    #[test]
+    fn mm_sample_hiwater_rss_preserves_peak_across_unmap_and_shrink() {
+        mm::publish_heap_budgets();
+        let mut mm = MmState::new(0);
+        mm.brk_start = 0x4000_0000;
+        mm.brk = 0x4000_0000 + 8 * 4096;
+        mm.lazy_anon_resident_bytes = 16 * 4096;
+        // 8 heap pages + 16 lazy-anon resident pages = 24 pages = 96 KiB.
+        assert_eq!(mm.sample_hiwater_rss(), 96);
+
+        // Shrink heap and discard resident lazy pages; high-water mark must persist.
+        mm.brk = mm.brk_start;
+        mm.lazy_anon_resident_bytes = 0;
+        assert_eq!(oom_resident_pages(&mm), 0);
+        assert_eq!(mm.sample_hiwater_rss(), 96);
+    }
+
+    #[test]
     fn thread_group_rusage_accumulation_and_exited_member_ticks() {
         mm::publish_heap_budgets();
         let group = ThreadGroup::new();
@@ -25241,19 +25324,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     proc.core_dumped = grp_dumped;
                 }
             }
-            // Capture peak RSS before address-space teardown for wait4/waitid rusage
-            // and fold exiting non-leader ticks into the thread group.
-            let maxrss_kb =
-                (compute_cgroup_charged_bytes(&proc) / 1024).min(u32::MAX as u64) as u32;
+            // Capture resident memory high-water mark before address-space teardown
+            // for wait4/waitid rusage and RUSAGE_CHILDREN.
+            let maxrss_kb = proc.mm.lock().sample_hiwater_rss();
             proc.thread_group.record_exit_maxrss_kb(maxrss_kb);
-            if proc.tgid != pid {
-                let s = proc.sys_ticks as u64;
-                let u = proc.cpu_time.saturating_sub(s);
-                proc.thread_group.record_exited_member_ticks(u, s);
-            }
-            if proc.tgid == pid || proc.thread_group.live.load(Ordering::Acquire) <= 1 {
-                proc.thread_group.disarm_cpu_itimers();
-            }
             acct_exit_info = if crate::acct::is_active() {
                 let mut comm = [0u8; 16];
                 let name_bytes = proc.name.as_bytes();
@@ -25538,6 +25612,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
             // Reclaim all interval timers, POSIX timers, and POSIX MQ notifications
             // owned by this process.
+            own_group.disarm_cpu_itimers();
             crate::time::cleanup_all_timers_for_process(tgid);
             crate::ipc_sysv::cleanup_mq_notify_for_process(tgid, own_group.id());
             // Clear unreported stop/continue events and release console ctty
@@ -27592,12 +27667,16 @@ pub fn drain_cpu_itimers() {
             let Some(proc_arc) = get_process(tgid) else {
                 continue;
             };
-            let (group_id, sigs) = {
+            let (group, group_id, sigs) = {
                 let proc = proc_arc.lock();
-                let group = &proc.thread_group;
+                let group = Arc::clone(&proc.thread_group);
                 let sigs = group.itimer_pending_sigs.swap(0, Ordering::AcqRel);
-                (group.id(), sigs)
+                let gid = group.id();
+                (group, gid, sigs)
             };
+            // Return idle CPU itimer slots once one-shot expirations leave both
+            // timers disarmed; concurrent rearms stay intact under slot lock.
+            group.disarm_cpu_itimers_keep_pending();
             if (sigs & CPU_ITIMER_SIG_VTALRM) != 0 {
                 let info = crate::signal::SigInfo::from_sender(
                     crate::signal::Signal::SIGVTALRM,
@@ -27605,7 +27684,7 @@ pub fn drain_cpu_itimers() {
                     0,
                     0,
                 );
-                let _ = crate::signal::send_signal_kernel_with_info_for_identity(
+                let _ = crate::signal::send_signal_kernel_with_info_for_identity_deferred(
                     tgid,
                     crate::signal::Signal::SIGVTALRM,
                     info,
@@ -27620,7 +27699,7 @@ pub fn drain_cpu_itimers() {
                     0,
                     0,
                 );
-                let _ = crate::signal::send_signal_kernel_with_info_for_identity(
+                let _ = crate::signal::send_signal_kernel_with_info_for_identity_deferred(
                     tgid,
                     crate::signal::Signal::SIGPROF,
                     info,
@@ -28468,6 +28547,11 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                         let ipc_ns_id = proc.ipc_ns.id();
                         let cpuset_id = proc.cpuset_id;
                         let group = Arc::clone(&proc.thread_group);
+                        if tgid != reaped_pid {
+                            let s = proc.sys_ticks as u64;
+                            let u = proc.cpu_time.saturating_sub(s);
+                            group.record_exited_member_ticks(u, s);
+                        }
                         begin_reaping_identity(reaped_pid, tgid);
                         drop(proc);
                         let detached = slot.take().expect("zombie slot occupied under write lock");
@@ -28531,6 +28615,11 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                         let ipc_ns_id = proc.ipc_ns.id();
                         let cpuset_id = proc.cpuset_id;
                         let group = Arc::clone(&proc.thread_group);
+                        if tgid != reaped_pid {
+                            let s = proc.sys_ticks as u64;
+                            let u = proc.cpu_time.saturating_sub(s);
+                            group.record_exited_member_ticks(u, s);
+                        }
                         begin_reaping_identity(reaped_pid, tgid);
                         drop(proc);
                         note_process_table_remove_locked();
