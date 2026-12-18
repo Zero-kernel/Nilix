@@ -1882,7 +1882,7 @@ pub(super) fn exec_from_bytes(
         // M0 item 5: POSIX exec signal semantics. Caught signals (a real handler)
         // reset to SIG_DFL; SIG_IGN dispositions are PRESERVED; the blocked mask and
         // the pending set are PRESERVED. The handler scratch state
-        // (saved_blocked / in_signal_handler) is cleared — a live handler frame can
+        // (saved_blocked / signal_handler_depth) is cleared — a live handler frame can
         // never survive the address-space replacement. (The monotonic global
         // any-handler hint is intentionally not reset; a stale-true hint only costs a
         // redundant pending scan, never incorrect delivery.)
@@ -1904,7 +1904,7 @@ pub(super) fn exec_from_bytes(
         proc.saved_blocked = 0;
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.
-        proc.in_signal_handler = false;
+        proc.signal_handler_depth = 0;
         // Clear stale ptrace stop latch across image replacement, and if
         // this process is traced (`PTRACE_TRACEME` or attached), schedule the
         // mandatory post-exec stop (`PTRACE_EVENT_EXEC` if `PTRACE_O_TRACEEXEC`,

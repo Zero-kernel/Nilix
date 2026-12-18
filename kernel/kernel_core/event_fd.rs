@@ -1724,7 +1724,6 @@ impl SignalFdInstance {
                             & !mask
                             & !crate::signal::uncatchable_mask(),
                         proc.blocked,
-                        proc.in_signal_handler,
                         &actions,
                         crate::signal::DeliveryMode::AnyActionable,
                     )

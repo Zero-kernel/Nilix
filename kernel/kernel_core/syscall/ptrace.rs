@@ -2345,7 +2345,6 @@ pub(crate) fn maybe_handle_ptrace_stop_in_wait(pid: ProcessId) -> WaitPtraceActi
             let selected = crate::signal::select_for_delivery(
                 proc.wait_pending_bits(),
                 proc.blocked,
-                proc.in_signal_handler,
                 &actions,
                 crate::signal::DeliveryMode::AnyUnblocked,
             )
@@ -2407,7 +2406,6 @@ pub fn has_pending_ptrace_wait_stop(pid: ProcessId) -> bool {
     crate::signal::select_for_delivery(
         proc.wait_pending_bits(),
         proc.blocked,
-        proc.in_signal_handler,
         &actions,
         crate::signal::DeliveryMode::AnyUnblocked,
     )
@@ -2498,13 +2496,10 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
                 proc.consume_ptrace_injected();
                 (PostWait::ContinueWait, crate::process::FatalExitPost::None)
             }
-            crate::signal::Disposition::Handler { .. } if !proc.in_signal_handler => (
+            crate::signal::Disposition::Handler { .. } => (
                 PostWait::AbortToSyscallExit,
                 crate::process::FatalExitPost::None,
             ),
-            crate::signal::Disposition::Handler { .. } => {
-                (PostWait::ContinueWait, crate::process::FatalExitPost::None)
-            }
         }
     };
     let _ = crate::process::finish_process_exit_request(fatal_post);
@@ -3139,7 +3134,6 @@ fn park_ring3_interrupt_stop(
                     let selected = crate::signal::select_for_delivery(
                         proc.pending_bits(),
                         proc.blocked,
-                        proc.in_signal_handler,
                         &actions,
                         crate::signal::DeliveryMode::AnyUnblocked,
                     )

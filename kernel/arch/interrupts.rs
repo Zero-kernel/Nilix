@@ -4107,7 +4107,7 @@ extern "C" fn timer_irq_exit_user(
         // IRQ-context signal delivery hook.
         // INVARIANT FOR FUTURE EDITS (FIX B): This hook site requires: (1) the
         // syscall-path signal-frame build (maybe_deliver_signal Phase 2/3) completes
-        // entirely at Ring-0 with no SYSRET-to-user before in_signal_handler=true
+        // entirely at Ring-0 with no SYSRET-to-user before signal_handler_depth/blocked commit
         // (see INVARIANT comment at syscall.rs:6966), and (2) the timer IRQ delivers
         // ONLY when interrupting Ring-3 (RPL==3 gate: `timer_irq_exit_user` is
         // called exclusively when CS.RPL == 3).

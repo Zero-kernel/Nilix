@@ -928,7 +928,7 @@ pub(super) fn poll_writeback_revents(fds: u64, entries: &[PollEntry]) -> Result<
 
 /// Dispatcher-tail sigmask restore for ppoll/pselect6 (TIF_RESTORE_SIGMASK
 /// analog). Covers every no-delivery path: when the temp mask was left live for a
-/// signal that `maybe_deliver_signal` then did NOT deliver (in_signal_handler,
+/// signal that `maybe_deliver_signal` then did NOT deliver (disposition changed,
 /// Ignored/Default disposition race, stale-frame defer), the original mask stashed
 /// in `poll_restore_blocked` is restored here, including a pending default
 /// signal in a process that has never installed a handler.

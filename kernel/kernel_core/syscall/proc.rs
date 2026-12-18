@@ -2719,7 +2719,7 @@ fn sys_clone_with_extra(
         // CLONE_SIGHAND shares the parent's disposition table;
         // otherwise the child's own (already admitted) table receives a copy.
         // Only dispositions are shared: the blocked mask is copied per task and
-        // `saved_blocked` / `in_signal_handler` stay born-clean. The displaced
+        // `saved_blocked` / `signal_handler_depth` stay born-clean. The displaced
         // private table is held in `displaced_sigactions` and dropped right
         // after the child guard below (no final Arc drop under a PCB lock).
         let displaced_sigactions = if thread_shared_preinstalled {

@@ -143,7 +143,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             || proc.has_seccomp_or_pledge.load(AtomicOrdering::Acquire)
             || proc.thread_group.members() > 1
             || proc.tgid != pid
-            || proc.in_signal_handler
+            || proc.signal_handler_depth != 0
             || proc.rseq_addr != 0
             || proc.poll_restore_blocked.is_some()
             || proc.pending_bits() != 0
@@ -308,7 +308,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
     let committed = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         if proc.saved_frame_ptr != entry_fp
             || proc.saved_frame_owner != pid as u64
-            || proc.in_signal_handler
+            || proc.signal_handler_depth != 0
             || proc.pending_kill.load(AtomicOrdering::Acquire)
             || proc.exec_handoff.is_some()
             || proc.exec_in_progress
@@ -336,7 +336,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             newmask |= signal.bit();
         }
         proc.blocked = newmask & !uncatchable_mask();
-        proc.in_signal_handler = true;
+        proc.signal_handler_depth = proc.signal_handler_depth.saturating_add(1);
         crate::process::bump_syscall_slow_event_seq();
         true
     })?;
@@ -381,7 +381,7 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
 
     // Lock #1: verify clean single-threaded handler-active task and bind frame.
     let ok = crate::process::try_with_current_task_proc_locked_on_cpu(cpu, pid, |proc| {
-        if !proc.in_signal_handler
+        if proc.signal_handler_depth == 0
             || proc.pending_kill.load(AtomicOrdering::Acquire)
             || proc.exec_handoff.is_some()
             || proc.exec_in_progress
@@ -514,7 +514,7 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         }
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         proc.saved_blocked = 0;
-        proc.in_signal_handler = false;
+        proc.signal_handler_depth = proc.signal_handler_depth.saturating_sub(1);
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
@@ -1213,17 +1213,12 @@ pub(super) fn sys_rt_sigprocmask(
             let old = proc.blocked;
             let next = crate::signal::apply_sigprocmask(old, how, s);
             proc.blocked = next;
-            if proc.in_signal_handler
-                && (how == SIG_SETMASK || (how == SIG_UNBLOCK && (old & !next) != 0))
-            {
-                // `siglongjmp()` restores the pre-signal mask via
-                // `rt_sigprocmask(SIG_SETMASK, ...)` without calling `rt_sigreturn`.
-                // Clearing `in_signal_handler` matches Linux (which gates nested
-                // delivery via the signal mask) so subsequent signals and synchronous
-                // fault probes (`SIGSEGV`/`SIGILL`/`SIGFPE`) are deliverable again.
-                proc.in_signal_handler = false;
-                crate::process::bump_syscall_slow_event_seq();
-            } else if next != old {
+            // Nested signal delivery is gated solely by `proc.blocked` (matching
+            // Linux), so `siglongjmp()` restoring the pre-signal mask immediately
+            // re-enables subsequent signals and synchronous fault probes without
+            // mutating `signal_handler_depth` (preserving normal `rt_sigreturn`
+            // for handlers that adjust their mask before returning).
+            if next != old {
                 crate::process::bump_syscall_slow_event_seq();
             }
             // G7 (review D3): group signals this task now blocks are left
@@ -1857,7 +1852,6 @@ pub(super) fn sys_rt_sigtimedwait(
                         & !these
                         & !crate::signal::uncatchable_mask(),
                     proc.blocked,
-                    proc.in_signal_handler,
                     &actions,
                     crate::signal::DeliveryMode::AnyActionable,
                 )
@@ -2135,7 +2129,7 @@ pub(super) fn sys_rt_sigreturn(
     // Single PCB lock: verify live handler frame AND capture validated `saved_frame_ptr`.
     let frame_ptr = {
         let proc = proc_arc.lock();
-        if !proc.in_signal_handler
+        if proc.signal_handler_depth == 0
             || proc.saved_frame_ptr == 0
             || proc.saved_frame_owner != pid as u64
         {
@@ -2275,7 +2269,7 @@ pub(super) fn sys_rt_sigreturn(
         }
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         proc.saved_blocked = 0;
-        proc.in_signal_handler = false;
+        proc.signal_handler_depth = proc.signal_handler_depth.saturating_sub(1);
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
@@ -2758,20 +2752,14 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
                     }
                     pending &= !inert_mask;
                 }
-                crate::signal::select_for_delivery(
-                    pending,
-                    proc.blocked,
-                    proc.in_signal_handler,
-                    &actions,
-                    delivery_mode,
-                )
-                .map(|signal| {
-                    (
-                        signal,
-                        crate::signal::resolve_disposition(&actions, signal),
-                        actions[(signal.as_u8() - 1) as usize],
-                    )
-                })
+                crate::signal::select_for_delivery(pending, proc.blocked, &actions, delivery_mode)
+                    .map(|signal| {
+                        (
+                            signal,
+                            crate::signal::resolve_disposition(&actions, signal),
+                            actions[(signal.as_u8() - 1) as usize],
+                        )
+                    })
             };
             while let Some(s) = crate::signal::select_lowest_deliverable(inert_mask) {
                 inert_mask &= !s.bit();
@@ -2801,7 +2789,7 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
             handler,
             flags,
             mask,
-        } if !proc.in_signal_handler => {
+        } => {
             // Tasks entering via Tier-0/Tier-1/FastLeafSlot do not pre-write
             // `proc.saved_frame_ptr` at entry when they have not context-switched
             // out; snapshot the live per-CPU binding first (always owner-bound
@@ -2841,13 +2829,6 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
                 rseq_info,
                 saved_frame_ptr,
             }
-        }
-        crate::signal::Disposition::Handler { .. } => {
-            // Already inside a signal handler: defer nested handler invocation
-            // while keeping the tracer-approved signal/siginfo intact for after
-            // rt_sigreturn.
-            restore_poll_blocked_locked(&mut proc);
-            SignalTailStep::Done
         }
         crate::signal::Disposition::Ignored
         | crate::signal::Disposition::Default(
@@ -3207,10 +3188,11 @@ pub(super) fn finish_signal_tail_step(
         // INVARIANT FOR FUTURE EDITS (M0-7 SLICE 3b FIX B): The IRQ-return delivery
         // hook in arch/interrupts.rs (timer_interrupt_body) relies on this entire
         // Phase 2/3 signal-frame build completing at Ring-0 with no SYSRET-to-user
-        // before in_signal_handler is set. If any blocking/rescheduling operation is
-        // added between Phase 2 start and this commit, the IRQ hook would need an
-        // additional interlock (e.g. an atomic flag) to prevent double-delivery.
-        proc.in_signal_handler = true;
+        // before signal_handler_depth and blocked are committed. If any
+        // blocking/rescheduling operation is added between Phase 2 start and this
+        // commit, the IRQ hook would need an additional interlock (e.g. an atomic
+        // flag) to prevent double-delivery.
+        proc.signal_handler_depth = proc.signal_handler_depth.saturating_add(1);
         // SA_RESETHAND (Codex review): a one-shot handler resets to SIG_DFL after
         // this single delivery; the next occurrence takes the default action.
         // Reset only the disposition this delivery used; a sibling's
@@ -3278,7 +3260,7 @@ pub(super) fn deliver_seccomp_trap_signal(
             }
             crate::process::terminate_group_self_and_halt(pid, 128 + 31);
         }
-        if proc.exec_in_progress || proc.in_signal_handler {
+        if proc.exec_in_progress {
             drop(proc);
             drop(proc_arc);
             let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
@@ -3539,6 +3521,7 @@ fn try_deliver_signal_on_irq_return_inner(
         altstack,
         sa,
         old_blocked,
+        start_depth,
         generation,
         target_rsp,
         skip_red_zone,
@@ -3561,9 +3544,6 @@ fn try_deliver_signal_on_irq_return_inner(
             ProcessState::Zombie | ProcessState::Terminated
         ) {
             return None; // Lifecycle teardown wins over signal-frame construction.
-        }
-        if proc_guard.in_signal_handler {
-            return None; // Already in a handler — no nested delivery.
         }
         if proc_guard.exec_in_progress {
             return None; // Exec in flight — defer.
@@ -3611,7 +3591,6 @@ fn try_deliver_signal_on_irq_return_inner(
             let sig = match crate::signal::select_for_delivery(
                 proc_guard.pending_bits() & !crate::signal::uncatchable_mask(),
                 proc_guard.blocked,
-                proc_guard.in_signal_handler,
                 &actions,
                 crate::signal::DeliveryMode::HandlerOnly,
             ) {
@@ -3650,6 +3629,7 @@ fn try_deliver_signal_on_irq_return_inner(
             altstack,
             sa,
             proc_guard.blocked,
+            proc_guard.signal_handler_depth,
             proc_guard.generation,
             target_rsp,
             skip_red_zone,
@@ -3843,7 +3823,7 @@ fn try_deliver_signal_on_irq_return_inner(
         && !proc
             .pending_kill
             .load(core::sync::atomic::Ordering::Acquire)
-        && !proc.in_signal_handler
+        && proc.signal_handler_depth == start_depth
         && !proc.exec_in_progress
         && pending_valid
         && proc.blocked == old_blocked
@@ -3869,7 +3849,7 @@ fn try_deliver_signal_on_irq_return_inner(
         newmask |= sig.bit();
     }
     proc.blocked = newmask & !crate::signal::uncatchable_mask();
-    proc.in_signal_handler = true;
+    proc.signal_handler_depth = proc.signal_handler_depth.saturating_add(1);
     crate::process::bump_syscall_slow_event_seq();
     if sa_flags & crate::signal::SA_RESETHAND != 0 {
         sigactions.clear_action_locked(&mut actions, index);
@@ -3992,6 +3972,7 @@ fn deliver_exception_signal_on_return_inner(
             altstack,
             sa,
             old_blocked,
+            start_depth,
             generation,
             target_rsp,
             skip_red_zone,
@@ -4018,7 +3999,7 @@ fn deliver_exception_signal_on_return_inner(
                 let idx = (trap_sig.as_u8() - 1) as usize;
                 let is_blocked =
                     (proc_guard.blocked & !crate::signal::uncatchable_mask()) & trap_sig.bit() != 0;
-                if is_blocked || !actions[idx].is_handler() || proc_guard.in_signal_handler {
+                if is_blocked || !actions[idx].is_handler() {
                     proc_guard.group_fatal = true;
                     proc_guard.term_sig = trap_sig.as_u8();
                     return ExceptionSignalOutcome::Fatal(crate::signal::signal_exit_code(
@@ -4040,12 +4021,7 @@ fn deliver_exception_signal_on_return_inner(
                     return ExceptionSignalOutcome::NotDeliverable;
                 }
                 match crate::signal::resolve_disposition(&actions, approved) {
-                    crate::signal::Disposition::Handler { .. } if !proc_guard.in_signal_handler => {
-                        (approved, si, true)
-                    }
-                    crate::signal::Disposition::Handler { .. } => {
-                        return ExceptionSignalOutcome::NotDeliverable;
-                    }
+                    crate::signal::Disposition::Handler { .. } => (approved, si, true),
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Terminate) => {
                         proc_guard.consume_ptrace_injected();
                         proc_guard.group_fatal = true;
@@ -4104,6 +4080,7 @@ fn deliver_exception_signal_on_return_inner(
                 altstack,
                 sa,
                 proc_guard.blocked,
+                proc_guard.signal_handler_depth,
                 proc_guard.generation,
                 target_rsp,
                 skip_red_zone,
@@ -4238,7 +4215,7 @@ fn deliver_exception_signal_on_return_inner(
             } else {
                 false
             };
-            let still_valid = !proc.in_signal_handler
+            let still_valid = proc.signal_handler_depth == start_depth
                 && !proc.exec_in_progress
                 && pending_valid
                 && proc.blocked == old_blocked
@@ -4259,7 +4236,7 @@ fn deliver_exception_signal_on_return_inner(
                     newmask |= sig.bit();
                 }
                 proc.blocked = newmask & !crate::signal::uncatchable_mask();
-                proc.in_signal_handler = true;
+                proc.signal_handler_depth = proc.signal_handler_depth.saturating_add(1);
                 crate::process::bump_syscall_slow_event_seq();
                 if sa.flags & crate::signal::SA_RESETHAND != 0 {
                     sigactions.clear_action_locked(&mut actions, index);
@@ -5000,5 +4977,111 @@ mod signal_tests {
         // Zero and missing SA_RESTORER remain cleanly visible to caller validation.
         assert_eq!(normalize_sigaction_flags(0), 0);
         assert_eq!(normalize_sigaction_flags(SA_SIGINFO), SA_SIGINFO);
+    }
+
+    #[test]
+    fn nested_sigsuspend_resume_is_deliverable_and_selects_handler_step() {
+        use crate::signal::{SigAction, SA_RESTORER, SA_SIGINFO};
+
+        mm::publish_heap_budgets();
+        let proc_arc = crate::process::Process::try_new_pcb(
+            912,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("jsc-suspend", ""),
+            10,
+        )
+        .expect("jsc-suspend pcb");
+        let sigpwr = Signal::from_raw(30).unwrap();
+        let handler_va = 0x0000_0000_0040_2000u64;
+        let restorer_va = 0x0000_0000_0040_3000u64;
+
+        // Install a SIGPWR (30) handler without SA_NODEFER (matching WebKit/JSC
+        // WTF::ThreadingPOSIX suspend/resume used by Bun / Claude Code).
+        {
+            let p = proc_arc.lock();
+            let mut actions = p.sigactions.lock();
+            actions[(sigpwr.as_u8() - 1) as usize] = SigAction {
+                handler: handler_va,
+                flags: SA_SIGINFO | SA_RESTORER,
+                restorer: restorer_va,
+                mask: 0,
+            };
+        }
+
+        // Simulate outer SIGPWR handler active (depth = 1, SIGPWR blocked).
+        let outer_blocked = sigpwr.bit();
+        let temp_mask = !sigpwr.bit() & !crate::signal::uncatchable_mask();
+        {
+            let mut p = proc_arc.lock();
+            p.signal_handler_depth = 1;
+            p.blocked = outer_blocked;
+            p.pending_signals.set(sigpwr);
+            // While SIGPWR is blocked by the outer handler, it must stay deferred.
+            assert!(
+                !crate::signal::has_deliverable_signal_locked(&p),
+                "blocked SIGPWR stays pending inside outer handler"
+            );
+            assert!(
+                !crate::signal::should_abort_pending_block(&p),
+                "blocked SIGPWR must not abort wait"
+            );
+
+            // Outer handler enters rt_sigsuspend(temp_mask) unmasking SIGPWR:
+            // resume SIGPWR must immediately become deliverable even at depth 1.
+            p.blocked = temp_mask;
+            p.poll_restore_blocked = Some(outer_blocked);
+            assert!(
+                crate::signal::has_deliverable_signal_locked(&p),
+                "rt_sigsuspend unmasking SIGPWR must make nested handler deliverable"
+            );
+            assert!(
+                crate::signal::should_abort_pending_block(&p),
+                "rt_sigsuspend unmasking SIGPWR must wake blocked wait"
+            );
+        }
+
+        // Syscall-return Phase 1 must emit a nested Handler step preserving
+        // outer_blocked as uc_sigmask (so inner rt_sigreturn restores outer's mask)
+        // and temp_mask as old_blocked (so inner handler blocks SIGPWR again).
+        let step = {
+            let p = proc_arc.lock();
+            maybe_deliver_pending_signal(912, &proc_arc, p)
+        };
+        match step {
+            SignalTailStep::Handler {
+                sig,
+                handler,
+                restorer,
+                old_blocked,
+                uc_sigmask,
+                ..
+            } => {
+                assert_eq!(sig, sigpwr);
+                assert_eq!(handler, handler_va);
+                assert_eq!(restorer, restorer_va);
+                assert_eq!(old_blocked, temp_mask);
+                assert_eq!(uc_sigmask, outer_blocked);
+            }
+            _ => panic!("expected nested SignalTailStep::Handler for SIGPWR resume"),
+        }
+    }
+
+    #[test]
+    fn nested_signal_wakes_sleep_deadline_only_when_unblocked() {
+        let mut proc =
+            crate::process::Process::new(913, 1, alloc::string::String::from("nested-sleep"), 10);
+        let sigusr1 = Signal::SIGUSR1;
+        proc.signal_handler_depth = 1;
+        proc.sleep_until_tick
+            .store(1000, core::sync::atomic::Ordering::Release);
+        proc.pending_signals.set(sigusr1);
+
+        // Blocked signal inside handler keeps sleep active.
+        proc.blocked = sigusr1.bit();
+        assert_eq!(proc.active_sleep_deadline(100), Some(1000));
+
+        // Unblocked signal inside handler interrupts sleep immediately.
+        proc.blocked = 0;
+        assert_eq!(proc.active_sleep_deadline(100), None);
     }
 }

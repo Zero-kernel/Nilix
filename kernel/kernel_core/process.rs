@@ -7993,19 +7993,22 @@ pub struct Process {
     /// the kernel stack persists across a block, so a binding captured at this (or a
     /// prior) entry still points at the live frame. Handler SCRATCH: born-clean, NOT
     /// inherited on fork / CLONE_VM, cleared on exec (exactly like `saved_blocked` /
-    /// `in_signal_handler`).
+    /// `signal_handler_depth`).
     pub saved_frame_ptr: u64,
     /// Owner PID of `saved_frame_ptr` (always this task). Re-validated against
     /// `current_pid()` by the owner-checked mutable accessor after republish, so a
     /// stale/corrupt binding can never redirect another task's frame.
     pub saved_frame_owner: u64,
-    /// Nesting guard: true while a handler frame is live (between delivery and
-    /// `rt_sigreturn`). Caps slice-1a nested delivery at one (a second deliverable
-    /// signal stays pending until `rt_sigreturn` clears this). Cleared on exec.
-    /// (The lock-free "any handler installed" fast-path hint is a MONOTONIC GLOBAL,
-    /// `signal::any_handler_installed()`, not a per-task field — an AtomicBool inside
-    /// this Mutex-guarded struct could not be read lock-free anyway.)
-    pub in_signal_handler: bool,
+    /// Handler-frame nesting depth: counts live signal handler frames delivered
+    /// to this task (incremented on handler frame commit, decremented on
+    /// `rt_sigreturn`, cleared on `exec` / `fork` / `clone`).
+    ///
+    /// Nested signal delivery is gated exclusively by `proc.blocked` (matching
+    /// Linux `kernel/signal.c` + `arch/x86/kernel/signal.c`), never by this
+    /// counter; `signal_handler_depth` validates that `rt_sigreturn` matches a
+    /// delivered frame (SROP defense) and keeps active handler execution out of
+    /// `FastLeafSlot`.
+    pub signal_handler_depth: u32,
 
     /// poll/select (ppoll/pselect6 TIF_RESTORE_SIGMASK analog): when a
     /// ppoll/pselect6 with a temporary signal mask is interrupted by a signal that
@@ -9318,7 +9321,7 @@ impl Process {
                 saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
-                in_signal_handler: _,
+                signal_handler_depth: _,
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
@@ -9511,7 +9514,7 @@ impl Process {
         // M0 #5 (1b-2): no live syscall-frame binding at birth.
         addr_of_mut!((*dst).saved_frame_ptr).write(0);
         addr_of_mut!((*dst).saved_frame_owner).write(0);
-        addr_of_mut!((*dst).in_signal_handler).write(false);
+        addr_of_mut!((*dst).signal_handler_depth).write(0);
         // poll/select: no pending ppoll/pselect6 sigmask restore at birth.
         addr_of_mut!((*dst).poll_restore_blocked).write(None);
         // Alternate signal stack disabled and RT queue empty at birth.
@@ -10376,8 +10379,7 @@ impl Process {
         if self.pending_kill.load(Ordering::Acquire)
             || self.ptrace_request_stop_sig != 0
             || self.exec_handoff.is_some()
-            || (!self.in_signal_handler
-                && ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0)
+            || ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0
         {
             return None;
         }
@@ -11293,25 +11295,20 @@ impl Process {
     }
 
     /// G7 (review D3, Linux `recalc_sigpending` with
-    /// `retarget_shared_pending`): run after this task's mask or handler state
-    /// changed. Claimed group signals it now blocks go back to the group, and
-    /// it stays chosen only for group signals it can take now: unblocked ones,
-    /// and none while it runs a handler (frames do not nest here, so a caught
-    /// signal waits until the handler returns). With `mark` (a mask the task
-    /// itself installs: `rt_sigprocmask`, `ppoll`, `pselect6`) it also becomes
-    /// chosen for every group signal it can take, as Linux `set_current_blocked`
-    /// does, so a wait that opens the mask for an already queued signal returns
-    /// at once. Returns whether another member must be chosen for signals this
-    /// task gave up or handed back: call `retarget_shared_signals` after the
-    /// lock is released.
+    /// `retarget_shared_pending`): run after this task's mask changes. Claimed
+    /// group signals it now blocks go back to the group, and it stays chosen
+    /// only for group signals it currently leaves unblocked (matching Linux,
+    /// where nested delivery is gated solely by `self.blocked`). With `mark`
+    /// (a mask the task itself installs: `rt_sigprocmask`, `rt_sigsuspend`,
+    /// `ppoll`, `pselect6`) it also becomes chosen for every unblocked group
+    /// signal, as Linux `set_current_blocked` does, so a wait that opens the
+    /// mask for an already queued signal returns at once. Returns whether
+    /// another member must be chosen for signals this task gave up or handed
+    /// back: call `retarget_shared_signals` after the lock is released.
     pub(crate) fn recalc_shared_signals(&mut self, mark: bool) -> bool {
         let returned = self.return_claimed_signals(self.blocked);
         let shared = self.thread_group.shared_pending();
-        let takeable = if self.in_signal_handler {
-            0
-        } else {
-            shared & !self.blocked
-        };
+        let takeable = shared & !self.blocked;
         let given_up = self.shared_chosen & shared & !takeable;
         self.shared_chosen = if mark {
             takeable
@@ -12903,7 +12900,7 @@ fn try_pop_recycled_pcb_for_fork(
                 saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
-                in_signal_handler: _,
+                signal_handler_depth: _,
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
@@ -13094,7 +13091,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.saved_blocked = 0;
         proc.saved_frame_ptr = 0;
         proc.saved_frame_owner = 0;
-        proc.in_signal_handler = false;
+        proc.signal_handler_depth = 0;
         proc.poll_restore_blocked = None;
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         // rt_sigqueue already reset on park
@@ -18276,7 +18273,7 @@ pub fn syscall_entry_prepare(
         proc.ptrace_syscall_orig_valid = true;
     } else if want_snapshot
         || matches!(syscall_num, 15 | 59 | 322 | 517)
-        || proc.in_signal_handler
+        || proc.signal_handler_depth > 0
         || proc.exec_handoff.is_some()
         || proc.tracer_pid.is_some()
         || proc.has_seccomp_or_pledge.load(Ordering::Relaxed)
@@ -18354,12 +18351,12 @@ pub fn syscall_entry_prepare(
     //    `maybe_deliver_signal` snapshots the live binding if it did not switch.
     // 3. `all_sigactions_dfl` and `sigactions_non_dfl_mask` stay exact in the
     //    slot for fast paths that depend on default dispositions (e.g. kill-self),
-    //    and `!proc.in_signal_handler` keeps active handler execution uncached.
+    //    and `proc.signal_handler_depth == 0` keeps active handler execution uncached.
     let can_cache = entry_clean
         && no_pending_signals
         && Arc::strong_count(&proc.files) == 1
         && !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
-        && !proc.in_signal_handler;
+        && proc.signal_handler_depth == 0;
 
     let cache_base = if can_cache {
         match (creds, creds_extra, ns_tgid_opt, ns_tid_opt) {
@@ -22631,8 +22628,9 @@ mod thread_group_tests {
         assert_eq!(group.shared_pending(), usr1.bit());
 
         // A member that installs a mask letting a queued group signal through
-        // becomes chosen for it (Linux set_current_blocked), and gives it up
-        // while it runs a handler. Without `mark` nothing new is chosen.
+        // becomes chosen for it (Linux set_current_blocked), even while inside
+        // another signal handler, and gives it up only when blocking the signal.
+        // Without `mark` nothing new is chosen.
         {
             let mut l = leader.lock();
             assert!(!l.recalc_shared_signals(false));
@@ -22640,10 +22638,17 @@ mod thread_group_tests {
             assert!(!l.recalc_shared_signals(true));
             assert_eq!(l.shared_chosen, usr1.bit());
             assert_eq!(l.wait_pending_bits(), usr1.bit());
-            l.in_signal_handler = true;
+            // Inside a handler with usr1 still unblocked: remains eligible for
+            // nested delivery (matching Linux).
+            l.signal_handler_depth = 1;
+            assert!(!l.recalc_shared_signals(false));
+            assert_eq!(l.shared_chosen, usr1.bit());
+            // Blocking usr1 hands it back to the group.
+            l.blocked |= usr1.bit();
             assert!(l.recalc_shared_signals(false));
             assert_eq!(l.shared_chosen, 0);
-            l.in_signal_handler = false;
+            l.blocked &= !usr1.bit();
+            l.signal_handler_depth = 0;
             assert!(!l.recalc_shared_signals(true));
         }
 
@@ -23190,16 +23195,22 @@ mod thread_group_tests {
             3
         );
 
-        // A named member inside a handler cannot take a caught signal until it
-        // returns: a member that can is preferred, and with none the named
-        // member still keeps it.
+        // Linux `wants_signal()`: nested delivery is gated by `blocked`, not by
+        // `signal_handler_depth`. A named member inside a handler with the
+        // signal unblocked still receives it directly; blocking it prefers a
+        // sibling that leaves it unblocked.
         leader.lock().blocked = 0;
-        live.lock().in_signal_handler = true;
+        live.lock().signal_handler_depth = 1;
+        assert_eq!(
+            select_process_directed_target_locked(&table, 3, &group, BIT),
+            3
+        );
+        live.lock().blocked = BIT;
         assert_eq!(
             select_process_directed_target_locked(&table, 3, &group, BIT),
             1
         );
-        leader.lock().in_signal_handler = true;
+        leader.lock().blocked = BIT;
         assert_eq!(
             select_process_directed_target_locked(&table, 3, &group, BIT),
             3
@@ -26254,9 +26265,9 @@ fn select_process_directed_target_locked(
         {
             continue;
         }
-        // A member inside a handler cannot take a caught signal until the
-        // handler returns (review D3): prefer one that can.
-        let unblocked = proc.blocked & bit == 0 && !proc.in_signal_handler;
+        // Linux `wants_signal()`: any live thread that leaves the signal
+        // unblocked can deliver it (even while inside another signal handler).
+        let unblocked = proc.blocked & bit == 0;
         drop(proc);
         if member == pid {
             if unblocked {
@@ -26323,9 +26334,7 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
 /// G7 (review D3, Linux `retarget_shared_pending`): choose another live
 /// member of `pid`'s group that does not block one of the group's pending
 /// signals, mark it as the chosen member and wake it if it waits. Called when
-/// the chosen task exits or blocks the signals it was chosen for. A member
-/// inside a handler is not chosen (it cannot take a caught signal until the
-/// handler returns, and takes it then by itself).
+/// the chosen task exits or blocks the signals it was chosen for.
 pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) -> bool {
     // A lone task has no one to hand to; skip the table scan.
     if group.exiting.load(Ordering::Acquire) || group.members() <= 1 {
@@ -26354,7 +26363,6 @@ pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) 
                     proc.state,
                     ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
                 )
-                || proc.in_signal_handler
                 || pending & !proc.blocked == 0
             {
                 continue;
