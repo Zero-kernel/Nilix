@@ -1323,6 +1323,10 @@ pub(super) fn sys_getrusage(
                 let maxrss = p.thread_group.exit_maxrss_kb() as i64;
                 let s = p.sys_ticks as u64;
                 let u = p.cpu_time.saturating_sub(s);
+                // Load `members()` (Acquire) BEFORE reading `exited_member_ticks()` so
+                // any worker that finished `cleanup_zombie_inner` (which adds its ticks
+                // before `leave_locked()` decrements `members` to 1) is guaranteed visible.
+                let single_member = p.thread_group.members() <= 1;
                 let (eu, es) = p.thread_group.exited_member_ticks();
                 (
                     p.tgid,
@@ -1331,7 +1335,7 @@ pub(super) fn sys_getrusage(
                     eu,
                     es,
                     maxrss,
-                    p.thread_group.members() <= 1,
+                    single_member,
                     Arc::clone(&p.thread_group),
                 )
             }
@@ -1344,6 +1348,7 @@ pub(super) fn sys_getrusage(
                     let maxrss = p.thread_group.exit_maxrss_kb() as i64;
                     let s = p.sys_ticks as u64;
                     let u = p.cpu_time.saturating_sub(s);
+                    let single_member = p.thread_group.members() <= 1;
                     let (eu, es) = p.thread_group.exited_member_ticks();
                     (
                         p.tgid,
@@ -1352,7 +1357,7 @@ pub(super) fn sys_getrusage(
                         eu,
                         es,
                         maxrss,
-                        p.thread_group.members() <= 1,
+                        single_member,
                         Arc::clone(&p.thread_group),
                     )
                 })

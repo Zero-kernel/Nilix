@@ -1789,8 +1789,6 @@ pub(super) fn exec_from_bytes(
             mm.mremap_lazy_uncharged_reserve_bytes = 0;
             mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
-            let post_exec_peak = mm.sample_hiwater_rss();
-            proc.thread_group.record_exit_maxrss_kb(post_exec_peak);
             mm.elf_segments = new_elf_segments;
             old_elf_demand_segments =
                 core::mem::replace(&mut mm.elf_demand_segments, new_elf_demand_segments);
@@ -1826,6 +1824,8 @@ pub(super) fn exec_from_bytes(
             mm.next_mmap_addr = new_mmap_base;
             mm.brk_start = load_result.brk_start;
             mm.brk = load_result.brk_start;
+            let post_exec_peak = mm.sample_hiwater_rss();
+            proc.thread_group.record_exit_maxrss_kb(post_exec_peak);
         }
 
         // 重置 TLS 状态（新程序需要重新设置）

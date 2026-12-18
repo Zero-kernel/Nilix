@@ -1608,7 +1608,7 @@ fn write_slow_buffered(
             return Err(SyscallError::EBADF);
         }
         if crate::tty::has_tostop() {
-            crate::pty::check_console_job_control(false)?;
+            crate::pty::check_console_write_job_control()?;
         }
         #[cfg(feature = "kcov")]
         {
@@ -2771,7 +2771,7 @@ pub(super) fn sys_writev_console(
     iovs: &[Iovec],
 ) -> SyscallResult {
     if !console.readable && crate::tty::has_tostop() {
-        crate::pty::check_console_job_control(false)?;
+        crate::pty::check_console_write_job_control()?;
     }
     let mut session = console_write_session();
     let mut total_written: usize = 0;
@@ -5653,7 +5653,7 @@ pub(super) fn sys_sendfile(
     let mut since_yield: usize = 0;
     while remaining > 0 {
         if out_is_console && crate::tty::has_tostop() {
-            if let Err(e) = crate::pty::check_console_job_control(false) {
+            if let Err(e) = crate::pty::check_console_write_job_control() {
                 if total > 0 {
                     break;
                 }
@@ -6070,7 +6070,7 @@ fn sys_splice_resolved(
         // Check console TOSTOP job control strictly outside any pipe read transaction
         // so SIGTTOU stop waits never hold `in_pipe.read_inflight`.
         if out_is_console && crate::tty::has_tostop() {
-            if let Err(e) = crate::pty::check_console_job_control(false) {
+            if let Err(e) = crate::pty::check_console_write_job_control() {
                 if total > 0 {
                     break;
                 }
@@ -6147,7 +6147,7 @@ fn sys_splice_resolved(
                 },
             );
             if needs_console_job_control {
-                if let Err(e) = crate::pty::check_console_job_control(false) {
+                if let Err(e) = crate::pty::check_console_write_job_control() {
                     if total > 0 {
                         break;
                     }

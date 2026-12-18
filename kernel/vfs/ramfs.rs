@@ -4219,7 +4219,7 @@ impl Inode for RamFsInode {
                 (1, 7) => Err(FsError::NoSpace),
                 (5, 0) | (5, 1) => {
                     if kernel_core::tty::has_tostop() {
-                        kernel_core::pty::check_console_job_control(false)
+                        kernel_core::pty::check_console_write_job_control()
                             .map_err(crate::devpts::syscall_to_fs_error)?;
                     }
                     let mut session = drivers::vga_buffer::ConsoleWrite::begin(
@@ -4311,7 +4311,7 @@ impl Inode for RamFsInode {
                 (1, 7) => Err(FsError::NoSpace),
                 (5, 0) | (5, 1) => {
                     if kernel_core::tty::has_tostop() {
-                        kernel_core::pty::check_console_job_control(false)
+                        kernel_core::pty::check_console_write_job_control()
                             .map_err(crate::devpts::syscall_to_fs_error)?;
                     }
                     let mut session = drivers::vga_buffer::ConsoleWrite::begin(

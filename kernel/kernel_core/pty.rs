@@ -1184,8 +1184,21 @@ impl PtyPair {
     /// Enforce POSIX background-process-group job control (`SIGTTIN` on read,
     /// `SIGTTOU` on write with `TOSTOP` or mutating ioctl) for this PTY slave.
     /// MUST be called with NO `PtyPair::inner` lock held.
+    /// Enforce POSIX background job control (`SIGTTIN`/`SIGTTOU`) for reads or
+    /// mutating ioctls on this PTY slave.
     pub fn check_slave_job_control(&self, is_read: bool) -> Result<(), SyscallError> {
         check_tty_job_control(is_read, self.generation, || self.fg_pgid())
+    }
+
+    /// Enforce POSIX background write job control (`SIGTTOU` when `TOSTOP` is set),
+    /// rechecking `TOSTOP` on every retry after `SIGCONT` resume.
+    pub fn check_slave_write_job_control(&self) -> Result<(), SyscallError> {
+        check_tty_job_control_with_guard(
+            false,
+            self.generation,
+            || self.fg_pgid(),
+            || self.has_tostop(),
+        )
     }
 
     /// Controlling-terminal `TIOCSCTTY` attach on a PTY slave.
@@ -1312,10 +1325,13 @@ impl PtyPair {
             let seq = self.master_rx_seq.load(Ordering::SeqCst);
             let outcome = {
                 let mut st = self.inner.lock();
-                if !st.discipline.output_stopped && !st.discipline.master_rx.is_empty() {
+                let slave_closed = st.slave_ever_opened && st.slave_open_count == 0;
+                if (!st.discipline.output_stopped || slave_closed)
+                    && !st.discipline.master_rx.is_empty()
+                {
                     let n = st.discipline.master_rx.pop_into(buf, buf.len());
                     Ok(Some(n))
-                } else if st.slave_ever_opened && st.slave_open_count == 0 {
+                } else if slave_closed {
                     // Linux: reading PTY master after all slave FDs closed returns EIO.
                     Err(SyscallError::EIO)
                 } else {
@@ -1384,10 +1400,10 @@ impl PtyPair {
                 let vmin = st.discipline.termios.c_cc[VMIN] as usize;
                 let vtime = st.discipline.termios.c_cc[VTIME] as u64;
                 let master_closed = st.master_open_count == 0 || st.hungup;
-                let stopped = st.discipline.master_output_stopped;
+                let stopped = st.discipline.master_output_stopped && !master_closed;
 
                 if stopped {
-                    if master_closed || (!is_canon && !nonblock && vmin == 0 && vtime == 0) {
+                    if !is_canon && !nonblock && vmin == 0 && vtime == 0 {
                         Ok(Some((0, false)))
                     } else if is_canon {
                         Ok(None)
@@ -1608,7 +1624,7 @@ impl PtyPair {
     fn write_slave(&self, data: &[u8], nonblock: bool) -> Result<usize, SyscallError> {
         loop {
             if self.has_tostop() {
-                self.check_slave_job_control(false)?;
+                self.check_slave_write_job_control()?;
             }
             let wait_epoch = self.slave_tx_wait.wake_epoch();
             let seq = self.slave_tx_seq.load(Ordering::SeqCst);
@@ -1713,6 +1729,9 @@ impl Drop for PtyEndpoint {
             if self.is_master {
                 st.master_open_count = st.master_open_count.saturating_sub(1);
                 if st.master_open_count == 0 {
+                    // Unpause master->slave output so slave readers drain any
+                    // queued bytes before observing EOF on master hangup.
+                    st.discipline.master_output_stopped = false;
                     if let Some(sid) = st.session_sid.take() {
                         detached_sid = Some(sid);
                         hup_pgid = st.fg_pgid;
@@ -1726,6 +1745,11 @@ impl Drop for PtyEndpoint {
                 }
             } else {
                 st.slave_open_count = st.slave_open_count.saturating_sub(1);
+                if st.slave_open_count == 0 {
+                    // Unpause slave->master output so master readers drain any
+                    // queued bytes before observing EIO on final slave close.
+                    st.discipline.output_stopped = false;
+                }
             }
             let both_closed = st.master_open_count == 0 && st.slave_open_count == 0;
             // Defense-in-depth: never allow a reclaimed PTY to leave a session counter behind.
@@ -2199,12 +2223,31 @@ pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
 pub fn check_tty_job_control<F>(
     is_read: bool,
     tty_ctty_id: u64,
-    mut fetch_owner: F,
+    fetch_owner: F,
 ) -> Result<(), SyscallError>
 where
     F: FnMut() -> (Option<ProcessId>, ProcessId),
 {
+    check_tty_job_control_with_guard(is_read, tty_ctty_id, fetch_owner, || true)
+}
+
+/// Core POSIX job-control enforcement loop that rechecks `still_enforced()` on
+/// every retry (so background writes resumed via `SIGCONT` after `TOSTOP` was
+/// cleared proceed immediately instead of re-stopping).
+pub fn check_tty_job_control_with_guard<F, G>(
+    is_read: bool,
+    tty_ctty_id: u64,
+    mut fetch_owner: F,
+    mut still_enforced: G,
+) -> Result<(), SyscallError>
+where
+    F: FnMut() -> (Option<ProcessId>, ProcessId),
+    G: FnMut() -> bool,
+{
     loop {
+        if !still_enforced() {
+            return Ok(());
+        }
         let Some(pid) = crate::process::current_pid() else {
             return Ok(());
         };
@@ -2286,12 +2329,25 @@ where
     }
 }
 
-/// Convenience wrapper enforcing POSIX job control on the console controlling terminal.
+/// Convenience wrapper enforcing POSIX job control on the console controlling terminal
+/// (reads and mutating ioctls).
 pub fn check_console_job_control(is_read: bool) -> Result<(), SyscallError> {
     check_tty_job_control(
         is_read,
         crate::process::ThreadGroup::CTTY_CONSOLE,
         crate::process::console_tty_owner,
+    )
+}
+
+/// Convenience wrapper enforcing POSIX background write job control (`SIGTTOU`
+/// gated by `TOSTOP`) on the console controlling terminal, rechecking `TOSTOP`
+/// on every retry after `SIGCONT` resume.
+pub fn check_console_write_job_control() -> Result<(), SyscallError> {
+    check_tty_job_control_with_guard(
+        false,
+        crate::process::ThreadGroup::CTTY_CONSOLE,
+        crate::process::console_tty_owner,
+        crate::tty::has_tostop,
     )
 }
 

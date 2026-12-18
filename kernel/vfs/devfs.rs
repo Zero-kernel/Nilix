@@ -804,7 +804,7 @@ impl Inode for ConsoleDevInode {
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if kernel_core::tty::has_tostop() {
-            kernel_core::pty::check_console_job_control(false)
+            kernel_core::pty::check_console_write_job_control()
                 .map_err(crate::devpts::syscall_to_fs_error)?;
         }
         // Write to the console. R190-13: user console data is TTY output and
@@ -930,7 +930,7 @@ impl Inode for TtyDevInode {
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if kernel_core::tty::has_tostop() {
-            kernel_core::pty::check_console_job_control(false)
+            kernel_core::pty::check_console_write_job_control()
                 .map_err(crate::devpts::syscall_to_fs_error)?;
         }
         let mut session =
