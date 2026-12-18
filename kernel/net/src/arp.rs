@@ -82,13 +82,19 @@ pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 256;
 /// Linux `net.ipv4.neigh.default.gc_thresh3 = 1024`).
 pub const SCALED_CACHE_MAX_ENTRIES: usize = 1024;
 
-/// Effective runtime ARP cache entry ceiling (`256` at 1x, scaling linearly up
-/// to `1024` on >= 512 MiB guests).
+/// Effective runtime ARP cache entry ceiling (`256` at 1x, `512` at 2x..3x,
+/// `1024` at 4x+). Always a power of two so `AdmittedVec` doubling never
+/// overshoots the paired per-namespace `NetnsConfig` byte budget.
 #[inline]
 pub fn runtime_cache_max_entries() -> usize {
-    DEFAULT_CACHE_MAX_ENTRIES
-        .saturating_mul(mm::heap_admission::admission_scale())
-        .min(SCALED_CACHE_MAX_ENTRIES)
+    let scale = mm::heap_admission::admission_scale();
+    if scale >= 4 {
+        SCALED_CACHE_MAX_ENTRIES
+    } else if scale >= 2 {
+        DEFAULT_CACHE_MAX_ENTRIES * 2
+    } else {
+        DEFAULT_CACHE_MAX_ENTRIES
+    }
 }
 
 /// Default ARP RX rate limit (packets per second)
