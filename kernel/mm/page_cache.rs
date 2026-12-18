@@ -160,8 +160,11 @@ pub struct PageCacheEntry {
     /// Page index within the inode
     pub index: PageIndex,
 
-    /// Whether the page has been modified since last writeback
-    dirty: AtomicBool,
+    /// Packed dirty flag (bit 0) and monotonic dirty generation (bits 1..64).
+    /// Each `mark_dirty` / `set_dirty` advances the generation while setting bit 0,
+    /// enabling writeback paths to clear only the exact dirty snapshot they flushed
+    /// without wiping concurrent post-snapshot `MAP_SHARED` writes.
+    dirty_state: AtomicU64,
 
     /// Linux `PG_readahead` marker: hitting this page on sequential read triggers
     /// the next asynchronous readahead window.
@@ -218,7 +221,7 @@ impl PageCacheEntry {
             pfn: AtomicU64::new(pfn),
             inode_id,
             index,
-            dirty: AtomicBool::new(false),
+            dirty_state: AtomicU64::new(0),
             readahead: AtomicBool::new(false),
             dirty_since_ms: AtomicU64::new(0),
             refcount: AtomicU32::new(0), // Start with 0 (no active pins)
@@ -245,7 +248,7 @@ impl PageCacheEntry {
             pfn: AtomicU64::new(pfn),
             inode_id,
             index,
-            dirty: AtomicBool::new(false),
+            dirty_state: AtomicU64::new(0),
             readahead: AtomicBool::new(false),
             dirty_since_ms: AtomicU64::new(0),
             refcount: AtomicU32::new(0),
@@ -287,19 +290,31 @@ impl PageCacheEntry {
     /// Check if the page is dirty
     #[inline]
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        (self.dirty_state.load(Ordering::Acquire) & 1) != 0
     }
 
-    /// Mark the page as dirty
+    /// Return the current dirty generation if this page is currently dirty.
+    #[inline]
+    pub fn dirty_generation(&self) -> Option<u64> {
+        let state = self.dirty_state.load(Ordering::Acquire);
+        ((state & 1) != 0).then_some(state >> 1)
+    }
+
+    /// Mark the page as dirty and advance its dirty generation.
     #[inline]
     pub fn set_dirty(&self) {
-        self.dirty.store(true, Ordering::Release);
+        let _ = self
+            .dirty_state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | 1)
+            });
     }
 
     /// Clear the dirty flag
     #[inline]
     pub fn clear_dirty(&self) {
-        self.dirty.store(false, Ordering::Release);
+        let _ = self.dirty_state.fetch_and(!1u64, Ordering::AcqRel);
         self.dirty_since_ms.store(0, Ordering::Release);
     }
 
@@ -2607,15 +2622,23 @@ impl GlobalPageCache {
 
     /// Mark a page as dirty with an explicit monotonic timestamp (ms).
     pub fn mark_dirty_at(&self, page: &PageCacheEntry, now_ms: u64) {
+        let prev = page
+            .dirty_state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | 1)
+            })
+            .unwrap_or(0);
+        let was_dirty = (prev & 1) != 0;
         if page.detached {
-            if !page.dirty.swap(true, Ordering::AcqRel) {
+            if !was_dirty {
                 page.dirty_since_ms.store(now_ms, Ordering::Release);
             }
             return;
         }
-        // Swap, rather than a load followed by a store, so two writers cannot
-        // both increment the global dirty count for the same page.
-        if !page.dirty.swap(true, Ordering::AcqRel) {
+        // Only increment global dirty count on a clean -> dirty transition while
+        // still advancing the dirty generation on every re-dirty.
+        if !was_dirty {
             page.dirty_since_ms.store(now_ms, Ordering::Release);
             let new_dirty = self
                 .nr_dirty
@@ -2634,16 +2657,37 @@ impl GlobalPageCache {
         }
     }
 
-    /// Clear dirty flag on a page
+    /// Clear dirty flag on a page unconditionally.
     pub fn clear_dirty(&self, page: &PageCacheEntry) {
-        if page.detached {
-            if page.dirty.swap(false, Ordering::AcqRel) {
-                page.dirty_since_ms.store(0, Ordering::Release);
-            }
-            return;
-        }
-        if page.dirty.swap(false, Ordering::AcqRel) {
+        let prev = page.dirty_state.fetch_and(!1u64, Ordering::AcqRel);
+        if (prev & 1) != 0 {
             page.dirty_since_ms.store(0, Ordering::Release);
+            if !page.detached {
+                self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
+                self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
+                self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
+                if let Some(mut lru) = self.lru.try_lock() {
+                    lru.clear_exhausted();
+                }
+            }
+        }
+    }
+
+    /// Clear dirty flag on `page` ONLY if its current dirty generation still
+    /// matches `expected_gen`. Preserves any newer dirty mark made after the
+    /// writeback snapshot was taken.
+    pub fn clear_dirty_if_gen(&self, page: &PageCacheEntry, expected_gen: u64) -> bool {
+        let expected = (expected_gen << 1) | 1;
+        let cleared = expected_gen << 1;
+        if page
+            .dirty_state
+            .compare_exchange(expected, cleared, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        page.dirty_since_ms.store(0, Ordering::Release);
+        if !page.detached {
             self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
             self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
             self.oom_invalidation_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (OOM admission/clean epoch)
@@ -2651,6 +2695,34 @@ impl GlobalPageCache {
                 lru.clear_exhausted();
             }
         }
+        true
+    }
+
+    /// Query the current dirty generation for `(inode_id, page_index)` if
+    /// resident (cached or detached) and dirty.
+    pub fn page_dirty_generation(&self, inode_id: InodeId, page_index: PageIndex) -> Option<u64> {
+        let page = self.find_get_page(inode_id, page_index)?;
+        let gen = page.dirty_generation();
+        page.put();
+        gen
+    }
+
+    /// Clear dirty state for `(inode_id, page_index)` strictly if its dirty
+    /// generation still equals `expected_gen`.
+    pub fn clear_page_dirty_if_gen(
+        &self,
+        inode_id: InodeId,
+        page_index: PageIndex,
+        expected_gen: u64,
+    ) -> bool {
+        let Some(page) = self.find_get_page(inode_id, page_index) else {
+            return false;
+        };
+        let _io = page.lock_io();
+        let cleared = self.clear_dirty_if_gen(&page, expected_gen);
+        drop(_io);
+        page.put();
+        cleared
     }
 
     /// Clear dirty state across all resident
@@ -2671,7 +2743,7 @@ impl GlobalPageCache {
         while let Some(page) = self.next_inode_page(inode_id, cursor, last) {
             let page_index = page.index;
             let _io = page.lock_io();
-            if page.dirty.swap(false, Ordering::AcqRel) {
+            if (page.dirty_state.fetch_and(!1u64, Ordering::AcqRel) & 1) != 0 {
                 page.dirty_since_ms.store(0, Ordering::Release);
                 if !page.detached {
                     self.nr_dirty.fetch_sub(1, Ordering::Relaxed);
@@ -6656,7 +6728,19 @@ mod tests {
                 .expect("find_or_create returns live detached");
         assert!(Arc::ptr_eq(&p1, &via_primary));
 
-        // Clearing dirty state across inode must not underflow nr_dirty on detached pages.
+        // Clearing dirty state across inode must not underflow nr_dirty on detached pages,
+        // and generation-checked clear must preserve post-snapshot re-dirties.
+        cache.mark_dirty(&p1);
+        let snap_gen = p1.dirty_generation().expect("dirty gen after mark");
+        cache.mark_dirty(&p1);
+        assert!(!cache.clear_page_dirty_if_gen(inode, 7, snap_gen));
+        assert!(
+            p1.is_dirty(),
+            "post-snapshot mark_dirty must survive stale clear"
+        );
+        let latest_gen = p1.dirty_generation().expect("latest dirty gen");
+        assert!(cache.clear_page_dirty_if_gen(inode, 7, latest_gen));
+        assert!(!p1.is_dirty());
         cache.mark_dirty(&p1);
         assert_eq!(cache.stats().nr_dirty, 0);
         assert_eq!(cache.clear_inode_dirty(inode), 1);

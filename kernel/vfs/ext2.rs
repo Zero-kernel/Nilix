@@ -5081,6 +5081,28 @@ struct Ext2DirtyPage {
     /// external dirty counter (because it is not currently marked dirty in
     /// `PAGE_CACHE`). Cleared automatically if promoted into `PAGE_CACHE` or on drop.
     counted_external: bool,
+    /// `PageCacheEntry` dirty generation captured right before flushing this
+    /// buffered snapshot to disk; writeback cleanup clears only this exact
+    /// generation so concurrent post-snapshot `MAP_SHARED` writes stay dirty.
+    flush_dirty_gen: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirtyPublishMode {
+    MarkDirty,
+    ClearIfGen(Option<u64>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishWriteOutcome {
+    /// All touched pages were resident in the main LRU cache.
+    Cached,
+    /// All touched pages were resident, including at least one detached frame:
+    /// bytes were updated in place, population must be skipped, and ext2 must
+    /// keep external dirty accounting.
+    DetachedHit,
+    /// At least one touched page missed or was not yet Uptodate.
+    Missed,
 }
 
 impl Drop for Ext2DirtyPage {
@@ -19987,20 +20009,29 @@ impl Ext2Inode {
     }
 
     fn publish_cached_write(&self, cursor: u64, data: &[u8], mark_dirty: bool) -> bool {
-        self.publish_cached_write_inner(cursor, data, mark_dirty, true)
+        let dirty_mode = if mark_dirty {
+            DirtyPublishMode::MarkDirty
+        } else {
+            DirtyPublishMode::ClearIfGen(None)
+        };
+        matches!(
+            self.publish_cached_write_inner(cursor, data, dirty_mode, true),
+            PublishWriteOutcome::Cached
+        )
     }
 
     fn publish_cached_write_inner(
         &self,
         cursor: u64,
         data: &[u8],
-        mark_dirty: bool,
+        dirty_mode: DirtyPublishMode,
         copy_bytes: bool,
-    ) -> bool {
+    ) -> PublishWriteOutcome {
         let inode_id = self.cache_id;
         let mut remaining = data.len();
         let mut cache_cursor = cursor;
         let mut all_resident_uptodate = !data.is_empty();
+        let mut saw_detached = false;
         #[cfg(not(any(test, feature = "host_harness")))]
         let mut data_pos = 0usize;
         while remaining > 0 {
@@ -20015,10 +20046,10 @@ impl Ext2Inode {
                 // committed bytes and leave a stale Uptodate cache page.
                 let _io_lock = page.lock_io();
                 if page.is_uptodate() {
-                    // Detached frames do not increment `PAGE_CACHE.nr_dirty` on
-                    // `mark_dirty()`, so keep external dirty accounting in ext2
-                    // for buffered writes while still updating the mapped bytes.
-                    hit_uptodate = !(mark_dirty && page.is_detached());
+                    hit_uptodate = true;
+                    if page.is_detached() {
+                        saw_detached = true;
+                    }
                     #[cfg(not(any(test, feature = "host_harness")))]
                     if copy_bytes {
                         let page_virt =
@@ -20033,17 +20064,22 @@ impl Ext2Inode {
                     }
                     #[cfg(any(test, feature = "host_harness"))]
                     let _ = copy_bytes;
-                    // writeback alignment): volatile buffered writes
-                    // mark resident cache pages dirty so LRU reclaim never evicts
-                    // unpersisted bytes; durable ordered-data JBD2/flush commits
-                    // clear the dirty bit so committed pages become immediately
-                    // eligible for clean reclaim under buddy low-watermark pressure.
-                    if mark_dirty {
-                        PAGE_CACHE.mark_dirty(&page);
-                    } else {
-                        PAGE_CACHE.clear_dirty(&page);
+                    // Volatile buffered writes mark resident cache pages dirty so
+                    // LRU reclaim never evicts unpersisted bytes; durable flush
+                    // commits clear ONLY the captured dirty generation so newer
+                    // post-snapshot `MAP_SHARED` dirty marks are preserved.
+                    match dirty_mode {
+                        DirtyPublishMode::MarkDirty => {
+                            PAGE_CACHE.mark_dirty(&page);
+                        }
+                        DirtyPublishMode::ClearIfGen(Some(gen)) => {
+                            let _ = PAGE_CACHE.clear_dirty_if_gen(&page, gen);
+                        }
+                        DirtyPublishMode::ClearIfGen(None) => {}
                     }
                 }
+                drop(_io_lock);
+                page.put();
             }
             if !hit_uptodate {
                 all_resident_uptodate = false;
@@ -20055,7 +20091,13 @@ impl Ext2Inode {
                 data_pos += chunk;
             }
         }
-        all_resident_uptodate
+        if !all_resident_uptodate {
+            PublishWriteOutcome::Missed
+        } else if saw_detached && dirty_mode == DirtyPublishMode::MarkDirty {
+            PublishWriteOutcome::DetachedHit
+        } else {
+            PublishWriteOutcome::Cached
+        }
     }
 
     /// Copy valid bytes `[0..valid_len)` of `src` for `page_index` under
@@ -20085,8 +20127,21 @@ impl Ext2Inode {
         full_page_slice: Option<&[u8]>,
         file_size: u64,
     ) -> bool {
-        if self.publish_cached_write(cursor, data, mark_dirty) {
-            return true;
+        let dirty_mode = if mark_dirty {
+            DirtyPublishMode::MarkDirty
+        } else {
+            DirtyPublishMode::ClearIfGen(None)
+        };
+        match self.publish_cached_write_inner(cursor, data, dirty_mode, true) {
+            PublishWriteOutcome::Cached => return true,
+            PublishWriteOutcome::DetachedHit => {
+                // The detached `MAP_SHARED` frame was already updated in place
+                // for `data`. Never fall through to full-page population (which
+                // would overwrite untouched mapped bytes with the disk buffer),
+                // and return `false` so ext2 retains external dirty accounting.
+                return false;
+            }
+            PublishWriteOutcome::Missed => {}
         }
         #[cfg(not(any(test, feature = "host_harness")))]
         if let Some(page_bytes) = full_page_slice {
@@ -20105,18 +20160,34 @@ impl Ext2Inode {
                 ) {
                     let _io_lock = page.lock_io();
                     let page_virt = (page.physical_address() + PHYSICAL_MEMORY_OFFSET) as *mut u8;
-                    // SAFETY: `page` owns a valid 4 KiB physical frame mapped in the direct map
-                    // and `page.lock_io()` serializes concurrent cache loaders/writers.
-                    let dst = unsafe { core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE) };
-                    Self::copy_eof_zeroed_page(page_bytes, file_size, page_index, dst);
-                    page.set_state(page_cache::PageState::Uptodate);
+                    if page.is_uptodate() {
+                        // A concurrent fault populated this page (possibly as a
+                        // detached `MAP_SHARED` frame) after our initial miss:
+                        // update only the requested bytes instead of clobbering
+                        // the whole frame with the disk-backed buffer.
+                        let offset_in_page = (cursor % PAGE_SIZE as u64) as usize;
+                        let chunk = data.len().min(PAGE_SIZE - offset_in_page);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                data.as_ptr(),
+                                page_virt.add(offset_in_page),
+                                chunk,
+                            );
+                        }
+                    } else {
+                        // SAFETY: `page` owns a valid 4 KiB physical frame mapped in the direct map
+                        // and `page.lock_io()` serializes concurrent cache loaders/writers.
+                        let dst = unsafe { core::slice::from_raw_parts_mut(page_virt, PAGE_SIZE) };
+                        Self::copy_eof_zeroed_page(page_bytes, file_size, page_index, dst);
+                        page.set_state(page_cache::PageState::Uptodate);
+                    }
+                    let counted_in_cache = !(mark_dirty && page.is_detached());
                     if mark_dirty {
                         PAGE_CACHE.mark_dirty(&page);
-                    } else {
-                        PAGE_CACHE.clear_dirty(&page);
                     }
+                    drop(_io_lock);
                     page.put();
-                    return true;
+                    return counted_in_cache;
                 }
             }
         }
@@ -21382,6 +21453,10 @@ impl Ext2Inode {
             (pages, logical_size, ts, ts_dirty)
         };
         let total_pages = pages.len();
+        for p in &mut pages {
+            p.flush_dirty_gen =
+                PAGE_CACHE.page_dirty_generation(self.cache_id, u64::from(p.block_index));
+        }
         let mut flushed_count = 0usize;
         let mut drain_count = 0usize;
         let mut flushed_tx = false;
@@ -21603,6 +21678,11 @@ impl Ext2Inode {
             // PAGE_CACHE frame before writeback and skip overwriting live
             // mapped cache bytes on completion so newer mapped writes survive.
             if preserve_mapped_cache {
+                // Capture the page's dirty generation strictly BEFORE copying
+                // its live bytes into `page.frame` so any post-snapshot `MAP_SHARED`
+                // store + `msync` advances the generation and survives cleanup.
+                page.flush_dirty_gen =
+                    PAGE_CACHE.page_dirty_generation(self.cache_id, u64::from(page.block_index));
                 self.overlay_resident_page_cache_locked(
                     page_offset,
                     &mut page.frame.as_mut_slice()[..page_len],
@@ -21619,6 +21699,7 @@ impl Ext2Inode {
                 Some(flush_ts),
                 preserve_mapped_cache,
                 data_only,
+                page.flush_dirty_gen,
             ) {
                 Ok((n, _)) => {
                     flushed_tx = true;
@@ -21772,27 +21853,17 @@ impl Ext2Inode {
         Ok(flushed_tx)
     }
 
-    /// Clear `PAGE_CACHE` dirty bits strictly for the sorted page indices that
-    /// were actually written back, preserving any concurrent dirty mapped pages
-    /// (including detached `MAP_SHARED` pages) not yet buffered for writeback.
+    /// Clear `PAGE_CACHE` dirty bits strictly for the pages and dirty
+    /// generations captured when writeback began, preserving any concurrent
+    /// dirty mapped pages (including detached `MAP_SHARED` pages) dirtied after
+    /// the flush snapshot.
     fn clear_flushed_page_cache_dirty(cache_id: u64, flushed_pages: &[Ext2DirtyPage]) {
-        let mut iter = flushed_pages.iter();
-        let Some(first) = iter.next() else {
-            return;
-        };
-        let mut run_start = u64::from(first.block_index);
-        let mut run_end = run_start;
-        for page in iter {
-            let idx = u64::from(page.block_index);
-            if idx <= run_end.saturating_add(1) {
-                run_end = run_end.max(idx);
-            } else {
-                PAGE_CACHE.clear_inode_dirty_range(cache_id, run_start, run_end);
-                run_start = idx;
-                run_end = idx;
+        for page in flushed_pages {
+            if let Some(gen) = page.flush_dirty_gen {
+                let _ =
+                    PAGE_CACHE.clear_page_dirty_if_gen(cache_id, u64::from(page.block_index), gen);
             }
         }
-        PAGE_CACHE.clear_inode_dirty_range(cache_id, run_start, run_end);
     }
 
     fn flush_dirty_holding_write_lock(&self, fs: &Ext2Fs) -> Result<bool, FsError> {
@@ -21956,6 +22027,7 @@ impl Ext2Inode {
             None,
             false,
             false,
+            None,
         ) {
             Ok((rest, final_off)) => Ok((written + rest, final_off)),
             Err(error) => finish_err(error),
@@ -22192,6 +22264,7 @@ impl Ext2Inode {
                                 block_index: block_idx,
                                 frame,
                                 counted_external: false,
+                                flush_dirty_gen: None,
                             },
                         );
                     }
@@ -22411,6 +22484,7 @@ impl Ext2Inode {
             None,
             false,
             false,
+            None,
         )
     }
 
@@ -22857,7 +22931,12 @@ impl Ext2Inode {
 
         for page in pages.iter().take(written) {
             let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
-            self.publish_cached_write_inner(p_off, page.frame.as_slice(), false, true);
+            let _ = self.publish_cached_write_inner(
+                p_off,
+                page.frame.as_slice(),
+                DirtyPublishMode::ClearIfGen(page.flush_dirty_gen),
+                true,
+            );
         }
         if deferred_nomem {
             return Ok(BatchFlushStep::CommittedThenFailed {
@@ -23283,7 +23362,12 @@ impl Ext2Inode {
         for page in pages.iter().take(alloc_count) {
             let p_off = u64::from(page.block_index) * PAGE_SIZE as u64;
             let p_len = cmp::min(PAGE_SIZE, (saved_logical_size - p_off) as usize);
-            self.publish_cached_write_inner(p_off, &page.frame.as_slice()[..p_len], false, true);
+            let _ = self.publish_cached_write_inner(
+                p_off,
+                &page.frame.as_slice()[..p_len],
+                DirtyPublishMode::ClearIfGen(page.flush_dirty_gen),
+                true,
+            );
         }
         if let Some(failure) = tx_failure {
             if failure.poison {
@@ -23311,6 +23395,7 @@ impl Ext2Inode {
         timestamp_override: Option<u32>,
         preserve_mapped_cache: bool,
         data_only: bool,
+        expected_dirty_gen: Option<u64>,
     ) -> Result<(usize, u64), FsError> {
         let block_size = fs.block_size as usize;
         let mut written = 0usize;
@@ -23411,10 +23496,10 @@ impl Ext2Inode {
                         fs.io_faulted.store(true, Ordering::Release);
                         return fail(error, written);
                     }
-                    self.publish_cached_write_inner(
+                    let _ = self.publish_cached_write_inner(
                         cursor,
                         &data[written..written + to_copy],
-                        false,
+                        DirtyPublishMode::ClearIfGen(expected_dirty_gen),
                         !preserve_mapped_cache,
                     );
                     written += to_copy;
@@ -23480,10 +23565,10 @@ impl Ext2Inode {
                 *raw_guard = next_raw;
                 let logical_size = self.size.load(Ordering::Acquire).max(published_size);
                 self.size.store(logical_size, Ordering::Release);
-                self.publish_cached_write_inner(
+                let _ = self.publish_cached_write_inner(
                     cursor,
                     &data[written..written + to_copy],
-                    false,
+                    DirtyPublishMode::ClearIfGen(expected_dirty_gen),
                     !preserve_mapped_cache,
                 );
                 written += to_copy;
@@ -23596,10 +23681,10 @@ impl Ext2Inode {
             *raw_guard = plan.new_inode;
             let logical_size = self.size.load(Ordering::Acquire).max(published_size);
             self.size.store(logical_size, Ordering::Release);
-            self.publish_cached_write_inner(
+            let _ = self.publish_cached_write_inner(
                 cursor,
                 &data[written..written + to_copy],
-                false,
+                DirtyPublishMode::ClearIfGen(expected_dirty_gen),
                 !preserve_mapped_cache,
             );
             written += to_copy;
@@ -24236,6 +24321,7 @@ impl Inode for Ext2Inode {
         page: &PageCacheEntry,
         sync_to_disk: bool,
     ) -> Result<(), FsError> {
+        let snap_gen = page.dirty_generation();
         let mut tmp = [0u8; PAGE_SIZE];
         #[cfg(not(any(test, feature = "host_harness")))]
         {
@@ -24252,14 +24338,18 @@ impl Inode for Ext2Inode {
         if valid_len > 0 {
             if sync_to_disk {
                 let _ = self.write_at(page_off, &tmp[..valid_len])?;
-                PAGE_CACHE.clear_dirty(page);
+                if let Some(gen) = snap_gen {
+                    let _ = PAGE_CACHE.clear_dirty_if_gen(page, gen);
+                }
                 mm::page_cache::record_pages_written(1);
             } else {
                 let _ = self.write_buffered_at(page_off, &tmp[..valid_len])?;
-                PAGE_CACHE.clear_dirty(page);
+                if let Some(gen) = snap_gen {
+                    let _ = PAGE_CACHE.clear_dirty_if_gen(page, gen);
+                }
             }
-        } else {
-            PAGE_CACHE.clear_dirty(page);
+        } else if let Some(gen) = snap_gen {
+            let _ = PAGE_CACHE.clear_dirty_if_gen(page, gen);
         }
         Ok(())
     }
