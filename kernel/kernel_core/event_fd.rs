@@ -1380,6 +1380,10 @@ pub fn encode_signalfd_siginfo(sig: Signal, info: SigInfo, dst: &mut [u8; SIGNAL
     // ssi_arch @ 96
     } else if info.is_sigfault_layout() {
         dst[72..80].copy_from_slice(&info.addr.to_ne_bytes()); // ssi_addr @ 72
+    } else if info.is_sigchld_layout() {
+        dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12
+        dst[16..20].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_uid @ 16
+        dst[40..44].copy_from_slice(&(info.value as i32).to_ne_bytes()); // ssi_status @ 40
     } else {
         dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12
         dst[16..20].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_uid @ 16

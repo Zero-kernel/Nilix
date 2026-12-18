@@ -251,14 +251,15 @@ pub fn current_cpu_need_resched() -> bool {
 }
 pub use process::{VMA_MADV_DONTDUMP, VMA_MADV_DONTFORK, VMA_MADV_WIPEONFORK};
 pub use scheduler_hook::{
-    cond_resched, cond_resched_switches, drain_and_force_reschedule, drain_and_yield_reschedule,
-    drain_requested_soft_progress, flush_wake_kicks_or_preempt, force_init_resched_locals,
-    force_reschedule, force_reschedule_from_irq, mark_process_deferred_work_ready,
-    on_scheduler_tick, process_deferred_work_ready, register_kernel_gs_assert,
-    register_resched_callback, register_soft_progress_callback, register_timer_callback,
-    request_resched_from_irq, request_soft_progress_from_irq, request_wake_preempt,
-    reschedule_if_needed, reschedule_if_needed_with_post_drain, yield_reschedule,
-    CallbackRegistrationError, PreemptDisableGuard, ReschedOrigin,
+    cond_resched, cond_resched_switches, current_tick_in_user_mode, drain_and_force_reschedule,
+    drain_and_yield_reschedule, drain_requested_soft_progress, flush_wake_kicks_or_preempt,
+    force_init_resched_locals, force_reschedule, force_reschedule_from_irq,
+    mark_process_deferred_work_ready, on_scheduler_tick, on_scheduler_tick_with_mode,
+    process_deferred_work_ready, register_kernel_gs_assert, register_resched_callback,
+    register_soft_progress_callback, register_timer_callback, request_resched_from_irq,
+    request_soft_progress_from_irq, request_wake_preempt, reschedule_if_needed,
+    reschedule_if_needed_with_post_drain, yield_reschedule, CallbackRegistrationError,
+    PreemptDisableGuard, ReschedOrigin,
 };
 pub use signal::{
     default_action, register_kick_callback, register_resume_callback, send_signal, signal_name,

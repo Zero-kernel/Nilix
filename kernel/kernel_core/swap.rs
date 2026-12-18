@@ -1481,6 +1481,9 @@ fn swap_out_user_range_inner(
         }
     }
     let _swap_out_guard = SwapOutGuard(Arc::clone(&pinned_mm));
+    // Capture the address space's resident high-water mark once for the range
+    // instead of scanning `mmap_regions` on every swapped-out page.
+    let _ = pinned_mm.lock().sample_hiwater_rss();
 
     let mut owned_stage_buf;
     let stage_buf: &mut mm::AdmittedVec<u8> = match shared_stage_buf {

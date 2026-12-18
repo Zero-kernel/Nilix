@@ -2439,7 +2439,7 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
     enum PostWait {
         ContinueWait,
         AbortToSyscallExit,
-        JobStop(u64),
+        JobStop(u64, u8),
     }
 
     let (post, fatal_post) = {
@@ -2485,7 +2485,7 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
                     crate::process::queue_seized_group_stop_locked(&mut proc, deliver_sig.as_u8());
                 }
                 (
-                    PostWait::JobStop(proc.generation),
+                    PostWait::JobStop(proc.generation, deliver_sig.as_u8()),
                     crate::process::FatalExitPost::None,
                 )
             }
@@ -2506,9 +2506,9 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
     match post {
         PostWait::ContinueWait => WaitPtraceAction::ContinueWait,
         PostWait::AbortToSyscallExit => WaitPtraceAction::AbortToSyscallExit,
-        PostWait::JobStop(gen) => {
+        PostWait::JobStop(gen, stop_sig) => {
             let _ = crate::process::propagate_group_job_control(pid, false);
-            crate::process::notify_parent_of_job_control_event(pid, true);
+            crate::process::notify_parent_of_job_control_event(pid, true, stop_sig);
             crate::process::wait_for_job_control_resume(pid, gen);
             WaitPtraceAction::ContinueWait
         }
@@ -3328,7 +3328,7 @@ fn finish_ring3_injected_signal(
     enum PostAction {
         None,
         Fatal(i32),
-        JobStop,
+        JobStop(u8),
         Handler,
     }
 
@@ -3388,7 +3388,7 @@ fn finish_ring3_injected_signal(
                                 deliver_sig.as_u8(),
                             );
                         }
-                        PostAction::JobStop
+                        PostAction::JobStop(deliver_sig.as_u8())
                     }
                     crate::signal::Disposition::Ignored
                     | crate::signal::Disposition::Default(
@@ -3421,7 +3421,7 @@ fn finish_ring3_injected_signal(
 
     match action {
         PostAction::Fatal(code) => return PtraceTrapOutcome::Fatal(pid, code),
-        PostAction::JobStop => {
+        PostAction::JobStop(stop_sig) => {
             #[cfg(target_os = "none")]
             if enable_irqs_while_parked {
                 x86_64::instructions::interrupts::enable();
@@ -3429,7 +3429,7 @@ fn finish_ring3_injected_signal(
             // Propagate the job-control stop to sibling threads and wake any
             // parent waiting in `waitpid(WUNTRACED)` (matching `apply_default_at_safepoint`).
             let _ = crate::process::propagate_group_job_control(pid, false);
-            crate::process::notify_parent_of_job_control_event(pid, true);
+            crate::process::notify_parent_of_job_control_event(pid, true, stop_sig);
             crate::process::wait_for_job_control_resume(pid, generation);
             #[cfg(target_os = "none")]
             if enable_irqs_while_parked {

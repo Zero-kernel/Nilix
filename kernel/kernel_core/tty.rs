@@ -61,6 +61,8 @@ pub const VKILL: usize = 3;
 pub const VEOF: usize = 4;
 pub const VTIME: usize = 5;
 pub const VMIN: usize = 6;
+pub const VSTART: usize = 8;
+pub const VSTOP: usize = 9;
 pub const VSUSP: usize = 10;
 
 // Pending signal latch bits in `PENDING_TTY_SIGNALS`.
@@ -99,6 +101,8 @@ impl ConsoleTermios {
         cc[VEOF] = 0x04; // ^D
         cc[VTIME] = 0;
         cc[VMIN] = 1;
+        cc[VSTART] = 0x11; // ^Q
+        cc[VSTOP] = 0x13; // ^S
         cc[VSUSP] = 0x1A; // ^Z
         Self {
             c_iflag: ICRNL,
@@ -202,6 +206,24 @@ pub fn fg_pgid() -> ProcessId {
     CONSOLE_FG_PGID.load(Ordering::Acquire)
 }
 
+/// Query whether `TOSTOP` is enabled in the console termios `c_lflag`.
+#[inline]
+pub fn has_tostop() -> bool {
+    (CONSOLE_TERMIOS.lock().c_lflag & crate::pty::TOSTOP) != 0
+}
+
+/// Flush console input and/or output queues (`TCFLSH`).
+pub fn flush_console_queues(selector: u64) -> Result<(), crate::syscall::SyscallError> {
+    match selector {
+        crate::pty::TCIFLUSH | crate::pty::TCIOFLUSH => {
+            flush_console_input();
+            Ok(())
+        }
+        crate::pty::TCOFLUSH => Ok(()),
+        _ => Err(crate::syscall::SyscallError::EINVAL),
+    }
+}
+
 /// Serialize the current console `struct termios` for `TCGETS` (36 bytes).
 pub fn get_termios_bytes() -> [u8; TERMIOS_SIZE] {
     CONSOLE_TERMIOS.lock().to_bytes()
@@ -280,26 +302,65 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
     if pgid == 0 {
         return;
     }
-    let mut targets = [0usize; 64];
-    let mut count = 0usize;
-    {
-        let table = PROCESS_TABLE.read();
-        for (slot_pid, slot) in table.iter().enumerate() {
-            let Some(arc) = slot else { continue };
-            let p = arc.lock();
-            if p.tgid == slot_pid
-                && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
-                && p.thread_group.pgid() == pgid
-            {
-                if count < targets.len() {
-                    targets[count] = slot_pid;
-                    count += 1;
+    let cur_pid = crate::process::current_pid();
+    let mut self_tgid: Option<ProcessId> = None;
+    let mut next_slot = 0usize;
+    // Scan PROCESS_TABLE in bounded allocation-free batches and deliver outside
+    // the table lock so jobs with >64 processes still signal every peer before
+    // stopping the calling thread group last.
+    loop {
+        let mut targets = [0usize; 64];
+        let mut count = 0usize;
+        let done;
+        {
+            let table = PROCESS_TABLE.read();
+            let caller_tgid = cur_pid.and_then(|cp| {
+                table
+                    .get(cp)
+                    .and_then(|slot| slot.as_ref())
+                    .map(|arc| arc.lock().tgid)
+            });
+            let table_len = table.len();
+            while next_slot < table_len {
+                let slot_pid = next_slot;
+                next_slot += 1;
+                let Some(arc) = &table[slot_pid] else {
+                    continue;
+                };
+                let p = arc.lock();
+                // Include surviving thread groups even if the group leader itself
+                // called `SYS_exit` and is now a `Zombie` (`thread_group.live() > 0`):
+                // process-directed signal delivery selects a live worker thread.
+                if p.tgid == slot_pid
+                    && p.state != ProcessState::Terminated
+                    && p.thread_group.live() > 0
+                    && p.thread_group.pgid() == pgid
+                {
+                    if caller_tgid == Some(slot_pid) {
+                        self_tgid = Some(slot_pid);
+                    } else {
+                        targets[count] = slot_pid;
+                        count += 1;
+                        if count == targets.len() {
+                            break;
+                        }
+                    }
                 }
             }
+            done = next_slot >= table_len;
+        }
+        // Deliver to sibling processes in the job BEFORE the calling thread group
+        // so a synchronous self-stop (e.g. default SIGTTIN/SIGTTOU) does not leave
+        // other pipeline members running until SIGCONT resumes the caller.
+        for &tgid in &targets[..count] {
+            let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
+        }
+        if done {
+            break;
         }
     }
-    for &tgid in &targets[..count] {
-        let _ = crate::signal::send_signal_kernel(tgid, signal);
+    if let Some(tgid) = self_tgid {
+        let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
     }
 }
 

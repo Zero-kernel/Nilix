@@ -1154,6 +1154,7 @@ pub fn register_syscall_callbacks() {
     kernel_core::syscall::register_vfs_device_ioctl_callback(
         crate::loopdev::handle_vfs_device_ioctl,
     );
+    kernel_core::pty::register_pty_peer_open_callback(crate::devpts::open_slave_peer);
     kernel_core::syscall::register_vfs_posix_lock_callbacks(
         kernel_core::syscall::VfsPosixLockCallbacks {
             fcntl_lock: vfs_fcntl_lock_callback,

@@ -846,7 +846,16 @@ fn current_tgid() -> Result<ProcessId, SyscallError> {
 #[inline]
 pub(super) fn itimerval_from_ns(interval_ns: u64, value_ns: u64) -> ITimerVal {
     let iv = timeval_from_ns(interval_ns);
-    let val = timeval_from_ns(value_ns);
+    // Round sub-microsecond non-zero remaining time up to 1 us so an armed timer
+    // never reports `{0, 0}` as if disarmed (Linux `ns_to_timeval` itimer rule).
+    let val = if value_ns > 0 && value_ns < 1_000 {
+        TimeVal {
+            tv_sec: 0,
+            tv_usec: 1,
+        }
+    } else {
+        timeval_from_ns(value_ns)
+    };
     ITimerVal {
         it_interval_sec: iv.tv_sec,
         it_interval_usec: iv.tv_usec,
@@ -901,14 +910,13 @@ pub(super) fn sys_alarm_with_tgid(
 
 /// sys_getitimer - query an interval timer (syscall 36, N2.6b).
 pub(super) fn sys_getitimer(which: i32, curr_value: *mut ITimerVal) -> SyscallResult {
+    if !matches!(which, ITIMER_REAL | ITIMER_VIRTUAL | ITIMER_PROF) {
+        return Err(SyscallError::EINVAL);
+    }
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let tgid = if which == ITIMER_REAL {
-        current_tgid()?
-    } else {
-        0
-    };
+    let tgid = current_tgid()?;
     sys_getitimer_with_tgid(tgid, which, curr_value)
 }
 
@@ -918,12 +926,16 @@ pub(super) fn sys_getitimer_with_tgid(
     which: i32,
     curr_value: *mut ITimerVal,
 ) -> SyscallResult {
+    if !matches!(which, ITIMER_REAL | ITIMER_VIRTUAL | ITIMER_PROF) {
+        return Err(SyscallError::EINVAL);
+    }
     if curr_value.is_null() {
         return Err(SyscallError::EFAULT);
     }
     let (iv_ns, rem_ns) = match which {
         ITIMER_REAL => crate::time::get_real_itimer(tgid),
-        ITIMER_VIRTUAL | ITIMER_PROF => (0, 0),
+        ITIMER_VIRTUAL => crate::process::get_cpu_itimer(tgid, false),
+        ITIMER_PROF => crate::process::get_cpu_itimer(tgid, true),
         _ => return Err(SyscallError::EINVAL),
     };
     let out = itimerval_from_ns(iv_ns, rem_ns);
@@ -944,11 +956,10 @@ pub(super) fn sys_setitimer(
     new_value: *const ITimerVal,
     old_value: *mut ITimerVal,
 ) -> SyscallResult {
-    let tgid = if which == ITIMER_REAL {
-        current_tgid()?
-    } else {
-        0
-    };
+    if !matches!(which, ITIMER_REAL | ITIMER_VIRTUAL | ITIMER_PROF) {
+        return Err(SyscallError::EINVAL);
+    }
+    let tgid = current_tgid()?;
     sys_setitimer_with_tgid(tgid, None, which, new_value, old_value)
 }
 
@@ -990,12 +1001,8 @@ pub(super) fn sys_setitimer_with_tgid(
         ITIMER_REAL => {
             crate::time::set_real_itimer_with_group(tgid, group_id, interval_ns, value_ns)?
         }
-        ITIMER_VIRTUAL | ITIMER_PROF => {
-            if value_ns != 0 || interval_ns != 0 {
-                return Err(SyscallError::EOPNOTSUPP);
-            }
-            (0, 0)
-        }
+        ITIMER_VIRTUAL => crate::process::set_cpu_itimer(tgid, false, interval_ns, value_ns)?,
+        ITIMER_PROF => crate::process::set_cpu_itimer(tgid, true, interval_ns, value_ns)?,
         _ => return Err(SyscallError::EINVAL),
     };
 

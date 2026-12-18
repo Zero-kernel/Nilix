@@ -1517,6 +1517,7 @@ pub(super) fn exec_from_bytes(
             mm.pt_ledger_authoritative = true;
             mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
+            let _ = mm.sample_hiwater_rss();
             mm.elf_segments = new_elf_segments.clone();
             mm.elf_demand_segments = new_elf_demand_segments.clone();
             mm.saved_auxv = stack_layout.saved_auxv.clone();
@@ -1742,6 +1743,12 @@ pub(super) fn exec_from_bytes(
             // segments + user stack). These bytes were charged by load_elf() and
             // are not represented in mmap_regions or brk bookkeeping.
             let elf_bytes = mm.elf_charged_bytes;
+            // Fold pre-exec resident peak into the thread group before tearing
+            // down the old image's mappings (Linux `exec_mmap` -> `maxrss`).
+            let pre_exec_peak = mm.sample_hiwater_rss();
+            proc.thread_group.record_exit_maxrss_kb(pre_exec_peak);
+            mm.hiwater_rss_kb = 0;
+
             if elf_bytes > 0 {
                 cgroup::uncharge_memory(cgroup_id, elf_bytes);
             }
@@ -1764,6 +1771,7 @@ pub(super) fn exec_from_bytes(
 
             mm.vm_charged_bytes = 0;
             mm.lazy_anon_resident_bytes = 0;
+            mm.private_file_resident_pages = 0;
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
             mm.membarrier_state = 0;
@@ -1816,6 +1824,8 @@ pub(super) fn exec_from_bytes(
             mm.next_mmap_addr = new_mmap_base;
             mm.brk_start = load_result.brk_start;
             mm.brk = load_result.brk_start;
+            let post_exec_peak = mm.sample_hiwater_rss();
+            proc.thread_group.record_exit_maxrss_kb(post_exec_peak);
         }
 
         // 重置 TLS 状态（新程序需要重新设置）
@@ -1902,6 +1912,10 @@ pub(super) fn exec_from_bytes(
             reset_sigactions_for_exec(&mut actions);
             proc.sigactions.finish_exec_reset_locked(&actions);
         }
+        // Linux `de_thread` / `flush_old_exec`: a successful exec resets the
+        // thread-group leader's exit signal to SIGCHLD (preserving the original
+        // value on failed exec).
+        proc.exit_signal = crate::signal::Signal::SIGCHLD.as_u8();
         let displaced_signal_frames = proc.signal_frames.take_heap_state_and_clear();
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.

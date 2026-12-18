@@ -2784,13 +2784,11 @@ pub(super) fn apply_default_at_safepoint(
         match action {
             SignalAction::Terminate => {
                 // Self-termination immediately follows after releasing all PCB owners.
-                if proc.tracer_pid.is_some() || sig == crate::signal::Signal::SIGPIPE {
-                    if proc.term_sig == 0 {
-                        proc.term_sig = sig.as_u8();
-                    }
-                    proc.thread_group
-                        .record_term_sig_if_unset(sig.as_u8() as u32);
+                if proc.term_sig == 0 {
+                    proc.term_sig = sig.as_u8();
                 }
+                proc.thread_group
+                    .record_term_sig_if_unset(sig.as_u8() as u32);
                 let _ = crate::process::request_process_exit_locked(
                     &mut proc,
                     signal_exit_code(sig),
@@ -2818,7 +2816,7 @@ pub(super) fn apply_default_at_safepoint(
     if stop {
         // G7 (review D2): a stop stops the whole group, as at send time.
         let _ = crate::process::propagate_group_job_control(pid, false);
-        crate::process::notify_parent_of_job_control_event(pid, true);
+        crate::process::notify_parent_of_job_control_event(pid, true, sig.as_u8());
         crate::process::wait_for_job_control_resume(pid, generation);
     }
 }
@@ -4665,7 +4663,11 @@ fn deliver_exception_signal_on_return_inner(
                         drop(proc_guard);
                         let _ =
                             crate::process::propagate_group_job_control(pid as ProcessId, false);
-                        crate::process::notify_parent_of_job_control_event(pid as ProcessId, true);
+                        crate::process::notify_parent_of_job_control_event(
+                            pid as ProcessId,
+                            true,
+                            approved.as_u8(),
+                        );
                         crate::process::wait_for_job_control_resume(pid as ProcessId, stop_gen);
                         return ExceptionSignalOutcome::NotDeliverable;
                     }

@@ -436,6 +436,36 @@ pub fn register_resched_callback(cb: ReschedCallback) {
 /// Marks a quiescent state after processing callbacks. The timer tick
 /// is a natural quiescent point since no RCU readers should be active
 /// in IRQ context.
+/// Per-CPU mode flag recorded by the arch timer hard-IRQ right before calling
+/// `on_scheduler_tick_with_mode`, indicating whether the interrupted frame was
+/// executing in Ring 3 (`true`) or kernel Ring 0 (`false`).
+static CURRENT_TICK_USER_MODE: [AtomicBool; cpu_local::max_cpus()] =
+    [const { AtomicBool::new(false) }; cpu_local::max_cpus()];
+
+/// Query whether the timer tick currently executing on this CPU interrupted
+/// Ring 3 user mode (`true`) or Ring 0 kernel mode (`false`).
+#[inline]
+pub fn current_tick_in_user_mode() -> bool {
+    let cpu_id = cpu_local::current_cpu_id();
+    CURRENT_TICK_USER_MODE
+        .get(cpu_id)
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Record whether the interrupted frame was Ring 3 user mode and invoke the
+/// scheduler tick callbacks.
+#[inline]
+pub fn on_scheduler_tick_with_mode(in_user_mode: bool) {
+    let cpu_id = cpu_local::current_cpu_id();
+    if let Some(flag) = CURRENT_TICK_USER_MODE.get(cpu_id) {
+        flag.store(in_user_mode, Ordering::Relaxed);
+    }
+    on_scheduler_tick();
+    if let Some(flag) = CURRENT_TICK_USER_MODE.get(cpu_id) {
+        flag.store(false, Ordering::Relaxed);
+    }
+}
+
 #[inline]
 pub fn on_scheduler_tick() {
     // Copy callbacks to fixed stack array (no heap allocation in IRQ context)

@@ -1607,6 +1607,9 @@ fn write_slow_buffered(
         if console.readable {
             return Err(SyscallError::EBADF);
         }
+        if crate::tty::has_tostop() {
+            crate::pty::check_console_write_job_control()?;
+        }
         #[cfg(feature = "kcov")]
         {
             coverage::trace_pc(1011); // sys_write stdout/stderr path
@@ -1859,6 +1862,7 @@ fn sys_read_inner(
         if !console.readable {
             return Err(SyscallError::EBADF);
         }
+        crate::pty::check_console_job_control(true)?;
         if !crate::process::console_input_allowed() {
             return Err(SyscallError::EPERM);
         }
@@ -1872,6 +1876,7 @@ fn sys_read_inner(
         // keyboard wait and transactional copyout.
         let mut tmp = try_admitted_zeroed_io_buffer(count)?;
         loop {
+            crate::pty::check_console_job_control(true)?;
             if !crate::process::console_input_allowed() {
                 return Err(SyscallError::EPERM);
             }
@@ -2765,6 +2770,9 @@ pub(super) fn sys_writev_console(
     console: crate::process::ConsoleFile,
     iovs: &[Iovec],
 ) -> SyscallResult {
+    if !console.readable && crate::tty::has_tostop() {
+        crate::pty::check_console_write_job_control()?;
+    }
     let mut session = console_write_session();
     let mut total_written: usize = 0;
     for entry in iovs.iter().filter(|entry| entry.iov_len != 0) {
@@ -3006,11 +3014,13 @@ pub(super) fn sys_readv(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRes
             if !console.readable {
                 return Err(SyscallError::EBADF);
             }
+            crate::pty::check_console_job_control(true)?;
             if !crate::process::console_input_allowed() {
                 return Err(SyscallError::EPERM);
             }
             let mut tmp = try_admitted_zeroed_io_buffer(read_cap)?;
             loop {
+                crate::pty::check_console_job_control(true)?;
                 if !crate::process::console_input_allowed() {
                     return Err(SyscallError::EPERM);
                 }
@@ -4153,6 +4163,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             Ok(0)
         }
         TCSETS | TCSETSW | TCSETSF if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -4172,6 +4183,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             Ok(0)
         }
         crate::pty::TCSETS2 | crate::pty::TCSETSW2 | crate::pty::TCSETSF2 if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -4179,6 +4191,36 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             crate::usercopy::copy_from_user_safe(&mut termios2_buf, arg as *const u8)
                 .map_err(|_| SyscallError::EFAULT)?;
             crate::tty::set_termios2_bytes(&termios2_buf, cmd == crate::pty::TCSETSF2);
+            Ok(0)
+        }
+        crate::pty::TCSBRK if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
+            Ok(0)
+        }
+        crate::pty::TCXONC if console.is_some() => {
+            if !matches!(
+                arg,
+                crate::pty::TCOOFF | crate::pty::TCOON | crate::pty::TCIOFF | crate::pty::TCION
+            ) {
+                return Err(SyscallError::EINVAL);
+            }
+            crate::pty::check_console_job_control(false)?;
+            // Raw kernel console has no suspendable TX/RX flow-control queue;
+            // report unsupported rather than silently succeeding as a no-op.
+            Err(SyscallError::EOPNOTSUPP)
+        }
+        crate::pty::TCFLSH if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
+            crate::tty::flush_console_queues(arg)?;
+            Ok(0)
+        }
+        crate::pty::TIOCOUTQ if console.is_some() => {
+            if arg == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            let queued: i32 = 0;
+            crate::usercopy::copy_to_user_safe(arg as *mut u8, &queued.to_ne_bytes())
+                .map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         TIOCGWINSZ if console.is_some() => {
@@ -4316,6 +4358,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             Ok(0)
         }
         TIOCSPGRP if console.is_some() => {
+            crate::pty::check_console_job_control(false)?;
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
@@ -5592,6 +5635,14 @@ pub(super) fn sys_sendfile(
         Some(PinnedIoTarget::from_desc(&out_desc, true)?)
     };
 
+    let out_is_console = matches!(out_target.as_ref(), Some(PinnedIoTarget::Console(_)))
+        || (out_desc.pty_endpoint().is_none()
+            && (matches!(out_desc.poll_arm(), crate::poll::PollArm::Console { .. })
+                || out_desc.stat().is_ok_and(|st| {
+                    (st.mode & S_IFMT_MASK) == 0o020000
+                        && (st.rdev == ((5 << 8) | 0) || st.rdev == ((5 << 8) | 1))
+                })));
+
     let mut remaining = count.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
         return Ok(0);
@@ -5601,6 +5652,14 @@ pub(super) fn sys_sendfile(
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
     while remaining > 0 {
+        if out_is_console && crate::tty::has_tostop() {
+            if let Err(e) = crate::pty::check_console_write_job_control() {
+                if total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        }
         if let Some(pid) = current_pid() {
             if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
             {
@@ -5972,6 +6031,18 @@ fn sys_splice_resolved(
         None
     };
 
+    let out_is_console = matches!(out_target.as_ref(), Some(PinnedIoTarget::Console(_)))
+        || (out_desc.pty_endpoint().is_none()
+            && (matches!(out_desc.poll_arm(), crate::poll::PollArm::Console { .. })
+                || out_desc.stat().is_ok_and(|st| {
+                    (st.mode & S_IFMT_MASK) == 0o020000
+                        && (st.rdev == ((5 << 8) | 0) || st.rdev == ((5 << 8) | 1))
+                })));
+
+    if out_is_console && user_off_out.is_some() {
+        return Err(SyscallError::ESPIPE);
+    }
+
     let mut remaining = len.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
         return Ok((0, user_off_in, user_off_out));
@@ -5996,6 +6067,16 @@ fn sys_splice_resolved(
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
     while remaining > 0 {
+        // Check console TOSTOP job control strictly outside any pipe read transaction
+        // so SIGTTOU stop waits never hold `in_pipe.read_inflight`.
+        if out_is_console && crate::tty::has_tostop() {
+            if let Err(e) = crate::pty::check_console_write_job_control() {
+                if total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        }
         // Check signals/abort and yield periodically.
         if let Some(pid) = current_pid() {
             if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
@@ -6017,12 +6098,30 @@ fn sys_splice_resolved(
             // strictly non-blocking destination write (never holds `read_inflight`
             // across a blocking destination wait; SIGPIPE delivered outside).
             let mut commit_err: Option<SyscallError> = None;
+            let mut needs_console_job_control = false;
             let transferred = in_desc.pipe_read_with_partial_commit_opt_nonblock(
                 &mut buf[..chunk],
                 nonblock_now,
                 &mut |data| {
                     let w_res = if out_pipe.is_some() {
                         out_desc.pipe_write_partial_opt_nonblock(data, true)
+                    } else if out_is_console {
+                        if matches!(
+                            out_target.as_ref(),
+                            Some(PinnedIoTarget::Console(c)) if c.readable
+                        ) {
+                            Err(SyscallError::EBADF)
+                        } else if crate::pty::console_write_needs_job_control() {
+                            // Foreground owner or TOSTOP changed while blocked in the
+                            // pipe read: abort with 0 bytes consumed so SIGTTOU and any
+                            // stop wait execute strictly outside `in_pipe.read_inflight`.
+                            needs_console_job_control = true;
+                            Err(SyscallError::EAGAIN)
+                        } else {
+                            let mut session = console_write_session();
+                            write_console_lossy(&mut session, data);
+                            Ok(data.len())
+                        }
                     } else if let Some(off) = user_off_out {
                         match out_target.as_ref() {
                             Some(PinnedIoTarget::Direct(direct)) => direct.pwrite(off, data),
@@ -6047,6 +6146,15 @@ fn sys_splice_resolved(
                     }
                 },
             );
+            if needs_console_job_control {
+                if let Err(e) = crate::pty::check_console_write_job_control() {
+                    if total > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+                continue;
+            }
             match transferred {
                 Ok(0) => break,
                 Ok(w) => {

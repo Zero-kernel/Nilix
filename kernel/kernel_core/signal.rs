@@ -133,6 +133,8 @@ impl Signal {
     pub const SIGTTIN: Signal = Signal(21); // Background read from tty
     pub const SIGTTOU: Signal = Signal(22); // Background write to tty
     pub const SIGURG: Signal = Signal(23); // Urgent condition on socket (POSIX/Linux default: Ignore)
+    pub const SIGVTALRM: Signal = Signal(26); // Virtual alarm clock (ITIMER_VIRTUAL)
+    pub const SIGPROF: Signal = Signal(27); // Profiling timer expired (ITIMER_PROF)
     pub const SIGWINCH: Signal = Signal(28); // Terminal window size change
     pub const SIGSYS: Signal = Signal(31); // Bad system call (seccomp-BPF SECCOMP_RET_TRAP)
 
@@ -235,6 +237,14 @@ pub const BUS_ADRERR: i32 = 2;
 
 /// Linux x86-64 `SIGSYS` `si_code` value for seccomp-BPF `SECCOMP_RET_TRAP`.
 pub const SYS_SECCOMP: i32 = 1;
+
+/// Linux x86-64 `SIGCHLD` `si_code` values (`uapi/asm-generic/siginfo.h`).
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const CLD_TRAPPED: i32 = 4;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
 
 /// Compact kernel representation of a signal's `siginfo_t` payload.
 /// `signo == 0` marks an empty slot in [`RtSigQueue`].
@@ -352,6 +362,27 @@ impl SigInfo {
         }
     }
 
+    /// Construct a `SIGCHLD` `SigInfo` carrying child PID, UID, `CLD_*` code, and status.
+    #[inline]
+    pub const fn sigchld(code: i32, pid: i32, uid: u32, status: i32) -> Self {
+        Self {
+            signo: Signal::SIGCHLD.0 as i32,
+            errno: 0,
+            code,
+            pid,
+            uid,
+            value: status as u32 as u64,
+            addr: 0,
+        }
+    }
+
+    /// True when this record uses the Linux `_sigchld` union layout
+    /// (`si_pid` at `16..20`, `si_uid` at `20..24`, `si_status` at `24..28`).
+    #[inline]
+    pub const fn is_sigchld_layout(&self) -> bool {
+        self.signo == Signal::SIGCHLD.0 as i32 && self.code > 0
+    }
+
     /// True when this record uses the Linux `_sigsys` union layout
     /// (`si_call_addr` at `16..24`, `si_syscall` at `24..28`, `si_arch` at `28..32`).
     #[inline]
@@ -386,6 +417,10 @@ impl SigInfo {
             out[28..32].copy_from_slice(&((self.value >> 32) as u32).to_ne_bytes());
         } else if self.is_sigfault_layout() {
             out[16..24].copy_from_slice(&self.addr.to_ne_bytes());
+        } else if self.is_sigchld_layout() {
+            out[16..20].copy_from_slice(&self.pid.to_ne_bytes());
+            out[20..24].copy_from_slice(&self.uid.to_ne_bytes());
+            out[24..28].copy_from_slice(&(self.value as i32).to_ne_bytes());
         } else {
             out[16..20].copy_from_slice(&self.pid.to_ne_bytes());
             out[20..24].copy_from_slice(&self.uid.to_ne_bytes());
@@ -1975,11 +2010,34 @@ fn send_process_signal_pinned(
     expected_group: Option<&Arc<process::ThreadGroup>>,
     target_pin: Option<SignalTargetPin>,
 ) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(
+        pid,
+        signal,
+        enforce_permissions,
+        info,
+        fail_on_queue_full,
+        expected_group,
+        target_pin,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_process_signal_pinned_opts(
+    pid: ProcessId,
+    signal: Signal,
+    enforce_permissions: bool,
+    info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+    target_pin: Option<SignalTargetPin>,
+    defer_self_terminate: bool,
+) -> Result<SignalAction, SignalError> {
     const ATTEMPTS: usize = 4;
     let mut last = Err(SignalError::NoSuchProcess);
     for _ in 0..ATTEMPTS {
         let target = process::select_process_directed_target(pid, signal.bit());
-        last = send_signal_inner_pinned(
+        last = send_signal_inner_pinned_opts(
             target,
             signal,
             enforce_permissions,
@@ -1988,6 +2046,7 @@ fn send_process_signal_pinned(
             fail_on_queue_full,
             expected_group,
             target_pin,
+            defer_self_terminate,
         );
         if last != Err(SignalError::NoSuchProcess) || target == pid {
             return last;
@@ -2046,9 +2105,11 @@ pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
         let post = process::request_process_exit_locked(&mut proc, code, crate::get_ticks());
         if post != process::FatalExitPost::None {
             proc.group_fatal = true;
-            if proc.tracer_pid.is_some() && proc.term_sig == 0 {
+            if proc.term_sig == 0 {
                 proc.term_sig = Signal::SIGKILL.as_u8();
             }
+            proc.thread_group
+                .record_term_sig_if_unset(Signal::SIGKILL.as_u8() as u32);
         }
         post
     };
@@ -2071,6 +2132,16 @@ pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
 /// MUST NOT be exposed to user-facing syscalls.
 pub fn send_signal_kernel(pid: ProcessId, signal: Signal) -> Result<SignalAction, SignalError> {
     send_process_signal(pid, signal, false, None, false, None)
+}
+
+/// Kernel-authoritative process-directed signal that defers fatal
+/// self-termination (and unwinds self-stop waits on fatal exit) so callers
+/// holding cloned file handles or softirq guards clean up before exit.
+pub fn send_signal_kernel_deferred(
+    pid: ProcessId,
+    signal: Signal,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(pid, signal, false, None, false, None, None, true)
 }
 
 /// Kernel-authoritative process-directed signal with explicit `SigInfo`
@@ -2105,6 +2176,33 @@ pub fn send_signal_kernel_for_identity(
             expected_generation: None,
             expected_mm_exec_gen,
         }),
+    )
+}
+
+/// Kernel-authoritative process-directed signal with explicit `SigInfo`,
+/// pinned to `expected_group_id` and optional `expected_mm_exec_gen`, with
+/// fatal self-termination deferred to the next safe point so softirq/timer
+/// drain guards unwind cleanly before exit.
+pub fn send_signal_kernel_with_info_for_identity_deferred(
+    pid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+    expected_group_id: u64,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(
+        pid,
+        signal,
+        false,
+        Some(info),
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(expected_group_id),
+            expected_generation: None,
+            expected_mm_exec_gen,
+        }),
+        true,
     )
 }
 
@@ -2452,6 +2550,31 @@ fn send_signal_inner_pinned(
     expected_group: Option<&Arc<process::ThreadGroup>>,
     target_pin: Option<SignalTargetPin>,
 ) -> Result<SignalAction, SignalError> {
+    send_signal_inner_pinned_opts(
+        pid,
+        signal,
+        enforce_permissions,
+        scope,
+        explicit_info,
+        fail_on_queue_full,
+        expected_group,
+        target_pin,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_signal_inner_pinned_opts(
+    pid: ProcessId,
+    signal: Signal,
+    enforce_permissions: bool,
+    scope: SignalScope,
+    explicit_info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+    expected_group: Option<&Arc<process::ThreadGroup>>,
+    target_pin: Option<SignalTargetPin>,
+    defer_self_terminate: bool,
+) -> Result<SignalAction, SignalError> {
     let process_arc = process::get_process(pid).ok_or(SignalError::NoSuchProcess)?;
     send_signal_inner_with_arc(
         pid,
@@ -2464,7 +2587,7 @@ fn send_signal_inner_pinned(
         fail_on_queue_full,
         expected_group,
         target_pin,
-        false,
+        defer_self_terminate,
     )
 }
 
@@ -2917,13 +3040,11 @@ fn send_signal_inner_with_arc(
                     // A fatal default action is process-wide;
                     // this task's teardown ends the rest of its group.
                     proc.group_fatal = true;
-                    if proc.tracer_pid.is_some() || signal == Signal::SIGPIPE {
-                        if proc.term_sig == 0 {
-                            proc.term_sig = signal.as_u8();
-                        }
-                        proc.thread_group
-                            .record_term_sig_if_unset(signal.as_u8() as u32);
+                    if proc.term_sig == 0 {
+                        proc.term_sig = signal.as_u8();
                     }
+                    proc.thread_group
+                        .record_term_sig_if_unset(signal.as_u8() as u32);
                 }
                 SignalAction::Stop => {
                     // Job-control stop is orthogonal to scheduler state.
@@ -2995,7 +3116,7 @@ fn send_signal_inner_with_arc(
 
     // Notify parent of WUNTRACED / WCONTINUED transition (respects SA_NOCLDSTOP).
     if let Some(stopped) = job_control_notify_stopped {
-        process::notify_parent_of_job_control_event(pid, stopped);
+        process::notify_parent_of_job_control_event(pid, stopped, signal.as_u8());
     }
 
     // Cross-CPU-safe fatal signal termination.
@@ -3044,7 +3165,7 @@ fn send_signal_inner_with_arc(
     // a just-woken syscall may be Ready+on_cpu; it must not bypass self-stop.
     drop(process_arc);
     if needs_reschedule {
-        process::wait_for_job_control_resume(pid, target_generation);
+        process::wait_for_job_control_resume_opts(pid, target_generation, defer_self_terminate);
     }
 
     Ok(action)
@@ -3486,6 +3607,41 @@ fn sigpipe_deferred_thread_signal_records_term_sig_and_group_term_sig() {
     );
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn untraced_fatal_sigterm_records_term_sig_and_group_term_sig() {
+    mm::publish_heap_budgets();
+    let proc_arc = process::Process::try_new_pcb(
+        88_111,
+        1,
+        process::ProcessNameSnapshot::from_parts("sigterm-t", ""),
+        120,
+    )
+    .expect("create pcb");
+    proc_arc.lock().state = ProcessState::Ready;
+    let res = send_signal_inner_with_arc(
+        88_111,
+        Arc::clone(&proc_arc),
+        Signal::SIGTERM,
+        false,
+        false,
+        SignalScope::Process,
+        None,
+        false,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(res, Ok(SignalAction::Terminate));
+    let p = proc_arc.lock();
+    assert!(p.tracer_pid.is_none());
+    assert_eq!(p.term_sig, Signal::SIGTERM.as_u8());
+    assert_eq!(
+        p.thread_group.coredump_outcome(),
+        (Signal::SIGTERM.as_u8() as u32, false)
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn pending_fatal_signal_maps_1_based_signal_numbers() {
@@ -3536,6 +3692,52 @@ fn sigaltstack_fields_preserve_ss_autodisarm() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn sigchld_siginfo_wire_signalfd_and_itimer_signal_defaults() {
+    assert_eq!(default_action(Signal::SIGVTALRM), SignalAction::Terminate);
+    assert_eq!(default_action(Signal::SIGPROF), SignalAction::Terminate);
+    assert_eq!(signal_name(Signal::SIGVTALRM), "SIGVTALRM");
+    assert_eq!(signal_name(Signal::SIGPROF), "SIGPROF");
+
+    let cases = [
+        (CLD_EXITED, 42, 1000u32, 7),
+        (CLD_KILLED, 43, 0, Signal::SIGTERM.as_i32()),
+        (CLD_DUMPED, 44, 1001, Signal::SIGSEGV.as_i32()),
+        (CLD_STOPPED, 45, 1002, Signal::SIGTSTP.as_i32()),
+        (CLD_CONTINUED, 46, 1003, Signal::SIGCONT.as_i32()),
+    ];
+    for (code, pid, uid, status) in cases {
+        let si = SigInfo::sigchld(code, pid, uid, status);
+        assert!(si.is_sigchld_layout());
+        assert!(!si.is_sigfault_layout());
+        assert!(!si.is_sigsys_layout());
+
+        let mut wire = [0xAAu8; 128];
+        si.write_wire_bytes(&mut wire);
+        assert_eq!(i32::from_ne_bytes(wire[0..4].try_into().unwrap()), 17);
+        assert_eq!(i32::from_ne_bytes(wire[8..12].try_into().unwrap()), code);
+        assert_eq!(i32::from_ne_bytes(wire[16..20].try_into().unwrap()), pid);
+        assert_eq!(u32::from_ne_bytes(wire[20..24].try_into().unwrap()), uid);
+        assert_eq!(i32::from_ne_bytes(wire[24..28].try_into().unwrap()), status);
+        assert_eq!(&wire[28..32], &[0, 0, 0, 0]);
+
+        let mut sfd_buf = [0x55u8; crate::event_fd::SIGNALFD_SIGINFO_SIZE];
+        crate::event_fd::encode_signalfd_siginfo(Signal::SIGCHLD, si, &mut sfd_buf);
+        assert_eq!(u32::from_ne_bytes(sfd_buf[0..4].try_into().unwrap()), 17);
+        assert_eq!(i32::from_ne_bytes(sfd_buf[8..12].try_into().unwrap()), code);
+        assert_eq!(
+            u32::from_ne_bytes(sfd_buf[12..16].try_into().unwrap()),
+            pid as u32
+        );
+        assert_eq!(u32::from_ne_bytes(sfd_buf[16..20].try_into().unwrap()), uid);
+        assert_eq!(
+            i32::from_ne_bytes(sfd_buf[40..44].try_into().unwrap()),
+            status
+        );
+    }
+}
+
 /// Get signal name for debugging
 pub fn signal_name(signal: Signal) -> &'static str {
     match signal.as_u8() {
@@ -3561,6 +3763,8 @@ pub fn signal_name(signal: Signal) -> &'static str {
         21 => "SIGTTIN",
         22 => "SIGTTOU",
         23 => "SIGURG",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
         28 => "SIGWINCH",
         31 => "SIGSYS",
         _ => "SIG???",

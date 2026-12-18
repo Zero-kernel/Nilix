@@ -5053,9 +5053,13 @@ fn try_dispatch_tier1_leaf(
                 }
             }
         }
-        247 if ((arg3 as i32) & 1) != 0 => {
-            sys_waitid(arg0 as i32, arg1 as i32, arg2 as *mut u8, arg3 as i32)
-        }
+        247 if ((arg3 as i32) & 1) != 0 => sys_waitid(
+            arg0 as i32,
+            arg1 as i32,
+            arg2 as *mut u8,
+            arg3 as i32,
+            arg4 as *mut u8,
+        ),
         273 => sys_set_robust_list_on_cpu(cpu, pid, arg0 as *const u8, arg1 as usize),
         274 => sys_get_robust_list(arg0 as i32, arg1 as *mut u64, arg2 as *mut u64),
         334 => sys_rseq(arg0, arg1 as u32, arg2 as i32, arg3 as u32),
@@ -6691,6 +6695,7 @@ fn syscall_dispatcher_full(
                 arg0 as i64,
                 arg1 as *mut i32,
                 arg2 as i32,
+                arg3 as *mut u8,
                 entry_proc.clone(),
             ),
             Sc::Getpid => sys_getpid_fast(fast_ns_id),
@@ -7839,7 +7844,13 @@ fn syscall_dispatcher_full(
             Sc::Lchown => sys_lchown(arg0 as *const u8, arg1 as u32, arg2 as u32),
 
             // Process wait
-            Sc::Waitid => sys_waitid(arg0 as i32, arg1 as i32, arg2 as *mut u8, arg3 as i32),
+            Sc::Waitid => sys_waitid(
+                arg0 as i32,
+                arg1 as i32,
+                arg2 as *mut u8,
+                arg3 as i32,
+                arg4 as *mut u8,
+            ),
         },
         None => Err(SyscallError::ENOSYS),
     };
