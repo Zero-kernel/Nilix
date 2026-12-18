@@ -317,8 +317,12 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
         for (slot_pid, slot) in table.iter().enumerate() {
             let Some(arc) = slot else { continue };
             let p = arc.lock();
+            // Include surviving thread groups even if the group leader itself
+            // called `SYS_exit` and is now a `Zombie` (`thread_group.live() > 0`):
+            // process-directed signal delivery selects a live worker thread.
             if p.tgid == slot_pid
-                && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+                && p.state != ProcessState::Terminated
+                && p.thread_group.live() > 0
                 && p.thread_group.pgid() == pgid
             {
                 if caller_tgid == Some(slot_pid) {

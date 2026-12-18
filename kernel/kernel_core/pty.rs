@@ -1058,7 +1058,6 @@ impl PtyPair {
         let mut wake_slave = false;
         {
             let mut st = self.inner.lock();
-            let mut xchar: Option<u8> = None;
             match action {
                 TCOOFF => {
                     st.discipline.output_stopped = true;
@@ -1068,37 +1067,34 @@ impl PtyPair {
                     wake_master = true;
                     wake_slave = true;
                 }
-                TCIOFF => {
-                    st.discipline.input_stopped = true;
-                    let ch = st.discipline.termios.c_cc[VSTOP];
+                TCIOFF | TCION => {
+                    let stop_input = action == TCIOFF;
+                    let ch = st.discipline.termios.c_cc[if stop_input { VSTOP } else { VSTART }];
                     if ch != 0 {
-                        xchar = Some(ch);
+                        if is_master {
+                            let is_canon = (st.discipline.termios.c_lflag & ICANON) != 0;
+                            let can_enqueue = !st.discipline.slave_rx.is_full()
+                                && (!is_canon || !st.discipline.canon_chunks.is_full());
+                            if !can_enqueue || !st.discipline.slave_rx.push(ch) {
+                                return Err(SyscallError::EAGAIN);
+                            }
+                            if is_canon {
+                                let _ = st.discipline.canon_chunks.push_back(1);
+                            }
+                            wake_slave = true;
+                        } else {
+                            if !st.discipline.master_rx.push(ch) {
+                                return Err(SyscallError::EAGAIN);
+                            }
+                            wake_master = true;
+                        }
                     }
-                }
-                TCION => {
-                    st.discipline.input_stopped = false;
-                    wake_slave = true;
-                    let ch = st.discipline.termios.c_cc[VSTART];
-                    if ch != 0 {
-                        xchar = Some(ch);
+                    st.discipline.input_stopped = stop_input;
+                    if !stop_input {
+                        wake_slave = true;
                     }
                 }
                 _ => return Err(SyscallError::EINVAL),
-            }
-            if let Some(ch) = xchar {
-                if is_master {
-                    let is_canon = (st.discipline.termios.c_lflag & ICANON) != 0;
-                    let can_enqueue = !st.discipline.slave_rx.is_full()
-                        && (!is_canon || !st.discipline.canon_chunks.is_full());
-                    if can_enqueue && st.discipline.slave_rx.push(ch) {
-                        if is_canon {
-                            let _ = st.discipline.canon_chunks.push_back(1);
-                        }
-                        wake_slave = true;
-                    }
-                } else if st.discipline.master_rx.push(ch) {
-                    wake_master = true;
-                }
             }
         }
         if wake_master {

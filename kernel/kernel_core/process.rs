@@ -7275,8 +7275,11 @@ pub struct ThreadGroup {
     /// Tasks of this group present in PROCESS_TABLE, leader included. Changed
     /// only while PROCESS_TABLE is locked.
     members: core::sync::atomic::AtomicU32,
-    /// The group's exit has been reported to the leader's parent.
-    parent_notified: AtomicBool,
+    /// Parent PID bound to the group's exit notification claim (`0` = unclaimed,
+    /// `u32::MAX` = claimed for `ppid == 0`, otherwise `ppid as u32`).
+    /// Updated under `PROCESS_TABLE` when claiming exit notification or transferring
+    /// ownership on cross-process adoption so each parent receives at most one report.
+    parent_notified_pid: core::sync::atomic::AtomicU32,
     /// G7: process-directed pending signals (one bit per signal), visible to
     /// every member. Members claim a bit into their own set before delivery.
     shared_pending: AtomicU64,
@@ -7365,7 +7368,7 @@ impl ThreadGroup {
             exec_draining: AtomicBool::new(false),
             seccomp_installing: AtomicBool::new(false),
             members: core::sync::atomic::AtomicU32::new(1),
-            parent_notified: AtomicBool::new(false),
+            parent_notified_pid: core::sync::atomic::AtomicU32::new(0),
             shared_pending: AtomicU64::new(0),
             shared_rt_sigqueue: Mutex::new(crate::signal::RtSigQueue::new()),
             live: core::sync::atomic::AtomicU32::new(1),
@@ -7405,7 +7408,7 @@ impl ThreadGroup {
         self.exiting.store(false, Ordering::Release);
         self.exec_draining.store(false, Ordering::Release);
         self.members.store(1, Ordering::Release);
-        self.parent_notified.store(false, Ordering::Release);
+        self.parent_notified_pid.store(0, Ordering::Release);
         self.shared_pending.store(0, Ordering::Release);
         *self.shared_rt_sigqueue.lock() = crate::signal::RtSigQueue::new();
         self.live.store(1, Ordering::Release);
@@ -8327,11 +8330,47 @@ impl ThreadGroup {
         (previous - 1) as usize
     }
 
-    /// Claim the single report of this group's exit to its parent.
-    fn claim_parent_notification(&self) -> bool {
-        self.parent_notified
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    /// Claim the single report of this group's exit and bind it to `target_ppid`.
+    /// Caller holds `PROCESS_TABLE`.
+    fn claim_parent_notification(&self, target_ppid: ProcessId) -> bool {
+        let encoded = if target_ppid == 0 {
+            u32::MAX
+        } else {
+            target_ppid as u32
+        };
+        self.parent_notified_pid
+            .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// Return the parent PID currently bound to this group's exit notification claim,
+    /// or `None` if exit notification has not yet been claimed.
+    #[inline]
+    fn notified_parent_pid(&self) -> Option<ProcessId> {
+        match self.parent_notified_pid.load(Ordering::Acquire) {
+            0 => None,
+            u32::MAX => Some(0),
+            pid => Some(pid as ProcessId),
+        }
+    }
+
+    /// On cross-process adoption under `PROCESS_TABLE`, transfer an already-claimed
+    /// exit notification to `new_ppid`. Returns `true` iff a prior claim existed
+    /// for a different parent (so the adopter must be notified/autoreaped once and
+    /// any in-flight original notifier must stand down).
+    fn transfer_notified_parent_locked(&self, new_ppid: ProcessId) -> bool {
+        let cur = self.parent_notified_pid.load(Ordering::Acquire);
+        let next = if new_ppid == 0 {
+            u32::MAX
+        } else {
+            new_ppid as u32
+        };
+        if cur != 0 && cur != next {
+            self.parent_notified_pid.store(next, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -23111,8 +23150,12 @@ mod thread_group_tests {
         assert_eq!(group.members(), 3);
         assert_eq!(group.leave_locked(), 2);
         assert_eq!(group.leave_locked(), 1);
-        assert!(group.claim_parent_notification());
-        assert!(!group.claim_parent_notification());
+        assert!(group.claim_parent_notification(10));
+        assert!(!group.claim_parent_notification(10));
+        assert_eq!(group.notified_parent_pid(), Some(10));
+        assert!(group.transfer_notified_parent_locked(1));
+        assert!(!group.transfer_notified_parent_locked(1));
+        assert_eq!(group.notified_parent_pid(), Some(1));
     }
 
     #[test]
@@ -25985,11 +26028,39 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             tracee_user_ns,
             term_sig,
             core_dumped,
-            rep_user_ticks,
-            rep_sys_ticks,
-            rep_maxrss_kb,
+            mut rep_user_ticks,
+            mut rep_sys_ticks,
+            mut rep_maxrss_kb,
         )) = detached_tracer
         {
+            // When a traced thread-group leader exits before its worker threads
+            // are reaped, snapshot the entire thread group's CPU usage and peak RSS
+            // under PROCESS_TABLE (matching `WaitChildRusage::refresh_live_group`)
+            // so the cached `PtraceExitReport` includes unreaped siblings.
+            if tgid == pid {
+                let table = PROCESS_TABLE.read();
+                let mut live_u = 0u64;
+                let mut live_s = 0u64;
+                for slot in table.iter() {
+                    if let Some(arc) = slot {
+                        let p = arc.lock();
+                        if p.tgid == pid
+                            && p.state != ProcessState::Terminated
+                            && Arc::ptr_eq(&p.thread_group, &own_group)
+                        {
+                            let s = p.sys_ticks as u64;
+                            let u = p.cpu_time.saturating_sub(s);
+                            live_u = live_u.saturating_add(u);
+                            live_s = live_s.saturating_add(s);
+                        }
+                    }
+                }
+                let (eu, es) = own_group.exited_member_ticks();
+                let (cu, cs, cmax) = own_group.children_rusage();
+                rep_user_ticks = live_u.saturating_add(eu).saturating_add(cu);
+                rep_sys_ticks = live_s.saturating_add(es).saturating_add(cs);
+                rep_maxrss_kb = own_group.exit_maxrss_kb().max(cmax).max(rep_maxrss_kb);
+            }
             let parent_tgid = get_process(parent_pid)
                 .map(|p| p.lock().tgid)
                 .unwrap_or(parent_pid);
@@ -26061,20 +26132,20 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // store, every reaper gate (wait_process / cleanup_zombie / sys_wait4) sees
         // `teardown_done == false` and refuses to free the PCB — closing the
         // IRQ-deferred early-reap / teardown-bypass leak (R169-9 BREAK #1).
-        let precheck_autoreap = if tgid == pid && !reserved_for_nonchild_tracer && parent_pid != 0 {
-            get_process(parent_pid).is_some_and(|p| {
-                let parent = p.lock();
-                let chld = parent
-                    .sigactions
-                    .get((crate::signal::Signal::SIGCHLD.as_u8() - 1) as usize);
-                chld.handler == crate::signal::SIG_IGN
-                    || (chld.flags & crate::signal::SA_NOCLDWAIT) != 0
-            })
+        let mut checked_ppid = if tgid == pid && !reserved_for_nonchild_tracer {
+            parent_pid
         } else {
-            false
+            0
         };
-        let (group, self_exit_on_cpu, still_reserved_for_tracer, claimed_self_exit) = {
+        let mut precheck_autoreap = parent_disposition_autoreaps(checked_ppid);
+        let (group, self_exit_on_cpu, still_reserved_for_tracer, claimed_self_exit) = loop {
             let mut proc = process.lock();
+            if tgid == pid && !reserved_for_nonchild_tracer && proc.ppid != checked_ppid {
+                checked_ppid = proc.ppid;
+                drop(proc);
+                precheck_autoreap = parent_disposition_autoreaps(checked_ppid);
+                continue;
+            }
             proc.exit_uid = final_exit_uid;
             proc.ptrace_exit_tracer = None;
             if traced_by_natural_parent {
@@ -26085,6 +26156,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
             let still_reserved = proc.ptrace_exit_pending_reap;
             if precheck_autoreap
+                && proc.ppid == checked_ppid
                 && !still_reserved
                 && !proc.ptrace_exited_to_parent
                 && proc.tracer_pid.is_none()
@@ -26098,12 +26170,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             proc.teardown_done.store(true, Ordering::Release);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
-            (
+            break (
                 Arc::clone(&proc.thread_group),
                 self_exit_on_cpu,
                 still_reserved,
                 claimed_exit,
-            )
+            );
         };
 
         if let Some((tpid, view_pid, view_uid, cld_code, cld_status)) = notify_nonchild_tracer {
@@ -26122,16 +26194,24 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // A group is reported once, when its last member
             // is gone. Decided under PROCESS_TABLE after the teardown_done store
             // above; `cleanup_zombie` of the last non-leader decides the other
-            // order under the same lock, and the claim makes it exactly once.
+            // order under the same lock, and the claim binds the recipient ppid.
             // A single-task process is its own last member and is reported here,
             // as before (R160-16 SIGCHLD plus the parent wake).
             // if a non-child tracer still holds an unconsumed exit report,
             // defer notifying the natural parent until the tracer reaps or exits.
-            let report = if still_reserved_for_tracer {
-                false
+            let (report, claimed_self_exit) = if still_reserved_for_tracer {
+                (false, claimed_self_exit)
             } else {
                 let _table = PROCESS_TABLE.read();
-                group.members() == 1 && group.claim_parent_notification()
+                if group.members() == 1 {
+                    let mut claim = claimed_self_exit;
+                    let cur_ppid = process.lock().ppid;
+                    claim.ppid = cur_ppid;
+                    let won = group.claim_parent_notification(cur_ppid);
+                    (won, claim)
+                } else {
+                    (false, claimed_self_exit)
+                }
             };
             if report {
                 notify_parent_of_group_exit(claimed_self_exit, pid, &group, self_exit_on_cpu);
@@ -26228,7 +26308,7 @@ fn claim_group_exit_report_locked(
         }
         let reportable =
             !leader.ptrace_exit_pending_reap && leader.teardown_done.load(Ordering::Acquire);
-        if !(reportable && group.claim_parent_notification()) {
+        if !(reportable && group.claim_parent_notification(leader.ppid)) {
             return None;
         }
         let check_autoreap = leader.ppid != 0
@@ -26270,17 +26350,11 @@ fn claim_group_exit_report_locked(
     Some(claimed)
 }
 
-/// Release a zombie leader's non-child tracer reservation once the
-/// tracer consumes its `PtraceExitReport` or exits, then notify and wake the
-/// tracee's natural parent (or current reaper after reparenting) if teardown is
-/// complete and this leader is the last remaining group member.
-pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u64) {
-    let precheck_ppid = get_process(child_pid).and_then(|c| {
-        let g = c.lock();
-        (g.generation == child_gen && g.ptrace_exit_pending_reap && g.ppid != 0).then_some(g.ppid)
-    });
-    let parent_autoreaps = precheck_ppid.is_some_and(|ppid| {
-        get_process(ppid).is_some_and(|p| {
+/// Return whether `ppid`'s `SIGCHLD` disposition requests automatic reaping
+/// (`SIG_IGN` or `SA_NOCLDWAIT`). Caller must hold no PCB lock.
+fn parent_disposition_autoreaps(ppid: ProcessId) -> bool {
+    ppid != 0
+        && get_process(ppid).is_some_and(|p| {
             let parent = p.lock();
             let chld = parent
                 .sigactions
@@ -26288,8 +26362,21 @@ pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u
             chld.handler == crate::signal::SIG_IGN
                 || (chld.flags & crate::signal::SA_NOCLDWAIT) != 0
         })
-    });
-    let notify = {
+}
+
+/// Release a zombie leader's non-child tracer reservation once the
+/// tracer consumes its `PtraceExitReport` or exits, then notify and wake the
+/// tracee's natural parent (or current reaper after reparenting) if teardown is
+/// complete and this leader is the last remaining group member.
+pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u64) {
+    let mut checked_ppid = get_process(child_pid)
+        .and_then(|c| {
+            let g = c.lock();
+            (g.generation == child_gen && g.ptrace_exit_pending_reap).then_some(g.ppid)
+        })
+        .unwrap_or(0);
+    let mut parent_autoreaps = parent_disposition_autoreaps(checked_ppid);
+    let notify = loop {
         let Some(child_arc) = get_process(child_pid) else {
             return;
         };
@@ -26297,7 +26384,14 @@ pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u
         if child.generation != child_gen || !child.ptrace_exit_pending_reap {
             return;
         }
+        if child.ppid != checked_ppid {
+            checked_ppid = child.ppid;
+            drop(child);
+            parent_autoreaps = parent_disposition_autoreaps(checked_ppid);
+            continue;
+        }
         if parent_autoreaps
+            && child.ppid == checked_ppid
             && child.tgid == child_pid
             && child.state == ProcessState::Zombie
             && !child.ptrace_exited_to_parent
@@ -26312,19 +26406,26 @@ pub(crate) fn release_ptrace_exit_reservation(child_pid: ProcessId, child_gen: u
         let ready = child.state == ProcessState::Zombie
             && child.tgid == child_pid
             && child.teardown_done.load(Ordering::Acquire);
-        if ready {
+        break if ready {
             Some((
                 ClaimedGroupExit::from_leader_locked(&child),
                 Arc::clone(&child.thread_group),
+                Arc::clone(&child_arc),
             ))
         } else {
             None
-        }
+        };
     };
-    if let Some((claimed, group)) = notify {
+    if let Some((mut claimed, group, child_arc)) = notify {
         let should_notify = {
             let _table = PROCESS_TABLE.read();
-            group.members() == 1 && group.claim_parent_notification()
+            if group.members() == 1 {
+                let cur_ppid = child_arc.lock().ppid;
+                claimed.ppid = cur_ppid;
+                group.claim_parent_notification(cur_ppid)
+            } else {
+                false
+            }
         };
         if should_notify {
             notify_parent_of_group_exit(claimed, child_pid, &group, false);
@@ -26431,6 +26532,12 @@ fn notify_parent_of_group_exit(
 
     let (parent_pid, parent_arc, snap, live_leader) = {
         let table = PROCESS_TABLE.lock();
+        // If cross-process adoption already transferred the exit notification
+        // claim to a newer parent while we were outside `PROCESS_TABLE`, stand
+        // down so the adopter never receives duplicate `SIGCHLD` reports.
+        if leader_group.notified_parent_pid() != Some(claimed.ppid) {
+            return;
+        }
         let live = table
             .get(leader_pid)
             .and_then(Option::as_ref)
@@ -26886,14 +26993,23 @@ pub(crate) fn is_orphaned_pgrp(pgid: ProcessId, sid: ProcessId) -> bool {
         return true;
     }
     let table = PROCESS_TABLE.lock();
-    for slot in table.iter() {
+    for (slot_pid, slot) in table.iter().enumerate() {
         let Some(arc) = slot else { continue };
         let (is_member, ppid) = {
             let proc = arc.lock();
-            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            if proc.state == ProcessState::Terminated {
                 continue;
             }
-            if proc.thread_group.sid() == sid && proc.thread_group.pgid() == pgid {
+            // A thread-group leader that called `SYS_exit` while worker threads
+            // remain alive stays in `PROCESS_TABLE` as a `Zombie` holding the
+            // group's `ppid` (workers have `ppid == 0`). Count it as a live
+            // member of `pgid` whenever `thread_group.live() > 0`.
+            let alive_member = if proc.state == ProcessState::Zombie {
+                proc.tgid == slot_pid && proc.thread_group.live() > 0
+            } else {
+                true
+            };
+            if alive_member && proc.thread_group.sid() == sid && proc.thread_group.pgid() == pgid {
                 (true, proc.ppid)
             } else {
                 (false, 0)
@@ -28524,10 +28640,11 @@ fn try_commit_reaper(
         let switching = child.on_cpu.load(Ordering::Acquire)
             || child.switch_reap_pending.load(Ordering::Acquire);
         // For cross-process adoption of an already-notified, unclaimed zombie
-        // with no active tracer reservation, apply the new parent's SIGCHLD
-        // disposition (SIG_IGN / SA_NOCLDWAIT auto-reap + SIGCHLD delivery).
-        // If `parent_notified` is still false, the child's own exit path has
-        // not yet claimed notification and will see our updated `ppid` and
+        // with no active tracer reservation, atomically transfer the bound
+        // notification recipient under `PROCESS_TABLE` and apply the new parent's
+        // SIGCHLD disposition (SIG_IGN / SA_NOCLDWAIT auto-reap + SIGCHLD delivery).
+        // If `parent_notified_pid` is still 0 (unclaimed), the child's own exit path
+        // has not yet claimed notification and will see our updated `ppid` and
         // `exit_signal` once we release `PROCESS_TABLE`.
         let eligible_adopted_zombie = reset_exit_signal
             && reportable
@@ -28535,7 +28652,7 @@ fn try_commit_reaper(
             && child.tracer_pid.is_none()
             && !child.wait_claimed.load(Ordering::Acquire)
             && !child.autoreap
-            && child.thread_group.parent_notified.load(Ordering::Acquire);
+            && child.thread_group.transfer_notified_parent_locked(cand);
         let mut autoreap_pid = None;
         let mut adopted_sigchld = None;
         if eligible_adopted_zombie {

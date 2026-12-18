@@ -1939,6 +1939,19 @@ fn fork_prepare_child_state(
                     skip_lazy_ranges
                         .try_push((base, end))
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                } else if entry.is_file()
+                    && !entry.is_shared()
+                    && !entry.is_prot_none()
+                    && parent_mm
+                        .file_regions
+                        .get(&base)
+                        .is_some_and(|fr| !fr.shared && fr.is_demand_paged())
+                {
+                    // Tag bit 0 on page-aligned `end` to distinguish demand-paged
+                    // private-file skips from lazy-anon skips without growing `PreparedForkState`.
+                    skip_lazy_ranges
+                        .try_push((base, end | 1))
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
                 }
                 dontfork_ranges
                     .try_push((base, end))
@@ -1956,6 +1969,19 @@ fn fork_prepare_child_state(
                 if entry.is_lazy_anon() && !entry.is_shared() && !entry.is_prot_none() {
                     skip_lazy_ranges
                         .try_push((base, end))
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                } else if entry.is_file()
+                    && !entry.is_shared()
+                    && !entry.is_prot_none()
+                    && parent_mm
+                        .file_regions
+                        .get(&base)
+                        .is_some_and(|fr| !fr.shared && fr.is_demand_paged())
+                {
+                    // Tag bit 0 on page-aligned `end` to distinguish demand-paged
+                    // private-file skips from lazy-anon skips without growing `PreparedForkState`.
+                    skip_lazy_ranges
+                        .try_push((base, end | 1))
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
                 }
                 if !entry.is_prot_none() {
@@ -2164,7 +2190,9 @@ fn fork_prepare_child_state(
         }
         for (&base, region) in parent_mm.file_regions.iter() {
             if has_madv_flags
-                && (parent_mm.query_madv_flags(base) & crate::process::VMA_MADV_DONTFORK) != 0
+                && (parent_mm.query_madv_flags(base)
+                    & (crate::process::VMA_MADV_DONTFORK | crate::process::VMA_MADV_WIPEONFORK))
+                    != 0
             {
                 continue;
             }
@@ -2616,7 +2644,7 @@ fn fork_inner(
         debug_assert_table_zeroed(child_root_frame);
     }
     let child_memory_space = child_root_frame.start_address().as_u64() as usize;
-    let (child_user_memory_space, skipped_lazy_bytes) = unsafe {
+    let (child_user_memory_space, skipped_lazy_bytes, skipped_private_file_pages) = unsafe {
         match copy_page_table_cow_with_shared_and_pool(
             parent_root,
             child_memory_space,
@@ -2627,7 +2655,7 @@ fn fork_inner(
             skip_lazy_ranges.as_slice(),
             &mut table_pool,
         ) {
-            Ok(pair) => pair,
+            Ok(res) => res,
             Err(error) => {
                 drop(table_pool);
                 // copy_page_table_cow guarantees the root's user half is
@@ -2648,6 +2676,11 @@ fn fork_inner(
             child_mm.lazy_anon_resident_bytes = child_mm
                 .lazy_anon_resident_bytes
                 .saturating_sub(skipped_lazy_bytes);
+        }
+        if skipped_private_file_pages > 0 {
+            child_mm.private_file_resident_pages = child_mm
+                .private_file_resident_pages
+                .saturating_sub(skipped_private_file_pages);
         }
         let init_rss = child_mm.sample_hiwater_rss();
         child.thread_group.record_exit_maxrss_kb(init_rss);
@@ -2902,7 +2935,7 @@ pub unsafe fn copy_page_table_cow_with_shared(
         &[],
         &mut table_pool,
     )
-    .map(|(user_root, _)| user_root)
+    .map(|(user_root, _, _)| user_root)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2915,7 +2948,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
     skip_ranges: &[(usize, usize)],
     skip_lazy_ranges: &[(usize, usize)],
     table_pool: &mut CowTableFramePool,
-) -> Result<(usize, u64), ForkError> {
+) -> Result<(usize, u64, u32), ForkError> {
     // + Issue #109 §1.1: Hold only the parent address space's PT lock shard
     // during COW cloning so unrelated processes fork concurrently. The child PML4
     // is unpublished until this function returns. High-half PML4[256..512] copy
@@ -3152,7 +3185,11 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             .saturating_add(usize::from(user_memory_space != 0));
         record_fork_pt_frame_hint(total_pt_frames);
 
-        Ok((user_memory_space, plan.skipped_lazy_bytes))
+        Ok((
+            user_memory_space,
+            plan.skipped_lazy_bytes,
+            plan.skipped_private_file_pages,
+        ))
     })
 }
 
@@ -7786,6 +7823,9 @@ struct CowClonePlan {
     /// Resident bytes belonging to `LAZY_ANON` VMAs skipped due to
     /// `VMA_MADV_DONTFORK` / `VMA_MADV_WIPEONFORK` so child RSS accounting matches.
     skipped_lazy_bytes: u64,
+    /// Resident 4 KiB pages belonging to demand-paged private-file VMAs skipped
+    /// due to `VMA_MADV_DONTFORK` / `VMA_MADV_WIPEONFORK`.
+    skipped_private_file_pages: u32,
 }
 
 impl CowClonePlan {
@@ -7799,6 +7839,7 @@ impl CowClonePlan {
             parent_dirty_overflow: false,
             swap_dups: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             skipped_lazy_bytes: 0,
+            skipped_private_file_pages: 0,
         }
     }
 
@@ -8069,12 +8110,20 @@ fn clone_leaf_pt(
                     .iter()
                     .any(|&(start, end)| entry_base < end && leaf_end > start)
                 {
-                    if has_skip_lazy
-                        && skip_lazy_ranges
-                            .iter()
-                            .any(|&(start, end)| entry_base < end && leaf_end > start)
-                    {
-                        plan.skipped_lazy_bytes = plan.skipped_lazy_bytes.saturating_add(0x1000);
+                    if has_skip_lazy {
+                        if let Some(&(_, raw_end)) =
+                            skip_lazy_ranges.iter().find(|&&(start, raw_end)| {
+                                entry_base < (raw_end & !1) && leaf_end > start
+                            })
+                        {
+                            if (raw_end & 1) != 0 {
+                                plan.skipped_private_file_pages =
+                                    plan.skipped_private_file_pages.saturating_add(1);
+                            } else {
+                                plan.skipped_lazy_bytes =
+                                    plan.skipped_lazy_bytes.saturating_add(0x1000);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -8254,12 +8303,20 @@ fn clone_child_level(
                         return Err(ForkError::PageTableCopyFailed);
                     }
                     if !skip_lazy_ranges.is_empty() {
-                        for &(start, end) in skip_lazy_ranges {
+                        for &(start, raw_end) in skip_lazy_ranges {
+                            let end = raw_end & !1;
                             let ov_s = start.max(entry_base);
                             let ov_e = end.min(leaf_end);
                             if ov_e > ov_s {
-                                plan.skipped_lazy_bytes =
-                                    plan.skipped_lazy_bytes.saturating_add((ov_e - ov_s) as u64);
+                                if (raw_end & 1) != 0 {
+                                    plan.skipped_private_file_pages = plan
+                                        .skipped_private_file_pages
+                                        .saturating_add(((ov_e - ov_s) / 0x1000) as u32);
+                                } else {
+                                    plan.skipped_lazy_bytes = plan
+                                        .skipped_lazy_bytes
+                                        .saturating_add((ov_e - ov_s) as u64);
+                                }
                             }
                         }
                     }
@@ -8322,7 +8379,7 @@ fn clone_child_level(
                     let leaf_skip_lazy = if skip_lazy_ranges.is_empty()
                         || !skip_lazy_ranges
                             .iter()
-                            .any(|&(start, end)| entry_base < end && pd_end > start)
+                            .any(|&(start, raw_end)| entry_base < (raw_end & !1) && pd_end > start)
                     {
                         &[]
                     } else {

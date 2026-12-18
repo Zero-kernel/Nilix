@@ -780,6 +780,8 @@ impl Inode for ConsoleDevInode {
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        kernel_core::pty::check_console_job_control(true)
+            .map_err(crate::devpts::syscall_to_fs_error)?;
         if !kernel_core::process::console_input_allowed() {
             return Err(FsError::NotPermitted);
         }
@@ -792,6 +794,8 @@ impl Inode for ConsoleDevInode {
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
+        kernel_core::pty::check_console_job_control(true)
+            .map_err(crate::devpts::syscall_to_fs_error)?;
         if !kernel_core::process::console_input_allowed() {
             return Err(FsError::NotPermitted);
         }
@@ -799,6 +803,10 @@ impl Inode for ConsoleDevInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if kernel_core::tty::has_tostop() {
+            kernel_core::pty::check_console_job_control(false)
+                .map_err(crate::devpts::syscall_to_fs_error)?;
+        }
         // Write to the console. R190-13: user console data is TTY output and
         // reaches the serial console byte-exact (kernel diagnostics are
         // sanitized by `print!`). TD-SERIAL-1: one console write session.
@@ -898,6 +906,8 @@ impl Inode for TtyDevInode {
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        kernel_core::pty::check_console_job_control(true)
+            .map_err(crate::devpts::syscall_to_fs_error)?;
         if !kernel_core::process::console_input_allowed() {
             return Err(FsError::NotPermitted);
         }
@@ -910,6 +920,8 @@ impl Inode for TtyDevInode {
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
+        kernel_core::pty::check_console_job_control(true)
+            .map_err(crate::devpts::syscall_to_fs_error)?;
         if !kernel_core::process::console_input_allowed() {
             return Err(FsError::NotPermitted);
         }
@@ -917,6 +929,10 @@ impl Inode for TtyDevInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if kernel_core::tty::has_tostop() {
+            kernel_core::pty::check_console_job_control(false)
+                .map_err(crate::devpts::syscall_to_fs_error)?;
+        }
         let mut session =
             drivers::vga_buffer::ConsoleWrite::begin(kernel_core::current_pid().unwrap_or(0));
         if let Ok(s) = core::str::from_utf8(data) {

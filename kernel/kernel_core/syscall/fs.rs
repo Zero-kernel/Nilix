@@ -5635,6 +5635,14 @@ pub(super) fn sys_sendfile(
         Some(PinnedIoTarget::from_desc(&out_desc, true)?)
     };
 
+    let out_is_console = matches!(out_target.as_ref(), Some(PinnedIoTarget::Console(_)))
+        || (out_desc.pty_endpoint().is_none()
+            && (matches!(out_desc.poll_arm(), crate::poll::PollArm::Console { .. })
+                || out_desc.stat().is_ok_and(|st| {
+                    (st.mode & S_IFMT_MASK) == 0o020000
+                        && (st.rdev == ((5 << 8) | 0) || st.rdev == ((5 << 8) | 1))
+                })));
+
     let mut remaining = count.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
         return Ok(0);
@@ -5644,6 +5652,14 @@ pub(super) fn sys_sendfile(
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
     while remaining > 0 {
+        if out_is_console && crate::tty::has_tostop() {
+            if let Err(e) = crate::pty::check_console_job_control(false) {
+                if total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        }
         if let Some(pid) = current_pid() {
             if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
             {
@@ -6015,6 +6031,14 @@ fn sys_splice_resolved(
         None
     };
 
+    let out_is_console = matches!(out_target.as_ref(), Some(PinnedIoTarget::Console(_)))
+        || (out_desc.pty_endpoint().is_none()
+            && (matches!(out_desc.poll_arm(), crate::poll::PollArm::Console { .. })
+                || out_desc.stat().is_ok_and(|st| {
+                    (st.mode & S_IFMT_MASK) == 0o020000
+                        && (st.rdev == ((5 << 8) | 0) || st.rdev == ((5 << 8) | 1))
+                })));
+
     let mut remaining = len.min(MAX_KERNEL_TRANSFER);
     if remaining == 0 {
         return Ok((0, user_off_in, user_off_out));
@@ -6039,6 +6063,16 @@ fn sys_splice_resolved(
     let mut total: usize = 0;
     let mut since_yield: usize = 0;
     while remaining > 0 {
+        // Check console TOSTOP job control strictly outside any pipe read transaction
+        // so SIGTTOU stop waits never hold `in_pipe.read_inflight`.
+        if out_is_console && crate::tty::has_tostop() {
+            if let Err(e) = crate::pty::check_console_job_control(false) {
+                if total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        }
         // Check signals/abort and yield periodically.
         if let Some(pid) = current_pid() {
             if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
@@ -6066,6 +6100,17 @@ fn sys_splice_resolved(
                 &mut |data| {
                     let w_res = if out_pipe.is_some() {
                         out_desc.pipe_write_partial_opt_nonblock(data, true)
+                    } else if out_is_console {
+                        if matches!(
+                            out_target.as_ref(),
+                            Some(PinnedIoTarget::Console(c)) if c.readable
+                        ) {
+                            Err(SyscallError::EBADF)
+                        } else {
+                            let mut session = console_write_session();
+                            write_console_lossy(&mut session, data);
+                            Ok(data.len())
+                        }
                     } else if let Some(off) = user_off_out {
                         match out_target.as_ref() {
                             Some(PinnedIoTarget::Direct(direct)) => direct.pwrite(off, data),

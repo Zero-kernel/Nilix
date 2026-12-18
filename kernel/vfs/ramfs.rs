@@ -3973,6 +3973,8 @@ impl Inode for RamFsInode {
                     Ok(buf.len())
                 }
                 (5, 0) => {
+                    kernel_core::pty::check_console_job_control(true)
+                        .map_err(crate::devpts::syscall_to_fs_error)?;
                     if !kernel_core::process::console_input_allowed() {
                         return Err(FsError::NotPermitted);
                     }
@@ -4116,6 +4118,8 @@ impl Inode for RamFsInode {
                     Ok(dst.len())
                 }
                 (5, 0) => {
+                    kernel_core::pty::check_console_job_control(true)
+                        .map_err(crate::devpts::syscall_to_fs_error)?;
                     if !kernel_core::process::console_input_allowed() {
                         return Err(FsError::NotPermitted);
                     }
@@ -4214,6 +4218,10 @@ impl Inode for RamFsInode {
                 (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok(data_in.len()),
                 (1, 7) => Err(FsError::NoSpace),
                 (5, 0) | (5, 1) => {
+                    if kernel_core::tty::has_tostop() {
+                        kernel_core::pty::check_console_job_control(false)
+                            .map_err(crate::devpts::syscall_to_fs_error)?;
+                    }
                     let mut session = drivers::vga_buffer::ConsoleWrite::begin(
                         kernel_core::current_pid().unwrap_or(0),
                     );
@@ -4302,6 +4310,10 @@ impl Inode for RamFsInode {
                 (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok((data_in.len(), 0)),
                 (1, 7) => Err(FsError::NoSpace),
                 (5, 0) | (5, 1) => {
+                    if kernel_core::tty::has_tostop() {
+                        kernel_core::pty::check_console_job_control(false)
+                            .map_err(crate::devpts::syscall_to_fs_error)?;
+                    }
                     let mut session = drivers::vga_buffer::ConsoleWrite::begin(
                         kernel_core::current_pid().unwrap_or(0),
                     );
