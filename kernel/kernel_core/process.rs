@@ -7976,10 +7976,6 @@ pub struct Process {
     /// reset to SIG_DFL for caught signals on exec (SIG_IGN preserved).
     /// Shared across a CLONE_SIGHAND group; see `crate::signal::SignalTable`.
     pub sigactions: Arc<crate::signal::SignalTable>,
-    /// The blocked mask saved when a handler frame is built; restored by
-    /// `rt_sigreturn` from THIS field (never from the user-controlled `uc_sigmask`,
-    /// closing a mask-widening SROP). Cleared on exec.
-    pub saved_blocked: u64,
     /// M0 #5 (sub-slice 1b-2): SAME-return handler delivery for a syscall that
     /// BLOCKED and resumed. The per-CPU `frame_ptr` (the live kernel-stack
     /// `SyscallFrame`) is ZEROED by `switch_context` on switch-out
@@ -7992,32 +7988,33 @@ pub struct Process {
     /// wake. The frame VA is per-task-invariant (kernel_stack_top − frame − fpu) and
     /// the kernel stack persists across a block, so a binding captured at this (or a
     /// prior) entry still points at the live frame. Handler SCRATCH: born-clean, NOT
-    /// inherited on fork / CLONE_VM, cleared on exec (exactly like `saved_blocked` /
-    /// `in_signal_handler`).
+    /// inherited on fork / CLONE_VM, cleared on exec (exactly like `signal_frames`).
     pub saved_frame_ptr: u64,
     /// Owner PID of `saved_frame_ptr` (always this task). Re-validated against
     /// `current_pid()` by the owner-checked mutable accessor after republish, so a
     /// stale/corrupt binding can never redirect another task's frame.
     pub saved_frame_owner: u64,
-    /// Nesting guard: true while a handler frame is live (between delivery and
-    /// `rt_sigreturn`). Caps slice-1a nested delivery at one (a second deliverable
-    /// signal stays pending until `rt_sigreturn` clears this). Cleared on exec.
-    /// (The lock-free "any handler installed" fast-path hint is a MONOTONIC GLOBAL,
-    /// `signal::any_handler_installed()`, not a per-task field — an AtomicBool inside
-    /// this Mutex-guarded struct could not be read lock-free anyway.)
-    pub in_signal_handler: bool,
+    /// Live signal-handler frame tracker: tracks delivered handler frames and
+    /// their stack bounds so `rt_sigreturn` validates against a live frame
+    /// (SROP defense) while frames abandoned by `siglongjmp()` are retired once
+    /// the user stack unwinds past them.
+    ///
+    /// Nested signal delivery is gated exclusively by `proc.blocked` (matching
+    /// Linux `kernel/signal.c` + `arch/x86/kernel/signal.c`), never by this
+    /// tracker; `signal_frames.is_empty()` also gates `FastLeafSlot` caching.
+    pub signal_frames: crate::signal_frame::SignalFrameTracker,
 
     /// poll/select (ppoll/pselect6 TIF_RESTORE_SIGMASK analog): when a
     /// ppoll/pselect6 with a temporary signal mask is interrupted by a signal that
     /// is deliverable ONLY under the caller's ORIGINAL mask, the temporary mask is
     /// LEFT installed (so the just-woken signal is delivered under it at the
     /// dispatcher tail) and the original mask is stashed here. It is restored to
-    /// `blocked` either by `maybe_deliver_signal` (as the `saved_blocked` source, so
+    /// `blocked` either by `maybe_deliver_signal` (as the `uc_sigmask` source, so
     /// `rt_sigreturn` lands on the original mask) OR by the dispatcher-tail
     /// `poll_restore_sigmask_tail` on every no-delivery path. `None` = no pending
     /// restore (the common case). Handler-scratch class: born-clean, NOT inherited on
     /// fork/CLONE_VM (stays `None` via `Process::new`), cleared on exec — exactly like
-    /// `saved_blocked`.
+    /// `signal_frames`.
     pub poll_restore_blocked: Option<u64>,
 
     /// per-task alternate signal stack (`sigaltstack(2)`). Inherited on
@@ -9315,10 +9312,9 @@ impl Process {
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
-                saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
-                in_signal_handler: _,
+                signal_frames: _,
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
@@ -9507,11 +9503,10 @@ impl Process {
         // no live handler frame).
         addr_of_mut!((*dst).blocked).write(0);
         addr_of_mut!((*dst).sigactions).write(sigactions);
-        addr_of_mut!((*dst).saved_blocked).write(0);
         // M0 #5 (1b-2): no live syscall-frame binding at birth.
         addr_of_mut!((*dst).saved_frame_ptr).write(0);
         addr_of_mut!((*dst).saved_frame_owner).write(0);
-        addr_of_mut!((*dst).in_signal_handler).write(false);
+        addr_of_mut!((*dst).signal_frames).write(crate::signal_frame::SignalFrameTracker::new());
         // poll/select: no pending ppoll/pselect6 sigmask restore at birth.
         addr_of_mut!((*dst).poll_restore_blocked).write(None);
         // Alternate signal stack disabled and RT queue empty at birth.
@@ -10376,8 +10371,7 @@ impl Process {
         if self.pending_kill.load(Ordering::Acquire)
             || self.ptrace_request_stop_sig != 0
             || self.exec_handoff.is_some()
-            || (!self.in_signal_handler
-                && ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0)
+            || ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0
         {
             return None;
         }
@@ -11293,32 +11287,35 @@ impl Process {
     }
 
     /// G7 (review D3, Linux `recalc_sigpending` with
-    /// `retarget_shared_pending`): run after this task's mask or handler state
-    /// changed. Claimed group signals it now blocks go back to the group, and
-    /// it stays chosen only for group signals it can take now: unblocked ones,
-    /// and none while it runs a handler (frames do not nest here, so a caught
-    /// signal waits until the handler returns). With `mark` (a mask the task
-    /// itself installs: `rt_sigprocmask`, `ppoll`, `pselect6`) it also becomes
-    /// chosen for every group signal it can take, as Linux `set_current_blocked`
-    /// does, so a wait that opens the mask for an already queued signal returns
-    /// at once. Returns whether another member must be chosen for signals this
-    /// task gave up or handed back: call `retarget_shared_signals` after the
-    /// lock is released.
-    pub(crate) fn recalc_shared_signals(&mut self, mark: bool) -> bool {
+    /// `retarget_shared_pending`): run after this task's mask changes. Claimed
+    /// group signals it now blocks go back to the group, and it stays chosen
+    /// only for group signals it currently leaves unblocked (matching Linux,
+    /// where nested delivery is gated solely by `self.blocked`). With `mark`
+    /// (a mask the task itself installs: `rt_sigprocmask`, `rt_sigsuspend`,
+    /// `ppoll`, `pselect6`) it also becomes chosen for every unblocked group
+    /// signal, as Linux `set_current_blocked` does, so a wait that opens the
+    /// mask for an already queued signal returns at once. Returns whether
+    /// another member must be chosen for signals this task gave up or handed
+    /// back: call `retarget_shared_signals` after the lock is released.
+    /// Recalculate `shared_chosen` after a mask change and return the bitmask of
+    /// group-shared signals (`returned | given_up`) that this task just released
+    /// and must hand off via `retarget_shared_signals_mask` after releasing the
+    /// PCB lock.
+    pub(crate) fn recalc_shared_signals_mask(&mut self, mark: bool) -> u64 {
         let returned = self.return_claimed_signals(self.blocked);
         let shared = self.thread_group.shared_pending();
-        let takeable = if self.in_signal_handler {
-            0
-        } else {
-            shared & !self.blocked
-        };
+        let takeable = shared & !self.blocked;
         let given_up = self.shared_chosen & shared & !takeable;
         self.shared_chosen = if mark {
             takeable
         } else {
             self.shared_chosen & takeable
         };
-        returned != 0 || given_up != 0
+        returned | given_up
+    }
+
+    pub(crate) fn recalc_shared_signals(&mut self, mark: bool) -> bool {
+        self.recalc_shared_signals_mask(mark) != 0
     }
 
     /// G7 (review D3): put claimed-but-undelivered group signals in
@@ -12568,6 +12565,7 @@ fn try_recycle_reaped_pcb(
     // `strong_count == 1` and `weak_count == 0` without racing a concurrent
     // `Weak::upgrade()` + `Weak::drop()` interleaving.
     let mut seccomp_to_drop = SeccompState::new();
+    let mut signal_frames_to_drop: Option<crate::signal_frame::SignalFrameStateBox> = None;
     let (eligible, charger_owner_key, child_host_uid, name_cap) = {
         let Some(process_mutex) = Arc::get_mut(&mut process) else {
             drop(fds_to_drop);
@@ -12643,6 +12641,7 @@ fn try_recycle_reaped_pcb(
             proc.pi_boosts = crate::fallible_map::FallibleOrderedMap::new();
             proc.pi_boost_reservation = None;
             seccomp_to_drop = core::mem::replace(&mut proc.seccomp_state, SeccompState::new());
+            signal_frames_to_drop = proc.signal_frames.take_heap_state_and_clear();
             proc.pledge_state = None;
             proc.landlock_domain = None;
             proc.lsm_attrs = None;
@@ -12758,6 +12757,7 @@ fn try_recycle_reaped_pcb(
     };
 
     drop(seccomp_to_drop);
+    drop(signal_frames_to_drop);
     drop(fds_to_drop);
     if !eligible {
         drop(process);
@@ -12900,10 +12900,9 @@ fn try_pop_recycled_pcb_for_fork(
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
-                saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
-                in_signal_handler: _,
+                signal_frames: _,
                 poll_restore_blocked: _,
                 sigaltstack: _,
                 rt_sigqueue: _,
@@ -13091,10 +13090,9 @@ fn try_pop_recycled_pcb_for_fork(
         proc.pending_signals = PendingSignals::new();
         proc.blocked = 0;
         // sigactions already reset on park
-        proc.saved_blocked = 0;
         proc.saved_frame_ptr = 0;
         proc.saved_frame_owner = 0;
-        proc.in_signal_handler = false;
+        proc.signal_frames.clear();
         proc.poll_restore_blocked = None;
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
         // rt_sigqueue already reset on park
@@ -18274,9 +18272,16 @@ pub fn syscall_entry_prepare(
         proc.saved_frame_owner = owner;
         proc.ptrace_orig_rax = syscall_num;
         proc.ptrace_syscall_orig_valid = true;
+        #[cfg(all(target_os = "none", not(feature = "host_harness")))]
+        if !proc.signal_frames.is_empty() && frame_ptr != 0 && owner == pid as u64 {
+            // Retire any signal frames abandoned by `siglongjmp()` once user
+            // RSP has unwound past them, restoring FastLeafSlot eligibility.
+            let user_rsp = unsafe { (*(frame_ptr as *const crate::syscall::SyscallFrame)).rsp };
+            proc.signal_frames.retire_unwound(user_rsp);
+        }
     } else if want_snapshot
         || matches!(syscall_num, 15 | 59 | 322 | 517)
-        || proc.in_signal_handler
+        || !proc.signal_frames.is_empty()
         || proc.exec_handoff.is_some()
         || proc.tracer_pid.is_some()
         || proc.has_seccomp_or_pledge.load(Ordering::Relaxed)
@@ -18354,12 +18359,12 @@ pub fn syscall_entry_prepare(
     //    `maybe_deliver_signal` snapshots the live binding if it did not switch.
     // 3. `all_sigactions_dfl` and `sigactions_non_dfl_mask` stay exact in the
     //    slot for fast paths that depend on default dispositions (e.g. kill-self),
-    //    and `!proc.in_signal_handler` keeps active handler execution uncached.
+    //    and `proc.signal_frames.is_empty()` keeps active handler execution uncached.
     let can_cache = entry_clean
         && no_pending_signals
         && Arc::strong_count(&proc.files) == 1
         && !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
-        && !proc.in_signal_handler;
+        && proc.signal_frames.is_empty();
 
     let cache_base = if can_cache {
         match (creds, creds_extra, ns_tgid_opt, ns_tid_opt) {
@@ -18552,8 +18557,12 @@ pub fn syscall_entry_prepare(
     // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
     // group signals it can no longer take to another member before this call
     // can block.
-    let retarget =
-        (multi_member && proc.recalc_shared_signals(false)).then(|| Arc::clone(&proc.thread_group));
+    let retarget = if multi_member {
+        let released = proc.recalc_shared_signals_mask(false);
+        (released != 0).then(|| (Arc::clone(&proc.thread_group), released))
+    } else {
+        None
+    };
     let proc_arc = Arc::clone(proc_ref);
     drop(proc);
     let cache_payload = cache_base.map(|(c, ntgid, ntid, own_ppid, owning_ns, mut ext, line2)| {
@@ -18577,8 +18586,8 @@ pub fn syscall_entry_prepare(
         (c, ntgid, ntid, ext, line2)
     });
     drop(table);
-    if let Some(group) = retarget {
-        retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget {
+        retarget_shared_signals_mask(pid, &group, released);
     }
     let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
         cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
@@ -18630,11 +18639,15 @@ pub fn syscall_entry_safe_point(
     // mask without a recalculation (that path cannot take PROCESS_TABLE). Hand
     // group signals it can no longer take to another member before this call
     // can block.
-    let retarget =
-        (multi_member && proc.recalc_shared_signals(false)).then(|| Arc::clone(&proc.thread_group));
+    let retarget = if multi_member {
+        let released = proc.recalc_shared_signals_mask(false);
+        (released != 0).then(|| (Arc::clone(&proc.thread_group), released))
+    } else {
+        None
+    };
     drop(proc);
-    if let Some(group) = retarget {
-        retarget_shared_signals(pid, &group);
+    if let Some((group, released)) = retarget {
+        retarget_shared_signals_mask(pid, &group, released);
     }
     decision
 }
@@ -22631,8 +22644,9 @@ mod thread_group_tests {
         assert_eq!(group.shared_pending(), usr1.bit());
 
         // A member that installs a mask letting a queued group signal through
-        // becomes chosen for it (Linux set_current_blocked), and gives it up
-        // while it runs a handler. Without `mark` nothing new is chosen.
+        // becomes chosen for it (Linux set_current_blocked), even while inside
+        // another signal handler, and gives it up only when blocking the signal.
+        // Without `mark` nothing new is chosen.
         {
             let mut l = leader.lock();
             assert!(!l.recalc_shared_signals(false));
@@ -22640,10 +22654,25 @@ mod thread_group_tests {
             assert!(!l.recalc_shared_signals(true));
             assert_eq!(l.shared_chosen, usr1.bit());
             assert_eq!(l.wait_pending_bits(), usr1.bit());
-            l.in_signal_handler = true;
+            // Inside a handler with usr1 still unblocked: remains eligible for
+            // nested delivery (matching Linux).
+            l.signal_frames.push(
+                0x7fff_f000,
+                crate::signal_frame::SignalFrameRecord::new(
+                    0x7fff_e808,
+                    0x7fff_0000,
+                    0x8000_0000,
+                    None,
+                ),
+            );
+            assert!(!l.recalc_shared_signals(false));
+            assert_eq!(l.shared_chosen, usr1.bit());
+            // Blocking usr1 hands it back to the group.
+            l.blocked |= usr1.bit();
             assert!(l.recalc_shared_signals(false));
             assert_eq!(l.shared_chosen, 0);
-            l.in_signal_handler = false;
+            l.blocked &= !usr1.bit();
+            l.signal_frames.clear();
             assert!(!l.recalc_shared_signals(true));
         }
 
@@ -23190,16 +23219,30 @@ mod thread_group_tests {
             3
         );
 
-        // A named member inside a handler cannot take a caught signal until it
-        // returns: a member that can is preferred, and with none the named
-        // member still keeps it.
+        // Linux `wants_signal()`: nested delivery is gated by `blocked`, not by
+        // `signal_handler_depth`. A named member inside a handler with the
+        // signal unblocked still receives it directly; blocking it prefers a
+        // sibling that leaves it unblocked.
         leader.lock().blocked = 0;
-        live.lock().in_signal_handler = true;
+        live.lock().signal_frames.push(
+            0x7fff_f000,
+            crate::signal_frame::SignalFrameRecord::new(
+                0x7fff_e808,
+                0x7fff_0000,
+                0x8000_0000,
+                None,
+            ),
+        );
+        assert_eq!(
+            select_process_directed_target_locked(&table, 3, &group, BIT),
+            3
+        );
+        live.lock().blocked = BIT;
         assert_eq!(
             select_process_directed_target_locked(&table, 3, &group, BIT),
             1
         );
-        leader.lock().in_signal_handler = true;
+        leader.lock().blocked = BIT;
         assert_eq!(
             select_process_directed_target_locked(&table, 3, &group, BIT),
             3
@@ -24336,7 +24379,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let own_group: Arc<ThreadGroup>;
         let last_live: bool;
         let mut dropped_handoff: Option<Box<ExecHandoff>> = None;
-        let retarget_group: Option<Arc<ThreadGroup>>;
+        let retarget_group: Option<(Arc<ThreadGroup>, u64)>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
         let exit_seccomp: SeccompState;
@@ -24565,8 +24608,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // delivered go back to the group, and if it was the member chosen
             // for them another one is chosen below.
             let returned = proc.return_claimed_signals(u64::MAX);
-            let chosen = core::mem::take(&mut proc.shared_chosen) != 0;
-            retarget_group = (returned != 0 || chosen).then(|| Arc::clone(&proc.thread_group));
+            let chosen = core::mem::take(&mut proc.shared_chosen);
+            let released = returned | chosen;
+            retarget_group = (released != 0).then(|| (Arc::clone(&proc.thread_group), released));
             // exec step 2 (review F5/F6): a handoff this leader never
             // took is dropped now, not when the zombie is reaped; its fd-table
             // owner count goes back first (descriptors drop after the lock).
@@ -24630,8 +24674,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(handoff_fds);
         drop(exit_fds);
         drop(exit_seccomp);
-        if let Some(group) = retarget_group {
-            retarget_shared_signals(pid, &group);
+        if let Some((group, released)) = retarget_group {
+            retarget_shared_signals_mask(pid, &group, released);
         }
 
         // Drop the pid from the IRQ-kill non-runnable set NOW —
@@ -26254,9 +26298,9 @@ fn select_process_directed_target_locked(
         {
             continue;
         }
-        // A member inside a handler cannot take a caught signal until the
-        // handler returns (review D3): prefer one that can.
-        let unblocked = proc.blocked & bit == 0 && !proc.in_signal_handler;
+        // Linux `wants_signal()`: any live thread that leaves the signal
+        // unblocked can deliver it (even while inside another signal handler).
+        let unblocked = proc.blocked & bit == 0;
         drop(proc);
         if member == pid {
             if unblocked {
@@ -26320,26 +26364,33 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
     kick
 }
 
-/// G7 (review D3, Linux `retarget_shared_pending`): choose another live
-/// member of `pid`'s group that does not block one of the group's pending
-/// signals, mark it as the chosen member and wake it if it waits. Called when
-/// the chosen task exits or blocks the signals it was chosen for. A member
-/// inside a handler is not chosen (it cannot take a caught signal until the
-/// handler returns, and takes it then by itself).
-pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) -> bool {
+/// G7 (review D3, Linux `retarget_shared_pending`): choose live members of
+/// `pid`'s group that do not block the released group-shared signal bits in
+/// `mask`, intersecting with `group.shared_pending()` so signals still owned by
+/// another member are never stolen. Continues scanning until every released
+/// pending bit has a recipient or the table is exhausted.
+pub(crate) fn retarget_shared_signals_mask(
+    pid: ProcessId,
+    group: &Arc<ThreadGroup>,
+    mask: u64,
+) -> bool {
     // A lone task has no one to hand to; skip the table scan.
-    if group.exiting.load(Ordering::Acquire) || group.members() <= 1 {
+    if mask == 0 || group.exiting.load(Ordering::Acquire) || group.members() <= 1 {
         return false;
     }
-    let pending = group.shared_pending();
-    if pending == 0 {
+    let mut remaining = group.shared_pending() & mask;
+    if remaining == 0 {
         return false;
     }
     let mut kick = false;
+    let mut retargeted_any = false;
     {
         let table = PROCESS_TABLE.read();
         let now_tick = crate::get_ticks();
         for (member, slot) in table.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
             if member == pid {
                 continue;
             }
@@ -26354,18 +26405,24 @@ pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) 
                     proc.state,
                     ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
                 )
-                || proc.in_signal_handler
-                || pending & !proc.blocked == 0
             {
                 continue;
             }
-            proc.shared_chosen |= pending & !proc.blocked;
+            let accepted = remaining & !proc.blocked;
+            if accepted == 0 {
+                continue;
+            }
+            proc.shared_chosen |= accepted;
+            remaining &= !accepted;
+            retargeted_any = true;
             if proc.state == ProcessState::Blocked && !proc.stopped {
                 proc.enter_ready_at(now_tick);
                 kick = true;
             }
-            break;
         }
+    }
+    if retargeted_any {
+        bump_syscall_slow_event_seq();
     }
     if kick {
         let _ = crate::signal::kernel_kick_published();

@@ -1574,6 +1574,7 @@ pub(super) fn exec_from_bytes(
         displaced_environ,
         displaced_cmdline,
         displaced_lsm_attrs,
+        displaced_signal_frames,
         non_setid_creds_arc,
         vfork_parent_to_wake,
         old_mm_ptr_for_uring,
@@ -1881,11 +1882,11 @@ pub(super) fn exec_from_bytes(
 
         // M0 item 5: POSIX exec signal semantics. Caught signals (a real handler)
         // reset to SIG_DFL; SIG_IGN dispositions are PRESERVED; the blocked mask and
-        // the pending set are PRESERVED. The handler scratch state
-        // (saved_blocked / in_signal_handler) is cleared — a live handler frame can
-        // never survive the address-space replacement. (The monotonic global
-        // any-handler hint is intentionally not reset; a stale-true hint only costs a
-        // redundant pending scan, never incorrect delivery.)
+        // the pending set are PRESERVED. The handler scratch state (`signal_frames`)
+        // is cleared — a live handler frame can never survive the address-space
+        // replacement. (The monotonic global any-handler hint is intentionally not
+        // reset; a stale-true hint only costs a redundant pending scan, never
+        // incorrect delivery.)
         // EXEC-SIGNAL-SAFEPOINT-CONJUNCTION leg (b) — the SOLE handler-reset path,
         // extracted to `reset_sigactions_for_exec` so its self-test is a TRUE witness of the
         // production reset, and the maybe_deliver_signal `exec_in_progress` tripwire (legs a/c
@@ -1901,10 +1902,9 @@ pub(super) fn exec_from_bytes(
             reset_sigactions_for_exec(&mut actions);
             proc.sigactions.finish_exec_reset_locked(&actions);
         }
-        proc.saved_blocked = 0;
+        let displaced_signal_frames = proc.signal_frames.take_heap_state_and_clear();
         // Keep the active task-owned kernel-stack frame. Exec replaces user
         // memory, but SYSRET and return-time signal delivery still consume it.
-        proc.in_signal_handler = false;
         // Clear stale ptrace stop latch across image replacement, and if
         // this process is traced (`PTRACE_TRACEME` or attached), schedule the
         // mandatory post-exec stop (`PTRACE_EVENT_EXEC` if `PTRACE_O_TRACEEXEC`,
@@ -2044,6 +2044,7 @@ pub(super) fn exec_from_bytes(
             displaced_environ,
             displaced_cmdline,
             displaced_lsm_attrs,
+            displaced_signal_frames,
             non_setid_creds_arc,
             vfork_parent_to_wake,
             old_mm_ptr_for_uring,
@@ -2054,6 +2055,7 @@ pub(super) fn exec_from_bytes(
     drop(displaced_environ);
     drop(displaced_cmdline);
     drop(displaced_lsm_attrs);
+    drop(displaced_signal_frames);
 
     // N-1 / N-12: Cancel all pre-exec io_uring async requests, multishot ops,
     // deferred chains, provided buffers, and SQPOLL/ring state owned by this

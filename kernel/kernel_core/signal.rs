@@ -1361,12 +1361,14 @@ pub(crate) enum DeliveryMode {
 }
 
 /// Select real work without allowing an inert low bit to starve another signal.
-/// Callers supply a coherent PCB-locked snapshot. Handler recursion is deferred;
-/// an unblocked default terminate/stop remains actionable during a handler.
+/// Callers supply a coherent PCB-locked snapshot. Matches Linux semantics:
+/// nested signal delivery is gated exclusively by `blocked` (never by an
+/// in-handler boolean), so unblocked caught signals (e.g. `SA_NODEFER`, a
+/// different unblocked signal, or a signal unmasked by `rt_sigsuspend`) are
+/// immediately selectable while inside an active signal handler.
 pub(crate) fn select_for_delivery(
     pending: u64,
     blocked: u64,
-    in_handler: bool,
     sigactions: &[SigAction; NSIG],
     mode: DeliveryMode,
 ) -> Option<Signal> {
@@ -1377,7 +1379,7 @@ pub(crate) fn select_for_delivery(
             return Some(signal);
         }
         match resolve_disposition(sigactions, signal) {
-            Disposition::Handler { .. } if !in_handler => return Some(signal),
+            Disposition::Handler { .. } => return Some(signal),
             Disposition::Default(SignalAction::Terminate | SignalAction::Stop)
                 if matches!(mode, DeliveryMode::AnyActionable) =>
             {
@@ -1521,17 +1523,11 @@ mod delivery_tests {
         let actions = default_sigactions();
         for sig in [Signal::SIGTERM, Signal::SIGTSTP] {
             assert_eq!(
-                select_for_delivery(
-                    sig.bit(),
-                    sig.bit(),
-                    false,
-                    &actions,
-                    DeliveryMode::AnyActionable
-                ),
+                select_for_delivery(sig.bit(), sig.bit(), &actions, DeliveryMode::AnyActionable),
                 None
             );
             assert_eq!(
-                select_for_delivery(sig.bit(), 0, false, &actions, DeliveryMode::AnyActionable),
+                select_for_delivery(sig.bit(), 0, &actions, DeliveryMode::AnyActionable),
                 Some(sig)
             );
         }
@@ -1548,29 +1544,43 @@ mod delivery_tests {
         actions[(Signal::SIGUSR1.as_u8() - 1) as usize].handler = 0x400000;
         let pending = Signal::SIGHUP.bit() | Signal::SIGUSR1.bit() | Signal::SIGKILL.bit();
         assert_eq!(
-            select_for_delivery(pending, 0, false, &actions, DeliveryMode::HandlerOnly),
+            select_for_delivery(pending, 0, &actions, DeliveryMode::HandlerOnly),
             Some(Signal::SIGUSR1)
         );
     }
 
     #[test]
-    fn live_handler_defers_caught_signal_but_not_unblocked_default() {
+    fn caught_signal_selection_is_gated_by_blocked_mask_not_handler_nesting() {
         let mut actions = default_sigactions();
+        let sigpwr = Signal::from_raw(30).unwrap();
         actions[(Signal::SIGUSR1.as_u8() - 1) as usize].handler = 0x400000;
+        actions[(sigpwr.as_u8() - 1) as usize].handler = 0x401000;
         let pending = Signal::SIGUSR1.bit() | Signal::SIGTERM.bit();
+        // Unblocked caught signal is selectable even when another signal is pending.
         assert_eq!(
-            select_for_delivery(pending, 0, true, &actions, DeliveryMode::AnyActionable),
-            Some(Signal::SIGTERM)
+            select_for_delivery(pending, 0, &actions, DeliveryMode::AnyActionable),
+            Some(Signal::SIGUSR1)
         );
+        // Blocking SIGUSR1 (e.g. while inside its own handler) defers it to SIGTERM.
         assert_eq!(
             select_for_delivery(
                 pending,
-                Signal::SIGTERM.bit(),
-                true,
+                Signal::SIGUSR1.bit(),
                 &actions,
                 DeliveryMode::AnyActionable
             ),
-            None
+            Some(Signal::SIGTERM)
+        );
+        // Unmasking SIGPWR via rt_sigsuspend (blocking all others) makes SIGPWR deliverable.
+        let sigsuspend_mask = !(sigpwr.bit());
+        assert_eq!(
+            select_for_delivery(
+                sigpwr.bit() | Signal::SIGTERM.bit(),
+                sigsuspend_mask,
+                &actions,
+                DeliveryMode::AnyActionable
+            ),
+            Some(sigpwr)
         );
     }
 
@@ -1593,16 +1603,10 @@ mod delivery_tests {
 /// A blocked syscall must unwind for caught signals or catchable default
 /// terminate/stop actions. Uncatchables retain their dedicated kill/stop path.
 /// An inert low bit cannot hide later actionable work.
-fn signal_is_deliverable(
-    pending: u64,
-    blocked: u64,
-    in_handler: bool,
-    sigactions: &[SigAction; NSIG],
-) -> bool {
+fn signal_is_deliverable(pending: u64, blocked: u64, sigactions: &[SigAction; NSIG]) -> bool {
     select_for_delivery(
         pending & !uncatchable_mask(),
         blocked,
-        in_handler,
         sigactions,
         DeliveryMode::AnyActionable,
     )
@@ -1624,7 +1628,7 @@ fn signal_is_deliverable(
 /// instead to avoid the re-lock. Common scenarios:
 /// - ppoll/pselect6 sigmask restore (syscall.rs:18623) — already holds proc guard for sigmask stash
 /// - should_abort_pending_block callsites — already inside the Blocked-commit critical section
-/// - Signal delivery epilogues — guard held to update in_signal_handler / blocked / pending
+/// - Signal delivery epilogues — guard held to update signal_handler_depth / blocked / pending
 ///
 /// See [`has_deliverable_signal_locked`] for the lock-free variant when the guard is already held.
 ///
@@ -1642,7 +1646,6 @@ pub(crate) fn has_ptrace_stop_signal_locked(proc: &crate::process::Process) -> b
     select_for_delivery(
         proc.wait_pending_bits(),
         proc.blocked,
-        proc.in_signal_handler,
         &actions,
         DeliveryMode::AnyUnblocked,
     )
@@ -1660,7 +1663,6 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
     if signal_is_deliverable(
         proc.wait_pending_bits() | ptrace_bit,
         proc.blocked,
-        proc.in_signal_handler,
         &actions,
     ) {
         return true;
@@ -1669,7 +1671,6 @@ pub fn has_deliverable_signal(pid: ProcessId) -> bool {
         && select_for_delivery(
             proc.wait_pending_bits(),
             proc.blocked,
-            proc.in_signal_handler,
             &actions,
             DeliveryMode::AnyUnblocked,
         )
@@ -1730,7 +1731,7 @@ pub fn has_pending_sigkill(pid: ProcessId) -> bool {
 /// provided `&Process` guard. Its only acquisition is the `SignalTable` leaf lock, taken
 /// briefly for the disposition snapshot; the order is always PCB -> SignalTable. The caller MUST
 /// hold the Process lock for the task being checked, and that lock MUST cover the entire read of
-/// `pending_signals`, `blocked` and `in_signal_handler` to ensure a consistent snapshot.
+/// `pending_signals` and `blocked` to ensure a consistent snapshot.
 ///
 /// **When you do NOT hold `&Process`:** Use [`has_deliverable_signal`] instead, which acquires
 /// the lock internally. Calling this function without holding the lock is a **data race** (reads
@@ -1749,19 +1750,13 @@ pub fn has_pending_sigkill(pid: ProcessId) -> bool {
 pub fn has_deliverable_signal_locked(proc: &crate::process::Process) -> bool {
     let actions = proc.sigactions.lock();
     let ptrace_bit = proc.ptrace_pending_bits();
-    if signal_is_deliverable(
-        proc.pending_bits() | ptrace_bit,
-        proc.blocked,
-        proc.in_signal_handler,
-        &actions,
-    ) {
+    if signal_is_deliverable(proc.pending_bits() | ptrace_bit, proc.blocked, &actions) {
         return true;
     }
     proc.tracer_pid.is_some()
         && select_for_delivery(
             proc.pending_bits(),
             proc.blocked,
-            proc.in_signal_handler,
             &actions,
             DeliveryMode::AnyUnblocked,
         )
@@ -1794,7 +1789,6 @@ pub fn should_abort_pending_block(proc: &crate::process::Process) -> bool {
     if signal_is_deliverable(
         proc.wait_pending_bits() | ptrace_bit,
         proc.blocked,
-        proc.in_signal_handler,
         &actions,
     ) {
         return true;
@@ -1803,7 +1797,6 @@ pub fn should_abort_pending_block(proc: &crate::process::Process) -> bool {
         && select_for_delivery(
             proc.wait_pending_bits(),
             proc.blocked,
-            proc.in_signal_handler,
             &actions,
             DeliveryMode::AnyUnblocked,
         )
@@ -2429,6 +2422,29 @@ fn send_signal_inner_pinned(
     )
 }
 
+/// Hosted test helper exercising the process-directed self-signal fast path
+/// (`verified_self = true`, `SignalScope::Process`) directly against a fixture PCB.
+#[cfg(test)]
+pub(crate) fn send_signal_with_info_for_test_arc(
+    proc_arc: &ProcessArc,
+    signal: Signal,
+    explicit_info: Option<SigInfo>,
+) {
+    let pid = proc_arc.lock().pid;
+    let _ = send_signal_inner_with_arc(
+        pid,
+        Arc::clone(proc_arc),
+        signal,
+        false,
+        true,
+        SignalScope::Process,
+        explicit_info,
+        false,
+        None,
+        None,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_signal_inner_with_arc(
     pid: ProcessId,
@@ -2655,8 +2671,8 @@ fn send_signal_inner_with_arc(
         let direct_self_handler = is_self_signal
             && matches!(scope, SignalScope::Process)
             && proc.thread_group.members() == 1
-            && !proc.in_signal_handler
             && (proc.blocked & signal.bit()) == 0
+            && (proc.pending_bits() & signal.bit()) == 0
             && proc.tracer_pid.is_none()
             && !signal.is_stop()
             && !signal.is_continue()
@@ -2732,7 +2748,6 @@ fn send_signal_inner_with_arc(
                 && select_for_delivery(
                     proc.wait_pending_bits(),
                     proc.blocked,
-                    proc.in_signal_handler,
                     &sa,
                     DeliveryMode::AnyUnblocked,
                 )
@@ -2744,12 +2759,8 @@ fn send_signal_inner_with_arc(
             let should_wake = matches!(disposition, Disposition::Handler { .. })
                 && (proc.state == ProcessState::Blocked || wake_sleeping)
                 && !proc.stopped
-                && (signal_is_deliverable(
-                    proc.pending_bits(),
-                    proc.blocked,
-                    proc.in_signal_handler,
-                    &sa,
-                ) || wake_for_ptrace);
+                && (signal_is_deliverable(proc.pending_bits(), proc.blocked, &sa)
+                    || wake_for_ptrace);
             (disposition, should_wake)
         };
         match disposition {
@@ -2875,15 +2886,13 @@ fn send_signal_inner_with_arc(
             }
             group_job_control = Some(true);
         }
-        // G7 (review D3): the selection read this member's mask without
-        // its lock held, and a member inside a handler cannot take a caught
-        // signal; if the queued signal is still waiting and this member cannot
-        // take it now, another member is chosen.
+        // G7 (review D3): the selection read this member's mask without its
+        // lock held; if the queued signal is still waiting and this member now
+        // blocks it, hand it to another member.
         if matches!(scope, SignalScope::Process)
             && proc.thread_group.members() > 1
             && proc.thread_group.shared_pending() & signal.bit() != 0
-            && (proc.blocked & signal.bit() != 0
-                || (proc.in_signal_handler && matches!(disposition, Disposition::Handler { .. })))
+            && proc.blocked & signal.bit() != 0
         {
             proc.shared_chosen &= !signal.bit();
             retarget_group = Some(Arc::clone(&proc.thread_group));
@@ -2897,7 +2906,7 @@ fn send_signal_inner_with_arc(
     }
 
     if let Some(group) = retarget_group {
-        if process::retarget_shared_signals(pid, &group) {
+        if process::retarget_shared_signals_mask(pid, &group, signal.bit()) {
             // C3 repair 3 audit fix (F3): retarget_shared_signals already
             // drained `published[this]` and kicked all CPUs published so far.
             needs_kick = false;
@@ -3111,55 +3120,47 @@ pub fn run_signal_self_test() {
     // excludes uncatchables, and applies the non-nested handler-frame policy.
     let clean = default_sigactions();
     let usr1 = Signal::SIGUSR1.bit();
-    // (a) in_handler => defer (anti-spurious-EINTR).
+    // (a) nothing pending => false.
+    assert!(!signal_is_deliverable(0, 0, &table), "no pending => false");
+    // (b) lowest deliverable Handler bit => true.
     assert!(
-        !signal_is_deliverable(usr1, 0, true, &table),
-        "in_handler => defer"
-    );
-    // (b) nothing pending => false.
-    assert!(
-        !signal_is_deliverable(0, 0, false, &table),
-        "no pending => false"
-    );
-    // (c) lowest deliverable Handler bit => true.
-    assert!(
-        signal_is_deliverable(usr1, 0, false, &table),
+        signal_is_deliverable(usr1, 0, &table),
         "handler pending => true"
     );
-    // (d) SIG_IGN => false.
+    // (c) SIG_IGN => false.
     assert!(
-        !signal_is_deliverable(Signal::SIGUSR2.bit(), 0, false, &table),
+        !signal_is_deliverable(Signal::SIGUSR2.bit(), 0, &table),
         "SIG_IGN => false"
     );
-    // (e) An unblocked default SIGTERM needs safe-point processing.
+    // (d) An unblocked default SIGTERM needs safe-point processing.
     assert!(
-        signal_is_deliverable(Signal::SIGTERM.bit(), 0, false, &clean),
+        signal_is_deliverable(Signal::SIGTERM.bit(), 0, &clean),
         "Default(Terminate) requires safe-point delivery"
     );
-    // (f) An unblocked default SIGTSTP needs safe-point processing.
+    // (e) An unblocked default SIGTSTP needs safe-point processing.
     assert!(
-        signal_is_deliverable(Signal::SIGTSTP.bit(), 0, false, &clean),
+        signal_is_deliverable(Signal::SIGTSTP.bit(), 0, &clean),
         "Default(Stop) requires safe-point delivery"
     );
-    // (g) Default(Continue) SIGCONT => false.
+    // (f) Default(Continue) SIGCONT => false.
     assert!(
-        !signal_is_deliverable(Signal::SIGCONT.bit(), 0, false, &clean),
+        !signal_is_deliverable(Signal::SIGCONT.bit(), 0, &clean),
         "Default(Continue) => false"
     );
-    // (h) handler signal pending but BLOCKED => false.
+    // (g) handler signal pending but BLOCKED => false.
     assert!(
-        !signal_is_deliverable(usr1, usr1, false, &table),
+        !signal_is_deliverable(usr1, usr1, &table),
         "blocked handler => false"
     );
-    // (i) A lower default-terminate bit is also actionable.
+    // (h) A lower default-terminate bit is also actionable.
     assert!(
-        signal_is_deliverable((1u64 << 0) | usr1, 0, false, &table),
+        signal_is_deliverable((1u64 << 0) | usr1, 0, &table),
         "lowest default bit remains actionable"
     );
-    // (j) a SIGKILL bit IS in pending&!blocked (send_signal sets it; SIGKILL is unblockable),
+    // (i) a SIGKILL bit IS in pending&!blocked (send_signal sets it; SIGKILL is unblockable),
     //     but the uncatchable mask-out keeps it off the signal-EINTR leg.
     assert!(
-        !signal_is_deliverable(Signal::SIGKILL.bit(), 0, false, &table),
+        !signal_is_deliverable(Signal::SIGKILL.bit(), 0, &table),
         "SIGKILL masked out of the deliverable set"
     );
 
