@@ -2672,7 +2672,7 @@ fn send_signal_inner_with_arc(
             && matches!(scope, SignalScope::Process)
             && proc.thread_group.members() == 1
             && (proc.blocked & signal.bit()) == 0
-            && (proc.thread_group.shared_pending() & signal.bit()) == 0
+            && (proc.pending_bits() & signal.bit()) == 0
             && proc.tracer_pid.is_none()
             && !signal.is_stop()
             && !signal.is_continue()

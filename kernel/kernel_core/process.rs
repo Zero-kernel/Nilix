@@ -7976,10 +7976,6 @@ pub struct Process {
     /// reset to SIG_DFL for caught signals on exec (SIG_IGN preserved).
     /// Shared across a CLONE_SIGHAND group; see `crate::signal::SignalTable`.
     pub sigactions: Arc<crate::signal::SignalTable>,
-    /// The blocked mask saved when a handler frame is built; restored by
-    /// `rt_sigreturn` from THIS field (never from the user-controlled `uc_sigmask`,
-    /// closing a mask-widening SROP). Cleared on exec.
-    pub saved_blocked: u64,
     /// M0 #5 (sub-slice 1b-2): SAME-return handler delivery for a syscall that
     /// BLOCKED and resumed. The per-CPU `frame_ptr` (the live kernel-stack
     /// `SyscallFrame`) is ZEROED by `switch_context` on switch-out
@@ -7992,8 +7988,7 @@ pub struct Process {
     /// wake. The frame VA is per-task-invariant (kernel_stack_top − frame − fpu) and
     /// the kernel stack persists across a block, so a binding captured at this (or a
     /// prior) entry still points at the live frame. Handler SCRATCH: born-clean, NOT
-    /// inherited on fork / CLONE_VM, cleared on exec (exactly like `saved_blocked` /
-    /// `signal_handler_depth`).
+    /// inherited on fork / CLONE_VM, cleared on exec (exactly like `signal_frames`).
     pub saved_frame_ptr: u64,
     /// Owner PID of `saved_frame_ptr` (always this task). Re-validated against
     /// `current_pid()` by the owner-checked mutable accessor after republish, so a
@@ -8014,12 +8009,12 @@ pub struct Process {
     /// is deliverable ONLY under the caller's ORIGINAL mask, the temporary mask is
     /// LEFT installed (so the just-woken signal is delivered under it at the
     /// dispatcher tail) and the original mask is stashed here. It is restored to
-    /// `blocked` either by `maybe_deliver_signal` (as the `saved_blocked` source, so
+    /// `blocked` either by `maybe_deliver_signal` (as the `uc_sigmask` source, so
     /// `rt_sigreturn` lands on the original mask) OR by the dispatcher-tail
     /// `poll_restore_sigmask_tail` on every no-delivery path. `None` = no pending
     /// restore (the common case). Handler-scratch class: born-clean, NOT inherited on
     /// fork/CLONE_VM (stays `None` via `Process::new`), cleared on exec — exactly like
-    /// `saved_blocked`.
+    /// `signal_frames`.
     pub poll_restore_blocked: Option<u64>,
 
     /// per-task alternate signal stack (`sigaltstack(2)`). Inherited on
@@ -9317,7 +9312,6 @@ impl Process {
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
-                saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
                 signal_frames: _,
@@ -9509,7 +9503,6 @@ impl Process {
         // no live handler frame).
         addr_of_mut!((*dst).blocked).write(0);
         addr_of_mut!((*dst).sigactions).write(sigactions);
-        addr_of_mut!((*dst).saved_blocked).write(0);
         // M0 #5 (1b-2): no live syscall-frame binding at birth.
         addr_of_mut!((*dst).saved_frame_ptr).write(0);
         addr_of_mut!((*dst).saved_frame_owner).write(0);
@@ -12564,6 +12557,7 @@ fn try_recycle_reaped_pcb(
     // `strong_count == 1` and `weak_count == 0` without racing a concurrent
     // `Weak::upgrade()` + `Weak::drop()` interleaving.
     let mut seccomp_to_drop = SeccompState::new();
+    let mut signal_frames_to_drop: Option<crate::signal_frame::SignalFrameStateBox> = None;
     let (eligible, charger_owner_key, child_host_uid, name_cap) = {
         let Some(process_mutex) = Arc::get_mut(&mut process) else {
             drop(fds_to_drop);
@@ -12639,6 +12633,7 @@ fn try_recycle_reaped_pcb(
             proc.pi_boosts = crate::fallible_map::FallibleOrderedMap::new();
             proc.pi_boost_reservation = None;
             seccomp_to_drop = core::mem::replace(&mut proc.seccomp_state, SeccompState::new());
+            signal_frames_to_drop = proc.signal_frames.take_heap_state_and_clear();
             proc.pledge_state = None;
             proc.landlock_domain = None;
             proc.lsm_attrs = None;
@@ -12754,6 +12749,7 @@ fn try_recycle_reaped_pcb(
     };
 
     drop(seccomp_to_drop);
+    drop(signal_frames_to_drop);
     drop(fds_to_drop);
     if !eligible {
         drop(process);
@@ -12896,7 +12892,6 @@ fn try_pop_recycled_pcb_for_fork(
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
-                saved_blocked: _,
                 saved_frame_ptr: _,
                 saved_frame_owner: _,
                 signal_frames: _,
@@ -13087,7 +13082,6 @@ fn try_pop_recycled_pcb_for_fork(
         proc.pending_signals = PendingSignals::new();
         proc.blocked = 0;
         // sigactions already reset on park
-        proc.saved_blocked = 0;
         proc.saved_frame_ptr = 0;
         proc.saved_frame_owner = 0;
         proc.signal_frames.clear();

@@ -208,6 +208,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             proc.blocked,
             proc.ptrace_irq_rip_rflags.rip_rflags(),
             stack_floor_committed,
+            !proc.signal_frames.has_heap_state(),
         ))
     })??;
 
@@ -225,6 +226,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         old_blocked,
         syscall_overlay,
         stack_floor_committed,
+        needs_frame_state,
     ) = snap;
 
     // Unlocked Phase 2: stage context + in-place xsave64 into 64B-aligned sigframe.
@@ -308,6 +310,11 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         terminate_bad_signal_frame(pid);
     }
 
+    let mut staged_frame_state = needs_frame_state
+        .then(crate::signal_frame::try_alloc_signal_frame_state)
+        .flatten();
+    let mut unused_frame_state = None;
+
     // Lock #2: single-lock commit with race re-validation.
     let committed = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         if proc.saved_frame_ptr != entry_fp
@@ -334,7 +341,6 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
         }
         proc.ptrace_irq_rip_rflags.clear();
-        proc.saved_blocked = old_blocked;
         let mut newmask = old_blocked | sa_mask;
         if sa_flags & crate::signal::SA_NODEFER == 0 {
             newmask |= signal.bit();
@@ -349,10 +355,15 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             true,
         );
         proc.blocked = newmask & !uncatchable_mask();
+        if let Some(boxed) = staged_frame_state.take() {
+            unused_frame_state = proc.signal_frames.install_heap_state(boxed);
+        }
         proc.signal_frames.push(ctx.rsp, frame_rec);
         crate::process::bump_syscall_slow_event_seq();
         true
     })?;
+    drop(unused_frame_state);
+    drop(staged_frame_state);
     if !committed {
         return None;
     }
@@ -530,7 +541,6 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
             proc.ptrace_irq_rip_rflags.clear();
         }
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
-        proc.saved_blocked = 0;
         let _ = proc.signal_frames.pop_on_sigreturn();
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
@@ -1432,23 +1442,41 @@ pub(super) fn sys_rt_sigaction(
         verify_user_memory(oldact as *const u8, SIGACTION_BYTES, true)?;
     }
 
+    // Lazily pre-allocate the per-task signal-frame tracker state outside PCB
+    // locks when installing a custom handler so future deliveries (including
+    // IRQ-return deliveries) can record full stack bounds with zero allocation.
+    let prefetched_frame_state = if new_act.is_some_and(|na| na.is_handler()) {
+        let needs_state = !proc_arc.lock().signal_frames.has_heap_state();
+        needs_state
+            .then(crate::signal_frame::try_alloc_signal_frame_state)
+            .flatten()
+    } else {
+        None
+    };
+
     // Install + capture the old disposition. If a real handler is installed, trip the
     // monotonic global delivery hint so the syscall-return hook starts scanning.
-    let old = {
+    let (old, unused_frame_state) = {
         // The table may be shared by a CLONE_SIGHAND group; the table
         // lock (PCB -> SignalTable leaf) makes read-old/write-new atomic.
-        let proc = proc_arc.lock();
+        let mut proc = proc_arc.lock();
         let old = match new_act {
             Some(na) => proc.sigactions.replace(idx, na),
             None => proc.sigactions.get(idx),
         };
-        if let Some(na) = new_act {
+        let unused = if let Some(na) = new_act {
             if na.is_handler() {
                 crate::signal::note_handler_installed();
+                prefetched_frame_state.and_then(|s| proc.signal_frames.install_heap_state(s))
+            } else {
+                prefetched_frame_state
             }
-        }
-        old
+        } else {
+            prefetched_frame_state
+        };
+        (old, unused)
     };
+    drop(unused_frame_state);
 
     if !oldact.is_null() {
         let mut b = [0u8; SIGACTION_BYTES];
@@ -1656,7 +1684,7 @@ fn block_until_signal(pid: ProcessId, entry_proc: Option<&ProcessArc>) {
 ///
 /// The temporary mask stays active while blocked and across the syscall-return
 /// safe point so the interrupting handler is delivered under it while
-/// `saved_blocked` records the caller's original mask (restored by
+/// `uc_sigmask` records the caller's original mask (restored by
 /// `rt_sigreturn`). Always returns `EINTR` and is never restarted by
 /// `SA_RESTART`.
 pub(super) fn sys_rt_sigsuspend(
@@ -2333,7 +2361,6 @@ pub(super) fn sys_rt_sigreturn(
             proc.ptrace_irq_rip_rflags.clear();
         }
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
-        proc.saved_blocked = 0;
         let _ = proc.signal_frames.pop_on_sigreturn();
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
@@ -2722,6 +2749,7 @@ pub(super) enum SignalTailStep {
         syscall_overlay: Option<(u64, u64)>,
         rseq_info: Option<(u64, u32)>,
         saved_frame_ptr: u64,
+        needs_frame_state: bool,
     },
 }
 
@@ -2912,6 +2940,7 @@ pub(super) fn maybe_deliver_pending_signal<'a>(
                 syscall_overlay,
                 rseq_info,
                 saved_frame_ptr,
+                needs_frame_state: !proc.signal_frames.has_heap_state(),
             }
         }
         crate::signal::Disposition::Ignored
@@ -2964,6 +2993,7 @@ pub(super) fn finish_signal_tail_step(
         syscall_overlay,
         rseq_info,
         saved_frame_ptr,
+        needs_frame_state,
     ) = match step {
         SignalTailStep::Done | SignalTailStep::ExecHandoff => return false,
         SignalTailStep::Exit(exit_code) => {
@@ -3064,6 +3094,7 @@ pub(super) fn finish_signal_tail_step(
             syscall_overlay,
             rseq_info,
             saved_frame_ptr,
+            needs_frame_state,
         } => (
             sig,
             siginfo,
@@ -3080,6 +3111,7 @@ pub(super) fn finish_signal_tail_step(
             syscall_overlay,
             rseq_info,
             saved_frame_ptr,
+            needs_frame_state,
         ),
     };
 
@@ -3229,79 +3261,86 @@ pub(super) fn finish_signal_tail_step(
         terminate_bad_signal_frame(pid);
     }
 
+    let staged_frame_state = needs_frame_state
+        .then(crate::signal_frame::try_alloc_signal_frame_state)
+        .flatten();
+
     // Phase 3: SINGLE-LOCK COMMIT — validate `saved_frame_ptr`, redirect the live
     // frame to the handler, and mutate PCB state atomically under one PCB lock.
-    let (retarget, has_pending_kill) = {
+    let commit = {
         let mut proc = proc_arc.lock();
         if proc.saved_frame_ptr != saved_frame_ptr || proc.saved_frame_owner != pid as u64 {
             restore_poll_blocked_locked(&mut proc);
-            return false;
-        }
-        unsafe {
-            let frame = &mut *(saved_frame_ptr as *mut SyscallFrame);
-            frame.rcx = handler; // user RIP (SYSRET reads RCX)
-            frame.rsp = layout.frame_base; // handler entry RSP (%16 == 8)
-            frame.rdi = sig.as_u8() as u64; // arg0 = signum
-            frame.rsi = layout.siginfo_va; // arg1 = &siginfo
-            frame.rdx = layout.uc_va; // arg2 = &ucontext
-            frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
-        }
-        proc.ptrace_irq_rip_rflags.clear();
-        if consume_pending {
-            if from_ptrace_inject {
-                if proc.ptrace_injected_sig == Some(sig) {
-                    proc.consume_ptrace_injected();
-                }
-            } else {
-                proc.consume_own_pending(sig);
+            None
+        } else {
+            unsafe {
+                let frame = &mut *(saved_frame_ptr as *mut SyscallFrame);
+                frame.rcx = handler; // user RIP (SYSRET reads RCX)
+                frame.rsp = layout.frame_base; // handler entry RSP (%16 == 8)
+                frame.rdi = sig.as_u8() as u64; // arg0 = signum
+                frame.rsi = layout.siginfo_va; // arg1 = &siginfo
+                frame.rdx = layout.uc_va; // arg2 = &ucontext
+                frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
             }
+            proc.ptrace_irq_rip_rflags.clear();
+            if consume_pending {
+                if from_ptrace_inject {
+                    if proc.ptrace_injected_sig == Some(sig) {
+                        proc.consume_ptrace_injected();
+                    }
+                } else {
+                    proc.consume_own_pending(sig);
+                }
+            }
+            // poll/select: consume any stashed original mask now that `uc_sigmask`
+            // carried it into the delivered signal frame.
+            let _ = proc.poll_restore_blocked.take();
+            let mut newmask = old_blocked | sa_mask;
+            if sa_flags & crate::signal::SA_NODEFER == 0 {
+                newmask |= sig.bit();
+            }
+            proc.blocked = newmask & !crate::signal::uncatchable_mask();
+            crate::process::bump_syscall_slow_event_seq();
+            let frame_rec = build_signal_frame_record_locked(
+                ctx.rsp,
+                layout.frame_base,
+                target_rsp,
+                skip_red_zone,
+                stack,
+                &proc,
+                false,
+            );
+            let unused_frame_state =
+                staged_frame_state.and_then(|s| proc.signal_frames.install_heap_state(s));
+            // INVARIANT FOR FUTURE EDITS (M0-7 SLICE 3b FIX B): The IRQ-return delivery
+            // hook in arch/interrupts.rs (timer_interrupt_body) relies on this entire
+            // Phase 2/3 signal-frame build completing at Ring-0 with no SYSRET-to-user
+            // before signal_frames and blocked are committed. If any
+            // blocking/rescheduling operation is added between Phase 2 start and this
+            // commit, the IRQ hook would need an additional interlock (e.g. an atomic
+            // flag) to prevent double-delivery.
+            proc.signal_frames.push(ctx.rsp, frame_rec);
+            // SA_RESETHAND (Codex review): a one-shot handler resets to SIG_DFL after
+            // this single delivery; the next occurrence takes the default action.
+            // Reset only the disposition this delivery used; a sibling's
+            // rt_sigaction installed during the unlocked Phase 2 must survive.
+            if sa_flags & crate::signal::SA_RESETHAND != 0 {
+                proc.sigactions
+                    .reset_if_unchanged((sig.as_u8() - 1) as usize, delivered_action);
+            }
+            // G7 (review D3): the handler's mask may block group signals
+            // this task was chosen for; another member takes them over.
+            let retarget = proc
+                .recalc_shared_signals(false)
+                .then(|| Arc::clone(&proc.thread_group));
+            let has_pending_kill = proc.pending_kill.load(AtomicOrdering::Acquire);
+            Some((retarget, has_pending_kill, unused_frame_state))
         }
-        // poll/select: if a ppoll/pselect6 left its ORIGINAL mask stashed
-        // (temp mask still live so THIS signal became deliverable), that original
-        // mask — not the live temp mask (`old_blocked`) — is what rt_sigreturn must
-        // restore. Consume the stash so the dispatcher-tail restore is a no-op.
-        // Behavior-identical (`old_blocked`) when no stash is pending.
-        let restore_base = proc.poll_restore_blocked.take().unwrap_or(old_blocked);
-        proc.saved_blocked = restore_base;
-        let mut newmask = old_blocked | sa_mask;
-        if sa_flags & crate::signal::SA_NODEFER == 0 {
-            newmask |= sig.bit();
-        }
-        proc.blocked = newmask & !crate::signal::uncatchable_mask();
-        crate::process::bump_syscall_slow_event_seq();
-        let frame_rec = build_signal_frame_record_locked(
-            ctx.rsp,
-            layout.frame_base,
-            target_rsp,
-            skip_red_zone,
-            stack,
-            &proc,
-            false,
-        );
-        // INVARIANT FOR FUTURE EDITS (M0-7 SLICE 3b FIX B): The IRQ-return delivery
-        // hook in arch/interrupts.rs (timer_interrupt_body) relies on this entire
-        // Phase 2/3 signal-frame build completing at Ring-0 with no SYSRET-to-user
-        // before signal_frames and blocked are committed. If any
-        // blocking/rescheduling operation is added between Phase 2 start and this
-        // commit, the IRQ hook would need an additional interlock (e.g. an atomic
-        // flag) to prevent double-delivery.
-        proc.signal_frames.push(ctx.rsp, frame_rec);
-        // SA_RESETHAND (Codex review): a one-shot handler resets to SIG_DFL after
-        // this single delivery; the next occurrence takes the default action.
-        // Reset only the disposition this delivery used; a sibling's
-        // rt_sigaction installed during the unlocked Phase 2 must survive.
-        if sa_flags & crate::signal::SA_RESETHAND != 0 {
-            proc.sigactions
-                .reset_if_unchanged((sig.as_u8() - 1) as usize, delivered_action);
-        }
-        // G7 (review D3): the handler's mask may block group signals
-        // this task was chosen for; another member takes them over.
-        let retarget = proc
-            .recalc_shared_signals(false)
-            .then(|| Arc::clone(&proc.thread_group));
-        let has_pending_kill = proc.pending_kill.load(AtomicOrdering::Acquire);
-        (retarget, has_pending_kill)
     };
+    let Some((retarget, has_pending_kill, unused_frame_state)) = commit else {
+        return false;
+    };
+    drop(unused_frame_state);
     if let Some(group) = retarget {
         crate::process::retarget_shared_signals(pid, &group);
     }
@@ -3427,6 +3466,7 @@ pub(super) fn deliver_seccomp_trap_signal(
                         syscall_overlay,
                         rseq_info,
                         saved_frame_ptr,
+                        needs_frame_state: !proc.signal_frames.has_heap_state(),
                     }
                 }
                 _ => {
@@ -3936,7 +3976,6 @@ fn try_deliver_signal_on_irq_return_inner(
     } else {
         proc.consume_own_pending(sig);
     }
-    proc.saved_blocked = old_blocked;
     let mut newmask = old_blocked | sa_mask;
     if sa_flags & crate::signal::SA_NODEFER == 0 {
         newmask |= sig.bit();
@@ -4081,6 +4120,7 @@ fn deliver_exception_signal_on_return_inner(
             stack,
             rseq_info,
             from_ptrace_inject,
+            needs_frame_state,
         ) = {
             let mut proc_guard = proc_arc.lock();
             if proc_guard
@@ -4189,6 +4229,7 @@ fn deliver_exception_signal_on_return_inner(
                 stack,
                 rseq_info,
                 from_ptrace_inject,
+                !proc_guard.signal_frames.has_heap_state(),
             )
         };
 
@@ -4282,6 +4323,10 @@ fn deliver_exception_signal_on_return_inner(
             return fatal_sigsegv();
         }
 
+        let mut staged_frame_state = needs_frame_state
+            .then(crate::signal_frame::try_alloc_signal_frame_state)
+            .flatten();
+
         let commit_res = {
             let mut proc = proc_arc.lock();
             if proc.pid as u64 != pid
@@ -4291,6 +4336,8 @@ fn deliver_exception_signal_on_return_inner(
                     .pending_kill
                     .load(core::sync::atomic::Ordering::Acquire)
             {
+                drop(proc);
+                drop(staged_frame_state);
                 return ExceptionSignalOutcome::NotDeliverable;
             }
             let index = (sig.as_u8() - 1) as usize;
@@ -4327,12 +4374,12 @@ fn deliver_exception_signal_on_return_inner(
                 drop(actions);
                 drop(proc);
                 drop(sigactions);
+                drop(staged_frame_state);
                 None
             } else {
                 if from_ptrace_inject {
                     proc.consume_ptrace_injected();
                 }
-                proc.saved_blocked = old_blocked;
                 let mut newmask = old_blocked | sa.mask;
                 if sa.flags & crate::signal::SA_NODEFER == 0 {
                     newmask |= sig.bit();
@@ -4352,12 +4399,16 @@ fn deliver_exception_signal_on_return_inner(
                     &proc,
                     false,
                 );
+                let unused_frame_state = staged_frame_state
+                    .take()
+                    .and_then(|s| proc.signal_frames.install_heap_state(s));
                 proc.signal_frames.push(interrupted_rsp, frame_rec);
                 let retarget = proc
                     .recalc_shared_signals(false)
                     .then(|| Arc::clone(&proc.thread_group));
                 drop(proc);
                 drop(sigactions);
+                drop(unused_frame_state);
                 Some(retarget)
             }
         };
@@ -5229,10 +5280,14 @@ mod signal_tests {
 
     #[test]
     fn signal_frame_tracker_retires_siglongjmp_and_preserves_live_nested_frames() {
-        use crate::signal_frame::{SignalFrameRecord, SignalFrameTracker, SIGFRAME_SIZE};
+        use crate::signal_frame::{
+            try_alloc_signal_frame_state, SignalFrameRecord, SignalFrameTracker, SIGFRAME_SIZE,
+        };
 
+        mm::publish_heap_budgets();
         let mut tracker = SignalFrameTracker::new();
         assert!(tracker.is_empty());
+        assert!(!tracker.has_heap_state());
         assert!(!tracker.pop_on_sigreturn());
 
         let main_floor = 0x7fff_0000u64;
@@ -5240,6 +5295,18 @@ mod signal_tests {
         let caller_rsp = 0x7fff_f000u64;
         let frame1_base = caller_rsp - 128 - SIGFRAME_SIZE as u64;
         let frame1 = SignalFrameRecord::new(frame1_base, main_floor, main_ceiling, None);
+
+        // Zero-allocation inline fallback (e.g. IRQ delivery before heap state
+        // is attached): tracks nesting depth and pops on rt_sigreturn.
+        tracker.push(caller_rsp, frame1);
+        assert_eq!(tracker.depth(), 1);
+        assert!(tracker.pop_on_sigreturn());
+        assert!(tracker.is_empty());
+
+        // Attach lazily allocated heap state (16-slot stack-bounds tracker).
+        let state = try_alloc_signal_frame_state().expect("alloc SignalFrameState");
+        assert!(tracker.install_heap_state(state).is_none());
+        assert!(tracker.has_heap_state());
 
         // Deliver outer frame; syscalls inside handler (e.g. rt_sigprocmask) and
         // its rt_sigreturn trampoline (rsp == frame_base + 8) must keep it live.
@@ -5299,6 +5366,42 @@ mod signal_tests {
         assert_eq!(tracker.depth(), 2);
         assert_eq!(tracker.retire_unwound(caller_rsp), 2);
         assert!(tracker.is_empty());
+
+        // Overflow recovery: SA_NODEFER reaching depth 17 (> inline cap) and
+        // siglongjmp() back to main stack must clear overflow AND all stored frames.
+        let mut cur_rsp = caller_rsp;
+        let mut depth1_rsp = 0u64;
+        for d in 0..17u64 {
+            let fb = cur_rsp - 128 - SIGFRAME_SIZE as u64;
+            tracker.push(
+                cur_rsp,
+                SignalFrameRecord::new(fb, main_floor, main_ceiling, None),
+            );
+            cur_rsp = fb - 0x40;
+            if d == 0 {
+                depth1_rsp = cur_rsp;
+            }
+        }
+        assert_eq!(tracker.depth(), 17);
+        // While still inside depth 17 handler, nothing is retired.
+        assert_eq!(tracker.retire_unwound(cur_rsp), 0);
+        assert_eq!(tracker.depth(), 17);
+        // Unwinding back to depth-1 handler retires depth 2..=17 (16 frames) and keeps depth 1.
+        assert_eq!(tracker.retire_unwound(depth1_rsp), 16);
+        assert_eq!(tracker.depth(), 1);
+        // Re-overflow to depth 17 and unwind past all handlers to caller_rsp.
+        cur_rsp = depth1_rsp;
+        for _ in 1..17u64 {
+            let fb = cur_rsp - 128 - SIGFRAME_SIZE as u64;
+            tracker.push(
+                cur_rsp,
+                SignalFrameRecord::new(fb, main_floor, main_ceiling, None),
+            );
+            cur_rsp = fb - 0x40;
+        }
+        assert_eq!(tracker.depth(), 17);
+        assert_eq!(tracker.retire_unwound(caller_rsp), 17);
+        assert!(tracker.is_empty());
     }
 
     #[test]
@@ -5341,13 +5444,36 @@ mod signal_tests {
             sigusr2,
             Some(SigInfo::from_sender(sigusr2, SI_USER, 914, 0)),
         );
-        let mut p = proc_arc.lock();
-        assert!(
-            !p.pending_signals.is_pending(sigusr2),
-            "second process-directed SIGUSR2 must coalesce in group queue, not duplicate into private pending"
+        {
+            let mut p = proc_arc.lock();
+            assert!(
+                !p.pending_signals.is_pending(sigusr2),
+                "second process-directed SIGUSR2 must coalesce in group queue, not duplicate into private pending"
+            );
+            assert_ne!(p.thread_group.shared_pending() & sigusr2.bit(), 0);
+            // Claiming and consuming once drains SIGUSR2 completely (no double delivery).
+            assert!(p.claim_pending(sigusr2));
+            p.consume_own_pending(sigusr2);
+            assert_eq!(p.pending_bits() & sigusr2.bit(), 0);
+
+            // Thread-directed SIGUSR2 pending in private queue + process-directed
+            // kill(self, SIGUSR2) must stay separate (group queue retains the
+            // process-directed occurrence instead of being dropped into private).
+            p.pending_signals.set(sigusr2);
+        }
+        crate::signal::send_signal_with_info_for_test_arc(
+            &proc_arc,
+            sigusr2,
+            Some(SigInfo::from_sender(sigusr2, SI_USER, 914, 0)),
         );
-        assert_ne!(p.thread_group.shared_pending() & sigusr2.bit(), 0);
-        // Claiming and consuming once drains SIGUSR2 completely (no double delivery).
+        let mut p = proc_arc.lock();
+        assert!(p.pending_signals.is_pending(sigusr2));
+        assert_ne!(
+            p.thread_group.shared_pending() & sigusr2.bit(),
+            0,
+            "process-directed kill(self) must use group queue when private pending bit is set"
+        );
+        p.consume_own_pending(sigusr2);
         assert!(p.claim_pending(sigusr2));
         p.consume_own_pending(sigusr2);
         assert_eq!(p.pending_bits() & sigusr2.bit(), 0);

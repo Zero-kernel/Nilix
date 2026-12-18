@@ -262,7 +262,10 @@ impl SigframeStack {
     }
 }
 
-/// Inline capacity for tracked live signal-handler frames per task (zero heap).
+/// Inline capacity for tracked live signal-handler frames per task once a task
+/// installs or delivers a signal handler. Stored out-of-line in a lazily
+/// allocated `SignalFrameStateBox` so tasks that never handle signals add zero
+/// heap charge and zero PCB size growth (`size_of::<SignalFrameTracker>() == 16`).
 pub const SIGNAL_FRAME_TRACKER_CAP: usize = 16;
 
 /// Bounds for one delivered signal handler frame, enabling accurate retirement
@@ -281,9 +284,11 @@ pub struct SignalFrameRecord {
     /// Upper bound of the stack carrying this frame.
     pub stack_ceiling: u64,
     /// When delivery switched onto an alternate signal stack from another stack,
-    /// records `(interrupted_rsp, caller_ceiling)` so jumping off the altstack
-    /// back onto the interrupted stack also retires this frame.
-    pub switched_from: Option<(u64, u64)>,
+    /// records `interrupted_rsp` (`caller_ceiling != 0`) so jumping off the
+    /// altstack back onto the interrupted stack also retires this frame.
+    pub caller_rsp: u64,
+    /// Upper bound of the caller stack (`0` when same-stack delivery).
+    pub caller_ceiling: u64,
 }
 
 impl SignalFrameRecord {
@@ -291,7 +296,8 @@ impl SignalFrameRecord {
         frame_end: 0,
         stack_floor: 0,
         stack_ceiling: 0,
-        switched_from: None,
+        caller_rsp: 0,
+        caller_ceiling: 0,
     };
 
     #[inline]
@@ -301,11 +307,16 @@ impl SignalFrameRecord {
         stack_ceiling: u64,
         switched_from: Option<(u64, u64)>,
     ) -> Self {
+        let (caller_rsp, caller_ceiling) = match switched_from {
+            Some((rsp, ceil)) => (rsp, ceil),
+            None => (0, 0),
+        };
         Self {
             frame_end: frame_base.saturating_add(SIGFRAME_SIZE as u64),
             stack_floor,
             stack_ceiling,
-            switched_from,
+            caller_rsp,
+            caller_ceiling,
         }
     }
 
@@ -317,9 +328,9 @@ impl SignalFrameRecord {
         if user_rsp >= self.frame_end && user_rsp <= self.stack_ceiling {
             return true;
         }
-        if let Some((caller_rsp, caller_ceiling)) = self.switched_from {
+        if self.caller_ceiling != 0 {
             let on_frame_stack = user_rsp >= self.stack_floor && user_rsp <= self.stack_ceiling;
-            if !on_frame_stack && user_rsp >= caller_rsp && user_rsp <= caller_ceiling {
+            if !on_frame_stack && user_rsp >= self.caller_rsp && user_rsp <= self.caller_ceiling {
                 return true;
             }
         }
@@ -327,53 +338,148 @@ impl SignalFrameRecord {
     }
 }
 
-/// Per-task fixed-capacity stack of active signal handler frames (zero heap).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SignalFrameTracker {
+/// Heap-backed signal-frame stack owned lazily by `SignalFrameTracker`.
+#[derive(Debug)]
+pub struct SignalFrameState {
     frames: [SignalFrameRecord; SIGNAL_FRAME_TRACKER_CAP],
-    len: u8,
     overflow_depth: u32,
+    len: u8,
+    _heap_charge: mm::HeapCharge,
 }
+
+/// Owned heap handle for [`SignalFrameState`] (automatically refunds its
+/// `CoreProcess` heap charge when dropped outside PCB locks).
+pub type SignalFrameStateBox = alloc::boxed::Box<SignalFrameState>;
+
+/// Fallibly allocate a [`SignalFrameStateBox`] in process context (strictly
+/// outside spinlocks and IRQ handlers).
+pub fn try_alloc_signal_frame_state() -> Option<SignalFrameStateBox> {
+    let bytes = mm::allocation_charge_bytes(
+        core::mem::size_of::<SignalFrameState>(),
+        core::mem::align_of::<SignalFrameState>(),
+    )
+    .ok()?;
+    let reservation = mm::try_reserve_heap(mm::HeapClass::CoreProcess, bytes).ok()?;
+    let charge = reservation.commit().ok()?;
+    alloc::boxed::Box::try_new(SignalFrameState {
+        frames: [SignalFrameRecord::EMPTY; SIGNAL_FRAME_TRACKER_CAP],
+        overflow_depth: 0,
+        len: 0,
+        _heap_charge: charge,
+    })
+    .ok()
+}
+
+/// Compact per-task signal-handler frame tracker (16 bytes inline in `Process`).
+///
+/// - Tasks that never install or deliver a signal handler keep `state = None`
+///   and `inline_depth = 0` (zero heap allocation, zero PCB size growth).
+/// - Once `state` is lazily allocated in process context (`rt_sigaction` or
+///   signal delivery), up to `SIGNAL_FRAME_TRACKER_CAP` (16) live frames are
+///   tracked with stack bounds so `siglongjmp()` unwinds retire abandoned
+///   frames (including recovery after exceeding capacity).
+/// - If an IRQ-return delivery fires before `state` is allocated (or under
+///   extreme OOM), `inline_depth` still tracks nesting with zero allocation.
+#[derive(Debug)]
+pub struct SignalFrameTracker {
+    state: Option<SignalFrameStateBox>,
+    inline_depth: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SignalFrameTracker>() <= 16);
 
 impl SignalFrameTracker {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            frames: [SignalFrameRecord::EMPTY; SIGNAL_FRAME_TRACKER_CAP],
-            len: 0,
-            overflow_depth: 0,
+            state: None,
+            inline_depth: 0,
         }
     }
 
     #[inline]
-    pub const fn depth(&self) -> u32 {
-        (self.len as u32).saturating_add(self.overflow_depth)
+    pub fn has_heap_state(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Attach a lazily allocated [`SignalFrameStateBox`]. If an existing state
+    /// is already present, returns the unused allocation so the caller can drop
+    /// it outside locks.
+    #[inline]
+    pub fn install_heap_state(
+        &mut self,
+        mut boxed: SignalFrameStateBox,
+    ) -> Option<SignalFrameStateBox> {
+        if self.state.is_some() {
+            return Some(boxed);
+        }
+        if self.inline_depth > 0 {
+            boxed.overflow_depth = boxed.overflow_depth.saturating_add(self.inline_depth);
+            self.inline_depth = 0;
+        }
+        self.state = Some(boxed);
+        None
+    }
+
+    /// Reset all active frame counts and detach any heap-backed state so the
+    /// caller can drop it outside PCB locks (used by `execve` and PCB parking).
+    #[inline]
+    pub fn take_heap_state_and_clear(&mut self) -> Option<SignalFrameStateBox> {
+        self.inline_depth = 0;
+        self.state.take()
     }
 
     #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0 && self.overflow_depth == 0
+    pub fn depth(&self) -> u32 {
+        match self.state.as_deref() {
+            Some(s) => (s.len as u32)
+                .saturating_add(s.overflow_depth)
+                .saturating_add(self.inline_depth),
+            None => self.inline_depth,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.depth() == 0
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.len = 0;
-        self.overflow_depth = 0;
+        self.inline_depth = 0;
+        if let Some(s) = self.state.as_deref_mut() {
+            s.len = 0;
+            s.overflow_depth = 0;
+        }
     }
 
     /// Retire any top frames that `user_rsp` has already unwound past (e.g.
-    /// abandoned by `siglongjmp()`). Returns the number of retired frames.
+    /// abandoned by `siglongjmp()`). When `overflow_depth > 0` and `user_rsp`
+    /// proves unwinding past the deepest recorded frame, every overflow frame
+    /// nested inside it was necessarily unwound too, so overflow is cleared
+    /// and retirement continues through the recorded frames.
     #[inline]
     pub fn retire_unwound(&mut self, user_rsp: u64) -> u32 {
-        if self.overflow_depth != 0 || self.len == 0 {
+        let Some(s) = self.state.as_deref_mut() else {
+            return 0;
+        };
+        if s.len == 0 {
             return 0;
         }
         let mut retired = 0u32;
-        while self.len > 0 {
-            let top = self.frames[(self.len - 1) as usize];
+        if s.overflow_depth > 0 {
+            let last_stored = s.frames[(s.len - 1) as usize];
+            if !last_stored.is_unwound_by(user_rsp) {
+                return 0;
+            }
+            retired = retired.saturating_add(s.overflow_depth);
+            s.overflow_depth = 0;
+        }
+        while s.len > 0 {
+            let top = s.frames[(s.len - 1) as usize];
             if top.is_unwound_by(user_rsp) {
-                self.len -= 1;
-                retired += 1;
+                s.len -= 1;
+                retired = retired.saturating_add(1);
             } else {
                 break;
             }
@@ -382,25 +488,31 @@ impl SignalFrameTracker {
     }
 
     /// Retire frames unwound at `interrupted_rsp`, then push a newly delivered
-    /// signal frame. Nested frames delivered on the same alternate stack inherit
-    /// the outer frame's `switched_from` link so a `siglongjmp()` directly out
-    /// of a nested altstack handler retires both frames cleanly.
+    /// signal frame (zero allocation; falls back to `inline_depth` if no heap
+    /// state has been attached yet). Nested frames delivered on the same
+    /// alternate stack inherit the outer frame's `switched_from` link so a
+    /// `siglongjmp()` directly out of a nested altstack handler retires both.
     pub fn push(&mut self, interrupted_rsp: u64, mut rec: SignalFrameRecord) {
         self.retire_unwound(interrupted_rsp);
-        if rec.switched_from.is_none() && self.overflow_depth == 0 && self.len > 0 {
-            let prev = self.frames[(self.len - 1) as usize];
+        let Some(s) = self.state.as_deref_mut() else {
+            self.inline_depth = self.inline_depth.saturating_add(1);
+            return;
+        };
+        if rec.caller_ceiling == 0 && s.overflow_depth == 0 && s.len > 0 {
+            let prev = s.frames[(s.len - 1) as usize];
             if prev.stack_floor == rec.stack_floor
                 && prev.stack_ceiling == rec.stack_ceiling
-                && prev.switched_from.is_some()
+                && prev.caller_ceiling != 0
             {
-                rec.switched_from = prev.switched_from;
+                rec.caller_rsp = prev.caller_rsp;
+                rec.caller_ceiling = prev.caller_ceiling;
             }
         }
-        if self.overflow_depth == 0 && (self.len as usize) < SIGNAL_FRAME_TRACKER_CAP {
-            self.frames[self.len as usize] = rec;
-            self.len += 1;
+        if s.overflow_depth == 0 && (s.len as usize) < SIGNAL_FRAME_TRACKER_CAP {
+            s.frames[s.len as usize] = rec;
+            s.len += 1;
         } else {
-            self.overflow_depth = self.overflow_depth.saturating_add(1);
+            s.overflow_depth = s.overflow_depth.saturating_add(1);
         }
     }
 
@@ -408,11 +520,18 @@ impl SignalFrameTracker {
     /// is active (SROP defense).
     #[inline]
     pub fn pop_on_sigreturn(&mut self) -> bool {
-        if self.overflow_depth > 0 {
-            self.overflow_depth -= 1;
-            true
-        } else if self.len > 0 {
-            self.len -= 1;
+        if let Some(s) = self.state.as_deref_mut() {
+            if s.overflow_depth > 0 {
+                s.overflow_depth -= 1;
+                return true;
+            }
+            if s.len > 0 {
+                s.len -= 1;
+                return true;
+            }
+        }
+        if self.inline_depth > 0 {
+            self.inline_depth -= 1;
             true
         } else {
             false
