@@ -1033,12 +1033,22 @@ impl PtyPair {
     }
 
     /// Pending output queue byte count for `TIOCOUTQ`.
+    ///
+    /// Matches `drain_output`: bytes already visible in the peer's receive queue
+    /// report 0 (Linux `pty_chars_in_buffer() == 0`), while output held back by
+    /// `TCXONC(TCOOFF)` reports the queued byte count until `TCOON` resumes it.
     pub fn output_queue_bytes(&self, is_master: bool) -> usize {
         let st = self.inner.lock();
         if is_master {
-            st.discipline.slave_rx.len()
-        } else {
+            if st.discipline.master_output_stopped {
+                st.discipline.slave_rx.len()
+            } else {
+                0
+            }
+        } else if st.discipline.output_stopped {
             st.discipline.master_rx.len()
+        } else {
+            0
         }
     }
 
@@ -2759,14 +2769,17 @@ mod tests {
         assert_eq!(pair.output_queue_bytes(false), 0);
         assert_eq!(pair.drain_output(false), Ok(()));
 
-        // Slave write queues output visible in TIOCOUTQ (`output_queue_bytes(false)`).
+        // Slave write delivers directly to the master receive queue when flow
+        // is enabled, so TIOCOUTQ is 0 and tcdrain() completes immediately.
         assert_eq!(slave.write(b"abc", true), Ok(3));
-        assert_eq!(pair.output_queue_bytes(false), 3);
+        assert_eq!(pair.output_queue_bytes(false), 0);
+        assert_eq!(pair.drain_output(false), Ok(()));
         assert_eq!(pair.readable_bytes(true), 3);
 
-        // TCXONC(TCOOFF) pauses master reads & POLLIN without losing queued bytes.
+        // TCXONC(TCOOFF) pauses master reads & POLLIN; held bytes appear in TIOCOUTQ.
         assert_eq!(pair.flow_control(TCOOFF, false), Ok(()));
         assert_eq!(pair.flow_state(), (true, false));
+        assert_eq!(pair.output_queue_bytes(false), 3);
         assert_eq!(pair.readable_bytes(true), 0);
         assert!(!pair.poll_status(true).readable);
         let mut buf = [0u8; 8];
@@ -2775,9 +2788,10 @@ mod tests {
             Err(SyscallError::EAGAIN)
         );
 
-        // TCXONC(TCOON) resumes output and master reads the buffered bytes cleanly.
+        // TCXONC(TCOON) resumes output: TIOCOUTQ drops back to 0 and master reads cleanly.
         assert_eq!(pair.flow_control(TCOON, false), Ok(()));
         assert_eq!(pair.flow_state(), (false, false));
+        assert_eq!(pair.output_queue_bytes(false), 0);
         assert_eq!(pair.readable_bytes(true), 3);
         assert!(pair.poll_status(true).readable);
         let mut out = [0u8; 8];
