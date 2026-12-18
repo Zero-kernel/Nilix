@@ -251,8 +251,9 @@ pub use memory::{
     mmap_flags_to_perms, run_cow_mprotect_self_test, run_mmap_flags_self_test,
     run_mremap_flags_self_test, run_mremap_geometry_self_test,
     run_recording_frame_allocator_split_self_test, run_stack_window_exclusion_self_test,
-    try_demand_grow_user_stack, try_grow_user_stack, MmapEntry, MMAP_REGION_FLAG_PROT_EXEC,
-    MMAP_REGION_FLAG_PROT_READ, MMAP_REGION_FLAG_PROT_WRITE,
+    try_demand_grow_user_stack, try_demand_grow_user_stack_outcome, try_grow_user_stack,
+    DemandStackGrowOutcome, MmapEntry, MMAP_REGION_FLAG_PROT_EXEC, MMAP_REGION_FLAG_PROT_READ,
+    MMAP_REGION_FLAG_PROT_WRITE,
 };
 pub(crate) use memory::{
     release_contiguous_2m_huge_span, split_huge_pages_in_range, split_huge_pages_in_range_gen,

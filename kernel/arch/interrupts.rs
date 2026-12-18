@@ -2951,6 +2951,7 @@ extern "C" fn page_fault_handler(
             // contention terminated valid, unrelated writers (cross-process DoS).
             match unsafe { kernel_core::fork::handle_cow_page_fault(pid, fault_addr) } {
                 kernel_core::fork::CowFaultResult::Handled => {
+                    kernel_core::fork::clear_pf_reclaim_streak(pid, fault_addr);
                     // Track successful COW page fault handling
                     increment_counter(TraceCounter::CowFaults, 1);
                     return; // COW resolved, resume execution
@@ -3003,6 +3004,34 @@ extern "C" fn page_fault_handler(
                 kernel_core::fork::CowFaultResult::NotCow => {
                     // Genuinely not a COW page - fall through to normal handling
                 }
+                kernel_core::fork::CowFaultResult::NeedsReclaim => {
+                    if error_code.contains(PageFaultErrorCode::USER_MODE)
+                        && stack_frame
+                            .cpu_flags
+                            .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                    {
+                        x86_64::instructions::interrupts::enable();
+                        let reclaimed =
+                            kernel_core::fork::reclaim_for_page_fault_bounded(pid, fault_addr);
+                        x86_64::instructions::interrupts::disable();
+                        if reclaimed {
+                            return;
+                        }
+                        klog_force!(
+                            "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
+                            fault_addr,
+                            pid
+                        );
+                    } else if usercopy::is_in_usercopy() {
+                        usercopy::mark_usercopy_needs_reclaim();
+                    } else {
+                        klog_force!(
+                            "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory",
+                            fault_addr,
+                            pid
+                        );
+                    }
+                }
                 kernel_core::fork::CowFaultResult::Fatal(reason) => {
                     // A real COW page we could not resolve. Terminating is
                     // correct, but the reason must be recorded: the previous
@@ -3041,7 +3070,10 @@ extern "C" fn page_fault_handler(
                     allow_private_demand,
                 )
             } {
-                kernel_core::fork::SharedFaultResult::Handled => return,
+                kernel_core::fork::SharedFaultResult::Handled => {
+                    kernel_core::fork::clear_pf_reclaim_streak(pid, fault_addr);
+                    return;
+                }
                 kernel_core::fork::SharedFaultResult::NeedsSwapIn(swap_pte) => {
                     if error_code.contains(PageFaultErrorCode::USER_MODE)
                         && stack_frame
@@ -3159,6 +3191,34 @@ extern "C" fn page_fault_handler(
                     );
                 }
                 kernel_core::fork::SharedFaultResult::NotShared => {}
+                kernel_core::fork::SharedFaultResult::NeedsReclaim => {
+                    if error_code.contains(PageFaultErrorCode::USER_MODE)
+                        && stack_frame
+                            .cpu_flags
+                            .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                    {
+                        x86_64::instructions::interrupts::enable();
+                        let reclaimed =
+                            kernel_core::fork::reclaim_for_page_fault_bounded(pid, fault_addr);
+                        x86_64::instructions::interrupts::disable();
+                        if reclaimed {
+                            return;
+                        }
+                        klog_force!(
+                            "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
+                            fault_addr,
+                            pid
+                        );
+                    } else if usercopy::is_in_usercopy() {
+                        usercopy::mark_usercopy_needs_reclaim();
+                    } else {
+                        klog_force!(
+                            "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory",
+                            fault_addr,
+                            pid
+                        );
+                    }
+                }
                 kernel_core::fork::SharedFaultResult::Fatal(reason) => {
                     klog_force!(
                         "MM: demand fault resolution failed at {:#x} (pid {}): {:?}",
@@ -3225,16 +3285,33 @@ extern "C" fn page_fault_handler(
             // map_page performs the bounded local invalidation. Any other error
             // falls through to the fatal USER_MODE path, after partial accounting
             // has already been committed by the helper.
-            match kernel_core::syscall::try_demand_grow_user_stack(pid, fault_addr) {
-                Ok(()) => return,
+            match kernel_core::syscall::try_demand_grow_user_stack_outcome(pid, fault_addr) {
+                kernel_core::syscall::DemandStackGrowOutcome::Handled => {
+                    kernel_core::fork::clear_pf_reclaim_streak(pid, fault_addr);
+                    return;
+                }
                 // F14: every lock on this path is try-only, so another CPU
                 // holding PROCESS_TABLE, the PCB, MmState, the cgroup charge or
                 // the page tables yields EAGAIN. That is transient, never a bad
                 // access: the helper has committed whatever it published, so
                 // retry the instruction through IRETQ, as the COW Busy arm does,
                 // instead of killing the task with SIGSEGV.
-                Err(kernel_core::SyscallError::EAGAIN) => return,
-                Err(_) => {}
+                kernel_core::syscall::DemandStackGrowOutcome::Retry => return,
+                kernel_core::syscall::DemandStackGrowOutcome::NeedsReclaim => {
+                    if stack_frame
+                        .cpu_flags
+                        .contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+                    {
+                        x86_64::instructions::interrupts::enable();
+                        let reclaimed =
+                            kernel_core::fork::reclaim_for_page_fault_bounded(pid, fault_addr);
+                        x86_64::instructions::interrupts::disable();
+                        if reclaimed {
+                            return;
+                        }
+                    }
+                }
+                kernel_core::syscall::DemandStackGrowOutcome::Fatal(_) => {}
             }
         }
     }

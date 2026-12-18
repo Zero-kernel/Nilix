@@ -1082,6 +1082,7 @@ unsafe fn calibrate_with_hpet() -> Option<u32> {
 
     if tsc_per_ms >= 1_000 {
         TSC_TICKS_PER_MS.store(tsc_per_ms, Ordering::Release);
+        mm::tlb_shootdown::set_tsc_ticks_per_ms(tsc_per_ms);
     }
 
     let calibrated = lapic_per_ms.min(u32::MAX as u64) as u32;
@@ -1182,6 +1183,7 @@ unsafe fn calibrate_with_pit() -> Result<u32, &'static str> {
     let tsc_per_ms = (min_tsc_delta + (pit_window_ms / 2)) / pit_window_ms;
     if tsc_per_ms >= 1_000 {
         TSC_TICKS_PER_MS.store(tsc_per_ms, Ordering::Release);
+        mm::tlb_shootdown::set_tsc_ticks_per_ms(tsc_per_ms);
     }
 
     let per_ms = (min_elapsed + (pit_window_ms / 2)) / pit_window_ms;

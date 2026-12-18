@@ -1533,35 +1533,62 @@ impl SharedFilePages {
         if clipped_start >= clipped_end {
             return;
         }
+        const HARVEST_DIRTY_CHUNK_PAGES: usize = 256;
         let mut flushed_any = false;
-        let _ = unsafe {
-            mm::page_table::with_user_root_manager(root_phys, |mgr| {
-                let mut va = clipped_start & !0xfff;
-                while va < clipped_end {
-                    let slot_idx = base_slot + (va - vma_base) / 0x1000;
-                    if let Some(Some(ref page)) = self.pages.get(slot_idx) {
-                        let vaddr = x86_64::VirtAddr::new(va as u64);
-                        if let Some((phys, flags)) = mgr.translate_with_flags(vaddr) {
-                            if (phys.as_u64() & !0xfff) == page.physical_address()
-                                && flags.contains(x86_64::structures::paging::PageTableFlags::DIRTY)
-                            {
-                                mm::PAGE_CACHE.mark_dirty(page);
-                                if clear_dirty {
-                                    let p =
-                                        x86_64::structures::paging::Page::containing_address(vaddr);
-                                    let clean_flags =
-                                        flags & !x86_64::structures::paging::PageTableFlags::DIRTY;
-                                    if mgr.update_flags(p, clean_flags).is_ok() {
-                                        flushed_any = true;
+        let mut va = clipped_start & !0xfff;
+        while va < clipped_end {
+            let mut dirty_slots = [0usize; HARVEST_DIRTY_CHUNK_PAGES];
+            let mut dirty_len = 0usize;
+            let chunk_end = clipped_end.min(va.saturating_add(HARVEST_DIRTY_CHUNK_PAGES * 0x1000));
+
+            let walked = unsafe {
+                mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                    while va < chunk_end {
+                        let slot_idx = base_slot + (va - vma_base) / 0x1000;
+                        if let Some(Some(ref page)) = self.pages.get(slot_idx) {
+                            let vaddr = x86_64::VirtAddr::new(va as u64);
+                            if let Some((phys, flags)) = mgr.translate_with_flags(vaddr) {
+                                if (phys.as_u64() & !0xfff) == page.physical_address()
+                                    && flags
+                                        .contains(x86_64::structures::paging::PageTableFlags::DIRTY)
+                                {
+                                    dirty_slots[dirty_len] = slot_idx;
+                                    dirty_len += 1;
+                                    if clear_dirty {
+                                        let p =
+                                            x86_64::structures::paging::Page::containing_address(
+                                                vaddr,
+                                            );
+                                        let clean_flags = flags
+                                            & !x86_64::structures::paging::PageTableFlags::DIRTY;
+                                        if mgr
+                                            .update_user_page_flags_no_flush(p, |_| {
+                                                Some(clean_flags)
+                                            })
+                                            .is_ok()
+                                        {
+                                            flushed_any = true;
+                                        }
                                     }
                                 }
                             }
                         }
+                        va = va.saturating_add(0x1000);
                     }
-                    va = va.saturating_add(0x1000);
+                })
+            };
+            if walked.is_none() {
+                break;
+            }
+
+            // Mark page-cache dirty state outside IF=0 / PT_LOCK so PAGE_CACHE locks
+            // never execute with shootdown IPIs masked.
+            for &slot_idx in &dirty_slots[..dirty_len] {
+                if let Some(Some(ref page)) = self.pages.get(slot_idx) {
+                    mm::PAGE_CACHE.mark_dirty(page);
                 }
-            })
-        };
+            }
+        }
         if flushed_any {
             // Flush TLB on the current CPU (and peers if multithreaded) so the
             // next Ring-3 store re-sets hardware `DIRTY` in the leaf PTE.

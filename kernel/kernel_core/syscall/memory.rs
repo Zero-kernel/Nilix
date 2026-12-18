@@ -3127,44 +3127,6 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
 /// table under the stack window's 2 MiB span can be another mapping's ledgered table
 /// (mprotect Path B leaves those), so it reaches the buddy only after the caller's
 /// error arm removed it from the ledger (`FailedPopulate::settle`).
-///
-/// # Safety
-/// Must run inside `with_current_manager` (PT_LOCK held, interrupts off, current CR3).
-pub(super) unsafe fn rollback_stack_grow_pages(
-    manager: &mut mm::page_table::PageTableManager,
-    frame_alloc: &mut RecordingFrameAllocator,
-    mapped_pages: &[x86_64::structures::paging::Page<x86_64::structures::paging::Size4KiB>],
-    grow_lo: usize,
-    grow_size: usize,
-) -> Vec<x86_64::structures::paging::PhysFrame> {
-    use x86_64::structures::paging::PhysFrame;
-    use x86_64::VirtAddr;
-
-    let mut frames_to_free: Vec<PhysFrame> = Vec::new();
-    let _ = frames_to_free.try_reserve(mapped_pages.len());
-    for &rollback_page in mapped_pages.iter().rev() {
-        if let Ok(freed_frame) = manager.unmap_page(rollback_page) {
-            if frames_to_free.try_reserve(1).is_ok() {
-                frames_to_free.push(freed_frame);
-            } else {
-                // pattern: immediate free on tracking-Vec OOM.
-                mm::flush_current_as_page(rollback_page.start_address());
-                frame_alloc.deallocate_frame(freed_frame);
-            }
-        }
-    }
-    if !frames_to_free.is_empty() {
-        mm::flush_current_as_range(VirtAddr::new(grow_lo as u64), grow_size);
-        for frame in frames_to_free {
-            frame_alloc.deallocate_frame(frame);
-        }
-    }
-    let mut tables: Vec<PhysFrame> = Vec::new();
-    let _ = tables.try_reserve(grow_size / 0x20_0000 + 2);
-    manager.prune_empty_tables_in_range(VirtAddr::new(grow_lo as u64), grow_size, &mut tables);
-    tables
-}
-
 /// LEAD-ROLLBACK-PRUNE-LEDGER-1: the failure carrier of a rolled-back stack grow, so
 /// its error arm settles the pruned tables like a failed population.
 pub(super) fn stack_grow_failure(
@@ -3227,10 +3189,48 @@ pub(super) fn stack_grow_failure(
 /// The handler never allocates rollback metadata, unmaps a published frame, or
 /// performs a cross-CPU shootdown. x86 needs no invalidation for P=0 -> P=1;
 /// `map_page` retains its bounded local `invlpg`.
+/// Outcome of a synchronous `#PF` user-stack demand grow attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemandStackGrowOutcome {
+    /// Stack pages covering the fault were mapped and committed.
+    Handled,
+    /// Transient lock contention (`EAGAIN`); retry via `IRETQ`.
+    Retry,
+    /// Physical buddy frame exhaustion (never `RLIMIT_STACK` or cgroup `memory.max`);
+    /// caller should run synchronous direct reclaim outside locks with `IF=1` and retry.
+    NeedsReclaim,
+    /// Non-recoverable failure (`EINVAL`, `RLIMIT_STACK`, cgroup `LimitExceeded`, etc.).
+    Fatal(SyscallError),
+}
+
 pub fn try_demand_grow_user_stack(
     pid: crate::process::ProcessId,
     fault_addr: usize,
 ) -> Result<(), SyscallError> {
+    match try_demand_grow_user_stack_outcome(pid, fault_addr) {
+        DemandStackGrowOutcome::Handled => Ok(()),
+        DemandStackGrowOutcome::Retry => Err(SyscallError::EAGAIN),
+        DemandStackGrowOutcome::NeedsReclaim => Err(SyscallError::ENOMEM),
+        DemandStackGrowOutcome::Fatal(err) => Err(err),
+    }
+}
+
+pub fn try_demand_grow_user_stack_outcome(
+    pid: crate::process::ProcessId,
+    fault_addr: usize,
+) -> DemandStackGrowOutcome {
+    match try_demand_grow_user_stack_inner(pid, fault_addr) {
+        Ok(()) => DemandStackGrowOutcome::Handled,
+        Err((SyscallError::EAGAIN, _)) => DemandStackGrowOutcome::Retry,
+        Err((_, true)) => DemandStackGrowOutcome::NeedsReclaim,
+        Err((err, false)) => DemandStackGrowOutcome::Fatal(err),
+    }
+}
+
+fn try_demand_grow_user_stack_inner(
+    pid: crate::process::ProcessId,
+    fault_addr: usize,
+) -> Result<(), (SyscallError, bool)> {
     use crate::elf_loader::user_stack_layout;
     use cgroup::{FaultChargeError, FaultMemoryCharge};
     use mm::page_table::try_with_current_manager;
@@ -3239,26 +3239,29 @@ pub fn try_demand_grow_user_stack(
 
     const MAX_GROW_PAGES: usize = 8;
     const MAX_GROW_PT_PAGES: usize = MAX_GROW_PAGES * 3;
+    let map_err = |err: SyscallError| (err, false);
 
     // PROCESS_TABLE, PCB, and MmState are all nonblocking on #PF.
     let process_arc = match crate::process::try_get_process(pid) {
         Some(Some(p)) => p,
-        Some(None) => return Err(SyscallError::ESRCH),
-        None => return Err(SyscallError::EAGAIN),
+        Some(None) => return Err(map_err(SyscallError::ESRCH)),
+        None => return Err(map_err(SyscallError::EAGAIN)),
     };
-    let proc = process_arc.try_lock().ok_or(SyscallError::EAGAIN)?;
+    let proc = process_arc
+        .try_lock()
+        .ok_or_else(|| map_err(SyscallError::EAGAIN))?;
     if current_pid() != Some(proc.pid) || proc.pid != pid {
-        return Err(SyscallError::EINVAL);
+        return Err(map_err(SyscallError::EINVAL));
     }
 
     let (_, usable_base, eager_floor, _) = user_stack_layout();
     if fault_addr < usable_base || fault_addr >= eager_floor {
-        return Err(SyscallError::EINVAL);
+        return Err(map_err(SyscallError::EINVAL));
     }
     let fault_page_base = fault_addr & !(PAGE_SIZE - 1);
     let (stack_window_base, stack_window_top) = crate::elf_loader::user_stack_window();
     if fault_page_base < stack_window_base || fault_page_base >= stack_window_top {
-        return Err(SyscallError::EINVAL);
+        return Err(map_err(SyscallError::EINVAL));
     }
 
     let cgroup_id = proc.cgroup_id;
@@ -3266,16 +3269,16 @@ pub fn try_demand_grow_user_stack(
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc
         .try_lock_mut_for_fault()
-        .ok_or(SyscallError::EAGAIN)?;
+        .ok_or_else(|| map_err(SyscallError::EAGAIN))?;
     let old_floor = mm.stack_floor_committed;
     if old_floor == 0 || fault_page_base >= old_floor {
-        return Err(SyscallError::EINVAL);
+        return Err(map_err(SyscallError::EINVAL));
     }
     if fault_page_base < crate::elf_loader::stack_grow_floor_from(mm.stack_top, rlim_cur) {
-        return Err(SyscallError::ENOMEM);
+        return Err(map_err(SyscallError::ENOMEM));
     }
     if mm.fork_in_progress || mm.stack_grow_in_progress {
-        return Err(SyscallError::EAGAIN);
+        return Err(map_err(SyscallError::EAGAIN));
     }
     mm.stack_grow_in_progress = true;
 
@@ -3290,14 +3293,14 @@ pub fn try_demand_grow_user_stack(
         Ok(receipt) => receipt,
         Err(error) => {
             mm.stack_grow_in_progress = false;
-            return Err(match error {
+            return Err(map_err(match error {
                 FaultChargeError::Contended => SyscallError::EAGAIN,
                 FaultChargeError::NotFound => SyscallError::ESRCH,
                 FaultChargeError::Invalid => SyscallError::EINVAL,
                 FaultChargeError::LimitExceeded
                 | FaultChargeError::Overflow
                 | FaultChargeError::Invariant => SyscallError::ENOMEM,
-            });
+            }));
         }
     };
 
@@ -3327,6 +3330,7 @@ pub fn try_demand_grow_user_stack(
                     }
                     let Some(frame) = frame_alloc.allocate_data_frame() else {
                         outcome.error = Some(SyscallError::ENOMEM);
+                        outcome.exhausted_physical = true;
                         break;
                     };
 
@@ -3342,11 +3346,13 @@ pub fn try_demand_grow_user_stack(
                     {
                         frame_alloc.deallocate_frame(frame);
                         outcome.error = frame_alloc.take_error().or(Some(SyscallError::ENOMEM));
+                        outcome.exhausted_physical |= frame_alloc.exhausted_physical;
                         break;
                     }
                     outcome.mapped_data_pages += 1;
                 }
                 outcome.charged_pt_pages = frame_alloc.charged_pt_pages();
+                outcome.exhausted_physical |= frame_alloc.exhausted_physical;
                 if outcome.error.is_none() {
                     outcome.error = frame_alloc.take_error();
                 }
@@ -3359,7 +3365,7 @@ pub fn try_demand_grow_user_stack(
         Some(Some(outcome)) => outcome,
         Some(None) | None => {
             mm.stack_grow_in_progress = false;
-            return Err(SyscallError::EAGAIN);
+            return Err(map_err(SyscallError::EAGAIN));
         }
     };
 
@@ -3367,7 +3373,10 @@ pub fn try_demand_grow_user_stack(
     let pt_bytes = (outcome.charged_pt_pages as u64) * PAGE_SIZE as u64;
     if data_bytes == 0 && pt_bytes == 0 {
         mm.stack_grow_in_progress = false;
-        return Err(outcome.error.unwrap_or(SyscallError::EIO));
+        return Err((
+            outcome.error.unwrap_or(SyscallError::EIO),
+            outcome.exhausted_physical,
+        ));
     }
 
     // Return the unused DATA suffix. If the exact release invariant itself is
@@ -3378,6 +3387,7 @@ pub fn try_demand_grow_user_stack(
         data_bytes
     } else {
         outcome.error = Some(SyscallError::EIO);
+        outcome.exhausted_physical = false;
         grow_size as u64
     };
     let committed_floor = old_floor - outcome.mapped_data_pages * PAGE_SIZE;
@@ -3390,9 +3400,9 @@ pub fn try_demand_grow_user_stack(
     charge.commit();
 
     match outcome.error {
-        Some(error) => Err(error),
+        Some(error) => Err((error, outcome.exhausted_physical)),
         None if outcome.mapped_data_pages == pages_to_map => Ok(()),
-        None => Err(SyscallError::EIO),
+        None => Err((SyscallError::EIO, false)),
     }
 }
 
@@ -3401,6 +3411,7 @@ pub(super) struct FaultStackMapOutcome {
     pub(super) mapped_data_pages: usize,
     pub(super) charged_pt_pages: usize,
     pub(super) error: Option<SyscallError>,
+    pub(super) exhausted_physical: bool,
 }
 
 impl FaultStackMapOutcome {
@@ -3409,6 +3420,7 @@ impl FaultStackMapOutcome {
             mapped_data_pages: 0,
             charged_pt_pages: 0,
             error: None,
+            exhausted_physical: false,
         }
     }
 }
@@ -3421,6 +3433,7 @@ pub(super) struct FaultStackFrameAllocator<'a, 'charge> {
     pub(super) charged_pt_pages: usize,
     pub(super) max_pt_pages: usize,
     pub(super) error: Option<SyscallError>,
+    pub(super) exhausted_physical: bool,
 }
 
 impl<'a, 'charge> FaultStackFrameAllocator<'a, 'charge> {
@@ -3435,6 +3448,7 @@ impl<'a, 'charge> FaultStackFrameAllocator<'a, 'charge> {
             charged_pt_pages: 0,
             max_pt_pages,
             error: None,
+            exhausted_physical: false,
         }
     }
 
@@ -3477,6 +3491,7 @@ unsafe impl x86_64::structures::paging::FrameAllocator<x86_64::structures::pagin
                 self.error = Some(SyscallError::EIO);
                 return None;
             }
+            self.exhausted_physical = true;
             self.error = Some(SyscallError::ENOMEM);
             return None;
         };
@@ -3617,97 +3632,145 @@ pub fn try_grow_user_stack(
     // ── Phase 2: map [new_floor, old_floor) — zeroed USER|WRITABLE|NX pages ──
     // RecordingFrameAllocator: DATA frames via allocate_data_frame (UNrecorded — stack
     // data is not page-table kmem); intermediate PT/PD frames via the trait allocate_frame
-    // (recorded by identity for record_pt_charge). Single 3-phase rollback on any error.
-    let map_result: Result<Vec<PhysFrame<Size4KiB>>, FailedPopulate> = unsafe {
-        with_current_manager(
-            VirtAddr::new(0),
-            |manager| -> Result<Vec<PhysFrame<Size4KiB>>, FailedPopulate> {
-                let mut frame_alloc = RecordingFrameAllocator::new();
-                let flags = PageTableFlags::PRESENT
-                    | PageTableFlags::WRITABLE
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::NO_EXECUTE;
-                let mut mapped_pages: Vec<Page<Size4KiB>> = Vec::new();
+    // (recorded by identity for record_pt_charge). Bounded 256-page IF=0 holds keep
+    // TLB shootdown latency low even for multi-MiB stack grows.
+    let map_result: Result<Vec<PhysFrame<Size4KiB>>, FailedPopulate> = (|| {
+        const STACK_GROW_CHUNK_PAGES: usize = 256;
+        let total_pages = grow_size / PAGE_SIZE;
+        let mut frame_alloc = RecordingFrameAllocator::new();
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+        let mut mapped_pages: Vec<Page<Size4KiB>> = Vec::new();
+        if mapped_pages.try_reserve(total_pages).is_err() {
+            return Err(stack_grow_failure(
+                crate::populate::PopulateStage::MapPage,
+                Vec::new(),
+                &mut frame_alloc,
+            ));
+        }
 
-                for offset in (0..grow_size).step_by(PAGE_SIZE) {
-                    let vaddr = VirtAddr::new((new_floor + offset) as u64);
-                    let page = Page::containing_address(vaddr);
-
-                    // Defensive skip (the lazy window should be unmapped); mirrors brk.
-                    if manager.translate_addr(vaddr).is_some() {
-                        continue;
-                    }
-
-                    // DATA frame via the inherent (UNrecorded) method.
-                    let frame = match frame_alloc.allocate_data_frame() {
-                        Some(f) => f,
-                        None => {
-                            let pruned = rollback_stack_grow_pages(
-                                manager,
-                                &mut frame_alloc,
-                                &mapped_pages,
-                                new_floor,
-                                grow_size,
-                            );
-                            return Err(stack_grow_failure(
-                                crate::populate::PopulateStage::DataFrame,
-                                pruned,
-                                &mut frame_alloc,
-                            ));
+        let rollback_chunked = |frame_alloc: &mut RecordingFrameAllocator,
+                                mapped_pages: &[Page<Size4KiB>],
+                                scratch: &mut [Option<PhysFrame<Size4KiB>>;
+                                         STACK_GROW_CHUNK_PAGES]|
+         -> Vec<PhysFrame<Size4KiB>> {
+            let mut idx = mapped_pages.len();
+            while idx > 0 {
+                let chunk = core::cmp::min(idx, STACK_GROW_CHUNK_PAGES);
+                let start = idx - chunk;
+                let mut unmapped_len = 0usize;
+                unsafe {
+                    with_current_manager(VirtAddr::new(0), |manager| {
+                        for &rollback_page in mapped_pages[start..idx].iter().rev() {
+                            if let Ok(freed_frame) = manager.unmap_page(rollback_page) {
+                                scratch[unmapped_len] = Some(freed_frame);
+                                unmapped_len += 1;
+                            }
                         }
-                    };
-
-                    // Issue #109 §1.3 (Invariant S2): `allocate_data_frame()` ->
-                    // `mm::buddy_allocator::alloc_physical_pages(1)` guarantees
-                    // a 4 KiB pre-zeroed frame before it can be mapped.
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
-
-                    if manager
-                        .map_page(page, frame, flags, &mut frame_alloc)
-                        .is_err()
-                    {
-                        frame_alloc.deallocate_frame(frame);
-                        let pruned = rollback_stack_grow_pages(
-                            manager,
-                            &mut frame_alloc,
-                            &mapped_pages,
-                            new_floor,
-                            grow_size,
-                        );
-                        return Err(stack_grow_failure(
-                            crate::populate::PopulateStage::MapPage,
-                            pruned,
-                            &mut frame_alloc,
-                        ));
-                    }
-
-                    // pattern: fallible push — unmap+free this page then roll back.
-                    if mapped_pages.try_reserve(1).is_err() {
-                        if let Ok(freed) = manager.unmap_page(page) {
-                            mm::flush_current_as_page(page.start_address());
-                            frame_alloc.deallocate_frame(freed);
-                        }
-                        let pruned = rollback_stack_grow_pages(
-                            manager,
-                            &mut frame_alloc,
-                            &mapped_pages,
-                            new_floor,
-                            grow_size,
-                        );
-                        return Err(stack_grow_failure(
-                            crate::populate::PopulateStage::MapPage,
-                            pruned,
-                            &mut frame_alloc,
-                        ));
-                    }
-                    mapped_pages.push(page);
+                    });
                 }
-                // Yield the recorded PT-frame identities for the Step-3 charge fold (every
-                // Err arm above freed its own DATA leaves and carries its pruned tables).
-                Ok(frame_alloc.take_pt_frames())
-            },
-        )
-    };
+                if unmapped_len > 0 {
+                    mm::flush_current_as_range(VirtAddr::new(new_floor as u64), grow_size);
+                    for slot in &mut scratch[..unmapped_len] {
+                        if let Some(frame) = slot.take() {
+                            frame_alloc.deallocate_frame(frame);
+                        }
+                    }
+                }
+                idx = start;
+            }
+            let mut tables: Vec<PhysFrame<Size4KiB>> = Vec::new();
+            let _ = tables.try_reserve(grow_size / 0x20_0000 + 2);
+            unsafe {
+                with_current_manager(VirtAddr::new(0), |manager| {
+                    manager.prune_empty_tables_in_range(
+                        VirtAddr::new(new_floor as u64),
+                        grow_size,
+                        &mut tables,
+                    );
+                });
+            }
+            tables
+        };
+
+        let mut chunk_frames: [Option<PhysFrame<Size4KiB>>; STACK_GROW_CHUNK_PAGES] =
+            [None; STACK_GROW_CHUNK_PAGES];
+        for chunk_start in (0..total_pages).step_by(STACK_GROW_CHUNK_PAGES) {
+            let chunk_pages = core::cmp::min(STACK_GROW_CHUNK_PAGES, total_pages - chunk_start);
+            // Allocate pre-zeroed DATA frames outside IF=0 / PT_LOCK.
+            for slot in &mut chunk_frames[..chunk_pages] {
+                match frame_alloc.allocate_data_frame() {
+                    Some(f) => *slot = Some(f),
+                    None => {
+                        for leftover in &mut chunk_frames[..chunk_pages] {
+                            if let Some(f) = leftover.take() {
+                                frame_alloc.deallocate_frame(f);
+                            }
+                        }
+                        let pruned =
+                            rollback_chunked(&mut frame_alloc, &mapped_pages, &mut chunk_frames);
+                        return Err(stack_grow_failure(
+                            crate::populate::PopulateStage::DataFrame,
+                            pruned,
+                            &mut frame_alloc,
+                        ));
+                    }
+                }
+            }
+
+            // Issue #109 §1.3 (Invariant S2): `allocate_data_frame()` ->
+            // `mm::buddy_allocator::alloc_physical_pages(1)` guarantees
+            // a 4 KiB pre-zeroed frame before it can be mapped.
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+
+            let chunk_ok = unsafe {
+                with_current_manager(VirtAddr::new(0), |manager| -> Result<(), ()> {
+                    for j in 0..chunk_pages {
+                        let vaddr =
+                            VirtAddr::new((new_floor + (chunk_start + j) * PAGE_SIZE) as u64);
+                        let page = Page::containing_address(vaddr);
+
+                        // Defensive skip (the lazy window should be unmapped); mirrors brk.
+                        if manager.translate_addr(vaddr).is_some() {
+                            continue;
+                        }
+
+                        let frame = chunk_frames[j].take().unwrap();
+                        if manager
+                            .map_page(page, frame, flags, &mut frame_alloc)
+                            .is_err()
+                        {
+                            chunk_frames[j] = Some(frame);
+                            return Err(());
+                        }
+                        mapped_pages.push(page);
+                    }
+                    Ok(())
+                })
+            };
+
+            // Free any unused frames (skipped already-mapped pages or failed map_page) with IF=1.
+            for leftover in &mut chunk_frames[..chunk_pages] {
+                if let Some(f) = leftover.take() {
+                    frame_alloc.deallocate_frame(f);
+                }
+            }
+
+            if chunk_ok.is_err() {
+                let pruned = rollback_chunked(&mut frame_alloc, &mapped_pages, &mut chunk_frames);
+                return Err(stack_grow_failure(
+                    crate::populate::PopulateStage::MapPage,
+                    pruned,
+                    &mut frame_alloc,
+                ));
+            }
+        }
+
+        // Yield the recorded PT-frame identities for the Step-3 charge fold.
+        Ok(frame_alloc.take_pt_frames())
+    })();
 
     // ── Phase 3: commit or roll back the cgroup accounting ──
     let pt_frames = match map_result {
@@ -8079,44 +8142,91 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 live_covers_brk,
             )?;
             let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
-            let res: Result<(), SyscallError> = unsafe {
-                with_current_manager(VirtAddr::new(0), |manager| {
-                    for offset in (0..len_aligned).step_by(0x1000) {
-                        let vaddr = VirtAddr::new((addr + offset) as u64);
-                        let page = Page::containing_address(vaddr);
-                        let Some((_phys, current_flags)) = manager.translate_with_flags(vaddr)
-                        else {
-                            for &(rb_page, rb_flags) in previous_pte_flags.iter().rev() {
-                                let _ = manager.update_flags(rb_page, rb_flags);
+            const MPROTECT_CHUNK_BYTES: usize = 512 * 0x1000;
+            let mut res: Result<(), SyscallError> = Ok(());
+            for chunk_off in (0..len_aligned).step_by(MPROTECT_CHUNK_BYTES) {
+                let chunk_end = (chunk_off + MPROTECT_CHUNK_BYTES).min(len_aligned);
+                let chunk_res: Result<(), SyscallError> = unsafe {
+                    with_current_manager(VirtAddr::new(0), |manager| {
+                        for offset in (chunk_off..chunk_end).step_by(0x1000) {
+                            let vaddr = VirtAddr::new((addr + offset) as u64);
+                            let page = Page::containing_address(vaddr);
+                            let mut prev_flags: Option<PageTableFlags> = None;
+                            let mut mdwe_denied = false;
+                            match manager.update_user_page_flags_no_flush(page, |current_flags| {
+                                if mdwe_refuse_exec_gain
+                                    && (prot & PROT_EXEC) != 0
+                                    && current_flags.contains(PageTableFlags::NO_EXECUTE)
+                                {
+                                    mdwe_denied = true;
+                                    return None;
+                                }
+                                let reconciled =
+                                    reconcile_cow_mprotect_flags(current_flags, elf_flags);
+                                if reconciled == current_flags {
+                                    return None;
+                                }
+                                prev_flags = Some(current_flags);
+                                Some(reconciled)
+                            }) {
+                                Ok(_) if mdwe_denied => {
+                                    return Err(SyscallError::EACCES);
+                                }
+                                Ok(_) => {
+                                    if let Some(cf) = prev_flags {
+                                        previous_pte_flags.push((page, cf));
+                                    }
+                                }
+                                Err(mm::page_table::UpdateFlagsError::PageNotMapped) => {
+                                    return Err(SyscallError::ENOMEM);
+                                }
+                                Err(_) => {
+                                    return Err(SyscallError::EFAULT);
+                                }
                             }
-                            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-                            return Err(SyscallError::ENOMEM);
-                        };
-                        if mdwe_refuse_exec_gain
-                            && (prot & PROT_EXEC) != 0
-                            && current_flags.contains(PageTableFlags::NO_EXECUTE)
-                        {
-                            for &(rb_page, rb_flags) in previous_pte_flags.iter().rev() {
-                                let _ = manager.update_flags(rb_page, rb_flags);
-                            }
-                            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-                            return Err(SyscallError::EACCES);
                         }
-                        previous_pte_flags.push((page, current_flags));
-                        let new_flags = reconcile_cow_mprotect_flags(current_flags, elf_flags);
-                        if manager.update_flags(page, new_flags).is_err() {
-                            for &(rb_page, rb_flags) in previous_pte_flags.iter().rev() {
-                                let _ = manager.update_flags(rb_page, rb_flags);
+                        Ok(())
+                    })
+                };
+                if let Err(err) = chunk_res {
+                    res = Err(err);
+                    break;
+                }
+            }
+            if res.is_err() && !previous_pte_flags.is_empty() {
+                let mut idx = previous_pte_flags.len();
+                while idx > 0 {
+                    let start = idx.saturating_sub(512);
+                    unsafe {
+                        with_current_manager(VirtAddr::new(0), |manager| {
+                            for &(rb_page, rb_flags) in previous_pte_flags[start..idx].iter().rev()
+                            {
+                                // Reconcile against live PTE flags so a concurrent CLONE_VM
+                                // CoW fault between chunks (which replaced a tracked CoW frame
+                                // with an untracked private frame) never gets stale COW bits
+                                // stamped back onto it.
+                                let mut desired_arch =
+                                    rb_flags & !(cow_flag() | cow_readonly_flag());
+                                if rb_flags.contains(cow_flag()) {
+                                    desired_arch.insert(PageTableFlags::WRITABLE);
+                                }
+                                let _ = manager.update_user_page_flags_no_flush(
+                                    rb_page,
+                                    |live_flags| {
+                                        Some(reconcile_cow_mprotect_flags(live_flags, desired_arch))
+                                    },
+                                );
                             }
-                            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-                            return Err(SyscallError::EFAULT);
-                        }
+                        });
                     }
-                    Ok(())
-                })
-            };
+                    idx = start;
+                }
+            }
             drop(mm_guard);
-            res?;
+            if let Err(err) = res {
+                mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+                return Err(err);
+            }
             mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
             return Ok(0);
         }
@@ -10571,6 +10681,7 @@ pub(super) fn sys_mremap(
             let recorded_before = frame_alloc.pt_frames.len();
             #[cfg(feature = "syscall_test")]
             let mut hold_tsc = 0u64;
+            let mut removed_leaf_outside = false;
             let hold = unsafe {
                 with_current_manager(
                     VirtAddr::new(0),
@@ -10595,6 +10706,9 @@ pub(super) fn sys_mremap(
                                 let is_lazy_anon =
                                     (tx.committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0;
                                 for offset in (0..tx.old_len).step_by(0x1000) {
+                                    if (offset & 0xF_FFFF) == 0 && offset != 0 {
+                                        mm::tlb_shootdown::drain_local_mailbox_if_pending();
+                                    }
                                     let src_page =
                                     Page::<x86_64::structures::paging::Size4KiB>::containing_address(
                                         VirtAddr::new((tx.old_base + offset) as u64),
@@ -10717,6 +10831,9 @@ pub(super) fn sys_mremap(
 
                             if removed_len != 0 {
                                 for offset in (0..removed_len).step_by(0x1000) {
+                                    if (offset & 0xF_FFFF) == 0 && offset != 0 {
+                                        mm::tlb_shootdown::drain_local_mailbox_if_pending();
+                                    }
                                     let page = Page::containing_address(VirtAddr::new(
                                         (removed_start + offset) as u64,
                                     ));
@@ -10795,24 +10912,10 @@ pub(super) fn sys_mremap(
                                     }
                                 }
 
-                                // A relocated leaf is not freed, but another CPU may
-                                // still cache the source translation of a frame that
-                                // now lives at the destination: flush whenever a leaf
-                                // was removed, BEFORE releasing any refcount or freeing.
-                                if removed_leaf {
-                                    mm::flush_current_as_range(
-                                        VirtAddr::new(removed_start as u64),
-                                        removed_len,
-                                    );
-                                }
-                                for frame in stage.frames_to_free.drain(..) {
-                                    if PAGE_REF_COUNT
-                                        .release(frame.start_address().as_u64() as usize)
-                                        .should_free_unmapped()
-                                    {
-                                        frame_alloc.deallocate_frame(frame);
-                                    }
-                                }
+                                // Defer the final TLB shootdown + frame release/scrubbing
+                                // until right after `with_current_manager` releases PT_LOCK
+                                // and re-enables interrupts.
+                                removed_leaf_outside = removed_leaf;
 
                                 manager.prune_empty_tables_in_range(
                                     VirtAddr::new(removed_start as u64),
@@ -10847,6 +10950,19 @@ pub(super) fn sys_mremap(
                     },
                 )
             };
+            // Complete final TLB shootdown BEFORE releasing refcounts or scrubbing frames
+            // (ASTRA-1), now running with IF=1 and outside PT_LOCK.
+            if removed_leaf_outside {
+                mm::flush_current_as_range(VirtAddr::new(removed_start as u64), removed_len);
+            }
+            for frame in stage.frames_to_free.drain(..) {
+                if PAGE_REF_COUNT
+                    .release(frame.start_address().as_u64() as usize)
+                    .should_free_unmapped()
+                {
+                    frame_alloc.deallocate_frame(frame);
+                }
+            }
             // Unused staged tables go back now, outside the lock.
             let _returned = stage.return_unused();
             #[cfg(feature = "syscall_test")]
@@ -13596,6 +13712,12 @@ fn madvise_populate_range(
                             crate::scheduler_hook::force_reschedule();
                             continue;
                         }
+                        CowFaultResult::NeedsReclaim => {
+                            if crate::fork::reclaim_for_page_fault() {
+                                continue;
+                            }
+                            return Err(SyscallError::ENOMEM);
+                        }
                         CowFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
                             return Err(SyscallError::ENOMEM);
                         }
@@ -13657,6 +13779,12 @@ fn madvise_populate_range(
                             return Err(SyscallError::EFAULT);
                         }
                         continue;
+                    }
+                    SharedFaultResult::NeedsReclaim => {
+                        if crate::fork::reclaim_for_page_fault() {
+                            continue;
+                        }
+                        return Err(SyscallError::ENOMEM);
                     }
                     SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
                         return Err(SyscallError::ENOMEM);

@@ -106,6 +106,17 @@ pub fn wakeup_kswapd() {
     }
 }
 
+/// Immediately arm and wake `kswapd0` from safe process context (`IF=1`, no
+/// `PT_LOCK`, outside IRQ/soft-progress). Clears any active zero-progress
+/// backoff so acute `#PF` memory pressure wakes background reclaim promptly.
+pub fn kick_kswapd_now() {
+    KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+    wakeup_kswapd();
+    if can_wake_waitq_now() {
+        try_wake_kswapd_waitq();
+    }
+}
+
 /// Process-context helper invoked from periodic scheduler housekeeping ticks
 /// (with no `PROCESS_TABLE` or `PT_LOCK` held) to deliver deferred
 /// `KSWAPD_WAKE_PENDING` signals or wake `kswapd0` when `free_pages < wm.low_pages`.

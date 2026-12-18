@@ -69,7 +69,7 @@ pub const USER_STACK_GUARD_SIZE: usize = 0x1000;
 /// 页大小
 const PAGE_SIZE: usize = 0x1000;
 
-/// Maximum executable image size accepted by `execve(59)` and `spawn_image(517)`.
+/// Maximum buffered executable image size accepted by `execve(59)` and `spawn_image(517)`.
 ///
 /// Raised to 256 MiB (supporting full compiler/linker backends such as GCC `cc1`,
 /// Clang, and `rust-lld`) by backing images larger than `EXEC_IMAGE_HEAP_FAST_BYTES`
@@ -77,18 +77,33 @@ const PAGE_SIZE: usize = 0x1000;
 /// to frame descriptors.
 pub const MAX_EXEC_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Maximum demand-paged file-backed executable image size accepted by `execve`/`execveat` (4 GiB).
+///
+/// `ExecImage::FileBacked` only reads a 4 KiB header prefix up front and faults
+/// `PT_LOAD` pages on demand from the live VFS inode (`MmapFileBacking`), so large
+/// standalone ELF executables (>256 MiB, e.g. Bun/Node/Codex bundles) execute with
+/// O(1) upfront RAM instead of failing with `E2BIG`.
+pub const MAX_FILE_BACKED_EXEC_IMAGE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
 /// Small-image threshold that stays on the kernel heap before spilling to
 /// physical 4 KiB frames (`ExecImage::Paged`). Fits easily inside the 2 MiB
 /// kernel heap alongside argv/envp/stack staging.
 pub const EXEC_IMAGE_HEAP_FAST_BYTES: usize = 64 * 1024;
 
-/// Maximum pages per single ELF `PT_LOAD` segment (65536 pages = 256 MiB).
+/// Maximum pages per single eagerly-loaded ELF `PT_LOAD` segment (65536 pages = 256 MiB).
 pub const MAX_ELF_SEGMENT_PAGES: usize = 65536;
 
-/// Aggregate ceiling on mapped `PT_LOAD` pages across all segments in one
+/// Aggregate ceiling on eagerly-mapped `PT_LOAD` pages across all segments in one
 /// ELF binary (131072 pages = 512 MiB) so large toolchain binaries load cleanly
 /// while still bounding physical memory consumption per `execve`.
 pub const MAX_ELF_TOTAL_PAGES: usize = 131072;
+
+/// Maximum virtual pages per single demand-paged `PT_LOAD` segment (4 GiB = 1,048,576 pages).
+pub const MAX_DEMAND_ELF_SEGMENT_PAGES: usize = MAX_FILE_BACKED_EXEC_IMAGE_BYTES / PAGE_SIZE;
+
+/// Aggregate virtual page ceiling across all demand-paged `PT_LOAD` segments in one
+/// `execve` (8 GiB = 2,097,152 pages).
+pub const MAX_DEMAND_ELF_TOTAL_PAGES: usize = MAX_DEMAND_ELF_SEGMENT_PAGES * 2;
 
 /// Maximum `PT_LOAD` segments permitted in one ELF binary.
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
@@ -429,7 +444,7 @@ impl ExecImage {
         prefix: Vec<u8>,
         setid: ExecSetid,
     ) -> Result<Self, SyscallError> {
-        if len > MAX_EXEC_IMAGE_BYTES {
+        if len > MAX_FILE_BACKED_EXEC_IMAGE_BYTES {
             return Err(SyscallError::E2BIG);
         }
         Ok(Self {
@@ -1138,7 +1153,8 @@ fn read_elf64_phdr<S: ElfImageSource + ?Sized>(
     })
 }
 
-/// Pure segment-budget policy helper (unit-testable on host without page tables).
+/// Pure segment-budget policy helper for eagerly-loaded segments
+/// (unit-testable on host without page tables).
 #[inline]
 pub(crate) fn check_segment_page_budget(
     segment_pages: usize,
@@ -1151,6 +1167,25 @@ pub(crate) fn check_segment_page_budget(
         .checked_add(segment_pages)
         .ok_or(ElfLoadError::SegmentOutOfRange)?;
     if next_total > MAX_ELF_TOTAL_PAGES {
+        return Err(ElfLoadError::SegmentOutOfRange);
+    }
+    Ok(next_total)
+}
+
+/// Pure segment-budget policy helper for demand-paged file-backed segments
+/// (unit-testable on host without page tables).
+#[inline]
+pub(crate) fn check_demand_segment_page_budget(
+    segment_pages: usize,
+    accumulated_demand_pages: usize,
+) -> Result<usize, ElfLoadError> {
+    if segment_pages > MAX_DEMAND_ELF_SEGMENT_PAGES {
+        return Err(ElfLoadError::SegmentOutOfRange);
+    }
+    let next_total = accumulated_demand_pages
+        .checked_add(segment_pages)
+        .ok_or(ElfLoadError::SegmentOutOfRange)?;
+    if next_total > MAX_DEMAND_ELF_TOTAL_PAGES {
         return Err(ElfLoadError::SegmentOutOfRange);
     }
     Ok(next_total)
@@ -1296,7 +1331,8 @@ fn compute_randomized_load_bias(e_type: u16, is_interp: bool) -> usize {
 fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
     source: &S,
     is_interp: bool,
-    total_segment_pages: &mut usize,
+    eager_segment_pages: &mut usize,
+    demand_segment_pages: &mut usize,
     loaded_ranges: &mut Vec<(usize, usize)>,
     all_mappings: &mut Vec<MappedRange>,
     demand_segments: &mut Vec<DemandElfSegment>,
@@ -1371,20 +1407,20 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
                     backing,
                     &ph,
                     load_bias,
-                    *total_segment_pages,
+                    *demand_segment_pages,
                     demand_segments,
                 )?;
-                *total_segment_pages = total_segment_pages.saturating_add(seg_pages);
+                *demand_segment_pages = demand_segment_pages.saturating_add(seg_pages);
             } else {
                 let (seg_charged, seg_pages, seg_pt) = load_segment_tracked(
                     source,
                     &ph,
                     load_bias,
-                    *total_segment_pages,
+                    *eager_segment_pages,
                     all_mappings,
                     cgroup_id,
                 )?;
-                *total_segment_pages = total_segment_pages.saturating_add(seg_pages);
+                *eager_segment_pages = eager_segment_pages.saturating_add(seg_pages);
                 charged_bytes = charged_bytes.saturating_add(seg_charged);
                 pt_frames_acc
                     .try_reserve(seg_pt.len())
@@ -1438,14 +1474,16 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
     let mut demand_segments: Vec<DemandElfSegment> = Vec::new();
     let mut charged_bytes: u64 = 0;
     let mut pt_frames_acc: Vec<PhysFrame<Size4KiB>> = Vec::new();
-    let mut total_segment_pages: usize = 0;
+    let mut eager_segment_pages: usize = 0;
+    let mut demand_segment_pages: usize = 0;
     let mut loaded_ranges: Vec<(usize, usize)> = Vec::new();
 
     let (main_hdr, main_bias, main_highest_end, main_charged, main_entry) =
         match load_single_elf_segments(
             source,
             false,
-            &mut total_segment_pages,
+            &mut eager_segment_pages,
+            &mut demand_segment_pages,
             &mut loaded_ranges,
             &mut all_mappings,
             &mut demand_segments,
@@ -1477,7 +1515,8 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
             match load_single_elf_segments(
                 interp_src,
                 true,
-                &mut total_segment_pages,
+                &mut eager_segment_pages,
+                &mut demand_segment_pages,
                 &mut loaded_ranges,
                 &mut all_mappings,
                 &mut demand_segments,
@@ -1869,7 +1908,7 @@ fn register_demand_segment<S: ElfImageSource + ?Sized>(
         .checked_add(page_count * PAGE_SIZE)
         .ok_or(ElfLoadError::OutOfBounds)?;
 
-    let _ = check_segment_page_budget(page_count, accumulated_pages)?;
+    let _ = check_demand_segment_page_budget(page_count, accumulated_pages)?;
     demand_segments
         .try_reserve(1)
         .map_err(|_| ElfLoadError::OutOfMemory)?;
@@ -1946,8 +1985,8 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
         .ok_or(ElfLoadError::OutOfBounds)?
         / PAGE_SIZE;
 
-    // Enforce both per-segment (16 MiB) and per-binary aggregate (32 MiB)
-    // page ceilings before touching cgroup charges or allocating frames.
+    // Enforce both per-segment (256 MiB) and per-binary aggregate (512 MiB)
+    // eager physical-RAM page ceilings before touching cgroup charges or allocating frames.
     let _ = check_segment_page_budget(page_count, accumulated_pages)?;
 
     // Reserve the single O(1) rollback slot before pre-charging or mapping.
@@ -1990,82 +2029,138 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
         flags.bits()
     );
 
+    const ELF_MAP_CHUNK_PAGES: usize = 256;
+    let chunk_cap = cmp::min(page_count, ELF_MAP_CHUNK_PAGES);
+    let mut prepared: Vec<(PhysFrame<Size4KiB>, PageTableFlags, u8, bool)> = Vec::new();
+    if prepared.try_reserve_exact(chunk_cap).is_err() {
+        cgroup::uncharge_memory(cgroup_id, charge_bytes);
+        return Err(ElfLoadError::OutOfMemory);
+    }
+
+    let release_prepared = |frame: PhysFrame<Size4KiB>, is_shared: bool| {
+        if is_shared {
+            let phys = frame.start_address().as_u64() as usize;
+            match crate::fork::PAGE_REF_COUNT.release(phys) {
+                crate::fork::CowPageRelease::Untracked | crate::fork::CowPageRelease::Last => {
+                    ElfDataFrameBatch::free_data_frame(frame);
+                }
+                crate::fork::CowPageRelease::Remaining(_)
+                | crate::fork::CowPageRelease::Invalid => {}
+            }
+        } else {
+            ElfDataFrameBatch::free_data_frame(frame);
+        }
+    };
+
     let mut mapped_in_segment: usize = 0;
     let mut remaining_copy = filesz;
     let mut src_off = offset;
+    let mut map_result: Result<(), ElfLoadError> = Ok(());
 
-    let map_result = unsafe {
-        page_table::with_current_manager(VirtAddr::new(0), |mgr| -> Result<(), ElfLoadError> {
-            let start_page: Page<Size4KiB> =
-                Page::containing_address(VirtAddr::new(page_base as u64));
-            let res = mgr.map_user_pages_with_fn_rmap_no_flush(
-                start_page,
-                page_count,
-                &mut frame_alloc,
-                |i| -> Result<(PhysFrame<Size4KiB>, PageTableFlags, u8), ElfLoadError> {
-                    let start = if i == 0 { page_offset } else { 0 };
-                    let copy_len = cmp::min(PAGE_SIZE - start, remaining_copy);
+    // Prepare each bounded chunk of frames + file copies with interrupts enabled
+    // (IF=1), then hold `with_current_manager` (IF=0) only to install <=256 PTEs
+    // so remote CPUs can receive TLB shootdown ACKs promptly during large ELF loads.
+    for chunk_start in (0..page_count).step_by(ELF_MAP_CHUNK_PAGES) {
+        let chunk_len = cmp::min(ELF_MAP_CHUNK_PAGES, page_count - chunk_start);
+        prepared.clear();
 
-                    // Zero-copy shared read-only mapping for full page-aligned
-                    // interior frames backed by an immutable `SharedExecFrames`.
-                    #[cfg(not(any(test, feature = "host_harness")))]
-                    if !writable && start == 0 && copy_len == PAGE_SIZE {
-                        if let Some(shared_frame) = source.borrow_shared_page_frame(src_off) {
-                            let phys = shared_frame.start_address().as_u64() as usize;
-                            if crate::fork::PAGE_REF_COUNT
-                                .acquire_shared_mapping(phys)
-                                .is_ok()
-                            {
-                                let ro_shared_flags = flags | crate::fork::cow_readonly_flag();
-                                remaining_copy -= PAGE_SIZE;
-                                src_off += PAGE_SIZE;
-                                return Ok((shared_frame, ro_shared_flags, mm::RMAP_FLAG_FILE));
-                            }
-                        }
-                    }
+        let mut prep_err: Option<ElfLoadError> = None;
+        for j in 0..chunk_len {
+            let page_idx = chunk_start + j;
+            let start = if page_idx == 0 { page_offset } else { 0 };
+            let copy_len = cmp::min(PAGE_SIZE - start, remaining_copy);
 
-                    // Buddy order-0 Invariant S2 guarantees pre-zeroed frames;
-                    // only file-backed bytes need to be copied in.
-                    let remaining_pages = page_count.saturating_sub(i);
-                    let frame = data_batch
-                        .pop_zeroed(remaining_pages)
-                        .ok_or(ElfLoadError::OutOfMemory)?;
-                    if copy_len > 0 {
-                        let base = phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
-                        let dst = core::slice::from_raw_parts_mut(base.add(start), copy_len);
-                        if let Err(e) = source.read_at(src_off, dst) {
-                            ElfDataFrameBatch::free_data_frame(frame);
-                            return Err(e);
-                        }
-                        remaining_copy -= copy_len;
-                        src_off += copy_len;
-                    }
-                    Ok((frame, flags, mm::RMAP_FLAG_ANON))
-                },
-            );
-            match res {
-                Ok(()) => {
-                    mapped_in_segment = page_count;
-                    Ok(())
-                }
-                Err((mapped, err)) => {
-                    mapped_in_segment = mapped;
-                    match err {
-                        Ok(map_err) => {
-                            klog!(
-                                Debug,
-                                "ELF loader: map_user_pages_no_flush FAILED at page {}: {:?}",
-                                mapped,
-                                map_err
-                            );
-                            Err(ElfLoadError::MapFailed)
-                        }
-                        Err(load_err) => Err(load_err),
+            // Zero-copy shared read-only mapping for full page-aligned
+            // interior frames backed by an immutable `SharedExecFrames`.
+            #[cfg(not(any(test, feature = "host_harness")))]
+            if !writable && start == 0 && copy_len == PAGE_SIZE {
+                if let Some(shared_frame) = source.borrow_shared_page_frame(src_off) {
+                    let phys = shared_frame.start_address().as_u64() as usize;
+                    if crate::fork::PAGE_REF_COUNT
+                        .acquire_shared_mapping(phys)
+                        .is_ok()
+                    {
+                        let ro_shared_flags = flags | crate::fork::cow_readonly_flag();
+                        remaining_copy -= PAGE_SIZE;
+                        src_off += PAGE_SIZE;
+                        prepared.push((shared_frame, ro_shared_flags, mm::RMAP_FLAG_FILE, true));
+                        continue;
                     }
                 }
             }
-        })
-    };
+
+            // Buddy order-0 Invariant S2 guarantees pre-zeroed frames;
+            // only file-backed bytes need to be copied in.
+            let remaining_pages = page_count.saturating_sub(page_idx);
+            let Some(frame) = data_batch.pop_zeroed(remaining_pages) else {
+                prep_err = Some(ElfLoadError::OutOfMemory);
+                break;
+            };
+            if copy_len > 0 {
+                let base = phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+                let dst = unsafe { core::slice::from_raw_parts_mut(base.add(start), copy_len) };
+                if let Err(e) = source.read_at(src_off, dst) {
+                    ElfDataFrameBatch::free_data_frame(frame);
+                    prep_err = Some(e);
+                    break;
+                }
+                remaining_copy -= copy_len;
+                src_off += copy_len;
+            }
+            prepared.push((frame, flags, mm::RMAP_FLAG_ANON, false));
+        }
+
+        if let Some(e) = prep_err {
+            for (frame, _, _, is_shared) in prepared.drain(..) {
+                release_prepared(frame, is_shared);
+            }
+            map_result = Err(e);
+            break;
+        }
+
+        let chunk_start_page: Page<Size4KiB> =
+            Page::containing_address(VirtAddr::new((page_base + chunk_start * PAGE_SIZE) as u64));
+        let chunk_res = unsafe {
+            page_table::with_current_manager(VirtAddr::new(0), |mgr| {
+                mgr.map_user_pages_with_fn_rmap_no_flush(
+                    chunk_start_page,
+                    chunk_len,
+                    &mut frame_alloc,
+                    |j| -> Result<(PhysFrame<Size4KiB>, PageTableFlags, u8), ElfLoadError> {
+                        let (frame, pte_flags, rmap_flags, _) = prepared[j];
+                        Ok((frame, pte_flags, rmap_flags))
+                    },
+                )
+            })
+        };
+
+        match chunk_res {
+            Ok(()) => {
+                mapped_in_segment += chunk_len;
+            }
+            Err((mapped_in_chunk, err)) => {
+                mapped_in_segment += mapped_in_chunk;
+                for &(frame, _, _, is_shared) in &prepared[mapped_in_chunk..] {
+                    release_prepared(frame, is_shared);
+                }
+                prepared.clear();
+                map_result = match err {
+                    Ok(map_err) => {
+                        klog!(
+                            Debug,
+                            "ELF loader: map_user_pages_no_flush FAILED at page {}: {:?}",
+                            mapped_in_segment,
+                            map_err
+                        );
+                        Err(ElfLoadError::MapFailed)
+                    }
+                    Err(load_err) => Err(load_err),
+                };
+                break;
+            }
+        }
+    }
+    drop(prepared);
     drop(data_batch);
 
     if mapped_in_segment > 0 {
@@ -2432,39 +2527,64 @@ fn rollback_all_mappings(tracked: &mut Vec<MappedRange>, cgroup_id: cgroup::Cgro
     let uncharge_bytes = (page_count * PAGE_SIZE) as u64;
     cgroup::uncharge_memory(cgroup_id, uncharge_bytes);
 
+    const ELF_UNMAP_CHUNK_PAGES: usize = 256;
     let mut frame_alloc = FrameAllocator::new();
 
-    unsafe {
-        page_table::with_current_manager(VirtAddr::new(0), |mgr| {
-            while let Some(range) = tracked.pop() {
-                for i in (0..range.page_count).rev() {
-                    let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(
-                        (range.page_base + i * PAGE_SIZE) as u64,
-                    ));
-                    match mgr.unmap_page(page) {
-                        Ok(unmapped_frame) => {
-                            let phys = unmapped_frame.start_address().as_u64() as usize;
-                            match crate::fork::PAGE_REF_COUNT.release(phys) {
-                                crate::fork::CowPageRelease::Untracked
-                                | crate::fork::CowPageRelease::Last => {
-                                    frame_alloc.deallocate_frame(unmapped_frame);
-                                }
-                                crate::fork::CowPageRelease::Remaining(_)
-                                | crate::fork::CowPageRelease::Invalid => {}
+    while let Some(range) = tracked.pop() {
+        let mut remaining = range.page_count;
+        while remaining > 0 {
+            let chunk = cmp::min(remaining, ELF_UNMAP_CHUNK_PAGES);
+            let start_idx = remaining - chunk;
+            let mut unmapped_frames: [Option<PhysFrame<Size4KiB>>; ELF_UNMAP_CHUNK_PAGES] =
+                [None; ELF_UNMAP_CHUNK_PAGES];
+            let mut unmapped_len = 0usize;
+
+            unsafe {
+                page_table::with_current_manager(VirtAddr::new(0), |mgr| {
+                    for i in (start_idx..remaining).rev() {
+                        let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(
+                            (range.page_base + i * PAGE_SIZE) as u64,
+                        ));
+                        match mgr.unmap_page(page) {
+                            Ok(unmapped_frame) => {
+                                unmapped_frames[unmapped_len] = Some(unmapped_frame);
+                                unmapped_len += 1;
+                            }
+                            Err(e) => {
+                                klog!(
+                                    Warn,
+                                    "ELF rollback: unmap_page failed for va=0x{:x}: {:?}",
+                                    page.start_address().as_u64(),
+                                    e
+                                );
                             }
                         }
-                        Err(e) => {
-                            klog!(
-                                Warn,
-                                "ELF rollback: unmap_page failed for va=0x{:x}: {:?}",
-                                page.start_address().as_u64(),
-                                e
-                            );
+                    }
+                });
+            }
+
+            if unmapped_len > 0 {
+                mm::flush_current_as_range(
+                    VirtAddr::new((range.page_base + start_idx * PAGE_SIZE) as u64),
+                    chunk * PAGE_SIZE,
+                );
+                for slot in &unmapped_frames[..unmapped_len] {
+                    if let Some(unmapped_frame) = *slot {
+                        let phys = unmapped_frame.start_address().as_u64() as usize;
+                        match crate::fork::PAGE_REF_COUNT.release(phys) {
+                            crate::fork::CowPageRelease::Untracked
+                            | crate::fork::CowPageRelease::Last => {
+                                frame_alloc.deallocate_frame(unmapped_frame);
+                            }
+                            crate::fork::CowPageRelease::Remaining(_)
+                            | crate::fork::CowPageRelease::Invalid => {}
                         }
                     }
                 }
             }
-        });
+
+            remaining = start_idx;
+        }
     }
 }
 
@@ -2825,5 +2945,93 @@ mod tests {
             ACTIVE_DEMAND_ELF_SEGMENTS.load(core::sync::atomic::Ordering::Relaxed),
             before
         );
+    }
+
+    #[test]
+    fn file_backed_exec_allows_large_demand_binaries_and_caps_eager() {
+        struct DummyBacking {
+            size: u64,
+        }
+        impl crate::process::MmapFileBacking for DummyBacking {
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, SyscallError> {
+                Ok(0)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(self.size)
+            }
+            fn dev_ino(&self) -> (u64, u64) {
+                (9, 99)
+            }
+            fn is_writable(&self) -> bool {
+                false
+            }
+            fn allows_exec(&self) -> bool {
+                true
+            }
+        }
+
+        // 300 MiB (larger than 256 MiB eager limit, matching ~294 MiB @openai/codex)
+        // and full 4 GiB demand-paged executables are accepted with O(1) prefix RAM.
+        let size_300m = 300 * 1024 * 1024;
+        let backing_300m: Arc<dyn crate::process::MmapFileBacking> = Arc::new(DummyBacking {
+            size: size_300m as u64,
+        });
+        let img_300m = ExecImage::from_file_backing(
+            backing_300m,
+            size_300m,
+            alloc::vec![0u8; 64],
+            ExecSetid::default(),
+        )
+        .expect("300 MiB file-backed demand exec must succeed");
+        assert_eq!(img_300m.len(), size_300m);
+
+        let backing_4g: Arc<dyn crate::process::MmapFileBacking> = Arc::new(DummyBacking {
+            size: MAX_FILE_BACKED_EXEC_IMAGE_BYTES as u64,
+        });
+        assert!(ExecImage::from_file_backing(
+            Arc::clone(&backing_4g),
+            MAX_FILE_BACKED_EXEC_IMAGE_BYTES,
+            alloc::vec![0u8; 64],
+            ExecSetid::default(),
+        )
+        .is_ok());
+        assert_eq!(
+            ExecImage::from_file_backing(
+                backing_4g,
+                MAX_FILE_BACKED_EXEC_IMAGE_BYTES + 1,
+                alloc::vec![0u8; 64],
+                ExecSetid::default(),
+            )
+            .unwrap_err(),
+            SyscallError::E2BIG
+        );
+
+        // Demand segment budget allows 300 MiB (76800 pages) and up to 4 GiB / 8 GiB total,
+        // while eager budget keeps the 256 MiB / 512 MiB physical-RAM caps intact.
+        let pages_300m = size_300m / PAGE_SIZE;
+        assert_eq!(
+            check_demand_segment_page_budget(pages_300m, 0).unwrap(),
+            pages_300m
+        );
+        assert_eq!(
+            check_demand_segment_page_budget(
+                MAX_DEMAND_ELF_SEGMENT_PAGES,
+                MAX_DEMAND_ELF_SEGMENT_PAGES
+            )
+            .unwrap(),
+            MAX_DEMAND_ELF_TOTAL_PAGES
+        );
+        assert!(matches!(
+            check_demand_segment_page_budget(MAX_DEMAND_ELF_SEGMENT_PAGES + 1, 0),
+            Err(ElfLoadError::SegmentOutOfRange)
+        ));
+        assert!(matches!(
+            check_demand_segment_page_budget(1, MAX_DEMAND_ELF_TOTAL_PAGES),
+            Err(ElfLoadError::SegmentOutOfRange)
+        ));
+        assert!(matches!(
+            check_segment_page_budget(pages_300m, 0),
+            Err(ElfLoadError::SegmentOutOfRange)
+        ));
     }
 }
