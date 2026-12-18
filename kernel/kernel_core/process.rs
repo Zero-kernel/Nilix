@@ -24379,7 +24379,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let own_group: Arc<ThreadGroup>;
         let last_live: bool;
         let mut dropped_handoff: Option<Box<ExecHandoff>> = None;
-        let retarget_group: Option<Arc<ThreadGroup>>;
+        let retarget_group: Option<(Arc<ThreadGroup>, u64)>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
         let exit_seccomp: SeccompState;
@@ -24608,8 +24608,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // delivered go back to the group, and if it was the member chosen
             // for them another one is chosen below.
             let returned = proc.return_claimed_signals(u64::MAX);
-            let chosen = core::mem::take(&mut proc.shared_chosen) != 0;
-            retarget_group = (returned != 0 || chosen).then(|| Arc::clone(&proc.thread_group));
+            let chosen = core::mem::take(&mut proc.shared_chosen);
+            let released = returned | chosen;
+            retarget_group = (released != 0).then(|| (Arc::clone(&proc.thread_group), released));
             // exec step 2 (review F5/F6): a handoff this leader never
             // took is dropped now, not when the zombie is reaped; its fd-table
             // owner count goes back first (descriptors drop after the lock).
@@ -24673,8 +24674,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(handoff_fds);
         drop(exit_fds);
         drop(exit_seccomp);
-        if let Some(group) = retarget_group {
-            retarget_shared_signals(pid, &group);
+        if let Some((group, released)) = retarget_group {
+            retarget_shared_signals_mask(pid, &group, released);
         }
 
         // Drop the pid from the IRQ-kill non-runnable set NOW —
@@ -26364,18 +26365,10 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
 }
 
 /// G7 (review D3, Linux `retarget_shared_pending`): choose live members of
-/// `pid`'s group that do not block the group's pending signals, mark each
-/// accepted signal bit on a recipient and wake blocked recipients. Continues
-/// scanning until every pending signal bit has a recipient or the table is
-/// exhausted so multiple siblings waiting on disjoint signals all wake up.
-pub(crate) fn retarget_shared_signals(pid: ProcessId, group: &Arc<ThreadGroup>) -> bool {
-    retarget_shared_signals_mask(pid, group, u64::MAX)
-}
-
-/// Retarget only the group-shared signal bits in `mask` (typically the exact
-/// `returned | given_up` bits released by `recalc_shared_signals_mask`),
-/// intersecting with `group.shared_pending()` so signals still owned by the
-/// caller are never stolen by another thread.
+/// `pid`'s group that do not block the released group-shared signal bits in
+/// `mask`, intersecting with `group.shared_pending()` so signals still owned by
+/// another member are never stolen. Continues scanning until every released
+/// pending bit has a recipient or the table is exhausted.
 pub(crate) fn retarget_shared_signals_mask(
     pid: ProcessId,
     group: &Arc<ThreadGroup>,
