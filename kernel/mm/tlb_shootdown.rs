@@ -253,9 +253,63 @@ static STATS_SHOOTDOWN_IPIS: AtomicU64 = AtomicU64::new(0);
 /// Stored as usize to avoid function pointer in static
 static TLB_IPI_SENDER: AtomicUsize = AtomicUsize::new(0);
 
-/// Spin iterations to wait for ACKs before timing out
-/// At ~2GHz, 1M iterations is roughly 0.5-1ms
-const IPI_ACK_TIMEOUT_SPINS: usize = 1_000_000;
+/// Calibrated TSC cycles per millisecond (0 until `set_tsc_ticks_per_ms` is called).
+static TSC_TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Default TSC cycles per millisecond fallback before LAPIC/PIT calibration completes (~3 GHz).
+const DEFAULT_TSC_TICKS_PER_MS: u64 = 3_000_000;
+
+/// Publish calibrated TSC frequency (cycles per millisecond) for wall-clock TLB shootdown timeouts.
+pub fn set_tsc_ticks_per_ms(tsc_per_ms: u64) {
+    if tsc_per_ms >= 1_000 {
+        TSC_TICKS_PER_MS.store(tsc_per_ms, Ordering::Release);
+    }
+}
+
+#[inline]
+fn tsc_ticks_per_ms() -> u64 {
+    let calibrated = TSC_TICKS_PER_MS.load(Ordering::Acquire);
+    if calibrated >= 1_000 {
+        calibrated
+    } else {
+        DEFAULT_TSC_TICKS_PER_MS
+    }
+}
+
+#[inline]
+fn read_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: RDTSC is always available on x86_64 and has no memory side effects.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// Resend shootdown IPIs to unacked CPUs every 50 ms while waiting.
+const IPI_RESEND_INTERVAL_MS: u64 = 50;
+
+/// First diagnostic warning after waiting 500 ms for remote TLB shootdown ACKs.
+const IPI_WARN_FIRST_MS: u64 = 500;
+
+/// Repeat diagnostic warning every 2 s if a remote CPU remains unresponsive.
+const IPI_WARN_INTERVAL_MS: u64 = 2_000;
+
+/// Fatal wall-clock timeout (10 s) before panicking on missing TLB shootdown ACKs.
+///
+/// Replaces the previous 4M-spin limit (~60 ms on KVM `-cpu host`) which false-panicked
+/// under normal host vCPU preemption or large address-space operations.
+const IPI_ACK_TIMEOUT_MS: u64 = 10_000;
+
+/// Wall-clock wait (500 ms) for a full shootdown mailbox before falling back to
+/// the coalesced full-flush `request_gen` epoch.
+const MAILBOX_WAIT_TIMEOUT_MS: u64 = 500;
+
+/// Fallback spin ceiling if RDTSC fails to advance (e.g., virtualized/frozen TSC).
+const MAX_FROZEN_TSC_SPINS: u64 = 100_000_000;
 
 /// Page size used for alignment
 const PAGE_SIZE: u64 = 4096;
@@ -1107,15 +1161,37 @@ fn collect_target_cpus(target_cr3: u64) -> CpuMask {
 pub(crate) fn drain_local_mailbox_while_waiting() {
     #[cfg(not(test))]
     {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            handle_shootdown_ipi();
-        });
+        if has_pending_shootdown() {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                handle_shootdown_ipi();
+            });
+        }
+    }
+}
+
+/// Service any pending TLB shootdown targeting this CPU when already running
+/// with interrupts disabled (e.g., inside a long page-table critical section).
+///
+/// Fast-path is 4 Acquire loads on the local CPU's cache line when idle.
+#[inline]
+pub fn drain_local_mailbox_if_pending() {
+    #[cfg(not(test))]
+    {
+        if has_pending_shootdown() {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                handle_shootdown_ipi();
+            });
+        }
     }
 }
 
 fn enqueue_mailbox(mailbox: &TlbShootdownMailbox, cr3: u64, start: u64, len: u64) -> Option<u64> {
-    const MAILBOX_WAIT_SPINS: usize = 500_000;
-    let mut spins = 0usize;
+    let ticks_per_ms = tsc_ticks_per_ms();
+    let timeout_tsc = MAILBOX_WAIT_TIMEOUT_MS.saturating_mul(ticks_per_ms);
+    let mut last_tsc = read_tsc();
+    let mut elapsed_tsc = 0u64;
+    let mut frozen_spins = 0u64;
+    let mut spins = 0u64;
 
     loop {
         let head = mailbox.head.load(Ordering::Acquire);
@@ -1162,27 +1238,29 @@ fn enqueue_mailbox(mailbox: &TlbShootdownMailbox, cr3: u64, start: u64, len: u64
             // Queue is full, need to wait — service our own mailbox first so a
             // reciprocal IF=0 shootdown sender waiting on us can make progress.
             drain_local_mailbox_while_waiting();
-            spins += 1;
-            if spins.is_multiple_of(100_000) {
-                kprintln!(
-                    "[TLB] CPU shootdown queue full, waiting (head={}, tail={}, spins={})",
-                    head,
-                    tail,
-                    spins
-                );
-            }
-            if spins >= MAILBOX_WAIT_SPINS {
-                // Graceful fallback instead of panic.
-                // Under runtime pressure (rapid mmap/munmap), signal the caller
-                // to perform a full TLB flush rather than crashing the kernel.
-                klog!(
-                    Warn,
-                    "[TLB][R106-5] shootdown mailbox saturated (head={}, tail={}) after {} spins; falling back to full flush",
-                    head,
-                    tail,
-                    MAILBOX_WAIT_SPINS
-                );
-                return None;
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0 {
+                let now = read_tsc();
+                let delta = now.saturating_sub(last_tsc);
+                last_tsc = now;
+                if delta == 0 {
+                    frozen_spins = frozen_spins.saturating_add(64);
+                } else {
+                    elapsed_tsc = elapsed_tsc.saturating_add(delta);
+                    frozen_spins = 0;
+                }
+                if elapsed_tsc >= timeout_tsc || frozen_spins >= MAX_FROZEN_TSC_SPINS {
+                    // Graceful fallback instead of panic.
+                    // Use non-blocking ring-only logging (never acquire VGA/UART locks under IF=0/PT_LOCK).
+                    klog::ring_only_print(format_args!(
+                        "[TLB][R106-5] shootdown mailbox saturated (head={}, tail={}) after {} ms ({} spins); falling back to full flush\n",
+                        head,
+                        tail,
+                        elapsed_tsc / ticks_per_ms,
+                        spins
+                    ));
+                    return None;
+                }
             }
         }
 
@@ -1236,8 +1314,14 @@ fn send_ipis(targets: CpuMask, sender: TlbIpiSender) {
     }
 }
 
-/// Number of retry attempts for ACK timeout before panicking
-const ACK_TIMEOUT_RETRIES: usize = 3;
+/// Outcome of a clock-bounded ACK wait loop (shared by production and unit tests).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct AckWaitOutcome {
+    acked: bool,
+    resends: usize,
+    warnings: usize,
+    elapsed_ms: u64,
+}
 
 /// Issue #109 §1.1 (H2): Check whether `mailbox` has completed this sender's
 /// shootdown request. Normal queued requests complete strictly when `head >= ticket`;
@@ -1251,38 +1335,130 @@ fn target_mailbox_completed(mailbox: &TlbShootdownMailbox, ticket: u64, is_fallb
     }
 }
 
-/// Wait for all target CPUs to acknowledge the shootdown request
-///
-/// Returns true if all ACKs received, false on timeout.
+/// Check whether every target CPU in `dispatch` has acknowledged its shootdown ticket.
 ///
 /// # R93-9 FIX: Fail-Closed ACK Handling
 ///
 /// Missing mailboxes return `false` (fail-closed) so no target CPU is ever skipped.
-fn wait_for_acks(dispatch: &ShootdownDispatch) -> bool {
-    for _ in 0..IPI_ACK_TIMEOUT_SPINS {
-        let all_acked = dispatch.targets.iter().all(|cpu| {
-            let is_fallback = (dispatch.fallback_cpus.0 & (1u64 << cpu)) != 0;
-            mailbox_for_cpu(cpu)
-                .map(|m| target_mailbox_completed(m, dispatch.target_tickets[cpu], is_fallback))
-                // Fail-closed - missing mailbox means NOT acked
-                .unwrap_or(false)
-        });
-        if all_acked {
-            // Explicit Release fence ensures all prior writes
-            // (including the Acquire-synchronized TLB flush side effects) are visible
-            // globally before caller proceeds to deallocate frames. Required for
-            // non-TSO architectures (ARM, RISC-V) and formal verification soundness.
-            // On x86-64 TSO this is a no-op but documents the happens-before contract.
-            core::sync::atomic::fence(Ordering::Release);
-            return true;
-        }
-        // ASTRA-2 FIX: Service pending shootdowns targeting this CPU so
-        // concurrent IF=0 holders of disjoint PT locks (e.g. AS_PT_LOCKS vs
-        // KERNEL_PT_LOCK) never deadlock waiting on each other's ACKs.
-        drain_local_mailbox_while_waiting();
-        spin_loop();
+#[inline]
+fn all_targets_acked(dispatch: &ShootdownDispatch) -> bool {
+    dispatch.targets.iter().all(|cpu| {
+        let is_fallback = (dispatch.fallback_cpus.0 & (1u64 << cpu)) != 0;
+        mailbox_for_cpu(cpu)
+            .map(|m| target_mailbox_completed(m, dispatch.target_tickets[cpu], is_fallback))
+            // Fail-closed - missing mailbox means NOT acked
+            .unwrap_or(false)
+    })
+}
+
+/// Pure TSC-clock ACK wait state machine shared by production shootdowns and hosted tests.
+///
+/// Polls `check_acked` in small batches (draining the local mailbox between spins),
+/// periodically triggers `on_resend` to re-deliver IPIs to straggling CPUs, emits
+/// rate-limited `on_warn` diagnostics, and only times out once `timeout_ms` wall-clock
+/// milliseconds have elapsed (or `max_frozen_tsc_spins` if the TSC is frozen).
+#[allow(clippy::too_many_arguments)]
+fn wait_for_acks_with_clock(
+    tsc_per_ms: u64,
+    resend_interval_ms: u64,
+    warn_first_ms: u64,
+    warn_interval_ms: u64,
+    timeout_ms: u64,
+    max_frozen_tsc_spins: u64,
+    mut read_clock: impl FnMut() -> u64,
+    mut check_acked: impl FnMut() -> bool,
+    mut drain_local: impl FnMut(),
+    mut on_resend: impl FnMut(u64),
+    mut on_warn: impl FnMut(u64),
+) -> AckWaitOutcome {
+    if check_acked() {
+        core::sync::atomic::fence(Ordering::Release);
+        return AckWaitOutcome {
+            acked: true,
+            resends: 0,
+            warnings: 0,
+            elapsed_ms: 0,
+        };
     }
-    false
+
+    let ticks_per_ms = tsc_per_ms.max(1);
+    let resend_step = resend_interval_ms.max(1).saturating_mul(ticks_per_ms);
+    let warn_step = warn_interval_ms.max(1).saturating_mul(ticks_per_ms);
+    let timeout_tsc = timeout_ms.saturating_mul(ticks_per_ms);
+
+    let mut last_tsc = read_clock();
+    let mut elapsed_tsc = 0u64;
+    let mut frozen_spins = 0u64;
+    let frozen_resend_stride = (max_frozen_tsc_spins / 20).max(64);
+    let mut next_frozen_resend = frozen_resend_stride;
+    let mut next_resend_tsc = resend_step;
+    let mut next_warn_tsc = warn_first_ms.max(1).saturating_mul(ticks_per_ms);
+    let mut resends = 0usize;
+    let mut warnings = 0usize;
+
+    loop {
+        for _ in 0..64 {
+            if check_acked() {
+                core::sync::atomic::fence(Ordering::Release);
+                return AckWaitOutcome {
+                    acked: true,
+                    resends,
+                    warnings,
+                    elapsed_ms: elapsed_tsc / ticks_per_ms,
+                };
+            }
+            drain_local();
+            spin_loop();
+        }
+
+        let now = read_clock();
+        let delta = now.saturating_sub(last_tsc);
+        last_tsc = now;
+        if delta == 0 {
+            frozen_spins = frozen_spins.saturating_add(64);
+        } else {
+            elapsed_tsc = elapsed_tsc.saturating_add(delta);
+            frozen_spins = 0;
+            next_frozen_resend = frozen_resend_stride;
+        }
+
+        let elapsed_ms = elapsed_tsc / ticks_per_ms;
+        if elapsed_tsc >= timeout_tsc || frozen_spins >= max_frozen_tsc_spins {
+            if check_acked() {
+                core::sync::atomic::fence(Ordering::Release);
+                return AckWaitOutcome {
+                    acked: true,
+                    resends,
+                    warnings,
+                    elapsed_ms,
+                };
+            }
+            return AckWaitOutcome {
+                acked: false,
+                resends,
+                warnings,
+                elapsed_ms,
+            };
+        }
+
+        if delta == 0 && frozen_spins >= next_frozen_resend {
+            resends = resends.saturating_add(1);
+            on_resend(elapsed_ms);
+            next_frozen_resend = frozen_spins.saturating_add(frozen_resend_stride);
+        }
+
+        if elapsed_tsc >= next_warn_tsc {
+            warnings = warnings.saturating_add(1);
+            on_warn(elapsed_ms);
+            next_warn_tsc = elapsed_tsc.saturating_add(warn_step);
+        }
+
+        if elapsed_tsc >= next_resend_tsc {
+            resends = resends.saturating_add(1);
+            on_resend(elapsed_ms);
+            next_resend_tsc = elapsed_tsc.saturating_add(resend_step);
+        }
+    }
 }
 
 /// Get a mask of CPUs that haven't ACKed yet
@@ -1301,49 +1477,88 @@ fn get_unacked_cpus(dispatch: &ShootdownDispatch) -> CpuMask {
     unacked
 }
 
-/// Wait for ACKs with retry support
-///
-/// Codex review fix: On timeout, resends IPIs and retries before failing.
-/// After ACK_TIMEOUT_RETRIES attempts, panics in debug builds or warns in release.
-fn wait_for_acks_with_retry(dispatch: &ShootdownDispatch, sender: TlbIpiSender) -> bool {
-    for attempt in 0..=ACK_TIMEOUT_RETRIES {
-        if wait_for_acks(dispatch) {
-            return true;
-        }
-
-        // Get unacked CPUs for retry/logging
-        let unacked = get_unacked_cpus(dispatch);
-        if unacked.is_empty() {
-            return true; // All acked now
-        }
-
-        if attempt < ACK_TIMEOUT_RETRIES {
-            // Resend IPIs to unacked CPUs
-            send_ipis(unacked, sender);
-        } else {
-            // Final timeout - this is a critical error
-            kprintln!(
-                "[CRITICAL] TLB shootdown gen {} failed after {} retries. CPUs not responding: {:?}",
+/// Record per-CPU mailbox state into the non-blocking klog ring buffer only
+/// (never acquiring VGA display or serial UART locks while holding `AS_PT_LOCK` / `IF=0`).
+fn log_unacked_cpu_diagnostics(
+    dispatch: &ShootdownDispatch,
+    unacked: CpuMask,
+    elapsed_ms: u64,
+    fatal: bool,
+) {
+    let self_cpu = current_cpu_id();
+    let tag = if fatal { "TIMEOUT" } else { "slow shootdown" };
+    for cpu in unacked.iter() {
+        let is_fallback = (dispatch.fallback_cpus.0 & (1u64 << cpu)) != 0;
+        let ticket = dispatch.target_tickets[cpu];
+        let active_cr3 = CPU_ACTIVE_CR3
+            .get(cpu)
+            .map(|slot| slot.0.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        if let Some(m) = mailbox_for_cpu(cpu) {
+            let head = m.head.load(Ordering::Relaxed);
+            let tail = m.tail.load(Ordering::Relaxed);
+            let ack_gen = m.ack_gen.load(Ordering::Relaxed);
+            let req_gen = m.request_gen.load(Ordering::Relaxed);
+            klog::ring_only_print(format_args!(
+                "[TLB] {} gen={} from cpu={} -> target cpu={} ({}ms elapsed, fallback={}, ticket={}, head={}, tail={}, ack_gen={}, req_gen={}, cr3=0x{:x})\n",
+                tag,
                 dispatch.generation,
-                ACK_TIMEOUT_RETRIES,
-                unacked
-            );
-
-            // In debug builds, panic to catch the issue early
-            #[cfg(debug_assertions)]
-            panic!(
-                "TLB shootdown timeout: CPUs {:?} not responding. \
-                 This is a critical SMP bug - stale TLB entries may cause memory corruption.",
-                unacked
-            );
-
-            // In release builds, continue with warning (safer than hard panic)
-            // The TLB may be stale on some CPUs, but panicking could cause worse issues
-            #[cfg(not(debug_assertions))]
-            return false;
+                self_cpu,
+                cpu,
+                elapsed_ms,
+                is_fallback,
+                ticket,
+                head,
+                tail,
+                ack_gen,
+                req_gen,
+                active_cr3
+            ));
         }
     }
-    false
+}
+
+/// Wait for ACKs using calibrated wall-clock TSC deadlines with periodic IPI resends.
+fn wait_for_acks_with_retry(dispatch: &ShootdownDispatch, sender: TlbIpiSender) -> bool {
+    let outcome = wait_for_acks_with_clock(
+        tsc_ticks_per_ms(),
+        IPI_RESEND_INTERVAL_MS,
+        IPI_WARN_FIRST_MS,
+        IPI_WARN_INTERVAL_MS,
+        IPI_ACK_TIMEOUT_MS,
+        MAX_FROZEN_TSC_SPINS,
+        read_tsc,
+        || all_targets_acked(dispatch),
+        drain_local_mailbox_while_waiting,
+        |_elapsed_ms| {
+            let unacked = get_unacked_cpus(dispatch);
+            if !unacked.is_empty() {
+                send_ipis(unacked, sender);
+            }
+        },
+        |elapsed_ms| {
+            let unacked = get_unacked_cpus(dispatch);
+            if !unacked.is_empty() {
+                log_unacked_cpu_diagnostics(dispatch, unacked, elapsed_ms, false);
+            }
+        },
+    );
+
+    if !outcome.acked {
+        let unacked = get_unacked_cpus(dispatch);
+        if unacked.is_empty() {
+            core::sync::atomic::fence(Ordering::Release);
+            return true;
+        }
+        log_unacked_cpu_diagnostics(dispatch, unacked, outcome.elapsed_ms, true);
+        klog::ring_only_print(format_args!(
+            "[CRITICAL] TLB shootdown gen {} failed after {}ms ({} IPI resends). CPUs not responding: {:?}\n",
+            dispatch.generation, outcome.elapsed_ms, outcome.resends, unacked
+        ));
+        return false;
+    }
+
+    true
 }
 
 #[allow(dead_code)]
@@ -2207,5 +2422,101 @@ mod tests {
         }
         let b_done = t_b.join().expect("thread B joined");
         assert!(a_done && b_done, "reciprocal shootdown failed to converge");
+    }
+
+    #[test]
+    fn ack_wait_clock_resends_warns_and_succeeds_before_timeout() {
+        let clock = core::cell::Cell::new(0u64);
+        let mut drains = 0usize;
+        let mut resend_ms = alloc::vec::Vec::new();
+        let mut warn_ms = alloc::vec::Vec::new();
+
+        // Advance clock by 25 ms per outer sample; ACK arrives once clock >= 750 ms.
+        let outcome = wait_for_acks_with_clock(
+            1_000, // 1000 ticks/ms for deterministic synthetic clock
+            50,    // resend every 50 ms
+            500,   // first warning at 500 ms
+            2_000, // repeat warning every 2000 ms
+            10_000,
+            100_000,
+            || {
+                let now = clock.get();
+                clock.set(now + 25_000);
+                now
+            },
+            || clock.get() >= 775_000,
+            || drains += 1,
+            |ms| resend_ms.push(ms),
+            |ms| warn_ms.push(ms),
+        );
+
+        assert!(
+            outcome.acked,
+            "750ms host pause must succeed before 10s deadline"
+        );
+        assert!(drains >= 64, "local mailbox must be drained while waiting");
+        assert_eq!(warn_ms, [500], "expected exactly one slow warning at 500ms");
+        assert!(
+            resend_ms.len() >= 14 && resend_ms[0] == 50,
+            "expected periodic 50ms IPI resends, got {:?}",
+            resend_ms
+        );
+    }
+
+    #[test]
+    fn ack_wait_clock_times_out_at_deadline_and_on_frozen_tsc() {
+        // 1. Normal advancing clock hits fatal deadline at 10_000 ms.
+        let mut clock = 0u64;
+        let mut warnings = 0usize;
+        let mut resends = 0usize;
+        let out = wait_for_acks_with_clock(
+            1_000,
+            50,
+            500,
+            2_000,
+            10_000,
+            100_000,
+            || {
+                let now = clock;
+                clock += 500_000; // 500 ms per outer sample
+                now
+            },
+            || false,
+            || {},
+            |_| resends += 1,
+            |_| warnings += 1,
+        );
+        assert!(!out.acked);
+        assert_eq!(out.elapsed_ms, 10_000);
+        assert!(
+            warnings >= 4,
+            "expected periodic warnings before 10s timeout"
+        );
+        assert!(
+            resends >= 18,
+            "expected periodic resends before 10s timeout"
+        );
+
+        // 2. Frozen TSC (delta == 0) still resends IPIs periodically and terminates via max_frozen_tsc_spins.
+        let mut frozen_resends = 0usize;
+        let frozen = wait_for_acks_with_clock(
+            1_000,
+            50,
+            500,
+            2_000,
+            10_000,
+            256,
+            || 42,
+            || false,
+            || {},
+            |_| frozen_resends += 1,
+            |_| {},
+        );
+        assert!(!frozen.acked);
+        assert_eq!(frozen.elapsed_ms, 0);
+        assert!(
+            frozen.resends >= 3 && frozen_resends == frozen.resends,
+            "frozen TSC fallback must still periodically resend IPIs"
+        );
     }
 }

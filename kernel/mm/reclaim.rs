@@ -1507,8 +1507,36 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
     reclaimed
 }
 
-/// Synchronous direct reclaim under acute memory pressure (`free_pages < min`).
-pub fn direct_reclaim(target_pages: usize) -> usize {
+/// Detailed outcome of a synchronous direct-reclaim pass ([`direct_reclaim_with_status`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectReclaimOutcome {
+    /// Total 4 KiB pages reclaimed back to the buddy/slab allocators.
+    pub reclaimed_pages: usize,
+    /// Total cache entries scanned across active aging and eviction passes.
+    pub scanned_pages: usize,
+    /// `true` if a second pass breached soft `memory.low` protection (still honoring `memory.min`).
+    pub breached_low_protection: bool,
+    /// `true` if page-cache lock contention cut a nonblocking scan short.
+    pub contended: bool,
+    /// `true` if dirty pages exist in the page cache that writeback may free.
+    pub has_dirty_pages: bool,
+}
+
+/// Pure helper deciding whether direct reclaim should run a second pass that
+/// breaches soft `memory.low` protection (still respecting hard `memory.min`).
+#[inline]
+pub fn should_breach_low_protection_for_direct_reclaim(
+    reclaimed: usize,
+    target: usize,
+    low_protected_skipped: usize,
+) -> bool {
+    reclaimed < target && low_protected_skipped > 0
+}
+
+/// Synchronous direct reclaim under acute memory pressure (`free_pages < min`),
+/// returning structured reclaim/contention/dirty telemetry so `#PF` callers can
+/// decide whether to retry immediately, yield for `kswapd0`/writeback, or fail.
+pub fn direct_reclaim_with_status(target_pages: usize) -> DirectReclaimOutcome {
     let target = target_pages.clamp(1, 128);
     let _ = wakeup_kswapd();
     let scan_budget = target.saturating_mul(2).clamp(64, 256);
@@ -1518,27 +1546,61 @@ pub fn direct_reclaim(target_pages: usize) -> usize {
     let file_age_budget = target.min(rem_after_anon / 2);
     let (aged_scanned, _) = crate::page_cache::age_active_pages(file_age_budget);
     let evict_budget = rem_after_anon.saturating_sub(aged_scanned);
-    let out = crate::page_cache::reclaim_pages_budgeted(target, evict_budget, true);
+
+    // Pass 1: honor soft `memory.low` protection first.
+    let out = crate::page_cache::reclaim_pages_budgeted_with_low(target, evict_budget, true, false);
     let mut scanned = anon_aged_scanned
         .saturating_add(aged_scanned)
         .saturating_add(out.scanned);
     let mut lru_stolen = out.reclaimed;
     let mut reclaimed = lru_stolen;
+    let mut contended = out.contended;
+    let mut low_skipped = out.low_protected_skipped;
+
     if reclaimed < target {
         reclaimed = reclaimed.saturating_add(crate::memory::reclaim_slab_caches_budgeted(
             target - reclaimed,
         ));
         if reclaimed < target {
             let rem = target.saturating_sub(reclaimed);
-            let out2 = crate::page_cache::reclaim_pages_budgeted(rem, scan_budget, true);
+            let out2 =
+                crate::page_cache::reclaim_pages_budgeted_with_low(rem, scan_budget, true, false);
             scanned = scanned.saturating_add(out2.scanned);
             lru_stolen = lru_stolen.saturating_add(out2.reclaimed);
             reclaimed = reclaimed.saturating_add(out2.reclaimed);
+            contended |= out2.contended;
+            low_skipped = low_skipped.saturating_add(out2.low_protected_skipped);
         }
     }
+
+    // Pass 2: under genuine physical exhaustion, breach soft `memory.low`
+    // (still strictly honoring hard `memory.min`) rather than failing with OOM.
+    let mut breached_low_protection = false;
+    if should_breach_low_protection_for_direct_reclaim(reclaimed, target, low_skipped) {
+        let rem = target.saturating_sub(reclaimed);
+        let out_low =
+            crate::page_cache::reclaim_pages_budgeted_with_low(rem, scan_budget, true, true);
+        scanned = scanned.saturating_add(out_low.scanned);
+        lru_stolen = lru_stolen.saturating_add(out_low.reclaimed);
+        reclaimed = reclaimed.saturating_add(out_low.reclaimed);
+        contended |= out_low.contended;
+        breached_low_protection = out_low.reclaimed > 0;
+    }
+
     PGSCAN_DIRECT.fetch_add(scanned as u64, Ordering::Relaxed);
     PGSTEAL_DIRECT.fetch_add(lru_stolen as u64, Ordering::Relaxed);
-    reclaimed
+    DirectReclaimOutcome {
+        reclaimed_pages: reclaimed,
+        scanned_pages: scanned,
+        breached_low_protection,
+        contended,
+        has_dirty_pages: crate::page_cache::dirty_page_count() > 0,
+    }
+}
+
+/// Synchronous direct reclaim under acute memory pressure (`free_pages < min`).
+pub fn direct_reclaim(target_pages: usize) -> usize {
+    direct_reclaim_with_status(target_pages).reclaimed_pages
 }
 
 #[cfg(test)]
@@ -1725,5 +1787,17 @@ mod tests {
         let after = lru.counts_by_kind();
         assert_eq!(after.0 + after.1, before.0 + before.1);
         assert_eq!(after.0, before.0 + 1);
+    }
+
+    #[test]
+    fn direct_reclaim_low_protection_fallback_policy() {
+        // Reclaimed nothing while clean pages were skipped for soft memory.low -> breach memory.low.
+        assert!(should_breach_low_protection_for_direct_reclaim(0, 64, 12));
+        // Partial progress below target with low-protected pages remaining -> breach memory.low.
+        assert!(should_breach_low_protection_for_direct_reclaim(16, 64, 4));
+        // Target already satisfied -> never breach memory.low.
+        assert!(!should_breach_low_protection_for_direct_reclaim(64, 64, 8));
+        // No pages skipped for memory.low -> no redundant second pass.
+        assert!(!should_breach_low_protection_for_direct_reclaim(0, 64, 0));
     }
 }

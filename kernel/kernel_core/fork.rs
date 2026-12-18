@@ -3186,6 +3186,10 @@ pub enum CowFaultResult {
     SwapOutInProgress,
     /// Not a COW fault (page absent, or present and not COW-marked)
     NotCow,
+    /// Genuine physical frame exhaustion inside `#PF`; caller must drop all
+    /// locks, enable interrupts (`sti`), run synchronous direct reclaim, and
+    /// retry the faulting instruction if pages were freed.
+    NeedsReclaim,
     /// A COW page that could not be resolved. Not recoverable for this task.
     Fatal(CowFaultFailure),
 }
@@ -3414,7 +3418,7 @@ unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFa
     let pt_frame = match try_alloc_zeroed_order0_nonblocking() {
         Ok(frame) => frame,
         Err(AllocError::Busy) => return CowFaultResult::Busy,
-        Err(AllocError::Exhausted) => return CowFaultResult::Fatal(CowFaultFailure::OutOfMemory),
+        Err(AllocError::Exhausted) => return CowFaultResult::NeedsReclaim,
         Err(_) => return CowFaultResult::Fatal(CowFaultFailure::MetadataCorrupt),
     };
     let mut charge = match FaultMemoryCharge::try_new_soft_deferred(cgroup_id) {
@@ -3580,11 +3584,6 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
                     return CowFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
                 }
                 mm::flush_current_as_page(virt);
-                kprintln!(
-                    "COW page fault: pid={}, addr=0x{:x} upgraded unique owner",
-                    pid,
-                    fault_addr
-                );
                 return CowFaultResult::Handled;
             }
             CowUniqueClaim::Shared => {}
@@ -3609,10 +3608,13 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
             ) => {
                 return CowFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
             }
+            Err(mm::buddy_allocator::AllocError::Exhausted) => {
+                // Genuine physical buddy exhaustion (buddy, PCP, and transient
+                // caches all empty without contention). Defer synchronous
+                // clean page-cache reclaim to lock-free IF=1 context.
+                return CowFaultResult::NeedsReclaim;
+            }
             Err(_) => {
-                // Genuine COW exhaustion (buddy, PCP, and transient
-                // caches all empty without contention). Reported as OutOfMemory,
-                // NOT as "not a COW page".
                 return CowFaultResult::Fatal(CowFaultFailure::OutOfMemory);
             }
         };
@@ -3759,6 +3761,10 @@ pub enum SharedFaultResult {
         page_base: usize,
         mm_exec_gen: u64,
     },
+    /// Genuine physical frame exhaustion inside `#PF`; caller must drop all
+    /// locks, enable interrupts (`sti`), invoke [`reclaim_for_page_fault`],
+    /// and retry the faulting instruction if pages were freed.
+    NeedsReclaim,
     Fatal(CowFaultFailure),
     /// The named lock is held by the context this fault
     /// interrupted on the same CPU. Retrying could never succeed.
@@ -3800,11 +3806,129 @@ fn shared_fault_contended(
 /// Fixed-storage frame allocator for the shared #PF path.  Mapping one 4 KiB
 /// leaf can allocate at most three intermediate tables (PDPT/PD/PT), so no
 /// heap-backed bookkeeping is needed while interrupts are disabled.
+/// Maximum consecutive `#PF` direct-reclaim retries permitted on the same
+/// `(pid, fault_page)` before failing closed (prevents cross-node `MPOL_BIND`
+/// or concurrent-stealer livelock).
+const MAX_CONSECUTIVE_PF_RECLAIM_RETRIES: u64 = 8;
+
+/// Fast-path gate so resolved `#PF` handlers skip hashing/atomic touches unless
+/// at least one `#PF` reclaim retry has occurred since boot.
+static PF_RECLAIM_STREAK_USED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free `.bss` streak table tracking consecutive `#PF` direct-reclaim retries
+/// per `(pid, fault_page)` SplitMix64 hash (`non_zero_tag56 << 8 | count8`).
+static PF_RECLAIM_STREAK: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+
+#[inline]
+fn pf_reclaim_streak_bucket_tag(pid: ProcessId, fault_addr: usize) -> (usize, u64) {
+    let page = (fault_addr as u64) >> 12;
+    let mut h = (pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ page;
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    let bucket = (h as usize) & 63;
+    let tag = (h & !0xFFu64).max(0x100);
+    (bucket, tag)
+}
+
+#[inline]
+fn pf_reclaim_streak_allow(pid: ProcessId, fault_addr: usize) -> bool {
+    PF_RECLAIM_STREAK_USED.store(true, Ordering::Relaxed);
+    let (bucket, tag) = pf_reclaim_streak_bucket_tag(pid, fault_addr);
+    let slot = &PF_RECLAIM_STREAK[bucket];
+    let prev = slot.load(Ordering::Relaxed);
+    let next_count = if (prev & !0xFFu64) == tag {
+        (prev & 0xFFu64).saturating_add(1)
+    } else {
+        1
+    };
+    if next_count > MAX_CONSECUTIVE_PF_RECLAIM_RETRIES {
+        // Clear tripped slot so a caught SIGSEGV or later PID reuse is never poisoned.
+        let _ = slot.compare_exchange(prev, 0, Ordering::Relaxed, Ordering::Relaxed);
+        return false;
+    }
+    slot.store(tag | next_count, Ordering::Relaxed);
+    true
+}
+
+/// Clear any consecutive `#PF` direct-reclaim streak for `(pid, fault_addr)` once
+/// the fault resolves (`Handled`). Zero-overhead fast path when no `#PF` reclaim
+/// has occurred.
+#[inline]
+pub fn clear_pf_reclaim_streak(pid: ProcessId, fault_addr: usize) {
+    if !PF_RECLAIM_STREAK_USED.load(Ordering::Relaxed) {
+        return;
+    }
+    let (bucket, tag) = pf_reclaim_streak_bucket_tag(pid, fault_addr);
+    let slot = &PF_RECLAIM_STREAK[bucket];
+    let prev = slot.load(Ordering::Relaxed);
+    if (prev & !0xFFu64) == tag {
+        let _ = slot.compare_exchange(prev, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// Bounded variant of [`reclaim_for_page_fault`] for Ring-3 `#PF` retries:
+/// caps consecutive reclaim retries at the exact same `(pid, fault_page)` so
+/// multi-node `MPOL_BIND` exhaustion or concurrent allocators cannot livelock.
+pub fn reclaim_for_page_fault_bounded(pid: ProcessId, fault_addr: usize) -> bool {
+    if !pf_reclaim_streak_allow(pid, fault_addr) {
+        return false;
+    }
+    reclaim_for_page_fault()
+}
+
+/// Synchronous clean page-cache / slab direct reclaim invoked strictly outside
+/// all spinlocks (`PROCESS_TABLE`, `Process`, `MmState`, `VmaReadLock`, `PT_LOCK`,
+/// `GLOBAL_BUDDY`) with interrupts enabled (`IF=1`) after a `#PF` physical frame
+/// allocation returned `AllocError::Exhausted`.
+///
+/// Returns `true` iff physical pages were actually reclaimed or freed so the
+/// caller may safely retry the faulting instruction without risking an infinite
+/// retry loop under genuine unrecoverable OOM.
+pub fn reclaim_for_page_fault() -> bool {
+    const MAX_PF_RECLAIM_ROUNDS: usize = 6;
+
+    crate::kswapd::kick_kswapd_now();
+    let free_before = mm::buddy_allocator::free_and_total_pages_fast()
+        .map(|(free, _)| free)
+        .unwrap_or(0);
+
+    for _ in 0..MAX_PF_RECLAIM_ROUNDS {
+        let out = mm::reclaim::direct_reclaim_with_status(64);
+        if out.reclaimed_pages > 0 {
+            return true;
+        }
+        let free_now = mm::buddy_allocator::free_and_total_pages_fast()
+            .map(|(free, _)| free)
+            .unwrap_or(0);
+        if free_now > free_before {
+            return true;
+        }
+        if out.contended || out.has_dirty_pages || crate::swap::has_active_swap() {
+            crate::kswapd::kick_kswapd_now();
+            crate::scheduler_hook::force_reschedule();
+        } else {
+            break;
+        }
+    }
+
+    // Final OOM-killer fallback when clean page cache, slabs, and swap yielded 0 pages.
+    mm::oom_killer::on_allocation_failure(1);
+    mm::oom_killer::poll_and_handle_oom();
+    let free_after = mm::buddy_allocator::free_and_total_pages_fast()
+        .map(|(free, _)| free)
+        .unwrap_or(0);
+    free_after > free_before
+}
+
 struct SharedFaultFrameAllocator<'a> {
     buddy: &'a mut mm::buddy_allocator::BuddyAllocator,
     pt_frames: [Option<PhysFrame>; 3],
     pt_len: usize,
     pt_limit: usize,
+    exhausted_physical: bool,
 }
 
 const SHARED_FAULT_PT_PAGES: usize = 3;
@@ -3817,6 +3941,7 @@ impl<'a> SharedFaultFrameAllocator<'a> {
             pt_frames: [None, None, None],
             pt_len: 0,
             pt_limit: pt_spare.min(SHARED_FAULT_PT_PAGES),
+            exhausted_physical: false,
         }
     }
 
@@ -3881,7 +4006,10 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for SharedFault
         if self.pt_len == self.pt_limit {
             return None;
         }
-        let frame = self.buddy.alloc_pages(0)?;
+        let Some(frame) = self.buddy.alloc_pages(0) else {
+            self.exhausted_physical = true;
+            return None;
+        };
         self.pt_frames[self.pt_len] = Some(frame);
         self.pt_len += 1;
         Some(frame)
@@ -4431,9 +4559,15 @@ pub fn handle_elf_demand_page_fault(
     // Step 2: Allocate one zeroed 4 KiB physical frame and populate file bytes
     // strictly outside all Process/MmState/PT locks.
     let mut frame_alloc = FrameAllocator::new();
-    let frame = frame_alloc
-        .allocate_frame()
-        .ok_or(ElfDemandFaultError::Fatal)?;
+    let frame = match frame_alloc.allocate_frame() {
+        Some(f) => f,
+        None => {
+            if reclaim_for_page_fault() {
+                return Err(ElfDemandFaultError::Retry);
+            }
+            return Err(ElfDemandFaultError::Fatal);
+        }
+    };
     let Some(frame_virt) = mm::try_phys_to_virt(frame.start_address(), 4096) else {
         frame_alloc.deallocate_frame(frame);
         return Err(ElfDemandFaultError::Fatal);
@@ -4520,6 +4654,7 @@ pub fn handle_elf_demand_page_fault(
         Mapped(bool),
         AlreadyMapped,
         Retry,
+        NeedsReclaim,
         Fatal,
     }
     let outcome = {
@@ -4618,6 +4753,7 @@ pub fn handle_elf_demand_page_fault(
                 enum MapStep {
                     Ok,
                     AlreadyMapped,
+                    OutOfMemory,
                     Failed,
                 }
                 let rmap_flags = match demand_source {
@@ -4642,6 +4778,9 @@ pub fn handle_elf_demand_page_fault(
                                 &mut pt_rec,
                             ) {
                                 Ok(()) => (MapStep::Ok, true),
+                                Err(mm::page_table::MapError::FrameAllocationFailed) => {
+                                    (MapStep::OutOfMemory, false)
+                                }
                                 Err(_) => (MapStep::Failed, false),
                             }
                         },
@@ -4660,6 +4799,7 @@ pub fn handle_elf_demand_page_fault(
                         InstallOutcome::Mapped(is_current_as)
                     }
                     Some(MapStep::AlreadyMapped) => InstallOutcome::AlreadyMapped,
+                    Some(MapStep::OutOfMemory) => InstallOutcome::NeedsReclaim,
                     Some(MapStep::Failed) => InstallOutcome::Fatal,
                     None => InstallOutcome::Retry,
                 }
@@ -4693,6 +4833,20 @@ pub fn handle_elf_demand_page_fault(
             }
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Retry)
+        }
+        InstallOutcome::NeedsReclaim => {
+            if tracked_shared {
+                let _ = PAGE_REF_COUNT.release(frame_phys);
+            }
+            if needs_per_page_charge {
+                crate::cgroup::uncharge_memory(cgroup_id, 4096);
+            }
+            frame_alloc.deallocate_frame(frame);
+            if reclaim_for_page_fault() {
+                Err(ElfDemandFaultError::Retry)
+            } else {
+                Err(ElfDemandFaultError::Fatal)
+            }
         }
         InstallOutcome::Fatal => {
             if tracked_shared {
@@ -5100,7 +5254,7 @@ unsafe fn handle_shared_page_fault_locked(
                     (frame, false)
                 } else {
                     let Some(frame) = allocator.allocate_data_frame() else {
-                        return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory);
+                        return SharedFaultResult::NeedsReclaim;
                     };
                     let direct = mm::phys_to_virt(frame.start_address());
                     core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, 0x1000);
@@ -5157,6 +5311,9 @@ unsafe fn handle_shared_page_fault_locked(
                         committed_pt_bytes,
                     );
                     charge.commit();
+                    if allocator.exhausted_physical {
+                        return SharedFaultResult::NeedsReclaim;
+                    }
                     return SharedFaultResult::Fatal(CowFaultFailure::MappingFailed);
                 }
 
@@ -5404,7 +5561,7 @@ unsafe fn handle_private_anon_page_fault_vma_locked(
                     record_vma_lock_abort();
                     return None;
                 }
-                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory));
+                return Some(SharedFaultResult::NeedsReclaim);
             }
             Err(_) => return Some(SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt)),
         }
@@ -5425,7 +5582,7 @@ unsafe fn handle_private_anon_page_fault_vma_locked(
                     record_vma_lock_abort();
                     return None;
                 }
-                return Some(SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory));
+                return Some(SharedFaultResult::NeedsReclaim);
             }
             Err(_) => return Some(SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt)),
         }
@@ -5773,7 +5930,7 @@ unsafe fn handle_private_anon_page_fault_locked(
             Ok(frame) => frame,
             Err(AllocError::Busy) => return SharedFaultResult::Busy,
             Err(AllocError::Exhausted) => {
-                return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+                return SharedFaultResult::NeedsReclaim;
             }
             Err(_) => return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt),
         }
@@ -5797,7 +5954,7 @@ unsafe fn handle_private_anon_page_fault_locked(
             Ok(frame) => frame,
             Err(AllocError::Busy) => return SharedFaultResult::Busy,
             Err(AllocError::Exhausted) => {
-                return SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+                return SharedFaultResult::NeedsReclaim;
             }
             Err(_) => return SharedFaultResult::Fatal(CowFaultFailure::MetadataCorrupt),
         }
@@ -6006,6 +6163,7 @@ unsafe fn handle_private_anon_page_fault_locked(
     // frames from this CPU's PCP magazine strictly OUTSIDE `PT_LOCK`.
     let want_tables = spare_ledger.min(missing_levels);
     let mut table_pool: [Option<PhysFrame<Size4KiB>>; 3] = [None; 3];
+    let mut pt_alloc_exhausted = false;
     for slot in table_pool.iter_mut().take(want_tables) {
         match try_alloc_zeroed_order0_nonblocking() {
             Ok(f) => *slot = Some(f),
@@ -6018,7 +6176,10 @@ unsafe fn handle_private_anon_page_fault_locked(
                 let _ = try_return_unused_zeroed_pcp_frame(data_frame);
                 return SharedFaultResult::Busy;
             }
-            Err(AllocError::Exhausted) => break,
+            Err(AllocError::Exhausted) => {
+                pt_alloc_exhausted = true;
+                break;
+            }
             Err(_) => {
                 for used in table_pool.iter_mut() {
                     if let Some(f) = used.take() {
@@ -6068,7 +6229,11 @@ unsafe fn handle_private_anon_page_fault_locked(
         }
         Some(Err(MapError::FrameAllocationFailed)) => {
             let _ = try_return_unused_zeroed_pcp_frame(data_frame);
-            SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+            if pt_alloc_exhausted {
+                SharedFaultResult::NeedsReclaim
+            } else {
+                SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory)
+            }
         }
         Some(Err(_)) => {
             let _ = try_return_unused_zeroed_pcp_frame(data_frame);

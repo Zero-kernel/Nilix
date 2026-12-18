@@ -506,6 +506,17 @@ pub fn _klog_print(args: core::fmt::Arguments) {
     drivers::vga_buffer::_print(args);
 }
 
+/// Non-blocking ring-only log writer that never acquires VGA display or serial UART locks.
+///
+/// Safe to call from `IF=0` / `AS_PT_LOCK` critical sections (e.g., TLB shootdown
+/// wait loops) where spinning on `DISPLAY_OWNER_CPU` / `SERIAL_OWNER_CPU` could AB-BA deadlock.
+#[inline(never)]
+pub fn ring_only_print(args: core::fmt::Arguments) {
+    let mut line = RingLineBuffer::new();
+    let _ = line.write_fmt(args);
+    line.flush();
+}
+
 // ============================================================================
 // Macros
 // ============================================================================

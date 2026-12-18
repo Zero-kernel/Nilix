@@ -872,6 +872,10 @@ struct UserCopyState {
     /// Exact user address that triggered the most recent exception-table fixup
     /// inside an active usercopy scope (used by Ring-0 demand-ELF / swap retry).
     last_fault_addr: AtomicUsize,
+    /// Set by `#PF` when a Ring-0 usercopy fault hit physical frame exhaustion
+    /// (`NeedsReclaim`) so the retry slow path runs synchronous direct reclaim
+    /// outside `UserCopyScope` with `IF=1`.
+    oom_reclaim_needed: AtomicBool,
 }
 
 impl UserCopyState {
@@ -885,6 +889,7 @@ impl UserCopyState {
             end: AtomicUsize::new(0),
             smap_depth: AtomicUsize::new(0),
             last_fault_addr: AtomicUsize::new(0),
+            oom_reclaim_needed: AtomicBool::new(false),
         }
     }
 }
@@ -1008,6 +1013,7 @@ impl UserCopyScope {
         slot.end
             .store(buffer_start.saturating_add(len), Ordering::Relaxed);
         slot.last_fault_addr.store(0, Ordering::Relaxed);
+        slot.oom_reclaim_needed.store(false, Ordering::Relaxed);
         if nofault {
             slot.nofault.store(true, Ordering::Relaxed);
         }
@@ -1063,6 +1069,7 @@ impl UserCopyScope {
         slot.end
             .store(buffer_start.saturating_add(len), Ordering::Relaxed);
         slot.last_fault_addr.store(0, Ordering::Relaxed);
+        slot.oom_reclaim_needed.store(false, Ordering::Relaxed);
         if nofault {
             slot.nofault.store(true, Ordering::Relaxed);
         }
@@ -1397,6 +1404,7 @@ impl UserCopyGuard {
             s.end
                 .store(buffer_start.saturating_add(len), Ordering::Relaxed);
             s.last_fault_addr.store(0, Ordering::Relaxed);
+            s.oom_reclaim_needed.store(false, Ordering::Relaxed);
             // PI review D2-1: faults resolve unless the helper opts out.
             s.nofault.store(nofault, Ordering::Relaxed);
             s.active.store(true, Ordering::Release);
@@ -1709,15 +1717,16 @@ pub fn read_user_u32_atomic_nofault(src: UserAddr) -> Result<u32, ()> {
 /// scopes, with interrupts enabled).
 #[inline]
 fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
+    let slot = percpu_usercopy_slot(cpu_id);
     if pid == 0
-        || (!crate::swap::has_active_swap()
+        || (!slot.oom_reclaim_needed.load(Ordering::Acquire)
+            && !crate::swap::has_active_swap()
             && !mm::thp::has_thp_collapse_wp_started()
             && !crate::elf_loader::has_active_demand_elf()
             && !crate::process::has_active_demand_file())
     {
         return false;
     }
-    let slot = percpu_usercopy_slot(cpu_id);
     if slot.active.load(Ordering::Relaxed) || slot.smap_depth.load(Ordering::Relaxed) != 0 {
         return false;
     }
@@ -1731,8 +1740,26 @@ fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
     }
 }
 
+/// Record that the active Ring-0 usercopy fault on this CPU hit physical buddy
+/// exhaustion so the outer slow path (outside `UserCopyScope`, with `IF=1`) can
+/// run synchronous direct reclaim and retry the copy.
+#[inline]
+pub fn mark_usercopy_needs_reclaim() {
+    let slot = percpu_usercopy_slot(current_cpu_id());
+    if slot.active.load(Ordering::Acquire) {
+        slot.oom_reclaim_needed.store(true, Ordering::Release);
+    }
+}
+
 #[inline]
 fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) -> usize {
+    if percpu_usercopy_slot(current_cpu_id())
+        .oom_reclaim_needed
+        .swap(false, Ordering::AcqRel)
+        && crate::fork::reclaim_for_page_fault()
+    {
+        return 1;
+    }
     let mut count = 0usize;
     if crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started() {
         count = count.saturating_add(crate::swap::try_swap_in_user_range_for_pid_access(
@@ -1754,9 +1781,12 @@ fn retry_last_usercopy_fault(cpu_id: usize, pid: usize, is_write: bool) -> bool 
     if !can_fault_in_from_usercopy(cpu_id, pid) {
         return false;
     }
-    let fault_va = percpu_usercopy_slot(cpu_id)
-        .last_fault_addr
-        .swap(0, Ordering::Relaxed);
+    let slot = percpu_usercopy_slot(cpu_id);
+    if slot.oom_reclaim_needed.swap(false, Ordering::AcqRel) {
+        let _ = slot.last_fault_addr.swap(0, Ordering::Relaxed);
+        return crate::fork::reclaim_for_page_fault();
+    }
+    let fault_va = slot.last_fault_addr.swap(0, Ordering::Relaxed);
     if fault_va < MMAP_MIN_ADDR || fault_va >= USER_SPACE_TOP {
         return false;
     }
@@ -3349,6 +3379,7 @@ struct NoFaultProbeScope {
     prev_start: usize,
     prev_end: usize,
     prev_last_fault_addr: usize,
+    prev_oom_reclaim_needed: bool,
     did_stac: bool,
     restore_interrupts: bool,
 }
@@ -3391,12 +3422,14 @@ impl NoFaultProbeScope {
         let prev_start = slot.start.load(Ordering::Relaxed);
         let prev_end = slot.end.load(Ordering::Relaxed);
         let prev_last_fault_addr = slot.last_fault_addr.load(Ordering::Relaxed);
+        let prev_oom_reclaim_needed = slot.oom_reclaim_needed.load(Ordering::Relaxed);
 
         slot.pid.store(pid, Ordering::Relaxed);
         slot.start.store(src_base, Ordering::Relaxed);
         slot.end
             .store(src_base.saturating_add(len), Ordering::Relaxed);
         slot.last_fault_addr.store(0, Ordering::Relaxed);
+        slot.oom_reclaim_needed.store(false, Ordering::Relaxed);
         slot.nofault.store(true, Ordering::Relaxed);
         slot.active.store(true, Ordering::Release);
         compiler_fence(Ordering::SeqCst);
@@ -3417,6 +3450,7 @@ impl NoFaultProbeScope {
             prev_start,
             prev_end,
             prev_last_fault_addr,
+            prev_oom_reclaim_needed,
             did_stac,
             restore_interrupts,
         })
@@ -3440,6 +3474,9 @@ impl Drop for NoFaultProbeScope {
         self.slot
             .last_fault_addr
             .store(self.prev_last_fault_addr, Ordering::Relaxed);
+        self.slot
+            .oom_reclaim_needed
+            .store(self.prev_oom_reclaim_needed, Ordering::Relaxed);
         self.slot
             .nofault
             .store(self.prev_nofault, Ordering::Relaxed);

@@ -2490,7 +2490,7 @@ mod tests {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
         let remote = if this == 0 { 1 } else { 0 };
-        register_cpu_kick(|_| {});
+        register_cpu_kick(record_kick);
         let _ = KICKS.take_published(this);
         let _ = KICKS.take_pending(this);
         cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
@@ -2521,7 +2521,7 @@ mod tests {
         let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let this = cpu_local::current_cpu_id();
         let remote = if this == 0 { 1 } else { 0 };
-        register_cpu_kick(|_| {});
+        register_cpu_kick(record_kick);
         let _ = KICKS.take_published(this);
         cpu_local::current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
 
@@ -2552,7 +2552,7 @@ mod tests {
         let this = cpu_local::current_cpu_id();
         let remote = if this == 0 { 1 } else { 0 };
         // Ensure a kick callback is registered (idempotent across tests).
-        register_cpu_kick(|_| {});
+        register_cpu_kick(record_kick);
         let _ = KICKS.take_published(this);
         cpu_local::current_cpu()
             .need_resched

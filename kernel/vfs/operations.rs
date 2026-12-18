@@ -342,8 +342,15 @@ fn try_open_demand_exec_image(
     setid: kernel_core::ExecSetid,
     max: usize,
 ) -> Result<Option<kernel_core::ExecImage>, SyscallError> {
+    let demand_max = if max >= kernel_core::MAX_EXEC_IMAGE_BYTES {
+        max.max(kernel_core::MAX_FILE_BACKED_EXEC_IMAGE_BYTES)
+    } else {
+        max
+    };
+    if stat.size > demand_max as u64 {
+        return Err(SyscallError::E2BIG);
+    }
     if stat.size < DEMAND_ELF_MIN_BYTES
-        || stat.size > max as u64
         || mount.fs.is_userspace_blocking()
         || mount.fs.fs_type() == "overlay"
         || setid.setuid.is_some()
@@ -411,6 +418,9 @@ fn read_inode_into_exec_image_cached(
     setid: kernel_core::ExecSetid,
     max: usize,
 ) -> Result<kernel_core::ExecImage, SyscallError> {
+    if stat.size > max as u64 {
+        return Err(SyscallError::E2BIG);
+    }
     let key = ExecCacheKey::from_inode_stat(inode, stat);
     let cacheable = !inode.has_writable_shared_mappings();
     if cacheable && stat.size <= max as u64 {
