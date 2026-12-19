@@ -1356,6 +1356,9 @@ pub struct TcpControlBlock {
     pub ns_charged_recv_bytes: usize,
     /// Receive buffer (in-order data, O(1) read cursor)
     pub(crate) recv_buffer: AdmittedByteQueue,
+    /// Wall-clock arrival timestamp (ns since Unix epoch) of the most recently
+    /// enqueued TCP payload segment (used for `SO_TIMESTAMP` / `SO_TIMESTAMPNS`).
+    pub(crate) last_rx_realtime_ns: u64,
     /// Out-of-order receive queue (sorted by sequence number)
     pub(crate) ooo_queue: AdmittedVec<OooSegment>,
 
@@ -1590,6 +1593,7 @@ impl TcpControlBlock {
             ns_charged_send_bytes: 0,
             ns_charged_recv_bytes: 0,
             recv_buffer: AdmittedByteQueue::new(HeapClass::SocketPayload),
+            last_rx_realtime_ns: 0,
             ooo_queue: AdmittedVec::new(HeapClass::SocketPayload),
             fin_sent: false,
             fin_sent_time: 0,
@@ -1673,6 +1677,12 @@ impl TcpControlBlock {
     #[inline]
     pub fn bytes_in_flight(&self) -> u32 {
         self.snd_nxt.wrapping_sub(self.snd_una)
+    }
+
+    /// Record wall-clock arrival time when new TCP payload bytes enter `recv_buffer`.
+    #[inline]
+    pub(crate) fn record_rx_timestamp(&mut self) {
+        self.last_rx_realtime_ns = crate::socket::socket_wait_hooks_realtime_ns();
     }
 
     /// Get the amount of data available to read
@@ -2128,12 +2138,13 @@ impl TcpControlBlock {
                     if useful.len() > room {
                         break;
                     }
+                    let useful_len = useful.len() as u32;
                     // Detached admitted growth means the in-order
                     // buffer cannot allocate during publication.
                     if self.recv_buffer.try_extend_from_slice(useful).is_err() {
                         break;
                     }
-                    let useful_len = useful.len() as u32;
+                    self.record_rx_timestamp();
                     self.rcv_nxt = self.rcv_nxt.wrapping_add(useful_len);
                     delivered = delivered.saturating_add(useful_len);
                 }

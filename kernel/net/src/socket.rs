@@ -2663,10 +2663,9 @@ pub struct SocketState {
     opt_ipv6_recvtclass: AtomicBool,
     /// Socket option: IPV6_RECVERR (default false)
     opt_ipv6_recverr: AtomicBool,
-    /// Socket option: SOL_SOCKET / SO_TIMESTAMP (default false)
-    opt_so_timestamp: AtomicBool,
-    /// Socket option: SOL_SOCKET / SO_TIMESTAMPNS (default false)
-    opt_so_timestampns: AtomicBool,
+    /// Socket option: atomic timestamp mode (`0` = disabled, `1` = `SO_TIMESTAMP`,
+    /// `2` = `SO_TIMESTAMPNS`). Single atomic prevents races between concurrent toggles/reads.
+    opt_timestamp_mode: AtomicU8,
     /// Socket option: TCP_CORK (default false)
     opt_tcp_cork: AtomicBool,
     /// Socket option: TCP_KEEPIDLE in seconds (1..=32767, default 7200)
@@ -2822,8 +2821,7 @@ impl SocketState {
             opt_ipv6_recvhoplimit: AtomicBool::new(false),
             opt_ipv6_recvtclass: AtomicBool::new(false),
             opt_ipv6_recverr: AtomicBool::new(false),
-            opt_so_timestamp: AtomicBool::new(false),
-            opt_so_timestampns: AtomicBool::new(false),
+            opt_timestamp_mode: AtomicU8::new(0),
             opt_tcp_cork: AtomicBool::new(false),
             opt_tcp_keepidle: AtomicU32::new(7200),
             opt_tcp_keepintvl: AtomicU32::new(75),
@@ -3041,34 +3039,46 @@ impl SocketState {
         self.opt_ipv6_recvtclass.store(enabled, Ordering::Relaxed);
     }
 
+    /// Atomic timestamp mode: `0` = disabled, `1` = `SO_TIMESTAMP`, `2` = `SO_TIMESTAMPNS`.
+    #[inline]
+    pub fn timestamp_mode(&self) -> u8 {
+        self.opt_timestamp_mode.load(Ordering::Acquire)
+    }
+
     /// `SO_TIMESTAMP` option.
     #[inline]
     pub fn so_timestamp(&self) -> bool {
-        self.opt_so_timestamp.load(Ordering::Relaxed)
+        self.timestamp_mode() == 1
     }
 
-    /// Set `SO_TIMESTAMP` option (mutually exclusive with `SO_TIMESTAMPNS` when enabled).
+    /// Set `SO_TIMESTAMP` option atomically (mutually exclusive with `SO_TIMESTAMPNS`).
     #[inline]
     pub fn set_so_timestamp(&self, enabled: bool) {
         if enabled {
-            self.opt_so_timestampns.store(false, Ordering::Relaxed);
+            self.opt_timestamp_mode.store(1, Ordering::Release);
+        } else {
+            let _ =
+                self.opt_timestamp_mode
+                    .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire);
         }
-        self.opt_so_timestamp.store(enabled, Ordering::Relaxed);
     }
 
     /// `SO_TIMESTAMPNS` option.
     #[inline]
     pub fn so_timestampns(&self) -> bool {
-        self.opt_so_timestampns.load(Ordering::Relaxed)
+        self.timestamp_mode() == 2
     }
 
-    /// Set `SO_TIMESTAMPNS` option (mutually exclusive with `SO_TIMESTAMP` when enabled).
+    /// Set `SO_TIMESTAMPNS` option atomically (mutually exclusive with `SO_TIMESTAMP`).
     #[inline]
     pub fn set_so_timestampns(&self, enabled: bool) {
         if enabled {
-            self.opt_so_timestamp.store(false, Ordering::Relaxed);
+            self.opt_timestamp_mode.store(2, Ordering::Release);
+        } else {
+            let _ =
+                self.opt_timestamp_mode
+                    .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire);
         }
-        self.opt_so_timestampns.store(enabled, Ordering::Relaxed);
     }
 
     /// `IP_RECVERR` option.
@@ -10136,6 +10146,26 @@ impl SocketTable {
         dst_port: u16,
         payload: &[u8],
     ) -> Result<WirePacket, SocketError> {
+        self.send_to_udp_with_bind_ip(
+            sock, current, cap_id, src_ip, src_ip, dst_ip, dst_port, payload,
+        )
+    }
+
+    /// Build a UDPv4 datagram using `src_ip` for the UDP pseudo-header checksum while
+    /// binding an unbound socket ephemerally to `bind_ip` (e.g. `0.0.0.0` when `src_ip`
+    /// comes from a per-message `IP_PKTINFO` override so subsequent sends are unaffected).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_to_udp_with_bind_ip(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        bind_ip: Ipv4Addr,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Result<WirePacket, SocketError> {
         // Serialize the check-or-auto-bind portion.  A second
         // sender that observed `None` before another core committed the bind
         // now waits and then reuses the committed port instead of spuriously
@@ -10164,7 +10194,7 @@ impl SocketTable {
                     sock,
                     current,
                     cap_id,
-                    src_ip,
+                    bind_ip,
                     None,
                     false,
                     BindCharge::Ephemeral,
@@ -11420,6 +11450,7 @@ impl SocketTable {
             self.reconcile_ns_recv(peer.net_ns_id, peer_tcb);
             return Err(SocketError::NoMemory);
         }
+        peer_tcb.record_rx_timestamp();
         self.reconcile_ns_recv(peer.net_ns_id, peer_tcb);
 
         sender_tcb.snd_nxt = sender_tcb.snd_nxt.wrapping_add(to_send as u32);
@@ -11711,13 +11742,20 @@ impl SocketTable {
         cap_id: CapId,
         max_len: usize,
         timeout_ns: Option<u64>,
-        commit: F,
+        mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
         F: FnMut(&[u8]) -> Result<(), E>,
     {
         self.tcp_recv_with_commit_inner(
-            sock, current, cap_id, max_len, timeout_ns, false, false, commit,
+            sock,
+            current,
+            cap_id,
+            max_len,
+            timeout_ns,
+            false,
+            false,
+            |data, _rx_ts| commit(data),
         )
     }
 
@@ -11730,10 +11768,38 @@ impl SocketTable {
         max_len: usize,
         timeout_ns: Option<u64>,
         peek: bool,
-        commit: F,
+        mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
         F: FnMut(&[u8]) -> Result<(), E>,
+    {
+        self.tcp_recv_with_commit_inner(
+            sock,
+            current,
+            cap_id,
+            max_len,
+            timeout_ns,
+            false,
+            peek,
+            |data, _rx_ts| commit(data),
+        )
+    }
+
+    /// Transactional TCP receive (with optional `MSG_PEEK`) that also passes the
+    /// queued data's wall-clock arrival timestamp (`SO_TIMESTAMP` / `SO_TIMESTAMPNS`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tcp_recv_with_commit_peek_ts<E, F>(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        max_len: usize,
+        timeout_ns: Option<u64>,
+        peek: bool,
+        commit: F,
+    ) -> Result<usize, RecvTransactionError<E>>
+    where
+        F: FnMut(&[u8], u64) -> Result<(), E>,
     {
         self.tcp_recv_with_commit_inner(
             sock, current, cap_id, max_len, timeout_ns, false, peek, commit,
@@ -11750,7 +11816,7 @@ impl SocketTable {
         current: &ProcessCtx,
         cap_id: CapId,
         max_len: usize,
-        commit: F,
+        mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
         F: FnMut(&[u8]) -> Result<(), E>,
@@ -11763,7 +11829,7 @@ impl SocketTable {
             Some(0),
             true,
             false,
-            commit,
+            |data, _rx_ts| commit(data),
         )
     }
 
@@ -11794,7 +11860,7 @@ impl SocketTable {
         mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
-        F: FnMut(&[u8]) -> Result<(), E>,
+        F: FnMut(&[u8], u64) -> Result<(), E>,
     {
         if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
             return Err(RecvTransactionError::Socket(SocketError::InvalidType));
@@ -11921,8 +11987,9 @@ impl SocketTable {
                     // zero heap allocation; `recv_buffer` is drained only if
                     // `commit` succeeds so transactional EFAULT semantics hold).
                     const TCP_RECV_STACK_BUF: usize = 4096;
+                    let rx_ts = tcp_state.control.last_rx_realtime_ns;
                     let mut guard = if !unlock_during_commit && actual <= TCP_RECV_STACK_BUF {
-                        commit(&tcp_state.control.recv_buffer.as_slice()[..actual])
+                        commit(&tcp_state.control.recv_buffer.as_slice()[..actual], rx_ts)
                             .map_err(RecvTransactionError::Commit)?;
                         guard
                     } else {
@@ -11937,10 +12004,10 @@ impl SocketTable {
 
                         if unlock_during_commit {
                             drop(guard);
-                            commit(data.as_slice()).map_err(RecvTransactionError::Commit)?;
+                            commit(data.as_slice(), rx_ts).map_err(RecvTransactionError::Commit)?;
                             sock.tcp.lock()
                         } else {
-                            commit(data.as_slice()).map_err(RecvTransactionError::Commit)?;
+                            commit(data.as_slice(), rx_ts).map_err(RecvTransactionError::Commit)?;
                             guard
                         }
                     };
@@ -14593,6 +14660,7 @@ impl SocketTable {
                                     .try_reserve_ns_recv_staged(listener.net_ns_id, payload.len())
                                 {
                                     if tcb.recv_buffer.try_extend_from_slice(payload).is_ok() {
+                                        tcb.record_rx_timestamp();
                                         // Transfer the staged namespace recv quota
                                         // directly into the child's mirror so no
                                         // concurrent socket can evict a zero slot.
@@ -15907,6 +15975,7 @@ impl SocketTable {
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             return None;
                         }
+                        tcp_state.control.record_rx_timestamp();
                         tcp_state.control.rcv_nxt =
                             tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
 
@@ -16330,6 +16399,7 @@ impl SocketTable {
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             return None;
                         }
+                        tcp_state.control.record_rx_timestamp();
                         tcp_state.control.rcv_nxt =
                             tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
                         // Snapshot before OOO drain; skip drain if FIN.
@@ -16725,6 +16795,7 @@ impl SocketTable {
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             return None;
                         }
+                        tcp_state.control.record_rx_timestamp();
                         tcp_state.control.rcv_nxt =
                             tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
                         // Snapshot before OOO drain; skip drain if FIN.
@@ -17559,6 +17630,7 @@ impl SocketTable {
                                 self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                                 return None;
                             }
+                            tcp_state.control.record_rx_timestamp();
                             tcp_state.control.rcv_nxt =
                                 tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
                             // Reconcile to true F (== recv_buffer.len(); ooo_bytes==0
@@ -17934,6 +18006,7 @@ impl SocketTable {
                 self.cleanup_tcp_connection(sock);
                 return None;
             }
+            child.control.record_rx_timestamp();
             child.control.ns_charged_recv_bytes = child
                 .control
                 .ns_charged_recv_bytes
@@ -18256,6 +18329,7 @@ impl SocketTable {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
                 return None;
             }
+            child.control.record_rx_timestamp();
             child.control.ns_charged_recv_bytes = child
                 .control
                 .ns_charged_recv_bytes
@@ -21696,6 +21770,14 @@ impl SocketTable {
             Some(explicit_scope) => explicit_scope,
             None => meta.remote_scope_id,
         };
+        let is_scoped_dst = dst_ip6.is_link_local() || (is_multicast && mcast_scope <= 2);
+        if is_scoped_dst {
+            if let Some(ifidx) = opts.out_ifindex.filter(|&i| i != 0) {
+                if eff_scope != 0 && ifidx != eff_scope {
+                    return Err(SocketError::InvalidState);
+                }
+            }
+        }
         let out_ifindex = if let Some(ifidx) = opts.out_ifindex.filter(|&i| i != 0) {
             ifidx
         } else if is_multicast {
@@ -21828,7 +21910,7 @@ impl SocketTable {
                         });
                     }
                     if sock.ipv6_multicast_loop() {
-                        let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+                        let _ = crate::stack::deliver_loopback_v6_chain_on_if_verbatim(
                             sock.net_ns_id.0,
                             out_ifindex,
                             src_ip6,
@@ -21840,7 +21922,7 @@ impl SocketTable {
                         );
                     }
                 } else if !is_multicast || sock.ipv6_multicast_loop() {
-                    let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+                    let _ = crate::stack::deliver_loopback_v6_chain_on_if_verbatim(
                         sock.net_ns_id.0,
                         out_ifindex,
                         src_ip6,
@@ -21885,7 +21967,7 @@ impl SocketTable {
                 _ => SocketError::InvalidState,
             })?;
             if sock.ipv6_multicast_loop() {
-                let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+                let _ = crate::stack::deliver_loopback_v6_chain_on_if_verbatim(
                     sock.net_ns_id.0,
                     out_ifindex,
                     src_ip6,
@@ -21897,7 +21979,7 @@ impl SocketTable {
                 );
             }
         } else if !is_multicast || sock.ipv6_multicast_loop() {
-            let _ = crate::stack::deliver_loopback_v6_chain_on_if(
+            let _ = crate::stack::deliver_loopback_v6_chain_on_if_verbatim(
                 sock.net_ns_id.0,
                 out_ifindex,
                 src_ip6,
@@ -22380,6 +22462,7 @@ impl SocketTable {
                                             .try_extend_from_slice(&payload[..take])
                                             .is_ok()
                                         {
+                                            tcb.record_rx_timestamp();
                                             tcb.ns_charged_recv_bytes = tcb
                                                 .ns_charged_recv_bytes
                                                 .saturating_add(reserved_charge);
@@ -22564,6 +22647,7 @@ impl SocketTable {
                                                 .try_extend_from_slice(&trimmed[..take])
                                                 .is_ok()
                                             {
+                                                tcb.record_rx_timestamp();
                                                 tcb.ns_charged_recv_bytes = tcb
                                                     .ns_charged_recv_bytes
                                                     .saturating_add(reserved_charge);
@@ -29889,5 +29973,88 @@ mod tests {
         assert_eq!(pkt.rx_realtime_ns, 1_700_000_001_987_654_321);
 
         table.close(rx_sock.id);
+    }
+
+    #[test]
+    fn send_to_udp_with_bind_ip_keeps_unbound_socket_wildcard() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(703);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        let tx_sock = table
+            .create_udp_socket(test_label(), ns)
+            .expect("create unbound tx udp");
+        let override_src = Ipv4Addr::new(127, 0, 0, 2);
+        let dgram = table
+            .send_to_udp_with_bind_ip(
+                &tx_sock,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::UNSPECIFIED,
+                override_src,
+                Ipv4Addr::LOCALHOST,
+                29_705,
+                b"once",
+            )
+            .expect("send_to_udp_with_bind_ip");
+        assert!(!dgram.as_slice().is_empty());
+        // Bound address remains wildcard (0.0.0.0), not pinned to 127.0.0.2.
+        assert_eq!(tx_sock.local_ip(), Some(Ipv4Addr::UNSPECIFIED.0));
+        assert!(tx_sock.local_port().is_some());
+
+        table.close(tx_sock.id);
+    }
+
+    #[test]
+    fn udp_v6_explicit_zero_hoplimit_and_scope_conflict() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(704);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        // Build and deliver an IPv6 UDP datagram with explicit hop_limit = 0 via verbatim loopback.
+        let hdr0 = crate::ipv6::build_ipv6_header_verbatim(
+            crate::ipv6::Ipv6Addr::LOOPBACK,
+            crate::ipv6::Ipv6Addr::LOOPBACK,
+            crate::ipv6::IPV6_NEXT_UDP,
+            0,
+            0,
+            0x20,
+            0,
+        );
+        let (parsed, _) = crate::ipv6::parse_ipv6(&hdr0).expect("parse ipv6 header");
+        assert_eq!(parsed.hop_limit, 0);
+        assert_eq!(parsed.traffic_class, 0x20);
+
+        // Conflicting sin6_scope_id vs IPV6_PKTINFO out_ifindex on ff02::1 must be rejected.
+        let tx_sock = table
+            .create_udp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create v6 tx");
+        let (if_a, if_b) =
+            crate::veth::create_veth_pair(ns.0, "cmsgv6a", ns.0, "cmsgv6b").expect("veth pair");
+        crate::veth::set_veth_flags(ns.0, if_a, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("bring up veth a");
+        crate::veth::set_veth_flags(ns.0, if_b, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("bring up veth b");
+        let err = table
+            .send_udp_v6_loopback_opts(
+                &tx_sock,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+                29_706,
+                UdpV6SendOpts {
+                    scope_id: Some(crate::route::IFINDEX_LO),
+                    out_ifindex: Some(if_a),
+                    ..UdpV6SendOpts::default()
+                },
+                b"conflict",
+            )
+            .unwrap_err();
+        assert_eq!(err, SocketError::InvalidState);
+
+        let _ = crate::veth::delete_veth_link(ns.0, if_a);
+        table.close(tx_sock.id);
     }
 }
