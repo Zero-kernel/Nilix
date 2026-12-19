@@ -23078,44 +23078,90 @@ impl SocketTable {
         if data.is_empty() {
             return Ok(0);
         }
+        let _operation = self.lock_socket_operation(sock);
         let send_len = data.len().min(TCP_MAX_SEND_SIZE);
-        let (seq, ack) = {
-            let mut tcp_guard = sock.tcp.lock();
-            let Some(ref mut tcp_st) = *tcp_guard else {
-                return Err(SocketError::InvalidState);
-            };
-            let tcb = &mut tcp_st.control;
-            match tcb.state {
-                TcpState::Established | TcpState::CloseWait => {}
-                TcpState::Closed | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait => {
-                    return Err(SocketError::Closed);
+        const CHUNK: usize = 16384;
+        let chunks = send_len.div_ceil(CHUNK);
+
+        // Locate local IPv6 loopback peer (if any) and pre-reserve its timestamp-mark
+        // storage before advancing `snd_nxt` so admission failure cannot create an
+        // unrecoverable sequence gap on this retransmission-free loopback path.
+        let peer_key = (sock.net_ns_id, rip6.0, rport, lip6.0, lport);
+        let peer_opt = self
+            .v6_tcp_conns
+            .lock()
+            .get(&peer_key)
+            .and_then(|w| w.upgrade());
+        if let Some(ref peer_sock) = peer_opt {
+            let mut peer_guard = peer_sock.tcp.lock();
+            if let Some(ref mut peer_st) = *peer_guard {
+                if peer_st.control.ensure_rx_ts_mark_capacity(chunks).is_err() {
+                    return Err(SocketError::NoMemory);
                 }
-                _ => return Err(SocketError::InvalidState),
             }
-            let seq = tcb.snd_nxt;
-            let ack = tcb.rcv_nxt;
-            tcb.snd_nxt = tcb.snd_nxt.wrapping_add(send_len as u32);
-            (seq, ack)
-        };
+        }
 
         let hops = sock.ipv6_unicast_hops();
         let tc = sock.ipv6_tclass();
         let mut off = 0usize;
-        const CHUNK: usize = 16384;
+        let mut total_sent = 0usize;
         while off < send_len {
             let n = (send_len - off).min(CHUNK);
-            let seg = crate::tcp::build_tcp_segment_v6(
+            let (chunk_seq, ack) = {
+                let mut tcp_guard = sock.tcp.lock();
+                let Some(ref mut tcp_st) = *tcp_guard else {
+                    if total_sent > 0 {
+                        break;
+                    }
+                    return Err(SocketError::InvalidState);
+                };
+                let tcb = &mut tcp_st.control;
+                match tcb.state {
+                    TcpState::Established | TcpState::CloseWait => {}
+                    TcpState::Closed
+                    | TcpState::Closing
+                    | TcpState::LastAck
+                    | TcpState::TimeWait => {
+                        if total_sent > 0 {
+                            break;
+                        }
+                        return Err(SocketError::Closed);
+                    }
+                    _ => {
+                        if total_sent > 0 {
+                            break;
+                        }
+                        return Err(SocketError::InvalidState);
+                    }
+                }
+                let chunk_seq = tcb.snd_nxt;
+                let ack = tcb.rcv_nxt;
+                tcb.snd_nxt = tcb.snd_nxt.wrapping_add(n as u32);
+                (chunk_seq, ack)
+            };
+            let seg = match crate::tcp::build_tcp_segment_v6(
                 lip6,
                 rip6,
                 lport,
                 rport,
-                seq.wrapping_add(off as u32),
+                chunk_seq,
                 ack,
                 TCP_FLAG_PSH | TCP_FLAG_ACK,
                 TCP_DEFAULT_WINDOW,
                 &data[off..off + n],
-            )
-            .map_err(|_| SocketError::NoMemory)?;
+            ) {
+                Ok(seg) => seg,
+                Err(_) => {
+                    let mut tcp_guard = sock.tcp.lock();
+                    if let Some(ref mut tcp_st) = *tcp_guard {
+                        tcp_st.control.snd_nxt = chunk_seq;
+                    }
+                    if total_sent > 0 {
+                        break;
+                    }
+                    return Err(SocketError::NoMemory);
+                }
+            };
             let _ = crate::stack::deliver_loopback_v6_chain(
                 sock.net_ns_id.0,
                 lip6,
@@ -23125,10 +23171,48 @@ impl SocketTable {
                 tc,
                 seg.as_slice(),
             );
+            let (accepted, peer_window_full) = if let Some(ref peer_sock) = peer_opt {
+                let peer_guard = peer_sock.tcp.lock();
+                match peer_guard.as_ref() {
+                    Some(peer_st) => {
+                        let delta = peer_st.control.rcv_nxt.wrapping_sub(chunk_seq);
+                        let acc = if delta <= n as u32 { delta as usize } else { 0 };
+                        let full = peer_st.control.recv_buffer.len() >= TCP_MAX_RECV_BUFFER_BYTES;
+                        (acc, full)
+                    }
+                    None => (0, false),
+                }
+            } else {
+                (n, false)
+            };
+            if accepted < n {
+                let sock_closed = {
+                    let mut tcp_guard = sock.tcp.lock();
+                    if let Some(ref mut tcp_st) = *tcp_guard {
+                        tcp_st.control.snd_nxt = chunk_seq.wrapping_add(accepted as u32);
+                        tcp_st.control.state.is_closed()
+                    } else {
+                        true
+                    }
+                };
+                total_sent += accepted;
+                if total_sent == 0 {
+                    if sock_closed {
+                        return Err(SocketError::Closed);
+                    }
+                    if peer_window_full {
+                        return Err(SocketError::WouldBlock);
+                    }
+                    return Err(SocketError::NoMemory);
+                }
+                break;
+            }
+            total_sent += n;
             off += n;
         }
-        sock.tx_bytes.fetch_add(send_len as u64, Ordering::Relaxed);
-        Ok(send_len)
+        sock.tx_bytes
+            .fetch_add(total_sent as u64, Ordering::Relaxed);
+        Ok(total_sent)
     }
 
     /// Send a TCP FIN over an active native IPv6 loopback connection (`shutdown(SHUT_WR)`).

@@ -1722,6 +1722,18 @@ impl TcpControlBlock {
         }
     }
 
+    /// Pre-reserve `additional` timestamp-mark slots when receive timestamp tracking
+    /// is active (no-op when tracking is disabled).
+    #[inline]
+    pub(crate) fn ensure_rx_ts_mark_capacity(&mut self, additional: usize) -> Result<(), ()> {
+        if self.rx_ts_tracking && additional > 0 {
+            self.rx_ts_marks
+                .ensure_capacity_for(additional)
+                .map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
     /// Commit an already-acknowledged, pre-reserved payload (e.g. TFO SYN-ACK response)
     /// into `recv_buffer` without performing any timestamp-vector allocation.
     ///
