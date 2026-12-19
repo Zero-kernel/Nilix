@@ -2600,6 +2600,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
 
     let mut proc = process.lock();
     // Clone mm Arc before dropping process lock for PT ops.
@@ -5083,6 +5084,7 @@ pub(crate) fn mmap_attach_shared_backing_slice(
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
 
     let arm = if remap {
         MmapArm::Fixed
@@ -5209,8 +5211,10 @@ pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option
     const PROT_RW: i32 = 0x3;
     crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         let mut mm = proc.mm.lock();
-        if mm.fork_in_progress {
-            return Some(Err(SyscallError::EAGAIN));
+        if mm.fork_in_progress || mm.fork_waiters > 0 {
+            // Fall through to `sys_mmap`, which waits via `ForkInhibitGuard`
+            // instead of returning non-POSIX `EAGAIN`.
+            return None;
         }
         if (mm.mlockall_flags & (MCL_FUTURE as u8)) != 0 {
             return None;
@@ -5303,8 +5307,10 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
         let mut mm = proc.mm.lock();
-        if mm.fork_in_progress {
-            return Some(Err(SyscallError::EAGAIN));
+        if mm.fork_in_progress || mm.fork_waiters > 0 {
+            // Fall through to `sys_munmap_impl`, which waits via
+            // `ForkInhibitGuard` instead of returning non-POSIX `EAGAIN`.
+            return None;
         }
         if !mm.uffd_ranges.is_empty() {
             return None;
@@ -5597,12 +5603,14 @@ pub(super) fn sys_mmap(
     // Enforce Linux PR_SET_MDWE + profile-aware W^X policy before allocating
     // any backing or modifying VMA/page-table state.
     if (prot & PROT_WRITE != 0) && (prot & PROT_EXEC != 0) {
-        let mdwe_flags = held_proc
-            .as_ref()
-            .expect("held_proc initialized")
-            .mm
-            .lock()
-            .mdwe_flags;
+        let mdwe_flags = u64::from(
+            held_proc
+                .as_ref()
+                .expect("held_proc initialized")
+                .mm
+                .lock()
+                .mdwe_flags,
+        );
         if let Err(err) = check_mmap_wx_policy(strict_wx, mdwe_flags, prot, !is_shared && !is_file)
         {
             #[cfg(feature = "kcov")]
@@ -5827,6 +5835,31 @@ pub(super) fn sys_mmap(
         MmapArm::Hint
     };
 
+    // Inhibit concurrent `fork()` across overlap eviction and Phase 1..3 so
+    // multithreaded `mmap()` never returns non-POSIX `EAGAIN` during `fork()`.
+    // On the uncontended anonymous path we preserve `held_proc` without an
+    // extra Process lock round-trip.
+    let _fork_inhibit = {
+        let fast_guard = if let Some(proc) = held_proc.as_ref() {
+            let mut mm = proc.mm.lock();
+            if !mm.fork_in_progress && mm.fork_waiters == 0 {
+                mm.fork_inhibit = mm.fork_inhibit.saturating_add(1);
+                Some(ForkInhibitGuard(Arc::clone(&proc.mm)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match fast_guard {
+            Some(guard) => guard,
+            None => {
+                drop(held_proc.take());
+                ForkInhibitGuard::acquire_and_wait(&process)
+            }
+        }
+    };
+
     // When `MAP_FIXED` targets a valid range that already contains
     // materialized VMAs in `mmap_regions`, evict those overlapping VMAs first
     // (outside `Process`/`MmState` locks for PT work) while protecting the user
@@ -5851,7 +5884,12 @@ pub(super) fn sys_mmap(
 
         // Re-check W^X / PR_SET_MDWE under `mm_arc.lock()` to close any
         // concurrent `prctl(PR_SET_MDWE)` TOCTOU race across CLONE_VM siblings.
-        check_mmap_wx_policy(strict_wx, mm.mdwe_flags, prot, !is_shared && !is_file)?;
+        check_mmap_wx_policy(
+            strict_wx,
+            u64::from(mm.mdwe_flags),
+            prot,
+            !is_shared && !is_file,
+        )?;
 
         // Enforce RLIMIT_AS when finite (N3.2a explicit overcommit boundary).
         let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
@@ -6706,7 +6744,19 @@ fn sys_munmap_impl(
     // Phase 2 (no Process lock): perform PT unmap via with_current_manager().
     // Phase 3 (Process lock): remove PCB record and uncharge cgroup.
     // Phase 1 operates on shared MmState via mm Arc.
-    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
+    // Acquire both inhibit guards only at the top-level entry (`allow_multi`);
+    // recursive single-VMA unmaps (`allow_multi == false`) already execute
+    // under the outer guards and must not re-wait on `fork_waiters > 0`.
+    let _fork_inhibit = if allow_multi {
+        Some(ForkInhibitGuard::acquire_and_wait(&process))
+    } else {
+        None
+    };
+    let _swap_inhibit = if allow_multi {
+        Some(SwapOutInhibitGuard::acquire_and_wait(&process))
+    } else {
+        None
+    };
     let (recorded_length, committed_flags, mm_arc, has_huge_policy, tgid, mm_root_phys, unmap_sfp) = {
         let mut proc = process.lock();
         let tgid = proc.tgid;
@@ -7641,6 +7691,95 @@ impl Drop for SwapOutInhibitGuard {
     }
 }
 
+/// RAII guard that increments `mm.fork_inhibit` and waits for any in-flight
+/// `fork()` (`mm.fork_in_progress`) snapshot/COW window to drain before
+/// returning. Prevents multithreaded `mmap`, `mprotect`, `munmap`, `mremap`,
+/// `brk`, `madvise`, `mlock*`, `msync`, and `mseal` calls from returning
+/// non-POSIX `EAGAIN` while a sibling thread executes `fork()`.
+struct ForkInhibitGuard(Arc<crate::process::MmLock>);
+
+impl ForkInhibitGuard {
+    fn acquire_and_wait_mm(mm_arc: Arc<crate::process::MmLock>) -> Self {
+        loop {
+            {
+                let mut mm = mm_arc.lock();
+                if !mm.fork_in_progress && mm.fork_waiters == 0 {
+                    mm.fork_inhibit = mm.fork_inhibit.saturating_add(1);
+                    drop(mm);
+                    return Self(mm_arc);
+                }
+            }
+            crate::scheduler_hook::force_reschedule();
+            #[cfg(test)]
+            {
+                extern crate std;
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn acquire_and_wait(process: &ProcessArc) -> Self {
+        let mm_arc = {
+            let proc = process.lock();
+            Arc::clone(&proc.mm)
+        };
+        Self::acquire_and_wait_mm(mm_arc)
+    }
+}
+
+#[cfg(test)]
+mod fork_inhibit_tests {
+    extern crate std;
+    use super::ForkInhibitGuard;
+    use alloc::sync::Arc;
+
+    #[test]
+    fn fork_inhibit_guard_waits_for_in_flight_fork_and_writer_waiters() {
+        let mm = Arc::new(crate::process::MmLock::new(crate::process::MmState::new(
+            0x40_0000,
+        )));
+        mm.lock().fork_in_progress = true;
+
+        let mm_bg = Arc::clone(&mm);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let mut guard = mm_bg.lock();
+            // While `fork_in_progress` is armed, waiters must not raise `fork_inhibit`.
+            assert_eq!(guard.fork_inhibit, 0);
+            guard.fork_in_progress = false;
+        });
+
+        let guard1 = ForkInhibitGuard::acquire_and_wait_mm(Arc::clone(&mm));
+        assert!(!mm.lock().fork_in_progress);
+        assert_eq!(mm.lock().fork_inhibit, 1);
+        releaser.join().unwrap();
+
+        // While a fork waiter is queued (`fork_waiters > 0`), new top-level
+        // `ForkInhibitGuard` acquisitions must yield until the waiter clears.
+        mm.lock().fork_waiters = 1;
+        let mm_waiter = Arc::clone(&mm);
+        let waiter_thread = std::thread::spawn(move || {
+            let g2 = ForkInhibitGuard::acquire_and_wait_mm(Arc::clone(&mm_waiter));
+            assert_eq!(mm_waiter.lock().fork_waiters, 0);
+            drop(g2);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(mm.lock().fork_inhibit, 1);
+        drop(guard1);
+        assert_eq!(mm.lock().fork_inhibit, 0);
+        mm.lock().fork_waiters = 0;
+        waiter_thread.join().unwrap();
+        assert_eq!(mm.lock().fork_inhibit, 0);
+    }
+}
+
+impl Drop for ForkInhibitGuard {
+    fn drop(&mut self) {
+        let mut guard = self.0.lock();
+        guard.fork_inhibit = guard.fork_inhibit.saturating_sub(1);
+    }
+}
+
 /// mprotect 保护标志
 pub(super) const PROT_READ: i32 = 0x1;
 pub(super) const PROT_WRITE: i32 = 0x2;
@@ -7837,8 +7976,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     return None;
                 }
                 let mut mm = proc.mm.lock();
-                if mm.fork_in_progress {
-                    return Some(Err(SyscallError::EAGAIN));
+                if mm.fork_in_progress || mm.fork_waiters > 0 {
+                    // Fall through to the slow path, which waits cleanly via
+                    // `ForkInhibitGuard` instead of returning non-POSIX EAGAIN.
+                    return None;
                 }
                 if mm.swap_out_in_progress {
                     // Fall through to the slow path, which waits cleanly via
@@ -7854,7 +7995,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 {
                     return None;
                 }
-                let mdwe_flags = mm.mdwe_flags;
+                let mdwe_flags = u64::from(mm.mdwe_flags);
                 let slot = mm.mmap_regions.get_mut(&addr)?;
                 if mmap_region_len(*slot) != 0x1000
                     || slot.is_shared()
@@ -7943,6 +8084,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     // Hold `SwapOutInhibitGuard` across Phase 0, ELF/brk, and Paths A/B/C so
     // `kswapd`/`kcompactd`/`khugepaged` `PTE_SWAP_WP` quiescing drains before
     // any PTE or VMA permission update and cannot re-enter mid-mprotect.
@@ -7969,7 +8111,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         // and the MAX_MAP_COUNT ceiling BEFORE mutating any SharedFilePages
         // writability state; then upgrade shared file VMAs with rollback if a
         // later VMA is write-sealed (EPERM).
-        let mdwe_flags = mm.mdwe_flags;
+        let mdwe_flags = u64::from(mm.mdwe_flags);
         mm.for_each_overlapping_vma(addr, end, |base, entry| {
             check_mprotect_wx_policy(
                 strict_wx,
@@ -8157,7 +8299,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             if !live_covers_elf && !live_covers_brk {
                 return Err(SyscallError::ENOMEM);
             }
-            let live_mdwe_flags = mm_guard.mdwe_flags;
+            let live_mdwe_flags = u64::from(mm_guard.mdwe_flags);
             check_mprotect_wx_policy(
                 strict_wx,
                 live_mdwe_flags,
@@ -8392,7 +8534,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 {
                     if let Err(err) = check_mprotect_wx_policy(
                         strict_wx,
-                        mm.mdwe_flags,
+                        u64::from(mm.mdwe_flags),
                         prot,
                         entry_copy.prot_exec(),
                         !entry_copy.is_shared() && !entry_copy.is_file(),
@@ -9234,7 +9376,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             if !is_target_prot_none {
                 check_mprotect_wx_policy(
                     strict_wx,
-                    mm.mdwe_flags,
+                    u64::from(mm.mdwe_flags),
                     prot,
                     entry.prot_exec(),
                     !entry.is_shared() && !entry.is_file(),
@@ -9923,7 +10065,7 @@ fn sys_mremap_shared_file(
             }
             check_mmap_wx_policy(
                 user_strict_wxorx(),
-                mm.mdwe_flags,
+                u64::from(mm.mdwe_flags),
                 mmap_flags_to_prot(committed_flags) as i32,
                 true,
             )?;
@@ -10293,6 +10435,8 @@ pub(super) fn sys_mremap(
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
+    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
     // ---- Phase 1: validate, then claim the source and reserve the
     // destination under ONE Process → MmState critical section. ----
@@ -10456,7 +10600,7 @@ pub(super) fn sys_mremap(
             // `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` is latched.
             check_mmap_wx_policy(
                 user_strict_wxorx(),
-                mm.mdwe_flags,
+                u64::from(mm.mdwe_flags),
                 mmap_flags_to_prot(committed_flags) as i32,
                 true,
             )?;
@@ -13092,8 +13236,10 @@ pub(super) fn sys_madvise_on_cpu(
             let tgid = proc.tgid;
             let mm_root_phys = proc.memory_space as u64;
             let mut mm = proc.mm.lock();
-            if mm.fork_in_progress {
-                return Some(Err(SyscallError::EAGAIN));
+            if mm.fork_in_progress || mm.fork_waiters > 0 {
+                // Fall through to the slow path, which waits cleanly via
+                // `ForkInhibitGuard` instead of returning non-POSIX EAGAIN.
+                return None;
             }
             if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
@@ -13171,6 +13317,8 @@ pub(super) fn sys_madvise_on_cpu(
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
+    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
     let (tgid, mm_root_phys, mm_arc, dontneed_targets) = {
         let proc = process.lock();
@@ -13242,26 +13390,12 @@ pub(super) fn sys_madvise_on_cpu(
             return Ok(0);
         }
         if advice == MADV_NOHUGEPAGE {
-            // Inhibit concurrent `khugepaged` collapse and demand-fault THP
-            // promotion across the split and policy publication so an OOM on
-            // split never leaves `HUGE_POLICY_NOHUGE` recorded over a resident
-            // 2 MiB PDE.
-            struct NohugeInhibitGuard(Arc<crate::process::MmLock>);
-            impl Drop for NohugeInhibitGuard {
-                fn drop(&mut self) {
-                    let mut guard = self.0.lock();
-                    guard.swap_out_inhibit = guard.swap_out_inhibit.saturating_sub(1);
-                }
-            }
-            mm.swap_out_inhibit = mm.swap_out_inhibit.saturating_add(1);
-            let mut in_flight = mm.swap_out_in_progress;
-            let _inhibit_guard = NohugeInhibitGuard(Arc::clone(&mm_arc));
+            // `_swap_inhibit` is already held from entry, inhibiting concurrent
+            // `khugepaged` collapse and demand-fault THP promotion across the
+            // split and policy publication so an OOM on split never leaves
+            // `HUGE_POLICY_NOHUGE` recorded over a resident 2 MiB PDE.
             drop(mm);
             drop(proc);
-            while in_flight {
-                crate::scheduler_hook::force_reschedule();
-                in_flight = mm_arc.lock().swap_out_in_progress;
-            }
             split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
             {
                 let mut mm = mm_arc.lock();
@@ -13441,11 +13575,21 @@ pub(super) fn sys_madvise_on_cpu(
             let is_write = advice == MADV_POPULATE_WRITE;
             drop(mm);
             drop(proc);
+            // Release both inhibit guards before driving fault handlers, which
+            // may sleep indefinitely in `handle_userfault_block` or perform
+            // swap/file I/O and already retry on transient fork/swap states.
+            drop(_swap_inhibit);
+            drop(_fork_inhibit);
             return madvise_populate_range(&mm_arc, pid, addr, end, is_write);
         }
         if advice == MADV_PAGEOUT {
             drop(mm);
             drop(proc);
+            // `swap_out_user_range` bails out when `swap_out_inhibit > 0` and
+            // serializes against `fork_in_progress` / `swap_out_in_progress`
+            // internally, so both guards must drop before invoking it.
+            drop(_swap_inhibit);
+            drop(_fork_inhibit);
             let _ = crate::swap::swap_out_user_range(&process, addr, len_aligned)?;
             return Ok(0);
         }
@@ -13907,6 +14051,7 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
     let (mm_arc, lazy_to_populate, file_to_populate) = {
@@ -14363,6 +14508,7 @@ pub(super) fn sys_munlock(addr: usize, len: usize) -> SyscallResult {
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let proc = process.lock();
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc.lock();
@@ -14404,6 +14550,7 @@ pub(super) fn sys_mseal(addr: usize, len: usize, flags: u64) -> SyscallResult {
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let proc = process.lock();
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc.lock();
@@ -14443,16 +14590,19 @@ pub(super) fn sys_mseal_fast_on_cpu(
     if addr < win_end && end > win_start {
         return Some(Err(SyscallError::ENOMEM));
     }
-    let res = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         let mut mm = proc.mm.lock();
-        if mm.fork_in_progress {
-            return Err(SyscallError::EAGAIN);
+        if mm.fork_in_progress || mm.fork_waiters > 0 {
+            return None;
         }
-        verify_vma_coverage(&mm, addr, end)?;
-        mm.seal_range(addr, end)?;
-        Ok(0)
-    })?;
-    Some(res)
+        if let Err(e) = verify_vma_coverage(&mm, addr, end) {
+            return Some(Err(e));
+        }
+        if let Err(e) = mm.seal_range(addr, end) {
+            return Some(Err(e));
+        }
+        Some(Ok(0))
+    })?
 }
 
 /// `mlockall(2)` - lock current and/or future process mappings in RAM.
@@ -14463,6 +14613,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
 
     let lock_current = (flags & MCL_CURRENT) != 0;
     let lock_onfault = (flags & MCL_ONFAULT) != 0;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
     let (mm_arc, swap_targets, lazy_to_populate, file_to_populate) = {
@@ -14701,10 +14852,10 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
 
 /// `munlockall(2)` - unlock all process mappings.
 pub(super) fn sys_munlockall_on_cpu(cpu: usize, pid: ProcessId) -> SyscallResult {
-    if let Some(res) = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+    if let Some(Some(res)) = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         let mut mm = proc.mm.lock();
-        if mm.fork_in_progress {
-            return Err(SyscallError::EAGAIN);
+        if mm.fork_in_progress || mm.fork_waiters > 0 {
+            return None;
         }
         if mm.locked_vm_bytes != 0 {
             for (_, slot) in mm.mmap_regions.iter_mut() {
@@ -14715,7 +14866,7 @@ pub(super) fn sys_munlockall_on_cpu(cpu: usize, pid: ProcessId) -> SyscallResult
             mm.locked_vm_bytes = 0;
         }
         mm.mlockall_flags = 0;
-        Ok(0)
+        Some(Ok(0))
     }) {
         return res;
     }
@@ -14725,6 +14876,7 @@ pub(super) fn sys_munlockall_on_cpu(cpu: usize, pid: ProcessId) -> SyscallResult
 pub(super) fn sys_munlockall() -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let proc = process.lock();
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc.lock();
@@ -15209,8 +15361,9 @@ pub(super) fn sys_msync_fast_on_cpu(
     let invalidate = (flags & MS_INVALIDATE) != 0;
     let res = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
         let mm = proc.mm.lock();
-        if mm.fork_in_progress {
-            return Some(Err(SyscallError::EAGAIN));
+        if mm.fork_in_progress || mm.fork_waiters > 0 {
+            // Fall through to `sys_msync`, which waits via `ForkInhibitGuard`.
+            return None;
         }
         let mut cursor = addr;
         if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
@@ -15277,85 +15430,46 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
         file_page_end: u64,
     }
 
-    let (mm_root_phys, slices): (u64, vec::Vec<SyncSlice>) =
-        crate::process::with_process_ref(pid, |process| {
-            let (mm_root_phys, mm_arc) = {
-                let proc = process.lock();
-                (proc.memory_space as u64, Arc::clone(&proc.mm))
-            };
-            let mm = mm_arc.lock();
-            if mm.fork_in_progress {
-                return Err(SyscallError::EAGAIN);
-            }
+    let (mm_root_phys, slices): (u64, vec::Vec<SyncSlice>) = {
+        let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+        let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
+        let (mm_root_phys, mm_arc) = {
+            let proc = process.lock();
+            (proc.memory_space as u64, Arc::clone(&proc.mm))
+        };
+        let mm = mm_arc.lock();
+        if mm.fork_in_progress {
+            return Err(SyscallError::EAGAIN);
+        }
 
-            let mut cursor = addr;
-            let mut out: vec::Vec<SyncSlice> = vec::Vec::new();
+        let mut cursor = addr;
+        let mut out: vec::Vec<SyncSlice> = vec::Vec::new();
 
-            // Check preceding VMA whose tail overlaps `addr`.
-            if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
-                let plen = mmap_region_len(pe);
-                let pend = pb.saturating_add(plen);
-                if plen > 0 && pend > addr {
-                    if pe.has_transient() {
-                        return Err(SyscallError::EBUSY);
-                    }
-                    if invalidate && pe.is_mlocked() {
-                        return Err(SyscallError::EBUSY);
-                    }
-                    let clip_end = pend.min(end);
-                    if pe.is_shared() && pe.is_file() {
-                        if let Some(fr) = mm.file_regions.get(&pb) {
-                            if let Some(ref sp) = fr.shared_pages {
-                                let delta = (addr - pb) as u64;
-                                let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
-                                let fp_end =
-                                    fp_start.saturating_add(((clip_end - addr) / 0x1000) as u64);
-                                out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-                                out.push(SyncSlice {
-                                    shared_pages: Arc::clone(sp),
-                                    vma_base: pb,
-                                    vma_file_offset: fr.file_offset,
-                                    va_start: addr,
-                                    va_end: clip_end,
-                                    file_page_start: fp_start,
-                                    file_page_end: fp_end,
-                                });
-                            }
-                        }
-                    }
-                    cursor = clip_end;
-                }
-            }
-
-            for (&rb, &re) in mm.mmap_regions.range(addr..end) {
-                let rlen = mmap_region_len(re);
-                if rlen == 0 {
-                    continue;
-                }
-                if rb > cursor {
-                    return Err(SyscallError::ENOMEM);
-                }
-                if re.has_transient() {
+        // Check preceding VMA whose tail overlaps `addr`.
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+            let plen = mmap_region_len(pe);
+            let pend = pb.saturating_add(plen);
+            if plen > 0 && pend > addr {
+                if pe.has_transient() {
                     return Err(SyscallError::EBUSY);
                 }
-                if invalidate && re.is_mlocked() {
+                if invalidate && pe.is_mlocked() {
                     return Err(SyscallError::EBUSY);
                 }
-                let clip_start = rb.max(addr);
-                let clip_end = rb.saturating_add(rlen).min(end);
-                if re.is_shared() && re.is_file() {
-                    if let Some(fr) = mm.file_regions.get(&rb) {
+                let clip_end = pend.min(end);
+                if pe.is_shared() && pe.is_file() {
+                    if let Some(fr) = mm.file_regions.get(&pb) {
                         if let Some(ref sp) = fr.shared_pages {
-                            let delta = (clip_start - rb) as u64;
+                            let delta = (addr - pb) as u64;
                             let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
                             let fp_end =
-                                fp_start.saturating_add(((clip_end - clip_start) / 0x1000) as u64);
+                                fp_start.saturating_add(((clip_end - addr) / 0x1000) as u64);
                             out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
                             out.push(SyncSlice {
                                 shared_pages: Arc::clone(sp),
-                                vma_base: rb,
+                                vma_base: pb,
                                 vma_file_offset: fr.file_offset,
-                                va_start: clip_start,
+                                va_start: addr,
                                 va_end: clip_end,
                                 file_page_start: fp_start,
                                 file_page_end: fp_end,
@@ -15363,17 +15477,56 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
                         }
                     }
                 }
-                if clip_end > cursor {
-                    cursor = clip_end;
-                }
+                cursor = clip_end;
             }
+        }
 
-            if cursor < end {
+        for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+            let rlen = mmap_region_len(re);
+            if rlen == 0 {
+                continue;
+            }
+            if rb > cursor {
                 return Err(SyscallError::ENOMEM);
             }
-            Ok((mm_root_phys, out))
-        })
-        .ok_or(SyscallError::ESRCH)??;
+            if re.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if invalidate && re.is_mlocked() {
+                return Err(SyscallError::EBUSY);
+            }
+            let clip_start = rb.max(addr);
+            let clip_end = rb.saturating_add(rlen).min(end);
+            if re.is_shared() && re.is_file() {
+                if let Some(fr) = mm.file_regions.get(&rb) {
+                    if let Some(ref sp) = fr.shared_pages {
+                        let delta = (clip_start - rb) as u64;
+                        let fp_start = fr.file_offset.saturating_add(delta) / 0x1000;
+                        let fp_end =
+                            fp_start.saturating_add(((clip_end - clip_start) / 0x1000) as u64);
+                        out.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                        out.push(SyncSlice {
+                            shared_pages: Arc::clone(sp),
+                            vma_base: rb,
+                            vma_file_offset: fr.file_offset,
+                            va_start: clip_start,
+                            va_end: clip_end,
+                            file_page_start: fp_start,
+                            file_page_end: fp_end,
+                        });
+                    }
+                }
+            }
+            if clip_end > cursor {
+                cursor = clip_end;
+            }
+        }
+
+        if cursor < end {
+            return Err(SyscallError::ENOMEM);
+        }
+        (mm_root_phys, out)
+    };
 
     // Perform all file writeback and fsync strictly outside `Process`/`MmState`/`PT_LOCK` (IF=1).
     // Harvest hardware PTE `DIRTY` bits first (clearing them so later clean unmaps

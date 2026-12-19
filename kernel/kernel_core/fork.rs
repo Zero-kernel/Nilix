@@ -188,10 +188,11 @@ struct ForkMmReservation {
 }
 
 impl ForkMmReservation {
-    fn acquire(mm: Arc<crate::process::MmLock>) -> Result<Self, ForkError> {
+    fn try_acquire(mm: &Arc<crate::process::MmLock>) -> Result<Self, ForkError> {
         {
             let mut state = mm.lock();
             if state.fork_in_progress
+                || state.fork_inhibit > 0
                 || state.swap_out_in_progress
                 || state
                     .mmap_regions
@@ -204,7 +205,82 @@ impl ForkMmReservation {
             }
             state.fork_in_progress = true;
         }
-        Ok(Self { mm })
+        Ok(Self { mm: Arc::clone(mm) })
+    }
+
+    fn acquire_waiting(mm: Arc<crate::process::MmLock>) -> Result<Self, ForkError> {
+        // Fast path: uncontended fork avoids raising/clearing `fork_waiters`.
+        match Self::try_acquire(&mm) {
+            Ok(resv) => return Ok(resv),
+            Err(ForkError::MmapTransientState) => {}
+            Err(err) => return Err(err),
+        }
+
+        // Writer-preference waiter guard: while armed, new top-level
+        // `ForkInhibitGuard` acquisitions yield so sustained concurrent MM
+        // syscalls cannot starve `fork()` into `EAGAIN`.
+        struct ForkWaiterGuard(Arc<crate::process::MmLock>);
+        impl Drop for ForkWaiterGuard {
+            fn drop(&mut self) {
+                let mut state = self.0.lock();
+                state.fork_waiters = state.fork_waiters.saturating_sub(1);
+            }
+        }
+        {
+            let mut state = mm.lock();
+            state.fork_waiters = state.fork_waiters.saturating_add(1);
+        }
+        let _waiter_guard = ForkWaiterGuard(Arc::clone(&mm));
+
+        // Yield outside `parent_process` / `mm` locks so concurrent `CLONE_VM`
+        // MM syscalls holding `fork_inhibit` or transient VMA state can drain
+        // cleanly without failing `fork()` with spurious `EAGAIN`.
+        const MAX_WAIT_MS: u64 = 1_000;
+        const FALLBACK_MAX_SPINS: usize = 200_000;
+        let start_ms = crate::time::current_timestamp_ms();
+        #[cfg(test)]
+        let start_instant = {
+            extern crate std;
+            std::time::Instant::now()
+        };
+        let mut spins: usize = 0;
+        loop {
+            match Self::try_acquire(&mm) {
+                Ok(resv) => return Ok(resv),
+                Err(ForkError::MmapTransientState) => {
+                    if let Some(pid) = crate::process::current_pid() {
+                        if crate::process::is_pending_irq_kill(pid) {
+                            return Err(ForkError::MmapTransientState);
+                        }
+                    }
+                    let now_ms = crate::time::current_timestamp_ms();
+                    let timed_out = if now_ms != start_ms {
+                        now_ms.saturating_sub(start_ms) >= MAX_WAIT_MS
+                    } else {
+                        #[cfg(test)]
+                        {
+                            extern crate std;
+                            start_instant.elapsed() >= std::time::Duration::from_millis(MAX_WAIT_MS)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            spins >= FALLBACK_MAX_SPINS
+                        }
+                    };
+                    if timed_out {
+                        return Err(ForkError::MmapTransientState);
+                    }
+                    spins = spins.saturating_add(1);
+                    crate::scheduler_hook::force_reschedule();
+                    #[cfg(test)]
+                    {
+                        extern crate std;
+                        std::thread::yield_now();
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
@@ -309,7 +385,16 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
 
     // Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
     // acquisition before creating any resources, then release before create_process_arc_for_fork.
-    let (parent_root, parent_pid, parent_tgid, parent_prio, child_name, parent_ns, parent_exe) = {
+    let (
+        parent_root,
+        parent_pid,
+        parent_tgid,
+        parent_prio,
+        child_name,
+        parent_ns,
+        parent_exe,
+        parent_mm,
+    ) = {
         let parent = parent_process.lock();
         // N-2: Reject fork() / non-CLONE_VM clone() while a seccomp TSYNC
         // installation is in progress on this thread group so a sibling cannot
@@ -352,6 +437,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
             crate::process::ProcessNameSnapshot::from_parts(&parent.name, "-child"),
             (child_pid_ns, child_mount_ns),
             parent.exe_path.clone(),
+            Arc::clone(&parent.mm),
         )
     };
 
@@ -427,6 +513,22 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
             }
         };
 
+    // Acquire the shared-MM fork reservation BEFORE taking the parent PCB lock
+    // so concurrent `CLONE_VM` MM syscalls holding `mm.fork_inhibit` can drain
+    // cleanly without lock inversion or spurious `EAGAIN`.
+    let mm_fork_reservation = match ForkMmReservation::acquire_waiting(Arc::clone(&parent_mm)) {
+        Ok(resv) => resv,
+        Err(error) => {
+            parent_process
+                .lock()
+                .children
+                .retain(|&pid| pid != child_pid);
+            drop(scheduler_permit);
+            cleanup_partial_child(child_pid);
+            return Err(error);
+        }
+    };
+
     // 重新获取父进程锁执行真正的 fork
     let mut parent = parent_process.lock();
 
@@ -490,6 +592,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
         parent_root,
         child_credentials,
         &mut clone_config,
+        mm_fork_reservation,
     ) {
         Ok(res) => res,
         Err(error) => {
@@ -2372,10 +2475,12 @@ fn fork_prepare_child_state(
             vdso_va: parent_mm.vdso_va,
             stack_grow_in_progress: false,
             fork_in_progress: false,
+            fork_inhibit: 0,
+            fork_waiters: 0,
             lazy_anon_cache_valid: false,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
-            mdwe_flags: crate::process::inherit_mdwe_flags(parent_mm.mdwe_flags),
+            mdwe_flags: crate::process::inherit_mdwe_flags(u64::from(parent_mm.mdwe_flags)) as u8,
         };
         for &(df_start, df_end) in dontfork_ranges.as_slice() {
             child_mm
@@ -2582,6 +2687,7 @@ fn fork_inner(
     parent_root: usize,
     child_credentials: crate::process::Credentials,
     clone_config: &mut ForkCloneConfig,
+    _mm_fork_reservation: ForkMmReservation,
 ) -> Result<
     (
         Option<crate::fs_context::FsContextState>,
@@ -2592,10 +2698,10 @@ fn fork_inner(
     ),
     ForkError,
 > {
-    // Reject fork() while any mmap/munmap operation is in-flight.
-    // mmap_regions now lives inside MmState behind parent.mm.
-    // Lock ordering: Process (held) → MmState — never reverse.
-    let _mm_fork_reservation = ForkMmReservation::acquire(Arc::clone(&parent.mm))?;
+    // Shared-MM fork reservation was acquired before taking `parent`'s PCB lock
+    // and stays held until `fork_inner` exits (dropping before `parent` and
+    // before post-fork uprobe cleanup).
+    debug_assert!(Arc::ptr_eq(&parent.mm, &_mm_fork_reservation.mm));
     let (
         PreparedForkState {
             shared_ranges,
@@ -10381,5 +10487,42 @@ mod tests {
             ..valid
         };
         assert!(!kpti_ranges_in_image_window(&no_data));
+    }
+
+    #[test]
+    fn fork_mm_reservation_rejects_and_waits_for_fork_inhibit() {
+        extern crate std;
+        let mm = Arc::new(crate::process::MmLock::new(crate::process::MmState::new(
+            0x40_0000,
+        )));
+
+        // Active `fork_inhibit` prevents non-blocking `try_acquire`.
+        mm.lock().fork_inhibit = 1;
+        assert!(matches!(
+            ForkMmReservation::try_acquire(&mm),
+            Err(ForkError::MmapTransientState)
+        ));
+
+        // Background thread observes `fork_waiters == 1` while `acquire_waiting`
+        // waits, then releases `fork_inhibit` to unblock `acquire_waiting`.
+        let mm_bg = Arc::clone(&mm);
+        let releaser = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while mm_bg.lock().fork_waiters == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "acquire_waiting must advertise fork_waiters while blocked"
+                );
+                std::thread::yield_now();
+            }
+            mm_bg.lock().fork_inhibit = 0;
+        });
+        let resv = ForkMmReservation::acquire_waiting(Arc::clone(&mm))
+            .expect("fork reservation must succeed once fork_inhibit drains");
+        assert!(mm.lock().fork_in_progress);
+        assert_eq!(mm.lock().fork_waiters, 0);
+        drop(resv);
+        assert!(!mm.lock().fork_in_progress);
+        releaser.join().unwrap();
     }
 }
