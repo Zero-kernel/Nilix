@@ -335,7 +335,10 @@ const _: () = assert!(ZERO_INTENT_BATCH_PHYS_OFFSET + EXT3_BATCH_FREE_MAX * 4 <=
 /// every committed `InodeSetAttr` journal record is guaranteed replayable.
 #[inline]
 const fn ext2_setattr_kind_supported(kind: u16) -> bool {
-    matches!(kind, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK)
+    matches!(
+        kind,
+        EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK | EXT2_S_IFSOCK
+    )
 }
 
 /// N4: Encode POSIX signed 64-bit seconds into Ext2/Ext3's 32-bit signed on-disk
@@ -4494,9 +4497,13 @@ mod hosted_journal_tests {
 
 /// File type in mode field
 pub const EXT2_S_IFMT: u16 = 0xF000;
-pub const EXT2_S_IFREG: u16 = 0x8000;
+pub const EXT2_S_IFIFO: u16 = 0x1000;
+pub const EXT2_S_IFCHR: u16 = 0x2000;
 pub const EXT2_S_IFDIR: u16 = 0x4000;
+pub const EXT2_S_IFBLK: u16 = 0x6000;
+pub const EXT2_S_IFREG: u16 = 0x8000;
 pub const EXT2_S_IFLNK: u16 = 0xA000;
+pub const EXT2_S_IFSOCK: u16 = 0xC000;
 
 /// Directory entry file types
 pub const EXT2_FT_REG_FILE: u8 = 1;
@@ -10544,6 +10551,14 @@ impl Ext2Fs {
         }
 
         let inode_type = raw.mode & EXT2_S_IFMT;
+        if inode_type == EXT2_S_IFSOCK
+            && (raw.size_lo != 0
+                || raw.size_high_or_dir_acl != 0
+                || (raw.flags & EXT4_EXTENTS_FL) != 0
+                || raw.block.iter().any(|&b| b != 0))
+        {
+            return Err(FsError::Invalid);
+        }
         if inode_type == EXT2_S_IFLNK
             && (raw.size_lo >= self.block_size || (!orphan && raw.size_lo == 0))
         {
@@ -13314,6 +13329,23 @@ impl Ext2Fs {
                     continue;
                 }
                 if changed && (old_raw.mode == 0 || old_raw.mode & EXT2_S_IFMT != inode_type) {
+                    return Err(FsError::NotSupported);
+                }
+                if (raw.flags & EXT4_EXTENTS_FL) != 0 {
+                    if changed && (old_raw.flags & EXT4_EXTENTS_FL) == 0 {
+                        return Err(FsError::NotSupported);
+                    }
+                    // SAFETY: `[u32; 15]` is a contiguous initialized 60-byte extent root.
+                    let root_bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            raw.block.as_ptr().cast::<u8>(),
+                            core::mem::size_of_val(&raw.block),
+                        )
+                    };
+                    extents::validate_extent_root_bytes(root_bytes)?;
+                    continue;
+                }
+                if changed && (old_raw.flags & EXT4_EXTENTS_FL) != 0 {
                     return Err(FsError::NotSupported);
                 }
 
@@ -17495,11 +17527,11 @@ impl Ext2Fs {
         ino: u32,
         raw: Ext2InodeRaw,
     ) -> Result<Arc<Ext2Inode>, FsError> {
-        let size = if raw.mode & EXT2_S_IFREG != 0 {
+        let size = if (raw.mode & EXT2_S_IFMT) == EXT2_S_IFREG {
             // Regular file: use size_high for large files.
             ((raw.size_high_or_dir_acl as u64) << 32) | raw.size_lo as u64
         } else {
-            // Directories and symlinks use size_lo in the current ext2 slice.
+            // Non-regular inodes use size_lo in the current ext2 slice.
             raw.size_lo as u64
         };
 
@@ -19108,7 +19140,7 @@ impl FileSystem for Ext2Fs {
         mode: FileMode,
         context: &crate::topology::MutationContext<'_>,
     ) -> Result<Arc<dyn Inode>, FsError> {
-        if mode.is_dir() || self.superblock.read().has_extents() {
+        if mode.is_dir() || mode.is_socket() || self.superblock.read().has_extents() {
             return self.create_namespace(parent, name, mode, None, context);
         }
         match self.create_regular(parent, name, mode, context) {
@@ -19290,18 +19322,66 @@ impl FileSystem for Ext2Fs {
             if src_mode == EXT2_S_IFDIR && dest_mode != EXT2_S_IFDIR {
                 return Err(FsError::NotDir);
             }
-            if same_dir && src_mode == EXT2_S_IFREG && dest_mode == EXT2_S_IFREG {
-                // Overwrite rename (`dest_ino != source_ino`): commit atomically in
-                // ONE single JBD2 `RENAME_OVERWRITE` transaction so `new_name` never
-                // disappears on crash or to concurrent readers, and any `new_name`
-                // length is supported.
+            if same_dir
+                && matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+                && matches!(dest_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+            {
+                // Same-directory overwrite rename (`dest_ino != source_ino`): commit
+                // atomically in ONE single JBD2 `RENAME_OVERWRITE` transaction so
+                // `new_name` never disappears on crash or to concurrent readers, and
+                // any `new_name` length is supported.
                 return self.rename_overwrite_namespace(
                     old_parent, old_name, new_name, source_ino, dest_ino,
                 );
             }
-            if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK)
-                && matches!(dest_mode, EXT2_S_IFREG | EXT2_S_IFLNK)
+            if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+                && matches!(dest_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
             {
+                // Pre-validate source and parent invariants before mutating `dest`
+                // so a rejected link/unlink cannot permanently destroy `dest`.
+                {
+                    let sb_snap = *fs.superblock.read();
+                    let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+                    if source_ino < sb_snap.first_ino
+                        || source_ino == sb_snap.journal_inum
+                        || old_parent_ext2.ino == sb_snap.journal_inum
+                        || new_parent_ext2.ino == sb_snap.journal_inum
+                        || (has_resize
+                            && (source_ino == 7
+                                || old_parent_ext2.ino == 7
+                                || new_parent_ext2.ino == 7))
+                    {
+                        return Err(FsError::PermDenied);
+                    }
+                    let old_p_raw = *old_parent_ext2.raw.read();
+                    let new_p_raw = *new_parent_ext2.raw.read();
+                    let src_raw = *src_inode.raw.read();
+                    if old_p_raw.links_count == 0
+                        || new_p_raw.links_count == 0
+                        || src_raw.links_count == 0
+                        || src_raw.dtime != 0
+                    {
+                        return Err(FsError::NotFound);
+                    }
+                    if src_raw.links_count >= 32000 {
+                        return Err(FsError::NoSpace);
+                    }
+                    if (old_p_raw.flags | new_p_raw.flags | src_raw.flags)
+                        & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
+                        != 0
+                    {
+                        return Err(FsError::PermDenied);
+                    }
+                    if (old_p_raw.flags | new_p_raw.flags)
+                        & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL)
+                        != 0
+                    {
+                        return Err(FsError::NotSupported);
+                    }
+                    fs.check_directory_shape(&old_p_raw)?;
+                    fs.check_directory_shape(&new_p_raw)?;
+                    fs.check_reclaim_layout(&src_raw)?;
+                }
                 let old_entry = old_parent_ext2.dir_lookup(old_name)?;
                 if old_entry.ino() != expected_src_ino {
                     return Err(FsError::Again);
@@ -19324,7 +19404,12 @@ impl FileSystem for Ext2Fs {
         // Absent-dest rename: try the fast single-transaction in-place rename
         // when moving a regular file, symlink, or directory within the same
         // directory and `new_name` fits cleanly inside the source dirent's `rec_len`.
-        if same_dir && matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK) {
+        if same_dir
+            && matches!(
+                src_mode,
+                EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK | EXT2_S_IFSOCK
+            )
+        {
             // Lock order mirrors create/write_mutation.
             let _parent_guard = old_parent_ext2.write_lock.lock();
             let mut raw_guard = old_parent_ext2.raw.write();
@@ -19430,7 +19515,7 @@ impl FileSystem for Ext2Fs {
             }
             if !matches!(
                 source_raw.mode & EXT2_S_IFMT,
-                EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK
+                EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK | EXT2_S_IFSOCK
             ) {
                 return Err(FsError::NotSupported);
             }
@@ -19531,9 +19616,9 @@ impl FileSystem for Ext2Fs {
         }
 
         // General absent-dest rename via journaled link + unlink (handles long
-        // target names exceeding `src_rec_len`, dirty slack, symlinks, and
-        // cross-directory file/symlink moves).
-        if !matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK) {
+        // target names exceeding `src_rec_len`, dirty slack, symlinks, sockets,
+        // and cross-directory moves).
+        if !matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK) {
             return Err(FsError::NotSupported);
         }
         let old_entry = old_parent_ext2.dir_lookup(old_name)?;
@@ -19623,6 +19708,21 @@ impl Ext2Inode {
     /// Check if this is a regular file
     fn is_file_inner(&self) -> bool {
         (self.raw.read().mode & EXT2_S_IFMT) == EXT2_S_IFREG
+    }
+
+    /// Check if this is a Unix domain socket
+    fn is_socket_inner(&self) -> bool {
+        (self.raw.read().mode & EXT2_S_IFMT) == EXT2_S_IFSOCK
+    }
+
+    /// Return the POSIX-appropriate error when data I/O is attempted on a
+    /// non-regular inode.
+    fn non_regular_io_error(&self) -> FsError {
+        match self.raw.read().mode & EXT2_S_IFMT {
+            EXT2_S_IFDIR => FsError::IsDir,
+            EXT2_S_IFSOCK => FsError::NoDevice,
+            _ => FsError::Invalid,
+        }
     }
 
     /// Look up a name in this directory
@@ -20468,7 +20568,7 @@ impl Ext2Inode {
     /// writes first and coalescing contiguous physical blocks through `BioChain`.
     fn read_direct_at_impl(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if !self.is_file_inner() {
-            return Err(FsError::IsDir);
+            return Err(self.non_regular_io_error());
         }
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -20565,7 +20665,7 @@ impl Ext2Inode {
     /// pre/post page-cache invalidation and optional `O_SYNC` flush barrier.
     fn write_direct_at_impl(&self, offset: u64, data: &[u8], sync: bool) -> Result<usize, FsError> {
         if !self.is_file_inner() {
-            return Err(FsError::IsDir);
+            return Err(self.non_regular_io_error());
         }
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -20608,7 +20708,7 @@ impl Ext2Inode {
     /// under `self.write_lock` after flushing buffered dirty data.
     fn append_write_direct_impl(&self, data: &[u8], sync: bool) -> Result<(usize, u64), FsError> {
         if !self.is_file_inner() {
-            return Err(FsError::IsDir);
+            return Err(self.non_regular_io_error());
         }
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -21049,7 +21149,11 @@ impl Ext2Inode {
         grow_only: bool,
     ) -> Result<(), FsError> {
         if !reclaim && !self.is_file_inner() {
-            return Err(FsError::IsDir);
+            return Err(if self.is_dir_inner() {
+                FsError::IsDir
+            } else {
+                FsError::Invalid
+            });
         }
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -22125,7 +22229,7 @@ impl Ext2Inode {
         mapped_source: Option<&PageCacheEntry>,
     ) -> Result<(usize, u64), FsError> {
         if !self.is_file_inner() {
-            return Err(FsError::IsDir);
+            return Err(self.non_regular_io_error());
         }
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -22475,7 +22579,7 @@ impl Ext2Inode {
         mapped_source: Option<&PageCacheEntry>,
     ) -> Result<(usize, u64), FsError> {
         if !initializing && !self.is_file_inner() {
-            return Err(FsError::IsDir);
+            return Err(self.non_regular_io_error());
         }
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -23853,6 +23957,10 @@ impl Ext2Inode {
             EXT2_S_IFREG => FileType::Regular,
             EXT2_S_IFDIR => FileType::Directory,
             EXT2_S_IFLNK => FileType::Symlink,
+            EXT2_S_IFCHR => FileType::CharDevice,
+            EXT2_S_IFBLK => FileType::BlockDevice,
+            EXT2_S_IFIFO => FileType::Fifo,
+            EXT2_S_IFSOCK => FileType::Socket,
             _ => FileType::Regular, // Default
         }
     }
@@ -23885,6 +23993,16 @@ impl Inode for Ext2Inode {
         };
         let size = self.size.load(Ordering::Acquire);
         let (uid, gid) = raw.owner_ids(fs.superblock.read().creator_os);
+        let rdev = match raw.mode & EXT2_S_IFMT {
+            EXT2_S_IFCHR | EXT2_S_IFBLK => {
+                if raw.block[0] != 0 {
+                    raw.block[0] & 0xFFFF
+                } else {
+                    raw.block[1]
+                }
+            }
+            _ => 0,
+        };
 
         Ok(Stat {
             dev: self.fs_id,
@@ -23893,7 +24011,7 @@ impl Inode for Ext2Inode {
             nlink: raw.links_count as u32,
             uid,
             gid,
-            rdev: 0,
+            rdev,
             size,
             blksize: fs.block_size,
             blocks: raw.blocks_lo as u64,
@@ -23925,6 +24043,21 @@ impl Inode for Ext2Inode {
             }
             let inode: Arc<dyn Inode> = self;
             return Ok(prepared.finalize(inode, flags, false));
+        }
+
+        // Linux ABI: open(2) on an S_IFSOCK inode fails with ENXIO unless O_PATH.
+        // Unbacked on-disk CHR/BLK/FIFO special nodes also fail closed on non-O_PATH
+        // opens so they never bypass MS_RDONLY or masquerade as seekable regular files.
+        let ftype = self.raw.read().mode & EXT2_S_IFMT;
+        match ftype {
+            EXT2_S_IFSOCK | EXT2_S_IFCHR | EXT2_S_IFBLK | EXT2_S_IFIFO => {
+                if flags.is_path() {
+                    let inode: Arc<dyn Inode> = self;
+                    return Ok(prepared.finalize(inode, flags, false));
+                }
+                return Err(FsError::NoDevice);
+            }
+            _ => {}
         }
 
         // Regular files must use the shared-offset FileHandle so
@@ -24071,10 +24204,10 @@ impl Inode for Ext2Inode {
                     EXT2_S_IFREG => FileType::Regular,
                     EXT2_S_IFDIR => FileType::Directory,
                     EXT2_S_IFLNK => FileType::Symlink,
-                    0x2000 => FileType::CharDevice,
-                    0x6000 => FileType::BlockDevice,
-                    0x1000 => FileType::Fifo,
-                    0xC000 => FileType::Socket,
+                    EXT2_S_IFCHR => FileType::CharDevice,
+                    EXT2_S_IFBLK => FileType::BlockDevice,
+                    EXT2_S_IFIFO => FileType::Fifo,
+                    EXT2_S_IFSOCK => FileType::Socket,
                     _ => return Err(FsError::Invalid),
                 };
 
@@ -24133,7 +24266,9 @@ impl Inode for Ext2Inode {
                 return Ok(len);
             }
             EXT2_S_IFLNK => {}
-            _ => return Err(FsError::IsDir),
+            EXT2_S_IFDIR => return Err(FsError::IsDir),
+            EXT2_S_IFSOCK => return Err(FsError::NoDevice),
+            _ => return Err(FsError::Invalid),
         }
         drop(raw);
         self.read_file_at(offset, buf)
@@ -24517,7 +24652,7 @@ impl Inode for Ext2Inode {
             return Err(FsError::NotSupported);
         }
         if !self.is_file_inner() {
-            return Err(FsError::IsDir);
+            return Err(self.non_regular_io_error());
         }
         let end = offset.checked_add(len).ok_or(FsError::Invalid)?;
 
@@ -27337,5 +27472,518 @@ mod ext2_fastpath_tests {
         // Poisoned mount must fail closed with `FsError::Io`.
         fs.io_faulted.store(true, Ordering::Release);
         assert_eq!(fs.statfs().err(), Some(FsError::Io));
+    }
+
+    #[test]
+    fn ext2_unix_socket_inode_lifecycle_and_journal_recovery() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        for enable_extents in [false, true] {
+            let mut img = synthetic_4k_ext3_image();
+            if enable_extents {
+                // Enable EXT4_FEATURE_INCOMPAT_EXTENTS in the superblock at offset 1024 + 96.
+                let off = 1024 + 96;
+                let incompat = u32::from_le_bytes(img[off..off + 4].try_into().unwrap())
+                    | EXT4_FEATURE_INCOMPAT_EXTENTS;
+                img[off..off + 4].copy_from_slice(&incompat.to_le_bytes());
+            }
+
+            let dev = Arc::try_new(CoalescingCrashDevice::new(img)).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).expect("mount ext2/ext4");
+            let root = fs.root_inode();
+
+            // 1. Create S_IFSOCK inode and verify stat + readdir + open ABI.
+            let sock = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(1000, 1000);
+                fs.create(&root, "ibus.sock", FileMode::socket(0o700), &ctx)
+                    .expect("create S_IFSOCK on ext2/ext4")
+            };
+            let sock_ino = sock.ino();
+            let st = sock.stat().expect("stat socket");
+            assert_eq!(st.mode.file_type, FileType::Socket);
+            assert_eq!(st.mode.perm, 0o700);
+            assert_eq!(st.nlink, 1);
+            assert_eq!(st.uid, 1000);
+            assert_eq!(st.gid, 1000);
+            assert_eq!(st.size, 0);
+            assert_eq!(st.blocks, 0);
+
+            // readdir must report FileType::Socket (EXT2_FT_SOCK).
+            let mut off = 0usize;
+            let mut saw_sock = false;
+            while let Some((next, ent)) = root.readdir(off).expect("readdir") {
+                if ent.name == "ibus.sock" {
+                    assert_eq!(ent.ino, sock_ino);
+                    assert_eq!(ent.file_type, FileType::Socket);
+                    saw_sock = true;
+                }
+                off = next;
+            }
+            assert!(saw_sock, "readdir must include ibus.sock as Socket");
+
+            // Linux ABI: open(O_RDONLY / O_RDWR) -> ENXIO; open(O_PATH) -> Ok.
+            let prep_ro = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone());
+            assert_eq!(
+                sock.clone()
+                    .open(OpenFlags::new(OpenFlags::O_RDONLY), prep_ro)
+                    .err(),
+                Some(FsError::NoDevice)
+            );
+            let prep_path = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone());
+            let path_fd = sock
+                .clone()
+                .open(OpenFlags::new(OpenFlags::O_PATH), prep_path)
+                .expect("open(O_PATH) on S_IFSOCK");
+            drop(path_fd);
+
+            // Data I/O and truncate on S_IFSOCK must fail cleanly.
+            let mut buf = [0u8; 4];
+            assert_eq!(sock.read_at(0, &mut buf), Err(FsError::NoDevice));
+            assert!(sock.write_at(0, b"x").is_err());
+            assert_eq!(sock.truncate(0), Err(FsError::Invalid));
+
+            // 2. setattr (chmod/chown/utimens) on S_IFSOCK.
+            let attr = crate::types::SetAttr {
+                mode: Some(0o600),
+                uid: Some(0),
+                gid: Some(42),
+                atime: Some(TimeSpec::new(1_700_000_000, 0)),
+                mtime: Some(TimeSpec::new(1_700_000_123, 0)),
+                clear_setid: false,
+            };
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                sock.setattr(&attr, &ctx).expect("setattr on S_IFSOCK");
+            }
+            let st2 = sock.stat().expect("stat after setattr");
+            assert_eq!(st2.mode.file_type, FileType::Socket);
+            assert_eq!(st2.mode.perm, 0o600);
+            assert_eq!(st2.uid, 0);
+            assert_eq!(st2.gid, 42);
+            assert_eq!(st2.mtime.sec, 1_700_000_123);
+
+            // 3. Hard-link, same-dir short rename, long rename, cross-dir rename, overwrite rename.
+            let sub = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&root, "sub", FileMode::directory(0o755), &ctx)
+                    .expect("mkdir sub")
+            };
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.link(&root, "ibus.lnk", &sock, &ctx)
+                    .expect("hard-link S_IFSOCK");
+            }
+            assert_eq!(sock.stat().unwrap().nlink, 2);
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                // Short same-dir in-place rename.
+                fs.rename(
+                    &root, "ibus.lnk", &root, "a.sk", false, sock_ino, None, &ctx,
+                )
+                .expect("short in-place rename S_IFSOCK");
+                // Longer same-dir rename (via link + unlink).
+                fs.rename(
+                    &root,
+                    "a.sk",
+                    &root,
+                    "ibus_much_longer_socket_name.sock",
+                    false,
+                    sock_ino,
+                    None,
+                    &ctx,
+                )
+                .expect("long same-dir rename S_IFSOCK");
+                // Cross-directory move.
+                fs.rename(
+                    &root,
+                    "ibus_much_longer_socket_name.sock",
+                    &sub,
+                    "moved.sock",
+                    false,
+                    sock_ino,
+                    None,
+                    &ctx,
+                )
+                .expect("cross-dir rename S_IFSOCK");
+            }
+
+            // Overwrite another socket with `moved.sock` (same-dir single-TX RENAME_OVERWRITE),
+            // and also test regular-file overwriting a socket atomically.
+            let victim = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&sub, "victim.sock", FileMode::socket(0o666), &ctx)
+                    .expect("create victim.sock")
+            };
+            let victim_ino = victim.ino();
+            drop(victim);
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.rename(
+                    &sub,
+                    "moved.sock",
+                    &sub,
+                    "victim.sock",
+                    false,
+                    sock_ino,
+                    Some(victim_ino),
+                    &ctx,
+                )
+                .expect("atomic same-dir overwrite rename S_IFSOCK -> S_IFSOCK");
+            }
+            let reg_over = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&sub, "reg.tmp", FileMode::regular(0o644), &ctx)
+                    .expect("create reg.tmp")
+            };
+            let reg_ino = reg_over.ino();
+            let sock_target = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&sub, "replace_me.sock", FileMode::socket(0o600), &ctx)
+                    .expect("create replace_me.sock")
+            };
+            let sock_target_ino = sock_target.ino();
+            drop(sock_target);
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.rename(
+                    &sub,
+                    "reg.tmp",
+                    &sub,
+                    "replace_me.sock",
+                    false,
+                    reg_ino,
+                    Some(sock_target_ino),
+                    &ctx,
+                )
+                .expect("atomic same-dir overwrite rename S_IFREG -> S_IFSOCK");
+            }
+            drop(reg_over);
+
+            // Cross-dir overwrite rename must NOT destroy dest when source is immutable.
+            let imm_src = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&root, "imm.sock", FileMode::socket(0o600), &ctx)
+                    .expect("create imm.sock")
+            };
+            let imm_src_ino = imm_src.ino();
+            let safe_dst = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&sub, "safe.sock", FileMode::socket(0o600), &ctx)
+                    .expect("create safe.sock")
+            };
+            let safe_dst_ino = safe_dst.ino();
+            drop(safe_dst);
+            imm_src
+                .as_any()
+                .downcast_ref::<Ext2Inode>()
+                .unwrap()
+                .raw
+                .write()
+                .flags |= EXT2_IMMUTABLE_FL;
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                assert_eq!(
+                    fs.rename(
+                        &root,
+                        "imm.sock",
+                        &sub,
+                        "safe.sock",
+                        false,
+                        imm_src_ino,
+                        Some(safe_dst_ino),
+                        &ctx,
+                    ),
+                    Err(FsError::PermDenied)
+                );
+            }
+            assert_eq!(
+                fs.lookup(&sub, "safe.sock")
+                    .expect("dest safe.sock must survive failed cross-dir overwrite")
+                    .ino(),
+                safe_dst_ino
+            );
+            imm_src
+                .as_any()
+                .downcast_ref::<Ext2Inode>()
+                .unwrap()
+                .raw
+                .write()
+                .flags &= !EXT2_IMMUTABLE_FL;
+            drop(imm_src);
+
+            // 4. Crash-recovery remount WITHOUT calling `fs.sync()` first so JBD2
+            // actually replays committed transactions (ORPHAN_ALLOC, PUBLISH,
+            // InodeSetAttr, HARD_LINK, FILE_RENAME/tree::RENAME, RENAME_OVERWRITE).
+            drop(sock);
+            drop(sub);
+            drop(root);
+            drop(fs);
+
+            let snap = dev.durable_snapshot();
+            let rec_dev = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
+            let rec_fs =
+                Ext2Fs::mount(rec_dev.clone()).expect("JBD2 replay remount after S_IFSOCK edits");
+            let rec_root = rec_fs.root_inode();
+            let rec_sock = rec_fs
+                .lookup(&rec_root, "ibus.sock")
+                .expect("lookup ibus.sock after JBD2 replay");
+            let rec_st = rec_sock.stat().expect("stat ibus.sock after JBD2 replay");
+            assert_eq!(rec_st.ino, sock_ino);
+            assert_eq!(rec_st.mode.file_type, FileType::Socket);
+            assert_eq!(rec_st.mode.perm, 0o600);
+            assert_eq!(rec_st.nlink, 2);
+
+            let rec_sub = rec_fs.lookup(&rec_root, "sub").expect("lookup sub");
+            let rec_victim = rec_fs
+                .lookup(&rec_sub, "victim.sock")
+                .expect("lookup victim.sock after RENAME_OVERWRITE replay");
+            assert_eq!(rec_victim.ino(), sock_ino);
+            let rec_replaced = rec_fs
+                .lookup(&rec_sub, "replace_me.sock")
+                .expect("lookup replace_me.sock after S_IFREG->S_IFSOCK replay");
+            assert_eq!(rec_replaced.ino(), reg_ino);
+            assert_eq!(
+                rec_replaced.stat().unwrap().mode.file_type,
+                FileType::Regular
+            );
+
+            // 5. Unlink both links (triggers UNLINK then UNLINK_FREE) and verify clean reclaim.
+            drop(rec_victim);
+            drop(rec_replaced);
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                rec_fs
+                    .unlink(&rec_sub, "victim.sock", sock_ino, Some(false), &ctx)
+                    .expect("unlink first socket link");
+            }
+            assert_eq!(rec_sock.stat().unwrap().nlink, 1);
+            drop(rec_sock);
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                rec_fs
+                    .unlink(&rec_root, "ibus.sock", sock_ino, Some(false), &ctx)
+                    .expect("unlink final socket link (UNLINK_FREE)");
+            }
+            assert_eq!(
+                rec_fs.lookup(&rec_root, "ibus.sock").err(),
+                Some(FsError::NotFound)
+            );
+
+            // 6. Unlink an open-O_PATH socket (forces orphan-chain UNLINK -> INODE_FREE on remount).
+            let pinned_sock = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                rec_fs
+                    .create(&rec_root, "orphan.sock", FileMode::socket(0o600), &ctx)
+                    .expect("create orphan.sock")
+            };
+            let pinned_ino = pinned_sock.ino();
+            let prep_pin = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(rec_fs.clone());
+            let pinned_fd = pinned_sock
+                .clone()
+                .open(OpenFlags::new(OpenFlags::O_PATH), prep_pin)
+                .expect("pin orphan.sock via O_PATH");
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                rec_fs
+                    .unlink(&rec_root, "orphan.sock", pinned_ino, Some(false), &ctx)
+                    .expect("unlink pinned orphan.sock");
+            }
+            let free_before_reap = rec_fs.superblock.read().free_inodes_count;
+            assert_eq!(rec_fs.superblock.read().last_orphan, pinned_ino as u32);
+            drop(pinned_fd);
+            drop(pinned_sock);
+            drop(rec_sub);
+            drop(rec_root);
+            drop(rec_fs);
+
+            // Remount WITHOUT prior sync: replays UNLINK + UNLINK_FREE + orphan UNLINK,
+            // then reaps the orphan socket via INODE_FREE.
+            let snap2 = rec_dev.durable_snapshot();
+            let rec_dev2 = Arc::try_new(CoalescingCrashDevice::new(snap2)).unwrap();
+            let rec_fs2 = Ext2Fs::mount(rec_dev2).expect("remount and reap orphan S_IFSOCK");
+            assert_eq!(rec_fs2.superblock.read().last_orphan, 0);
+            assert_eq!(
+                rec_fs2.superblock.read().free_inodes_count,
+                free_before_reap + 1
+            );
+        }
+
+        // 7. Verify `tree::RENAME` crash recovery on an actual `EXT4_EXTENTS_FL` directory,
+        // `S_IFCHR` rdev decoding & fail-closed open, and corrupted linked `S_IFSOCK` rejection.
+        {
+            let mut img = synthetic_4k_ext3_image();
+            let sb_off = 1024 + 96;
+            let incompat = u32::from_le_bytes(img[sb_off..sb_off + 4].try_into().unwrap())
+                | EXT4_FEATURE_INCOMPAT_EXTENTS;
+            img[sb_off..sb_off + 4].copy_from_slice(&incompat.to_le_bytes());
+
+            // Convert root inode (ino 2) to an EXT4_EXTENTS_FL directory pointing to its existing data block.
+            let inode_table_blk =
+                u32::from_le_bytes(img[4096 + 8..4096 + 12].try_into().unwrap()) as usize;
+            let root_ino_off = inode_table_blk * 4096 + 128; // ino 2 is index 1 (128-byte inodes)
+            let mut root_raw: Ext2InodeRaw =
+                unsafe { core::ptr::read_unaligned(img[root_ino_off..].as_ptr().cast()) };
+            let root_dir_blk = root_raw.block[0];
+            root_raw.flags |= EXT4_EXTENTS_FL;
+            root_raw.block = extents::empty_root_block_words();
+            // Write 1 leaf extent: logical 0, len 1, phys = root_dir_blk.
+            let mut root_bytes = [0u8; 60];
+            for (i, w) in root_raw.block.iter().enumerate() {
+                root_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            root_bytes[2..4].copy_from_slice(&1u16.to_le_bytes()); // eh_entries = 1
+            root_bytes[12..16].copy_from_slice(&0u32.to_le_bytes()); // ee_block = 0
+            root_bytes[16..18].copy_from_slice(&1u16.to_le_bytes()); // ee_len = 1
+            root_bytes[18..20].copy_from_slice(&0u16.to_le_bytes()); // ee_start_hi = 0
+            root_bytes[20..24].copy_from_slice(&root_dir_blk.to_le_bytes()); // ee_start_lo
+            for i in 0..15 {
+                root_raw.block[i] =
+                    u32::from_le_bytes(root_bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+            }
+            let raw_slice = unsafe {
+                core::slice::from_raw_parts(
+                    (&root_raw as *const Ext2InodeRaw).cast::<u8>(),
+                    size_of::<Ext2InodeRaw>(),
+                )
+            };
+            img[root_ino_off..root_ino_off + size_of::<Ext2InodeRaw>()].copy_from_slice(raw_slice);
+
+            let dev = Arc::try_new(CoalescingCrashDevice::new(img)).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).expect("mount ext4 with EXT4_EXTENTS_FL root dir");
+            let root = fs.root_inode();
+            let sock = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.create(&root, "extent_s.sock", FileMode::socket(0o600), &ctx)
+                    .expect("create socket in EXT4_EXTENTS_FL dir")
+            };
+            let sock_ino = sock.ino();
+            {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                fs.rename(
+                    &root,
+                    "extent_s.sock",
+                    &root,
+                    "ext.sk",
+                    false,
+                    sock_ino,
+                    None,
+                    &ctx,
+                )
+                .expect("in-place tree::RENAME of S_IFSOCK in EXT4_EXTENTS_FL dir");
+            }
+            drop(sock);
+            drop(root);
+            drop(fs);
+
+            // Pre-sync crash recovery MUST replay `tree::RENAME` on the EXT4_EXTENTS_FL root dir.
+            let snap = dev.durable_snapshot();
+            let rec_dev = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
+            let rec_fs =
+                Ext2Fs::mount(rec_dev).expect("replay tree::RENAME on EXT4_EXTENTS_FL dir");
+            let rec_root = rec_fs.root_inode();
+            assert_eq!(
+                rec_fs.lookup(&rec_root, "ext.sk").expect("ext.sk").ino(),
+                sock_ino
+            );
+
+            // Verify S_IFCHR rdev decoding (old 16-bit & new 32-bit) and fail-closed non-O_PATH open.
+            let mut chr_raw = Ext2InodeRaw::default();
+            chr_raw.mode = EXT2_S_IFCHR | 0o666;
+            chr_raw.links_count = 1;
+            chr_raw.block[0] = (1 << 8) | 3; // /dev/null old 16-bit encoding
+            let chr_old = rec_fs.new_inode_from_raw(900, chr_raw).unwrap();
+            rec_fs
+                .inode_cache
+                .entries
+                .write()
+                .try_insert(900, Arc::downgrade(&chr_old))
+                .unwrap();
+            let st_old = chr_old.stat().unwrap();
+            assert_eq!(st_old.mode.file_type, FileType::CharDevice);
+            assert_eq!(
+                crate::devfs::decode_linux_dev(u64::from(st_old.rdev)),
+                (1, 3)
+            );
+            let prep_chr = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(rec_fs.clone());
+            assert_eq!(
+                chr_old
+                    .clone()
+                    .open(OpenFlags::new(OpenFlags::O_RDONLY), prep_chr)
+                    .err(),
+                Some(FsError::NoDevice)
+            );
+            let prep_chr_path = crate::traits::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(rec_fs.clone());
+            assert!(chr_old
+                .clone()
+                .open(OpenFlags::new(OpenFlags::O_PATH), prep_chr_path)
+                .is_ok());
+
+            chr_raw.block[0] = 0;
+            chr_raw.block[1] = (240 << 8) | 1 | ((1 & 0xfff) << 20); // major 240, minor 257 (32-bit)
+            let chr_new = rec_fs.new_inode_from_raw(901, chr_raw).unwrap();
+            let st_new = chr_new.stat().unwrap();
+            assert_eq!(st_new.mode.file_type, FileType::CharDevice);
+            assert_eq!(
+                crate::devfs::decode_linux_dev(u64::from(st_new.rdev)),
+                (240, 257)
+            );
+            rec_fs.inode_cache.entries.write().remove(&900);
+
+            // Corrupted linked S_IFSOCK with non-zero size_lo must be rejected at mount time.
+            let mut bad_img = synthetic_4k_ext3_image();
+            let bad_dev = Arc::try_new(CoalescingCrashDevice::new(bad_img.clone())).unwrap();
+            let bad_fs = Ext2Fs::mount(bad_dev.clone()).unwrap();
+            let bad_root = bad_fs.root_inode();
+            let bad_sock = {
+                let topology = crate::topology::write();
+                let ctx = topology.setup(0, 0);
+                bad_fs
+                    .create(&bad_root, "bad.sock", FileMode::socket(0o600), &ctx)
+                    .unwrap()
+            };
+            let bad_ino = bad_sock.ino() as usize;
+            bad_fs.sync().unwrap();
+            drop(bad_sock);
+            drop(bad_root);
+            drop(bad_fs);
+            bad_img = bad_dev.durable_snapshot();
+            let bad_tbl =
+                u32::from_le_bytes(bad_img[4096 + 8..4096 + 12].try_into().unwrap()) as usize;
+            let bad_off = bad_tbl * 4096 + (bad_ino - 1) * 128;
+            // Corrupt size_lo (offset 4 in Ext2InodeRaw) to 16.
+            bad_img[bad_off + 4..bad_off + 8].copy_from_slice(&16u32.to_le_bytes());
+            let bad_dev2 = Arc::try_new(CoalescingCrashDevice::new(bad_img)).unwrap();
+            assert_eq!(Ext2Fs::mount(bad_dev2).err(), Some(FsError::Invalid));
+        }
     }
 }

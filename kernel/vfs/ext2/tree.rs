@@ -464,6 +464,7 @@ impl Ext2Fs {
             EXT2_S_IFREG => self.disk_dirent_type(EXT2_FT_REG_FILE),
             EXT2_S_IFDIR => self.disk_dirent_type(EXT2_FT_DIR),
             EXT2_S_IFLNK => self.disk_dirent_type(EXT2_FT_SYMLINK),
+            EXT2_S_IFSOCK => self.disk_dirent_type(EXT2_FT_SOCK),
             _ => return Err(FsError::Invalid),
         };
         if (slot_ft != 0 && slot_ft != expected_ft)
