@@ -11338,6 +11338,16 @@ pub fn transmit_udp_multicast_tos_opts_if(
             s
         }
     });
+    // Validate any explicit interface selection up front.
+    if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
+        if ifidx != crate::route::IFINDEX_LO && ifidx != crate::route::IFINDEX_ETH0 {
+            if !crate::is_virtual_ifindex(ifidx)
+                || resolve_virtual_egress_meta(net_ns_id, ifidx).is_none()
+            {
+                return Err(TxError::Unreachable);
+            }
+        }
+    }
     // Resolve one authoritative outgoing multicast interface purely from
     // interface selection (`IP_PKTINFO.ipi_ifindex` / `IP_MULTICAST_IF`) or
     // default route, independent of `IP_MULTICAST_LOOP` and `ipi_spec_dst`.
@@ -11350,14 +11360,14 @@ pub fn transmit_udp_multicast_tos_opts_if(
     } else {
         crate::route::IFINDEX_LO
     };
-    // Multicast egress is supported only on `lo` and `eth0`. Reject any
-    // unsupported interface (e.g. `veth`/`bridge`/`tuntap`/`vlan` or unknown
-    // ifindex) uniformly before dispatch, independent of `IP_MULTICAST_LOOP`.
-    if !matches!(
-        mcast_out_ifindex,
-        crate::route::IFINDEX_LO | crate::route::IFINDEX_ETH0
-    ) {
-        return Err(TxError::Unreachable);
+    // For positive TTL, validate wire egress independently of `IP_MULTICAST_LOOP`:
+    // - Wire multicast is supported only on `eth0` (virtual interfaces still allow
+    //   TTL == 0 local loopback delivery with their `rx_ifindex` preserved).
+    // - A loopback source (`127.0.0.0/8`) cannot egress onto `eth0`.
+    if ttl > 0 && mcast_out_ifindex != crate::route::IFINDEX_LO {
+        if mcast_out_ifindex != crate::route::IFINDEX_ETH0 || resolved_src.is_loopback() {
+            return Err(TxError::Unreachable);
+        }
     }
 
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {

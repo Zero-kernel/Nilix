@@ -1751,10 +1751,10 @@ struct TcpSocketState {
     owning_listener_id: Option<u64>,
     /// Transferred passive TFO handshake state after early `accept()`.
     detached_tfo_syn: Option<DetachedTfoSyn>,
-    /// Staged RFC 7413 §4.2.2 SYN-ACK response payload plus its live reserved per-ns
-    /// recv quota charge, transferred into `control.ns_charged_recv_bytes` on commit
-    /// or released on replacement/teardown.
-    pending_synack_payload: Option<(AdmittedVec<u8>, usize)>,
+    /// Staged RFC 7413 §4.2.2 SYN-ACK response payload, its live reserved per-ns
+    /// recv quota charge, and its arrival wall-clock timestamp (ns since epoch),
+    /// transferred into `control` on handshake commit or released on teardown.
+    pending_synack_payload: Option<(AdmittedVec<u8>, usize, u64)>,
     /// Pre-segmented MSS-sized replacement segments for an oversized TFO SYN payload
     /// that was not fully acknowledged by SYN-ACK (RFC 7413 §4.2.2).
     pending_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>>,
@@ -4182,14 +4182,17 @@ impl SocketState {
     }
 
     /// Install a TCP control block for this socket.
-    fn attach_tcp(&self, mut control: TcpControlBlock) -> Result<(), SocketError> {
-        if self.timestamp_mode() != 0 {
-            control.enable_rx_ts_tracking();
-        }
-        let state = TcpSocketState::try_new(control)?;
+    fn attach_tcp(&self, control: TcpControlBlock) -> Result<(), SocketError> {
+        let mut state = TcpSocketState::try_new(control)?;
         state.state_waiters.bind_socket_id(self.id);
         state.data_waiters.bind_socket_id(self.id);
-        *self.tcp.lock() = Some(state);
+        let mut guard = self.tcp.lock();
+        // Check timestamp mode under `self.tcp.lock()` so a concurrent
+        // `setsockopt(SO_TIMESTAMP*)` cannot finish between mode load and install.
+        if self.timestamp_mode() != 0 {
+            state.control.enable_rx_ts_tracking();
+        }
+        *guard = Some(state);
         Ok(())
     }
 
@@ -4840,7 +4843,7 @@ impl Drop for SocketState {
                     socket_table().uncharge_ns_recv_residual(self.net_ns_id, rcharged);
                     ts.control.ns_charged_recv_bytes = 0;
                 }
-                if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+                if let Some((_, staged_charged, _)) = ts.pending_synack_payload.take() {
                     socket_table().uncharge_ns_recv_residual(self.net_ns_id, staged_charged);
                 }
             }
@@ -5624,12 +5627,11 @@ impl TcpReplyOperation<'_> {
             }
             let synack_payload = tcp_state.pending_synack_payload.take();
             let mut wake_data = false;
-            if let Some((data, reserved_charge)) = synack_payload {
+            if let Some((data, reserved_charge, arrival_ns)) = synack_payload {
                 if !data.is_empty()
                     && tcp_state
                         .control
-                        .recv_buffer
-                        .try_extend_from_slice(data.as_slice())
+                        .try_enqueue_rx_bytes_at(data.as_slice(), arrival_ns)
                         .is_ok()
                 {
                     // Transfer the already-charged staged quota directly into the TCB mirror
@@ -7191,7 +7193,7 @@ impl SocketTable {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
                 ts.control.ns_charged_recv_bytes = 0;
             }
-            if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+            if let Some((_, staged_charged, _)) = ts.pending_synack_payload.take() {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
             }
             ts.pending_tfo_segments = None;
@@ -7220,7 +7222,7 @@ impl SocketTable {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, rcharged);
                 ts.control.ns_charged_recv_bytes = 0;
             }
-            if let Some((_, staged_charged)) = ts.pending_synack_payload.take() {
+            if let Some((_, staged_charged, _)) = ts.pending_synack_payload.take() {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
             }
             ts.pending_tfo_segments = None;
@@ -15470,7 +15472,7 @@ impl SocketTable {
                 // inside its SYN-ACK. Immediately reserve the namespace recv quota for
                 // the staged bytes so concurrent handshakes cannot double-claim it and
                 // `commit()` transfers the live charge without panicking.
-                let mut staged_synack_payload: Option<(AdmittedVec<u8>, usize)> = None;
+                let mut staged_synack_payload: Option<(AdmittedVec<u8>, usize, u64)> = None;
                 let mut accepted_synack_len = 0usize;
                 if !payload.is_empty() && tcp_state.control.tfo_syn_data_len > 0 {
                     let mut rctx = self.ctx_from_socket(&sock);
@@ -15487,6 +15489,7 @@ impl SocketTable {
                                 .recv_buffer
                                 .ensure_capacity_for(payload.len())
                                 .is_ok()
+                                && tcp_state.control.ensure_rx_ts_mark_capacity(1).is_ok()
                             {
                                 if let Ok(copy) = AdmittedVec::try_copy_from_slice(
                                     HeapClass::SocketPayload,
@@ -15495,7 +15498,8 @@ impl SocketTable {
                                     accepted_synack_len = payload.len();
                                     available =
                                         available.saturating_sub(accepted_synack_len as u32);
-                                    staged_synack_payload = Some((copy, reserved));
+                                    staged_synack_payload =
+                                        Some((copy, reserved, socket_wait_hooks_realtime_ns()));
                                 } else {
                                     self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
                                 }
@@ -15701,7 +15705,7 @@ impl SocketTable {
                 let ack_segment = match ack_segment {
                     Ok(segment) => segment,
                     Err(_) => {
-                        if let Some((_, reserved)) = staged_synack_payload {
+                        if let Some((_, reserved, _)) = staged_synack_payload {
                             self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
                         }
                         return None;
@@ -15721,14 +15725,14 @@ impl SocketTable {
                 let token = match next_nonzero_generation(&NEXT_TCP_EGRESS_TOKEN) {
                     Ok(token) => token,
                     Err(_) => {
-                        if let Some((_, reserved)) = staged_synack_payload {
+                        if let Some((_, reserved, _)) = staged_synack_payload {
                             self.uncharge_ns_recv_residual(sock.net_ns_id, reserved);
                         }
                         return None;
                     }
                 };
 
-                if let Some((_, old_reserved)) = tcp_state.pending_synack_payload.take() {
+                if let Some((_, old_reserved, _)) = tcp_state.pending_synack_payload.take() {
                     self.uncharge_ns_recv_residual(sock.net_ns_id, old_reserved);
                 }
                 tcp_state.pending_synack_payload = staged_synack_payload;
@@ -20679,7 +20683,7 @@ impl SocketTable {
             }
             tcp_state.control.send_buffer.clear();
             tcp_state.control.send_buffer_bytes = 0;
-            if let Some((_, staged_charged)) = tcp_state.pending_synack_payload.take() {
+            if let Some((_, staged_charged, _)) = tcp_state.pending_synack_payload.take() {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, staged_charged);
             }
             tcp_state.pending_tfo_segments = None;
