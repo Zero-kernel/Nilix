@@ -4927,6 +4927,9 @@ pub enum SocketError {
     /// (F3): a blocking socket operation was interrupted by a pending kill
     /// (maps to EINTR).
     Interrupted,
+    /// Lower-layer transmit error preserved through `tx_error_to_syscall` (e.g.
+    /// `TxError::FirewallDenied` -> `EPERM`).
+    Tx(crate::TxError),
 }
 
 /// Receive failure split between socket/source handling and the
@@ -23230,15 +23233,9 @@ impl SocketTable {
                 tc,
                 seg.as_slice(),
             );
-            let accepted = match delivered {
-                Ok(acc) => {
-                    if peer_opt.is_some() {
-                        acc.min(n)
-                    } else {
-                        n
-                    }
-                }
-                Err(_) => 0,
+            let (accepted, tx_err) = match delivered {
+                Ok(acc) => (if peer_opt.is_some() { acc.min(n) } else { n }, None),
+                Err(err) => (0, Some(err)),
             };
             if accepted < n {
                 let peer_window_full =
@@ -23258,6 +23255,9 @@ impl SocketTable {
                 };
                 total_sent += accepted;
                 if total_sent == 0 {
+                    if let Some(err) = tx_err {
+                        return Err(SocketError::Tx(err));
+                    }
                     if sock_closed {
                         return Err(SocketError::Closed);
                     }
