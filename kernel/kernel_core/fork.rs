@@ -2281,7 +2281,7 @@ fn fork_prepare_child_state(
         }
 
         // clone file-backed VMA metadata fallibly into the fork child.
-        let child_peer_mm_id = crate::process::next_mm_peer_id();
+        let child_peer_mm_id = child_mm_guard.peer_mm_id();
         let mut child_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
         if parent_mm.file_regions.len() > max_maps {
             return Err(ForkError::MemoryAllocationFailed);
@@ -2392,7 +2392,6 @@ fn fork_prepare_child_state(
             mmap_regions: child_mmap_regions,
             shared_regions: child_shared_regions,
             file_regions: child_file_regions,
-            peer_mm_id: child_peer_mm_id,
             sealed_ranges: child_sealed_ranges,
             huge_ranges: child_huge_ranges,
             thp_huge_pages_count: parent_mm.thp_huge_pages_count,

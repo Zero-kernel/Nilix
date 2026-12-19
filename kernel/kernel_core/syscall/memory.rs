@@ -6284,7 +6284,7 @@ pub(super) fn sys_mmap(
         }
 
         let cgroup_id = proc.cgroup_id;
-        let mm_peer_id = mm.peer_mm_id;
+        let mm_peer_id = mm.peer_mm_id();
         drop(mm);
         (
             base,
@@ -6424,7 +6424,8 @@ pub(super) fn sys_mmap(
                     Ok((frames, sfp)) => {
                         if sfp.is_writable() {
                             if let Some(ref peer) = fr.peer_state {
-                                match peer.register_writable(mm_peer_id, &sfp) {
+                                let (fp_start, fp_end) = fr.file_page_range();
+                                match peer.register_writable(mm_peer_id, &sfp, fp_start, fp_end) {
                                     Ok(lease) => Ok((frames, Some(sfp), Some(lease))),
                                     Err(err) => {
                                         let unmap_pt =
@@ -8157,6 +8158,29 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // any PTE or VMA permission update and cannot re-enter mid-mprotect.
     let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
 
+    // Roll back any read-only -> writable `SharedFilePages` upgrades made in
+    // Phase 0 if a subsequent split, Path A step, Path C lease reservation, or
+    // PTE update fails before Path C commits (preventing leaked `F_SEAL_WRITE`
+    // EBUSY pins). Declared outside all locks so `Arc<SharedFilePages>` drops
+    // never execute under `Process` or `MmState` locks.
+    struct WritableUpgradeGuard {
+        upgraded: vec::Vec<Arc<crate::process::SharedFilePages>>,
+        armed: bool,
+    }
+    impl Drop for WritableUpgradeGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                for sp in self.upgraded.drain(..) {
+                    sp.rollback_writable();
+                }
+            }
+        }
+    }
+    let mut writable_upgrade_guard = WritableUpgradeGuard {
+        upgraded: vec::Vec::new(),
+        armed: true,
+    };
+
     // Phase 0: Under process lock, classify each mmap_regions entry in
     // [addr, end) by its current PROT_NONE status.  This determines whether
     // we need frame allocation (PROT_NONE → real) or frame deallocation
@@ -8231,39 +8255,24 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
 
         if (prot & PROT_WRITE) != 0 {
-            let mut upgraded_bases: vec::Vec<usize> = vec::Vec::new();
             mm.for_each_overlapping_vma(addr, end, |base, entry| {
-                if entry.is_shared() && entry.is_file() {
+                // PROT_NONE VMAs with a retained `SharedFilePages` perform their
+                // own `try_mark_writable` + local rollback in Path A; upgrade
+                // only already-present non-PROT_NONE VMAs here so Path C can
+                // commit or roll them back atomically via `writable_upgrade_guard`.
+                if !entry.is_prot_none() && entry.is_shared() && entry.is_file() {
                     if let Some(fr) = mm.file_regions.get(&base) {
                         if let Some(ref sp) = fr.shared_pages {
                             match sp.try_mark_writable() {
                                 Ok(true) => {
-                                    if upgraded_bases.try_reserve(1).is_err() {
+                                    if writable_upgrade_guard.upgraded.try_reserve(1).is_err() {
                                         sp.rollback_writable();
-                                        for b in upgraded_bases.drain(..) {
-                                            if let Some(ref prev) = mm
-                                                .file_regions
-                                                .get(&b)
-                                                .and_then(|fr| fr.shared_pages.as_ref())
-                                            {
-                                                prev.rollback_writable();
-                                            }
-                                        }
                                         return Err(SyscallError::ENOMEM);
                                     }
-                                    upgraded_bases.push(base);
+                                    writable_upgrade_guard.upgraded.push(Arc::clone(sp));
                                 }
                                 Ok(false) => {}
                                 Err(err) => {
-                                    for b in upgraded_bases.drain(..) {
-                                        if let Some(ref prev) = mm
-                                            .file_regions
-                                            .get(&b)
-                                            .and_then(|fr| fr.shared_pages.as_ref())
-                                        {
-                                            prev.rollback_writable();
-                                        }
-                                    }
                                     return Err(err);
                                 }
                             }
@@ -8561,7 +8570,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 LazyDone,
                 Eager {
                     file: Option<crate::process::FileMmapRegion>,
-                    mm_peer_id: u64,
+                    mm_peer_id: usize,
                     demand_file: bool,
                     charged_data: bool,
                 },
@@ -8666,7 +8675,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                     PathAPlan::Eager {
                         file: Some(fr),
-                        mm_peer_id: mm.peer_mm_id,
+                        mm_peer_id: mm.peer_mm_id(),
                         demand_file: demand_shared_file,
                         charged_data: false,
                     }
@@ -8765,7 +8774,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                     PathAPlan::Eager {
                         file: file_opt,
-                        mm_peer_id: mm.peer_mm_id,
+                        mm_peer_id: mm.peer_mm_id(),
                         demand_file: demand_private_file,
                         charged_data: true,
                     }
@@ -8857,8 +8866,14 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                         Ok(frames) => {
                                             let lease_res = if retained_sfp.is_writable() {
                                                 if let Some(ref peer) = fr.peer_state {
-                                                    peer.register_writable(mm_peer_id, retained_sfp)
-                                                        .map(Some)
+                                                    let (fp_start, fp_end) = fr.file_page_range();
+                                                    peer.register_writable(
+                                                        mm_peer_id,
+                                                        retained_sfp,
+                                                        fp_start,
+                                                        fp_end,
+                                                    )
+                                                    .map(Some)
                                                 } else {
                                                     Ok(None)
                                                 }
@@ -8912,7 +8927,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                         Ok((frames, sfp)) => {
                                             if sfp.is_writable() {
                                                 if let Some(ref peer) = fr.peer_state {
-                                                    match peer.register_writable(mm_peer_id, &sfp) {
+                                                    let (fp_start, fp_end) = fr.file_page_range();
+                                                    match peer.register_writable(
+                                                        mm_peer_id, &sfp, fp_start, fp_end,
+                                                    ) {
                                                         Ok(lease) => {
                                                             Ok((frames, Some(sfp), Some(lease)))
                                                         }
@@ -8953,7 +8971,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 Ok((frames, sfp)) => {
                                     if sfp.is_writable() {
                                         if let Some(ref peer) = fr.peer_state {
-                                            match peer.register_writable(mm_peer_id, &sfp) {
+                                            let (fp_start, fp_end) = fr.file_page_range();
+                                            match peer.register_writable(
+                                                mm_peer_id, &sfp, fp_start, fp_end,
+                                            ) {
                                                 Ok(lease) => Ok((frames, Some(sfp), Some(lease))),
                                                 Err(err) => {
                                                     let unmap_pt = unmap_vma_pt_range(
@@ -9822,7 +9843,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
         }
-        let mm_peer_id = mm.peer_mm_id;
+        let mm_peer_id = mm.peer_mm_id();
         let mut coverage = addr;
         let mut all_unfaulted_real = !is_target_prot_none;
         for (&region_base, entry) in mm.mmap_regions.range(addr..end) {
@@ -9876,7 +9897,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                     path_c_leases
                                         .try_reserve(1)
                                         .map_err(|_| SyscallError::ENOMEM)?;
-                                    let lease = peer.register_writable(mm_peer_id, sp)?;
+                                    let (fp_start, fp_end) = fr.file_page_range();
+                                    let lease =
+                                        peer.register_writable(mm_peer_id, sp, fp_start, fp_end)?;
                                     path_c_leases.push((region_base, lease));
                                 }
                             }
@@ -9911,6 +9934,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     let _ = fr.set_writable_peer_lease(Some(lease));
                 }
             }
+            writable_upgrade_guard.armed = false;
             return Ok(0);
         }
         for (_, entry) in mm.mmap_regions.range_mut(addr..end) {
@@ -10156,6 +10180,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 let _ = fr.set_writable_peer_lease(Some(lease));
             }
         }
+        writable_upgrade_guard.armed = false;
         pte_reservation.armed = false;
     }
 
@@ -10601,7 +10626,7 @@ fn sys_mremap_shared_file(
         let backing = Arc::clone(&fr.backing);
         let file_offset = fr.file_offset;
         let old_sfp = Arc::clone(old_sfp_ref);
-        let mm_peer_id = mm.peer_mm_id;
+        let mm_peer_id = mm.peer_mm_id();
         let old_peer_state = fr.peer_state.as_ref().map(Arc::clone);
 
         if reserved_len > 0 {
@@ -10700,11 +10725,15 @@ fn sys_mremap_shared_file(
     };
     let page_flags = mremap_page_flags(committed_flags);
 
+    let new_fp_start = file_offset / 0x1000;
+    let new_fp_end = new_fp_start.saturating_add((new_len / 0x1000) as u64);
     let register_mremap_lease =
         |sfp: &Arc<crate::process::SharedFilePages>| -> Result<Option<Arc<()>>, SyscallError> {
             if sfp.is_writable() {
                 if let Some(ref peer) = old_peer_state {
-                    return peer.register_writable(mm_peer_id, sfp).map(Some);
+                    return peer
+                        .register_writable(mm_peer_id, sfp, new_fp_start, new_fp_end)
+                        .map(Some);
                 }
             }
             Ok(None)
@@ -12210,6 +12239,77 @@ fn split_mmap_boundaries(
         }
     }
 
+    // Pre-build clipped writable-peer leases for split MAP_SHARED file VMAs
+    // fallibly before mutating maps so each surviving half carries only its own
+    // `[fp_start, fp_end)` interval (never forcing peer writeback on demoted or
+    // unmapped sibling pages).
+    let mm_peer_id = mm.peer_mm_id();
+    let mut prev_file_leases: Option<(Arc<()>, Arc<()>, Option<Arc<()>>)> = None;
+    if let Some((prev_base, prev_lf)) = preceding {
+        if prev_needs_split && prev_lf.is_file() {
+            if let Some(orig) = mm.file_regions.get(&prev_base) {
+                if orig.has_writable_peer_lease() {
+                    if let (Some(ref sfp), Some(ref peer)) =
+                        (orig.shared_pages.as_ref(), orig.peer_state.as_ref())
+                    {
+                        let prev_len = mmap_region_len(prev_lf);
+                        let prev_end = prev_base.saturating_add(prev_len);
+                        let left_len = addr - prev_base;
+                        let tail_end = prev_end.min(end);
+                        let tail_len = tail_end - addr;
+                        let left_fp_start = orig.file_offset / 0x1000;
+                        let left_fp_end = left_fp_start.saturating_add((left_len / 0x1000) as u64);
+                        let mid_fp_end = left_fp_end.saturating_add((tail_len / 0x1000) as u64);
+                        let left_lease =
+                            peer.register_writable(mm_peer_id, sfp, left_fp_start, left_fp_end)?;
+                        let mid_lease =
+                            peer.register_writable(mm_peer_id, sfp, left_fp_end, mid_fp_end)?;
+                        let right_lease = if prev_end > end {
+                            let right_len = prev_end - end;
+                            let right_fp_end =
+                                mid_fp_end.saturating_add((right_len / 0x1000) as u64);
+                            Some(peer.register_writable(
+                                mm_peer_id,
+                                sfp,
+                                mid_fp_end,
+                                right_fp_end,
+                            )?)
+                        } else {
+                            None
+                        };
+                        prev_file_leases = Some((left_lease, mid_lease, right_lease));
+                    }
+                }
+            }
+        }
+    }
+    let mut tail_file_leases: Option<(Arc<()>, Arc<()>)> = None;
+    if let Some((last_base, last_lf)) = trailing {
+        if tail_needs_split && last_lf.is_file() {
+            if let Some(orig) = mm.file_regions.get(&last_base) {
+                if orig.has_writable_peer_lease() {
+                    if let (Some(ref sfp), Some(ref peer)) =
+                        (orig.shared_pages.as_ref(), orig.peer_state.as_ref())
+                    {
+                        let last_len = mmap_region_len(last_lf);
+                        let last_end = last_base.saturating_add(last_len);
+                        let in_range_len = end - last_base;
+                        let right_len = last_end - end;
+                        let left_fp_start = orig.file_offset / 0x1000;
+                        let left_fp_end =
+                            left_fp_start.saturating_add((in_range_len / 0x1000) as u64);
+                        let right_fp_end = left_fp_end.saturating_add((right_len / 0x1000) as u64);
+                        let left_lease =
+                            peer.register_writable(mm_peer_id, sfp, left_fp_start, left_fp_end)?;
+                        let right_lease =
+                            peer.register_writable(mm_peer_id, sfp, left_fp_end, right_fp_end)?;
+                        tail_file_leases = Some((left_lease, right_lease));
+                    }
+                }
+            }
+        }
+    }
+
     if mm.mmap_regions.len().saturating_add(2) >= runtime_max_map_count() {
         return Err(SyscallError::ENOMEM);
     }
@@ -12262,12 +12362,19 @@ fn split_mmap_boundaries(
             }
             if prev_lf.is_file() {
                 if let Some(orig) = mm.file_regions.get(&prev_base).cloned() {
+                    let mut split_leases = prev_file_leases.take();
                     let mut left_fr = orig.clone();
                     left_fr.len = left_len;
+                    if let Some((left_lease, _, _)) = split_leases.as_mut() {
+                        let _ = left_fr.set_writable_peer_lease(Some(Arc::clone(left_lease)));
+                    }
                     let _ = mm.file_regions.try_insert(prev_base, left_fr);
                     let mut mid_fr = orig.clone();
                     mid_fr.file_offset = orig.file_offset.saturating_add(left_len as u64);
                     mid_fr.len = tail_len;
+                    if let Some((_, mid_lease, _)) = split_leases.as_mut() {
+                        let _ = mid_fr.set_writable_peer_lease(Some(Arc::clone(mid_lease)));
+                    }
                     let _ = mm.file_regions.try_insert(addr, mid_fr);
                     if prev_end > end {
                         let right_len = prev_end - end;
@@ -12276,8 +12383,12 @@ fn split_mmap_boundaries(
                             .file_offset
                             .saturating_add((end - prev_base) as u64);
                         right_fr.len = right_len;
+                        if let Some((_, _, right_lease)) = split_leases.take() {
+                            let _ = right_fr.set_writable_peer_lease(right_lease);
+                        }
                         let _ = mm.file_regions.try_insert(end, right_fr);
                     }
+                    drop(split_leases);
                 }
             }
             if let Some((left_sr, mid_sr, right_sr)) = prev_shared_slices.take() {
@@ -12313,12 +12424,17 @@ fn split_mmap_boundaries(
                 .map_err(|_| SyscallError::ENOMEM)?;
             if last_lf.is_file() {
                 if let Some(orig) = mm.file_regions.get(&last_base).cloned() {
+                    let split_leases = tail_file_leases.take();
                     let mut left_fr = orig.clone();
                     left_fr.len = in_range_len;
-                    let _ = mm.file_regions.try_insert(last_base, left_fr);
                     let mut right_fr = orig;
                     right_fr.file_offset = right_fr.file_offset.saturating_add(in_range_len as u64);
                     right_fr.len = right_len;
+                    if let Some((left_lease, right_lease)) = split_leases {
+                        let _ = left_fr.set_writable_peer_lease(Some(left_lease));
+                        let _ = right_fr.set_writable_peer_lease(Some(right_lease));
+                    }
+                    let _ = mm.file_regions.try_insert(last_base, left_fr);
                     let _ = mm.file_regions.try_insert(end, right_fr);
                 }
             }
@@ -16131,7 +16247,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
 
     let (mm_root_phys, caller_mm_id, slices, sync_only_backings): (
         u64,
-        u64,
+        usize,
         vec::Vec<SyncSlice>,
         vec::Vec<DemotedSyncTarget>,
     ) = {
@@ -16145,7 +16261,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
         }
-        let caller_mm_id = mm.peer_mm_id;
+        let caller_mm_id = mm.peer_mm_id();
 
         let mut cursor = addr;
         let mut out: vec::Vec<SyncSlice> = vec::Vec::new();
@@ -16258,13 +16374,15 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
     };
 
     // Perform all file writeback and fsync strictly outside `Process`/`MmState`/`PT_LOCK` (IF=1).
-    // Harvest our own hardware PTE `DIRTY` bits first (clearing them so later clean
-    // unmaps skip redundant writeback). Then query live writable peer mappings from
-    // `SharedFilePeerState`: when no live peer overlaps `[fp_start, fp_end)`, clean
-    // local pages are skipped (`force_all = false`, avoiding spurious RamFS
-    // mtime/ctime updates); when live peer(s) overlap (whether sharing this `Arc`
-    // or holding distinct `SharedFilePages` from file growth, independent
-    // `PROT_NONE` promotions, or `mremap`), stage every overlapping peer mapping.
+    // 1. Harvest our own hardware PTE `DIRTY` bits first (clearing them so later clean
+    //    unmaps skip redundant writeback) and stage our own dirty pages (`force_all = false`).
+    // 2. For every currently live writable peer VMA interval (`mm_id != caller_mm_id`),
+    //    force-stage ONLY the clipped intersection `[p_start, p_end)` with that surviving
+    //    peer VMA (never touching untouched pages outside live peer intervals).
+    // 3. For every still-alive `SharedFilePages` in this peer group (`dirty_only`), run
+    //    dirty-only staging (`force_all = false`) so harvested dirty pages from a writer
+    //    that already unmapped remain reachable while another VMA keeps the `Arc` alive,
+    //    without touching clean RamFS/Ext3 pages.
     for slice in &slices {
         slice.shared_pages.harvest_dirty_ptes_for_root(
             mm_root_phys,
@@ -16274,45 +16392,50 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
             slice.va_end,
             true,
         );
-        let peer_sfps = if let Some(ref peer) = slice.peer_state {
-            peer.collect_overlapping_live_peers(
+        slice
+            .shared_pages
+            .sync_range(slice.file_page_start, slice.file_page_end, false, false)?;
+        if let Some(ref peer) = slice.peer_state {
+            let (forced_peers, dirty_only) = peer.collect_sync_targets(
                 caller_mm_id,
                 slice.file_page_start,
                 slice.file_page_end,
-            )?
-        } else {
-            vec::Vec::new()
-        };
-        let peer_shares_local = peer_sfps
-            .iter()
-            .any(|p| Arc::ptr_eq(p, &slice.shared_pages));
-        slice.shared_pages.sync_range(
-            slice.file_page_start,
-            slice.file_page_end,
-            false,
-            peer_shares_local,
-        )?;
-        for peer_sfp in &peer_sfps {
-            if !Arc::ptr_eq(peer_sfp, &slice.shared_pages) {
-                peer_sfp.sync_range(slice.file_page_start, slice.file_page_end, false, true)?;
+            )?;
+            for (peer_sfp, p_start, p_end) in &forced_peers {
+                peer_sfp.sync_range(*p_start, *p_end, false, true)?;
             }
+            for known_sfp in &dirty_only {
+                if !Arc::ptr_eq(known_sfp, &slice.shared_pages) {
+                    known_sfp.sync_range(
+                        slice.file_page_start,
+                        slice.file_page_end,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+            drop(forced_peers);
+            drop(dirty_only);
         }
-        drop(peer_sfps);
         if sync_to_disk {
             slice.shared_pages.backing.sync_file()?;
         }
     }
     for target in &sync_only_backings {
         if let Some(ref peer) = target.peer_state {
-            let peer_sfps = peer.collect_overlapping_live_peers(
+            let (forced_peers, dirty_only) = peer.collect_sync_targets(
                 caller_mm_id,
                 target.file_page_start,
                 target.file_page_end,
             )?;
-            for peer_sfp in &peer_sfps {
-                peer_sfp.sync_range(target.file_page_start, target.file_page_end, false, true)?;
+            for (peer_sfp, p_start, p_end) in &forced_peers {
+                peer_sfp.sync_range(*p_start, *p_end, false, true)?;
             }
-            drop(peer_sfps);
+            for known_sfp in &dirty_only {
+                known_sfp.sync_range(target.file_page_start, target.file_page_end, false, false)?;
+            }
+            drop(forced_peers);
+            drop(dirty_only);
         }
         target.backing.sync_file()?;
     }

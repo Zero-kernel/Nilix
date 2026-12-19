@@ -1845,98 +1845,168 @@ pub fn has_active_demand_file() -> bool {
     ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
-static NEXT_MM_PEER_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
-/// Allocate a globally unique address-space identity for `SharedFilePeerState`
-/// peer disambiguation across `fork()` and PCB reuse.
-#[inline]
-pub(crate) fn next_mm_peer_id() -> u64 {
-    // lint-fetch-add: allow (monotonic 64-bit address-space identity counter)
-    NEXT_MM_PEER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-}
-
 struct LiveWritablePeer {
-    mm_id: u64,
+    mm_id: usize,
     sfp: alloc::sync::Weak<SharedFilePages>,
     lease: alloc::sync::Weak<()>,
+    fp_start: u64,
+    fp_end: u64,
+}
+
+struct SharedFilePeerInner {
+    live_writable: Vec<LiveWritablePeer>,
+    /// All writable `SharedFilePages` ever registered in this peer group whose
+    /// `Arc` is still alive. Used strictly for dirty-only staging (`force_all =
+    /// false`) during `msync` so harvested dirty pages on a `SharedFilePages`
+    /// kept alive by another VMA remain reachable after a writer unmaps or
+    /// demotes, without rewriting clean pages.
+    known_sfps: Vec<alloc::sync::Weak<SharedFilePages>>,
 }
 
 /// Cross-`fork()` live writable-peer tracker shared by `MAP_SHARED`
 /// [`FileMmapRegion`]s.
 ///
 /// Cloned across `fork()`, VMA splits, and `mremap()` so `msync(MS_SYNC)` can
-/// discover every currently live peer address space holding writable
-/// [`SharedFilePages`] overlapping the synced file range — including separate
-/// promotions from `MAP_SHARED | PROT_NONE`, file-growth replacements, and
-/// `mremap()` replacements — while automatically retiring entries as soon as
-/// the peer unmaps, demotes cleanly, or exits (via RAII `lease` drop).
+/// discover:
+/// 1. Every currently live writable peer VMA interval (`mm_id != caller_mm_id`)
+///    intersecting the synced file-page range, clipped to that surviving VMA's
+///    exact `[fp_start, fp_end)` interval for forced writeback.
+/// 2. Every still-alive writable `SharedFilePages` in this peer group for
+///    dirty-only staging (`force_all = false`), keeping harvested dirty pages
+///    reachable even after a writer unmaps while another VMA pins the `Arc`.
 pub struct SharedFilePeerState {
-    live_writable: spin::Mutex<Vec<LiveWritablePeer>>,
+    inner: spin::Mutex<SharedFilePeerInner>,
 }
 
 impl SharedFilePeerState {
     pub fn try_new() -> Result<Arc<Self>, SyscallError> {
         Arc::try_new(Self {
-            live_writable: spin::Mutex::new(Vec::new()),
+            inner: spin::Mutex::new(SharedFilePeerInner {
+                live_writable: Vec::new(),
+                known_sfps: Vec::new(),
+            }),
         })
         .map_err(|_| SyscallError::ENOMEM)
     }
 
-    /// Register `sfp` as an active writable mapping owned by `mm_id`, returning
-    /// an RAII lease token. Dropping the last clone of the returned `Arc<()>`
-    /// automatically retires this registration without requiring manual cleanup.
+    /// Register `sfp` as an active writable VMA interval `[fp_start, fp_end)`
+    /// owned by `mm_id`, returning an RAII lease token. Dropping the returned
+    /// `Arc<()>` automatically retires the live-interval registration.
+    ///
+    /// Dead-entry compaction runs only when backing capacity is full so
+    /// repeated registrations (e.g. `fork()` of many split VMAs) stay
+    /// amortized O(1) per entry.
     pub fn register_writable(
         &self,
-        mm_id: u64,
+        mm_id: usize,
         sfp: &Arc<SharedFilePages>,
+        fp_start: u64,
+        fp_end: u64,
     ) -> Result<Arc<()>, SyscallError> {
         let lease = Arc::try_new(()).map_err(|_| SyscallError::ENOMEM)?;
+        let sfp_weak = Arc::downgrade(sfp);
         let entry = LiveWritablePeer {
             mm_id,
-            sfp: Arc::downgrade(sfp),
+            sfp: sfp_weak.clone(),
             lease: Arc::downgrade(&lease),
+            fp_start,
+            fp_end,
         };
-        let mut guard = self.live_writable.lock();
-        guard.retain(|e| e.lease.strong_count() > 0 && e.sfp.strong_count() > 0);
-        if guard.try_reserve(1).is_err() {
-            drop(guard);
+        let mut inner = self.inner.lock();
+        if inner.live_writable.len() == inner.live_writable.capacity() {
+            inner
+                .live_writable
+                .retain(|e| e.lease.strong_count() > 0 && e.sfp.strong_count() > 0);
+        }
+        if inner.live_writable.try_reserve(1).is_err() {
+            drop(inner);
             return Err(SyscallError::ENOMEM);
         }
-        guard.push(entry);
+        let already_known = inner
+            .known_sfps
+            .last()
+            .is_some_and(|w| alloc::sync::Weak::ptr_eq(w, &sfp_weak))
+            || (inner.known_sfps.len() <= 8
+                && inner
+                    .known_sfps
+                    .iter()
+                    .any(|w| alloc::sync::Weak::ptr_eq(w, &sfp_weak)));
+        if !already_known {
+            if inner.known_sfps.len() == inner.known_sfps.capacity() {
+                inner.known_sfps.retain(|w| w.strong_count() > 0);
+            }
+            if inner.known_sfps.try_reserve(1).is_err() {
+                drop(inner);
+                return Err(SyscallError::ENOMEM);
+            }
+            inner.known_sfps.push(sfp_weak);
+        }
+        inner.live_writable.push(entry);
         Ok(lease)
     }
 
-    /// Collect every distinct live writable `SharedFilePages` registered by a
-    /// peer address space (`mm_id != caller_mm_id`) whose file-page span
-    /// intersects `[fp_start, fp_end)`.
+    /// Collect `msync` writeback targets overlapping `[fp_start, fp_end)`:
+    ///
+    /// - `forced_peers`: `(sfp, clipped_start, clipped_end)` for every live
+    ///   writable peer VMA interval (`mm_id != caller_mm_id`) intersecting
+    ///   `[fp_start, fp_end)`, clipped to that surviving VMA interval.
+    /// - `dirty_only`: every distinct still-alive writable `SharedFilePages` in
+    ///   this peer group intersecting `[fp_start, fp_end)` for dirty-only
+    ///   staging (`force_all = false`).
     ///
     /// Never drops an upgraded `Arc<SharedFilePages>` while holding the
     /// internal spinlock so `SharedFilePages::Drop` cannot run under spinlock.
-    pub fn collect_overlapping_live_peers(
+    #[allow(clippy::type_complexity)]
+    pub fn collect_sync_targets(
         &self,
-        caller_mm_id: u64,
+        caller_mm_id: usize,
         fp_start: u64,
         fp_end: u64,
-    ) -> Result<Vec<Arc<SharedFilePages>>, SyscallError> {
+    ) -> Result<
+        (
+            Vec<(Arc<SharedFilePages>, u64, u64)>,
+            Vec<Arc<SharedFilePages>>,
+        ),
+        SyscallError,
+    > {
         if fp_start >= fp_end {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
-        let mut candidates: Vec<Arc<SharedFilePages>> = Vec::new();
+        let mut forced_candidates: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
+        let mut dirty_candidates: Vec<Arc<SharedFilePages>> = Vec::new();
         let reserve_err = {
-            let mut guard = self.live_writable.lock();
-            guard.retain(|e| e.lease.strong_count() > 0 && e.sfp.strong_count() > 0);
-            let peer_count = guard.iter().filter(|e| e.mm_id != caller_mm_id).count();
-            if peer_count == 0 {
-                false
-            } else if candidates.try_reserve(peer_count).is_err() {
+            let mut inner = self.inner.lock();
+            inner
+                .live_writable
+                .retain(|e| e.lease.strong_count() > 0 && e.sfp.strong_count() > 0);
+            inner.known_sfps.retain(|w| w.strong_count() > 0);
+            let peer_count = inner
+                .live_writable
+                .iter()
+                .filter(|e| e.mm_id != caller_mm_id && e.fp_start < fp_end && e.fp_end > fp_start)
+                .count();
+            let known_count = inner.known_sfps.len();
+            if (peer_count > 0 && forced_candidates.try_reserve(peer_count).is_err())
+                || (known_count > 0 && dirty_candidates.try_reserve(known_count).is_err())
+            {
                 true
             } else {
-                for entry in guard.iter() {
-                    if entry.mm_id == caller_mm_id {
+                for entry in inner.live_writable.iter() {
+                    if entry.mm_id == caller_mm_id
+                        || entry.fp_start >= fp_end
+                        || entry.fp_end <= fp_start
+                    {
                         continue;
                     }
                     if let Some(sfp) = entry.sfp.upgrade() {
-                        candidates.push(sfp);
+                        let c_start = entry.fp_start.max(fp_start);
+                        let c_end = entry.fp_end.min(fp_end);
+                        forced_candidates.push((sfp, c_start, c_end));
+                    }
+                }
+                for weak in inner.known_sfps.iter() {
+                    if let Some(sfp) = weak.upgrade() {
+                        dirty_candidates.push(sfp);
                     }
                 }
                 false
@@ -1945,12 +2015,38 @@ impl SharedFilePeerState {
         if reserve_err {
             return Err(SyscallError::ENOMEM);
         }
-        let mut out: Vec<Arc<SharedFilePages>> = Vec::new();
-        if out.try_reserve(candidates.len()).is_err() {
-            drop(candidates);
+        let mut forced_out: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
+        if forced_out.try_reserve(forced_candidates.len()).is_err() {
+            drop(forced_candidates);
+            drop(dirty_candidates);
             return Err(SyscallError::ENOMEM);
         }
-        for sfp in candidates {
+        for (sfp, c_start, c_end) in forced_candidates {
+            if !sfp.is_writable() || c_start >= c_end {
+                continue;
+            }
+            let sfp_start = sfp.base_file_page;
+            let sfp_end = sfp_start.saturating_add(sfp.pages.len() as u64);
+            let clipped_start = c_start.max(sfp_start);
+            let clipped_end = c_end.min(sfp_end);
+            if clipped_start >= clipped_end {
+                continue;
+            }
+            if forced_out.iter().any(|(existing, es, ee)| {
+                Arc::ptr_eq(existing, &sfp) && *es == clipped_start && *ee == clipped_end
+            }) {
+                continue;
+            }
+            forced_out.push((sfp, clipped_start, clipped_end));
+        }
+
+        let mut dirty_out: Vec<Arc<SharedFilePages>> = Vec::new();
+        if dirty_out.try_reserve(dirty_candidates.len()).is_err() {
+            drop(dirty_candidates);
+            drop(forced_out);
+            return Err(SyscallError::ENOMEM);
+        }
+        for sfp in dirty_candidates {
             if !sfp.is_writable() {
                 continue;
             }
@@ -1959,15 +2055,15 @@ impl SharedFilePeerState {
             if sfp_start >= fp_end || sfp_end <= fp_start {
                 continue;
             }
-            if out
+            if dirty_out
                 .iter()
                 .any(|existing: &Arc<SharedFilePages>| Arc::ptr_eq(existing, &sfp))
             {
                 continue;
             }
-            out.push(sfp);
+            dirty_out.push(sfp);
         }
-        Ok(out)
+        Ok((forced_out, dirty_out))
     }
 }
 
@@ -2047,15 +2143,25 @@ impl FileMmapRegion {
         }
     }
 
-    /// Register `sfp` as writable in `self.peer_state` under `mm_id` and store
-    /// the resulting RAII lease on this region.
+    /// Return this VMA's file-page interval `[fp_start, fp_end)`.
+    #[inline]
+    pub fn file_page_range(&self) -> (u64, u64) {
+        let start = self.file_offset / 0x1000;
+        let end = start.saturating_add((self.len / 0x1000) as u64);
+        (start, end)
+    }
+
+    /// Register `sfp` as writable in `self.peer_state` under `mm_id` for this
+    /// VMA's exact `[fp_start, fp_end)` interval and store the resulting RAII
+    /// lease on this region.
     pub fn register_writable_peer(
         &mut self,
-        mm_id: u64,
+        mm_id: usize,
         sfp: &Arc<SharedFilePages>,
     ) -> Result<(), SyscallError> {
         if let Some(ref peer) = self.peer_state {
-            let lease = peer.register_writable(mm_id, sfp)?;
+            let (fp_start, fp_end) = self.file_page_range();
+            let lease = peer.register_writable(mm_id, sfp, fp_start, fp_end)?;
             self.peer_writable_lease = Some(lease);
         }
         Ok(())
@@ -3430,9 +3536,6 @@ pub struct MmState {
     /// file-backed mapping metadata keyed by VMA base address.
     /// Cloned on `fork()` and split in lockstep with `mmap_regions`.
     pub file_regions: mm::AdmittedMap<usize, FileMmapRegion>,
-    /// Globally unique address-space identity used by `SharedFilePeerState` to
-    /// distinguish forked peers from intra-AS VMA splits and `CLONE_VM` threads.
-    pub peer_mm_id: u64,
 
     /// `mseal(462)` sealed virtual-address intervals `[start, end)` keyed by
     /// `start`. Inherited across `fork()` and cleared on `execve()`.
@@ -5063,7 +5166,6 @@ impl MmState {
             mmap_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             shared_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             file_regions: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
-            peer_mm_id: next_mm_peer_id(),
             sealed_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             huge_ranges: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             thp_huge_pages_count: 0,
@@ -5124,6 +5226,18 @@ impl MmState {
             lazy_pt_bound_slots: 0,
             mdwe_flags: 0,
         }
+    }
+
+    /// Return this address space's live identity (its pinned `MmState` address
+    /// inside `Arc<MmLock>`) without growing `MmState`'s slab footprint.
+    ///
+    /// Distinct live `Arc<MmLock>` instances always occupy distinct addresses;
+    /// `CLONE_VM` threads share the same `Arc<MmLock>` (same ID), and every
+    /// `SharedFilePeerState` lease drops before an `MmState` can be freed or
+    /// recycled.
+    #[inline]
+    pub fn peer_mm_id(&self) -> usize {
+        self as *const Self as usize
     }
 
     /// Update and return this address space's resident high-water mark (KiB).
@@ -32583,22 +32697,26 @@ mod process_hotpath_tests {
             mm.file_regions.remove(&0x5000_0000);
             assert!(!mm.has_demand_file_regions());
 
-            // SharedFilePeerState live-lease semantics:
+            // SharedFilePeerState live-lease + dirty-only semantics:
             // 1. Multiple independent promotions in a child stay simultaneously
             //    visible for overlapping file-page queries.
-            // 2. Intra-AS VMA split shares the lease; dropping one half retains
-            //    it, dropping the last half retires it immediately.
-            // 3. mremap/growth replacement retires the old SFP once old_fr drops
-            //    and exposes the new SFP.
-            // 4. Unmapping/dropping all child regions leaves parent seeing zero
-            //    live peers (so clean RamFS msync skips writeback).
+            // 2. Split VMAs carry clipped per-subinterval leases so demoting
+            //    page 0 leaves only page 1 in `forced_peers`, never forcing
+            //    untouched page 0 through writeback.
+            // 3. Even after a writer unmaps, any `SharedFilePages` kept alive
+            //    by another VMA stays in `dirty_only` so harvested dirty pages
+            //    remain reachable by `msync(MS_SYNC)` without touching clean pages.
+            // 4. mremap/growth replacement retires the old interval once old_fr
+            //    drops and exposes the new SFP.
             let peer_state = SharedFilePeerState::try_new().expect("peer state");
             let parent_mm = MmState::new(0);
             let child_mm = MmState::new(0);
-            assert_ne!(parent_mm.peer_mm_id, child_mm.peer_mm_id);
+            let parent_id = parent_mm.peer_mm_id();
+            let child_id = child_mm.peer_mm_id();
+            assert_ne!(parent_id, child_id);
 
             let sfp_parent = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).expect("parent sfp"),
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("parent sfp"),
             );
             let mut parent_fr = FileMmapRegion::new(
                 Arc::clone(&backing),
@@ -32611,20 +32729,25 @@ mod process_hotpath_tests {
             );
             parent_fr.peer_state = Some(Arc::clone(&peer_state));
             parent_fr
-                .register_writable_peer(parent_mm.peer_mm_id, &sfp_parent)
+                .register_writable_peer(parent_id, &sfp_parent)
                 .expect("register parent");
+            let (forced0, dirty0) = peer_state
+                .collect_sync_targets(parent_id, 0, 2)
+                .expect("collect");
             assert!(
-                peer_state
-                    .collect_overlapping_live_peers(parent_mm.peer_mm_id, 0, 2)
-                    .expect("collect")
-                    .is_empty(),
-                "parent must not treat its own mapping as a live peer"
+                forced0.is_empty(),
+                "parent must not treat its own mapping as a forced peer"
             );
+            assert_eq!(dirty0.len(), 1);
+            assert!(Arc::ptr_eq(&dirty0[0], &sfp_parent));
 
             // Simulate fork() + child independently promoting page 0 and page 1.
             let mut child_fr0 = parent_fr.clone_for_fork();
+            child_fr0.len = 4096;
             assert!(!child_fr0.has_writable_peer_lease());
             let mut child_fr1 = parent_fr.clone_for_fork();
+            child_fr1.file_offset = 4096;
+            child_fr1.len = 4096;
             let sfp_child0 = Arc::new(
                 SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).expect("child sfp0"),
             );
@@ -32633,86 +32756,87 @@ mod process_hotpath_tests {
             );
             child_fr0.shared_pages = Some(Arc::clone(&sfp_child0));
             child_fr0
-                .register_writable_peer(child_mm.peer_mm_id, &sfp_child0)
+                .register_writable_peer(child_id, &sfp_child0)
                 .expect("register child0");
             child_fr1.shared_pages = Some(Arc::clone(&sfp_child1));
             child_fr1
-                .register_writable_peer(child_mm.peer_mm_id, &sfp_child1)
+                .register_writable_peer(child_id, &sfp_child1)
                 .expect("register child1");
 
-            let p0 = peer_state
-                .collect_overlapping_live_peers(parent_mm.peer_mm_id, 0, 1)
+            let (p0, _) = peer_state
+                .collect_sync_targets(parent_id, 0, 1)
                 .expect("collect page 0");
             assert_eq!(p0.len(), 1);
-            assert!(Arc::ptr_eq(&p0[0], &sfp_child0));
+            assert!(Arc::ptr_eq(&p0[0].0, &sfp_child0));
+            assert_eq!((p0[0].1, p0[0].2), (0, 1));
 
-            let p1 = peer_state
-                .collect_overlapping_live_peers(parent_mm.peer_mm_id, 1, 2)
+            let (p1, _) = peer_state
+                .collect_sync_targets(parent_id, 1, 2)
                 .expect("collect page 1");
             assert_eq!(p1.len(), 1);
-            assert!(Arc::ptr_eq(&p1[0], &sfp_child1));
+            assert!(Arc::ptr_eq(&p1[0].0, &sfp_child1));
+            assert_eq!((p1[0].1, p1[0].2), (1, 2));
 
-            let p01 = peer_state
-                .collect_overlapping_live_peers(parent_mm.peer_mm_id, 0, 2)
+            let (p01, _) = peer_state
+                .collect_sync_targets(parent_id, 0, 2)
                 .expect("collect pages 0..2");
             assert_eq!(p01.len(), 2);
 
-            // Intra-AS split of child_fr0 keeps sfp_child0 live until both halves drop.
-            let child_fr0_split = child_fr0.clone();
+            // Simulate split of a 2-page child mapping sharing one 2-page SFP:
+            // retiring page 0 leaves ONLY [1, 2) in forced_peers, so parent
+            // querying [0, 1) gets ZERO forced peers (clean RamFS no-op), while
+            // querying [0, 2) clips forced writeback strictly to [1, 2).
+            let sfp_child_both = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("child both"),
+            );
+            let lease_both_p0 = peer_state
+                .register_writable(child_id, &sfp_child_both, 0, 1)
+                .expect("lease both p0");
+            let lease_both_p1 = peer_state
+                .register_writable(child_id, &sfp_child_both, 1, 2)
+                .expect("lease both p1");
             drop(child_fr0);
-            assert_eq!(
-                peer_state
-                    .collect_overlapping_live_peers(parent_mm.peer_mm_id, 0, 1)
-                    .expect("collect after first split drop")
-                    .len(),
-                1
-            );
-            drop(child_fr0_split);
-            assert!(
-                peer_state
-                    .collect_overlapping_live_peers(parent_mm.peer_mm_id, 0, 1)
-                    .expect("collect after second split drop")
-                    .is_empty(),
-                "retiring all halves of child page 0 must immediately remove it"
-            );
-
-            // mremap/growth replacement on child_fr1 swaps in a 2-page SFP.
-            let sfp_child_grown = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("child grown"),
-            );
-            let mut child_fr_grown = FileMmapRegion::new(
-                Arc::clone(&backing),
-                0,
-                8192,
-                true,
-                8192,
-                Some(Arc::clone(&sfp_child_grown)),
-                false,
-            );
-            child_fr_grown.peer_state = child_fr1.peer_state.clone();
-            child_fr_grown
-                .register_writable_peer(child_mm.peer_mm_id, &sfp_child_grown)
-                .expect("register grown");
             drop(child_fr1);
-            let grown = peer_state
-                .collect_overlapping_live_peers(parent_mm.peer_mm_id, 0, 2)
-                .expect("collect grown");
-            assert_eq!(grown.len(), 1);
-            assert!(Arc::ptr_eq(&grown[0], &sfp_child_grown));
-
-            // Dropping the child's remaining mapping leaves parent with zero live peers.
-            drop(child_fr_grown);
+            drop(lease_both_p0);
+            let (after_demote_p0, dirty_p0) = peer_state
+                .collect_sync_targets(parent_id, 0, 1)
+                .expect("collect after demote p0");
             assert!(
-                peer_state
-                    .collect_overlapping_live_peers(parent_mm.peer_mm_id, 0, 2)
-                    .expect("collect after child exit")
-                    .is_empty(),
-                "after child unmaps, parent must see zero live peers"
+                after_demote_p0.is_empty(),
+                "demoting child page 0 must stop forcing writeback on page 0"
             );
+            assert!(
+                dirty_p0.iter().any(|s| Arc::ptr_eq(s, &sfp_child_both)),
+                "still-alive SharedFilePages must remain reachable for dirty-only staging"
+            );
+            let (after_demote_02, _) = peer_state
+                .collect_sync_targets(parent_id, 0, 2)
+                .expect("collect [0,2) after demote p0");
+            assert_eq!(after_demote_02.len(), 1);
+            assert!(Arc::ptr_eq(&after_demote_02[0].0, &sfp_child_both));
+            assert_eq!((after_demote_02[0].1, after_demote_02[0].2), (1, 2));
+            drop(lease_both_p1);
+
+            // After child retires all leases while parent still pins `sfp_parent`:
+            // forced_peers is empty (no clean writeback), yet `sfp_parent` stays
+            // in `dirty_only` so harvested dirty pages remain reachable.
+            let (after_child_exit, dirty_after_exit) = peer_state
+                .collect_sync_targets(parent_id, 0, 1)
+                .expect("collect after child exit");
+            assert!(after_child_exit.is_empty());
+            assert!(dirty_after_exit.iter().any(|s| Arc::ptr_eq(s, &sfp_parent)));
+
+            drop(forced0);
+            drop(dirty0);
             drop(p0);
             drop(p1);
             drop(p01);
-            drop(grown);
+            drop(after_demote_p0);
+            drop(dirty_p0);
+            drop(after_demote_02);
+            drop(after_child_exit);
+            drop(dirty_after_exit);
+            drop(sfp_child_both);
             drop(parent_fr);
         }
         assert_eq!(
