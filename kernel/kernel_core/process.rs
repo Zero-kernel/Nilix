@@ -1455,10 +1455,19 @@ pub trait MmapFileBacking: Send + Sync {
 ///    since `PageCacheEntry::Drop` owns the physical frame).
 /// 3. Drops the `Arc<PageCacheEntry>` references so `PAGE_CACHE` can reclaim
 ///    clean entries once no other mapping pins them.
+struct WritableUpgradeState {
+    /// True once at least one mapping has permanently committed writable access
+    /// on this `SharedFilePages` (never cleared).
+    committed: bool,
+    /// Number of in-flight `mprotect` calls holding a provisional writable
+    /// claim that has not yet committed or rolled back.
+    pending_claims: u32,
+}
+
 pub struct SharedFilePages {
     pub backing: Arc<dyn MmapFileBacking>,
     pub writable: AtomicBool,
-    writable_upgrade_lock: spin::Mutex<()>,
+    writable_upgrade_state: spin::Mutex<WritableUpgradeState>,
     pub base_file_page: u64,
     pub pages: Vec<Option<Arc<mm::PageCacheEntry>>>,
 }
@@ -1479,7 +1488,10 @@ impl SharedFilePages {
         Ok(Self {
             backing,
             writable: AtomicBool::new(writable),
-            writable_upgrade_lock: spin::Mutex::new(()),
+            writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
+                committed: writable,
+                pending_claims: 0,
+            }),
             base_file_page,
             pages,
         })
@@ -1531,41 +1543,51 @@ impl SharedFilePages {
             .count()
     }
 
-    /// Upgrade a read-only `MAP_SHARED` mapping on an `O_RDWR` fd to
-    /// writable after `mprotect(..., PROT_WRITE)`, enforcing memfd write seals
-    /// atomically and pinning pages dirty in LRU.
+    /// Acquire a provisional `RO -> RW` upgrade claim on an `O_RDWR` shared
+    /// file mapping, enforcing memfd write seals atomically on the first claim.
     ///
-    /// Returns `Ok(true)` if this call transitioned the mapping from read-only to
-    /// writable (so callers can roll back on multi-VMA failure), or `Ok(false)` if
-    /// it was already writable.
+    /// Returns `Ok(true)` if the caller acquired a provisional claim that MUST
+    /// be finalized with either [`Self::commit_writable`] or
+    /// [`Self::rollback_writable`], or `Ok(false)` if writable access was
+    /// already permanently committed.
+    ///
+    /// Tracking `committed` and `pending_claims` under the lock ensures that
+    /// if a concurrent caller commits writable access while this caller later
+    /// rolls back, this caller releases only its own provisional claim and
+    /// never clears `writable` or drops the inode's `F_SEAL_WRITE` pin.
     pub fn try_mark_writable(&self) -> Result<bool, SyscallError> {
-        if self.writable.load(Ordering::Acquire) {
+        let mut state = self.writable_upgrade_state.lock();
+        if state.committed {
             return Ok(false);
         }
-        let mut transitioned = false;
-        {
-            let _guard = self.writable_upgrade_lock.lock();
-            if !self.writable.load(Ordering::Acquire) {
-                self.backing.try_on_shared_mmap_upgrade_writable()?;
-                self.writable.store(true, Ordering::Release);
-                transitioned = true;
-            }
+        if state.pending_claims == u32::MAX {
+            return Err(SyscallError::ENOMEM);
         }
-        if transitioned {
-            for slot in &self.pages {
-                if let Some(ref page) = slot {
-                    mm::PAGE_CACHE.mark_dirty(page);
-                }
-            }
+        if state.pending_claims == 0 {
+            self.backing.try_on_shared_mmap_upgrade_writable()?;
+            self.writable.store(true, Ordering::Release);
         }
-        Ok(transitioned)
+        state.pending_claims += 1;
+        Ok(true)
     }
 
-    /// Roll back a `RO -> RW` transition from [`Self::try_mark_writable`]
-    /// when a subsequent VMA in the same `mprotect` call fails validation.
+    /// Permanently commit a provisional `RO -> RW` claim acquired from
+    /// [`Self::try_mark_writable`].
+    pub fn commit_writable(&self) {
+        let mut state = self.writable_upgrade_state.lock();
+        state.committed = true;
+        state.pending_claims = state.pending_claims.saturating_sub(1);
+    }
+
+    /// Release a provisional `RO -> RW` claim from [`Self::try_mark_writable`]
+    /// when `mprotect` fails before committing. Clears `writable` and releases
+    /// the inode write pin only if no claim has committed and this was the
+    /// last in-flight provisional claim.
     pub fn rollback_writable(&self) {
-        let _guard = self.writable_upgrade_lock.lock();
-        if self.writable.swap(false, Ordering::AcqRel) {
+        let mut state = self.writable_upgrade_state.lock();
+        state.pending_claims = state.pending_claims.saturating_sub(1);
+        if !state.committed && state.pending_claims == 0 {
+            self.writable.store(false, Ordering::Release);
             self.backing.rollback_shared_mmap_writable();
         }
     }
@@ -1922,24 +1944,37 @@ impl SharedFilePeerState {
             drop(inner);
             return Err(SyscallError::ENOMEM);
         }
-        let already_known = inner
+        let sfp_key = alloc::sync::Weak::as_ptr(&sfp_weak) as usize;
+        match inner
             .known_sfps
-            .last()
-            .is_some_and(|w| alloc::sync::Weak::ptr_eq(w, &sfp_weak))
-            || (inner.known_sfps.len() <= 8
-                && inner
-                    .known_sfps
-                    .iter()
-                    .any(|w| alloc::sync::Weak::ptr_eq(w, &sfp_weak)));
-        if !already_known {
-            if inner.known_sfps.len() == inner.known_sfps.capacity() {
-                inner.known_sfps.retain(|w| w.strong_count() > 0);
+            .binary_search_by_key(&sfp_key, |w| alloc::sync::Weak::as_ptr(w) as usize)
+        {
+            Ok(idx) => {
+                if !alloc::sync::Weak::ptr_eq(&inner.known_sfps[idx], &sfp_weak) {
+                    inner.known_sfps[idx] = sfp_weak;
+                }
             }
-            if inner.known_sfps.try_reserve(1).is_err() {
-                drop(inner);
-                return Err(SyscallError::ENOMEM);
+            Err(mut insert_pos) => {
+                if inner.known_sfps.len() == inner.known_sfps.capacity() {
+                    inner.known_sfps.retain(|w| w.strong_count() > 0);
+                    match inner
+                        .known_sfps
+                        .binary_search_by_key(&sfp_key, |w| alloc::sync::Weak::as_ptr(w) as usize)
+                    {
+                        Ok(idx) => {
+                            inner.known_sfps[idx] = sfp_weak;
+                            inner.live_writable.push(entry);
+                            return Ok(lease);
+                        }
+                        Err(pos) => insert_pos = pos,
+                    }
+                }
+                if inner.known_sfps.try_reserve(1).is_err() {
+                    drop(inner);
+                    return Err(SyscallError::ENOMEM);
+                }
+                inner.known_sfps.insert(insert_pos, sfp_weak);
             }
-            inner.known_sfps.push(sfp_weak);
         }
         inner.live_writable.push(entry);
         Ok(lease)
@@ -32825,6 +32860,81 @@ mod process_hotpath_tests {
                 .expect("collect after child exit");
             assert!(after_child_exit.is_empty());
             assert!(dirty_after_exit.iter().any(|s| Arc::ptr_eq(s, &sfp_parent)));
+
+            // Concurrent `try_mark_writable` claim tracking:
+            // - Two callers acquire provisional claims; if one commits and the
+            //   other rolls back, `writable` stays true and the pin is kept.
+            // - If all provisional callers roll back without committing,
+            //   `writable` clears back to false.
+            let sfp_ro_commit = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro sfp"),
+            );
+            assert!(!sfp_ro_commit.is_writable());
+            assert_eq!(sfp_ro_commit.try_mark_writable(), Ok(true));
+            assert!(sfp_ro_commit.is_writable());
+            assert_eq!(sfp_ro_commit.try_mark_writable(), Ok(true));
+            sfp_ro_commit.commit_writable();
+            sfp_ro_commit.rollback_writable();
+            assert!(
+                sfp_ro_commit.is_writable(),
+                "rollback of losing caller must not clear a committed concurrent upgrade"
+            );
+            assert_eq!(
+                sfp_ro_commit.try_mark_writable(),
+                Ok(false),
+                "already-committed SharedFilePages needs no new provisional claim"
+            );
+
+            let sfp_ro_abort = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro abort sfp"),
+            );
+            assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
+            assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
+            sfp_ro_abort.rollback_writable();
+            assert!(
+                sfp_ro_abort.is_writable(),
+                "writable must stay pinned while a second provisional claim is still live"
+            );
+            sfp_ro_abort.rollback_writable();
+            assert!(
+                !sfp_ro_abort.is_writable(),
+                "writable must clear once the last uncommitted claim rolls back"
+            );
+
+            // Repeated forks across >8 distinct `SharedFilePages` keep `known_sfps`
+            // strictly deduplicated with zero unbounded growth.
+            let bound_peer = SharedFilePeerState::try_new().expect("bound peer");
+            let mut nine_sfps = Vec::new();
+            for page in 0..9u64 {
+                nine_sfps.push(Arc::new(
+                    SharedFilePages::try_new(Arc::clone(&backing), true, page, 1)
+                        .expect("page sfp"),
+                ));
+            }
+            for fork_round in 0..20usize {
+                let mut round_leases = Vec::new();
+                for (idx, sfp) in nine_sfps.iter().enumerate() {
+                    round_leases.push(
+                        bound_peer
+                            .register_writable(
+                                0x1000 + fork_round * 16,
+                                sfp,
+                                idx as u64,
+                                idx as u64 + 1,
+                            )
+                            .expect("register"),
+                    );
+                }
+                drop(round_leases);
+            }
+            assert_eq!(
+                bound_peer.inner.lock().known_sfps.len(),
+                9,
+                "known_sfps must stay strictly bounded at distinct live SFP count across forks"
+            );
+            drop(nine_sfps);
+            drop(sfp_ro_commit);
+            drop(sfp_ro_abort);
 
             drop(forced0);
             drop(dirty0);

@@ -2302,13 +2302,19 @@ fn fork_prepare_child_state(
             }
             let mut child_region = region.clone_for_fork();
             if child_region.shared {
-                if let Some(ref sfp) = region.shared_pages {
-                    if sfp.is_writable()
-                        && child_region
-                            .register_writable_peer(child_peer_mm_id, sfp)
-                            .is_err()
-                    {
-                        return Err(ForkError::MemoryAllocationFailed);
+                let vma_writable = parent_mm
+                    .mmap_regions
+                    .get(&base)
+                    .is_some_and(|e| e.prot_write());
+                if vma_writable {
+                    if let Some(ref sfp) = region.shared_pages {
+                        if sfp.is_writable()
+                            && child_region
+                                .register_writable_peer(child_peer_mm_id, sfp)
+                                .is_err()
+                        {
+                            return Err(ForkError::MemoryAllocationFailed);
+                        }
                     }
                 }
             }
