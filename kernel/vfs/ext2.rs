@@ -18842,6 +18842,45 @@ impl Ext2Fs {
 }
 
 impl FileSystem for Ext2Fs {
+    fn statfs(&self) -> Result<crate::types::FsStat, FsError> {
+        self.ensure_io_healthy()?;
+        let sb = *self.superblock.read();
+        let block_size = self.block_size as i64;
+        let blocks = if sb.has_64bit() {
+            (u64::from(sb.blocks_count_hi()) << 32) | u64::from(sb.blocks_count)
+        } else {
+            u64::from(sb.blocks_count)
+        };
+        let bfree = if sb.has_64bit() {
+            (u64::from(sb.free_blocks_count_hi()) << 32) | u64::from(sb.free_blocks_count)
+        } else {
+            u64::from(sb.free_blocks_count)
+        }
+        .min(blocks);
+        let r_blocks = if sb.has_64bit() {
+            (u64::from(sb.r_blocks_count_hi()) << 32) | u64::from(sb.r_blocks_count)
+        } else {
+            u64::from(sb.r_blocks_count)
+        };
+        let bavail = bfree.saturating_sub(r_blocks);
+        let files = u64::from(sb.inodes_count);
+        let ffree = u64::from(sb.free_inodes_count).min(files);
+        let id = self.fs_id;
+        Ok(crate::types::FsStat {
+            f_type: 0xef53_i64, // EXT2/EXT3/EXT4_SUPER_MAGIC
+            f_bsize: block_size,
+            f_blocks: blocks,
+            f_bfree: bfree,
+            f_bavail: bavail,
+            f_files: files,
+            f_ffree: ffree,
+            f_fsid: [id as i32, (id >> 32) as i32],
+            f_namelen: 255,
+            f_frsize: block_size,
+            f_flags: if self.dev.is_read_only() { 1 } else { 0 },
+        })
+    }
+
     fn is_loop_backed(&self) -> bool {
         self.dev.dev_major() == block::LOOP_DEV_MAJOR
             || self.dev.dev_major() == block::BLOCK_EXT_MAJOR
@@ -27231,5 +27270,72 @@ mod ext2_fastpath_tests {
             sparse.push_owner(over_budget_block),
             Err(FsError::NotSupported)
         );
+    }
+
+    #[test]
+    fn ext2_statfs_reports_blocks_inodes_reserved_and_io_fault() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).expect("mount synthetic 4k ext3");
+
+        // Reserve 2 blocks in the superblock to verify `f_bavail = f_bfree - r_blocks`.
+        let (expected_blocks, expected_free, expected_inodes, expected_free_inodes) = {
+            let mut sb = fs.superblock.write();
+            sb.r_blocks_count = 2;
+            (
+                u64::from(sb.blocks_count),
+                u64::from(sb.free_blocks_count),
+                u64::from(sb.inodes_count),
+                u64::from(sb.free_inodes_count),
+            )
+        };
+        let st0 = fs.statfs().expect("initial statfs");
+        assert_eq!(st0.f_type, 0xef53);
+        assert_eq!(st0.f_bsize, 4096);
+        assert_eq!(st0.f_frsize, 4096);
+        assert_eq!(st0.f_namelen, 255);
+        assert_eq!(st0.f_blocks, expected_blocks);
+        assert!(st0.f_blocks > 0);
+        assert_eq!(st0.f_bfree, expected_free);
+        assert!(st0.f_bfree >= 2);
+        assert_eq!(st0.f_bavail, expected_free - 2);
+        assert_eq!(st0.f_files, expected_inodes);
+        assert_eq!(st0.f_ffree, expected_free_inodes);
+
+        // Creating + writing + syncing a 4 KiB file decrements `f_bfree` and `f_ffree`.
+        let root = fs.root_inode();
+        let file = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.create(&root, "statfs.dat", FileMode::regular(0o644), &ctx)
+                .expect("create statfs.dat")
+        };
+        let file_ino = file.ino();
+        assert_eq!(file.write_at(0, &[0xABu8; 4096]), Ok(4096));
+        fs.sync().expect("sync statfs.dat");
+
+        let st1 = fs.statfs().expect("statfs after write");
+        assert_eq!(st1.f_bfree, st0.f_bfree - 1);
+        assert_eq!(st1.f_bavail, st0.f_bavail - 1);
+        assert_eq!(st1.f_ffree, st0.f_ffree - 1);
+
+        // Unlinking + dropping + syncing restores both counts.
+        drop(file);
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.unlink(&root, "statfs.dat", file_ino, Some(false), &ctx)
+                .expect("unlink statfs.dat");
+        }
+        fs.sync().expect("sync after unlink");
+        let st2 = fs.statfs().expect("statfs after unlink");
+        assert_eq!(st2.f_bfree, st0.f_bfree);
+        assert_eq!(st2.f_bavail, st0.f_bavail);
+        assert_eq!(st2.f_ffree, st0.f_ffree);
+
+        // Poisoned mount must fail closed with `FsError::Io`.
+        fs.io_faulted.store(true, Ordering::Release);
+        assert_eq!(fs.statfs().err(), Some(FsError::Io));
     }
 }

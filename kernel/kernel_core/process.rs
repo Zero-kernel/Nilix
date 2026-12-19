@@ -3503,6 +3503,13 @@ pub struct MmState {
     /// fork exit.
     pub fork_in_progress: bool,
 
+    /// Count of in-flight address-space mutator syscalls (`mmap`, `mprotect`,
+    /// `munmap`, `mremap`, `brk`, `madvise`, `mlock*`, `msync`, `mseal`)
+    /// inhibiting concurrent `fork()` from setting `fork_in_progress`.
+    /// Mutually exclusive with `fork_in_progress == true` once each waiter
+    /// drains, preventing non-POSIX `EAGAIN` during multithreaded `fork()`.
+    pub fork_inhibit: u32,
+
     /// Cached count and upper-bound PT slot total of live non-PROT_NONE,
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
     /// and `reclaim_empty_shared_fault_pt_capacity` run in O(1) on hot
@@ -4858,6 +4865,7 @@ impl MmState {
             vdso_va: 0,
             stack_grow_in_progress: false,
             fork_in_progress: false,
+            fork_inhibit: 0,
             lazy_anon_cache_valid: true,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
