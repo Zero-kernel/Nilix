@@ -3722,6 +3722,16 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
+        self.write_flags(buf, 0)
+    }
+
+    fn write_flags(&self, buf: &[u8], rwf_flags: u32) -> Result<usize, SyscallError> {
+        // Linux RWF_* bitmask values (uapi/linux/fs.h)
+        const RWF_DSYNC: u32 = 0x0000_0002;
+        const RWF_SYNC: u32 = 0x0000_0004;
+        const RWF_APPEND: u32 = 0x0000_0010;
+        const RWF_NOAPPEND: u32 = 0x0000_0020;
+
         if self.inode.is_dir() {
             return Err(SyscallError::EISDIR);
         }
@@ -3740,23 +3750,26 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
-        let sync = cur_flags.is_sync();
+        let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
             None
         };
         // match `FileHandle::write` — use inode-level
-        // atomic `append_write*` for O_APPEND and `write_buffered_at` for
-        // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
-        // atomicity are preserved identically, serialized via the sleepable
-        // per-OFD `pos_lock` without holding `SharedFileOffset` spinlock across I/O.
+        // atomic `append_write*` for O_APPEND / RWF_APPEND (overridden by Linux 6.9+
+        // RWF_NOAPPEND) and `write_buffered_at` for non-O_SYNC writes so ext2
+        // buffered writeback and multi-FD append atomicity are preserved identically,
+        // serialized via the sleepable per-OFD `pos_lock` without holding
+        // `SharedFileOffset` spinlock across I/O.
         let _pos_guard = if self.seekable {
             Some(self.offset.lock_pos())
         } else {
             None
         };
-        if cur_flags.is_append() && self.seekable {
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        if append && self.seekable {
             let (written, final_offset) = if let Some(align) = direct_align {
                 if !buf.is_empty() && !buf.len().is_multiple_of(align) {
                     return Err(SyscallError::EINVAL);
@@ -5483,6 +5496,23 @@ mod tests {
         let mut bytes4 = [0; 4];
         assert_eq!(inode.read_at(0, &mut bytes4), Ok(4));
         assert_eq!(&bytes4, b"Xbc!");
+
+        // Current-offset `write_flags` (used by `pwritev2(..., -1, flags)`):
+        // - RWF_APPEND (0x10) appends to EOF and advances f_pos even without O_APPEND.
+        // - RWF_NOAPPEND (0x20) overrides O_APPEND (and RWF_APPEND) and writes at f_pos.
+        file.seek(1, crate::types::SeekWhence::Set).unwrap();
+        assert_eq!(direct.write_flags(b"?", 0x10), Ok(1));
+        assert_eq!(*file.offset.lock(), 5);
+        let mut bytes5 = [0; 5];
+        assert_eq!(inode.read_at(0, &mut bytes5), Ok(5));
+        assert_eq!(&bytes5, b"Xbc!?");
+
+        duplicate.set_status_flags(OpenFlags::O_APPEND).unwrap();
+        file.seek(1, crate::types::SeekWhence::Set).unwrap();
+        assert_eq!(direct.write_flags(b"Y", 0x20 | 0x10 | 0x02), Ok(1));
+        assert_eq!(*file.offset.lock(), 2);
+        assert_eq!(inode.read_at(0, &mut bytes5), Ok(5));
+        assert_eq!(&bytes5, b"XYc!?");
     }
 
     #[test]

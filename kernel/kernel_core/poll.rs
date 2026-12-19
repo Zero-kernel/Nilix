@@ -243,7 +243,7 @@ enum OwnedDirectRwInner {
             &mut [core::mem::MaybeUninit<u8>],
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
-        write: unsafe fn(*const u8, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        write: unsafe fn(*const u8, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
         pread: unsafe fn(*const u8, u64, &mut [u8]) -> Result<usize, crate::syscall::SyscallError>,
         pwrite:
             unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
@@ -337,9 +337,10 @@ impl OwnedDirectRw {
         unsafe fn write_trampoline<T: DirectRwInline>(
             raw: *const u8,
             buf: &[u8],
+            rwf_flags: u32,
         ) -> Result<usize, crate::syscall::SyscallError> {
             let this = &*(raw as *const T);
-            this.write(buf)
+            this.write_flags(buf, rwf_flags)
         }
         unsafe fn pread_trampoline<T: DirectRwInline>(
             raw: *const u8,
@@ -452,6 +453,15 @@ impl OwnedDirectRw {
 
     #[inline]
     pub fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError> {
+        self.write_flags(buf, 0)
+    }
+
+    #[inline]
+    pub fn write_flags(
+        &self,
+        buf: &[u8],
+        rwf_flags: u32,
+    ) -> Result<usize, crate::syscall::SyscallError> {
         match &self.inner {
             OwnedDirectRwInner::Raw {
                 ptr,
@@ -463,7 +473,7 @@ impl OwnedDirectRw {
                 buf: storage,
                 write,
                 ..
-            } => unsafe { write(storage.as_ptr().cast::<u8>(), buf) },
+            } => unsafe { write(storage.as_ptr().cast::<u8>(), buf, rwf_flags) },
         }
     }
 
@@ -560,6 +570,18 @@ pub trait DirectRwInline {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, crate::syscall::SyscallError>;
+
+    fn write_flags(
+        &self,
+        buf: &[u8],
+        rwf_flags: u32,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        if rwf_flags == 0 {
+            self.write(buf)
+        } else {
+            Err(crate::syscall::SyscallError::EOPNOTSUPP)
+        }
+    }
 
     fn pread(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, crate::syscall::SyscallError> {
         Err(crate::syscall::SyscallError::ESPIPE)

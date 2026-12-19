@@ -5088,8 +5088,12 @@ impl MmState {
 
     #[inline]
     pub(crate) fn has_demand_file_regions(&self) -> bool {
-        self.file_regions.values().any(|fr| {
+        self.file_regions.iter().any(|(&base, fr)| {
             fr.backing.mmio_phys_range().is_none()
+                && !self
+                    .mmap_regions
+                    .get(&base)
+                    .is_some_and(|e| e.is_prot_none())
                 && if fr.shared {
                     fr.shared_pages.is_none()
                 } else {
@@ -5115,6 +5119,10 @@ impl MmState {
         }
         for (&base, fr) in self.file_regions.iter() {
             let demand_eligible = fr.backing.mmio_phys_range().is_none()
+                && !self
+                    .mmap_regions
+                    .get(&base)
+                    .is_some_and(|e| e.is_prot_none())
                 && if fr.shared {
                     fr.shared_pages.is_none()
                 } else {
@@ -32285,6 +32293,50 @@ mod process_hotpath_tests {
                 0,
                 "reclaim must release PT capacity once all demand regions are gone"
             );
+
+            // A MAP_SHARED | PROT_NONE file reservation (`shared_pages == None`) must NOT
+            // be treated as an active demand-paged file region until elevated via mprotect.
+            let shared_prot_none_region =
+                FileMmapRegion::new(Arc::clone(&backing), 0, 8192, true, 8192, None, false);
+            mm.mmap_regions
+                .try_insert(
+                    0x5000_0000,
+                    crate::syscall::MmapEntry::prot_none_shared_file(8192),
+                )
+                .expect("insert shared PROT_NONE mmap entry");
+            mm.file_regions
+                .try_insert(0x5000_0000, shared_prot_none_region)
+                .expect("insert shared PROT_NONE file region");
+            assert!(
+                !mm.has_demand_file_regions(),
+                "MAP_SHARED | PROT_NONE file reservation must not count as demand-paged"
+            );
+            mm.reserve_shared_fault_pt(None)
+                .expect("reserve PT slots with only PROT_NONE shared file");
+            assert_eq!(
+                mm.shared_fault_pt_frames.capacity(),
+                0,
+                "PROT_NONE shared file reservation must not reserve fault PT slots"
+            );
+            // Elevating the entry to readable (without shared_pages) activates demand paging.
+            mm.mmap_regions
+                .try_insert(
+                    0x5000_0000,
+                    crate::syscall::MmapEntry::from_len_flags(
+                        8192,
+                        crate::syscall::MMAP_REGION_FLAG_SHARED
+                            | crate::syscall::MMAP_REGION_FLAG_FILE
+                            | crate::syscall::MMAP_REGION_FLAG_PROT_READ,
+                    ),
+                )
+                .expect("promote shared file entry to PROT_READ");
+            assert!(
+                mm.has_demand_file_regions(),
+                "elevated read-only demand MAP_SHARED file VMA must report has_demand_file_regions"
+            );
+            mm.mmap_regions.remove(&0x5000_0000);
+            mm.file_regions.remove(&0x5000_0000);
+            assert!(!mm.has_demand_file_regions());
         }
         assert_eq!(
             ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),

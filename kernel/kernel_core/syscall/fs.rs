@@ -1339,6 +1339,14 @@ fn pwritev_stream_iovecs(
             break;
         }
     }
+    if matches!(target, PositionedFd::Fallback)
+        && total_written > 0
+        && (rwf_flags & (RWF_DSYNC | RWF_SYNC)) != 0
+    {
+        if let Ok(cb) = durability_callbacks() {
+            let _ = (cb.fsync)(fd);
+        }
+    }
     Ok(total_written)
 }
 
@@ -1353,13 +1361,7 @@ fn sys_pwritev_common(
 ) -> SyscallResult {
     let rwf_flags = validate_rwf_flags(flags)?;
     if allow_cur_offset && offset == -1 {
-        let written = sys_writev(fd, iov, iovcnt)?;
-        if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-            if let Ok(cb) = durability_callbacks() {
-                let _ = (cb.fsync)(fd);
-            }
-        }
-        return Ok(written);
+        return sys_writev_with_flags(fd, iov, iovcnt, rwf_flags);
     }
     if offset < 0 {
         return Err(SyscallError::EINVAL);
@@ -1567,7 +1569,15 @@ fn read_slow_buffered(
 
 #[inline]
 fn write_direct_checked(direct: &crate::poll::OwnedDirectRw, slice: &[u8]) -> SyscallResult {
-    direct.write(slice).inspect_err(|&e| {
+    write_direct_flags_checked(direct, slice, 0)
+}
+
+fn write_direct_flags_checked(
+    direct: &crate::poll::OwnedDirectRw,
+    slice: &[u8],
+    rwf_flags: u32,
+) -> SyscallResult {
+    direct.write_flags(slice, rwf_flags).inspect_err(|&e| {
         deliver_sigpipe_if_epipe(e);
     })
 }
@@ -2348,6 +2358,15 @@ pub(super) fn copy_iovec_array_from_user(
 /// # Returns
 /// 成功返回写入的总字节数，失败返回错误码
 pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallResult {
+    sys_writev_with_flags(fd, iov, iovcnt, 0)
+}
+
+fn sys_writev_with_flags(
+    fd: i32,
+    iov: *const Iovec,
+    iovcnt: usize,
+    rwf_flags: u32,
+) -> SyscallResult {
     // Shared hardened validation/copy.
     let iov_array = copy_iovec_array_from_user(iov, iovcnt)?;
     if iov_array.is_empty() {
@@ -2375,9 +2394,9 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
                 validate_direct_io_iovecs(align, &iov_array, None)?;
             }
             let res = if total_req <= SMALL_IO_STACK_BUF {
-                writev_direct_small(&direct, &iov_array, total_req)
+                writev_direct_small(&direct, &iov_array, total_req, rwf_flags)
             } else {
-                writev_direct_stream(&direct, &iov_array, total_req)
+                writev_direct_stream(&direct, &iov_array, total_req, rwf_flags)
             };
             if direct.is_buffered_file() && matches!(res, Ok(n) if n > 0) {
                 crate::bdi_flush::balance_dirty_pages();
@@ -2550,6 +2569,11 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
             Err(e) => {
                 // 如果已写入部分数据，返回已写入的字节数
                 if total_written > 0 {
+                    if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+                        if let Ok(cb) = durability_callbacks() {
+                            let _ = (cb.fsync)(fd);
+                        }
+                    }
                     return Ok(total_written);
                 }
                 return Err(e);
@@ -2557,6 +2581,11 @@ pub(super) fn sys_writev(fd: i32, iov: *const Iovec, iovcnt: usize) -> SyscallRe
         }
     }
 
+    if total_written > 0 && (rwf_flags & (RWF_DSYNC | RWF_SYNC)) != 0 {
+        if let Ok(cb) = durability_callbacks() {
+            let _ = (cb.fsync)(fd);
+        }
+    }
     Ok(total_written)
 }
 
@@ -2598,6 +2627,7 @@ fn writev_direct_small(
     direct: &crate::poll::OwnedDirectRw,
     iovs: &[Iovec],
     total_req: usize,
+    rwf_flags: u32,
 ) -> SyscallResult {
     for entry in iovs.iter() {
         if entry.iov_len != 0 {
@@ -2605,7 +2635,7 @@ fn writev_direct_small(
         }
     }
     let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
-    let written = write_direct_checked(direct, tmp.as_slice())?;
+    let written = write_direct_flags_checked(direct, tmp.as_slice(), rwf_flags)?;
     Ok(written.min(total_req))
 }
 
@@ -2614,6 +2644,7 @@ fn writev_direct_stream(
     direct: &crate::poll::OwnedDirectRw,
     iovs: &[Iovec],
     total_req: usize,
+    rwf_flags: u32,
 ) -> SyscallResult {
     // Large multi-segment direct write: lazily allocate ONE reusable admitted
     // chunk buffer on the first valid non-empty iovec and stream via `UserIovIter`.
@@ -2655,7 +2686,7 @@ fn writev_direct_stream(
                     return Err(e);
                 }
             };
-            match write_direct_checked(direct, &buf.as_slice()[..copied]) {
+            match write_direct_flags_checked(direct, &buf.as_slice()[..copied], rwf_flags) {
                 Ok(w) => {
                     let w = w.min(copied);
                     total_written = total_written
