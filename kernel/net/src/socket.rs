@@ -12608,9 +12608,14 @@ impl SocketTable {
             let Some(sock) = slot.as_ref() else {
                 continue;
             };
-            let (bound_ip, rem_ip, rem_port) = {
+            let (bound_ip, rem_ip, rem_ip6, rem_port) = {
                 let meta = sock.meta.lock();
-                (meta.local_ip, meta.remote_ip, meta.remote_port)
+                (
+                    meta.local_ip,
+                    meta.remote_ip,
+                    meta.remote_ip6,
+                    meta.remote_port,
+                )
             };
             if !dst_ip.is_unspecified() {
                 if let Some(bound_ip) = bound_ip {
@@ -12625,6 +12630,11 @@ impl SocketTable {
                     connected_idx[connected_count] = i as u8;
                     connected_count += 1;
                 }
+                continue;
+            }
+            // Dual-stack socket connected to a native IPv6 peer must never receive
+            // unrelated IPv4 datagrams.
+            if rem_ip6.is_some() && rem_port.is_some() {
                 continue;
             }
             matched_idx[match_count] = i as u8;
@@ -30475,6 +30485,18 @@ mod tests {
             Some(if_a),
             crate::ipv6::Ipv6Addr::LOOPBACK,
         ));
+
+        // 3) Connecting a fresh dual-stack UDPv6 socket to a native IPv6 link-local peer
+        //    must NOT accept unrelated IPv4 datagrams in IPv4 UDP lookup.
+        let ll_sock = table
+            .create_udp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create ll v6 udp");
+        table
+            .connect_udp_v6_scoped(&ll_sock, &ctx, CapId::INVALID, ll_a, 29_711, if_a)
+            .expect("connect native link-local peer");
+        let ll_port = ll_sock.local_port().expect("auto-bound ll port");
+        assert!(!table.deliver_udp(ns, ll_port, Ipv4Addr::LOCALHOST, 29_711, b"stray-v4", 0,));
+        table.close(ll_sock.id);
 
         let _ = crate::veth::delete_veth_link(ns.0, if_a);
         table.close(ds_sock.id);
