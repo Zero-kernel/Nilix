@@ -2281,6 +2281,7 @@ fn fork_prepare_child_state(
         }
 
         // clone file-backed VMA metadata fallibly into the fork child.
+        let child_peer_mm_id = crate::process::next_mm_peer_id();
         let mut child_file_regions = mm::AdmittedMap::new(mm::HeapClass::CoreProcess);
         if parent_mm.file_regions.len() > max_maps {
             return Err(ForkError::MemoryAllocationFailed);
@@ -2299,11 +2300,20 @@ fn fork_prepare_child_state(
             {
                 continue;
             }
-            if child_file_regions.try_insert(base, region.clone()).is_err() {
-                return Err(ForkError::MemoryAllocationFailed);
+            let mut child_region = region.clone_for_fork();
+            if child_region.shared {
+                if let Some(ref sfp) = region.shared_pages {
+                    if sfp.is_writable()
+                        && child_region
+                            .register_writable_peer(child_peer_mm_id, sfp)
+                            .is_err()
+                    {
+                        return Err(ForkError::MemoryAllocationFailed);
+                    }
+                }
             }
-            if region.shared {
-                region.mark_forked_peer();
+            if child_file_regions.try_insert(base, child_region).is_err() {
+                return Err(ForkError::MemoryAllocationFailed);
             }
         }
 
@@ -2382,6 +2392,7 @@ fn fork_prepare_child_state(
             mmap_regions: child_mmap_regions,
             shared_regions: child_shared_regions,
             file_regions: child_file_regions,
+            peer_mm_id: child_peer_mm_id,
             sealed_ranges: child_sealed_ranges,
             huge_ranges: child_huge_ranges,
             thp_huge_pages_count: parent_mm.thp_huge_pages_count,
