@@ -11383,6 +11383,25 @@ pub fn transmit_udp_multicast_tos_opts_if(
     } else {
         crate::route::IFINDEX_LO
     };
+    if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
+        if ifidx != crate::route::IFINDEX_LO
+            && ifidx != crate::route::IFINDEX_ETH0
+            && !crate::is_virtual_ifindex(ifidx)
+        {
+            return Err(TxError::Unreachable);
+        }
+    }
+    // Multicast wire transmission is implemented only on `lo` and `eth0`.
+    // When `IP_MULTICAST_LOOP` is disabled and `ttl > 0`, reject unsupported
+    // egress links (e.g. `veth`/`bridge`/`tuntap`/`vlan`) up front rather than
+    // silently returning `Ok(())` without transmitting anywhere.
+    if !mcast_loop
+        && ttl > 0
+        && !explicit_loopback_if
+        && mcast_out_ifindex != crate::route::IFINDEX_ETH0
+    {
+        return Err(TxError::Unreachable);
+    }
 
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
         return Err(TxError::FirewallDenied);

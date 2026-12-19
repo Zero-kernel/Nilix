@@ -464,6 +464,22 @@ impl<T> AdmittedVec<T> {
         self.values.is_empty()
     }
 
+    /// Detach the backing allocation of an empty `AdmittedVec` so the caller can
+    /// drop its retained capacity and `HeapClass` charge outside any spinlock.
+    pub(crate) fn take_empty_backing(&mut self) -> Option<Self> {
+        if !self.values.is_empty() || self.values.capacity() == 0 {
+            return None;
+        }
+        let mut empty = Self::new(self.class);
+        empty.budget = self.budget.clone();
+        Some(core::mem::replace(self, empty))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backing_capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
     /// Snapshot a detached growth request without allocating. This is the only
     /// part called while a metadata lock is held; preparation follows after the
     /// lock is released and publication revalidates the live length/capacity.

@@ -11442,15 +11442,10 @@ impl SocketTable {
 
         let to_send = payload.len().min(peer_wnd_avail);
         self.try_charge_ns_recv_gate(peer.net_ns_id, peer_tcb, to_send)?;
-        if peer_tcb
-            .recv_buffer
-            .try_extend_from_slice(&payload[..to_send])
-            .is_err()
-        {
+        if peer_tcb.try_enqueue_rx_bytes(&payload[..to_send]).is_err() {
             self.reconcile_ns_recv(peer.net_ns_id, peer_tcb);
             return Err(SocketError::NoMemory);
         }
-        peer_tcb.record_rx_timestamp();
         self.reconcile_ns_recv(peer.net_ns_id, peer_tcb);
 
         sender_tcb.snd_nxt = sender_tcb.snd_nxt.wrapping_add(to_send as u32);
@@ -12978,13 +12973,19 @@ impl SocketTable {
         // Keeping its capacity through FIN/TIME_WAIT charges SocketPayload for
         // up to the transport timeout and can make later connections fail ENOMEM.
         // Detach under the TCB lock, but release the allocation/lease outside it.
-        let drained_rx = {
+        let (drained_rx, drained_ts_marks) = {
             let mut guard = sock.tcp.lock();
-            guard
-                .as_mut()
-                .and_then(|tcp| tcp.control.recv_buffer.take_empty_backing())
+            if let Some(tcp) = guard.as_mut() {
+                (
+                    tcp.control.recv_buffer.take_empty_backing(),
+                    tcp.control.take_empty_rx_ts_marks(),
+                )
+            } else {
+                (None, None)
+            }
         };
         drop(drained_rx);
+        drop(drained_ts_marks);
 
         let mut keep_registered = false;
         let mut fin_to_send: Option<(Option<Ipv4Addr>, Ipv4Addr, WirePacket, u64)> = None;
@@ -14662,8 +14663,7 @@ impl SocketTable {
                                 if let Ok(reserved) = self
                                     .try_reserve_ns_recv_staged(listener.net_ns_id, payload.len())
                                 {
-                                    if tcb.recv_buffer.try_extend_from_slice(payload).is_ok() {
-                                        tcb.record_rx_timestamp();
+                                    if tcb.try_enqueue_rx_bytes(payload).is_ok() {
                                         // Transfer the staged namespace recv quota
                                         // directly into the child's mirror so no
                                         // concurrent socket can evict a zero slot.
@@ -15970,16 +15970,10 @@ impl SocketTable {
 
                         // Admitted detached growth, then
                         // allocation-free publication into the live TCB.
-                        if tcp_state
-                            .control
-                            .recv_buffer
-                            .try_extend_from_slice(payload)
-                            .is_err()
-                        {
+                        if tcp_state.control.try_enqueue_rx_bytes(payload).is_err() {
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             return None;
                         }
-                        tcp_state.control.record_rx_timestamp();
                         tcp_state.control.rcv_nxt =
                             tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
 
@@ -16394,16 +16388,10 @@ impl SocketTable {
                         }
 
                         // Reserve allocator capacity before retain.
-                        if tcp_state
-                            .control
-                            .recv_buffer
-                            .try_extend_from_slice(payload)
-                            .is_err()
-                        {
+                        if tcp_state.control.try_enqueue_rx_bytes(payload).is_err() {
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             return None;
                         }
-                        tcp_state.control.record_rx_timestamp();
                         tcp_state.control.rcv_nxt =
                             tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
                         // Snapshot before OOO drain; skip drain if FIN.
@@ -16790,16 +16778,10 @@ impl SocketTable {
                         }
 
                         // Reserve allocator capacity before retain.
-                        if tcp_state
-                            .control
-                            .recv_buffer
-                            .try_extend_from_slice(payload)
-                            .is_err()
-                        {
+                        if tcp_state.control.try_enqueue_rx_bytes(payload).is_err() {
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                             return None;
                         }
-                        tcp_state.control.record_rx_timestamp();
                         tcp_state.control.rcv_nxt =
                             tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
                         // Snapshot before OOO drain; skip drain if FIN.
@@ -17625,16 +17607,10 @@ impl SocketTable {
                             ));
                         } else {
                             // Reserve allocator capacity before retain.
-                            if tcp_state
-                                .control
-                                .recv_buffer
-                                .try_extend_from_slice(payload)
-                                .is_err()
-                            {
+                            if tcp_state.control.try_enqueue_rx_bytes(payload).is_err() {
                                 self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                                 return None;
                             }
-                            tcp_state.control.record_rx_timestamp();
                             tcp_state.control.rcv_nxt =
                                 tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
                             // Reconcile to true F (== recv_buffer.len(); ooo_bytes==0
@@ -17992,12 +17968,7 @@ impl SocketTable {
         };
 
         if !payload.is_empty() {
-            if child
-                .control
-                .recv_buffer
-                .try_extend_from_slice(payload)
-                .is_err()
-            {
+            if child.control.try_enqueue_rx_bytes(payload).is_err() {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
                 if !already_accepted {
                     listen_state.cancel_accept_slot();
@@ -18010,7 +17981,6 @@ impl SocketTable {
                 self.cleanup_tcp_connection(sock);
                 return None;
             }
-            child.control.record_rx_timestamp();
             child.control.ns_charged_recv_bytes = child
                 .control
                 .ns_charged_recv_bytes
@@ -18324,16 +18294,10 @@ impl SocketTable {
             }
         };
         if !payload.is_empty() {
-            if child
-                .control
-                .recv_buffer
-                .try_extend_from_slice(payload)
-                .is_err()
-            {
+            if child.control.try_enqueue_rx_bytes(payload).is_err() {
                 self.uncharge_ns_recv_residual(sock.net_ns_id, reserved_recv);
                 return None;
             }
-            child.control.record_rx_timestamp();
             child.control.ns_charged_recv_bytes = child
                 .control
                 .ns_charged_recv_bytes
@@ -22548,12 +22512,7 @@ impl SocketTable {
                                     if let Ok(reserved_charge) =
                                         self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
                                     {
-                                        if tcb
-                                            .recv_buffer
-                                            .try_extend_from_slice(&payload[..take])
-                                            .is_ok()
-                                        {
-                                            tcb.record_rx_timestamp();
+                                        if tcb.try_enqueue_rx_bytes(&payload[..take]).is_ok() {
                                             tcb.ns_charged_recv_bytes = tcb
                                                 .ns_charged_recv_bytes
                                                 .saturating_add(reserved_charge);
@@ -22733,12 +22692,7 @@ impl SocketTable {
                                         if let Ok(reserved_charge) =
                                             self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
                                         {
-                                            if tcb
-                                                .recv_buffer
-                                                .try_extend_from_slice(&trimmed[..take])
-                                                .is_ok()
-                                            {
-                                                tcb.record_rx_timestamp();
+                                            if tcb.try_enqueue_rx_bytes(&trimmed[..take]).is_ok() {
                                                 tcb.ns_charged_recv_bytes = tcb
                                                     .ns_charged_recv_bytes
                                                     .saturating_add(reserved_charge);
@@ -30166,14 +30120,10 @@ mod tests {
             20_000,
             100,
         );
-        tcb.recv_buffer
-            .try_extend_from_slice(b"AAAAA")
+        tcb.try_enqueue_rx_bytes_at(b"AAAAA", 1_000_000_001)
             .expect("append seg A");
-        tcb.record_rx_timestamp_at(1_000_000_001);
-        tcb.recv_buffer
-            .try_extend_from_slice(b"BBBBB")
+        tcb.try_enqueue_rx_bytes_at(b"BBBBB", 2_000_000_002)
             .expect("append seg B");
-        tcb.record_rx_timestamp_at(2_000_000_002);
 
         // Short read or MSG_PEEK within segment A returns segment A's arrival timestamp.
         assert_eq!(tcb.rx_timestamp_for_len(3), 1_000_000_001);
@@ -30196,25 +30146,36 @@ mod tests {
 
         // >64 distinct one-byte segments must preserve every unread boundary without truncation.
         for i in 1u64..=70 {
-            tcb.recv_buffer
-                .try_extend_from_slice(&[b'x'])
+            tcb.try_enqueue_rx_bytes_at(&[b'x'], 10_000 + i)
                 .expect("append 1-byte seg");
-            tcb.record_rx_timestamp_at(10_000 + i);
         }
         assert_eq!(tcb.rx_timestamp_for_len(64), 10_064);
         assert_eq!(tcb.rx_timestamp_for_len(65), 10_065);
         assert_eq!(tcb.rx_timestamp_for_len(70), 10_070);
+
+        // Admission failure on rx_ts_marks growth must leave recv_buffer and unread marks intact.
+        tcb.rx_ts_marks_fail_next_growth_for_test();
+        let pre_len = tcb.recv_buffer.len();
+        assert!(tcb.try_enqueue_rx_bytes_at(b"Z", 99_999).is_err());
+        assert_eq!(tcb.recv_buffer.len(), pre_len);
+        assert_eq!(tcb.rx_timestamp_for_len(70), 10_070);
+
         tcb.recv_buffer.drain_prefix(70);
         tcb.advance_rx_timestamps(70);
+        // Drained timestamp storage detaches cleanly on close.
+        assert!(tcb.rx_ts_marks_backing_capacity() > 0);
+        let detached = tcb
+            .take_empty_rx_ts_marks()
+            .expect("detach empty rx_ts_marks");
+        assert_eq!(tcb.rx_ts_marks_backing_capacity(), 0);
+        drop(detached);
 
         // Out-of-order reassembly preserves original arrival timestamps across merging and drain.
         tcb.rcv_nxt = 100;
         assert_eq!(tcb.ooo_insert_at(105, b"BBBBB", false, 5_000_000), 5);
         assert_eq!(tcb.ooo_insert_at(110, b"CCCCC", false, 6_000_000), 10);
-        tcb.recv_buffer
-            .try_extend_from_slice(b"AAAAA")
+        tcb.try_enqueue_rx_bytes_at(b"AAAAA", 9_000_000)
             .expect("append gap filler A");
-        tcb.record_rx_timestamp_at(9_000_000);
         tcb.rcv_nxt = 105;
         assert_eq!(tcb.ooo_drain_contiguous(), 10);
         assert_eq!(tcb.rx_timestamp_for_len(5), 9_000_000);
