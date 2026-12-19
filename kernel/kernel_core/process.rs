@@ -3508,7 +3508,13 @@ pub struct MmState {
     /// inhibiting concurrent `fork()` from setting `fork_in_progress`.
     /// Mutually exclusive with `fork_in_progress == true` once each waiter
     /// drains, preventing non-POSIX `EAGAIN` during multithreaded `fork()`.
-    pub fork_inhibit: u32,
+    pub fork_inhibit: u16,
+
+    /// Count of threads currently waiting in `ForkMmReservation::acquire_waiting`
+    /// for active `fork_inhibit` holders to drain. While non-zero, new top-level
+    /// `ForkInhibitGuard` acquisitions yield so sustained concurrent MM syscalls
+    /// cannot starve `fork()` into `EAGAIN`.
+    pub fork_waiters: u16,
 
     /// Cached count and upper-bound PT slot total of live non-PROT_NONE,
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
@@ -3520,9 +3526,10 @@ pub struct MmState {
 
     /// Linux 6.3+ `prctl(PR_SET_MDWE)` / `prctl(PR_GET_MDWE)` address-space
     /// Memory-Deny-Write-Execute flags (`MMF_VM_MDWE` / `MMF_VM_MDWE_NO_INHERIT`).
-    /// Stored on `MmState` so `CLONE_THREAD`/`CLONE_VM` siblings observe the
-    /// same policy atomically.
-    pub mdwe_flags: u64,
+    /// Stored as `u8` (only bits 0..=1 exist) on `MmState` so `CLONE_THREAD`/
+    /// `CLONE_VM` siblings observe the same policy atomically without growing
+    /// `MmLock` into a larger allocator size class.
+    pub mdwe_flags: u8,
 }
 
 /// Linux `PR_MDWE_REFUSE_EXEC_GAIN` (`1 << 0`): deny creating RWX mappings or
@@ -4866,6 +4873,7 @@ impl MmState {
             stack_grow_in_progress: false,
             fork_in_progress: false,
             fork_inhibit: 0,
+            fork_waiters: 0,
             lazy_anon_cache_valid: true,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,

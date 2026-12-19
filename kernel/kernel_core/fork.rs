@@ -209,6 +209,29 @@ impl ForkMmReservation {
     }
 
     fn acquire_waiting(mm: Arc<crate::process::MmLock>) -> Result<Self, ForkError> {
+        // Fast path: uncontended fork avoids raising/clearing `fork_waiters`.
+        match Self::try_acquire(&mm) {
+            Ok(resv) => return Ok(resv),
+            Err(ForkError::MmapTransientState) => {}
+            Err(err) => return Err(err),
+        }
+
+        // Writer-preference waiter guard: while armed, new top-level
+        // `ForkInhibitGuard` acquisitions yield so sustained concurrent MM
+        // syscalls cannot starve `fork()` into `EAGAIN`.
+        struct ForkWaiterGuard(Arc<crate::process::MmLock>);
+        impl Drop for ForkWaiterGuard {
+            fn drop(&mut self) {
+                let mut state = self.0.lock();
+                state.fork_waiters = state.fork_waiters.saturating_sub(1);
+            }
+        }
+        {
+            let mut state = mm.lock();
+            state.fork_waiters = state.fork_waiters.saturating_add(1);
+        }
+        let _waiter_guard = ForkWaiterGuard(Arc::clone(&mm));
+
         // Yield outside `parent_process` / `mm` locks so concurrent `CLONE_VM`
         // MM syscalls holding `fork_inhibit` or transient VMA state can drain
         // cleanly without failing `fork()` with spurious `EAGAIN`.
@@ -2453,10 +2476,11 @@ fn fork_prepare_child_state(
             stack_grow_in_progress: false,
             fork_in_progress: false,
             fork_inhibit: 0,
+            fork_waiters: 0,
             lazy_anon_cache_valid: false,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
-            mdwe_flags: crate::process::inherit_mdwe_flags(parent_mm.mdwe_flags),
+            mdwe_flags: crate::process::inherit_mdwe_flags(u64::from(parent_mm.mdwe_flags)) as u8,
         };
         for &(df_start, df_end) in dontfork_ranges.as_slice() {
             child_mm
@@ -10479,15 +10503,24 @@ mod tests {
             Err(ForkError::MmapTransientState)
         ));
 
-        // Background thread releasing `fork_inhibit` unblocks `acquire_waiting`.
+        // Background thread observes `fork_waiters == 1` while `acquire_waiting`
+        // waits, then releases `fork_inhibit` to unblock `acquire_waiting`.
         let mm_bg = Arc::clone(&mm);
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while mm_bg.lock().fork_waiters == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "acquire_waiting must advertise fork_waiters while blocked"
+                );
+                std::thread::yield_now();
+            }
             mm_bg.lock().fork_inhibit = 0;
         });
         let resv = ForkMmReservation::acquire_waiting(Arc::clone(&mm))
             .expect("fork reservation must succeed once fork_inhibit drains");
         assert!(mm.lock().fork_in_progress);
+        assert_eq!(mm.lock().fork_waiters, 0);
         drop(resv);
         assert!(!mm.lock().fork_in_progress);
         releaser.join().unwrap();

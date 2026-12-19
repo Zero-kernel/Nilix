@@ -1077,7 +1077,8 @@ pub(super) fn exec_from_bytes(
             crate::process::DEFAULT_MMAP_BASE,
         ));
         detached_mm.mdwe_flags =
-            crate::process::inherit_mdwe_flags(process.lock().mm.lock().mdwe_flags);
+            crate::process::inherit_mdwe_flags(u64::from(process.lock().mm.lock().mdwe_flags))
+                as u8;
         let new_mm = Arc::try_new(crate::process::MmLock::new(detached_mm))
             .map_err(|_| SyscallError::ENOMEM)?;
         Some((new_mm, mm_res))
@@ -1775,12 +1776,13 @@ pub(super) fn exec_from_bytes(
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
             mm.membarrier_state = 0;
-            mm.mdwe_flags = crate::process::inherit_mdwe_flags(mm.mdwe_flags);
+            mm.mdwe_flags = crate::process::inherit_mdwe_flags(u64::from(mm.mdwe_flags)) as u8;
             mm.apply_exec_access(stack_creds.at_secure, &proc.user_ns);
             mm.brk_pending_growth = 0;
             mm.brk_in_progress = false;
             mm.fork_in_progress = false;
             mm.fork_inhibit = 0;
+            mm.fork_waiters = 0;
             mm.brk_grow_resv_lo = 0;
             mm.brk_grow_resv_hi = 0;
             mm.stack_grow_pending_bytes = 0;

@@ -1395,7 +1395,7 @@ pub(super) fn sys_prctl(
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             let proc = proc_arc.lock();
             let mut mm = proc.mm.lock();
-            mm.mdwe_flags = apply_mdwe_flags(mm.mdwe_flags, arg2)?;
+            mm.mdwe_flags = apply_mdwe_flags(u64::from(mm.mdwe_flags), arg2)? as u8;
             Ok(0)
         }
         PR_GET_MDWE => {

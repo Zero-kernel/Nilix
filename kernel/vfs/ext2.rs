@@ -18844,7 +18844,7 @@ impl Ext2Fs {
 impl FileSystem for Ext2Fs {
     fn statfs(&self) -> Result<crate::types::FsStat, FsError> {
         self.ensure_io_healthy()?;
-        let sb = *self.superblock.read();
+        let sb = self.superblock.read();
         let block_size = self.block_size as i64;
         let blocks = if sb.has_64bit() {
             (u64::from(sb.blocks_count_hi()) << 32) | u64::from(sb.blocks_count)
