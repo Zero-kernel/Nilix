@@ -5425,9 +5425,16 @@ fn parse_inet_send_cmsgs_slice(
                     parsed.ipv6_mapped_v4_src_override = Some(v4_src);
                     parsed.has_ipv6_mapped_pktinfo = true;
                 } else if !src6.is_unspecified() {
-                    if src6.is_multicast()
-                        || !net::socket_table().is_bindable_ipv6_addr(net_ns_id, src6)
-                    {
+                    if src6.is_multicast() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    if src6.is_link_local() {
+                        if ifindex != 0
+                            && net::resolve_ipv6_link_local_for_if(ns_id, ifindex) != Some(src6)
+                        {
+                            return Err(SyscallError::EADDRNOTAVAIL);
+                        }
+                    } else if !net::socket_table().is_bindable_ipv6_addr(net_ns_id, src6) {
                         return Err(SyscallError::EADDRNOTAVAIL);
                     }
                     parsed.ipv6_src_override = Some(src6);
@@ -5617,6 +5624,57 @@ fn write_inet_recv_cmsgs(
 
     if let Some(dgram) = pkt {
         let ns_id = socket.net_ns_id.0;
+        // Linux net/ipv6/udp.c: on dual-stack sockets, mapped IPV6_PKTINFO is
+        // emitted after SO_TIMESTAMP* and BEFORE IPv4 ancillary controls so the
+        // IPv6 entry survives tight control-buffer truncation (MSG_CTRUNC).
+        if any_v6 {
+            let dst_v6 = dgram
+                .dst_ip6
+                .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(dgram.dst_ip).0);
+            if emit_v6_pktinfo {
+                let ifindex = if dgram.rx_ifindex != 0 {
+                    dgram.rx_ifindex
+                } else {
+                    net::IFINDEX_LO
+                };
+                let mut pktinfo6 = [0u8; 20];
+                pktinfo6[0..16].copy_from_slice(&dst_v6);
+                pktinfo6[16..20].copy_from_slice(&ifindex.to_ne_bytes());
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IPV6,
+                    IPV6_PKTINFO,
+                    &pktinfo6,
+                );
+            }
+            if emit_v6_hoplimit {
+                let hops_i32 = i32::from(dgram.ttl);
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IPV6,
+                    IPV6_HOPLIMIT,
+                    &hops_i32.to_ne_bytes(),
+                );
+            }
+            if emit_v6_tclass {
+                let tc_i32 = i32::from(dgram.tos);
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IPV6,
+                    IPV6_TCLASS,
+                    &tc_i32.to_ne_bytes(),
+                );
+            }
+        }
         if any_v4 {
             let dst_v4 = if !dgram.dst_ip.is_unspecified() {
                 dgram.dst_ip
@@ -5673,54 +5731,6 @@ fn write_inet_recv_cmsgs(
                     IPPROTO_IP,
                     IP_TOS,
                     &tos_b,
-                );
-            }
-        }
-        if any_v6 {
-            let dst_v6 = dgram
-                .dst_ip6
-                .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(dgram.dst_ip).0);
-            if emit_v6_pktinfo {
-                let ifindex = if dgram.rx_ifindex != 0 {
-                    dgram.rx_ifindex
-                } else {
-                    net::IFINDEX_LO
-                };
-                let mut pktinfo6 = [0u8; 20];
-                pktinfo6[0..16].copy_from_slice(&dst_v6);
-                pktinfo6[16..20].copy_from_slice(&ifindex.to_ne_bytes());
-                put_inet_cmsg(
-                    &mut out,
-                    eff_cap,
-                    &mut written,
-                    &mut ctrunc,
-                    IPPROTO_IPV6,
-                    IPV6_PKTINFO,
-                    &pktinfo6,
-                );
-            }
-            if emit_v6_hoplimit {
-                let hops_i32 = i32::from(dgram.ttl);
-                put_inet_cmsg(
-                    &mut out,
-                    eff_cap,
-                    &mut written,
-                    &mut ctrunc,
-                    IPPROTO_IPV6,
-                    IPV6_HOPLIMIT,
-                    &hops_i32.to_ne_bytes(),
-                );
-            }
-            if emit_v6_tclass {
-                let tc_i32 = i32::from(dgram.tos);
-                put_inet_cmsg(
-                    &mut out,
-                    eff_cap,
-                    &mut written,
-                    &mut ctrunc,
-                    IPPROTO_IPV6,
-                    IPV6_TCLASS,
-                    &tc_i32.to_ne_bytes(),
                 );
             }
         }
@@ -5854,7 +5864,7 @@ fn send_udp_payload_with_cmsg(
                         chunk,
                     )
                     .map_err(socket_error_to_syscall)?;
-                net::transmit_udp_multicast_tos_opts(
+                net::transmit_udp_multicast_tos_opts_if(
                     (!mcast_src.is_unspecified()).then_some(mcast_src),
                     dst_ip,
                     &datagram,
@@ -5862,6 +5872,7 @@ fn send_udp_payload_with_cmsg(
                     eff_mcast_ttl,
                     eff_tos,
                     socket.multicast_loop(),
+                    ifindex_override,
                 )
                 .map_err(tx_error_to_syscall)?;
                 net::socket_table().commit_udp_send(socket, chunk.len());
@@ -5880,7 +5891,7 @@ fn send_udp_payload_with_cmsg(
                 data,
             )
             .map_err(socket_error_to_syscall)?;
-        net::transmit_udp_multicast_tos_opts(
+        net::transmit_udp_multicast_tos_opts_if(
             (!mcast_src.is_unspecified()).then_some(mcast_src),
             dst_ip,
             &datagram,
@@ -5888,6 +5899,7 @@ fn send_udp_payload_with_cmsg(
             eff_mcast_ttl,
             eff_tos,
             socket.multicast_loop(),
+            ifindex_override,
         )
         .map_err(tx_error_to_syscall)?;
         net::socket_table().commit_udp_send(socket, data.len());
@@ -6932,7 +6944,7 @@ fn sys_sendmsg_inner(
                 );
             }
             if is_udp && socket.domain == net::SocketDomain::Inet6 {
-                let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+                let Some((rip6, rport, rscope)) = socket.remote_v6_with_scope() else {
                     return Err(SyscallError::EDESTADDRREQ);
                 };
                 let dst_ip6 = net::Ipv6Addr(rip6);
@@ -6960,6 +6972,17 @@ fn sys_sendmsg_inner(
                 if send_cmsg.has_ip_cmsg || send_cmsg.has_ipv6_mapped_pktinfo {
                     return Err(SyscallError::EINVAL);
                 }
+                if let Some(src6) = send_cmsg.ipv6_src_override {
+                    if !net::socket_table().is_valid_ipv6_src_for_send(
+                        &socket,
+                        dst_ip6,
+                        Some(rscope),
+                        send_cmsg.ipv6_ifindex_override,
+                        src6,
+                    ) {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                }
                 return net::socket_table()
                     .send_udp_v6_loopback_opts(
                         &socket,
@@ -6968,7 +6991,7 @@ fn sys_sendmsg_inner(
                         dst_ip6,
                         rport,
                         net::UdpV6SendOpts {
-                            scope_id: None,
+                            scope_id: Some(rscope),
                             src_ip6: send_cmsg.ipv6_src_override,
                             out_ifindex: send_cmsg.ipv6_ifindex_override,
                             hop_limit: send_cmsg.ipv6_hoplimit_override,
@@ -7069,6 +7092,17 @@ fn sys_sendmsg_inner(
             }
             if dest6.sin6_scope_id != 0 {
                 let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
+            }
+            if let Some(src6) = send_cmsg.ipv6_src_override {
+                if !net::socket_table().is_valid_ipv6_src_for_send(
+                    &socket,
+                    dst_ip6,
+                    Some(dest6.sin6_scope_id),
+                    send_cmsg.ipv6_ifindex_override,
+                    src6,
+                ) {
+                    return Err(SyscallError::EADDRNOTAVAIL);
+                }
             }
             return net::socket_table()
                 .send_udp_v6_loopback_opts(

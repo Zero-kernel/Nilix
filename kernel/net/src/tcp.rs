@@ -1357,8 +1357,15 @@ pub struct TcpControlBlock {
     /// Receive buffer (in-order data, O(1) read cursor)
     pub(crate) recv_buffer: AdmittedByteQueue,
     /// Wall-clock arrival timestamp (ns since Unix epoch) of the most recently
-    /// enqueued TCP payload segment (used for `SO_TIMESTAMP` / `SO_TIMESTAMPNS`).
+    /// enqueued TCP payload segment (fallback for `SO_TIMESTAMP` / `SO_TIMESTAMPNS`).
     pub(crate) last_rx_realtime_ns: u64,
+    /// Total in-order bytes drained from `recv_buffer` (monotonic stream cursor for `rx_ts_marks`).
+    rx_ts_consumed_bytes: u64,
+    /// Bounded ring of `(end_stream_offset, arrival_realtime_ns)` marks so short
+    /// reads and `MSG_PEEK` report the timestamp of the last packet actually returned.
+    rx_ts_marks: [(u64, u64); 64],
+    rx_ts_head: u8,
+    rx_ts_len: u8,
     /// Out-of-order receive queue (sorted by sequence number)
     pub(crate) ooo_queue: AdmittedVec<OooSegment>,
 
@@ -1594,6 +1601,10 @@ impl TcpControlBlock {
             ns_charged_recv_bytes: 0,
             recv_buffer: AdmittedByteQueue::new(HeapClass::SocketPayload),
             last_rx_realtime_ns: 0,
+            rx_ts_consumed_bytes: 0,
+            rx_ts_marks: [(0, 0); 64],
+            rx_ts_head: 0,
+            rx_ts_len: 0,
             ooo_queue: AdmittedVec::new(HeapClass::SocketPayload),
             fin_sent: false,
             fin_sent_time: 0,
@@ -1682,7 +1693,73 @@ impl TcpControlBlock {
     /// Record wall-clock arrival time when new TCP payload bytes enter `recv_buffer`.
     #[inline]
     pub(crate) fn record_rx_timestamp(&mut self) {
-        self.last_rx_realtime_ns = crate::socket::socket_wait_hooks_realtime_ns();
+        self.record_rx_timestamp_at(crate::socket::socket_wait_hooks_realtime_ns());
+    }
+
+    /// Record a specific arrival timestamp at the current tail of `recv_buffer`.
+    pub(crate) fn record_rx_timestamp_at(&mut self, now_ns: u64) {
+        self.last_rx_realtime_ns = now_ns;
+        let end_off = self
+            .rx_ts_consumed_bytes
+            .saturating_add(self.recv_buffer.len() as u64);
+        let len = self.rx_ts_len as usize;
+        if len > 0 {
+            let back_idx = ((self.rx_ts_head as usize) + len - 1) & 63;
+            let (back_end, back_ts) = self.rx_ts_marks[back_idx];
+            if back_end == end_off || back_ts == now_ns {
+                self.rx_ts_marks[back_idx] = (end_off, now_ns);
+                return;
+            }
+            if len == 64 {
+                // Coalesce the tail slot so earlier buffered segment timestamps remain intact.
+                self.rx_ts_marks[back_idx] = (end_off, now_ns);
+                return;
+            }
+        }
+        let slot = ((self.rx_ts_head as usize) + len) & 63;
+        self.rx_ts_marks[slot] = (end_off, now_ns);
+        self.rx_ts_len = (len + 1) as u8;
+    }
+
+    /// Select the arrival timestamp covering the final byte returned by a `copied`-byte read.
+    pub(crate) fn rx_timestamp_for_len(&self, copied: usize) -> u64 {
+        if copied == 0 {
+            return 0;
+        }
+        let target_end = self.rx_ts_consumed_bytes.saturating_add(copied as u64);
+        let head = self.rx_ts_head as usize;
+        let len = self.rx_ts_len as usize;
+        for i in 0..len {
+            let (end_off, ts) = self.rx_ts_marks[(head + i) & 63];
+            if end_off >= target_end {
+                return ts;
+            }
+        }
+        self.last_rx_realtime_ns
+    }
+
+    /// Advance byte-boundary arrival marks after draining `drained` bytes from `recv_buffer`.
+    pub(crate) fn advance_rx_timestamps(&mut self, drained: usize) {
+        if drained == 0 {
+            return;
+        }
+        self.rx_ts_consumed_bytes = self.rx_ts_consumed_bytes.saturating_add(drained as u64);
+        while self.rx_ts_len > 0 {
+            let head = self.rx_ts_head as usize;
+            if self.rx_ts_marks[head].0 <= self.rx_ts_consumed_bytes {
+                self.rx_ts_head = ((head + 1) & 63) as u8;
+                self.rx_ts_len -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Drop buffered arrival timestamp marks when `recv_buffer` is cleared.
+    #[inline]
+    pub(crate) fn clear_rx_timestamps(&mut self) {
+        self.rx_ts_len = 0;
+        self.rx_ts_head = 0;
     }
 
     /// Get the amount of data available to read

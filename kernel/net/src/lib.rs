@@ -261,11 +261,12 @@ pub use stack::{
     transmit_udp_datagram, transmit_udp_datagram_gso_opts, transmit_udp_datagram_gso_tos_opts,
     transmit_udp_datagram_gso_tos_opts_if, transmit_udp_datagram_opts,
     transmit_udp_datagram_tos_opts, transmit_udp_datagram_tos_opts_if, transmit_udp_multicast_opts,
-    transmit_udp_multicast_tos_opts, tx_net_config, xps_cpu_queue, xps_select_tx_queue,
-    xps_set_cpu_queue, DropReason, NetConfigSnapshot, NetRxSoftirqStats, NetStats, NextHop,
-    PreparedReply, PreparedReplyTxError, ProcessResult, RpsXpsStats, RxIngressCounters,
-    RxIngressQuiesceGuard, RxPoolStats, MAX_TX_QUEUES, NET_RX_BACKLOG_CAPACITY,
-    NET_RX_SOFTIRQ_BUDGET, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
+    transmit_udp_multicast_tos_opts, transmit_udp_multicast_tos_opts_if, tx_net_config,
+    xps_cpu_queue, xps_select_tx_queue, xps_set_cpu_queue, DropReason, NetConfigSnapshot,
+    NetRxSoftirqStats, NetStats, NextHop, PreparedReply, PreparedReplyTxError, ProcessResult,
+    RpsXpsStats, RxIngressCounters, RxIngressQuiesceGuard, RxPoolStats, MAX_TX_QUEUES,
+    NET_RX_BACKLOG_CAPACITY, NET_RX_SOFTIRQ_BUDGET, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP,
+    RX_INGRESS_POLL_BUDGET,
 };
 pub use tcp::{
     build_tcp_segment, build_tcp_segment_with_options, calc_wscale, compute_tcp_checksum,

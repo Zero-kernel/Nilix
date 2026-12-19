@@ -5066,7 +5066,7 @@ fn resolve_dst_mac_inner(
             RouteLookupV4::OnLink { ifindex } if ifindex == IFINDEX_ETH0 => {
                 hop = NextHop::OnLink;
             }
-            RouteLookupV4::Gateway { gw, .. } => {
+            RouteLookupV4::Gateway { gw, ifindex } if ifindex == IFINDEX_ETH0 => {
                 hop = NextHop::Gateway;
                 if gw != cfg.gateway_ip {
                     custom_gw = Some(gw);
@@ -9628,7 +9628,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
                         .ok_or(TxError::InvalidBuffer)?;
                     let outcome = ct_egress_tcp_with_commit(
                         net_ns_id,
-                        cfg_pre.our_ip,
+                        eth_src,
                         dst_ip,
                         tcp.src_port,
                         tcp.dst_port,
@@ -9643,7 +9643,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
                 } else {
                     ct_egress_tcp(
                         net_ns_id,
-                        cfg_pre.our_ip,
+                        eth_src,
                         dst_ip,
                         tcp.src_port,
                         tcp.dst_port,
@@ -9663,7 +9663,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
                 }
                 ct_egress_udp(
                     net_ns_id,
-                    cfg_pre.our_ip,
+                    eth_src,
                     dst_ip,
                     udp.src_port,
                     udp.dst_port,
@@ -11284,6 +11284,24 @@ pub fn transmit_udp_multicast_tos_opts(
     dscp_ecn: u8,
     mcast_loop: bool,
 ) -> Result<(), TxError> {
+    transmit_udp_multicast_tos_opts_if(
+        src_ip, dst_ip, datagram, net_ns_id, ttl, dscp_ecn, mcast_loop, None,
+    )
+}
+
+/// Transmit an IPv4 multicast UDP datagram with explicit DSCP/ECN and optional
+/// egress interface index override (`IP_PKTINFO` `ipi_ifindex`).
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_udp_multicast_tos_opts_if(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+    mcast_loop: bool,
+    out_ifindex_override: Option<u32>,
+) -> Result<(), TxError> {
     if !dst_ip.is_multicast() {
         return Err(TxError::Unreachable);
     }
@@ -11293,7 +11311,8 @@ pub fn transmit_udp_multicast_tos_opts(
     if udp_hdr.length as usize != datagram.len() {
         return Err(TxError::InvalidBuffer);
     }
-    let explicit_loopback_if = src_ip.is_some_and(|ip| ip.is_loopback());
+    let explicit_loopback_if = src_ip.is_some_and(|ip| ip.is_loopback())
+        || out_ifindex_override == Some(crate::route::IFINDEX_LO);
     // Re-validate caller-supplied source IP against live local interface IPs in
     // `net_ns_id` to prevent unprivileged IPv4 source spoofing (and TOCTOU across
     // interface reconfiguration).
@@ -11313,6 +11332,51 @@ pub fn transmit_udp_multicast_tos_opts(
             s
         }
     });
+    // Retain the effective sending multicast interface for the local loopback copy
+    // (Linux `ip_mc_output` preserves the outgoing device even when TTL == 0 suppresses
+    // wire transmission).
+    let mcast_out_ifindex = if explicit_loopback_if {
+        crate::route::IFINDEX_LO
+    } else if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
+        ifidx
+    } else if is_local_virtual_ip(net_ns_id, resolved_src) {
+        let mut found = None;
+        if let Ok(veths) = crate::veth::list_veth_links(net_ns_id) {
+            found = veths
+                .iter()
+                .find(|v| v.addrs.iter().any(|a| a.addr == resolved_src))
+                .map(|v| v.ifindex);
+        }
+        if found.is_none() {
+            if let Ok(bridges) = crate::bridge::list_bridges(net_ns_id) {
+                found = bridges
+                    .iter()
+                    .find(|b| b.addrs.iter().any(|a| a.addr == resolved_src))
+                    .map(|b| b.ifindex);
+            }
+        }
+        if found.is_none() {
+            if let Ok(tuntaps) = crate::tuntap::list_tuntap_links(net_ns_id) {
+                found = tuntaps
+                    .iter()
+                    .find(|t| t.addrs.iter().any(|a| a.addr == resolved_src))
+                    .map(|t| t.ifindex);
+            }
+        }
+        if found.is_none() {
+            if let Ok(vlans) = crate::vlan::list_vlans_in_ns(net_ns_id) {
+                found = vlans
+                    .iter()
+                    .find(|v| v.addrs.iter().flatten().any(|a| a.addr == resolved_src))
+                    .map(|v| v.ifindex);
+            }
+        }
+        found.unwrap_or(crate::route::IFINDEX_LO)
+    } else if !resolved_src.is_loopback() && crate::socket::netns_eth0_is_up(net_ns_id) {
+        crate::route::IFINDEX_ETH0
+    } else {
+        crate::route::IFINDEX_LO
+    };
 
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
         return Err(TxError::FirewallDenied);
@@ -11347,7 +11411,7 @@ pub fn transmit_udp_multicast_tos_opts(
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
                     dscp_ecn,
                     datagram,
                     &[],
@@ -11363,7 +11427,7 @@ pub fn transmit_udp_multicast_tos_opts(
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
                     dscp_ecn,
                     datagram,
                     &[],
@@ -11379,7 +11443,7 @@ pub fn transmit_udp_multicast_tos_opts(
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
                     dscp_ecn,
                     datagram,
                     &[],
@@ -11395,7 +11459,7 @@ pub fn transmit_udp_multicast_tos_opts(
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
                     dscp_ecn,
                     datagram,
                     &[],
@@ -11412,8 +11476,8 @@ pub fn transmit_udp_multicast_tos_opts(
             loopback_allowed = true;
             let rx_meta = crate::socket::UdpRxMeta {
                 dst_ip,
-                rx_ifindex: crate::route::IFINDEX_LO,
-                ttl: ttl.max(1),
+                rx_ifindex: mcast_out_ifindex,
+                ttl,
                 tos: dscp_ecn,
                 realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
             };
@@ -11438,7 +11502,11 @@ pub fn transmit_udp_multicast_tos_opts(
     let mut wire_allowed = false;
     let mut wire_denied = false;
     let mut wire_mtu_exceeded = false;
-    if ttl > 0 && !explicit_loopback_if && crate::socket::netns_eth0_is_up(net_ns_id) {
+    if ttl > 0
+        && !explicit_loopback_if
+        && out_ifindex_override.is_none_or(|i| i == crate::route::IFINDEX_ETH0)
+        && crate::socket::netns_eth0_is_up(net_ns_id)
+    {
         let eth0_mtu = if net_ns_id == 0 {
             root_eth0_mtu()
         } else {
