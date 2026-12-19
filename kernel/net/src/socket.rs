@@ -5631,8 +5631,7 @@ impl TcpReplyOperation<'_> {
                 if !data.is_empty()
                     && tcp_state
                         .control
-                        .try_enqueue_rx_bytes_at(data.as_slice(), arrival_ns)
-                        .is_ok()
+                        .commit_staged_rx_bytes_at(data.as_slice(), arrival_ns)
                 {
                     // Transfer the already-charged staged quota directly into the TCB mirror
                     // so `per_ns_recv_bytes` and `ns_charged_recv_bytes` stay in exact lockstep.
@@ -15489,7 +15488,6 @@ impl SocketTable {
                                 .recv_buffer
                                 .ensure_capacity_for(payload.len())
                                 .is_ok()
-                                && tcp_state.control.ensure_rx_ts_mark_capacity(1).is_ok()
                             {
                                 if let Ok(copy) = AdmittedVec::try_copy_from_slice(
                                     HeapClass::SocketPayload,
@@ -30157,6 +30155,17 @@ mod tests {
         assert_eq!(tcb.rx_ts_marks_backing_capacity(), 0);
         tcb.recv_buffer.drain_prefix(1);
         tcb.advance_rx_timestamps(1);
+
+        // Staged TFO SYN-ACK commit succeeds allocation-free even when rx_ts_marks
+        // growth fails and timestamping was enabled after staging.
+        tcb.recv_buffer
+            .ensure_capacity_for(4)
+            .expect("pre-reserve staged recv_buffer");
+        tcb.rx_ts_marks_fail_next_growth_for_test();
+        assert!(tcb.commit_staged_rx_bytes_at(b"TFO!", 777_777));
+        assert_eq!(tcb.rx_timestamp_for_len(4), 777_777);
+        tcb.recv_buffer.drain_prefix(4);
+        tcb.advance_rx_timestamps(4);
 
         // Enable timestamp tracking (mirrors setsockopt(SO_TIMESTAMP/SO_TIMESTAMPNS)).
         // The armed growth fault above was never consumed while untracked, so the

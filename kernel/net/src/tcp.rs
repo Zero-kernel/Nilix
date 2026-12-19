@@ -1361,6 +1361,10 @@ pub struct TcpControlBlock {
     pub(crate) last_rx_realtime_ns: u64,
     /// Total in-order bytes drained from `recv_buffer` (monotonic stream cursor for `rx_ts_marks`).
     rx_ts_consumed_bytes: u64,
+    /// Inline allocation-free slot for the first buffered timestamp range (used by
+    /// TFO SYN-ACK commit and pre-enable buffered bytes so commit never allocates or
+    /// drops already-acknowledged data).
+    rx_ts_inline: Option<(u64, u64)>,
     /// Budgeted queue of `(end_stream_offset, arrival_realtime_ns)` marks so short
     /// reads and `MSG_PEEK` always report the timestamp of the last packet actually returned.
     rx_ts_marks: AdmittedVec<(u64, u64)>,
@@ -1608,6 +1612,7 @@ impl TcpControlBlock {
             recv_buffer: AdmittedByteQueue::new(HeapClass::SocketPayload),
             last_rx_realtime_ns: 0,
             rx_ts_consumed_bytes: 0,
+            rx_ts_inline: None,
             rx_ts_marks: AdmittedVec::new(HeapClass::SocketPayload),
             rx_ts_head: 0,
             rx_ts_tracking: false,
@@ -1699,34 +1704,46 @@ impl TcpControlBlock {
     /// Enable per-segment arrival timestamp boundary tracking on this TCB.
     ///
     /// If unread bytes are already buffered from before timestamping was enabled,
-    /// seeds a best-effort mark at the current buffer tail using `last_rx_realtime_ns`.
+    /// records their boundary in the allocation-free inline slot using `last_rx_realtime_ns`.
     pub(crate) fn enable_rx_ts_tracking(&mut self) {
         if self.rx_ts_tracking {
             return;
         }
         self.rx_ts_tracking = true;
         if !self.recv_buffer.is_empty()
+            && self.rx_ts_inline.is_none()
             && self.rx_ts_head >= self.rx_ts_marks.len()
             && self.last_rx_realtime_ns != 0
-            && self.rx_ts_marks.ensure_capacity_for(1).is_ok()
         {
             let end_off = self
                 .rx_ts_consumed_bytes
                 .saturating_add(self.recv_buffer.len() as u64);
-            self.push_rx_timestamp_mark_reserved(end_off, self.last_rx_realtime_ns);
+            self.rx_ts_inline = Some((end_off, self.last_rx_realtime_ns));
         }
     }
 
-    /// Pre-reserve `additional` timestamp-mark slots when receive timestamp tracking
-    /// is active (no-op when tracking is disabled).
-    #[inline]
-    pub(crate) fn ensure_rx_ts_mark_capacity(&mut self, additional: usize) -> Result<(), ()> {
-        if self.rx_ts_tracking && additional > 0 {
-            self.rx_ts_marks
-                .ensure_capacity_for(additional)
-                .map_err(|_| ())?;
+    /// Commit an already-acknowledged, pre-reserved payload (e.g. TFO SYN-ACK response)
+    /// into `recv_buffer` without performing any timestamp-vector allocation.
+    ///
+    /// Stores the first range's arrival timestamp in the inline slot so delivery is
+    /// infallible at handshake commit even if `SO_TIMESTAMP*` was enabled after staging.
+    pub(crate) fn commit_staged_rx_bytes_at(&mut self, bytes: &[u8], now_ns: u64) -> bool {
+        if bytes.is_empty() {
+            return false;
         }
-        Ok(())
+        if self.recv_buffer.try_extend_from_slice(bytes).is_err() {
+            return false;
+        }
+        self.last_rx_realtime_ns = now_ns;
+        let end_off = self
+            .rx_ts_consumed_bytes
+            .saturating_add(self.recv_buffer.len() as u64);
+        if self.rx_ts_inline.is_none() && self.rx_ts_head >= self.rx_ts_marks.len() {
+            self.rx_ts_inline = Some((end_off, now_ns));
+        } else if self.rx_ts_tracking && self.rx_ts_marks.ensure_capacity_for(1).is_ok() {
+            self.push_rx_timestamp_mark_reserved(end_off, now_ns);
+        }
+        true
     }
 
     /// Atomically reserve timestamp-mark capacity (when tracking is active) and
@@ -1807,6 +1824,11 @@ impl TcpControlBlock {
             return 0;
         }
         let target_end = self.rx_ts_consumed_bytes.saturating_add(copied as u64);
+        if let Some((end_off, ts)) = self.rx_ts_inline {
+            if end_off >= target_end {
+                return ts;
+            }
+        }
         let live = &self.rx_ts_marks.as_slice()[self.rx_ts_head..];
         let idx = live.partition_point(|&(end_off, _)| end_off < target_end);
         if let Some(&(_, ts)) = live.get(idx) {
@@ -1821,6 +1843,12 @@ impl TcpControlBlock {
             return;
         }
         self.rx_ts_consumed_bytes = self.rx_ts_consumed_bytes.saturating_add(drained as u64);
+        if self
+            .rx_ts_inline
+            .is_some_and(|(end_off, _)| end_off <= self.rx_ts_consumed_bytes)
+        {
+            self.rx_ts_inline = None;
+        }
         let total = self.rx_ts_marks.len();
         while self.rx_ts_head < total
             && self.rx_ts_marks[self.rx_ts_head].0 <= self.rx_ts_consumed_bytes
@@ -1845,6 +1873,7 @@ impl TcpControlBlock {
     /// Drop buffered arrival timestamp marks when `recv_buffer` is cleared.
     #[inline]
     pub(crate) fn clear_rx_timestamps(&mut self) {
+        self.rx_ts_inline = None;
         self.rx_ts_marks.clear();
         self.rx_ts_head = 0;
     }
