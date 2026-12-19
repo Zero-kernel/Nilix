@@ -3819,7 +3819,6 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     self.flags,
                     kernel_core::fs_notify::IN_MODIFY,
                 );
-                finish_rwf_sync_barrier(&self.inode, &self.offset, rwf_flags)?;
             }
             return Ok(written);
         }
@@ -3850,7 +3849,6 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 self.flags,
                 kernel_core::fs_notify::IN_MODIFY,
             );
-            finish_rwf_sync_barrier(&self.inode, &self.offset, rwf_flags)?;
         }
         Ok(written)
     }
@@ -3982,9 +3980,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 self.flags,
                 kernel_core::fs_notify::IN_MODIFY,
             );
-            finish_rwf_sync_barrier(&self.inode, &self.offset, rwf_flags)?;
         }
         Ok(count)
+    }
+
+    fn sync_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
+        finish_rwf_sync_barrier(&self.inode, &self.offset, rwf_flags)
     }
 }
 
@@ -5882,8 +5883,8 @@ mod durability_tests {
             assert_eq!(handle(&descriptor).fsync(), Ok(()));
             assert_eq!(fs.syncs.load(Ordering::SeqCst), 1);
         }
-        // Direct writes with RWF_DSYNC / RWF_SYNC must invoke the durability barrier
-        // on the same open file even when opened without O_SYNC.
+        // Direct `sync_barrier` enforces RWF_DSYNC / RWF_SYNC on the pinned open
+        // file independently of chunked `write_flags` / `pwrite_flags` progress.
         {
             let inode: Arc<dyn Inode> =
                 crate::ramfs::RamFsInode::new_file(7, 1, 0o600, 0, 0).unwrap();
@@ -5899,12 +5900,17 @@ mod durability_tests {
                 .finalize(inode, OpenFlags::new(OpenFlags::O_RDWR), true);
             let direct = descriptor.direct_rw_arm().unwrap();
             assert_eq!(direct.write_flags(b"a", 0), Ok(1));
+            assert_eq!(direct.sync_barrier(0), Ok(()));
             assert_eq!(fs.syncs.load(Ordering::SeqCst), 0);
             assert_eq!(direct.write_flags(b"b", 0x02), Ok(1)); // RWF_DSYNC
+            assert_eq!(fs.syncs.load(Ordering::SeqCst), 0);
+            assert_eq!(direct.sync_barrier(0x02), Ok(()));
             assert_eq!(fs.syncs.load(Ordering::SeqCst), 1);
             assert_eq!(direct.write_flags(b"c", 0x04), Ok(1)); // RWF_SYNC
+            assert_eq!(direct.sync_barrier(0x04), Ok(()));
             assert_eq!(fs.syncs.load(Ordering::SeqCst), 2);
             assert_eq!(direct.pwrite_flags(0, b"Z", 0x04), Ok(1)); // RWF_SYNC positioned
+            assert_eq!(direct.sync_barrier(0x04), Ok(()));
             assert_eq!(fs.syncs.load(Ordering::SeqCst), 3);
         }
         for kind in [FileType::CharDevice, FileType::BlockDevice, FileType::Fifo] {

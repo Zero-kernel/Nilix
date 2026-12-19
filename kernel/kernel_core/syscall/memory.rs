@@ -8893,6 +8893,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // concurrent munmap that raced before we set the flag — should be
             // impossible with the flag, but defensive), roll back the charge
             // instead of silently re-inserting a ghost entry.
+            let mut replaced_shared_pages: Option<Arc<crate::process::SharedFilePages>> = None;
             let pt_bytes = (pt_frames.len() as u64).saturating_mul(0x1000);
             let commit_result: Result<MmapEntry, ()> = {
                 let proc = process.lock();
@@ -8917,6 +8918,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             if let Some(fr) = mm.file_regions.get_mut(&region_base) {
                                 fr.mapped_eof = eof;
                                 if fr.shared {
+                                    replaced_shared_pages = fr.shared_pages.take();
                                     fr.shared_pages = shared_file_pages.take();
                                     fr.set_demand_paged(demand_file);
                                 } else {
@@ -8946,6 +8948,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                 }
             };
+            drop(replaced_shared_pages);
             drop(shared_file_pages);
             drop(region_file);
 
@@ -9109,18 +9112,6 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     continue;
                 }
                 PathBClaim::SharedFile { sfp_info, is_mmio } => {
-                    // Harvest hardware PTE DIRTY bits into the page cache BEFORE
-                    // unmapping leaf PTEs so prior Ring-3 writes survive demotion.
-                    if let Some((ref sfp, file_offset)) = sfp_info {
-                        sfp.harvest_dirty_ptes_for_root(
-                            mm_root_phys,
-                            region_base,
-                            file_offset,
-                            region_base,
-                            region_base.saturating_add(region_len),
-                            false,
-                        );
-                    }
                     if is_mmio {
                         // Device MMIO frames are not RAM: clear leaf PTEs and flush
                         // TLB without touching PAGE_REF_COUNT or buddy allocator.
@@ -9219,6 +9210,57 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                 }
                 return Err(e);
+            }
+
+            // Quiesce concurrent writers BEFORE sampling hardware PTE DIRTY bits:
+            // strip WRITABLE from every present writable leaf in this shared file
+            // VMA and complete a TLB shootdown first so no CLONE_VM sibling can land
+            // a store between the DIRTY scan and leaf teardown, while keeping
+            // untouched clean pages clean (no spurious RamFS mtime/ctime or Ext3
+            // sparse-hole allocation).
+            if let Some(Some((ref sfp, file_offset))) = shared_file_sfp_hold {
+                if sfp.is_writable() {
+                    let mut downgraded_any = false;
+                    let mut chunk_off = 0usize;
+                    while chunk_off < region_len {
+                        let chunk_base = region_base + chunk_off;
+                        let chunk_len = (region_len - chunk_off).min(mm::HUGE_PAGE_2M_SIZE);
+                        let chunk_downgraded = unsafe {
+                            with_current_manager(VirtAddr::new(0), |manager| {
+                                let mut changed = false;
+                                for off in (0..chunk_len).step_by(0x1000) {
+                                    let page = Page::containing_address(VirtAddr::new(
+                                        (chunk_base + off) as u64,
+                                    ));
+                                    let _ = manager.update_user_page_flags_no_flush(page, |cur| {
+                                        if cur.contains(PageTableFlags::WRITABLE) {
+                                            changed = true;
+                                            Some(cur & !PageTableFlags::WRITABLE)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                }
+                                changed
+                            })
+                        };
+                        if chunk_downgraded {
+                            downgraded_any = true;
+                        }
+                        chunk_off += chunk_len;
+                    }
+                    if downgraded_any {
+                        mm::flush_current_as_range(VirtAddr::new(region_base as u64), region_len);
+                    }
+                }
+                sfp.harvest_dirty_ptes_for_root(
+                    mm_root_phys,
+                    region_base,
+                    file_offset,
+                    region_base,
+                    region_base.saturating_add(region_len),
+                    false,
+                );
             }
 
             // Fallible deferred frame collection with immediate flush+free on OOM.
@@ -9374,17 +9416,18 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 chunk_off += chunk_len;
             }
 
-            // Close the race between pre-unmap DIRTY sampling and PTE teardown,
-            // and stage modified bytes into the backing inode BEFORE detaching
-            // `fr.shared_pages`: every leaf PTE is now gone and the TLB shootdown
-            // has completed (so no concurrent CLONE_VM sibling can issue further
-            // stores), while `shared_file_sfp_hold` still pins every frame.
-            if let Some(Some((ref sfp, file_offset))) = shared_file_sfp_hold {
+            // Stage ONLY genuinely dirty pages into the backing inode BEFORE
+            // detaching `fr.shared_pages`. If staging fails (e.g. ENOMEM/EIO in
+            // ext2 dirty-list growth), retain `fr.shared_pages` on the demoted
+            // VMA so a later `msync(MS_SYNC)` retries or propagates the failure
+            // before acknowledging durability.
+            let shared_stage_ok = if let Some(Some((ref sfp, file_offset))) = shared_file_sfp_hold {
                 let fp_start = file_offset / 0x1000;
                 let fp_end = fp_start.saturating_add((region_len / 0x1000) as u64);
-                sfp.mark_range_dirty_if_writable(fp_start, fp_end);
-                let _ = sfp.sync_range(fp_start, fp_end, false, true);
-            }
+                sfp.sync_range(fp_start, fp_end, false, false).is_ok()
+            } else {
+                true
+            };
 
             // Step 3: Commit real→PROT_NONE in the shared MmState, releasing the
             // PENDING_MPROTECT claim (prot_none() clears every flag but
@@ -9426,7 +9469,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                             && fr.shared_pages.is_none()
                                             && fr.backing.mmio_phys_range().is_none();
                                         fr.set_demand_paged(false);
-                                        (fr.shared_pages.take(), was_demand)
+                                        let detached = if shared_stage_ok {
+                                            fr.shared_pages.take()
+                                        } else {
+                                            None
+                                        };
+                                        (detached, was_demand)
                                     })
                                     .unwrap_or((None, false))
                             } else {

@@ -1227,22 +1227,34 @@ fn pwritev_small_buffered(
     }
     let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
     let written = match target {
-        PositionedFd::Direct(direct) => direct.pwrite_flags(offset, tmp.as_slice(), rwf_flags)?,
+        PositionedFd::Direct(direct) => {
+            let n = direct
+                .pwrite_flags(offset, tmp.as_slice(), rwf_flags)?
+                .min(total_req);
+            if n > 0 {
+                direct.sync_barrier(rwf_flags)?;
+            }
+            n
+        }
         PositionedFd::Fallback => {
             if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
                 return Err(SyscallError::EOPNOTSUPP);
             }
             let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
-            let n = pwrite_fn(fd, tmp.as_slice(), offset)?;
-            if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+            let n = pwrite_fn(fd, tmp.as_slice(), offset)?.min(total_req);
+            if n > 0 && (rwf_flags & (RWF_DSYNC | RWF_SYNC)) != 0 {
                 if let Ok(cb) = durability_callbacks() {
-                    let _ = (cb.fsync)(fd);
+                    if let Err(err) = (cb.fsync)(fd) {
+                        if !matches!(err, SyscallError::EINVAL | SyscallError::EOPNOTSUPP) {
+                            return Err(err);
+                        }
+                    }
                 }
             }
             n
         }
     };
-    Ok(written.min(total_req))
+    Ok(written)
 }
 
 #[inline(never)]
@@ -1262,19 +1274,19 @@ fn pwritev_stream_iovecs(
     let mut cur_off = offset;
     let mut total_written: usize = 0;
 
-    for entry in iovs.iter() {
+    'iovs: for entry in iovs.iter() {
         if entry.iov_len == 0 {
             continue;
         }
         if entry.iov_len > MAX_RW_SIZE {
             if total_written > 0 {
-                return Ok(total_written);
+                break 'iovs;
             }
             return Err(SyscallError::E2BIG);
         }
         if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
             if total_written > 0 {
-                return Ok(total_written);
+                break 'iovs;
             }
             return Err(e);
         }
@@ -1283,14 +1295,13 @@ fn pwritev_stream_iovecs(
             None => chunk_buf.insert(try_admitted_zeroed_io_buffer(buf_cap)?),
         };
         let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
-        let mut short_write = false;
         while !iter.is_empty() {
             let chunk = iter.remaining().min(buf_cap);
             let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
                 Ok(n) => n,
                 Err(e) => {
                     if total_written > 0 {
-                        return Ok(total_written);
+                        break 'iovs;
                     }
                     return Err(e);
                 }
@@ -1320,8 +1331,7 @@ fn pwritev_stream_iovecs(
                         .checked_add(w as u64)
                         .ok_or(SyscallError::EOVERFLOW)?;
                     if w < copied {
-                        short_write = true;
-                        break;
+                        break 'iovs;
                     }
                     if total_written >= 65536 {
                         crate::scheduler_hook::cond_resched();
@@ -1329,22 +1339,29 @@ fn pwritev_stream_iovecs(
                 }
                 Err(e) => {
                     if total_written > 0 {
-                        return Ok(total_written);
+                        break 'iovs;
                     }
                     return Err(e);
                 }
             }
         }
-        if short_write {
-            break;
-        }
     }
-    if matches!(target, PositionedFd::Fallback)
-        && total_written > 0
-        && (rwf_flags & (RWF_DSYNC | RWF_SYNC)) != 0
-    {
-        if let Ok(cb) = durability_callbacks() {
-            let _ = (cb.fsync)(fd);
+    if total_written > 0 {
+        match &target {
+            PositionedFd::Direct(direct) => {
+                direct.sync_barrier(rwf_flags)?;
+            }
+            PositionedFd::Fallback => {
+                if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+                    if let Ok(cb) = durability_callbacks() {
+                        if let Err(err) = (cb.fsync)(fd) {
+                            if !matches!(err, SyscallError::EINVAL | SyscallError::EOPNOTSUPP) {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(total_written)
@@ -2567,14 +2584,9 @@ fn sys_writev_with_flags(
                 }
             }
             Err(e) => {
-                // 如果已写入部分数据，返回已写入的字节数
+                // 如果已写入部分数据，先执行请求的持久化屏障再返回已写入字节数
                 if total_written > 0 {
-                    if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-                        if let Ok(cb) = durability_callbacks() {
-                            let _ = (cb.fsync)(fd);
-                        }
-                    }
-                    return Ok(total_written);
+                    break;
                 }
                 return Err(e);
             }
@@ -2583,7 +2595,11 @@ fn sys_writev_with_flags(
 
     if total_written > 0 && (rwf_flags & (RWF_DSYNC | RWF_SYNC)) != 0 {
         if let Ok(cb) = durability_callbacks() {
-            let _ = (cb.fsync)(fd);
+            if let Err(err) = (cb.fsync)(fd) {
+                if !matches!(err, SyscallError::EINVAL | SyscallError::EOPNOTSUPP) {
+                    return Err(err);
+                }
+            }
         }
     }
     Ok(total_written)
@@ -2635,8 +2651,11 @@ fn writev_direct_small(
         }
     }
     let tmp = IoScratchBuffer::try_from_user_iovecs(iovs, total_req)?;
-    let written = write_direct_flags_checked(direct, tmp.as_slice(), rwf_flags)?;
-    Ok(written.min(total_req))
+    let written = write_direct_flags_checked(direct, tmp.as_slice(), rwf_flags)?.min(total_req);
+    if written > 0 {
+        direct.sync_barrier(rwf_flags)?;
+    }
+    Ok(written)
 }
 
 #[inline(never)]
@@ -2653,19 +2672,19 @@ fn writev_direct_stream(
     let mut chunk_buf = None;
     let mut total_written: usize = 0;
 
-    for entry in iovs.iter() {
+    'iovs: for entry in iovs.iter() {
         if entry.iov_len == 0 {
             continue;
         }
         if entry.iov_len > MAX_RW_SIZE {
             if total_written > 0 {
-                return Ok(total_written);
+                break 'iovs;
             }
             return Err(SyscallError::E2BIG);
         }
         if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
             if total_written > 0 {
-                return Ok(total_written);
+                break 'iovs;
             }
             return Err(e);
         }
@@ -2674,14 +2693,13 @@ fn writev_direct_stream(
             None => chunk_buf.insert(try_admitted_zeroed_io_buffer(buf_cap)?),
         };
         let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
-        let mut short_write = false;
         while !iter.is_empty() {
             let chunk = iter.remaining().min(buf_cap);
             let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
                 Ok(n) => n,
                 Err(e) => {
                     if total_written > 0 {
-                        return Ok(total_written);
+                        break 'iovs;
                     }
                     return Err(e);
                 }
@@ -2693,8 +2711,7 @@ fn writev_direct_stream(
                         .checked_add(w)
                         .ok_or(SyscallError::EOVERFLOW)?;
                     if w < copied {
-                        short_write = true;
-                        break;
+                        break 'iovs;
                     }
                     if total_written >= 65536 {
                         crate::scheduler_hook::cond_resched();
@@ -2702,15 +2719,15 @@ fn writev_direct_stream(
                 }
                 Err(e) => {
                     if total_written > 0 {
-                        return Ok(total_written);
+                        break 'iovs;
                     }
                     return Err(e);
                 }
             }
         }
-        if short_write {
-            break;
-        }
+    }
+    if total_written > 0 {
+        direct.sync_barrier(rwf_flags)?;
     }
     Ok(total_written)
 }

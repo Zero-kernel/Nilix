@@ -1620,26 +1620,10 @@ impl SharedFilePages {
         }
     }
 
-    /// Conservatively mark all resident shared file pages in
-    /// `[file_page_start, file_page_end)` dirty when this mapping is writable.
-    ///
-    /// Called after PTE teardown + TLB shootdown (while `SharedFilePages` pins
-    /// are still held) to close the race where a concurrent `CLONE_VM` sibling
-    /// completed a store after an earlier DIRTY scan but before the PTE vanished.
-    pub fn mark_range_dirty_if_writable(&self, file_page_start: u64, file_page_end: u64) {
-        if !self.writable.load(Ordering::Acquire) {
-            return;
-        }
-        let region_start = self.base_file_page;
-        let region_end = region_start.saturating_add(self.pages.len() as u64);
-        let from = file_page_start.max(region_start);
-        let to = file_page_end.min(region_end);
-        for page_idx in from..to {
-            let slot_idx = (page_idx - region_start) as usize;
-            if let Some(ref page) = self.pages[slot_idx] {
-                mm::PAGE_CACHE.mark_dirty(page);
-            }
-        }
+    /// Return whether this shared file mapping currently holds a writable pin.
+    #[inline]
+    pub fn is_writable(&self) -> bool {
+        self.writable.load(Ordering::Acquire)
     }
 
     /// Sync dirty resident pages intersecting `[file_page_start, file_page_end)`.

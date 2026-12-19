@@ -247,6 +247,7 @@ enum OwnedDirectRwInner {
         pread: unsafe fn(*const u8, u64, &mut [u8]) -> Result<usize, crate::syscall::SyscallError>,
         pwrite:
             unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
+        sync_barrier: unsafe fn(*const u8, u32) -> Result<(), crate::syscall::SyscallError>,
         direct_io_align: unsafe fn(*const u8) -> Option<usize>,
         drop_in_place: unsafe fn(*mut u8),
     },
@@ -359,6 +360,13 @@ impl OwnedDirectRw {
             let this = &*(raw as *const T);
             this.pwrite_flags(offset, data, rwf_flags)
         }
+        unsafe fn sync_barrier_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            rwf_flags: u32,
+        ) -> Result<(), crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.sync_barrier(rwf_flags)
+        }
         unsafe fn direct_io_align_trampoline<T: DirectRwInline>(raw: *const u8) -> Option<usize> {
             let this = &*(raw as *const T);
             this.direct_io_align()
@@ -378,6 +386,7 @@ impl OwnedDirectRw {
                 write: write_trampoline::<T>,
                 pread: pread_trampoline::<T>,
                 pwrite: pwrite_trampoline::<T>,
+                sync_barrier: sync_barrier_trampoline::<T>,
                 direct_io_align: direct_io_align_trampoline::<T>,
                 drop_in_place: drop_trampoline::<T>,
             },
@@ -547,6 +556,23 @@ impl OwnedDirectRw {
             } => unsafe { pwrite(storage.as_ptr().cast::<u8>(), offset, data, rwf_flags) },
         }
     }
+
+    /// Execute any post-write `RWF_DSYNC` / `RWF_SYNC` durability barrier on
+    /// this pinned open file description. Kept separate from chunked
+    /// `write_flags` / `pwrite_flags` so multi-iovec writes issue the barrier
+    /// once after collecting accepted bytes and propagate barrier errors
+    /// independently of short-write handling.
+    #[inline]
+    pub fn sync_barrier(&self, rwf_flags: u32) -> Result<(), crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => Ok(()),
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                sync_barrier,
+                ..
+            } => unsafe { sync_barrier(storage.as_ptr().cast::<u8>(), rwf_flags) },
+        }
+    }
 }
 
 /// Trait implemented by small inline direct-I/O handles carried by [`OwnedDirectRw`].
@@ -606,6 +632,10 @@ pub trait DirectRwInline {
         } else {
             Err(crate::syscall::SyscallError::EOPNOTSUPP)
         }
+    }
+
+    fn sync_barrier(&self, _rwf_flags: u32) -> Result<(), crate::syscall::SyscallError> {
+        Ok(())
     }
 }
 
