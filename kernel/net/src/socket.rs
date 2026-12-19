@@ -21880,9 +21880,26 @@ impl SocketTable {
                 return Err(SocketError::InvalidProtocol);
             }
             eff_scope
+        } else if dst_ip6.is_link_local()
+            && crate::stack::resolve_ipv6_link_local_for_if(
+                sock.net_ns_id.0,
+                crate::route::IFINDEX_ETH0,
+            ) == Some(dst_ip6)
+        {
+            crate::route::IFINDEX_ETH0
         } else {
             crate::route::IFINDEX_LO
         };
+        // A scoped link-local unicast destination must belong to the effective
+        // interface before autobind/delivery so RX `IPV6_PKTINFO` never pairs an
+        // interface's link-local address with an unrelated ifindex.
+        if !is_multicast && dst_ip6.is_link_local() {
+            if crate::stack::resolve_ipv6_link_local_for_if(sock.net_ns_id.0, out_ifindex)
+                != Some(dst_ip6)
+            {
+                return Err(SocketError::Tx(crate::TxError::Unreachable));
+            }
+        }
         if let Some(override_src) = opts.src_ip6.filter(|a| !a.is_unspecified()) {
             if !self.is_valid_ipv6_src_on_if(sock.net_ns_id, dst_ip6, override_src, out_ifindex) {
                 return Err(SocketError::InvalidState);

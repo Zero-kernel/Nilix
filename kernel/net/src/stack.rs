@@ -9151,6 +9151,11 @@ pub fn resolve_ipv4_udp_egress_src(
                 }
                 return Ok(cfg.our_ip);
             }
+            if crate::is_virtual_ifindex(ifidx) {
+                let (_mtu, primary_ip, _mac) =
+                    resolve_virtual_egress_meta(net_ns_id, ifidx).ok_or(TxError::LinkDown)?;
+                return explicit_src.or(primary_ip).ok_or(TxError::LinkDown);
+            }
             return Err(TxError::Unreachable);
         }
         return Ok(explicit_src.unwrap_or_else(|| select_source_ip(local_ip, dst_ip, net_ns_id)));
@@ -9170,9 +9175,6 @@ pub fn resolve_ipv4_udp_egress_src(
             return Ok(Ipv4Addr::LOCALHOST);
         }
         if ifidx == crate::route::IFINDEX_LO {
-            if dst_ip.is_multicast() {
-                return Ok(explicit_src.unwrap_or(Ipv4Addr::LOCALHOST));
-            }
             let local_eth0 = tx_net_config(net_ns_id)
                 .ok()
                 .is_some_and(|cfg| cfg.our_ip == dst_ip);
