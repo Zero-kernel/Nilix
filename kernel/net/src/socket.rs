@@ -3057,6 +3057,9 @@ impl SocketState {
     pub fn set_so_timestamp(&self, enabled: bool) {
         self.opt_timestamp_mode
             .store(if enabled { 1 } else { 0 }, Ordering::Release);
+        if enabled {
+            self.sync_timestamp_tracking_to_attached_tcp();
+        }
     }
 
     /// `SO_TIMESTAMPNS` option.
@@ -3071,13 +3074,26 @@ impl SocketState {
     pub fn set_so_timestampns(&self, enabled: bool) {
         self.opt_timestamp_mode
             .store(if enabled { 2 } else { 0 }, Ordering::Release);
+        if enabled {
+            self.sync_timestamp_tracking_to_attached_tcp();
+        }
     }
 
     /// Copy the listener's receive timestamp mode onto a newly accepted child socket.
     #[inline]
     pub(crate) fn set_timestamp_mode(&self, mode: u8) {
-        self.opt_timestamp_mode
-            .store(mode.min(2), Ordering::Release);
+        let clamped = mode.min(2);
+        self.opt_timestamp_mode.store(clamped, Ordering::Release);
+        if clamped != 0 {
+            self.sync_timestamp_tracking_to_attached_tcp();
+        }
+    }
+
+    fn sync_timestamp_tracking_to_attached_tcp(&self) {
+        let mut tcp_guard = self.tcp.lock();
+        if let Some(ref mut tcp_state) = *tcp_guard {
+            tcp_state.control.enable_rx_ts_tracking();
+        }
     }
 
     /// `IP_RECVERR` option.
@@ -4166,7 +4182,10 @@ impl SocketState {
     }
 
     /// Install a TCP control block for this socket.
-    fn attach_tcp(&self, control: TcpControlBlock) -> Result<(), SocketError> {
+    fn attach_tcp(&self, mut control: TcpControlBlock) -> Result<(), SocketError> {
+        if self.timestamp_mode() != 0 {
+            control.enable_rx_ts_tracking();
+        }
         let state = TcpSocketState::try_new(control)?;
         state.state_waiters.bind_socket_id(self.id);
         state.data_waiters.bind_socket_id(self.id);
@@ -7179,6 +7198,9 @@ impl SocketTable {
         }
         if apply_keepalive {
             sock.apply_keepalive_to_tcb(&mut next.control);
+        }
+        if sock.timestamp_mode() != 0 {
+            next.control.enable_rx_ts_tracking();
         }
         let _ = sock.take_pending_error_if(110);
         *g = Some(next);
@@ -14663,6 +14685,9 @@ impl SocketTable {
                                 if let Ok(reserved) = self
                                     .try_reserve_ns_recv_staged(listener.net_ns_id, payload.len())
                                 {
+                                    if child.timestamp_mode() != 0 {
+                                        tcb.enable_rx_ts_tracking();
+                                    }
                                     if tcb.try_enqueue_rx_bytes(payload).is_ok() {
                                         // Transfer the staged namespace recv quota
                                         // directly into the child's mirror so no
@@ -30120,6 +30145,21 @@ mod tests {
             20_000,
             100,
         );
+        // With timestamp tracking disabled (default), enqueueing does NOT allocate
+        // rx_ts_marks storage and cannot fail ENOMEM on mark vector growth.
+        tcb.rx_ts_marks_fail_next_growth_for_test();
+        tcb.try_enqueue_rx_bytes_at(b"0", 500_000)
+            .expect("untracked enqueue skips mark allocation");
+        assert_eq!(tcb.rx_ts_marks_backing_capacity(), 0);
+        tcb.recv_buffer.drain_prefix(1);
+        tcb.advance_rx_timestamps(1);
+
+        // Enable timestamp tracking (mirrors setsockopt(SO_TIMESTAMP/SO_TIMESTAMPNS)).
+        // The armed growth fault above was never consumed while untracked, so the
+        // first tracked write hits it without mutating recv_buffer, and retry succeeds.
+        tcb.enable_rx_ts_tracking();
+        assert!(tcb.try_enqueue_rx_bytes_at(b"skip", 999).is_err());
+        assert!(tcb.recv_buffer.is_empty());
         tcb.try_enqueue_rx_bytes_at(b"AAAAA", 1_000_000_001)
             .expect("append seg A");
         tcb.try_enqueue_rx_bytes_at(b"BBBBB", 2_000_000_002)

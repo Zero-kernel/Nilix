@@ -11338,68 +11338,25 @@ pub fn transmit_udp_multicast_tos_opts_if(
             s
         }
     });
-    // Retain the effective sending multicast interface for the local loopback copy
-    // (Linux `ip_mc_output` preserves the outgoing device even when TTL == 0 suppresses
-    // wire transmission).
+    // Resolve one authoritative outgoing multicast interface purely from
+    // interface selection (`IP_PKTINFO.ipi_ifindex` / `IP_MULTICAST_IF`) or
+    // default route, independent of `IP_MULTICAST_LOOP` and `ipi_spec_dst`.
     let mcast_out_ifindex = if explicit_loopback_if {
         crate::route::IFINDEX_LO
     } else if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
         ifidx
-    } else if is_local_virtual_ip(net_ns_id, resolved_src) {
-        let mut found = None;
-        if let Ok(veths) = crate::veth::list_veth_links(net_ns_id) {
-            found = veths
-                .iter()
-                .find(|v| v.addrs.iter().any(|a| a.addr == resolved_src))
-                .map(|v| v.ifindex);
-        }
-        if found.is_none() {
-            if let Ok(bridges) = crate::bridge::list_bridges(net_ns_id) {
-                found = bridges
-                    .iter()
-                    .find(|b| b.addrs.iter().any(|a| a.addr == resolved_src))
-                    .map(|b| b.ifindex);
-            }
-        }
-        if found.is_none() {
-            if let Ok(tuntaps) = crate::tuntap::list_tuntap_links(net_ns_id) {
-                found = tuntaps
-                    .iter()
-                    .find(|t| t.addrs.iter().any(|a| a.addr == resolved_src))
-                    .map(|t| t.ifindex);
-            }
-        }
-        if found.is_none() {
-            if let Ok(vlans) = crate::vlan::list_vlans_in_ns(net_ns_id) {
-                found = vlans
-                    .iter()
-                    .find(|v| v.addrs.iter().flatten().any(|a| a.addr == resolved_src))
-                    .map(|v| v.ifindex);
-            }
-        }
-        found.unwrap_or(crate::route::IFINDEX_LO)
-    } else if !resolved_src.is_loopback() && crate::socket::netns_eth0_is_up(net_ns_id) {
+    } else if crate::socket::netns_eth0_is_up(net_ns_id) {
         crate::route::IFINDEX_ETH0
     } else {
         crate::route::IFINDEX_LO
     };
-    if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
-        if ifidx != crate::route::IFINDEX_LO
-            && ifidx != crate::route::IFINDEX_ETH0
-            && !crate::is_virtual_ifindex(ifidx)
-        {
-            return Err(TxError::Unreachable);
-        }
-    }
-    // Multicast wire transmission is implemented only on `lo` and `eth0`.
-    // When `IP_MULTICAST_LOOP` is disabled and `ttl > 0`, reject unsupported
-    // egress links (e.g. `veth`/`bridge`/`tuntap`/`vlan`) up front rather than
-    // silently returning `Ok(())` without transmitting anywhere.
-    if !mcast_loop
-        && ttl > 0
-        && !explicit_loopback_if
-        && mcast_out_ifindex != crate::route::IFINDEX_ETH0
-    {
+    // Multicast egress is supported only on `lo` and `eth0`. Reject any
+    // unsupported interface (e.g. `veth`/`bridge`/`tuntap`/`vlan` or unknown
+    // ifindex) uniformly before dispatch, independent of `IP_MULTICAST_LOOP`.
+    if !matches!(
+        mcast_out_ifindex,
+        crate::route::IFINDEX_LO | crate::route::IFINDEX_ETH0
+    ) {
         return Err(TxError::Unreachable);
     }
 
@@ -11528,9 +11485,8 @@ pub fn transmit_udp_multicast_tos_opts_if(
     let mut wire_denied = false;
     let mut wire_mtu_exceeded = false;
     if ttl > 0
-        && !explicit_loopback_if
+        && mcast_out_ifindex == crate::route::IFINDEX_ETH0
         && !resolved_src.is_loopback()
-        && out_ifindex_override.is_none_or(|i| i == crate::route::IFINDEX_ETH0)
         && crate::socket::netns_eth0_is_up(net_ns_id)
     {
         let eth0_mtu = if net_ns_id == 0 {

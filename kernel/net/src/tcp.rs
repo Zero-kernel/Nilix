@@ -1365,6 +1365,10 @@ pub struct TcpControlBlock {
     /// reads and `MSG_PEEK` always report the timestamp of the last packet actually returned.
     rx_ts_marks: AdmittedVec<(u64, u64)>,
     rx_ts_head: usize,
+    /// True once `SO_TIMESTAMP` or `SO_TIMESTAMPNS` has been enabled (or inherited)
+    /// on this socket. Sockets that never enable receive timestamps skip per-segment
+    /// mark and OOO span allocation so tiny writes cannot hit `SocketPayload` OOM.
+    rx_ts_tracking: bool,
     /// Out-of-order receive queue (sorted by sequence number)
     pub(crate) ooo_queue: AdmittedVec<OooSegment>,
 
@@ -1606,6 +1610,7 @@ impl TcpControlBlock {
             rx_ts_consumed_bytes: 0,
             rx_ts_marks: AdmittedVec::new(HeapClass::SocketPayload),
             rx_ts_head: 0,
+            rx_ts_tracking: false,
             ooo_queue: AdmittedVec::new(HeapClass::SocketPayload),
             fin_sent: false,
             fin_sent_time: 0,
@@ -1691,8 +1696,29 @@ impl TcpControlBlock {
         self.snd_nxt.wrapping_sub(self.snd_una)
     }
 
-    /// Atomically reserve timestamp-mark capacity and append `bytes` to `recv_buffer`,
-    /// recording the current wall-clock arrival time at the new stream boundary.
+    /// Enable per-segment arrival timestamp boundary tracking on this TCB.
+    ///
+    /// If unread bytes are already buffered from before timestamping was enabled,
+    /// seeds a best-effort mark at the current buffer tail using `last_rx_realtime_ns`.
+    pub(crate) fn enable_rx_ts_tracking(&mut self) {
+        if self.rx_ts_tracking {
+            return;
+        }
+        self.rx_ts_tracking = true;
+        if !self.recv_buffer.is_empty()
+            && self.rx_ts_head >= self.rx_ts_marks.len()
+            && self.last_rx_realtime_ns != 0
+            && self.rx_ts_marks.ensure_capacity_for(1).is_ok()
+        {
+            let end_off = self
+                .rx_ts_consumed_bytes
+                .saturating_add(self.recv_buffer.len() as u64);
+            self.push_rx_timestamp_mark_reserved(end_off, self.last_rx_realtime_ns);
+        }
+    }
+
+    /// Atomically reserve timestamp-mark capacity (when tracking is active) and
+    /// append `bytes` to `recv_buffer`, recording the current wall-clock arrival time.
     ///
     /// If either `rx_ts_marks` or `recv_buffer` admission fails, neither queue is
     /// mutated, leaving all existing unread data and timestamps intact.
@@ -1702,20 +1728,26 @@ impl TcpControlBlock {
         self.try_enqueue_rx_bytes_at(bytes, now_ns)
     }
 
-    /// Atomically reserve timestamp-mark capacity and append `bytes` to `recv_buffer`
-    /// with an explicit wall-clock arrival timestamp (ns since epoch).
+    /// Atomically reserve timestamp-mark capacity (when tracking is active) and
+    /// append `bytes` to `recv_buffer` with an explicit arrival timestamp (ns since epoch).
     pub(crate) fn try_enqueue_rx_bytes_at(&mut self, bytes: &[u8], now_ns: u64) -> Result<(), ()> {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.rx_ts_marks.ensure_capacity_for(1).map_err(|_| ())?;
+        if self.rx_ts_tracking {
+            self.rx_ts_marks.ensure_capacity_for(1).map_err(|_| ())?;
+        }
         self.recv_buffer
             .try_extend_from_slice(bytes)
             .map_err(|_| ())?;
-        let end_off = self
-            .rx_ts_consumed_bytes
-            .saturating_add(self.recv_buffer.len() as u64);
-        self.push_rx_timestamp_mark_reserved(end_off, now_ns);
+        if self.rx_ts_tracking {
+            let end_off = self
+                .rx_ts_consumed_bytes
+                .saturating_add(self.recv_buffer.len() as u64);
+            self.push_rx_timestamp_mark_reserved(end_off, now_ns);
+        } else {
+            self.last_rx_realtime_ns = now_ns;
+        }
         Ok(())
     }
 
@@ -2164,7 +2196,10 @@ impl TcpControlBlock {
         // per-range arrival timestamps.
         let new_seg = if overlaps == 0 {
             let mut ts_spans = AdmittedVec::new(HeapClass::SocketPayload);
-            if !seg_data.is_empty() && ts_spans.try_push((seg_data.len(), now_ns)).is_err() {
+            if self.rx_ts_tracking
+                && !seg_data.is_empty()
+                && ts_spans.try_push((seg_data.len(), now_ns)).is_err()
+            {
                 return 0;
             }
             OooSegment {
@@ -2202,7 +2237,7 @@ impl TcpControlBlock {
                     spans.try_push((end, ts)).map_err(|_| ())
                 };
 
-            let mut new_emitted = new_len == 0;
+            let mut new_emitted = !self.rx_ts_tracking || new_len == 0;
             for existing in &self.ooo_queue {
                 let ex_data_end = existing.seq.wrapping_add(existing.data.len() as u32);
                 let ex_seq_end = ex_data_end.wrapping_add(if existing.fin { 1 } else { 0 });
@@ -2215,6 +2250,9 @@ impl TcpControlBlock {
                     merged_data.as_mut_slice()[offset..offset + len]
                         .copy_from_slice(&existing.data.as_slice()[..len]);
 
+                    if !self.rx_ts_tracking {
+                        continue;
+                    }
                     // Replay existing segment's timestamp spans around `[new_offset..new_end)`.
                     let mut prev_local = 0usize;
                     let fallback_span = [(len, now_ns)];
@@ -2338,22 +2376,24 @@ impl TcpControlBlock {
                     let useful_len = useful.len() as u32;
                     let take_end = skip + useful.len();
                     let span_count = self.ooo_queue.front().unwrap().ts_spans.len();
-                    let mut needed_marks = 0usize;
-                    for idx in 0..span_count {
-                        let (span_end, _) = self.ooo_queue.front().unwrap().ts_spans[idx];
-                        if span_end.min(take_end) > skip {
-                            needed_marks += 1;
+                    if self.rx_ts_tracking {
+                        let mut needed_marks = 0usize;
+                        for idx in 0..span_count {
+                            let (span_end, _) = self.ooo_queue.front().unwrap().ts_spans[idx];
+                            if span_end.min(take_end) > skip {
+                                needed_marks += 1;
+                            }
                         }
-                    }
-                    // Reserve timestamp-mark capacity BEFORE extending `recv_buffer` so
-                    // an admission failure leaves both queues untouched and never
-                    // overwrites an earlier unread timestamp.
-                    if self
-                        .rx_ts_marks
-                        .ensure_capacity_for(needed_marks.max(1))
-                        .is_err()
-                    {
-                        break;
+                        // Reserve timestamp-mark capacity BEFORE extending `recv_buffer` so
+                        // an admission failure leaves both queues untouched and never
+                        // overwrites an earlier unread timestamp.
+                        if self
+                            .rx_ts_marks
+                            .ensure_capacity_for(needed_marks.max(1))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     let pre_stream_end = self
                         .rx_ts_consumed_bytes
@@ -2363,26 +2403,31 @@ impl TcpControlBlock {
                     if self.recv_buffer.try_extend_from_slice(useful).is_err() {
                         break;
                     }
-                    let mut transferred = false;
-                    // Copy out span boundaries via index so we don't hold an immutable
-                    // borrow of `self.ooo_queue` while mutating `self.rx_ts_marks`.
-                    for idx in 0..span_count {
-                        let (span_end, span_ts) = self.ooo_queue.front().unwrap().ts_spans[idx];
-                        let clamped = span_end.min(take_end);
-                        if clamped > skip {
-                            let stream_end = pre_stream_end.saturating_add((clamped - skip) as u64);
-                            self.push_rx_timestamp_mark_reserved(stream_end, span_ts);
-                            transferred = true;
+                    if self.rx_ts_tracking {
+                        let mut transferred = false;
+                        // Copy out span boundaries via index so we don't hold an immutable
+                        // borrow of `self.ooo_queue` while mutating `self.rx_ts_marks`.
+                        for idx in 0..span_count {
+                            let (span_end, span_ts) = self.ooo_queue.front().unwrap().ts_spans[idx];
+                            let clamped = span_end.min(take_end);
+                            if clamped > skip {
+                                let stream_end =
+                                    pre_stream_end.saturating_add((clamped - skip) as u64);
+                                self.push_rx_timestamp_mark_reserved(stream_end, span_ts);
+                                transferred = true;
+                            }
                         }
-                    }
-                    if !transferred {
-                        let end_off = self
-                            .rx_ts_consumed_bytes
-                            .saturating_add(self.recv_buffer.len() as u64);
-                        self.push_rx_timestamp_mark_reserved(
-                            end_off,
-                            crate::socket::socket_wait_hooks_realtime_ns(),
-                        );
+                        if !transferred {
+                            let end_off = self
+                                .rx_ts_consumed_bytes
+                                .saturating_add(self.recv_buffer.len() as u64);
+                            self.push_rx_timestamp_mark_reserved(
+                                end_off,
+                                crate::socket::socket_wait_hooks_realtime_ns(),
+                            );
+                        }
+                    } else {
+                        self.last_rx_realtime_ns = crate::socket::socket_wait_hooks_realtime_ns();
                     }
                     self.rcv_nxt = self.rcv_nxt.wrapping_add(useful_len);
                     delivered = delivered.saturating_add(useful_len);
