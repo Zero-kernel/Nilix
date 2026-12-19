@@ -21820,6 +21820,9 @@ impl SocketTable {
             if !Self::is_known_ipv6_ifindex(sock.net_ns_id.0, ifidx) {
                 return Err(SocketError::InvalidProtocol);
             }
+            if dst_ip6.is_loopback() && ifidx != crate::route::IFINDEX_LO {
+                return Err(SocketError::Tx(crate::TxError::Unreachable));
+            }
         }
         let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
         ctx.remote_port = dst_port;
@@ -30278,6 +30281,25 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, SocketError::InvalidState);
+
+        // Non-loopback IPV6_PKTINFO out_ifindex for destination `::1` must be rejected
+        // before autobind so local delivery never labels `::1` with a veth index.
+        let lo_err = table
+            .send_udp_v6_loopback_opts(
+                &tx_sock,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                29_707,
+                UdpV6SendOpts {
+                    out_ifindex: Some(if_a),
+                    ..UdpV6SendOpts::default()
+                },
+                b"bad-if",
+            )
+            .unwrap_err();
+        assert_eq!(lo_err, SocketError::Tx(crate::TxError::Unreachable));
+        assert!(tx_sock.local_port().is_none());
 
         let _ = crate::veth::delete_veth_link(ns.0, if_a);
         table.close(tx_sock.id);
