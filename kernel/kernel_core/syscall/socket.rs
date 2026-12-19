@@ -5838,7 +5838,18 @@ fn send_udp_payload_with_cmsg(
 
     if dst_ip.is_multicast() {
         let mcast_if = socket.multicast_if();
-        let mcast_src = if has_per_msg_src {
+        // Keep the multicast egress interface independent of `ipi_spec_dst`:
+        // Linux retains `IP_MULTICAST_IF` whenever `IP_PKTINFO` leaves `ipi_ifindex == 0`.
+        let mcast_if_override = if ifindex_override.is_some() {
+            ifindex_override
+        } else if !mcast_if.is_unspecified() {
+            resolve_local_ip_ifindex_in_ns(socket.net_ns_id.0, mcast_if)
+        } else {
+            None
+        };
+        let mcast_src = if let Some(s) = src_override {
+            s
+        } else if ifindex_override.is_some() {
             src_ip
         } else if !mcast_if.is_unspecified() {
             mcast_if
@@ -5872,7 +5883,7 @@ fn send_udp_payload_with_cmsg(
                     eff_mcast_ttl,
                     eff_tos,
                     socket.multicast_loop(),
-                    ifindex_override,
+                    mcast_if_override,
                 )
                 .map_err(tx_error_to_syscall)?;
                 net::socket_table().commit_udp_send(socket, chunk.len());
@@ -5899,7 +5910,7 @@ fn send_udp_payload_with_cmsg(
             eff_mcast_ttl,
             eff_tos,
             socket.multicast_loop(),
-            ifindex_override,
+            mcast_if_override,
         )
         .map_err(tx_error_to_syscall)?;
         net::socket_table().commit_udp_send(socket, data.len());
@@ -11502,12 +11513,17 @@ mod tests {
         sock.set_so_timestampns(true);
         assert!(!sock.so_timestamp());
         assert!(sock.so_timestampns());
+        // Disabling SO_TIMESTAMP clears SO_TIMESTAMPNS as well (Linux net/core/sock.c).
+        sock.set_so_timestamp(false);
+        assert!(!sock.so_timestamp());
+        assert!(!sock.so_timestampns());
+        assert_eq!(sock.timestamp_mode(), 0);
 
         sock.set_so_timestamp(true);
         assert!(sock.so_timestamp());
         assert!(!sock.so_timestampns());
-
-        sock.set_so_timestamp(false);
+        // Disabling SO_TIMESTAMPNS clears SO_TIMESTAMP as well.
+        sock.set_so_timestampns(false);
         assert!(!sock.so_timestamp());
         assert!(!sock.so_timestampns());
         assert_eq!(sock.timestamp_mode(), 0);

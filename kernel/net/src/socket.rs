@@ -3052,15 +3052,11 @@ impl SocketState {
     }
 
     /// Set `SO_TIMESTAMP` option atomically (mutually exclusive with `SO_TIMESTAMPNS`).
+    /// Per Linux `net/core/sock.c`, disabling either option clears both receive timestamp modes.
     #[inline]
     pub fn set_so_timestamp(&self, enabled: bool) {
-        if enabled {
-            self.opt_timestamp_mode.store(1, Ordering::Release);
-        } else {
-            let _ =
-                self.opt_timestamp_mode
-                    .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
+        self.opt_timestamp_mode
+            .store(if enabled { 1 } else { 0 }, Ordering::Release);
     }
 
     /// `SO_TIMESTAMPNS` option.
@@ -3070,15 +3066,18 @@ impl SocketState {
     }
 
     /// Set `SO_TIMESTAMPNS` option atomically (mutually exclusive with `SO_TIMESTAMP`).
+    /// Per Linux `net/core/sock.c`, disabling either option clears both receive timestamp modes.
     #[inline]
     pub fn set_so_timestampns(&self, enabled: bool) {
-        if enabled {
-            self.opt_timestamp_mode.store(2, Ordering::Release);
-        } else {
-            let _ =
-                self.opt_timestamp_mode
-                    .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
+        self.opt_timestamp_mode
+            .store(if enabled { 2 } else { 0 }, Ordering::Release);
+    }
+
+    /// Copy the listener's receive timestamp mode onto a newly accepted child socket.
+    #[inline]
+    pub(crate) fn set_timestamp_mode(&self, mode: u8) {
+        self.opt_timestamp_mode
+            .store(mode.min(2), Ordering::Release);
     }
 
     /// `IP_RECVERR` option.
@@ -14571,6 +14570,7 @@ impl SocketTable {
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
                 child.inherit_keepalive_from(&listener);
+                child.set_timestamp_mode(listener.timestamp_mode());
                 child.set_owner_host_uid(listener.owner_host_uid());
 
                 // Create server-side TCB in SynReceived state
@@ -14986,6 +14986,7 @@ impl SocketTable {
                 let inherited_cc = listener.tcp_congestion();
                 child.set_tcp_congestion(inherited_cc);
                 child.inherit_keepalive_from(&listener);
+                child.set_timestamp_mode(listener.timestamp_mode());
                 child.set_owner_host_uid(listener.owner_host_uid());
                 child.bind_local(dst_ip, header.dst_port);
                 child.set_remote(src_ip, header.src_port);
@@ -21783,6 +21784,11 @@ impl SocketTable {
         if src_ip6.is_multicast() {
             return false;
         }
+        // RFC 3542 §6.6: loopback source `::1` is incompatible with any non-loopback
+        // egress interface.
+        if src_ip6.is_loopback() && out_ifindex != 0 && out_ifindex != crate::route::IFINDEX_LO {
+            return false;
+        }
         if src_ip6.is_link_local() {
             if out_ifindex != 0 && out_ifindex != crate::route::IFINDEX_LO {
                 return crate::stack::resolve_ipv6_link_local_for_if(net_ns_id.0, out_ifindex)
@@ -22930,6 +22936,7 @@ impl SocketTable {
                         let inherited_cc = listener.tcp_congestion();
                         child.set_tcp_congestion(inherited_cc);
                         child.inherit_keepalive_from(&listener);
+                        child.set_timestamp_mode(listener.timestamp_mode());
                         child.set_owner_host_uid(listener.owner_host_uid());
                         let folded_local = fold_ipv6_for_isn(dst_ip6);
                         let folded_remote = fold_ipv6_for_isn(src_ip6);
@@ -25316,6 +25323,7 @@ mod tests {
                 seq: 10,
                 data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[7, 8, 9])
                     .expect("OOO payload admission"),
+                ts_spans: AdmittedVec::new(HeapClass::SocketPayload),
                 fin: false,
             })
             .map_err(|_| ())
@@ -29730,6 +29738,7 @@ mod tests {
         v4_listener.set_tcp_keepidle(60);
         v4_listener.set_tcp_keepintvl(10);
         v4_listener.set_tcp_keepcnt(5);
+        v4_listener.set_so_timestampns(true);
         table
             .bind_tcp(
                 &v4_listener,
@@ -29808,6 +29817,7 @@ mod tests {
         );
         let v4_child = v4_listener.pop_accept_ready().expect("accepted v4 child");
         assert!(v4_child.keepalive());
+        assert!(v4_child.so_timestampns());
         assert_eq!(v4_child.tcp_keepidle(), 60);
         assert_eq!(v4_child.tcp_keepintvl(), 10);
         assert_eq!(v4_child.tcp_keepcnt(), 5);
@@ -29857,6 +29867,7 @@ mod tests {
             .pop_accept_ready()
             .expect("accepted SYN-cookie child");
         assert!(cookie_child.keepalive());
+        assert!(cookie_child.so_timestampns());
         assert_eq!(cookie_child.tcp_keepidle(), 60);
         assert_eq!(cookie_child.tcp_keepintvl(), 10);
         assert_eq!(cookie_child.tcp_keepcnt(), 5);
@@ -29879,6 +29890,7 @@ mod tests {
         v6_listener.set_tcp_keepidle(90);
         v6_listener.set_tcp_keepintvl(15);
         v6_listener.set_tcp_keepcnt(4);
+        v6_listener.set_so_timestamp(true);
         table
             .bind_tcp_v6(
                 &v6_listener,
@@ -29924,6 +29936,7 @@ mod tests {
         let _ = table.handle_tcp_v6_segment(ns, peer_ip6, server_ip6, &ack_v6, &[]);
         let v6_child = v6_listener.pop_accept_ready().expect("accepted v6 child");
         assert!(v6_child.keepalive());
+        assert!(v6_child.so_timestamp());
         assert_eq!(v6_child.tcp_keepidle(), 90);
         assert_eq!(v6_child.tcp_keepintvl(), 15);
         assert_eq!(v6_child.tcp_keepcnt(), 4);
@@ -30178,6 +30191,35 @@ mod tests {
         tcb.recv_buffer.drain_prefix(2);
         tcb.advance_rx_timestamps(2);
         assert_eq!(tcb.rx_timestamp_for_len(5), 2_000_000_002);
+        tcb.recv_buffer.drain_prefix(5);
+        tcb.advance_rx_timestamps(5);
+
+        // >64 distinct one-byte segments must preserve every unread boundary without truncation.
+        for i in 1u64..=70 {
+            tcb.recv_buffer
+                .try_extend_from_slice(&[b'x'])
+                .expect("append 1-byte seg");
+            tcb.record_rx_timestamp_at(10_000 + i);
+        }
+        assert_eq!(tcb.rx_timestamp_for_len(64), 10_064);
+        assert_eq!(tcb.rx_timestamp_for_len(65), 10_065);
+        assert_eq!(tcb.rx_timestamp_for_len(70), 10_070);
+        tcb.recv_buffer.drain_prefix(70);
+        tcb.advance_rx_timestamps(70);
+
+        // Out-of-order reassembly preserves original arrival timestamps across merging and drain.
+        tcb.rcv_nxt = 100;
+        assert_eq!(tcb.ooo_insert_at(105, b"BBBBB", false, 5_000_000), 5);
+        assert_eq!(tcb.ooo_insert_at(110, b"CCCCC", false, 6_000_000), 10);
+        tcb.recv_buffer
+            .try_extend_from_slice(b"AAAAA")
+            .expect("append gap filler A");
+        tcb.record_rx_timestamp_at(9_000_000);
+        tcb.rcv_nxt = 105;
+        assert_eq!(tcb.ooo_drain_contiguous(), 10);
+        assert_eq!(tcb.rx_timestamp_for_len(5), 9_000_000);
+        assert_eq!(tcb.rx_timestamp_for_len(10), 5_000_000);
+        assert_eq!(tcb.rx_timestamp_for_len(15), 6_000_000);
     }
 
     #[test]
@@ -30222,6 +30264,14 @@ mod tests {
             Some(if_a),
             None,
             ll_b,
+        ));
+        // RFC 3542 §6.6: loopback source `::1` is rejected when paired with a non-loopback interface.
+        assert!(!table.is_valid_ipv6_src_for_send(
+            &ds_sock,
+            crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+            None,
+            Some(if_a),
+            crate::ipv6::Ipv6Addr::LOOPBACK,
         ));
 
         let _ = crate::veth::delete_veth_link(ns.0, if_a);

@@ -9139,6 +9139,9 @@ pub fn resolve_ipv4_udp_egress_src(
             return Ok(Ipv4Addr::LOCALHOST);
         }
         if ifidx == crate::route::IFINDEX_LO {
+            if dst_ip.is_multicast() {
+                return Ok(explicit_src.unwrap_or(Ipv4Addr::LOCALHOST));
+            }
             let local_eth0 = tx_net_config(net_ns_id)
                 .ok()
                 .is_some_and(|cfg| cfg.our_ip == dst_ip);
@@ -9171,6 +9174,9 @@ pub fn resolve_ipv4_udp_egress_src(
     }
 
     // No explicit egress ifindex: check whether the packet routes via loopback, virtual, or eth0.
+    if dst_ip.is_multicast() {
+        return Ok(explicit_src.unwrap_or_else(|| select_source_ip(local_ip, dst_ip, net_ns_id)));
+    }
     if dst_ip.is_loopback() {
         return Ok(explicit_src
             .filter(|ip| ip.is_valid_loopback_source())
@@ -11311,8 +11317,8 @@ pub fn transmit_udp_multicast_tos_opts_if(
     if udp_hdr.length as usize != datagram.len() {
         return Err(TxError::InvalidBuffer);
     }
-    let explicit_loopback_if = src_ip.is_some_and(|ip| ip.is_loopback())
-        || out_ifindex_override == Some(crate::route::IFINDEX_LO);
+    let explicit_loopback_if = out_ifindex_override == Some(crate::route::IFINDEX_LO)
+        || (out_ifindex_override.is_none() && src_ip.is_some_and(|ip| ip.is_loopback()));
     // Re-validate caller-supplied source IP against live local interface IPs in
     // `net_ns_id` to prevent unprivileged IPv4 source spoofing (and TOCTOU across
     // interface reconfiguration).
@@ -11504,6 +11510,7 @@ pub fn transmit_udp_multicast_tos_opts_if(
     let mut wire_mtu_exceeded = false;
     if ttl > 0
         && !explicit_loopback_if
+        && !resolved_src.is_loopback()
         && out_ifindex_override.is_none_or(|i| i == crate::route::IFINDEX_ETH0)
         && crate::socket::netns_eth0_is_up(net_ns_id)
     {
