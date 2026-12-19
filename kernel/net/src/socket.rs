@@ -22309,7 +22309,42 @@ impl SocketTable {
         header: &TcpHeader,
         payload: &[u8],
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
-        self.handle_tcp_v6_segment_on_if(net_ns_id, src_ip6, dst_ip6, header, payload, None)
+        let mut accepted = 0usize;
+        self.handle_tcp_v6_segment_on_if_inner(
+            net_ns_id,
+            src_ip6,
+            dst_ip6,
+            header,
+            payload,
+            None,
+            &mut accepted,
+        )
+    }
+
+    /// Process one incoming IPv6 TCP segment and also return the exact payload byte
+    /// count accepted into the receiver's `recv_buffer` under its TCP lock.
+    pub(crate) fn handle_tcp_v6_segment_counted(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+    ) -> (
+        usize,
+        Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)>,
+    ) {
+        let mut accepted = 0usize;
+        let reply = self.handle_tcp_v6_segment_on_if_inner(
+            net_ns_id,
+            src_ip6,
+            dst_ip6,
+            header,
+            payload,
+            None,
+            &mut accepted,
+        );
+        (accepted, reply)
     }
 
     /// Process one incoming IPv6 TCP segment along with optional external link
@@ -22322,6 +22357,29 @@ impl SocketTable {
         header: &TcpHeader,
         payload: &[u8],
         ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+    ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
+        let mut accepted = 0usize;
+        self.handle_tcp_v6_segment_on_if_inner(
+            net_ns_id,
+            src_ip6,
+            dst_ip6,
+            header,
+            payload,
+            ingress_link,
+            &mut accepted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_tcp_v6_segment_on_if_inner(
+        &self,
+        net_ns_id: NamespaceId,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        header: &TcpHeader,
+        payload: &[u8],
+        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        accepted_out: &mut usize,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let conn_key = (
             net_ns_id,
@@ -22540,6 +22598,7 @@ impl SocketTable {
                                         self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
                                     {
                                         if tcb.try_enqueue_rx_bytes(&payload[..take]).is_ok() {
+                                            *accepted_out = take;
                                             tcb.ns_charged_recv_bytes = tcb
                                                 .ns_charged_recv_bytes
                                                 .saturating_add(reserved_charge);
@@ -22720,6 +22779,7 @@ impl SocketTable {
                                             self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
                                         {
                                             if tcb.try_enqueue_rx_bytes(&trimmed[..take]).is_ok() {
+                                                *accepted_out = take;
                                                 tcb.ns_charged_recv_bytes = tcb
                                                     .ns_charged_recv_bytes
                                                     .saturating_add(reserved_charge);
@@ -23162,30 +23222,31 @@ impl SocketTable {
                     return Err(SocketError::NoMemory);
                 }
             };
-            let _ = crate::stack::deliver_loopback_v6_chain(
+            let delivered = crate::stack::deliver_loopback_v6_tcp_counted(
                 sock.net_ns_id.0,
                 lip6,
                 rip6,
-                crate::ipv6::IPV6_NEXT_TCP,
                 hops,
                 tc,
                 seg.as_slice(),
             );
-            let (accepted, peer_window_full) = if let Some(ref peer_sock) = peer_opt {
-                let peer_guard = peer_sock.tcp.lock();
-                match peer_guard.as_ref() {
-                    Some(peer_st) => {
-                        let delta = peer_st.control.rcv_nxt.wrapping_sub(chunk_seq);
-                        let acc = if delta <= n as u32 { delta as usize } else { 0 };
-                        let full = peer_st.control.recv_buffer.len() >= TCP_MAX_RECV_BUFFER_BYTES;
-                        (acc, full)
+            let accepted = match delivered {
+                Ok(acc) => {
+                    if peer_opt.is_some() {
+                        acc.min(n)
+                    } else {
+                        n
                     }
-                    None => (0, false),
                 }
-            } else {
-                (n, false)
+                Err(_) => 0,
             };
             if accepted < n {
+                let peer_window_full =
+                    peer_opt.as_ref().is_some_and(|peer_sock| {
+                        peer_sock.tcp.lock().as_ref().is_some_and(|st| {
+                            st.control.recv_buffer.len() >= TCP_MAX_RECV_BUFFER_BYTES
+                        })
+                    });
                 let sock_closed = {
                     let mut tcp_guard = sock.tcp.lock();
                     if let Some(ref mut tcp_st) = *tcp_guard {
@@ -23217,6 +23278,7 @@ impl SocketTable {
 
     /// Send a TCP FIN over an active native IPv6 loopback connection (`shutdown(SHUT_WR)`).
     pub fn tcp_v6_shutdown_wr(&self, sock: &SocketArc) -> Result<(), SocketError> {
+        let _operation = self.lock_socket_operation(sock);
         let meta = sock.meta_snapshot();
         let (Some(lip6), Some(lport), Some(rip6), Some(rport)) = (
             meta.local_ip6.map(crate::ipv6::Ipv6Addr),

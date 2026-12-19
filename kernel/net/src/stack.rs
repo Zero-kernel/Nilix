@@ -7904,6 +7904,31 @@ pub fn deliver_loopback_v6_chain_on_if(
         l4_payload,
         false,
     )
+    .map(|_| ())
+}
+
+/// Deliver one IPv6 TCP loopback segment synchronously and return the exact payload
+/// byte count accepted by the receiver under its TCP lock on the first hop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_loopback_v6_tcp_counted(
+    net_ns_id: u64,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    hop_limit: u8,
+    traffic_class: u8,
+    l4_payload: &[u8],
+) -> Result<usize, TxError> {
+    deliver_loopback_v6_chain_on_if_inner(
+        net_ns_id,
+        crate::route::IFINDEX_LO,
+        src,
+        dst,
+        IPV6_NEXT_TCP,
+        hop_limit.max(1),
+        traffic_class,
+        l4_payload,
+        false,
+    )
 }
 
 /// Deliver an IPv6 packet locally preserving an explicit `hop_limit == 0` verbatim
@@ -7930,6 +7955,7 @@ pub fn deliver_loopback_v6_chain_on_if_verbatim(
         l4_payload,
         true,
     )
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7943,7 +7969,7 @@ fn deliver_loopback_v6_chain_on_if_inner(
     traffic_class: u8,
     l4_payload: &[u8],
     verbatim_hop: bool,
-) -> Result<(), TxError> {
+) -> Result<usize, TxError> {
     if ingress_ifindex == crate::route::IFINDEX_LO && !netns_has_live_loopback(net_ns_id) {
         return Err(TxError::LinkDown);
     }
@@ -7987,6 +8013,7 @@ fn deliver_loopback_v6_chain_on_if_inner(
         let stats = rx_ingress_net_stats();
         let mut current = Some(initial_pkt);
         let mut hop = 0usize;
+        let mut first_hop_accepted = 0usize;
         while let Some(pkt) = current.take() {
             if hop >= MAX_LOOPBACK_CHAIN {
                 NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
@@ -8016,13 +8043,17 @@ fn deliver_loopback_v6_chain_on_if_inner(
                 break;
             }
             let tcp_data = &payload[tcp_hdr.header_len()..];
-            if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
+            let (accepted, reply) = socket_table().handle_tcp_v6_segment_counted(
                 NamespaceId::new(net_ns_id),
                 hdr.src,
                 hdr.dst,
                 &tcp_hdr,
                 tcp_data,
-            ) {
+            );
+            if hop == 1 {
+                first_hop_accepted = accepted;
+            }
+            if let Some((r_src, r_dst, r_tcp)) = reply {
                 if r_tcp.len() <= u16::MAX as usize {
                     let reply_hdr = build_ipv6_header(
                         r_src,
@@ -8048,7 +8079,7 @@ fn deliver_loopback_v6_chain_on_if_inner(
                 }
             }
         }
-        return Ok(());
+        return Ok(first_hop_accepted);
     }
 
     let (sport, dport) = if (next_header == IPV6_NEXT_TCP || next_header == IPV6_NEXT_UDP)
@@ -8077,7 +8108,7 @@ fn deliver_loopback_v6_chain_on_if_inner(
     }
     kick_net_rx_softirq(cpu);
 
-    Ok(())
+    Ok(0)
 }
 
 /// Deliver a committed loopback IPv4 packet and any resulting reply chain
