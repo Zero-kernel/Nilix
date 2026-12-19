@@ -7323,149 +7323,166 @@ impl Vfs {
         context: OperationContext,
     ) -> Result<Arc<dyn Inode>, FsError> {
         let mode = context.creation_mode(mode);
-        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
-            None
-        } else {
-            let (parent, name, trailing, touched_blocking) =
-                self.observe_locks(&context, |locks| {
-                    let (parent, name, trailing) =
-                        path::resolve_parent_for_create_locks(&context, locks, input)?;
-                    Ok((parent, name, trailing, locks.touched_blocking()))
-                })?;
-            if trailing && !mode.is_dir() {
-                return Err(FsError::NotDir);
-            }
-            let stat = parent.inode.stat()?;
-            if !context.permits(&stat, false, true, true) {
-                return Err(FsError::PermDenied);
-            }
-            if !lsm::is_permissive_noop() {
-                if mode.is_dir() {
-                    lsm::hook_file_mkdir(
-                        &context.subject,
-                        stat.ino,
-                        hash_path(&name),
-                        mode.to_raw(),
-                    )
-                    .map_err(|_| FsError::PermDenied)?;
-                } else {
-                    lsm::hook_file_create(
-                        &context.subject,
-                        stat.ino,
-                        hash_path(&name),
-                        mode.to_raw(),
-                    )
-                    .map_err(|_| FsError::PermDenied)?;
-                }
-            }
-            if parent.mount.fs.is_userspace_blocking() {
-                self.observe_locks(&context, |locks| {
-                    Self::landlock_check_path(
-                        &context,
-                        locks.view(),
-                        &parent,
-                        None,
-                        Self::landlock_make_bit(mode.file_type),
-                    )
-                })?;
-                parent.mount.clear_expire_mark();
-                if parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                let fs_id = parent.inode.fs_id();
-                let mount_id = parent.mount.id;
-                let parent_ino = parent.inode.ino();
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.context(&context);
-                let created = parent
-                    .mount
-                    .fs
-                    .create(&parent.inode, &name, mode, &mutation)?;
-                topology::notify_unlocked_mutation();
-                let child_ino = created.ino();
-                let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
-                let mut mask = kernel_core::fs_notify::IN_CREATE;
-                if mode.is_dir() {
-                    mask |= kernel_core::fs_notify::IN_ISDIR;
-                }
-                kernel_core::fs_notify::emit_vfs_event_with_object(
-                    fs_id,
-                    mount_id,
-                    child_ino,
-                    Some(parent_ino),
-                    mask,
-                    0,
-                    Some(&name),
-                    obj,
-                );
-                return Ok(created);
-            }
-            Some((parent, name, touched_blocking))
-        };
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write_targeted();
-        let mutation = topology.context(&context);
-        let view = table.view.read();
-        context.revalidate()?;
-        let (current, current_name) = match preflight {
-            Some((parent, name, true)) => (view.canonical_same_mount(&parent)?, name),
-            preflight => {
-                let (current, current_name, trailing) =
-                    path::resolve_parent_for_create(&context, &view, input)?;
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (parent, name, trailing, touched_blocking) =
+                    self.observe_locks(&context, |locks| {
+                        let (parent, name, trailing) =
+                            path::resolve_parent_for_create_locks(&context, locks, input)?;
+                        Ok((parent, name, trailing, locks.touched_blocking()))
+                    })?;
                 if trailing && !mode.is_dir() {
                     return Err(FsError::NotDir);
                 }
-                if let Some((parent, name, _)) = preflight {
-                    if !current.same(&parent) || current_name != name {
-                        return Err(FsError::Again);
+                let stat = parent.inode.stat()?;
+                if !context.permits(&stat, false, true, true) {
+                    return Err(FsError::PermDenied);
+                }
+                if !lsm::is_permissive_noop() {
+                    if mode.is_dir() {
+                        lsm::hook_file_mkdir(
+                            &context.subject,
+                            stat.ino,
+                            hash_path(&name),
+                            mode.to_raw(),
+                        )
+                        .map_err(|_| FsError::PermDenied)?;
+                    } else {
+                        lsm::hook_file_create(
+                            &context.subject,
+                            stat.ino,
+                            hash_path(&name),
+                            mode.to_raw(),
+                        )
+                        .map_err(|_| FsError::PermDenied)?;
                     }
                 }
-                (current, current_name)
+                if parent.mount.fs.is_userspace_blocking() {
+                    self.observe_locks(&context, |locks| {
+                        Self::landlock_check_path(
+                            &context,
+                            locks.view(),
+                            &parent,
+                            None,
+                            Self::landlock_make_bit(mode.file_type),
+                        )
+                    })?;
+                    parent.mount.clear_expire_mark();
+                    if parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let fs_id = parent.inode.fs_id();
+                    let mount_id = parent.mount.id;
+                    let parent_ino = parent.inode.ino();
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    let created = parent
+                        .mount
+                        .fs
+                        .create(&parent.inode, &name, mode, &mutation)?;
+                    topology::notify_unlocked_mutation();
+                    let child_ino = created.ino();
+                    let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
+                    let mut mask = kernel_core::fs_notify::IN_CREATE;
+                    if mode.is_dir() {
+                        mask |= kernel_core::fs_notify::IN_ISDIR;
+                    }
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        mount_id,
+                        child_ino,
+                        Some(parent_ino),
+                        mask,
+                        0,
+                        Some(&name),
+                        obj,
+                    );
+                    return Ok(created);
+                }
+                Some((parent, name, touched_blocking))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (current, current_name) = match preflight {
+                Some((parent, name, true)) => (view.canonical_same_mount(&parent)?, name),
+                preflight => {
+                    let (current, current_name, trailing) =
+                        match path::resolve_parent_for_create(&context, &view, input) {
+                            Ok(v) => v,
+                            Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                                drop(view);
+                                drop(mutation);
+                                drop(topology);
+                                force_preflight = true;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    if trailing && !mode.is_dir() {
+                        return Err(FsError::NotDir);
+                    }
+                    if let Some((parent, name, _)) = preflight {
+                        if !current.same(&parent) || current_name != name {
+                            return Err(FsError::Again);
+                        }
+                    }
+                    (current, current_name)
+                }
+            };
+            if !context.permits(&current.inode.stat()?, false, true, true) {
+                return Err(FsError::PermDenied);
             }
-        };
-        if !context.permits(&current.inode.stat()?, false, true, true) {
-            return Err(FsError::PermDenied);
+            Self::landlock_check_path(
+                &context,
+                &view,
+                &current,
+                None,
+                Self::landlock_make_bit(mode.file_type),
+            )?;
+            current.mount.clear_expire_mark();
+            if current.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let fs_id = current.inode.fs_id();
+            let mount_id = current.mount.id;
+            let parent_ino = current.inode.ino();
+            crate::cache::invalidate_for_create(&current.mount.fs, parent_ino, &current_name);
+            let created =
+                current
+                    .mount
+                    .fs
+                    .create(&current.inode, &current_name, mode, &mutation)?;
+            let child_ino = created.ino();
+            crate::cache::on_inode_created(&current.mount.fs, child_ino, created.is_dir());
+            let obj = crate::traits::make_fanotify_object(&current.mount, &created);
+            drop(view);
+            drop(mutation);
+            drop(topology);
+            let mut mask = kernel_core::fs_notify::IN_CREATE;
+            if mode.is_dir() {
+                mask |= kernel_core::fs_notify::IN_ISDIR;
+            }
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                mount_id,
+                child_ino,
+                Some(parent_ino),
+                mask,
+                0,
+                Some(&current_name),
+                obj,
+            );
+            return Ok(created);
         }
-        Self::landlock_check_path(
-            &context,
-            &view,
-            &current,
-            None,
-            Self::landlock_make_bit(mode.file_type),
-        )?;
-        current.mount.clear_expire_mark();
-        if current.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
-        let fs_id = current.inode.fs_id();
-        let mount_id = current.mount.id;
-        let parent_ino = current.inode.ino();
-        crate::cache::invalidate_for_create(&current.mount.fs, parent_ino, &current_name);
-        let created = current
-            .mount
-            .fs
-            .create(&current.inode, &current_name, mode, &mutation)?;
-        let child_ino = created.ino();
-        crate::cache::on_inode_created(&current.mount.fs, child_ino, created.is_dir());
-        let obj = crate::traits::make_fanotify_object(&current.mount, &created);
-        drop(view);
-        drop(mutation);
-        drop(topology);
-        let mut mask = kernel_core::fs_notify::IN_CREATE;
-        if mode.is_dir() {
-            mask |= kernel_core::fs_notify::IN_ISDIR;
-        }
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            fs_id,
-            mount_id,
-            child_ino,
-            Some(parent_ino),
-            mask,
-            0,
-            Some(&current_name),
-            obj,
-        );
-        Ok(created)
     }
     pub fn create(&self, name: &str, mode: FileMode) -> Result<Arc<dyn Inode>, FsError> {
         self.create_using(name, mode, OperationContext::current_for_path(name)?)
@@ -7640,159 +7657,188 @@ impl Vfs {
             )?;
             Ok((parent, name, victim, child, locks.touched_blocking()))
         };
-        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
-            None
-        } else {
-            let (parent, name, victim, child_stat, touched_blocking) =
-                self.observe_locks(&context, plan_locks)?;
-            if !lsm::is_permissive_noop() {
-                if must_dir == Some(true) {
-                    lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (parent, name, victim, child_stat, touched_blocking) =
+                    self.observe_locks(&context, plan_locks)?;
+                if !lsm::is_permissive_noop() {
+                    if must_dir == Some(true) {
+                        lsm::hook_file_rmdir(
+                            &context.subject,
+                            parent.inode.ino(),
+                            hash_path(&name),
+                        )
                         .map_err(|_| FsError::PermDenied)?;
-                } else {
-                    lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
+                    } else {
+                        lsm::hook_file_unlink(
+                            &context.subject,
+                            parent.inode.ino(),
+                            hash_path(&name),
+                        )
                         .map_err(|_| FsError::PermDenied)?;
+                    }
                 }
-            }
-            if parent.mount.fs.is_userspace_blocking() {
-                if self.covered_in_any_namespace(&victim) {
-                    return Err(FsError::Busy);
+                if parent.mount.fs.is_userspace_blocking() {
+                    if self.covered_in_any_namespace(&victim) {
+                        return Err(FsError::Busy);
+                    }
+                    parent.mount.clear_expire_mark();
+                    if parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let fs_id = parent.inode.fs_id();
+                    let mount_id = parent.mount.id;
+                    let parent_ino = parent.inode.ino();
+                    let victim_ino = victim.ino();
+                    let victim_is_dir = child_stat.mode.is_dir();
+                    let last_link = child_stat.nlink <= 1;
+                    let victim_exclusive = Arc::strong_count(&victim) == 1;
+                    drop(victim);
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    parent.mount.fs.unlink(
+                        &parent.inode,
+                        &name,
+                        victim_ino,
+                        must_dir,
+                        &mutation,
+                    )?;
+                    topology::notify_unlocked_mutation();
+                    invalidate_exec_image_cache_ino(victim_ino);
+                    self.notify_exec_handles_unlinked(&parent, &name);
+                    let mut mask = kernel_core::fs_notify::IN_DELETE;
+                    if victim_is_dir {
+                        mask |= kernel_core::fs_notify::IN_ISDIR;
+                    }
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        mount_id,
+                        victim_ino,
+                        Some(parent_ino),
+                        mask,
+                        0,
+                        Some(&name),
+                        None,
+                    );
+                    if last_link && victim_exclusive {
+                        kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
+                    }
+                    return Ok(());
                 }
-                parent.mount.clear_expire_mark();
-                if parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                let fs_id = parent.inode.fs_id();
-                let mount_id = parent.mount.id;
-                let parent_ino = parent.inode.ino();
-                let victim_ino = victim.ino();
-                let victim_is_dir = child_stat.mode.is_dir();
-                let last_link = child_stat.nlink <= 1;
-                let victim_exclusive = Arc::strong_count(&victim) == 1;
-                drop(victim);
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.context(&context);
-                parent
-                    .mount
-                    .fs
-                    .unlink(&parent.inode, &name, victim_ino, must_dir, &mutation)?;
-                topology::notify_unlocked_mutation();
-                invalidate_exec_image_cache_ino(victim_ino);
-                self.notify_exec_handles_unlinked(&parent, &name);
-                let mut mask = kernel_core::fs_notify::IN_DELETE;
-                if victim_is_dir {
-                    mask |= kernel_core::fs_notify::IN_ISDIR;
-                }
-                kernel_core::fs_notify::emit_vfs_event_with_object(
-                    fs_id,
-                    mount_id,
-                    victim_ino,
-                    Some(parent_ino),
-                    mask,
-                    0,
-                    Some(&name),
-                    None,
-                );
-                if last_link && victim_exclusive {
-                    kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
-                }
-                return Ok(());
-            }
-            Some((parent, name, victim, touched_blocking))
-        };
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write_targeted();
-        let mutation = topology.context(&context);
-        let view = table.view.read();
-        context.revalidate()?;
-        let (current, current_name, current_victim) = match preflight {
-            Some((parent, name, victim, true)) => {
-                let current = view.canonical_same_mount(&parent)?;
-                let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
-                if current_victim.ino() != victim.ino() {
-                    return Err(FsError::Again);
-                }
-                drop(victim);
-                (current, name, current_victim)
-            }
-            preflight => {
-                let mut borrowed = path::ViewLock::Borrowed(&view);
-                let (current, current_name, current_victim, _, _) = plan_locks(&mut borrowed)?;
-                if let Some((parent, name, victim, _)) = preflight {
-                    if !current.same(&parent)
-                        || current_name != name
-                        || current_victim.ino() != victim.ino()
-                    {
+                Some((parent, name, victim, touched_blocking))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (current, current_name, current_victim) = match preflight {
+                Some((parent, name, victim, true)) => {
+                    let current = view.canonical_same_mount(&parent)?;
+                    let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
+                    if current_victim.ino() != victim.ino() {
                         return Err(FsError::Again);
                     }
                     drop(victim);
+                    (current, name, current_victim)
                 }
-                (current, current_name, current_victim)
+                preflight => {
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let (current, current_name, current_victim, _, _) =
+                        match plan_locks(&mut borrowed) {
+                            Ok(v) => v,
+                            Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                                drop(borrowed);
+                                drop(view);
+                                drop(mutation);
+                                drop(topology);
+                                force_preflight = true;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    if let Some((parent, name, victim, _)) = preflight {
+                        if !current.same(&parent)
+                            || current_name != name
+                            || current_victim.ino() != victim.ino()
+                        {
+                            return Err(FsError::Again);
+                        }
+                        drop(victim);
+                    }
+                    (current, current_name, current_victim)
+                }
+            };
+            if self.covered_in_any_namespace(&current_victim) {
+                return Err(FsError::Busy);
             }
-        };
-        if self.covered_in_any_namespace(&current_victim) {
-            return Err(FsError::Busy);
+            // Release the temporary VFS validation pins before invoking the
+            // filesystem so unlinked zero-block files with no open descriptors are
+            // observed as exclusively referenced and eligible for single-tx
+            // `UNLINK_FREE` reclamation. Topology write lock + `victim_ino`
+            // preserve identity binding.
+            current.mount.clear_expire_mark();
+            if current.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let fs_id = current.inode.fs_id();
+            let mount_id = current.mount.id;
+            let parent_ino = current.inode.ino();
+            let victim_ino = current_victim.ino();
+            let victim_stat = current_victim.stat().ok();
+            let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
+            let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
+            let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
+            crate::cache::invalidate_for_unlink(
+                &current.mount.fs,
+                parent_ino,
+                &current_name,
+                victim_ino,
+                victim_is_dir,
+            );
+            let victim_exclusive = Arc::strong_count(&current_victim) == 1;
+            drop(current_victim);
+            current.mount.fs.unlink(
+                &current.inode,
+                &current_name,
+                victim_ino,
+                must_dir,
+                &mutation,
+            )?;
+            invalidate_exec_image_cache_ino(victim_ino);
+            self.notify_exec_handles_unlinked(&current, &current_name);
+            drop(view);
+            drop(mutation);
+            drop(topology);
+            let mut mask = kernel_core::fs_notify::IN_DELETE;
+            if victim_is_dir {
+                mask |= kernel_core::fs_notify::IN_ISDIR;
+            }
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                mount_id,
+                victim_ino,
+                Some(parent_ino),
+                mask,
+                0,
+                Some(&current_name),
+                None,
+            );
+            // For RamFs, `RamFsInode::drop` purges xattrs and retires watches at
+            // true inode reclamation (preserving xattrs/watches while open FDs
+            // still exist). For disk filesystems that freed an uncached inode
+            // directly during unlink, retire watches here.
+            if !is_in_memory_fs && last_link && victim_exclusive {
+                kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
+            }
+            return Ok(());
         }
-        // Release the temporary VFS validation pins before invoking the
-        // filesystem so unlinked zero-block files with no open descriptors are
-        // observed as exclusively referenced and eligible for single-tx
-        // `UNLINK_FREE` reclamation. Topology write lock + `victim_ino`
-        // preserve identity binding.
-        current.mount.clear_expire_mark();
-        if current.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
-        let fs_id = current.inode.fs_id();
-        let mount_id = current.mount.id;
-        let parent_ino = current.inode.ino();
-        let victim_ino = current_victim.ino();
-        let victim_stat = current_victim.stat().ok();
-        let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
-        let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
-        let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
-        crate::cache::invalidate_for_unlink(
-            &current.mount.fs,
-            parent_ino,
-            &current_name,
-            victim_ino,
-            victim_is_dir,
-        );
-        let victim_exclusive = Arc::strong_count(&current_victim) == 1;
-        drop(current_victim);
-        current.mount.fs.unlink(
-            &current.inode,
-            &current_name,
-            victim_ino,
-            must_dir,
-            &mutation,
-        )?;
-        invalidate_exec_image_cache_ino(victim_ino);
-        self.notify_exec_handles_unlinked(&current, &current_name);
-        drop(view);
-        drop(mutation);
-        drop(topology);
-        let mut mask = kernel_core::fs_notify::IN_DELETE;
-        if victim_is_dir {
-            mask |= kernel_core::fs_notify::IN_ISDIR;
-        }
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            fs_id,
-            mount_id,
-            victim_ino,
-            Some(parent_ino),
-            mask,
-            0,
-            Some(&current_name),
-            None,
-        );
-        // For RamFs, `RamFsInode::drop` purges xattrs and retires watches at
-        // true inode reclamation (preserving xattrs/watches while open FDs
-        // still exist). For disk filesystems that freed an uncached inode
-        // directly during unlink, retire watches here.
-        if !is_in_memory_fs && last_link && victim_exclusive {
-            kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
-        }
-        Ok(())
     }
     pub fn unlink(&self, name: &str, must_dir: Option<bool>) -> Result<(), FsError> {
         self.unlink_using(name, must_dir, OperationContext::current_for_path(name)?)
@@ -7872,288 +7918,307 @@ impl Vfs {
                 locks.touched_blocking(),
             ))
         };
-        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
-            None
-        } else {
-            let (old_parent, old_name, new_parent, new_name, source, dest, touched_blocking) =
-                self.observe_locks(&context, plan_locks)?;
-            if !lsm::is_permissive_noop() {
-                lsm::hook_file_rename(
-                    &context.subject,
-                    old_parent.inode.ino(),
-                    hash_path(&old_name),
-                    new_parent.inode.ino(),
-                    hash_path(&new_name),
-                )
-                .map_err(|_| FsError::PermDenied)?;
-            }
-            if old_parent.mount.fs.is_userspace_blocking() {
-                if self.covered_in_any_namespace(&source) {
-                    return Err(FsError::Busy);
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (old_parent, old_name, new_parent, new_name, source, dest, touched_blocking) =
+                    self.observe_locks(&context, plan_locks)?;
+                if !lsm::is_permissive_noop() {
+                    lsm::hook_file_rename(
+                        &context.subject,
+                        old_parent.inode.ino(),
+                        hash_path(&old_name),
+                        new_parent.inode.ino(),
+                        hash_path(&new_name),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
                 }
-                if let Some(dest) = &dest {
-                    if self.covered_in_any_namespace(dest) {
+                if old_parent.mount.fs.is_userspace_blocking() {
+                    if self.covered_in_any_namespace(&source) {
                         return Err(FsError::Busy);
                     }
-                }
-                old_parent.mount.clear_expire_mark();
-                if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.context(&context);
-                old_parent.mount.fs.rename(
-                    &old_parent.inode,
-                    &old_name,
-                    &new_parent.inode,
-                    &new_name,
-                    noreplace,
-                    source.ino(),
-                    dest.as_ref().map(|d| d.ino()),
-                    &mutation,
-                )?;
-                topology::notify_unlocked_mutation();
-                let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
-                    dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
-                });
-                let fs_id = source.fs_id();
-                let old_mount_id = old_parent.mount.id;
-                let new_mount_id = new_parent.mount.id;
-                let src_ino = source.ino();
-                let src_is_dir = source.is_dir();
-                let old_parent_ino = old_parent.inode.ino();
-                let new_parent_ino = new_parent.inode.ino();
-                let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
-                if !same_inode_noop {
-                    self.notify_exec_handles_renamed(
-                        &old_parent,
+                    if let Some(dest) = &dest {
+                        if self.covered_in_any_namespace(dest) {
+                            return Err(FsError::Busy);
+                        }
+                    }
+                    old_parent.mount.clear_expire_mark();
+                    if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    old_parent.mount.fs.rename(
+                        &old_parent.inode,
                         &old_name,
-                        &new_parent,
-                        &prepared_exec_name,
-                        &source,
-                    );
-                    let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
-                    let dir_bit = if src_is_dir {
-                        kernel_core::fs_notify::IN_ISDIR
-                    } else {
-                        0
-                    };
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        old_mount_id,
-                        src_ino,
-                        Some(old_parent_ino),
-                        kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
-                        cookie,
-                        Some(&old_name),
-                        obj.clone(),
-                    );
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        new_mount_id,
-                        src_ino,
-                        Some(new_parent_ino),
-                        kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
-                        cookie,
-                        Some(&new_name),
-                        obj.clone(),
-                    );
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        new_mount_id,
-                        src_ino,
-                        None,
-                        kernel_core::fs_notify::IN_MOVE_SELF,
-                        0,
-                        None,
-                        obj,
-                    );
+                        &new_parent.inode,
+                        &new_name,
+                        noreplace,
+                        source.ino(),
+                        dest.as_ref().map(|d| d.ino()),
+                        &mutation,
+                    )?;
+                    topology::notify_unlocked_mutation();
+                    let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
+                        dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
+                    });
+                    let fs_id = source.fs_id();
+                    let old_mount_id = old_parent.mount.id;
+                    let new_mount_id = new_parent.mount.id;
+                    let src_ino = source.ino();
+                    let src_is_dir = source.is_dir();
+                    let old_parent_ino = old_parent.inode.ino();
+                    let new_parent_ino = new_parent.inode.ino();
+                    let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
+                    if !same_inode_noop {
+                        self.notify_exec_handles_renamed(
+                            &old_parent,
+                            &old_name,
+                            &new_parent,
+                            &prepared_exec_name,
+                            &source,
+                        );
+                        let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+                        let dir_bit = if src_is_dir {
+                            kernel_core::fs_notify::IN_ISDIR
+                        } else {
+                            0
+                        };
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            old_mount_id,
+                            src_ino,
+                            Some(old_parent_ino),
+                            kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                            cookie,
+                            Some(&old_name),
+                            obj.clone(),
+                        );
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            new_mount_id,
+                            src_ino,
+                            Some(new_parent_ino),
+                            kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                            cookie,
+                            Some(&new_name),
+                            obj.clone(),
+                        );
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            new_mount_id,
+                            src_ino,
+                            None,
+                            kernel_core::fs_notify::IN_MOVE_SELF,
+                            0,
+                            None,
+                            obj,
+                        );
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            Some((
-                old_parent,
-                old_name,
-                new_parent,
-                new_name,
-                source,
-                dest,
-                touched_blocking,
-            ))
-        };
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write_targeted();
-        let mutation = topology.context(&context);
-        let view = table.view.read();
-        context.revalidate()?;
-        let (
-            current_old,
-            current_old_name,
-            current_new,
-            current_new_name,
-            current_source,
-            current_dest,
-        ) = match preflight {
-            Some((old_parent, old_name, new_parent, new_name, source, dest, true)) => {
-                let current_old = view.canonical_same_mount(&old_parent)?;
-                let current_new = view.canonical_same_mount(&new_parent)?;
-                let current_source = current_old.mount.fs.lookup(&current_old.inode, &old_name)?;
-                let current_dest = match current_old.mount.fs.lookup(&current_new.inode, &new_name)
-                {
-                    Ok(inode) => Some(inode),
-                    Err(FsError::NotFound) => None,
-                    Err(error) => return Err(error),
-                };
-                if current_source.ino() != source.ino()
-                    || current_dest.as_ref().map(|i| i.ino()) != dest.as_ref().map(|i| i.ino())
-                {
-                    return Err(FsError::Again);
-                }
-                (
-                    current_old,
+                Some((
+                    old_parent,
                     old_name,
-                    current_new,
+                    new_parent,
                     new_name,
-                    current_source,
-                    current_dest,
-                )
-            }
-            preflight => {
-                let mut borrowed = path::ViewLock::Borrowed(&view);
-                let (
-                    current_old,
-                    current_old_name,
-                    current_new,
-                    current_new_name,
-                    current_source,
-                    current_dest,
-                    _,
-                ) = plan_locks(&mut borrowed)?;
-                if let Some((old_parent, old_name, new_parent, new_name, source, dest, _)) =
-                    preflight
-                {
-                    if !current_old.same(&old_parent)
-                        || current_old_name != old_name
-                        || !current_new.same(&new_parent)
-                        || current_new_name != new_name
-                        || current_source.ino() != source.ino()
-                        || current_dest.as_ref().map(|inode| inode.ino())
-                            != dest.as_ref().map(|inode| inode.ino())
+                    source,
+                    dest,
+                    touched_blocking,
+                ))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (
+                current_old,
+                current_old_name,
+                current_new,
+                current_new_name,
+                current_source,
+                current_dest,
+            ) = match preflight {
+                Some((old_parent, old_name, new_parent, new_name, source, dest, true)) => {
+                    let current_old = view.canonical_same_mount(&old_parent)?;
+                    let current_new = view.canonical_same_mount(&new_parent)?;
+                    let current_source =
+                        current_old.mount.fs.lookup(&current_old.inode, &old_name)?;
+                    let current_dest =
+                        match current_old.mount.fs.lookup(&current_new.inode, &new_name) {
+                            Ok(inode) => Some(inode),
+                            Err(FsError::NotFound) => None,
+                            Err(error) => return Err(error),
+                        };
+                    if current_source.ino() != source.ino()
+                        || current_dest.as_ref().map(|i| i.ino()) != dest.as_ref().map(|i| i.ino())
                     {
                         return Err(FsError::Again);
                     }
+                    (
+                        current_old,
+                        old_name,
+                        current_new,
+                        new_name,
+                        current_source,
+                        current_dest,
+                    )
                 }
-                (
-                    current_old,
-                    current_old_name,
-                    current_new,
-                    current_new_name,
-                    current_source,
-                    current_dest,
-                )
-            }
-        };
-        if self.covered_in_any_namespace(&current_source) {
-            return Err(FsError::Busy);
-        }
-        if let Some(dest) = &current_dest {
-            if self.covered_in_any_namespace(dest) {
+                preflight => {
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let (
+                        current_old,
+                        current_old_name,
+                        current_new,
+                        current_new_name,
+                        current_source,
+                        current_dest,
+                        _,
+                    ) = match plan_locks(&mut borrowed) {
+                        Ok(v) => v,
+                        Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                            drop(borrowed);
+                            drop(view);
+                            drop(mutation);
+                            drop(topology);
+                            force_preflight = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some((old_parent, old_name, new_parent, new_name, source, dest, _)) =
+                        preflight
+                    {
+                        if !current_old.same(&old_parent)
+                            || current_old_name != old_name
+                            || !current_new.same(&new_parent)
+                            || current_new_name != new_name
+                            || current_source.ino() != source.ino()
+                            || current_dest.as_ref().map(|inode| inode.ino())
+                                != dest.as_ref().map(|inode| inode.ino())
+                        {
+                            return Err(FsError::Again);
+                        }
+                    }
+                    (
+                        current_old,
+                        current_old_name,
+                        current_new,
+                        current_new_name,
+                        current_source,
+                        current_dest,
+                    )
+                }
+            };
+            if self.covered_in_any_namespace(&current_source) {
                 return Err(FsError::Busy);
             }
-        }
-        // Prepare shared destination-name storage BEFORE committing `fs.rename`
-        // so post-commit exec-handle publication cannot fail.
-        current_old.mount.clear_expire_mark();
-        if current_old.mount.is_readonly() || current_new.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
-        let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
-        crate::cache::invalidate_for_rename(
-            &current_old.mount.fs,
-            current_old.inode.ino(),
-            &current_old_name,
-            current_new.inode.ino(),
-            &current_new_name,
-            current_dest
-                .as_ref()
-                .filter(|d| d.ino() != current_source.ino())
-                .map(|d| (d.ino(), d.is_dir())),
-        );
-        current_old.mount.fs.rename(
-            &current_old.inode,
-            &current_old_name,
-            &current_new.inode,
-            &current_new_name,
-            noreplace,
-            current_source.ino(),
-            current_dest.as_ref().map(|dest| dest.ino()),
-            &mutation,
-        )?;
-        // POSIX rename(2): renaming between two distinct hard links to the same
-        // inode is a successful no-op that leaves both directory entries intact.
-        let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
-            dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
-        });
-        let fs_id = current_source.fs_id();
-        let old_mount_id = current_old.mount.id;
-        let new_mount_id = current_new.mount.id;
-        let src_ino = current_source.ino();
-        let src_is_dir = current_source.is_dir();
-        let old_parent_ino = current_old.inode.ino();
-        let new_parent_ino = current_new.inode.ino();
-        let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
-        if !same_inode_noop {
-            self.notify_exec_handles_renamed(
-                &current_old,
+            if let Some(dest) = &current_dest {
+                if self.covered_in_any_namespace(dest) {
+                    return Err(FsError::Busy);
+                }
+            }
+            // Prepare shared destination-name storage BEFORE committing `fs.rename`
+            // so post-commit exec-handle publication cannot fail.
+            current_old.mount.clear_expire_mark();
+            if current_old.mount.is_readonly() || current_new.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
+            crate::cache::invalidate_for_rename(
+                &current_old.mount.fs,
+                current_old.inode.ino(),
                 &current_old_name,
-                &current_new,
-                &prepared_exec_name,
-                &current_source,
+                current_new.inode.ino(),
+                &current_new_name,
+                current_dest
+                    .as_ref()
+                    .filter(|d| d.ino() != current_source.ino())
+                    .map(|d| (d.ino(), d.is_dir())),
             );
+            current_old.mount.fs.rename(
+                &current_old.inode,
+                &current_old_name,
+                &current_new.inode,
+                &current_new_name,
+                noreplace,
+                current_source.ino(),
+                current_dest.as_ref().map(|dest| dest.ino()),
+                &mutation,
+            )?;
+            // POSIX rename(2): renaming between two distinct hard links to the same
+            // inode is a successful no-op that leaves both directory entries intact.
+            let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
+                dest_inode.fs_id() == current_source.fs_id()
+                    && dest_inode.ino() == current_source.ino()
+            });
+            let fs_id = current_source.fs_id();
+            let old_mount_id = current_old.mount.id;
+            let new_mount_id = current_new.mount.id;
+            let src_ino = current_source.ino();
+            let src_is_dir = current_source.is_dir();
+            let old_parent_ino = current_old.inode.ino();
+            let new_parent_ino = current_new.inode.ino();
+            let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
+            if !same_inode_noop {
+                self.notify_exec_handles_renamed(
+                    &current_old,
+                    &current_old_name,
+                    &current_new,
+                    &prepared_exec_name,
+                    &current_source,
+                );
+            }
+            drop(view);
+            drop(mutation);
+            drop(topology);
+            if !same_inode_noop {
+                let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+                let dir_bit = if src_is_dir {
+                    kernel_core::fs_notify::IN_ISDIR
+                } else {
+                    0
+                };
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    old_mount_id,
+                    src_ino,
+                    Some(old_parent_ino),
+                    kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                    cookie,
+                    Some(&current_old_name),
+                    obj.clone(),
+                );
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    new_mount_id,
+                    src_ino,
+                    Some(new_parent_ino),
+                    kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                    cookie,
+                    Some(&current_new_name),
+                    obj.clone(),
+                );
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    new_mount_id,
+                    src_ino,
+                    None,
+                    kernel_core::fs_notify::IN_MOVE_SELF,
+                    0,
+                    None,
+                    obj,
+                );
+            }
+            return Ok(());
         }
-        drop(view);
-        drop(mutation);
-        drop(topology);
-        if !same_inode_noop {
-            let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
-            let dir_bit = if src_is_dir {
-                kernel_core::fs_notify::IN_ISDIR
-            } else {
-                0
-            };
-            kernel_core::fs_notify::emit_vfs_event_with_object(
-                fs_id,
-                old_mount_id,
-                src_ino,
-                Some(old_parent_ino),
-                kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
-                cookie,
-                Some(&current_old_name),
-                obj.clone(),
-            );
-            kernel_core::fs_notify::emit_vfs_event_with_object(
-                fs_id,
-                new_mount_id,
-                src_ino,
-                Some(new_parent_ino),
-                kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
-                cookie,
-                Some(&current_new_name),
-                obj.clone(),
-            );
-            kernel_core::fs_notify::emit_vfs_event_with_object(
-                fs_id,
-                new_mount_id,
-                src_ino,
-                None,
-                kernel_core::fs_notify::IN_MOVE_SELF,
-                0,
-                None,
-                obj,
-            );
-        }
-        Ok(())
     }
     pub fn rename(&self, old: &str, new: &str, noreplace: bool) -> Result<(), FsError> {
         let context = if old.starts_with('/') && new.starts_with('/') {
@@ -10621,178 +10686,199 @@ impl Vfs {
         let context = OperationContext::current_for_path(input)?;
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let mode = context.creation_mode(mode);
-        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
-            None
-        } else {
-            let (parent, name, trailing, touched_blocking) =
-                self.observe_locks(&context, |locks| {
-                    let base = match base_handle.as_ref() {
-                        Some(h) => Some(h.resolved_path(locks.view())?),
-                        None => None,
-                    };
-                    let (parent, name, trailing) = path::resolve_parent_for_create_at_locks(
-                        &context,
-                        locks,
-                        base.as_ref(),
-                        input,
-                    )?;
-                    Ok((parent, name, trailing, locks.touched_blocking()))
-                })?;
-            if trailing && !mode.is_dir() {
-                return Err(FsError::NotDir);
-            }
-            let stat = parent.inode.stat()?;
-            if !context.permits(&stat, false, true, true) {
-                return Err(FsError::PermDenied);
-            }
-            if !lsm::is_permissive_noop() {
-                if mode.is_dir() {
-                    lsm::hook_file_mkdir(
-                        &context.subject,
-                        stat.ino,
-                        hash_path(&name),
-                        mode.to_raw(),
-                    )
-                    .map_err(|_| FsError::PermDenied)?;
-                } else {
-                    lsm::hook_file_create(
-                        &context.subject,
-                        stat.ino,
-                        hash_path(&name),
-                        mode.to_raw(),
-                    )
-                    .map_err(|_| FsError::PermDenied)?;
-                }
-            }
-            if parent.mount.fs.is_userspace_blocking() {
-                self.observe_locks(&context, |locks| {
-                    Self::landlock_check_path(
-                        &context,
-                        locks.view(),
-                        &parent,
-                        None,
-                        Self::landlock_make_bit(mode.file_type),
-                    )
-                })?;
-                parent.mount.clear_expire_mark();
-                if parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                let fs_id = parent.inode.fs_id();
-                let mount_id = parent.mount.id;
-                let parent_ino = parent.inode.ino();
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.context(&context);
-                let created = match rdev {
-                    Some(dev) => {
-                        parent
-                            .mount
-                            .fs
-                            .mknod_device(&parent.inode, &name, mode, dev, &mutation)?
-                    }
-                    None => parent
-                        .mount
-                        .fs
-                        .create(&parent.inode, &name, mode, &mutation)?,
-                };
-                topology::notify_unlocked_mutation();
-                let child_ino = created.ino();
-                let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
-                let mut mask = kernel_core::fs_notify::IN_CREATE;
-                if mode.is_dir() {
-                    mask |= kernel_core::fs_notify::IN_ISDIR;
-                }
-                kernel_core::fs_notify::emit_vfs_event_with_object(
-                    fs_id,
-                    mount_id,
-                    child_ino,
-                    Some(parent_ino),
-                    mask,
-                    0,
-                    Some(&name),
-                    obj,
-                );
-                return Ok(created);
-            }
-            Some((parent, name, touched_blocking))
-        };
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write_targeted();
-        let mutation = topology.context(&context);
-        let view = table.view.read();
-        context.revalidate()?;
-        let (current, current_name) = match preflight {
-            Some((parent, name, true)) => (view.canonical_same_mount(&parent)?, name),
-            preflight => {
-                let base = match base_handle.as_ref() {
-                    Some(h) => Some(h.resolved_path(&view)?),
-                    None => None,
-                };
-                let (current, current_name, trailing) =
-                    path::resolve_parent_for_create_at(&context, &view, base.as_ref(), input)?;
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (parent, name, trailing, touched_blocking) =
+                    self.observe_locks(&context, |locks| {
+                        let base = match base_handle.as_ref() {
+                            Some(h) => Some(h.resolved_path(locks.view())?),
+                            None => None,
+                        };
+                        let (parent, name, trailing) = path::resolve_parent_for_create_at_locks(
+                            &context,
+                            locks,
+                            base.as_ref(),
+                            input,
+                        )?;
+                        Ok((parent, name, trailing, locks.touched_blocking()))
+                    })?;
                 if trailing && !mode.is_dir() {
                     return Err(FsError::NotDir);
                 }
-                if let Some((parent, name, _)) = preflight {
-                    if !current.same(&parent) || current_name != name {
-                        return Err(FsError::Again);
+                let stat = parent.inode.stat()?;
+                if !context.permits(&stat, false, true, true) {
+                    return Err(FsError::PermDenied);
+                }
+                if !lsm::is_permissive_noop() {
+                    if mode.is_dir() {
+                        lsm::hook_file_mkdir(
+                            &context.subject,
+                            stat.ino,
+                            hash_path(&name),
+                            mode.to_raw(),
+                        )
+                        .map_err(|_| FsError::PermDenied)?;
+                    } else {
+                        lsm::hook_file_create(
+                            &context.subject,
+                            stat.ino,
+                            hash_path(&name),
+                            mode.to_raw(),
+                        )
+                        .map_err(|_| FsError::PermDenied)?;
                     }
                 }
-                (current, current_name)
+                if parent.mount.fs.is_userspace_blocking() {
+                    self.observe_locks(&context, |locks| {
+                        Self::landlock_check_path(
+                            &context,
+                            locks.view(),
+                            &parent,
+                            None,
+                            Self::landlock_make_bit(mode.file_type),
+                        )
+                    })?;
+                    parent.mount.clear_expire_mark();
+                    if parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let fs_id = parent.inode.fs_id();
+                    let mount_id = parent.mount.id;
+                    let parent_ino = parent.inode.ino();
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    let created = match rdev {
+                        Some(dev) => parent.mount.fs.mknod_device(
+                            &parent.inode,
+                            &name,
+                            mode,
+                            dev,
+                            &mutation,
+                        )?,
+                        None => parent
+                            .mount
+                            .fs
+                            .create(&parent.inode, &name, mode, &mutation)?,
+                    };
+                    topology::notify_unlocked_mutation();
+                    let child_ino = created.ino();
+                    let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
+                    let mut mask = kernel_core::fs_notify::IN_CREATE;
+                    if mode.is_dir() {
+                        mask |= kernel_core::fs_notify::IN_ISDIR;
+                    }
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        mount_id,
+                        child_ino,
+                        Some(parent_ino),
+                        mask,
+                        0,
+                        Some(&name),
+                        obj,
+                    );
+                    return Ok(created);
+                }
+                Some((parent, name, touched_blocking))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (current, current_name) = match preflight {
+                Some((parent, name, true)) => (view.canonical_same_mount(&parent)?, name),
+                preflight => {
+                    let base = match base_handle.as_ref() {
+                        Some(h) => Some(h.resolved_path(&view)?),
+                        None => None,
+                    };
+                    let (current, current_name, trailing) = match path::resolve_parent_for_create_at(
+                        &context,
+                        &view,
+                        base.as_ref(),
+                        input,
+                    ) {
+                        Ok(v) => v,
+                        Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                            drop(view);
+                            drop(mutation);
+                            drop(topology);
+                            force_preflight = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if trailing && !mode.is_dir() {
+                        return Err(FsError::NotDir);
+                    }
+                    if let Some((parent, name, _)) = preflight {
+                        if !current.same(&parent) || current_name != name {
+                            return Err(FsError::Again);
+                        }
+                    }
+                    (current, current_name)
+                }
+            };
+            if !context.permits(&current.inode.stat()?, false, true, true) {
+                return Err(FsError::PermDenied);
             }
-        };
-        if !context.permits(&current.inode.stat()?, false, true, true) {
-            return Err(FsError::PermDenied);
+            Self::landlock_check_path(
+                &context,
+                &view,
+                &current,
+                None,
+                Self::landlock_make_bit(mode.file_type),
+            )?;
+            current.mount.clear_expire_mark();
+            if current.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let fs_id = current.inode.fs_id();
+            let mount_id = current.mount.id;
+            let parent_ino = current.inode.ino();
+            crate::cache::invalidate_for_create(&current.mount.fs, parent_ino, &current_name);
+            let created = match rdev {
+                Some(dev) => current.mount.fs.mknod_device(
+                    &current.inode,
+                    &current_name,
+                    mode,
+                    dev,
+                    &mutation,
+                )?,
+                None => current
+                    .mount
+                    .fs
+                    .create(&current.inode, &current_name, mode, &mutation)?,
+            };
+            let child_ino = created.ino();
+            crate::cache::on_inode_created(&current.mount.fs, child_ino, created.is_dir());
+            let obj = crate::traits::make_fanotify_object(&current.mount, &created);
+            drop(view);
+            drop(mutation);
+            drop(topology);
+            let mut mask = kernel_core::fs_notify::IN_CREATE;
+            if mode.is_dir() {
+                mask |= kernel_core::fs_notify::IN_ISDIR;
+            }
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                mount_id,
+                child_ino,
+                Some(parent_ino),
+                mask,
+                0,
+                Some(&current_name),
+                obj,
+            );
+            return Ok(created);
         }
-        Self::landlock_check_path(
-            &context,
-            &view,
-            &current,
-            None,
-            Self::landlock_make_bit(mode.file_type),
-        )?;
-        current.mount.clear_expire_mark();
-        if current.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
-        let fs_id = current.inode.fs_id();
-        let mount_id = current.mount.id;
-        let parent_ino = current.inode.ino();
-        crate::cache::invalidate_for_create(&current.mount.fs, parent_ino, &current_name);
-        let created = match rdev {
-            Some(dev) => current.mount.fs.mknod_device(
-                &current.inode,
-                &current_name,
-                mode,
-                dev,
-                &mutation,
-            )?,
-            None => current
-                .mount
-                .fs
-                .create(&current.inode, &current_name, mode, &mutation)?,
-        };
-        let child_ino = created.ino();
-        crate::cache::on_inode_created(&current.mount.fs, child_ino, created.is_dir());
-        let obj = crate::traits::make_fanotify_object(&current.mount, &created);
-        drop(view);
-        drop(mutation);
-        drop(topology);
-        let mut mask = kernel_core::fs_notify::IN_CREATE;
-        if mode.is_dir() {
-            mask |= kernel_core::fs_notify::IN_ISDIR;
-        }
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            fs_id,
-            mount_id,
-            child_ino,
-            Some(parent_ino),
-            mask,
-            0,
-            Some(&current_name),
-            obj,
-        );
-        Ok(created)
     }
 
     pub fn unlink_at(
@@ -10831,154 +10917,183 @@ impl Vfs {
             )?;
             Ok((parent, name, victim, child, locks.touched_blocking()))
         };
-        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
-            None
-        } else {
-            let (parent, name, victim, child_stat, touched_blocking) =
-                self.observe_locks(&context, plan_locks)?;
-            if !lsm::is_permissive_noop() {
-                if must_dir == Some(true) {
-                    lsm::hook_file_rmdir(&context.subject, parent.inode.ino(), hash_path(&name))
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (parent, name, victim, child_stat, touched_blocking) =
+                    self.observe_locks(&context, plan_locks)?;
+                if !lsm::is_permissive_noop() {
+                    if must_dir == Some(true) {
+                        lsm::hook_file_rmdir(
+                            &context.subject,
+                            parent.inode.ino(),
+                            hash_path(&name),
+                        )
                         .map_err(|_| FsError::PermDenied)?;
-                } else {
-                    lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
+                    } else {
+                        lsm::hook_file_unlink(
+                            &context.subject,
+                            parent.inode.ino(),
+                            hash_path(&name),
+                        )
                         .map_err(|_| FsError::PermDenied)?;
+                    }
                 }
-            }
-            if parent.mount.fs.is_userspace_blocking() {
-                if self.covered_in_any_namespace(&victim) {
-                    return Err(FsError::Busy);
+                if parent.mount.fs.is_userspace_blocking() {
+                    if self.covered_in_any_namespace(&victim) {
+                        return Err(FsError::Busy);
+                    }
+                    parent.mount.clear_expire_mark();
+                    if parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let fs_id = parent.inode.fs_id();
+                    let mount_id = parent.mount.id;
+                    let parent_ino = parent.inode.ino();
+                    let victim_ino = victim.ino();
+                    let victim_is_dir = child_stat.mode.is_dir();
+                    let last_link = child_stat.nlink <= 1;
+                    let victim_exclusive = Arc::strong_count(&victim) == 1;
+                    drop(victim);
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    parent.mount.fs.unlink(
+                        &parent.inode,
+                        &name,
+                        victim_ino,
+                        must_dir,
+                        &mutation,
+                    )?;
+                    topology::notify_unlocked_mutation();
+                    invalidate_exec_image_cache_ino(victim_ino);
+                    self.notify_exec_handles_unlinked(&parent, &name);
+                    let mut mask = kernel_core::fs_notify::IN_DELETE;
+                    if victim_is_dir {
+                        mask |= kernel_core::fs_notify::IN_ISDIR;
+                    }
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        mount_id,
+                        victim_ino,
+                        Some(parent_ino),
+                        mask,
+                        0,
+                        Some(&name),
+                        None,
+                    );
+                    if last_link && victim_exclusive {
+                        kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
+                    }
+                    return Ok(());
                 }
-                parent.mount.clear_expire_mark();
-                if parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                let fs_id = parent.inode.fs_id();
-                let mount_id = parent.mount.id;
-                let parent_ino = parent.inode.ino();
-                let victim_ino = victim.ino();
-                let victim_is_dir = child_stat.mode.is_dir();
-                let last_link = child_stat.nlink <= 1;
-                let victim_exclusive = Arc::strong_count(&victim) == 1;
-                drop(victim);
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.context(&context);
-                parent
-                    .mount
-                    .fs
-                    .unlink(&parent.inode, &name, victim_ino, must_dir, &mutation)?;
-                topology::notify_unlocked_mutation();
-                invalidate_exec_image_cache_ino(victim_ino);
-                self.notify_exec_handles_unlinked(&parent, &name);
-                let mut mask = kernel_core::fs_notify::IN_DELETE;
-                if victim_is_dir {
-                    mask |= kernel_core::fs_notify::IN_ISDIR;
-                }
-                kernel_core::fs_notify::emit_vfs_event_with_object(
-                    fs_id,
-                    mount_id,
-                    victim_ino,
-                    Some(parent_ino),
-                    mask,
-                    0,
-                    Some(&name),
-                    None,
-                );
-                if last_link && victim_exclusive {
-                    kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
-                }
-                return Ok(());
-            }
-            Some((parent, name, victim, touched_blocking))
-        };
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write_targeted();
-        let mutation = topology.context(&context);
-        let view = table.view.read();
-        context.revalidate()?;
-        let (current, current_name, current_victim) = match preflight {
-            Some((parent, name, victim, true)) => {
-                let current = view.canonical_same_mount(&parent)?;
-                let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
-                if current_victim.ino() != victim.ino() {
-                    return Err(FsError::Again);
-                }
-                drop(victim);
-                (current, name, current_victim)
-            }
-            preflight => {
-                let mut borrowed = path::ViewLock::Borrowed(&view);
-                let (current, current_name, current_victim, _, _) = plan_locks(&mut borrowed)?;
-                if let Some((parent, name, victim, _)) = preflight {
-                    if !current.same(&parent)
-                        || current_name != name
-                        || current_victim.ino() != victim.ino()
-                    {
+                Some((parent, name, victim, touched_blocking))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (current, current_name, current_victim) = match preflight {
+                Some((parent, name, victim, true)) => {
+                    let current = view.canonical_same_mount(&parent)?;
+                    let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
+                    if current_victim.ino() != victim.ino() {
                         return Err(FsError::Again);
                     }
                     drop(victim);
+                    (current, name, current_victim)
                 }
-                (current, current_name, current_victim)
+                preflight => {
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let (current, current_name, current_victim, _, _) =
+                        match plan_locks(&mut borrowed) {
+                            Ok(v) => v,
+                            Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                                drop(borrowed);
+                                drop(view);
+                                drop(mutation);
+                                drop(topology);
+                                force_preflight = true;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                    if let Some((parent, name, victim, _)) = preflight {
+                        if !current.same(&parent)
+                            || current_name != name
+                            || current_victim.ino() != victim.ino()
+                        {
+                            return Err(FsError::Again);
+                        }
+                        drop(victim);
+                    }
+                    (current, current_name, current_victim)
+                }
+            };
+            if self.covered_in_any_namespace(&current_victim) {
+                return Err(FsError::Busy);
             }
-        };
-        if self.covered_in_any_namespace(&current_victim) {
-            return Err(FsError::Busy);
+            current.mount.clear_expire_mark();
+            if current.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let fs_id = current.inode.fs_id();
+            let mount_id = current.mount.id;
+            let parent_ino = current.inode.ino();
+            let victim_ino = current_victim.ino();
+            let victim_stat = current_victim.stat().ok();
+            let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
+            let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
+            let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
+            crate::cache::invalidate_for_unlink(
+                &current.mount.fs,
+                parent_ino,
+                &current_name,
+                victim_ino,
+                victim_is_dir,
+            );
+            let victim_exclusive = Arc::strong_count(&current_victim) == 1;
+            drop(current_victim);
+            current.mount.fs.unlink(
+                &current.inode,
+                &current_name,
+                victim_ino,
+                must_dir,
+                &mutation,
+            )?;
+            invalidate_exec_image_cache_ino(victim_ino);
+            self.notify_exec_handles_unlinked(&current, &current_name);
+            drop(view);
+            drop(mutation);
+            drop(topology);
+            let mut mask = kernel_core::fs_notify::IN_DELETE;
+            if victim_is_dir {
+                mask |= kernel_core::fs_notify::IN_ISDIR;
+            }
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                mount_id,
+                victim_ino,
+                Some(parent_ino),
+                mask,
+                0,
+                Some(&current_name),
+                None,
+            );
+            // For RamFs, `RamFsInode::drop` purges xattrs and retires watches at
+            // true inode reclamation (preserving xattrs/watches while open FDs
+            // still exist). For disk filesystems that freed an uncached inode
+            // directly during unlink, retire watches here.
+            if !is_in_memory_fs && last_link && victim_exclusive {
+                kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
+            }
+            return Ok(());
         }
-        current.mount.clear_expire_mark();
-        if current.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
-        let fs_id = current.inode.fs_id();
-        let mount_id = current.mount.id;
-        let parent_ino = current.inode.ino();
-        let victim_ino = current_victim.ino();
-        let victim_stat = current_victim.stat().ok();
-        let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
-        let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
-        let is_in_memory_fs = current.mount.fs.supports_in_memory_xattr();
-        crate::cache::invalidate_for_unlink(
-            &current.mount.fs,
-            parent_ino,
-            &current_name,
-            victim_ino,
-            victim_is_dir,
-        );
-        let victim_exclusive = Arc::strong_count(&current_victim) == 1;
-        drop(current_victim);
-        current.mount.fs.unlink(
-            &current.inode,
-            &current_name,
-            victim_ino,
-            must_dir,
-            &mutation,
-        )?;
-        invalidate_exec_image_cache_ino(victim_ino);
-        self.notify_exec_handles_unlinked(&current, &current_name);
-        drop(view);
-        drop(mutation);
-        drop(topology);
-        let mut mask = kernel_core::fs_notify::IN_DELETE;
-        if victim_is_dir {
-            mask |= kernel_core::fs_notify::IN_ISDIR;
-        }
-        kernel_core::fs_notify::emit_vfs_event_with_object(
-            fs_id,
-            mount_id,
-            victim_ino,
-            Some(parent_ino),
-            mask,
-            0,
-            Some(&current_name),
-            None,
-        );
-        // For RamFs, `RamFsInode::drop` purges xattrs and retires watches at
-        // true inode reclamation (preserving xattrs/watches while open FDs
-        // still exist). For disk filesystems that freed an uncached inode
-        // directly during unlink, retire watches here.
-        if !is_in_memory_fs && last_link && victim_exclusive {
-            kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
-        }
-        Ok(())
     }
 
     pub fn rename_at(
@@ -11064,288 +11179,307 @@ impl Vfs {
                 locks.touched_blocking(),
             ))
         };
-        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
-            None
-        } else {
-            let (old_parent, old_name, new_parent, new_name, source, dest, touched_blocking) =
-                self.observe_locks(&context, plan_locks)?;
-            if !lsm::is_permissive_noop() {
-                lsm::hook_file_rename(
-                    &context.subject,
-                    old_parent.inode.ino(),
-                    hash_path(&old_name),
-                    new_parent.inode.ino(),
-                    hash_path(&new_name),
-                )
-                .map_err(|_| FsError::PermDenied)?;
-            }
-            if old_parent.mount.fs.is_userspace_blocking() {
-                if self.covered_in_any_namespace(&source) {
-                    return Err(FsError::Busy);
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (old_parent, old_name, new_parent, new_name, source, dest, touched_blocking) =
+                    self.observe_locks(&context, plan_locks)?;
+                if !lsm::is_permissive_noop() {
+                    lsm::hook_file_rename(
+                        &context.subject,
+                        old_parent.inode.ino(),
+                        hash_path(&old_name),
+                        new_parent.inode.ino(),
+                        hash_path(&new_name),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
                 }
-                if let Some(dest) = &dest {
-                    if self.covered_in_any_namespace(dest) {
+                if old_parent.mount.fs.is_userspace_blocking() {
+                    if self.covered_in_any_namespace(&source) {
                         return Err(FsError::Busy);
                     }
-                }
-                old_parent.mount.clear_expire_mark();
-                if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
-                }
-                let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.context(&context);
-                old_parent.mount.fs.rename(
-                    &old_parent.inode,
-                    &old_name,
-                    &new_parent.inode,
-                    &new_name,
-                    noreplace,
-                    source.ino(),
-                    dest.as_ref().map(|d| d.ino()),
-                    &mutation,
-                )?;
-                topology::notify_unlocked_mutation();
-                let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
-                    dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
-                });
-                let fs_id = source.fs_id();
-                let old_mount_id = old_parent.mount.id;
-                let new_mount_id = new_parent.mount.id;
-                let src_ino = source.ino();
-                let src_is_dir = source.is_dir();
-                let old_parent_ino = old_parent.inode.ino();
-                let new_parent_ino = new_parent.inode.ino();
-                let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
-                if !same_inode_noop {
-                    self.notify_exec_handles_renamed(
-                        &old_parent,
+                    if let Some(dest) = &dest {
+                        if self.covered_in_any_namespace(dest) {
+                            return Err(FsError::Busy);
+                        }
+                    }
+                    old_parent.mount.clear_expire_mark();
+                    if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    old_parent.mount.fs.rename(
+                        &old_parent.inode,
                         &old_name,
-                        &new_parent,
-                        &prepared_exec_name,
-                        &source,
-                    );
-                    let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
-                    let dir_bit = if src_is_dir {
-                        kernel_core::fs_notify::IN_ISDIR
-                    } else {
-                        0
-                    };
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        old_mount_id,
-                        src_ino,
-                        Some(old_parent_ino),
-                        kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
-                        cookie,
-                        Some(&old_name),
-                        obj.clone(),
-                    );
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        new_mount_id,
-                        src_ino,
-                        Some(new_parent_ino),
-                        kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
-                        cookie,
-                        Some(&new_name),
-                        obj.clone(),
-                    );
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        new_mount_id,
-                        src_ino,
-                        None,
-                        kernel_core::fs_notify::IN_MOVE_SELF,
-                        0,
-                        None,
-                        obj,
-                    );
+                        &new_parent.inode,
+                        &new_name,
+                        noreplace,
+                        source.ino(),
+                        dest.as_ref().map(|d| d.ino()),
+                        &mutation,
+                    )?;
+                    topology::notify_unlocked_mutation();
+                    let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
+                        dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
+                    });
+                    let fs_id = source.fs_id();
+                    let old_mount_id = old_parent.mount.id;
+                    let new_mount_id = new_parent.mount.id;
+                    let src_ino = source.ino();
+                    let src_is_dir = source.is_dir();
+                    let old_parent_ino = old_parent.inode.ino();
+                    let new_parent_ino = new_parent.inode.ino();
+                    let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
+                    if !same_inode_noop {
+                        self.notify_exec_handles_renamed(
+                            &old_parent,
+                            &old_name,
+                            &new_parent,
+                            &prepared_exec_name,
+                            &source,
+                        );
+                        let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+                        let dir_bit = if src_is_dir {
+                            kernel_core::fs_notify::IN_ISDIR
+                        } else {
+                            0
+                        };
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            old_mount_id,
+                            src_ino,
+                            Some(old_parent_ino),
+                            kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                            cookie,
+                            Some(&old_name),
+                            obj.clone(),
+                        );
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            new_mount_id,
+                            src_ino,
+                            Some(new_parent_ino),
+                            kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                            cookie,
+                            Some(&new_name),
+                            obj.clone(),
+                        );
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            new_mount_id,
+                            src_ino,
+                            None,
+                            kernel_core::fs_notify::IN_MOVE_SELF,
+                            0,
+                            None,
+                            obj,
+                        );
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            Some((
-                old_parent,
-                old_name,
-                new_parent,
-                new_name,
-                source,
-                dest,
-                touched_blocking,
-            ))
-        };
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write_targeted();
-        let mutation = topology.context(&context);
-        let view = table.view.read();
-        context.revalidate()?;
-        let (
-            current_old,
-            current_old_name,
-            current_new,
-            current_new_name,
-            current_source,
-            current_dest,
-        ) = match preflight {
-            Some((old_parent, old_name, new_parent, new_name, source, dest, true)) => {
-                let current_old = view.canonical_same_mount(&old_parent)?;
-                let current_new = view.canonical_same_mount(&new_parent)?;
-                let current_source = current_old.mount.fs.lookup(&current_old.inode, &old_name)?;
-                let current_dest = match current_old.mount.fs.lookup(&current_new.inode, &new_name)
-                {
-                    Ok(inode) => Some(inode),
-                    Err(FsError::NotFound) => None,
-                    Err(error) => return Err(error),
-                };
-                if current_source.ino() != source.ino()
-                    || current_dest.as_ref().map(|i| i.ino()) != dest.as_ref().map(|i| i.ino())
-                {
-                    return Err(FsError::Again);
-                }
-                (
-                    current_old,
+                Some((
+                    old_parent,
                     old_name,
-                    current_new,
+                    new_parent,
                     new_name,
-                    current_source,
-                    current_dest,
-                )
-            }
-            preflight => {
-                let mut borrowed = path::ViewLock::Borrowed(&view);
-                let (
-                    current_old,
-                    current_old_name,
-                    current_new,
-                    current_new_name,
-                    current_source,
-                    current_dest,
-                    _,
-                ) = plan_locks(&mut borrowed)?;
-                if let Some((old_parent, old_name, new_parent, new_name, source, dest, _)) =
-                    preflight
-                {
-                    if !current_old.same(&old_parent)
-                        || current_old_name != old_name
-                        || !current_new.same(&new_parent)
-                        || current_new_name != new_name
-                        || current_source.ino() != source.ino()
-                        || current_dest.as_ref().map(|inode| inode.ino())
-                            != dest.as_ref().map(|inode| inode.ino())
+                    source,
+                    dest,
+                    touched_blocking,
+                ))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (
+                current_old,
+                current_old_name,
+                current_new,
+                current_new_name,
+                current_source,
+                current_dest,
+            ) = match preflight {
+                Some((old_parent, old_name, new_parent, new_name, source, dest, true)) => {
+                    let current_old = view.canonical_same_mount(&old_parent)?;
+                    let current_new = view.canonical_same_mount(&new_parent)?;
+                    let current_source =
+                        current_old.mount.fs.lookup(&current_old.inode, &old_name)?;
+                    let current_dest =
+                        match current_old.mount.fs.lookup(&current_new.inode, &new_name) {
+                            Ok(inode) => Some(inode),
+                            Err(FsError::NotFound) => None,
+                            Err(error) => return Err(error),
+                        };
+                    if current_source.ino() != source.ino()
+                        || current_dest.as_ref().map(|i| i.ino()) != dest.as_ref().map(|i| i.ino())
                     {
                         return Err(FsError::Again);
                     }
+                    (
+                        current_old,
+                        old_name,
+                        current_new,
+                        new_name,
+                        current_source,
+                        current_dest,
+                    )
                 }
-                (
-                    current_old,
-                    current_old_name,
-                    current_new,
-                    current_new_name,
-                    current_source,
-                    current_dest,
-                )
-            }
-        };
-        if self.covered_in_any_namespace(&current_source) {
-            return Err(FsError::Busy);
-        }
-        if let Some(dest) = &current_dest {
-            if self.covered_in_any_namespace(dest) {
+                preflight => {
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let (
+                        current_old,
+                        current_old_name,
+                        current_new,
+                        current_new_name,
+                        current_source,
+                        current_dest,
+                        _,
+                    ) = match plan_locks(&mut borrowed) {
+                        Ok(v) => v,
+                        Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                            drop(borrowed);
+                            drop(view);
+                            drop(mutation);
+                            drop(topology);
+                            force_preflight = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some((old_parent, old_name, new_parent, new_name, source, dest, _)) =
+                        preflight
+                    {
+                        if !current_old.same(&old_parent)
+                            || current_old_name != old_name
+                            || !current_new.same(&new_parent)
+                            || current_new_name != new_name
+                            || current_source.ino() != source.ino()
+                            || current_dest.as_ref().map(|inode| inode.ino())
+                                != dest.as_ref().map(|inode| inode.ino())
+                        {
+                            return Err(FsError::Again);
+                        }
+                    }
+                    (
+                        current_old,
+                        current_old_name,
+                        current_new,
+                        current_new_name,
+                        current_source,
+                        current_dest,
+                    )
+                }
+            };
+            if self.covered_in_any_namespace(&current_source) {
                 return Err(FsError::Busy);
             }
-        }
-        // Prepare shared destination-name storage BEFORE committing `fs.rename`
-        // so post-commit exec-handle publication cannot fail.
-        current_old.mount.clear_expire_mark();
-        if current_old.mount.is_readonly() || current_new.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
-        }
-        let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
-        crate::cache::invalidate_for_rename(
-            &current_old.mount.fs,
-            current_old.inode.ino(),
-            &current_old_name,
-            current_new.inode.ino(),
-            &current_new_name,
-            current_dest
-                .as_ref()
-                .filter(|d| d.ino() != current_source.ino())
-                .map(|d| (d.ino(), d.is_dir())),
-        );
-        current_old.mount.fs.rename(
-            &current_old.inode,
-            &current_old_name,
-            &current_new.inode,
-            &current_new_name,
-            noreplace,
-            current_source.ino(),
-            current_dest.as_ref().map(|dest| dest.ino()),
-            &mutation,
-        )?;
-        // POSIX rename(2): renaming between two distinct hard links to the same
-        // inode is a successful no-op that leaves both directory entries intact.
-        let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
-            dest_inode.fs_id() == current_source.fs_id() && dest_inode.ino() == current_source.ino()
-        });
-        let fs_id = current_source.fs_id();
-        let old_mount_id = current_old.mount.id;
-        let new_mount_id = current_new.mount.id;
-        let src_ino = current_source.ino();
-        let src_is_dir = current_source.is_dir();
-        let old_parent_ino = current_old.inode.ino();
-        let new_parent_ino = current_new.inode.ino();
-        let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
-        if !same_inode_noop {
-            self.notify_exec_handles_renamed(
-                &current_old,
+            if let Some(dest) = &current_dest {
+                if self.covered_in_any_namespace(dest) {
+                    return Err(FsError::Busy);
+                }
+            }
+            // Prepare shared destination-name storage BEFORE committing `fs.rename`
+            // so post-commit exec-handle publication cannot fail.
+            current_old.mount.clear_expire_mark();
+            if current_old.mount.is_readonly() || current_new.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
+            crate::cache::invalidate_for_rename(
+                &current_old.mount.fs,
+                current_old.inode.ino(),
                 &current_old_name,
-                &current_new,
-                &prepared_exec_name,
-                &current_source,
+                current_new.inode.ino(),
+                &current_new_name,
+                current_dest
+                    .as_ref()
+                    .filter(|d| d.ino() != current_source.ino())
+                    .map(|d| (d.ino(), d.is_dir())),
             );
+            current_old.mount.fs.rename(
+                &current_old.inode,
+                &current_old_name,
+                &current_new.inode,
+                &current_new_name,
+                noreplace,
+                current_source.ino(),
+                current_dest.as_ref().map(|dest| dest.ino()),
+                &mutation,
+            )?;
+            // POSIX rename(2): renaming between two distinct hard links to the same
+            // inode is a successful no-op that leaves both directory entries intact.
+            let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
+                dest_inode.fs_id() == current_source.fs_id()
+                    && dest_inode.ino() == current_source.ino()
+            });
+            let fs_id = current_source.fs_id();
+            let old_mount_id = current_old.mount.id;
+            let new_mount_id = current_new.mount.id;
+            let src_ino = current_source.ino();
+            let src_is_dir = current_source.is_dir();
+            let old_parent_ino = current_old.inode.ino();
+            let new_parent_ino = current_new.inode.ino();
+            let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
+            if !same_inode_noop {
+                self.notify_exec_handles_renamed(
+                    &current_old,
+                    &current_old_name,
+                    &current_new,
+                    &prepared_exec_name,
+                    &current_source,
+                );
+            }
+            drop(view);
+            drop(mutation);
+            drop(topology);
+            if !same_inode_noop {
+                let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+                let dir_bit = if src_is_dir {
+                    kernel_core::fs_notify::IN_ISDIR
+                } else {
+                    0
+                };
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    old_mount_id,
+                    src_ino,
+                    Some(old_parent_ino),
+                    kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                    cookie,
+                    Some(&current_old_name),
+                    obj.clone(),
+                );
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    new_mount_id,
+                    src_ino,
+                    Some(new_parent_ino),
+                    kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                    cookie,
+                    Some(&current_new_name),
+                    obj.clone(),
+                );
+                kernel_core::fs_notify::emit_vfs_event_with_object(
+                    fs_id,
+                    new_mount_id,
+                    src_ino,
+                    None,
+                    kernel_core::fs_notify::IN_MOVE_SELF,
+                    0,
+                    None,
+                    obj,
+                );
+            }
+            return Ok(());
         }
-        drop(view);
-        drop(mutation);
-        drop(topology);
-        if !same_inode_noop {
-            let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
-            let dir_bit = if src_is_dir {
-                kernel_core::fs_notify::IN_ISDIR
-            } else {
-                0
-            };
-            kernel_core::fs_notify::emit_vfs_event_with_object(
-                fs_id,
-                old_mount_id,
-                src_ino,
-                Some(old_parent_ino),
-                kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
-                cookie,
-                Some(&current_old_name),
-                obj.clone(),
-            );
-            kernel_core::fs_notify::emit_vfs_event_with_object(
-                fs_id,
-                new_mount_id,
-                src_ino,
-                Some(new_parent_ino),
-                kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
-                cookie,
-                Some(&current_new_name),
-                obj.clone(),
-            );
-            kernel_core::fs_notify::emit_vfs_event_with_object(
-                fs_id,
-                new_mount_id,
-                src_ino,
-                None,
-                kernel_core::fs_notify::IN_MOVE_SELF,
-                0,
-                None,
-                obj,
-            );
-        }
-        Ok(())
     }
 
     pub fn symlink_at(&self, target: &str, newdirfd: i32, linkpath: &str) -> Result<(), FsError> {
@@ -13823,76 +13957,95 @@ impl Vfs {
             )?;
             Ok((target, new_parent, new_name, locks.touched_blocking()))
         };
-        let preflight = if lsm::is_permissive_noop() && !crate::fuse::has_active_fuse_mounts() {
-            None
-        } else {
-            let (target, new_parent, new_name, touched_blocking) =
-                self.observe_locks(&context, plan_locks)?;
-            if !lsm::is_permissive_noop() {
-                lsm::hook_file_link(
-                    &context.subject,
-                    target.inode.ino(),
-                    new_parent.inode.ino(),
-                    hash_path(&new_name),
-                )
-                .map_err(|_| FsError::PermDenied)?;
-            }
-            if new_parent.mount.fs.is_userspace_blocking() {
-                new_parent.mount.clear_expire_mark();
-                if new_parent.mount.is_readonly() {
-                    return Err(FsError::ReadOnly);
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (target, new_parent, new_name, touched_blocking) =
+                    self.observe_locks(&context, plan_locks)?;
+                if !lsm::is_permissive_noop() {
+                    lsm::hook_file_link(
+                        &context.subject,
+                        target.inode.ino(),
+                        new_parent.inode.ino(),
+                        hash_path(&new_name),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
                 }
-                let unlocked = topology::unlocked_for_userspace_fs();
-                let mutation = unlocked.context(&context);
-                let res = new_parent.mount.fs.link(
-                    &new_parent.inode,
-                    &new_name,
-                    &target.inode,
-                    &mutation,
-                );
-                topology::notify_unlocked_mutation();
-                return res;
-            }
-            Some((target, new_parent, new_name, touched_blocking))
-        };
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
-        let topology = topology::write_targeted();
-        let mutation = topology.context(&context);
-        let view = table.view.read();
-        context.revalidate()?;
-        let (cur_target, cur_parent, cur_name) = match preflight {
-            Some((target, new_parent, new_name, true)) => (
-                view.canonical_same_mount(&target)?,
-                view.canonical_same_mount(&new_parent)?,
-                new_name,
-            ),
-            preflight => {
-                let mut borrowed = path::ViewLock::Borrowed(&view);
-                let (cur_target, cur_parent, cur_name, _) = plan_locks(&mut borrowed)?;
-                if let Some((target, new_parent, new_name, _)) = preflight {
-                    if !cur_target.same(&target)
-                        || !cur_parent.same(&new_parent)
-                        || cur_name != new_name
-                    {
-                        return Err(FsError::Again);
+                if new_parent.mount.fs.is_userspace_blocking() {
+                    new_parent.mount.clear_expire_mark();
+                    if new_parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
                     }
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    let res = new_parent.mount.fs.link(
+                        &new_parent.inode,
+                        &new_name,
+                        &target.inode,
+                        &mutation,
+                    );
+                    topology::notify_unlocked_mutation();
+                    return res;
                 }
-                (cur_target, cur_parent, cur_name)
+                Some((target, new_parent, new_name, touched_blocking))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (cur_target, cur_parent, cur_name) = match preflight {
+                Some((target, new_parent, new_name, true)) => (
+                    view.canonical_same_mount(&target)?,
+                    view.canonical_same_mount(&new_parent)?,
+                    new_name,
+                ),
+                preflight => {
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let (cur_target, cur_parent, cur_name, _) = match plan_locks(&mut borrowed) {
+                        Ok(v) => v,
+                        Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                            drop(borrowed);
+                            drop(view);
+                            drop(mutation);
+                            drop(topology);
+                            force_preflight = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some((target, new_parent, new_name, _)) = preflight {
+                        if !cur_target.same(&target)
+                            || !cur_parent.same(&new_parent)
+                            || cur_name != new_name
+                        {
+                            return Err(FsError::Again);
+                        }
+                    }
+                    (cur_target, cur_parent, cur_name)
+                }
+            };
+            cur_parent.mount.clear_expire_mark();
+            if cur_parent.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
             }
-        };
-        cur_parent.mount.clear_expire_mark();
-        if cur_parent.mount.is_readonly() {
-            return Err(FsError::ReadOnly);
+            crate::cache::invalidate_for_create(
+                &cur_parent.mount.fs,
+                cur_parent.inode.ino(),
+                &cur_name,
+            );
+            return cur_parent.mount.fs.link(
+                &cur_parent.inode,
+                &cur_name,
+                &cur_target.inode,
+                &mutation,
+            );
         }
-        crate::cache::invalidate_for_create(
-            &cur_parent.mount.fs,
-            cur_parent.inode.ino(),
-            &cur_name,
-        );
-        cur_parent
-            .mount
-            .fs
-            .link(&cur_parent.inode, &cur_name, &cur_target.inode, &mutation)
     }
 
     pub fn statfs_path(&self, name: &str) -> Result<crate::types::FsStat, FsError> {
@@ -20155,6 +20308,168 @@ mod tests {
         assert!(
             inode_ref.try_deny_write_access().is_ok(),
             "dropping fast_open_create_abs FD must release i_writecount"
+        );
+    }
+
+    #[test]
+    fn magiclink_fd_mutations_succeed_without_eagain() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
+        let vfs = fixture();
+        vfs.create_trusted("/proc", FileMode::directory(0o555))
+            .expect("mkdir /proc");
+        vfs.create_trusted("/dev", FileMode::directory(0o755))
+            .expect("mkdir /dev");
+        vfs.create_trusted("/work", FileMode::directory(0o777))
+            .expect("mkdir /work");
+        vfs.mount_in_namespace(
+            &ROOT_MNT_NAMESPACE,
+            "/proc",
+            crate::procfs::ProcFs::try_new().expect("procfs"),
+        )
+        .expect("mount /proc");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/dev", crate::devfs::DevFs::new())
+            .expect("mount /dev");
+
+        let name = kernel_core::process::ProcessNameSnapshot::from_parts("magiclink-test", "");
+        let proc_arc = kernel_core::process::Process::try_new_pcb(0, 1, name, 120).unwrap();
+        let root_ctx = context_at(&vfs, "/", "/", 0);
+        let work_fd_obj = vfs
+            .open_at_with_resolve_using(
+                -100,
+                "/work",
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx,
+            )
+            .expect("open /work dirfd");
+        let dir_fd = proc_arc
+            .lock()
+            .allocate_fd_with_cloexec(work_fd_obj, false)
+            .expect("allocate dirfd");
+        let pid = {
+            let mut table = kernel_core::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).unwrap();
+            }
+            let slot = table.len();
+            table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
+            {
+                let mut pcb = proc_arc.lock();
+                pcb.pid = slot;
+                pcb.tgid = slot;
+                pcb.state = kernel_core::process::ProcessState::Running;
+                let root_dir = vfs
+                    .lookup_using(
+                        "/",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &context_at(&vfs, "/", "/", 0),
+                    )
+                    .unwrap()
+                    .directory_handle()
+                    .unwrap();
+                let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
+                    root: Some(Arc::clone(&root_dir)),
+                    cwd: Some(root_dir),
+                    chrooted: false,
+                    generation: 1,
+                });
+            }
+            slot
+        };
+        kernel_core::process::set_current_pid(Some(pid));
+        struct ProcCleanup(usize);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(None);
+                let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = ProcCleanup(pid);
+
+        let proc_base = alloc::format!("/proc/self/fd/{}", dir_fd);
+        let dev_base = alloc::format!("/dev/fd/{}", dir_fd);
+
+        // create_using (mkdir) & create_at (mkdirat) through magiclinks
+        vfs.create(
+            &alloc::format!("{}/sub_proc", proc_base),
+            FileMode::directory(0o755),
+        )
+        .expect("mkdir via /proc/self/fd/<N>");
+        vfs.create_at(
+            -100,
+            &alloc::format!("{}/sub_dev", dev_base),
+            FileMode::directory(0o755),
+        )
+        .expect("mkdirat via /dev/fd/<N>");
+
+        // create_using (file) + rename + rename_at + link_at + unlink + unlink_at
+        vfs.create(
+            &alloc::format!("{}/a.tmp", proc_base),
+            FileMode::regular(0o644),
+        )
+        .expect("create file via /proc/self/fd/<N>");
+        vfs.rename(
+            &alloc::format!("{}/a.tmp", proc_base),
+            &alloc::format!("{}/a.txt", proc_base),
+            false,
+        )
+        .expect("rename via /proc/self/fd/<N>");
+        vfs.rename_at(
+            -100,
+            &alloc::format!("{}/a.txt", dev_base),
+            -100,
+            &alloc::format!("{}/b.txt", dev_base),
+            false,
+        )
+        .expect("rename_at via /dev/fd/<N>");
+        vfs.link_at(
+            -100,
+            &alloc::format!("{}/b.txt", proc_base),
+            -100,
+            &alloc::format!("{}/b.hard", proc_base),
+            false,
+            false,
+        )
+        .expect("link_at via /proc/self/fd/<N>");
+        vfs.unlink(&alloc::format!("{}/b.hard", proc_base), Some(false))
+            .expect("unlink via /proc/self/fd/<N>");
+        vfs.unlink_at(-100, &alloc::format!("{}/b.txt", dev_base), Some(false))
+            .expect("unlink_at via /dev/fd/<N>");
+
+        // Verify final state under /work directly.
+        let check_ctx = context_at(&vfs, "/", "/", 0);
+        assert!(vfs
+            .lookup_using(
+                "/work/sub_proc",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &check_ctx
+            )
+            .is_ok());
+        assert!(vfs
+            .lookup_using(
+                "/work/sub_dev",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &check_ctx
+            )
+            .is_ok());
+        assert_eq!(
+            vfs.lookup_using(
+                "/work/b.txt",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &check_ctx
+            )
+            .err(),
+            Some(FsError::NotFound)
         );
     }
 }
