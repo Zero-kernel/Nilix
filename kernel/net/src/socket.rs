@@ -12779,11 +12779,29 @@ impl SocketTable {
             let Some(sock) = slot.take() else {
                 continue;
             };
-            if let Some(bound_ip) = sock.local_ip() {
+            let (bound_ip, rem_ip, rem_ip6, rem_port) = {
+                let meta = sock.meta.lock();
+                (
+                    meta.local_ip,
+                    meta.remote_ip,
+                    meta.remote_ip6,
+                    meta.remote_port,
+                )
+            };
+            if let Some(bound_ip) = bound_ip {
                 let bound = Ipv4Addr(bound_ip);
                 if !bound.is_unspecified() && bound != dst_ip {
                     continue;
                 }
+            }
+            if let (Some(rip), Some(rport)) = (rem_ip, rem_port) {
+                if Ipv4Addr(rip) != src_ip || rport != src_port {
+                    continue;
+                }
+            } else if rem_ip6.is_some() && rem_port.is_some() {
+                // Dual-stack socket connected to a native IPv6 peer must never receive
+                // IPv4 multicast datagrams.
+                continue;
             }
             if !sock.is_joined_multicast(dst_ip) {
                 continue;
@@ -30452,6 +30470,31 @@ mod tests {
             .expect("connect mapped v4 peer");
         let bound_port = ds_sock.local_port().expect("auto-bound port");
         assert!(table.deliver_udp(ns, bound_port, Ipv4Addr::LOCALHOST, 29_710, b"reply", 0,));
+        let mcast_group = Ipv4Addr::new(224, 0, 0, 251);
+        let mcast_meta = UdpRxMeta::new(mcast_group, crate::route::IFINDEX_LO, DEFAULT_IP_TTL, 0);
+        ds_sock
+            .join_multicast_group(mcast_group, crate::route::IFINDEX_LO)
+            .expect("join v4 multicast on mapped-connected socket");
+        assert!(!table.deliver_udp_multicast_with_meta(
+            ns,
+            mcast_group,
+            bound_port,
+            Ipv4Addr::LOCALHOST,
+            29_799,
+            b"mcast-wrong-peer",
+            0,
+            mcast_meta,
+        ));
+        assert!(table.deliver_udp_multicast_with_meta(
+            ns,
+            mcast_group,
+            bound_port,
+            Ipv4Addr::LOCALHOST,
+            29_710,
+            b"mcast-peer",
+            0,
+            mcast_meta,
+        ));
 
         // 2) Link-local IPV6_PKTINFO source validation checks the selected veth's EUI-64 address.
         let (if_a, if_b) =
@@ -30496,6 +30539,19 @@ mod tests {
             .expect("connect native link-local peer");
         let ll_port = ll_sock.local_port().expect("auto-bound ll port");
         assert!(!table.deliver_udp(ns, ll_port, Ipv4Addr::LOCALHOST, 29_711, b"stray-v4", 0,));
+        ll_sock
+            .join_multicast_group(mcast_group, crate::route::IFINDEX_LO)
+            .expect("join v4 multicast on native-v6-connected socket");
+        assert!(!table.deliver_udp_multicast_with_meta(
+            ns,
+            mcast_group,
+            ll_port,
+            Ipv4Addr::LOCALHOST,
+            29_711,
+            b"mcast-stray-v4",
+            0,
+            mcast_meta,
+        ));
         table.close(ll_sock.id);
 
         let _ = crate::veth::delete_veth_link(ns.0, if_a);
