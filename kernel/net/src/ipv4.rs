@@ -539,11 +539,24 @@ pub fn build_ipv4_header(
     payload_len: u16,
     ttl: u8,
 ) -> [u8; IPV4_HEADER_MIN_LEN] {
+    build_ipv4_header_with_tos(src, dst, proto, payload_len, ttl, 0)
+}
+
+/// Build a 20-byte IPv4 header with explicit DSCP/ECN (`IP_TOS`) byte.
+pub fn build_ipv4_header_with_tos(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: Ipv4Proto,
+    payload_len: u16,
+    ttl: u8,
+    dscp_ecn: u8,
+) -> [u8; IPV4_HEADER_MIN_LEN] {
     // Keep the historical infallible API for existing callers, but make an
     // oversized payload fail closed instead of wrapping the wire length.  A
     // zeroed header is rejected by the parser and therefore cannot be sent as
     // a plausible packet; new callers should prefer the checked variant below.
-    let Some(header) = try_build_ipv4_header(src, dst, proto, payload_len, ttl) else {
+    let Some(header) = try_build_ipv4_header_with_tos(src, dst, proto, payload_len, ttl, dscp_ecn)
+    else {
         return [0u8; IPV4_HEADER_MIN_LEN];
     };
     header
@@ -559,13 +572,25 @@ pub fn try_build_ipv4_header(
     payload_len: u16,
     ttl: u8,
 ) -> Option<[u8; IPV4_HEADER_MIN_LEN]> {
+    try_build_ipv4_header_with_tos(src, dst, proto, payload_len, ttl, 0)
+}
+
+/// Checked IPv4 header builder with explicit DSCP/ECN (`IP_TOS`) byte.
+pub fn try_build_ipv4_header_with_tos(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: Ipv4Proto,
+    payload_len: u16,
+    ttl: u8,
+    dscp_ecn: u8,
+) -> Option<[u8; IPV4_HEADER_MIN_LEN]> {
     let total_len = (IPV4_HEADER_MIN_LEN as u16).checked_add(payload_len)?;
     let mut hdr = [0u8; IPV4_HEADER_MIN_LEN];
 
     // Version (4) + IHL (5)
     hdr[0] = 0x45;
     // DSCP/ECN
-    hdr[1] = 0;
+    hdr[1] = dscp_ecn;
     // Total length
     hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
     // Identification (use 0 for now)
@@ -662,5 +687,24 @@ mod tests {
             parse_ipv4_loopback(&bad).unwrap_err(),
             Ipv4Error::InvalidSource
         );
+    }
+
+    #[test]
+    fn try_build_ipv4_header_with_tos_roundtrips_dscp_ecn_and_checksum() {
+        let hdr = try_build_ipv4_header_with_tos(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Proto::Udp,
+            0,
+            42,
+            0xb8, // DSCP EF (46 << 2)
+        )
+        .expect("build IPv4 header with TOS");
+        let (parsed, _opts, _payload) =
+            parse_ipv4_loopback(&hdr).expect("checksum and header parse ok");
+        assert_eq!(parsed.ttl, 42);
+        assert_eq!(parsed.dscp_ecn, 0xb8);
+        assert_eq!(parsed.src, Ipv4Addr::LOCALHOST);
+        assert_eq!(parsed.dst, Ipv4Addr::LOCALHOST);
     }
 }

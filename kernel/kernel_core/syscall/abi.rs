@@ -352,10 +352,16 @@ pub(super) const SO_PEERCRED: i32 = 17;
 pub(super) const SO_RCVTIMEO: i32 = 20;
 pub(super) const SO_SNDTIMEO: i32 = 21;
 pub(super) const SO_BINDTODEVICE: i32 = 25;
+pub(super) const SO_TIMESTAMP: i32 = 29;
 pub(super) const SO_ACCEPTCONN: i32 = 30;
+pub(super) const SO_TIMESTAMPNS: i32 = 35;
 pub(super) const SO_PROTOCOL: i32 = 38;
 pub(super) const SO_DOMAIN: i32 = 39;
 pub(super) const SO_ZEROCOPY: i32 = 60;
+
+/// SOL_UDP protocol level & options (Linux x86_64 ABI)
+pub(super) const SOL_UDP: i32 = 17;
+pub(super) const UDP_SEGMENT: i32 = 103;
 
 /// Linux `<linux/errqueue.h>` `sock_extended_err` constants for `MSG_ZEROCOPY`.
 pub(super) const SO_EE_ORIGIN_ZEROCOPY: u8 = 5;
@@ -384,6 +390,8 @@ pub(super) const IP_TOS: i32 = 1;
 pub(super) const IP_TTL: i32 = 2;
 pub(super) const IP_PKTINFO: i32 = 8;
 pub(super) const IP_RECVERR: i32 = 11;
+pub(super) const IP_RECVTTL: i32 = 12;
+pub(super) const IP_RECVTOS: i32 = 13;
 pub(super) const IP_MULTICAST_IF: i32 = 32;
 pub(super) const IP_MULTICAST_TTL: i32 = 33;
 pub(super) const IP_MULTICAST_LOOP: i32 = 34;
@@ -408,6 +416,10 @@ pub(super) const IPV6_DROP_MEMBERSHIP: i32 = 21;
 pub(super) const IPV6_RECVERR: i32 = 25;
 pub(super) const IPV6_V6ONLY: i32 = 26;
 pub(super) const IPV6_RECVPKTINFO: i32 = 49;
+pub(super) const IPV6_PKTINFO: i32 = 50;
+pub(super) const IPV6_RECVHOPLIMIT: i32 = 51;
+pub(super) const IPV6_HOPLIMIT: i32 = 52;
+pub(super) const IPV6_RECVTCLASS: i32 = 66;
 pub(super) const IPV6_TCLASS: i32 = 67;
 
 /// Socket/interface/route ioctl commands (Linux x86_64 ABI, N4.5)

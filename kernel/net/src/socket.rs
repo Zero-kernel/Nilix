@@ -383,6 +383,11 @@ pub trait SocketWaitHooks: Send + Sync {
     fn monotonic_ns(&self) -> u64 {
         self.get_ticks().saturating_mul(1_000_000)
     }
+
+    /// Get wall-clock realtime nanoseconds since Unix epoch (defaults to `monotonic_ns()`).
+    fn realtime_ns(&self) -> u64 {
+        self.monotonic_ns()
+    }
 }
 
 /// Static storage for the registered wait hooks.
@@ -438,6 +443,12 @@ fn socket_wait_hooks() -> Option<&'static dyn SocketWaitHooks> {
 /// Public helper for stack.rs to get kernel ticks via hooks.
 pub fn socket_wait_hooks_get_ticks() -> Option<u64> {
     socket_wait_hooks().map(|h| h.get_ticks())
+}
+
+/// Read wall-clock realtime nanoseconds via registered wait hooks (0 if unregistered).
+#[inline]
+pub fn socket_wait_hooks_realtime_ns() -> u64 {
+    socket_wait_hooks().map(|h| h.realtime_ns()).unwrap_or(0)
 }
 
 /// Count of sockets currently carrying a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER`
@@ -1595,6 +1606,79 @@ impl SocketLabel {
 // Pending Datagram
 // ============================================================================
 
+/// Per-datagram IPv4 ingress metadata captured for `IP_PKTINFO` / `IP_RECVTTL` /
+/// `IP_RECVTOS` / `SO_TIMESTAMP*` ancillary control messages.
+#[derive(Clone, Copy, Debug)]
+pub struct UdpRxMeta {
+    /// Destination IPv4 address from the IPv4 header
+    pub dst_ip: Ipv4Addr,
+    /// Ingress interface index (0 if unspecified)
+    pub rx_ifindex: u32,
+    /// IPv4 header TTL
+    pub ttl: u8,
+    /// IPv4 header DSCP/ECN (`IP_TOS`)
+    pub tos: u8,
+    /// Wall-clock arrival timestamp in nanoseconds since Unix epoch
+    pub realtime_ns: u64,
+}
+
+impl UdpRxMeta {
+    pub const fn new(dst_ip: Ipv4Addr, rx_ifindex: u32, ttl: u8, tos: u8) -> Self {
+        Self {
+            dst_ip,
+            rx_ifindex,
+            ttl,
+            tos,
+            realtime_ns: 0,
+        }
+    }
+}
+
+/// Per-datagram IPv6 ingress metadata captured for `IPV6_PKTINFO` / `IPV6_HOPLIMIT` /
+/// `IPV6_TCLASS` / `SO_TIMESTAMP*` ancillary control messages.
+#[derive(Clone, Copy, Debug)]
+pub struct UdpRxMetaV6 {
+    /// Destination IPv6 address from the IPv6 header
+    pub dst_ip6: [u8; 16],
+    /// Ingress interface index
+    pub rx_ifindex: u32,
+    /// IPv6 header Hop Limit
+    pub hop_limit: u8,
+    /// IPv6 header Traffic Class
+    pub tclass: u8,
+    /// Wall-clock arrival timestamp in nanoseconds since Unix epoch
+    pub realtime_ns: u64,
+}
+
+impl UdpRxMetaV6 {
+    pub const fn new(dst_ip6: [u8; 16], rx_ifindex: u32, hop_limit: u8, tclass: u8) -> Self {
+        Self {
+            dst_ip6,
+            rx_ifindex,
+            hop_limit,
+            tclass,
+            realtime_ns: 0,
+        }
+    }
+}
+
+/// Per-message send overrides supplied via IPv6 `sendmsg` ancillary control messages.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UdpV6SendOpts {
+    /// Explicit destination `sin6_scope_id` (`Some(s)` for named sendto/sendmsg)
+    pub scope_id: Option<u32>,
+    /// `IPV6_PKTINFO` source address override (when non-unspecified)
+    pub src_ip6: Option<crate::ipv6::Ipv6Addr>,
+    /// `IPV6_PKTINFO` egress interface index override (when non-zero)
+    pub out_ifindex: Option<u32>,
+    /// `IPV6_HOPLIMIT` hop-limit override
+    pub hop_limit: Option<u8>,
+    /// `IPV6_TCLASS` traffic-class override
+    pub tclass: Option<u8>,
+    /// `SOL_UDP` / `UDP_SEGMENT` per-send GSO segment size override
+    pub gso_size: Option<u16>,
+}
+
 /// A received UDP datagram queued for userspace delivery.
 #[derive(Debug)]
 pub struct PendingDatagram {
@@ -1602,14 +1686,26 @@ pub struct PendingDatagram {
     pub src_ip: Ipv4Addr,
     /// Source IPv6 address for `AF_INET6` datagrams (`None` for IPv4-originated datagrams)
     pub src_ip6: Option<[u8; 16]>,
+    /// Destination IPv4 address from the IPv4 header
+    pub dst_ip: Ipv4Addr,
+    /// Destination IPv6 address for `AF_INET6` datagrams (`None` for IPv4-originated datagrams)
+    pub dst_ip6: Option<[u8; 16]>,
     /// Ingress interface index (`sin6_scope_id`) for scoped IPv6 source addresses (0 otherwise)
     pub src_scope_id: u32,
+    /// Ingress interface index for `IP_PKTINFO` / `IPV6_PKTINFO`
+    pub rx_ifindex: u32,
+    /// Received IPv4 TTL or IPv6 Hop Limit
+    pub ttl: u8,
+    /// Received IPv4 TOS/DSCP-ECN or IPv6 Traffic Class
+    pub tos: u8,
     /// Source port
     pub src_port: u16,
     /// Datagram payload (UDP data only, no headers)
     data: AdmittedVec<u8>,
     /// Receive timestamp (ticks)
     pub received_at: u64,
+    /// Wall-clock receive timestamp in nanoseconds since Unix epoch (`SO_TIMESTAMP*`)
+    pub rx_realtime_ns: u64,
 }
 
 impl PendingDatagram {
@@ -2553,10 +2649,24 @@ pub struct SocketState {
     opt_ip_tos: AtomicU8,
     /// Socket option: IP_PKTINFO (default false)
     opt_ip_pktinfo: AtomicBool,
+    /// Socket option: IP_RECVTTL (default false)
+    opt_ip_recvttl: AtomicBool,
+    /// Socket option: IP_RECVTOS (default false)
+    opt_ip_recvtos: AtomicBool,
     /// Socket option: IP_RECVERR (default false)
     opt_ip_recverr: AtomicBool,
+    /// Socket option: IPV6_RECVPKTINFO (default false)
+    opt_ipv6_recvpktinfo: AtomicBool,
+    /// Socket option: IPV6_RECVHOPLIMIT (default false)
+    opt_ipv6_recvhoplimit: AtomicBool,
+    /// Socket option: IPV6_RECVTCLASS (default false)
+    opt_ipv6_recvtclass: AtomicBool,
     /// Socket option: IPV6_RECVERR (default false)
     opt_ipv6_recverr: AtomicBool,
+    /// Socket option: SOL_SOCKET / SO_TIMESTAMP (default false)
+    opt_so_timestamp: AtomicBool,
+    /// Socket option: SOL_SOCKET / SO_TIMESTAMPNS (default false)
+    opt_so_timestampns: AtomicBool,
     /// Socket option: TCP_CORK (default false)
     opt_tcp_cork: AtomicBool,
     /// Socket option: TCP_KEEPIDLE in seconds (1..=32767, default 7200)
@@ -2705,8 +2815,15 @@ impl SocketState {
             opt_ip_ttl: AtomicU8::new(DEFAULT_IP_TTL),
             opt_ip_tos: AtomicU8::new(0),
             opt_ip_pktinfo: AtomicBool::new(false),
+            opt_ip_recvttl: AtomicBool::new(false),
+            opt_ip_recvtos: AtomicBool::new(false),
             opt_ip_recverr: AtomicBool::new(false),
+            opt_ipv6_recvpktinfo: AtomicBool::new(false),
+            opt_ipv6_recvhoplimit: AtomicBool::new(false),
+            opt_ipv6_recvtclass: AtomicBool::new(false),
             opt_ipv6_recverr: AtomicBool::new(false),
+            opt_so_timestamp: AtomicBool::new(false),
+            opt_so_timestampns: AtomicBool::new(false),
             opt_tcp_cork: AtomicBool::new(false),
             opt_tcp_keepidle: AtomicU32::new(7200),
             opt_tcp_keepintvl: AtomicU32::new(75),
@@ -2862,6 +2979,96 @@ impl SocketState {
     #[inline]
     pub fn set_ip_pktinfo(&self, enabled: bool) {
         self.opt_ip_pktinfo.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IP_RECVTTL` option.
+    #[inline]
+    pub fn ip_recvttl(&self) -> bool {
+        self.opt_ip_recvttl.load(Ordering::Relaxed)
+    }
+
+    /// Set `IP_RECVTTL` option.
+    #[inline]
+    pub fn set_ip_recvttl(&self, enabled: bool) {
+        self.opt_ip_recvttl.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IP_RECVTOS` option.
+    #[inline]
+    pub fn ip_recvtos(&self) -> bool {
+        self.opt_ip_recvtos.load(Ordering::Relaxed)
+    }
+
+    /// Set `IP_RECVTOS` option.
+    #[inline]
+    pub fn set_ip_recvtos(&self, enabled: bool) {
+        self.opt_ip_recvtos.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IPV6_RECVPKTINFO` option.
+    #[inline]
+    pub fn ipv6_recvpktinfo(&self) -> bool {
+        self.opt_ipv6_recvpktinfo.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_RECVPKTINFO` option.
+    #[inline]
+    pub fn set_ipv6_recvpktinfo(&self, enabled: bool) {
+        self.opt_ipv6_recvpktinfo.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IPV6_RECVHOPLIMIT` option.
+    #[inline]
+    pub fn ipv6_recvhoplimit(&self) -> bool {
+        self.opt_ipv6_recvhoplimit.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_RECVHOPLIMIT` option.
+    #[inline]
+    pub fn set_ipv6_recvhoplimit(&self, enabled: bool) {
+        self.opt_ipv6_recvhoplimit.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `IPV6_RECVTCLASS` option.
+    #[inline]
+    pub fn ipv6_recvtclass(&self) -> bool {
+        self.opt_ipv6_recvtclass.load(Ordering::Relaxed)
+    }
+
+    /// Set `IPV6_RECVTCLASS` option.
+    #[inline]
+    pub fn set_ipv6_recvtclass(&self, enabled: bool) {
+        self.opt_ipv6_recvtclass.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `SO_TIMESTAMP` option.
+    #[inline]
+    pub fn so_timestamp(&self) -> bool {
+        self.opt_so_timestamp.load(Ordering::Relaxed)
+    }
+
+    /// Set `SO_TIMESTAMP` option (mutually exclusive with `SO_TIMESTAMPNS` when enabled).
+    #[inline]
+    pub fn set_so_timestamp(&self, enabled: bool) {
+        if enabled {
+            self.opt_so_timestampns.store(false, Ordering::Relaxed);
+        }
+        self.opt_so_timestamp.store(enabled, Ordering::Relaxed);
+    }
+
+    /// `SO_TIMESTAMPNS` option.
+    #[inline]
+    pub fn so_timestampns(&self) -> bool {
+        self.opt_so_timestampns.load(Ordering::Relaxed)
+    }
+
+    /// Set `SO_TIMESTAMPNS` option (mutually exclusive with `SO_TIMESTAMP` when enabled).
+    #[inline]
+    pub fn set_so_timestampns(&self, enabled: bool) {
+        if enabled {
+            self.opt_so_timestamp.store(false, Ordering::Relaxed);
+        }
+        self.opt_so_timestampns.store(enabled, Ordering::Relaxed);
     }
 
     /// `IP_RECVERR` option.
@@ -4259,6 +4466,31 @@ impl SocketState {
     /// global byte cap checks pass, preventing allocation/copy churn DoS under
     /// UDP flood conditions when the cap is saturated.
     fn enqueue_rx(&self, src_ip: Ipv4Addr, src_port: u16, data: &[u8], received_at: u64) -> bool {
+        let meta = UdpRxMeta {
+            dst_ip: self
+                .local_ip()
+                .map(Ipv4Addr)
+                .unwrap_or(Ipv4Addr::UNSPECIFIED),
+            rx_ifindex: if src_ip.is_loopback() {
+                crate::route::IFINDEX_LO
+            } else {
+                0
+            },
+            ttl: DEFAULT_IP_TTL,
+            tos: 0,
+            realtime_ns: socket_wait_hooks_realtime_ns(),
+        };
+        self.enqueue_rx_with_meta(src_ip, src_port, data, received_at, meta)
+    }
+
+    fn enqueue_rx_with_meta(
+        &self,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        data: &[u8],
+        received_at: u64,
+        meta: UdpRxMeta,
+    ) -> bool {
         if self.is_closed() {
             return false;
         }
@@ -4318,13 +4550,24 @@ impl SocketState {
                 return false;
             }
         };
+        let rx_realtime_ns = if meta.realtime_ns != 0 {
+            meta.realtime_ns
+        } else {
+            socket_wait_hooks_realtime_ns()
+        };
         let pkt = PendingDatagram {
             src_ip,
             src_ip6: None,
+            dst_ip: meta.dst_ip,
+            dst_ip6: None,
             src_scope_id: 0,
+            rx_ifindex: meta.rx_ifindex,
+            ttl: meta.ttl,
+            tos: meta.tos,
             src_port,
             data: data_copy,
             received_at,
+            rx_realtime_ns,
         };
 
         if queue.push_reserved(pkt).is_err() {
@@ -4350,6 +4593,30 @@ impl SocketState {
         src_scope_id: u32,
         data: &[u8],
         received_at: u64,
+    ) -> bool {
+        let dst_ip6 = self
+            .meta_snapshot()
+            .local_ip6
+            .unwrap_or(crate::ipv6::Ipv6Addr::UNSPECIFIED.0);
+        let meta = UdpRxMetaV6 {
+            dst_ip6,
+            rx_ifindex: src_scope_id,
+            hop_limit: crate::ipv6::DEFAULT_IPV6_HOP_LIMIT,
+            tclass: 0,
+            realtime_ns: socket_wait_hooks_realtime_ns(),
+        };
+        self.enqueue_datagram_v6_with_meta(src_ip6, src_port, src_scope_id, data, received_at, meta)
+    }
+
+    /// Enqueue a received IPv6 UDP datagram with full IPv6 header metadata.
+    pub fn enqueue_datagram_v6_with_meta(
+        &self,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        src_port: u16,
+        src_scope_id: u32,
+        data: &[u8],
+        received_at: u64,
+        meta: UdpRxMetaV6,
     ) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
@@ -4394,17 +4661,31 @@ impl SocketState {
                 return false;
             }
         };
+        let rx_realtime_ns = if meta.realtime_ns != 0 {
+            meta.realtime_ns
+        } else {
+            socket_wait_hooks_realtime_ns()
+        };
+        let dst_v4 = crate::ipv6::Ipv6Addr(meta.dst_ip6)
+            .to_ipv4_mapped()
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
         let pkt = PendingDatagram {
             src_ip: src_ip6.to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED),
             src_ip6: Some(src_ip6.0),
+            dst_ip: dst_v4,
+            dst_ip6: Some(meta.dst_ip6),
             src_scope_id: if src_ip6.is_link_local() {
                 src_scope_id
             } else {
                 0
             },
+            rx_ifindex: meta.rx_ifindex,
+            ttl: meta.hop_limit,
+            tos: meta.tclass,
             src_port,
             data: data_copy,
             received_at,
+            rx_realtime_ns,
         };
         if queue.push_reserved(pkt).is_err() {
             GLOBAL_UDP_QUEUED_BYTES.fetch_sub(pkt_len, Ordering::Relaxed);
@@ -12279,13 +12560,14 @@ impl SocketTable {
         live[matched_idx[pick] as usize].take()
     }
 
-    fn deliver_udp_to_socket(
+    fn deliver_udp_to_socket_with_meta(
         &self,
         sock: &SocketArc,
         src_ip: Ipv4Addr,
         src_port: u16,
         data: &[u8],
         now_ticks: u64,
+        meta: UdpRxMeta,
     ) {
         // Invoke LSM policy check BEFORE allocating/copying
         // attacker-controlled payload. This prevents unauthorized peers from
@@ -12321,7 +12603,7 @@ impl SocketTable {
             &BpfPktMeta {
                 pkt_type: 0,
                 protocol: crate::ethernet::ETHERTYPE_IPV4 as u32,
-                ifindex: 0,
+                ifindex: meta.rx_ifindex,
             },
         ) {
             if keep == 0 {
@@ -12332,9 +12614,9 @@ impl SocketTable {
         }
 
         // Removed pre-allocation of data.to_vec() before cap checks.
-        // enqueue_rx now performs queue depth and global byte cap checks BEFORE
+        // enqueue_rx_with_meta performs queue depth and global byte cap checks BEFORE
         // allocating/copying the attacker-controlled payload.
-        let _ = sock.enqueue_rx(src_ip, src_port, delivered, now_ticks);
+        let _ = sock.enqueue_rx_with_meta(src_ip, src_port, delivered, now_ticks, meta);
     }
 
     /// Deliver an inbound IPv4 multicast UDP datagram to ALL sockets in
@@ -12349,6 +12631,25 @@ impl SocketTable {
         src_port: u16,
         data: &[u8],
         now_ticks: u64,
+    ) -> bool {
+        let meta = UdpRxMeta::new(dst_ip, crate::route::IFINDEX_LO, DEFAULT_IP_TTL, 0);
+        self.deliver_udp_multicast_with_meta(
+            net_ns_id, dst_ip, dst_port, src_ip, src_port, data, now_ticks, meta,
+        )
+    }
+
+    /// Deliver an inbound IPv4 multicast UDP datagram with full IPv4 header metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_udp_multicast_with_meta(
+        &self,
+        net_ns_id: NamespaceId,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        data: &[u8],
+        now_ticks: u64,
+        meta: UdpRxMeta,
     ) -> bool {
         if !dst_ip.is_multicast() {
             return false;
@@ -12387,7 +12688,7 @@ impl SocketTable {
             if !sock.is_joined_multicast(dst_ip) {
                 continue;
             }
-            self.deliver_udp_to_socket(&sock, src_ip, src_port, data, now_ticks);
+            self.deliver_udp_to_socket_with_meta(&sock, src_ip, src_port, data, now_ticks, meta);
             delivered = true;
         }
         delivered
@@ -12403,11 +12704,34 @@ impl SocketTable {
         data: &[u8],
         now_ticks: u64,
     ) -> bool {
+        let ifindex = if dst_ip.is_loopback() || src_ip.is_loopback() {
+            crate::route::IFINDEX_LO
+        } else {
+            0
+        };
+        let meta = UdpRxMeta::new(dst_ip, ifindex, DEFAULT_IP_TTL, 0);
+        self.deliver_udp_for_dst_with_meta(
+            net_ns_id, dst_ip, dst_port, src_ip, src_port, data, now_ticks, meta,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_udp_for_dst_with_meta(
+        &self,
+        net_ns_id: NamespaceId,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        data: &[u8],
+        now_ticks: u64,
+        meta: UdpRxMeta,
+    ) -> bool {
         let Some(sock) = self.lookup_udp_listener(net_ns_id, src_ip, src_port, dst_ip, dst_port)
         else {
             return false;
         };
-        self.deliver_udp_to_socket(&sock, src_ip, src_port, data, now_ticks);
+        self.deliver_udp_to_socket_with_meta(&sock, src_ip, src_port, data, now_ticks, meta);
         true
     }
 
@@ -12428,7 +12752,35 @@ impl SocketTable {
         dst_port: u16,
         payload: &[u8],
     ) -> Result<Option<usize>, LoopbackUdpFastError> {
-        let gso_size = sock.udp_gso_size();
+        self.send_udp_v4_loopback_fast_opts(
+            sock,
+            current,
+            cap_id,
+            src_ip,
+            dst_ip,
+            dst_port,
+            sock.ip_ttl(),
+            sock.ip_tos(),
+            sock.udp_gso_size(),
+            payload,
+        )
+    }
+
+    /// Fast-path direct IPv4 UDP loopback delivery with explicit per-send TTL, TOS, and GSO size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_udp_v4_loopback_fast_opts(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        ttl: u8,
+        tos: u8,
+        gso_size: u16,
+        payload: &[u8],
+    ) -> Result<Option<usize>, LoopbackUdpFastError> {
         if sock.domain != SocketDomain::Inet4
             || sock.ty != SocketType::Dgram
             || sock.proto != SocketProtocol::Udp
@@ -12480,7 +12832,16 @@ impl SocketTable {
             now_ticks,
         )
         .map_err(LoopbackUdpFastError::Tx)?;
-        self.deliver_udp_to_socket(&target, src_ip, src_port, payload, now_ticks);
+        let rx_meta = UdpRxMeta {
+            dst_ip,
+            rx_ifindex: crate::route::IFINDEX_LO,
+            ttl: ttl.max(1),
+            tos,
+            realtime_ns: socket_wait_hooks_realtime_ns(),
+        };
+        self.deliver_udp_to_socket_with_meta(
+            &target, src_ip, src_port, payload, now_ticks, rx_meta,
+        );
         self.commit_udp_send(sock, payload.len());
         Ok(Some(payload.len()))
     }
@@ -21050,6 +21411,39 @@ impl SocketTable {
         payload: &[u8],
         now_ticks: u64,
     ) -> bool {
+        let meta = UdpRxMetaV6::new(
+            dst_ip6.0,
+            ingress_ifindex,
+            crate::ipv6::DEFAULT_IPV6_HOP_LIMIT,
+            0,
+        );
+        self.deliver_udp_v6_with_meta(
+            net_ns_id,
+            ingress_ifindex,
+            src_ip6,
+            src_port,
+            dst_ip6,
+            dst_port,
+            payload,
+            now_ticks,
+            meta,
+        )
+    }
+
+    /// Deliver an inbound IPv6 UDP datagram with full IPv6 header metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_udp_v6_with_meta(
+        &self,
+        net_ns_id: NamespaceId,
+        ingress_ifindex: u32,
+        src_ip6: crate::ipv6::Ipv6Addr,
+        src_port: u16,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        payload: &[u8],
+        now_ticks: u64,
+        meta: UdpRxMetaV6,
+    ) -> bool {
         let key = (net_ns_id, dst_port);
         let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
@@ -21074,8 +21468,8 @@ impl SocketTable {
             let Some(sock) = slot.take() else {
                 continue;
             };
-            let meta = sock.meta_snapshot();
-            if let Some(bound_ip6) = meta.local_ip6 {
+            let smeta = sock.meta_snapshot();
+            if let Some(bound_ip6) = smeta.local_ip6 {
                 let bound = crate::ipv6::Ipv6Addr(bound_ip6);
                 if !bound.is_unspecified() && bound != dst_ip6 {
                     continue;
@@ -21087,14 +21481,14 @@ impl SocketTable {
             {
                 continue;
             }
-            if let (Some(rem_ip6), Some(rem_port)) = (meta.remote_ip6, meta.remote_port) {
+            if let (Some(rem_ip6), Some(rem_port)) = (smeta.remote_ip6, smeta.remote_port) {
                 if rem_ip6 != src_ip6.0 || rem_port != src_port {
                     continue;
                 }
-                if meta.remote_scope_id != 0
+                if smeta.remote_scope_id != 0
                     && (src_ip6.is_link_local()
                         || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2))
-                    && meta.remote_scope_id != ingress_ifindex
+                    && smeta.remote_scope_id != ingress_ifindex
                 {
                     continue;
                 }
@@ -21133,7 +21527,14 @@ impl SocketTable {
                 }
                 delivered = &delivered[..keep.min(delivered.len())];
             }
-            sock.enqueue_datagram_v6(src_ip6, src_port, ingress_ifindex, delivered, now_ticks)
+            sock.enqueue_datagram_v6_with_meta(
+                src_ip6,
+                src_port,
+                ingress_ifindex,
+                delivered,
+                now_ticks,
+                meta,
+            )
         };
         if is_multicast {
             let mut any = false;
@@ -21155,6 +21556,20 @@ impl SocketTable {
             return false;
         };
         deliver_to_one(sock)
+    }
+
+    /// Public check whether `addr` is a locally bindable IPv6 address in `net_ns_id`.
+    pub fn is_bindable_ipv6_addr(
+        &self,
+        net_ns_id: NamespaceId,
+        addr: crate::ipv6::Ipv6Addr,
+    ) -> bool {
+        self.is_bindable_ipv6(net_ns_id, addr)
+    }
+
+    /// Public check whether `ifindex` names a live IPv6 interface in `net_ns_id`.
+    pub fn is_known_ipv6_ifindex_in_ns(&self, net_ns_id: u64, ifindex: u32) -> bool {
+        Self::is_known_ipv6_ifindex(net_ns_id, ifindex)
     }
 
     /// Return `true` if `ifindex` names a live interface usable for IPv6 multicast in `net_ns_id`.
@@ -21213,6 +21628,33 @@ impl SocketTable {
         scope_id: Option<u32>,
         payload: &[u8],
     ) -> Result<usize, SocketError> {
+        self.send_udp_v6_loopback_opts(
+            sock,
+            current,
+            cap_id,
+            dst_ip6,
+            dst_port,
+            UdpV6SendOpts {
+                scope_id,
+                ..UdpV6SendOpts::default()
+            },
+            payload,
+        )
+    }
+
+    /// Send an IPv6 UDP datagram with optional per-message ancillary overrides
+    /// (`IPV6_PKTINFO`, `IPV6_HOPLIMIT`, `IPV6_TCLASS`, `UDP_SEGMENT`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_udp_v6_loopback_opts(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        dst_port: u16,
+        opts: UdpV6SendOpts,
+        payload: &[u8],
+    ) -> Result<usize, SocketError> {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
             return Err(SocketError::InvalidState);
         }
@@ -21222,6 +21664,16 @@ impl SocketTable {
             && !self.is_bindable_ipv6(sock.net_ns_id, dst_ip6)
         {
             return Err(SocketError::InvalidState);
+        }
+        if let Some(override_src) = opts.src_ip6.filter(|a| !a.is_unspecified()) {
+            if override_src.is_multicast() || !self.is_bindable_ipv6(sock.net_ns_id, override_src) {
+                return Err(SocketError::InvalidState);
+            }
+        }
+        if let Some(ifidx) = opts.out_ifindex.filter(|&i| i != 0) {
+            if !Self::is_known_ipv6_ifindex(sock.net_ns_id.0, ifidx) {
+                return Err(SocketError::InvalidProtocol);
+            }
         }
         let mut ctx = NetCtx::new(sock.id, UDP_PROTO as u16);
         ctx.remote_port = dst_port;
@@ -21240,11 +21692,13 @@ impl SocketTable {
             .map(crate::ipv6::Ipv6Addr)
             .is_some_and(|a| a.is_loopback());
         let mcast_scope = dst_ip6.0[1] & 0x0f;
-        let eff_scope = match scope_id {
+        let eff_scope = match opts.scope_id {
             Some(explicit_scope) => explicit_scope,
             None => meta.remote_scope_id,
         };
-        let out_ifindex = if is_multicast {
+        let out_ifindex = if let Some(ifidx) = opts.out_ifindex.filter(|&i| i != 0) {
+            ifidx
+        } else if is_multicast {
             if explicit_loopback_bind {
                 // RFC 4291 §2.5.3: a socket explicitly bound to `::1` must never
                 // transmit an Ethernet frame with `::1` as its source address.
@@ -21269,19 +21723,26 @@ impl SocketTable {
         };
 
         let (src_ip6, src_port) = {
-            let fallback_src = if is_multicast && out_ifindex != crate::route::IFINDEX_LO {
-                crate::stack::resolve_ipv6_link_local_for_if(sock.net_ns_id.0, out_ifindex)
-                    .unwrap_or(crate::ipv6::Ipv6Addr::LOOPBACK)
-            } else if is_multicast {
-                crate::ipv6::Ipv6Addr::LOOPBACK
-            } else {
-                dst_ip6
-            };
+            let fallback_src =
+                if let Some(override_src) = opts.src_ip6.filter(|a| !a.is_unspecified()) {
+                    override_src
+                } else if is_multicast && out_ifindex != crate::route::IFINDEX_LO {
+                    crate::stack::resolve_ipv6_link_local_for_if(sock.net_ns_id.0, out_ifindex)
+                        .unwrap_or(crate::ipv6::Ipv6Addr::LOOPBACK)
+                } else if is_multicast {
+                    crate::ipv6::Ipv6Addr::LOOPBACK
+                } else {
+                    dst_ip6
+                };
             if let Some(port) = meta.local_port {
-                let lip = meta
-                    .local_ip6
-                    .map(crate::ipv6::Ipv6Addr)
-                    .filter(|a| !a.is_unspecified() && !a.is_multicast())
+                let lip = opts
+                    .src_ip6
+                    .filter(|a| !a.is_unspecified())
+                    .or_else(|| {
+                        meta.local_ip6
+                            .map(crate::ipv6::Ipv6Addr)
+                            .filter(|a| !a.is_unspecified() && !a.is_multicast())
+                    })
                     .unwrap_or(fallback_src);
                 (lip, port)
             } else {
@@ -21297,24 +21758,27 @@ impl SocketTable {
             }
         };
 
-        let hop_limit = if is_multicast {
-            sock.ipv6_multicast_hops()
-        } else {
-            sock.ipv6_unicast_hops()
-        };
-        let tclass = sock.ipv6_tclass();
+        let hop_limit = opts.hop_limit.unwrap_or_else(|| {
+            if is_multicast {
+                sock.ipv6_multicast_hops()
+            } else {
+                sock.ipv6_unicast_hops()
+            }
+        });
+        let tclass = opts.tclass.unwrap_or_else(|| sock.ipv6_tclass());
         // RFC 4291 §2.7 / Linux ip6_output: interface-local multicast (`ff01::/16`),
         // `IPV6_MULTICAST_HOPS == 0`, and explicit `::1`-bound senders stay on the
         // sending node and never emit onto an external wire link.
         let send_on_wire = is_multicast
             && out_ifindex != crate::route::IFINDEX_LO
             && !explicit_loopback_bind
+            && !src_ip6.is_loopback()
             && mcast_scope > 1
             && hop_limit > 0;
 
         // Linux `UDP_SEGMENT` (IPv6 USO): split oversized payloads into `gso_size`-byte
         // IPv6 UDP datagrams before loopback or multicast wire dispatch.
-        let gso_size = sock.udp_gso_size();
+        let gso_size = opts.gso_size.unwrap_or_else(|| sock.udp_gso_size());
         if gso_size > 0 && payload.len() > usize::from(gso_size) {
             let mss = usize::from(gso_size);
             let link_mtu = if send_on_wire && out_ifindex == crate::route::IFINDEX_ETH0 {
@@ -29308,5 +29772,122 @@ mod tests {
         table.close(v4_listener.id);
         table.close(v6_child.id);
         table.close(v6_listener.id);
+    }
+
+    #[test]
+    fn udp_v4_loopback_fast_opts_preserves_ttl_tos_and_pktinfo_meta() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(701);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        let rx_sock = table
+            .create_udp_socket(test_label(), ns)
+            .expect("create rx v4 udp");
+        let tx_sock = table
+            .create_udp_socket(test_label(), ns)
+            .expect("create tx v4 udp");
+
+        let rx_port = table
+            .bind_udp(
+                &rx_sock,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(29_701),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind rx");
+        let _tx_port = table
+            .bind_udp(
+                &tx_sock,
+                &ctx,
+                CapId::INVALID,
+                Ipv4Addr::LOCALHOST,
+                Some(29_702),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind tx");
+
+        let rx_meta = UdpRxMeta {
+            dst_ip: Ipv4Addr::LOCALHOST,
+            rx_ifindex: crate::route::IFINDEX_LO,
+            ttl: 37,
+            tos: 0x28,
+            realtime_ns: 1_700_000_000_123_456_789,
+        };
+        assert!(table.deliver_udp_for_dst_with_meta(
+            ns,
+            Ipv4Addr::LOCALHOST,
+            rx_port,
+            Ipv4Addr::LOCALHOST,
+            29_702,
+            b"cmsg-v4",
+            55,
+            rx_meta,
+        ));
+        let pkt = rx_sock.pop_rx().expect("queued v4 datagram");
+        assert_eq!(pkt.payload(), b"cmsg-v4");
+        assert_eq!(pkt.dst_ip, Ipv4Addr::LOCALHOST);
+        assert_eq!(pkt.rx_ifindex, crate::route::IFINDEX_LO);
+        assert_eq!(pkt.ttl, 37);
+        assert_eq!(pkt.tos, 0x28);
+        assert_eq!(pkt.rx_realtime_ns, 1_700_000_000_123_456_789);
+
+        table.close(tx_sock.id);
+        table.close(rx_sock.id);
+    }
+
+    #[test]
+    fn udp_v6_loopback_opts_preserves_hoplimit_tclass_and_pktinfo_meta() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(702);
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+
+        let rx_sock = table
+            .create_udp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .expect("create rx v6 udp");
+
+        let rx_port = table
+            .bind_udp_v6(
+                &rx_sock,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+                Some(29_703),
+                true,
+            )
+            .expect("bind rx v6");
+
+        let meta6 = UdpRxMetaV6 {
+            dst_ip6: crate::ipv6::Ipv6Addr::LOOPBACK.0,
+            rx_ifindex: crate::route::IFINDEX_LO,
+            hop_limit: 19,
+            tclass: 0x60,
+            realtime_ns: 1_700_000_001_987_654_321,
+        };
+        assert!(table.deliver_udp_v6_with_meta(
+            ns,
+            crate::route::IFINDEX_LO,
+            crate::ipv6::Ipv6Addr::LOOPBACK,
+            29_704,
+            crate::ipv6::Ipv6Addr::LOOPBACK,
+            rx_port,
+            b"cmsg-v6",
+            66,
+            meta6,
+        ));
+        let pkt = rx_sock.pop_rx().expect("queued v6 datagram");
+        assert_eq!(pkt.payload(), b"cmsg-v6");
+        assert_eq!(pkt.dst_ip6, Some(crate::ipv6::Ipv6Addr::LOOPBACK.0));
+        assert_eq!(pkt.rx_ifindex, crate::route::IFINDEX_LO);
+        assert_eq!(pkt.ttl, 19);
+        assert_eq!(pkt.tos, 0x60);
+        assert_eq!(pkt.rx_realtime_ns, 1_700_000_001_987_654_321);
+
+        table.close(rx_sock.id);
     }
 }

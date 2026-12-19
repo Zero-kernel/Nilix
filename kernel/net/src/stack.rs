@@ -59,8 +59,8 @@ use crate::icmp::{
     ICMP_TYPE_DEST_UNREACHABLE, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST,
 };
 use crate::ipv4::{
-    build_ipv4_header, compute_checksum, parse_ipv4, parse_ipv4_loopback, Ipv4Addr, Ipv4Error,
-    Ipv4Header, Ipv4Proto, IPV4_HEADER_MIN_LEN,
+    build_ipv4_header, build_ipv4_header_with_tos, compute_checksum, parse_ipv4,
+    parse_ipv4_loopback, Ipv4Addr, Ipv4Error, Ipv4Header, Ipv4Proto, IPV4_HEADER_MIN_LEN,
 };
 use crate::ipv6::{
     build_icmpv6_echo_reply, build_ipv6_header, build_ndp_neighbor_advertisement, parse_icmpv6,
@@ -3073,7 +3073,14 @@ fn process_ipv6_on_if(
                 });
             }
             let udp_data = &upper_payload[UDP_HEADER_LEN..];
-            let _ = socket_table().deliver_udp_v6(
+            let rx_meta = crate::socket::UdpRxMetaV6 {
+                dst_ip6: ip6_hdr.dst.0,
+                rx_ifindex: ingress_ifindex,
+                hop_limit: ip6_hdr.hop_limit,
+                tclass: ip6_hdr.traffic_class,
+                realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+            };
+            let _ = socket_table().deliver_udp_v6_with_meta(
                 net_ns_id,
                 ingress_ifindex,
                 ip6_hdr.src,
@@ -3082,6 +3089,7 @@ fn process_ipv6_on_if(
                 udp_hdr.dst_port,
                 udp_data,
                 now_ms,
+                rx_meta,
             );
             ProcessResult::Handled
         }
@@ -3723,8 +3731,15 @@ fn process_udp(
 
     // Deliver to socket layer
     // Multicast datagrams fan out to all joined sockets; unicast selects one.
+    let rx_meta = crate::socket::UdpRxMeta {
+        dst_ip: ip_hdr.dst,
+        rx_ifindex,
+        ttl: ip_hdr.ttl,
+        tos: ip_hdr.dscp_ecn,
+        realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+    };
     let delivered = if is_multicast_dst {
-        socket_table().deliver_udp_multicast(
+        socket_table().deliver_udp_multicast_with_meta(
             net_ns_id,
             ip_hdr.dst,
             header.dst_port,
@@ -3732,9 +3747,10 @@ fn process_udp(
             header.src_port,
             data,
             now_ms,
+            rx_meta,
         )
     } else {
-        socket_table().deliver_udp_for_dst(
+        socket_table().deliver_udp_for_dst_with_meta(
             net_ns_id,
             ip_hdr.dst,
             header.dst_port,
@@ -3742,6 +3758,7 @@ fn process_udp(
             header.src_port,
             data,
             now_ms,
+            rx_meta,
         )
     };
     if delivered {
@@ -3922,8 +3939,27 @@ fn build_multicast_eth_ipv4_frame(
     payload: &[u8],
     ttl: u8,
 ) -> Option<WirePacket> {
+    build_multicast_eth_ipv4_frame_tos(src_mac, src_ip, dst_ip, proto, payload, ttl, 0)
+}
+
+fn build_multicast_eth_ipv4_frame_tos(
+    src_mac: EthAddr,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: Ipv4Proto,
+    payload: &[u8],
+    ttl: u8,
+    dscp_ecn: u8,
+) -> Option<WirePacket> {
     let payload_len = u16::try_from(payload.len()).ok()?;
-    let ip_hdr = crate::ipv4::try_build_ipv4_header(src_ip, dst_ip, proto, payload_len, ttl)?;
+    let ip_hdr = crate::ipv4::try_build_ipv4_header_with_tos(
+        src_ip,
+        dst_ip,
+        proto,
+        payload_len,
+        ttl,
+        dscp_ecn,
+    )?;
     let eth_hdr = EthHeader {
         dst: dst_ip.multicast_mac(),
         src: src_mac,
@@ -6453,6 +6489,7 @@ fn transmit_veth(
     out_ifindex: u32,
     tcp_binding: Option<TcpReplyBinding>,
     ttl: u8,
+    dscp_ecn: u8,
 ) -> Result<(), TxError> {
     let (mtu, primary_ip, _src_mac) =
         resolve_virtual_egress_meta(net_ns_id, out_ifindex).ok_or(TxError::LinkDown)?;
@@ -6537,7 +6574,14 @@ fn transmit_veth(
 
     let eff_ttl = ttl.max(1);
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    let ip_hdr = build_ipv4_header(effective_src, dst_ip, proto, payload.len() as u16, eff_ttl);
+    let ip_hdr = build_ipv4_header_with_tos(
+        effective_src,
+        dst_ip,
+        proto,
+        payload.len() as u16,
+        eff_ttl,
+        dscp_ecn,
+    );
     let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, payload]).map_err(|_| TxError::NoMemory)?;
 
     // Run POSTROUTING NAT and virtual egress strictly AFTER conntrack/socket commit.
@@ -6750,6 +6794,7 @@ enum LoopbackBacklogItem {
         dst_ip: Ipv4Addr,
         proto: Ipv4Proto,
         ttl: u8,
+        dscp_ecn: u8,
         net_ns_id: u64,
         now_ms: u64,
         hop: u8,
@@ -7400,13 +7445,21 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
             dst_ip,
             proto,
             ttl,
+            dscp_ecn,
             net_ns_id,
             now_ms,
             hop,
             payload,
         } => {
             if crate::packet_sock::has_active_capture_sockets() {
-                let ip_hdr = build_ipv4_header(src_ip, dst_ip, proto, payload.len() as u16, ttl);
+                let ip_hdr = build_ipv4_header_with_tos(
+                    src_ip,
+                    dst_ip,
+                    proto,
+                    payload.len() as u16,
+                    ttl,
+                    dscp_ecn,
+                );
                 if let Ok(ip_pkt) = WirePacket::try_from_slices(&[&ip_hdr, payload.as_slice()]) {
                     crate::packet_sock::tap_packet_ipv4(
                         net_ns_id,
@@ -7425,6 +7478,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 dst_ip,
                 proto,
                 ttl,
+                dscp_ecn,
                 payload.as_slice(),
                 stats,
                 NamespaceId::new(net_ns_id),
@@ -7494,7 +7548,14 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                         stats.inc_rx_errors();
                         return;
                     }
-                    let _ = socket_table().deliver_udp_v6(
+                    let rx_meta = crate::socket::UdpRxMetaV6 {
+                        dst_ip6: hdr.dst.0,
+                        rx_ifindex: ingress_ifindex,
+                        hop_limit: hdr.hop_limit,
+                        tclass: hdr.traffic_class,
+                        realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+                    };
+                    let _ = socket_table().deliver_udp_v6_with_meta(
                         NamespaceId::new(net_ns_id),
                         ingress_ifindex,
                         hdr.src,
@@ -7503,6 +7564,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                         udp_hdr.dst_port,
                         &payload[UDP_HEADER_LEN..],
                         now_ms,
+                        rx_meta,
                     );
                 }
                 IPV6_NEXT_TCP => {
@@ -7937,6 +7999,7 @@ fn process_ipv4_loopback_direct(
     dst_ip: Ipv4Addr,
     proto: Ipv4Proto,
     ttl: u8,
+    dscp_ecn: u8,
     payload: &[u8],
     stats: &NetStats,
     net_ns_id: NamespaceId,
@@ -7953,7 +8016,7 @@ fn process_ipv4_loopback_direct(
     let ip_hdr = Ipv4Header {
         version: 4,
         ihl: 5,
-        dscp_ecn: 0,
+        dscp_ecn,
         total_len,
         identification: 0,
         flags_fragment: 0x4000, // DF
@@ -7964,12 +8027,13 @@ fn process_ipv4_loopback_direct(
         dst: dst_ip,
         options_len: 0,
     };
-    let ip_hdr_bytes = build_ipv4_header(
+    let ip_hdr_bytes = build_ipv4_header_with_tos(
         src_ip,
         dst_ip,
         proto,
         payload.len().min(u16::MAX as usize) as u16,
         ttl.max(1),
+        dscp_ecn,
     );
     let synth_eth = EthHeader {
         dst: EthAddr::ZERO,
@@ -8064,6 +8128,7 @@ fn prepare_loopback_direct_item(
     dst_ip: Ipv4Addr,
     proto: Ipv4Proto,
     ttl: u8,
+    dscp_ecn: u8,
     payload: &[u8],
     net_ns_id: u64,
     now_ms: u64,
@@ -8077,6 +8142,7 @@ fn prepare_loopback_direct_item(
         dst_ip,
         proto,
         ttl,
+        dscp_ecn,
         net_ns_id,
         now_ms,
         hop: 0,
@@ -8277,6 +8343,7 @@ fn transmit_loopback(
     net_ns_id: u64,
     tcp_binding: Option<TcpReplyBinding>,
     ttl: u8,
+    dscp_ecn: u8,
 ) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
         return Err(TxError::InvalidBuffer);
@@ -8363,8 +8430,9 @@ fn transmit_loopback(
     };
     let flow_hash = compute_l3_flow_hash_v4(src_ip, dst_ip, proto as u8, sport, dport);
     let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
-    let pending_item =
-        prepare_loopback_direct_item(src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms)?;
+    let pending_item = prepare_loopback_direct_item(
+        src_ip, dst_ip, proto, eff_ttl, dscp_ecn, payload, net_ns_id, now_ms,
+    )?;
     let mut slot: Option<SoftnetSlotReservation> = None;
 
     #[cfg(feature = "conntrack")]
@@ -8867,7 +8935,7 @@ fn build_frame_and_transmit_opts(
     tcp_binding: Option<TcpReplyBinding>,
     ttl: u8,
 ) -> Result<(), TxError> {
-    build_frame_and_transmit_with_gso(
+    build_frame_and_transmit_with_gso_tos(
         proto,
         src_ip_hint,
         dst_ip,
@@ -8875,6 +8943,7 @@ fn build_frame_and_transmit_opts(
         net_ns_id,
         tcp_binding,
         ttl,
+        0,
         None,
     )
 }
@@ -8888,6 +8957,31 @@ fn build_frame_and_transmit_with_gso(
     net_ns_id: u64,
     tcp_binding: Option<TcpReplyBinding>,
     ttl: u8,
+    gso_mss: Option<u16>,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos(
+        proto,
+        src_ip_hint,
+        dst_ip,
+        payload,
+        net_ns_id,
+        tcp_binding,
+        ttl,
+        0,
+        gso_mss,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_and_transmit_with_gso_tos(
+    proto: Ipv4Proto,
+    src_ip_hint: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    payload: &[u8],
+    net_ns_id: u64,
+    tcp_binding: Option<TcpReplyBinding>,
+    ttl: u8,
+    dscp_ecn: u8,
     gso_mss: Option<u16>,
 ) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
@@ -8920,6 +9014,7 @@ fn build_frame_and_transmit_with_gso(
             net_ns_id,
             tcp_binding,
             ttl,
+            dscp_ecn,
         );
     }
 
@@ -8940,6 +9035,7 @@ fn build_frame_and_transmit_with_gso(
             net_ns_id,
             tcp_binding,
             ttl,
+            dscp_ecn,
         );
     }
 
@@ -8963,6 +9059,7 @@ fn build_frame_and_transmit_with_gso(
                 ifindex,
                 tcp_binding,
                 ttl,
+                dscp_ecn,
             );
         }
     }
@@ -9001,6 +9098,7 @@ fn build_frame_and_transmit_with_gso(
             net_ns_id,
             tcp_binding,
             ttl,
+            dscp_ecn,
         );
     }
 
@@ -9142,7 +9240,14 @@ fn build_frame_and_transmit_with_gso(
     };
 
     // Build IPv4 header
-    let ip_hdr = build_ipv4_header(cfg.our_ip, dst_ip, proto, payload.len() as u16, ttl.max(1));
+    let ip_hdr = build_ipv4_header_with_tos(
+        cfg.our_ip,
+        dst_ip,
+        proto,
+        payload.len() as u16,
+        ttl.max(1),
+        dscp_ecn,
+    );
 
     // Build the complete wire frame with one admitted allocation.
     let frame = try_build_ethernet_frame_from_parts(
@@ -10586,7 +10691,19 @@ pub fn transmit_udp_datagram_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    build_frame_and_transmit_opts(
+    transmit_udp_datagram_tos_opts(src_ip, dst_ip, datagram, net_ns_id, ttl, 0)
+}
+
+/// Transmit a serialized UDP datagram with explicit source IP hint, IPv4 TTL, and DSCP/ECN (`IP_TOS`).
+pub fn transmit_udp_datagram_tos_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos(
         Ipv4Proto::Udp,
         src_ip,
         dst_ip,
@@ -10594,12 +10711,14 @@ pub fn transmit_udp_datagram_opts(
         net_ns_id,
         None,
         ttl,
+        dscp_ecn,
+        None,
     )
 }
 
 /// Split a serialized UDPv4 datagram (`header + payload`) into separate datagrams
 /// of at most `gso_size` payload bytes each and send each through standard
-/// `transmit_udp_datagram_opts` (preserving datagram boundaries on loopback,
+/// `transmit_udp_datagram_tos_opts` (preserving datagram boundaries on loopback,
 /// virtual links, and cold-ARP neighbor resolution).
 fn segment_and_transmit_udp_v4_datagrams(
     src_ip: Option<Ipv4Addr>,
@@ -10608,6 +10727,7 @@ fn segment_and_transmit_udp_v4_datagrams(
     gso_size: u16,
     net_ns_id: u64,
     ttl: u8,
+    dscp_ecn: u8,
 ) -> Result<(), TxError> {
     if datagram.len() < crate::udp::UDP_HEADER_LEN {
         return Err(TxError::InvalidBuffer);
@@ -10617,7 +10737,7 @@ fn segment_and_transmit_udp_v4_datagrams(
     let payload = &datagram[crate::udp::UDP_HEADER_LEN..];
     let mss = usize::from(gso_size);
     if payload.len() <= mss {
-        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+        return transmit_udp_datagram_tos_opts(src_ip, dst_ip, datagram, net_ns_id, ttl, dscp_ecn);
     }
     if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS {
         return Err(TxError::InvalidBuffer);
@@ -10646,7 +10766,7 @@ fn segment_and_transmit_udp_v4_datagrams(
         let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
         let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
         buf[6..8].copy_from_slice(&csum.to_be_bytes());
-        transmit_udp_datagram_opts(src_ip, dst_ip, buf, net_ns_id, ttl)?;
+        transmit_udp_datagram_tos_opts(src_ip, dst_ip, buf, net_ns_id, ttl, dscp_ecn)?;
         offset += chunk_len;
     }
     Ok(())
@@ -10666,10 +10786,23 @@ pub fn transmit_udp_datagram_gso_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
+    transmit_udp_datagram_gso_tos_opts(src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl, 0)
+}
+
+/// Transmit a serialized UDP datagram with GSO segmentation, explicit TTL, and DSCP/ECN (`IP_TOS`).
+pub fn transmit_udp_datagram_gso_tos_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    gso_size: u16,
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+) -> Result<(), TxError> {
     if gso_size == 0
         || datagram.len() <= crate::udp::UDP_HEADER_LEN.saturating_add(usize::from(gso_size))
     {
-        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+        return transmit_udp_datagram_tos_opts(src_ip, dst_ip, datagram, net_ns_id, ttl, dscp_ecn);
     }
     let bypasses_eth0_gso = nft_has_active_hooks()
         || dst_ip.is_loopback()
@@ -10690,7 +10823,7 @@ pub fn transmit_udp_datagram_gso_opts(
         );
     if bypasses_eth0_gso {
         return segment_and_transmit_udp_v4_datagrams(
-            src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+            src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl, dscp_ecn,
         );
     }
     let eth0_mtu = if net_ns_id == 0 {
@@ -10701,7 +10834,7 @@ pub fn transmit_udp_datagram_gso_opts(
     if IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + usize::from(gso_size) > eth0_mtu {
         return Err(TxError::InvalidBuffer);
     }
-    match build_frame_and_transmit_with_gso(
+    match build_frame_and_transmit_with_gso_tos(
         Ipv4Proto::Udp,
         src_ip,
         dst_ip,
@@ -10709,13 +10842,14 @@ pub fn transmit_udp_datagram_gso_opts(
         net_ns_id,
         None,
         ttl,
+        dscp_ecn,
         Some(gso_size),
     ) {
         Err(TxError::InvalidBuffer) => {
             // Cold-ARP on-link miss or oversized DMA frame: segment into ordinary
             // UDP datagrams so neighbor resolution parks and delivers each segment.
             segment_and_transmit_udp_v4_datagrams(
-                src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+                src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl, dscp_ecn,
             )
         }
         other => other,
@@ -10733,6 +10867,19 @@ pub fn transmit_udp_multicast_opts(
     datagram: &[u8],
     net_ns_id: u64,
     ttl: u8,
+    mcast_loop: bool,
+) -> Result<(), TxError> {
+    transmit_udp_multicast_tos_opts(src_ip, dst_ip, datagram, net_ns_id, ttl, 0, mcast_loop)
+}
+
+/// Transmit a serialized UDP multicast datagram with explicit IPv4 TTL and DSCP/ECN (`IP_TOS`).
+pub fn transmit_udp_multicast_tos_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
     mcast_loop: bool,
 ) -> Result<(), TxError> {
     if !dst_ip.is_multicast() {
@@ -10857,7 +11004,14 @@ pub fn transmit_udp_multicast_opts(
         };
         if nft_mcast_lo_ok {
             loopback_allowed = true;
-            let _ = socket_table().deliver_udp_multicast(
+            let rx_meta = crate::socket::UdpRxMeta {
+                dst_ip,
+                rx_ifindex: crate::route::IFINDEX_LO,
+                ttl: ttl.max(1),
+                tos: dscp_ecn,
+                realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+            };
+            let _ = socket_table().deliver_udp_multicast_with_meta(
                 NamespaceId(net_ns_id),
                 dst_ip,
                 udp_hdr.dst_port,
@@ -10865,6 +11019,7 @@ pub fn transmit_udp_multicast_opts(
                 udp_hdr.src_port,
                 udp_payload,
                 now_ms,
+                rx_meta,
             );
         } else {
             lo_denied = true;
@@ -10958,13 +11113,14 @@ pub fn transmit_udp_multicast_opts(
                     );
                     if wire_nft_ok {
                         wire_allowed = true;
-                        if let Some(frame) = build_multicast_eth_ipv4_frame(
+                        if let Some(frame) = build_multicast_eth_ipv4_frame_tos(
                             cfg.our_mac,
                             wire_src,
                             dst_ip,
                             Ipv4Proto::Udp,
                             wire_dgram,
                             ttl,
+                            dscp_ecn,
                         ) {
                             let mut reply = PreparedReply::new(frame)
                                 .with_deferred_outbound()
@@ -15973,6 +16129,7 @@ mod tests {
             lo_ip,
             Ipv4Proto::Udp,
             64,
+            0,
             udp_drop.as_slice(),
             &stats,
             NamespaceId(TEST_NS),
@@ -15987,6 +16144,7 @@ mod tests {
             lo_ip,
             Ipv4Proto::Udp,
             64,
+            0,
             udp_ok.as_slice(),
             &stats,
             NamespaceId(TEST_NS),
