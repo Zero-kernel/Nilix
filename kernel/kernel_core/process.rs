@@ -1221,6 +1221,26 @@ pub trait FileOps: Send + Sync {
         Err(SyscallError::EINVAL)
     }
 
+    /// Perform a data-only (`fdatasync`) or full (`fsync`) durability barrier on
+    /// this pinned open file description outside `Process` lock.
+    fn fsync_file_mode(&self, _data_only: bool) -> Result<(), SyscallError> {
+        self.fsync_file()
+    }
+
+    /// Positioned write on this pinned open file description outside `Process` lock.
+    /// Returns `Some(res)` when handled directly by this descriptor (e.g. VFS/FUSE
+    /// `FileHandle`), or `None` to fall back to the legacy fd-indexed callback.
+    fn pwrite_file(&self, _offset: u64, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
+    /// Current-offset write on this pinned open file description outside `Process`
+    /// lock. Returns `Some(res)` when handled directly by this descriptor (e.g.
+    /// VFS/FUSE `FileHandle`), or `None` for non-VFS descriptors.
+    fn write_file(&self, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
     /// Acquire a regular-file backing handle for `mmap(2)`.
     ///
     /// Called OUTSIDE `Process` lock on a cloned `FileDescriptor` so inode stat,

@@ -4029,10 +4029,38 @@ impl FileOps for FileHandle {
     }
 
     fn fsync_file(&self) -> Result<(), SyscallError> {
+        self.fsync_file_mode(false)
+    }
+
+    fn fsync_file_mode(&self, data_only: bool) -> Result<(), SyscallError> {
         if self.flags.is_path() {
             return Err(SyscallError::EBADF);
         }
-        self.fsync().map_err(SyscallError::from)
+        self.fsync_mode(data_only).map_err(SyscallError::from)
+    }
+
+    fn pwrite_file(&self, offset: u64, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.seekable {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        match self.pwrite(offset, data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
+    fn write_file(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        match self.write(data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
     }
 
     fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {

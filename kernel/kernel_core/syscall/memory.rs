@@ -8773,6 +8773,28 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         return Err(err);
                     }
                 };
+                if fr.shared {
+                    if let Some(ref retained_sfp) = fr.shared_pages {
+                        // A prior demotion to PROT_NONE failed to stage dirty pages
+                        // into the backing inode and retained `fr.shared_pages`.
+                        // Retry staging outside locks BEFORE repopulating (which
+                        // may install a read-only `SharedFilePages`); if staging
+                        // still fails, keep the PROT_NONE reservation and retained
+                        // reference intact and report the error.
+                        let fp_start = fr.file_offset / 0x1000;
+                        let fp_end = fp_start.saturating_add((region_len / 0x1000) as u64);
+                        if let Err(err) = retained_sfp.sync_range(fp_start, fp_end, false, false) {
+                            let mut mm = mm_arc.lock();
+                            if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
+                                entry.clear_pending_mprotect();
+                            }
+                            mm.reclaim_empty_shared_fault_pt_capacity();
+                            drop(mm);
+                            drop(region_file);
+                            return Err(err);
+                        }
+                    }
+                }
                 if demand_file {
                     (vec::Vec::new(), None)
                 } else {
@@ -9213,11 +9235,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             }
 
             // Quiesce concurrent writers BEFORE sampling hardware PTE DIRTY bits:
-            // strip WRITABLE from every present writable leaf in this shared file
-            // VMA and complete a TLB shootdown first so no CLONE_VM sibling can land
-            // a store between the DIRTY scan and leaf teardown, while keeping
-            // untouched clean pages clean (no spurious RamFS mtime/ctime or Ext3
-            // sparse-hole allocation).
+            // atomically clear WRITABLE on every present writable leaf in this
+            // shared file VMA (preserving concurrent hardware ACCESSED/DIRTY
+            // updates from sibling CPUs) and complete a TLB shootdown first so no
+            // CLONE_VM sibling can land a store between the DIRTY scan and leaf
+            // teardown, while keeping untouched clean pages clean (no spurious
+            // RamFS mtime/ctime or Ext3 sparse-hole allocation).
             if let Some(Some((ref sfp, file_offset))) = shared_file_sfp_hold {
                 if sfp.is_writable() {
                     let mut downgraded_any = false;
@@ -9232,14 +9255,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                     let page = Page::containing_address(VirtAddr::new(
                                         (chunk_base + off) as u64,
                                     ));
-                                    let _ = manager.update_user_page_flags_no_flush(page, |cur| {
-                                        if cur.contains(PageTableFlags::WRITABLE) {
-                                            changed = true;
-                                            Some(cur & !PageTableFlags::WRITABLE)
-                                        } else {
-                                            None
-                                        }
-                                    });
+                                    if matches!(
+                                        manager.clear_user_page_writable_atomic_no_flush(page),
+                                        Ok(true)
+                                    ) {
+                                        changed = true;
+                                    }
                                 }
                                 changed
                             })

@@ -772,7 +772,7 @@ pub(super) fn sys_memfd_create(name: *const u8, flags: u32) -> SyscallResult {
 /// back to the registered VFS callback.
 enum PositionedFd {
     Direct(crate::poll::OwnedDirectRw),
-    Fallback,
+    Fallback(crate::process::FileDescriptor),
 }
 
 #[inline]
@@ -791,10 +791,43 @@ fn classify_positioned_fd(fd: i32) -> Result<PositionedFd, SyscallError> {
         if let Some(direct) = descriptor.direct_rw_arm() {
             Ok(PositionedFd::Direct(direct))
         } else {
-            Ok(PositionedFd::Fallback)
+            let pinned = descriptor
+                .try_clone_box()
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Ok(PositionedFd::Fallback(pinned))
         }
     })
     .ok_or(SyscallError::ESRCH)?
+}
+
+#[inline]
+fn fallback_pwrite_pinned(
+    fd: i32,
+    file: &crate::process::FileDescriptor,
+    data: &[u8],
+    offset: u64,
+) -> Result<usize, SyscallError> {
+    if let Some(res) = file.pwrite_file(offset, data) {
+        res
+    } else {
+        let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
+        pwrite_fn(fd, data, offset)
+    }
+}
+
+#[inline]
+fn fallback_fsync_pinned(
+    file: &crate::process::FileDescriptor,
+    rwf_flags: u32,
+) -> Result<(), SyscallError> {
+    if rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0 {
+        return Ok(());
+    }
+    let data_only = (rwf_flags & RWF_SYNC) == 0;
+    match file.fsync_file_mode(data_only) {
+        Ok(()) | Err(SyscallError::EINVAL | SyscallError::EOPNOTSUPP) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> SyscallResult {
@@ -841,7 +874,7 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
                 PositionedFd::Direct(direct) => {
                     direct.pread(cur_off, &mut tmp.as_mut_slice()[..chunk])
                 }
-                PositionedFd::Fallback => match get_vfs_pread_callback() {
+                PositionedFd::Fallback(_) => match get_vfs_pread_callback() {
                     Some(pread_fn) => pread_fn(fd, &mut tmp.as_mut_slice()[..chunk], cur_off),
                     None => Err(SyscallError::ENOSYS),
                 },
@@ -886,7 +919,7 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
     // Call positioned read (does not mutate fd offset)
     let bytes_read = match target {
         PositionedFd::Direct(direct) => direct.pread(offset as u64, tmp.as_mut_slice())?,
-        PositionedFd::Fallback => {
+        PositionedFd::Fallback(_) => {
             let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
             pread_fn(fd, tmp.as_mut_slice(), offset as u64)?
         }
@@ -966,10 +999,9 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
             }
             let res = match &target {
                 PositionedFd::Direct(direct) => direct.pwrite(cur_off, &tmp.as_slice()[..chunk]),
-                PositionedFd::Fallback => match get_vfs_pwrite_callback() {
-                    Some(pwrite_fn) => pwrite_fn(fd, &tmp.as_slice()[..chunk], cur_off),
-                    None => Err(SyscallError::ENOSYS),
-                },
+                PositionedFd::Fallback(file) => {
+                    fallback_pwrite_pinned(fd, file, &tmp.as_slice()[..chunk], cur_off)
+                }
             };
             match res {
                 Ok(0) => break,
@@ -1006,9 +1038,8 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
     // Call positioned write (does not mutate fd offset)
     let res = match target {
         PositionedFd::Direct(direct) => direct.pwrite(offset as u64, tmp.as_slice()),
-        PositionedFd::Fallback => {
-            let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
-            pwrite_fn(fd, tmp.as_slice(), offset as u64)
+        PositionedFd::Fallback(ref file) => {
+            fallback_pwrite_pinned(fd, file, tmp.as_slice(), offset as u64)
         }
     };
     if matches!(res, Ok(n) if n > 0) {
@@ -1050,7 +1081,7 @@ fn preadv_small_buffered(
     let mut tmp = IoScratchBuffer::try_zeroed(total_req)?;
     let bytes_read = match target {
         PositionedFd::Direct(direct) => direct.pread(offset, tmp.as_mut_slice())?,
-        PositionedFd::Fallback => {
+        PositionedFd::Fallback(_) => {
             let pread_fn = get_vfs_pread_callback().ok_or(SyscallError::ENOSYS)?;
             pread_fn(fd, tmp.as_mut_slice(), offset)?
         }
@@ -1107,7 +1138,7 @@ fn preadv_stream_iovecs(
                 PositionedFd::Direct(direct) => {
                     direct.pread(cur_off, &mut buf.as_mut_slice()[..chunk])
                 }
-                PositionedFd::Fallback => match get_vfs_pread_callback() {
+                PositionedFd::Fallback(_) => match get_vfs_pread_callback() {
                     Some(pread_fn) => pread_fn(fd, &mut buf.as_mut_slice()[..chunk], cur_off),
                     None => Err(SyscallError::ENOSYS),
                 },
@@ -1236,20 +1267,13 @@ fn pwritev_small_buffered(
             }
             n
         }
-        PositionedFd::Fallback => {
+        PositionedFd::Fallback(ref file) => {
             if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
                 return Err(SyscallError::EOPNOTSUPP);
             }
-            let pwrite_fn = get_vfs_pwrite_callback().ok_or(SyscallError::ENOSYS)?;
-            let n = pwrite_fn(fd, tmp.as_slice(), offset)?.min(total_req);
-            if n > 0 && (rwf_flags & (RWF_DSYNC | RWF_SYNC)) != 0 {
-                if let Ok(cb) = durability_callbacks() {
-                    if let Err(err) = (cb.fsync)(fd) {
-                        if !matches!(err, SyscallError::EINVAL | SyscallError::EOPNOTSUPP) {
-                            return Err(err);
-                        }
-                    }
-                }
+            let n = fallback_pwrite_pinned(fd, file, tmp.as_slice(), offset)?.min(total_req);
+            if n > 0 {
+                fallback_fsync_pinned(file, rwf_flags)?;
             }
             n
         }
@@ -1310,14 +1334,11 @@ fn pwritev_stream_iovecs(
                 PositionedFd::Direct(direct) => {
                     direct.pwrite_flags(cur_off, &buf.as_slice()[..copied], rwf_flags)
                 }
-                PositionedFd::Fallback => {
+                PositionedFd::Fallback(file) => {
                     if rwf_flags & (RWF_APPEND | RWF_NOAPPEND) != 0 {
                         Err(SyscallError::EOPNOTSUPP)
                     } else {
-                        match get_vfs_pwrite_callback() {
-                            Some(pwrite_fn) => pwrite_fn(fd, &buf.as_slice()[..copied], cur_off),
-                            None => Err(SyscallError::ENOSYS),
-                        }
+                        fallback_pwrite_pinned(fd, file, &buf.as_slice()[..copied], cur_off)
                     }
                 }
             };
@@ -1351,16 +1372,8 @@ fn pwritev_stream_iovecs(
             PositionedFd::Direct(direct) => {
                 direct.sync_barrier(rwf_flags)?;
             }
-            PositionedFd::Fallback => {
-                if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-                    if let Ok(cb) = durability_callbacks() {
-                        if let Err(err) = (cb.fsync)(fd) {
-                            if !matches!(err, SyscallError::EINVAL | SyscallError::EOPNOTSUPP) {
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
+            PositionedFd::Fallback(file) => {
+                fallback_fsync_pinned(file, rwf_flags)?;
             }
         }
     }
@@ -2558,11 +2571,101 @@ fn sys_writev_with_flags(
         | RwFdLookup::PidFd => {}
     }
 
+    // Pin the open file description BEFORE writing when a post-write durability
+    // barrier is requested so a concurrent CLONE_FILES `dup2(other, fd)` cannot
+    // retarget either the write or the barrier onto an unrelated file.
+    let pinned_fallback_fd: Option<crate::process::FileDescriptor> =
+        if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, |p| {
+                let proc = p.lock();
+                let res = match proc.get_fd(fd) {
+                    Some(desc) => desc
+                        .try_clone_box()
+                        .map(Some)
+                        .map_err(|_| SyscallError::ENOMEM),
+                    None => Ok(None),
+                };
+                res
+            })
+            .ok_or(SyscallError::ESRCH)??
+        } else {
+            None
+        };
+
     // 逐个写入每个缓冲区
+    const FALLBACK_WRITEV_CHUNK: usize = 32 * 1024;
+    let fallback_buf_cap = total_req.min(FALLBACK_WRITEV_CHUNK);
+    let mut chunk_buf = None;
+    let mut use_pinned_write = pinned_fallback_fd.is_some();
     let mut total_written: usize = 0;
-    for entry in iov_array.iter() {
+    'iovs: for entry in iov_array.iter() {
         if entry.iov_len == 0 {
             continue;
+        }
+
+        if use_pinned_write {
+            if let Some(ref file) = pinned_fallback_fd {
+                if entry.iov_len > MAX_RW_SIZE {
+                    if total_written > 0 {
+                        break 'iovs;
+                    }
+                    return Err(SyscallError::E2BIG);
+                }
+                if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+                    if total_written > 0 {
+                        break 'iovs;
+                    }
+                    return Err(e);
+                }
+                let buf = match chunk_buf.as_mut() {
+                    Some(b) => b,
+                    None => chunk_buf.insert(try_admitted_zeroed_io_buffer(fallback_buf_cap)?),
+                };
+                let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+                let mut fell_back_to_fd = false;
+                while !iter.is_empty() {
+                    let chunk = iter.remaining().min(fallback_buf_cap);
+                    let copied = match iter.copy_from_iter(&mut buf.as_mut_slice()[..chunk]) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            if total_written > 0 {
+                                break 'iovs;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    match file.write_file(&buf.as_slice()[..copied]) {
+                        Some(Ok(w)) => {
+                            let w = w.min(copied);
+                            total_written = total_written
+                                .checked_add(w)
+                                .ok_or(SyscallError::EOVERFLOW)?;
+                            if w < copied {
+                                break 'iovs;
+                            }
+                            if total_written >= 65536 {
+                                crate::scheduler_hook::cond_resched();
+                            }
+                        }
+                        Some(Err(e)) => {
+                            deliver_sigpipe_if_epipe(e);
+                            if total_written > 0 {
+                                break 'iovs;
+                            }
+                            return Err(e);
+                        }
+                        None => {
+                            use_pinned_write = false;
+                            fell_back_to_fd = true;
+                            break;
+                        }
+                    }
+                }
+                if !fell_back_to_fd {
+                    continue;
+                }
+            }
         }
 
         // 验证并写入单个缓冲区
@@ -2593,13 +2696,9 @@ fn sys_writev_with_flags(
         }
     }
 
-    if total_written > 0 && (rwf_flags & (RWF_DSYNC | RWF_SYNC)) != 0 {
-        if let Ok(cb) = durability_callbacks() {
-            if let Err(err) = (cb.fsync)(fd) {
-                if !matches!(err, SyscallError::EINVAL | SyscallError::EOPNOTSUPP) {
-                    return Err(err);
-                }
-            }
+    if total_written > 0 {
+        if let Some(ref file) = pinned_fallback_fd {
+            fallback_fsync_pinned(file, rwf_flags)?;
         }
     }
     Ok(total_written)
