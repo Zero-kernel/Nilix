@@ -2302,6 +2302,9 @@ fn fork_prepare_child_state(
             if child_file_regions.try_insert(base, region.clone()).is_err() {
                 return Err(ForkError::MemoryAllocationFailed);
             }
+            if region.shared {
+                region.mark_forked_peer();
+            }
         }
 
         // Share immutable loaded ELF PT_LOAD spans via Arc::clone

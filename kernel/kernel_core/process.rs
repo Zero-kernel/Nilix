@@ -1556,8 +1556,11 @@ impl SharedFilePages {
     /// writable (so callers can roll back on multi-VMA failure), or `Ok(false)` if
     /// it was already writable.
     pub fn try_mark_writable(&self) -> Result<bool, SyscallError> {
+        if self.writable.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let mut transitioned = false;
-        if !self.writable.load(Ordering::Acquire) {
+        {
             let _guard = self.writable_upgrade_lock.lock();
             if !self.writable.load(Ordering::Acquire) {
                 self.backing.try_on_shared_mmap_upgrade_writable()?;
@@ -1565,9 +1568,11 @@ impl SharedFilePages {
                 transitioned = true;
             }
         }
-        for slot in &self.pages {
-            if let Some(ref page) = slot {
-                mm::PAGE_CACHE.mark_dirty(page);
+        if transitioned {
+            for slot in &self.pages {
+                if let Some(ref page) = slot {
+                    mm::PAGE_CACHE.mark_dirty(page);
+                }
             }
         }
         Ok(transitioned)
@@ -1698,7 +1703,7 @@ impl SharedFilePages {
         sync_to_disk: bool,
         force_all: bool,
     ) -> Result<(), SyscallError> {
-        if !self.writable.load(Ordering::Acquire) && !(force_all && self.is_peer_shared()) {
+        if !self.writable.load(Ordering::Acquire) && !force_all {
             return Ok(());
         }
         let region_start = self.base_file_page;
@@ -1863,6 +1868,57 @@ pub fn has_active_demand_file() -> bool {
     ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
+/// Cross-`fork()` peer tracker shared by `MAP_SHARED` [`FileMmapRegion`]s.
+///
+/// Cloned across `fork()` and VMA splits so `msync(MS_SYNC)` detects peer
+/// address spaces that may hold dirty PTEs on the same cached backing pages
+/// even when each process independently promoted from `MAP_SHARED | PROT_NONE`
+/// or replaced its `SharedFilePages` after file growth.
+pub struct SharedFilePeerState {
+    forked: AtomicBool,
+    ever_writable: AtomicBool,
+    peer_writable_sfp: spin::Mutex<Option<alloc::sync::Weak<SharedFilePages>>>,
+}
+
+impl SharedFilePeerState {
+    pub fn try_new(writable: bool) -> Result<Arc<Self>, SyscallError> {
+        Arc::try_new(Self {
+            forked: AtomicBool::new(false),
+            ever_writable: AtomicBool::new(writable),
+            peer_writable_sfp: spin::Mutex::new(None),
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    pub fn mark_forked(&self) {
+        self.forked.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn note_writable(&self, sfp: Option<&Arc<SharedFilePages>>) {
+        self.ever_writable.store(true, Ordering::Release);
+        if let Some(sfp) = sfp {
+            let weak = Arc::downgrade(sfp);
+            let old = self.peer_writable_sfp.lock().replace(weak);
+            drop(old);
+        }
+    }
+
+    #[inline]
+    pub fn has_forked_writable_peer(&self) -> bool {
+        self.forked.load(Ordering::Acquire) && self.ever_writable.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn upgrade_peer_writable_sfp(&self) -> Option<Arc<SharedFilePages>> {
+        self.peer_writable_sfp
+            .lock()
+            .as_ref()
+            .and_then(alloc::sync::Weak::upgrade)
+    }
+}
+
 /// Metadata for one file-backed VMA entry in `MmState::file_regions`.
 pub struct FileMmapRegion {
     /// Backing regular-file inode + filesystem lifetime anchor.
@@ -1877,6 +1933,8 @@ pub struct FileMmapRegion {
     pub mapped_eof: u64,
     /// Pinned `PageCacheEntry` backing slots for `MAP_SHARED` file VMAs.
     pub shared_pages: Option<Arc<SharedFilePages>>,
+    /// Cross-`fork()` peer tracker for `MAP_SHARED` regular-file reservations.
+    pub peer_state: Option<Arc<SharedFilePeerState>>,
     /// `true` when unfaulted pages in this VMA materialize on demand via
     /// `fork::handle_elf_demand_page_fault` (counted in `ACTIVE_DEMAND_FILE_REGIONS`).
     demand_paged: bool,
@@ -1905,8 +1963,30 @@ impl FileMmapRegion {
             shared,
             mapped_eof,
             shared_pages,
+            peer_state: None,
             demand_paged,
         }
+    }
+
+    #[inline]
+    pub fn mark_forked_peer(&self) {
+        if let Some(ref peer) = self.peer_state {
+            peer.mark_forked();
+        }
+    }
+
+    #[inline]
+    pub fn note_writable_shared_pages(&self, sfp: Option<&Arc<SharedFilePages>>) {
+        if let Some(ref peer) = self.peer_state {
+            peer.note_writable(sfp);
+        }
+    }
+
+    #[inline]
+    pub fn has_forked_writable_peer(&self) -> bool {
+        self.peer_state
+            .as_ref()
+            .is_some_and(|peer| peer.has_forked_writable_peer())
     }
 
     /// Return whether unfaulted pages in this file VMA are demand-paged.
@@ -1943,6 +2023,7 @@ impl Clone for FileMmapRegion {
             shared: self.shared,
             mapped_eof: self.mapped_eof,
             shared_pages: self.shared_pages.as_ref().map(Arc::clone),
+            peer_state: self.peer_state.as_ref().map(Arc::clone),
             demand_paged: self.demand_paged,
         }
     }
