@@ -2606,13 +2606,16 @@ fn sys_writev_with_flags(
 
         if use_pinned_write {
             if let Some(ref file) = pinned_fallback_fd {
-                if entry.iov_len > MAX_RW_SIZE {
-                    if total_written > 0 {
-                        break 'iovs;
-                    }
-                    return Err(SyscallError::E2BIG);
-                }
-                if let Err(e) = validate_user_ptr(entry.iov_base, entry.iov_len) {
+                // Match `sys_write_inner` short-write clamping for oversized buffers
+                // (`MAX_RW_SIZE`), stopping after the accepted prefix so the requested
+                // durability barrier still runs before returning the short count.
+                let clamped_len = entry.iov_len.min(MAX_RW_SIZE);
+                let truncated_entry = clamped_len < entry.iov_len;
+                let clamped_iov = Iovec {
+                    iov_base: entry.iov_base,
+                    iov_len: clamped_len,
+                };
+                if let Err(e) = validate_user_ptr(clamped_iov.iov_base, clamped_iov.iov_len) {
                     if total_written > 0 {
                         break 'iovs;
                     }
@@ -2622,7 +2625,7 @@ fn sys_writev_with_flags(
                     Some(b) => b,
                     None => chunk_buf.insert(try_admitted_zeroed_io_buffer(fallback_buf_cap)?),
                 };
-                let mut iter = UserIovIter::new(core::slice::from_ref(entry))?;
+                let mut iter = UserIovIter::new(core::slice::from_ref(&clamped_iov))?;
                 let mut fell_back_to_fd = false;
                 while !iter.is_empty() {
                     let chunk = iter.remaining().min(fallback_buf_cap);
@@ -2663,6 +2666,9 @@ fn sys_writev_with_flags(
                     }
                 }
                 if !fell_back_to_fd {
+                    if truncated_entry {
+                        break 'iovs;
+                    }
                     continue;
                 }
             }

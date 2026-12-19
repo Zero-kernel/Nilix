@@ -5358,6 +5358,96 @@ impl PageTableManager {
         }
     }
 
+    /// Atomically update permission/software flags on a present 4 KiB user leaf
+    /// PTE without flushing the TLB, preserving concurrent hardware `ACCESSED`
+    /// and `DIRTY` bit updates from sibling CPUs.
+    ///
+    /// Returns `Ok(true)` if any non-`ACCESSED`/`DIRTY` flag bit changed (caller
+    /// must flush the TLB), `Ok(false)` if the live permission bits already match
+    /// (zero PTE write), or an error if not a present 4 KiB user leaf.
+    pub fn update_user_page_flags_atomic_no_flush(
+        &mut self,
+        page: Page,
+        new_flags: PageTableFlags,
+    ) -> Result<bool, UpdateFlagsError> {
+        self.assert_domain_allows_mutation(page);
+        if self.lower_half_kernel_owned(page) {
+            return Err(UpdateFlagsError::KernelOwned);
+        }
+        let vaddr = page.start_address();
+        let l4_idx = vaddr.p4_index();
+        let l3_idx = vaddr.p3_index();
+        let l2_idx = vaddr.p2_index();
+        let l1_idx = vaddr.p1_index();
+        let phys_off = self.mapper.phys_offset().as_u64();
+
+        unsafe {
+            let p4_entry = &self.mapper.level_4_table()[l4_idx];
+            let p4_flags = p4_entry.flags();
+            if !p4_flags.contains(PageTableFlags::PRESENT) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            if p4_flags.contains(PageTableFlags::HUGE_PAGE) {
+                return Err(UpdateFlagsError::ParentEntryHugePage);
+            }
+            let p4_addr = p4_entry.addr().as_u64();
+            if !page_table_frame_address_valid(p4_addr) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            let p3 = &*((p4_addr + phys_off) as *const PageTable);
+            let p3_entry = &p3[l3_idx];
+            let p3_flags = p3_entry.flags();
+            if !p3_flags.contains(PageTableFlags::PRESENT) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            if p3_flags.contains(PageTableFlags::HUGE_PAGE) {
+                return Err(UpdateFlagsError::ParentEntryHugePage);
+            }
+            let p3_addr = p3_entry.addr().as_u64();
+            if !page_table_frame_address_valid(p3_addr) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            let p2 = &*((p3_addr + phys_off) as *const PageTable);
+            let p2_entry = &p2[l2_idx];
+            let p2_flags = p2_entry.flags();
+            if !p2_flags.contains(PageTableFlags::PRESENT) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            if p2_flags.contains(PageTableFlags::HUGE_PAGE) {
+                return Err(UpdateFlagsError::ParentEntryHugePage);
+            }
+            let p2_addr = p2_entry.addr().as_u64();
+            if !page_table_frame_address_valid(p2_addr) {
+                return Err(UpdateFlagsError::PageNotMapped);
+            }
+            const _: () = assert!(
+                core::mem::size_of::<PageTableEntry>() == core::mem::size_of::<AtomicU64>()
+                    && core::mem::align_of::<PageTableEntry>()
+                        == core::mem::align_of::<AtomicU64>()
+            );
+            let p1 = &mut *((p2_addr + phys_off) as *mut PageTable);
+            let atomic_pte = &*((&mut p1[l1_idx] as *mut PageTableEntry).cast::<AtomicU64>());
+            let hw_bits = PageTableFlags::ACCESSED.bits() | PageTableFlags::DIRTY.bits();
+            let desired_bits = new_flags.bits() & !hw_bits;
+            loop {
+                let cur = atomic_pte.load(Ordering::Acquire);
+                if (cur & PageTableFlags::PRESENT.bits()) == 0 {
+                    return Err(UpdateFlagsError::PageNotMapped);
+                }
+                let next = (cur & (PTE_ADDR_MASK | hw_bits)) | desired_bits;
+                if next == cur {
+                    return Ok(false);
+                }
+                if atomic_pte
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
     /// Update flags on a full 2 MiB user huge-page PDE in-place without splitting.
     ///
     /// Returns `Ok(true)` if the PDE flags changed (caller must flush the 2 MiB

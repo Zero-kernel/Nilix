@@ -8783,7 +8783,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         // reference intact and report the error.
                         let fp_start = fr.file_offset / 0x1000;
                         let fp_end = fp_start.saturating_add((region_len / 0x1000) as u64);
-                        if let Err(err) = retained_sfp.sync_range(fp_start, fp_end, false, false) {
+                        let force_all = Arc::strong_count(retained_sfp) > 2;
+                        if let Err(err) =
+                            retained_sfp.sync_range(fp_start, fp_end, false, force_all)
+                        {
                             let mut mm = mm_arc.lock();
                             if let Some(entry) = mm.mmap_regions.get_mut(&region_base) {
                                 entry.clear_pending_mprotect();
@@ -9449,6 +9452,15 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             } else {
                 true
             };
+            // If another process (e.g. a forked child) or split sibling still maps
+            // this writable `SharedFilePages` (`strong_count > 2`: 1 in `fr`, 1 in
+            // `shared_file_sfp_hold`, plus >=1 peer), keep `fr.shared_pages` on the
+            // demoted VMA so a later `msync(MS_SYNC)` takes the peer-aware `force_all`
+            // path and stages peer stores before issuing the inode barrier.
+            let keep_shared_for_peers = shared_file_sfp_hold
+                .as_ref()
+                .and_then(|opt| opt.as_ref())
+                .is_some_and(|(sfp, _)| sfp.is_writable() && Arc::strong_count(sfp) > 2);
 
             // Step 3: Commit real→PROT_NONE in the shared MmState, releasing the
             // PENDING_MPROTECT claim (prot_none() clears every flag but
@@ -9481,26 +9493,27 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 MmapEntry::prot_none(live_len)
                             };
                         }
-                        let (detached_sfp, was_demand_shared_file) =
-                            if old.is_file() && old.is_shared() {
-                                mm.file_regions
-                                    .get_mut(&region_base)
-                                    .map(|fr| {
-                                        let was_demand = fr.shared
-                                            && fr.shared_pages.is_none()
-                                            && fr.backing.mmio_phys_range().is_none();
-                                        fr.set_demand_paged(false);
-                                        let detached = if shared_stage_ok {
-                                            fr.shared_pages.take()
-                                        } else {
-                                            None
-                                        };
-                                        (detached, was_demand)
-                                    })
-                                    .unwrap_or((None, false))
-                            } else {
-                                (None, false)
-                            };
+                        let (detached_sfp, was_demand_shared_file) = if old.is_file()
+                            && old.is_shared()
+                        {
+                            mm.file_regions
+                                .get_mut(&region_base)
+                                .map(|fr| {
+                                    let was_demand = fr.shared
+                                        && fr.shared_pages.is_none()
+                                        && fr.backing.mmio_phys_range().is_none();
+                                    fr.set_demand_paged(false);
+                                    let detached = if shared_stage_ok && !keep_shared_for_peers {
+                                        fr.shared_pages.take()
+                                    } else {
+                                        None
+                                    };
+                                    (detached, was_demand)
+                                })
+                                .unwrap_or((None, false))
+                        } else {
+                            (None, false)
+                        };
                         mm.invalidate_lazy_anon_cache();
                         if old.is_lazy_anon() && removed_leaf_count > 0 {
                             mm.lazy_anon_resident_bytes = mm
@@ -9867,25 +9880,33 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         offset += 0x1000;
                         continue;
                     };
-                    previous_pte_flags.push((page, current_flags));
                     let new_flags = reconcile_cow_mprotect_flags(current_flags, flags);
-                    if manager.update_flags(page, new_flags).is_err() {
-                        for &(rb_va, rb_raw) in previous_swap_ptes.iter().rev() {
-                            let _ = manager.write_raw_user_pte_no_flush(rb_va, rb_raw);
+                    match manager.update_user_page_flags_atomic_no_flush(page, new_flags) {
+                        Ok(true) => {
+                            previous_pte_flags.push((page, current_flags));
+                            touched_any_pte = true;
                         }
-                        for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
-                            let _ = manager
-                                .update_user_huge_2m_flags_no_flush(rb_va, |_| Some(rb_flags));
+                        Ok(false) => {}
+                        Err(_) => {
+                            for &(rb_va, rb_raw) in previous_swap_ptes.iter().rev() {
+                                let _ = manager.write_raw_user_pte_no_flush(rb_va, rb_raw);
+                            }
+                            for &(rb_va, rb_flags) in previous_huge_flags.iter().rev() {
+                                let _ = manager
+                                    .update_user_huge_2m_flags_no_flush(rb_va, |_| Some(rb_flags));
+                            }
+                            for &(rollback_page, rollback_flags) in
+                                previous_pte_flags.as_slice().iter().rev()
+                            {
+                                let _ = manager.update_user_page_flags_atomic_no_flush(
+                                    rollback_page,
+                                    rollback_flags,
+                                );
+                            }
+                            mm::flush_current_as_range(VirtAddr::new(addr as u64), chunk_end);
+                            return Err(SyscallError::EFAULT);
                         }
-                        for &(rollback_page, rollback_flags) in
-                            previous_pte_flags.as_slice().iter().rev()
-                        {
-                            let _ = manager.update_flags(rollback_page, rollback_flags);
-                        }
-                        mm::flush_current_as_range(VirtAddr::new(addr as u64), chunk_end);
-                        return Err(SyscallError::EFAULT);
                     }
-                    touched_any_pte = true;
                     offset += 0x1000;
                 }
                 Ok(())
