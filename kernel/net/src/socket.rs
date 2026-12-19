@@ -22169,7 +22169,10 @@ impl SocketTable {
             return Err(SocketError::InvalidState);
         }
         if sock.local_port().is_none() {
-            let bind_ip6 = if dst_ip6.is_multicast() || dst_ip6.to_ipv4_mapped().is_some() {
+            let bind_ip6 = if dst_ip6.is_multicast()
+                || dst_ip6.is_link_local()
+                || dst_ip6.to_ipv4_mapped().is_some()
+            {
                 crate::ipv6::Ipv6Addr::UNSPECIFIED
             } else {
                 crate::ipv6::Ipv6Addr::LOOPBACK
