@@ -1088,6 +1088,10 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn monotonic_ns(&self) -> u64 {
         crate::time::monotonic_ns()
     }
+
+    fn realtime_ns(&self) -> u64 {
+        crate::time::realtime_ns()
+    }
 }
 
 /// Lock-free synchronous (`WF_SYNC`) single-waiter wake helper for AF_UNIX IPC
@@ -5218,6 +5222,527 @@ pub(super) fn send_tcp_payload(
     }
 }
 
+/// Per-message send overrides parsed from INET/INET6 `sendmsg` `cmsghdr` entries.
+#[derive(Clone, Copy, Debug, Default)]
+struct InetSendCmsg {
+    ip_src_override: Option<net::Ipv4Addr>,
+    ip_ifindex_override: Option<u32>,
+    ip_ttl_override: Option<u8>,
+    ip_tos_override: Option<u8>,
+    ipv6_src_override: Option<net::Ipv6Addr>,
+    ipv6_mapped_v4_src_override: Option<net::Ipv4Addr>,
+    ipv6_ifindex_override: Option<u32>,
+    ipv6_hoplimit_override: Option<u8>,
+    ipv6_tclass_override: Option<u8>,
+    udp_gso_override: Option<u16>,
+    has_ip_cmsg: bool,
+    has_ipv6_native_cmsg: bool,
+    has_ipv6_mapped_pktinfo: bool,
+    has_udp_cmsg: bool,
+}
+
+impl InetSendCmsg {
+    /// Translate an `AF_INET6` cmsg set for a dual-stack IPv4-mapped destination,
+    /// carrying `IPV6_PKTINFO` mapped IPv4 source and interface index into the IPv4 path.
+    fn translate_for_v4_mapped(&self) -> Result<Self, SyscallError> {
+        if self.has_ipv6_native_cmsg {
+            return Err(SyscallError::EINVAL);
+        }
+        let mut translated = *self;
+        if let Some(mapped_src) = self.ipv6_mapped_v4_src_override {
+            if let Some(explicit_v4) = translated.ip_src_override {
+                if explicit_v4 != mapped_src {
+                    return Err(SyscallError::EINVAL);
+                }
+            } else {
+                translated.ip_src_override = Some(mapped_src);
+            }
+        }
+        if let Some(ifidx) = self.ipv6_ifindex_override {
+            if let Some(explicit_if) = translated.ip_ifindex_override {
+                if explicit_if != ifidx {
+                    return Err(SyscallError::EINVAL);
+                }
+            } else {
+                translated.ip_ifindex_override = Some(ifidx);
+            }
+        }
+        Ok(translated)
+    }
+}
+
+const INET_CMSG_HDR_LEN: usize = core::mem::size_of::<CMsgHdr>(); // 16 bytes
+const MAX_INET_CMSG_BYTES: usize = 4096;
+
+#[inline]
+const fn inet_cmsg_align(len: usize) -> Option<usize> {
+    match len.checked_add(7) {
+        Some(v) => Some(v & !7),
+        None => None,
+    }
+}
+
+/// Parse INET/INET6 `sendmsg` ancillary control messages from `hdr.msg_control`.
+fn parse_inet_send_cmsgs(
+    socket: &net::SocketState,
+    is_udp: bool,
+    ctrl_ptr: *const u8,
+    ctrl_len: usize,
+) -> Result<InetSendCmsg, SyscallError> {
+    if ctrl_len == 0 {
+        return Ok(InetSendCmsg::default());
+    }
+    if ctrl_len > MAX_INET_CMSG_BYTES {
+        return Err(SyscallError::ENOBUFS);
+    }
+    if ctrl_ptr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    validate_user_ptr(ctrl_ptr, ctrl_len)?;
+
+    if ctrl_len <= 256 {
+        let mut stack_buf = [0u8; 256];
+        copy_from_user(&mut stack_buf[..ctrl_len], ctrl_ptr)?;
+        parse_inet_send_cmsgs_slice(
+            socket.domain,
+            socket.net_ns_id,
+            is_udp,
+            &stack_buf[..ctrl_len],
+        )
+    } else {
+        let mut heap_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, ctrl_len)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        copy_from_user(heap_buf.as_mut_slice(), ctrl_ptr)?;
+        parse_inet_send_cmsgs_slice(socket.domain, socket.net_ns_id, is_udp, heap_buf.as_slice())
+    }
+}
+
+fn parse_inet_send_cmsgs_slice(
+    domain: net::SocketDomain,
+    net_ns_id: cap::NamespaceId,
+    is_udp: bool,
+    ctrl_slice: &[u8],
+) -> Result<InetSendCmsg, SyscallError> {
+    let mut parsed = InetSendCmsg::default();
+    let ns_id = net_ns_id.0;
+    let mut offset = 0usize;
+    while offset < ctrl_slice.len() {
+        let rem = ctrl_slice.len() - offset;
+        if rem < INET_CMSG_HDR_LEN {
+            return Err(SyscallError::EINVAL);
+        }
+        let hdr_bytes = &ctrl_slice[offset..offset + INET_CMSG_HDR_LEN];
+        let cmsg_len = usize::from_ne_bytes([
+            hdr_bytes[0],
+            hdr_bytes[1],
+            hdr_bytes[2],
+            hdr_bytes[3],
+            hdr_bytes[4],
+            hdr_bytes[5],
+            hdr_bytes[6],
+            hdr_bytes[7],
+        ]);
+        let cmsg_level =
+            i32::from_ne_bytes([hdr_bytes[8], hdr_bytes[9], hdr_bytes[10], hdr_bytes[11]]);
+        let cmsg_type =
+            i32::from_ne_bytes([hdr_bytes[12], hdr_bytes[13], hdr_bytes[14], hdr_bytes[15]]);
+
+        if cmsg_len < INET_CMSG_HDR_LEN || cmsg_len > rem {
+            return Err(SyscallError::EINVAL);
+        }
+        let data = &ctrl_slice[offset + INET_CMSG_HDR_LEN..offset + cmsg_len];
+
+        match (cmsg_level, cmsg_type) {
+            (IPPROTO_IP, IP_PKTINFO) => {
+                if !is_udp {
+                    return Err(SyscallError::EINVAL);
+                }
+                if data.len() != 12 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let ifindex = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                let spec_dst = net::Ipv4Addr([data[4], data[5], data[6], data[7]]);
+                if ifindex < 0 {
+                    return Err(SyscallError::EINVAL);
+                }
+                if ifindex > 0 {
+                    let _ = resolve_ifindex_primary_ip_in_ns(ns_id, ifindex as u32)?;
+                    parsed.ip_ifindex_override = Some(ifindex as u32);
+                }
+                if !spec_dst.is_unspecified() {
+                    if resolve_local_ip_ifindex_in_ns(ns_id, spec_dst).is_none() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    parsed.ip_src_override = Some(spec_dst);
+                }
+                parsed.has_ip_cmsg = true;
+            }
+            (IPPROTO_IP, IP_TTL) => {
+                if !is_udp || data.len() != 4 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let ttl = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                if !(1..=255).contains(&ttl) {
+                    return Err(SyscallError::EINVAL);
+                }
+                parsed.ip_ttl_override = Some(ttl as u8);
+                parsed.has_ip_cmsg = true;
+            }
+            (IPPROTO_IP, IP_TOS) => {
+                if !is_udp {
+                    return Err(SyscallError::EINVAL);
+                }
+                let tos = if data.len() == 1 {
+                    data[0]
+                } else if data.len() == 4 {
+                    let val = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                    if !(0..=255).contains(&val) {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    val as u8
+                } else {
+                    return Err(SyscallError::EINVAL);
+                };
+                parsed.ip_tos_override = Some(tos);
+                parsed.has_ip_cmsg = true;
+            }
+            (IPPROTO_IPV6, IPV6_PKTINFO) => {
+                if !is_udp || domain != net::SocketDomain::Inet6 || data.len() != 20 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let mut addr_bytes = [0u8; 16];
+                addr_bytes.copy_from_slice(&data[0..16]);
+                let src6 = net::Ipv6Addr(addr_bytes);
+                let ifindex = u32::from_ne_bytes([data[16], data[17], data[18], data[19]]);
+                if ifindex != 0 && !net::socket_table().is_known_ipv6_ifindex_in_ns(ns_id, ifindex)
+                {
+                    return Err(SyscallError::ENODEV);
+                }
+                if let Some(v4_src) = src6.to_ipv4_mapped() {
+                    if resolve_local_ip_ifindex_in_ns(ns_id, v4_src).is_none() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    parsed.ipv6_mapped_v4_src_override = Some(v4_src);
+                    parsed.has_ipv6_mapped_pktinfo = true;
+                } else if !src6.is_unspecified() {
+                    if src6.is_multicast() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    if src6.is_link_local() {
+                        if ifindex != 0
+                            && net::resolve_ipv6_link_local_for_if(ns_id, ifindex) != Some(src6)
+                        {
+                            return Err(SyscallError::EADDRNOTAVAIL);
+                        }
+                    } else if !net::socket_table().is_bindable_ipv6_addr(net_ns_id, src6) {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    parsed.ipv6_src_override = Some(src6);
+                    parsed.has_ipv6_native_cmsg = true;
+                }
+                if ifindex != 0 {
+                    parsed.ipv6_ifindex_override = Some(ifindex);
+                }
+            }
+            (IPPROTO_IPV6, IPV6_HOPLIMIT) => {
+                if !is_udp || domain != net::SocketDomain::Inet6 || data.len() != 4 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let hops = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                if hops == -1 {
+                    parsed.ipv6_hoplimit_override = None;
+                } else if (0..=255).contains(&hops) {
+                    parsed.ipv6_hoplimit_override = Some(hops as u8);
+                } else {
+                    return Err(SyscallError::EINVAL);
+                }
+                parsed.has_ipv6_native_cmsg = true;
+            }
+            (IPPROTO_IPV6, IPV6_TCLASS) => {
+                if !is_udp || domain != net::SocketDomain::Inet6 || data.len() != 4 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let tc = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                if tc == -1 {
+                    parsed.ipv6_tclass_override = Some(0);
+                } else if (0..=255).contains(&tc) {
+                    parsed.ipv6_tclass_override = Some(tc as u8);
+                } else {
+                    return Err(SyscallError::EINVAL);
+                }
+                parsed.has_ipv6_native_cmsg = true;
+            }
+            (SOL_UDP, UDP_SEGMENT) => {
+                if !is_udp || data.len() != 2 {
+                    return Err(SyscallError::EINVAL);
+                }
+                let seg = u16::from_ne_bytes([data[0], data[1]]);
+                parsed.udp_gso_override = Some(seg);
+                parsed.has_udp_cmsg = true;
+            }
+            _ => return Err(SyscallError::EINVAL),
+        }
+
+        let Some(step) = inet_cmsg_align(cmsg_len) else {
+            return Err(SyscallError::EINVAL);
+        };
+        let Some(next) = offset.checked_add(step) else {
+            return Err(SyscallError::EINVAL);
+        };
+        offset = next;
+    }
+
+    Ok(parsed)
+}
+
+/// Append one `cmsghdr + payload` entry into `out` following Linux `put_cmsg` rules.
+///
+/// - If remaining capacity `rem < INET_CMSG_HDR_LEN` (16 bytes), sets `*ctrunc = true`
+///   without writing a header.
+/// - If `INET_CMSG_HDR_LEN <= rem < cmsg_len`, writes a truncated `rem`-byte entry
+///   (`cmsg_len = rem`, payload clipped to `rem - 16`), sets `*ctrunc = true`, and
+///   consumes all remaining capacity so no subsequent smaller cmsg replaces it.
+/// - Otherwise writes `min(align8(cmsg_len), rem)` bytes without `MSG_CTRUNC`.
+fn put_inet_cmsg(
+    out: &mut [u8; 256],
+    cap: usize,
+    written: &mut usize,
+    ctrunc: &mut bool,
+    level: i32,
+    ty: i32,
+    payload: &[u8],
+) {
+    let cmsg_len = INET_CMSG_HDR_LEN + payload.len();
+    let cmsg_space = inet_cmsg_align(cmsg_len).unwrap_or(cmsg_len);
+    let rem = cap.saturating_sub(*written);
+    if rem < INET_CMSG_HDR_LEN {
+        *ctrunc = true;
+        return;
+    }
+    let start = *written;
+    if rem < cmsg_len {
+        *ctrunc = true;
+        let copy_payload = rem - INET_CMSG_HDR_LEN;
+        debug_assert!(start + rem <= out.len());
+        out[start..start + 8].copy_from_slice(&rem.to_ne_bytes());
+        out[start + 8..start + 12].copy_from_slice(&level.to_ne_bytes());
+        out[start + 12..start + 16].copy_from_slice(&ty.to_ne_bytes());
+        if copy_payload > 0 {
+            out[start + 16..start + 16 + copy_payload].copy_from_slice(&payload[..copy_payload]);
+        }
+        *written = start + rem;
+        return;
+    }
+    let step = cmsg_space.min(rem);
+    debug_assert!(start + step <= out.len());
+    out[start..start + 8].copy_from_slice(&cmsg_len.to_ne_bytes());
+    out[start + 8..start + 12].copy_from_slice(&level.to_ne_bytes());
+    out[start + 12..start + 16].copy_from_slice(&ty.to_ne_bytes());
+    out[start + 16..start + 16 + payload.len()].copy_from_slice(payload);
+    // Remaining trailing alignment bytes inside `out` are already zeroed.
+    *written = start + step;
+}
+
+/// Encode enabled INET/INET6 receive ancillary messages for a UDP datagram (or TCP timestamp)
+/// and copy them into the caller's `msg_control` buffer.
+///
+/// Returns `(bytes_written, ctrunc)` so the caller can update `msghdr.msg_controllen`
+/// and OR `MSG_CTRUNC` into `msghdr.msg_flags`.
+fn write_inet_recv_cmsgs(
+    socket: &net::SocketState,
+    pkt: Option<&net::PendingDatagram>,
+    tcp_rx_realtime_ns: Option<u64>,
+    control_out: Option<(*mut u8, usize)>,
+) -> Result<(usize, bool), SyscallError> {
+    let ts_mode = socket.timestamp_mode();
+    let emit_ts_ns = ts_mode == 2;
+    let emit_ts_us = ts_mode == 1;
+    let emit_ip_pktinfo = pkt.is_some() && socket.ip_pktinfo();
+    let emit_ip_ttl = pkt.is_some() && socket.ip_recvttl();
+    let emit_ip_tos = pkt.is_some() && socket.ip_recvtos();
+    let is_v6_sock = socket.domain == net::SocketDomain::Inet6;
+    let pkt_is_native_v6 = pkt.is_some_and(|p| p.src_ip6.is_some());
+    // Linux net/ipv6/udp.c: IPV6_PKTINFO is emitted for both native IPv6 and
+    // dual-stack IPv4-mapped datagrams, while IPV6_HOPLIMIT and IPV6_TCLASS are
+    // emitted only for native IPv6 datagrams.
+    let emit_v6_pktinfo = pkt.is_some() && is_v6_sock && socket.ipv6_recvpktinfo();
+    let emit_v6_hoplimit = pkt_is_native_v6 && is_v6_sock && socket.ipv6_recvhoplimit();
+    let emit_v6_tclass = pkt_is_native_v6 && is_v6_sock && socket.ipv6_recvtclass();
+
+    let any_v4 = !pkt_is_native_v6 && (emit_ip_pktinfo || emit_ip_ttl || emit_ip_tos);
+    let any_v6 = emit_v6_pktinfo || emit_v6_hoplimit || emit_v6_tclass;
+    let any_cmsg = emit_ts_ns || emit_ts_us || any_v4 || any_v6;
+
+    if !any_cmsg {
+        return Ok((0, false));
+    }
+
+    let (ctrl_ptr, ctrl_cap) = match control_out {
+        Some((ptr, cap)) if cap > 0 => {
+            if ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            (ptr, cap)
+        }
+        _ => return Ok((0, true)),
+    };
+
+    let mut out = [0u8; 256];
+    let eff_cap = ctrl_cap.min(out.len());
+    let mut written = 0usize;
+    let mut ctrunc = false;
+
+    if emit_ts_ns || emit_ts_us {
+        let ns = pkt
+            .map(|p| p.rx_realtime_ns)
+            .or(tcp_rx_realtime_ns)
+            .unwrap_or(0);
+        let tv_sec = (ns / 1_000_000_000) as i64;
+        let sub = if emit_ts_ns {
+            (ns % 1_000_000_000) as i64
+        } else {
+            ((ns % 1_000_000_000) / 1_000) as i64
+        };
+        let mut ts_buf = [0u8; 16];
+        ts_buf[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
+        ts_buf[8..16].copy_from_slice(&sub.to_ne_bytes());
+        let ty = if emit_ts_ns {
+            SO_TIMESTAMPNS
+        } else {
+            SO_TIMESTAMP
+        };
+        put_inet_cmsg(
+            &mut out,
+            eff_cap,
+            &mut written,
+            &mut ctrunc,
+            SOL_SOCKET,
+            ty,
+            &ts_buf,
+        );
+    }
+
+    if let Some(dgram) = pkt {
+        let ns_id = socket.net_ns_id.0;
+        // Linux net/ipv6/udp.c: on dual-stack sockets, mapped IPV6_PKTINFO is
+        // emitted after SO_TIMESTAMP* and BEFORE IPv4 ancillary controls so the
+        // IPv6 entry survives tight control-buffer truncation (MSG_CTRUNC).
+        if any_v6 {
+            let dst_v6 = dgram
+                .dst_ip6
+                .unwrap_or_else(|| net::Ipv6Addr::from_ipv4_mapped(dgram.dst_ip).0);
+            if emit_v6_pktinfo {
+                let ifindex = if dgram.rx_ifindex != 0 {
+                    dgram.rx_ifindex
+                } else {
+                    net::IFINDEX_LO
+                };
+                let mut pktinfo6 = [0u8; 20];
+                pktinfo6[0..16].copy_from_slice(&dst_v6);
+                pktinfo6[16..20].copy_from_slice(&ifindex.to_ne_bytes());
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IPV6,
+                    IPV6_PKTINFO,
+                    &pktinfo6,
+                );
+            }
+            if emit_v6_hoplimit {
+                let hops_i32 = i32::from(dgram.ttl);
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IPV6,
+                    IPV6_HOPLIMIT,
+                    &hops_i32.to_ne_bytes(),
+                );
+            }
+            if emit_v6_tclass {
+                let tc_i32 = i32::from(dgram.tos);
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IPV6,
+                    IPV6_TCLASS,
+                    &tc_i32.to_ne_bytes(),
+                );
+            }
+        }
+        if any_v4 {
+            let dst_v4 = if !dgram.dst_ip.is_unspecified() {
+                dgram.dst_ip
+            } else {
+                socket
+                    .local_ip()
+                    .map(net::Ipv4Addr)
+                    .unwrap_or(net::Ipv4Addr::LOCALHOST)
+            };
+            if emit_ip_pktinfo {
+                let ifindex = if dgram.rx_ifindex != 0 {
+                    dgram.rx_ifindex
+                } else {
+                    resolve_local_ip_ifindex_in_ns(ns_id, dst_v4).unwrap_or(net::IFINDEX_LO)
+                };
+                let spec_dst = if dst_v4.is_multicast() || dst_v4.is_broadcast() {
+                    resolve_ifindex_primary_ip_in_ns(ns_id, ifindex).unwrap_or(dst_v4)
+                } else {
+                    dst_v4
+                };
+                let mut pktinfo = [0u8; 12];
+                pktinfo[0..4].copy_from_slice(&(ifindex as i32).to_ne_bytes());
+                pktinfo[4..8].copy_from_slice(&spec_dst.0);
+                pktinfo[8..12].copy_from_slice(&dst_v4.0);
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IP,
+                    IP_PKTINFO,
+                    &pktinfo,
+                );
+            }
+            if emit_ip_ttl {
+                let ttl_i32 = i32::from(dgram.ttl);
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IP,
+                    IP_TTL,
+                    &ttl_i32.to_ne_bytes(),
+                );
+            }
+            if emit_ip_tos {
+                let tos_b = [dgram.tos];
+                put_inet_cmsg(
+                    &mut out,
+                    eff_cap,
+                    &mut written,
+                    &mut ctrunc,
+                    IPPROTO_IP,
+                    IP_TOS,
+                    &tos_b,
+                );
+            }
+        }
+    }
+
+    if written > 0 {
+        validate_user_ptr_mut(ctrl_ptr, written)?;
+        copy_to_user(ctrl_ptr, &out[..written])?;
+    }
+    Ok((written, ctrunc))
+}
+
 /// Shared UDP payload transmit core for `sys_sendto` and `sys_sendmsg`.
 pub(super) fn send_udp_payload(
     socket: &net::SocketArc,
@@ -5226,6 +5751,19 @@ pub(super) fn send_udp_payload(
     dst_ip: net::Ipv4Addr,
     dst_port: u16,
     data: &[u8],
+) -> SyscallResult {
+    send_udp_payload_with_cmsg(socket, ctx, cap_id, dst_ip, dst_port, data, None)
+}
+
+/// UDPv4 transmit core honoring optional per-message `sendmsg` cmsg overrides.
+fn send_udp_payload_with_cmsg(
+    socket: &net::SocketArc,
+    ctx: &lsm::ProcessCtx,
+    cap_id: cap::CapId,
+    dst_ip: net::Ipv4Addr,
+    dst_port: u16,
+    data: &[u8],
+    cmsg: Option<&InetSendCmsg>,
 ) -> SyscallResult {
     if let Some(hooks) = net::bpf_net_hooks() {
         if hooks.has_active_cgroup_inet() {
@@ -5239,10 +5777,53 @@ pub(super) fn send_udp_payload(
             }
         }
     }
-    let src_ip = net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0);
-    if dst_ip.is_loopback() {
+    let src_override = cmsg.and_then(|c| c.ip_src_override);
+    let ifindex_override = cmsg.and_then(|c| c.ip_ifindex_override);
+    let has_per_msg_src = src_override.is_some() || ifindex_override.is_some();
+    let src_ip = if has_per_msg_src {
+        net::resolve_ipv4_udp_egress_src(
+            socket.net_ns_id.0,
+            socket.local_ip(),
+            dst_ip,
+            src_override,
+            ifindex_override,
+        )
+        .map_err(tx_error_to_syscall)?
+    } else {
+        net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0)
+    };
+    let bind_ip = if has_per_msg_src {
+        net::Ipv4Addr::UNSPECIFIED
+    } else {
+        src_ip
+    };
+    let eff_ttl = cmsg
+        .and_then(|c| c.ip_ttl_override)
+        .unwrap_or_else(|| socket.ip_ttl());
+    let eff_mcast_ttl = cmsg
+        .and_then(|c| c.ip_ttl_override)
+        .unwrap_or_else(|| socket.multicast_ttl());
+    let eff_tos = cmsg
+        .and_then(|c| c.ip_tos_override)
+        .unwrap_or_else(|| socket.ip_tos());
+    let udp_gso_size = cmsg
+        .and_then(|c| c.udp_gso_override)
+        .unwrap_or_else(|| socket.udp_gso_size());
+
+    if dst_ip.is_loopback() && ifindex_override.is_none_or(|i| i == net::IFINDEX_LO) {
         if let Some(sent) = net::socket_table()
-            .send_udp_v4_loopback_fast(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
+            .send_udp_v4_loopback_fast_opts(
+                socket,
+                ctx,
+                cap_id,
+                src_ip,
+                dst_ip,
+                dst_port,
+                eff_ttl,
+                eff_tos,
+                udp_gso_size,
+                data,
+            )
             .map_err(|err| match err {
                 net::LoopbackUdpFastError::Socket(e) => socket_error_to_syscall(e),
                 net::LoopbackUdpFastError::Tx(e) => tx_error_to_syscall(e),
@@ -5251,30 +5832,58 @@ pub(super) fn send_udp_payload(
             return Ok(sent);
         }
     }
-    let udp_gso_size = socket.udp_gso_size();
     if udp_gso_size > 0 && data.len().div_ceil(usize::from(udp_gso_size)) > net::UDP_GSO_MAX_SEGS {
         return Err(SyscallError::EINVAL);
     }
 
     if dst_ip.is_multicast() {
         let mcast_if = socket.multicast_if();
-        let mcast_src = if !mcast_if.is_unspecified() {
+        // Keep the multicast egress interface independent of `ipi_spec_dst`:
+        // Linux retains `IP_MULTICAST_IF` whenever `IP_PKTINFO` leaves `ipi_ifindex == 0`.
+        let mcast_if_override = if ifindex_override.is_some() {
+            ifindex_override
+        } else if !mcast_if.is_unspecified() {
+            resolve_local_ip_ifindex_in_ns(socket.net_ns_id.0, mcast_if)
+        } else {
+            None
+        };
+        let mcast_src = if let Some(s) = src_override {
+            s
+        } else if ifindex_override.is_some() {
+            src_ip
+        } else if !mcast_if.is_unspecified() {
             mcast_if
         } else {
             src_ip
         };
+        let mcast_bind_ip = if has_per_msg_src {
+            net::Ipv4Addr::UNSPECIFIED
+        } else {
+            mcast_src
+        };
         if udp_gso_size > 0 && data.len() > usize::from(udp_gso_size) {
             for chunk in data.chunks(usize::from(udp_gso_size)) {
                 let datagram = net::socket_table()
-                    .send_to_udp(socket, ctx, cap_id, mcast_src, dst_ip, dst_port, chunk)
+                    .send_to_udp_with_bind_ip(
+                        socket,
+                        ctx,
+                        cap_id,
+                        mcast_bind_ip,
+                        mcast_src,
+                        dst_ip,
+                        dst_port,
+                        chunk,
+                    )
                     .map_err(socket_error_to_syscall)?;
-                net::transmit_udp_multicast_opts(
+                net::transmit_udp_multicast_tos_opts_if(
                     (!mcast_src.is_unspecified()).then_some(mcast_src),
                     dst_ip,
                     &datagram,
                     socket.net_ns_id.0,
-                    socket.multicast_ttl(),
+                    eff_mcast_ttl,
+                    eff_tos,
                     socket.multicast_loop(),
+                    mcast_if_override,
                 )
                 .map_err(tx_error_to_syscall)?;
                 net::socket_table().commit_udp_send(socket, chunk.len());
@@ -5282,15 +5891,26 @@ pub(super) fn send_udp_payload(
             return Ok(data.len());
         }
         let datagram = net::socket_table()
-            .send_to_udp(socket, ctx, cap_id, mcast_src, dst_ip, dst_port, data)
+            .send_to_udp_with_bind_ip(
+                socket,
+                ctx,
+                cap_id,
+                mcast_bind_ip,
+                mcast_src,
+                dst_ip,
+                dst_port,
+                data,
+            )
             .map_err(socket_error_to_syscall)?;
-        net::transmit_udp_multicast_opts(
+        net::transmit_udp_multicast_tos_opts_if(
             (!mcast_src.is_unspecified()).then_some(mcast_src),
             dst_ip,
             &datagram,
             socket.net_ns_id.0,
-            socket.multicast_ttl(),
+            eff_mcast_ttl,
+            eff_tos,
             socket.multicast_loop(),
+            mcast_if_override,
         )
         .map_err(tx_error_to_syscall)?;
         net::socket_table().commit_udp_send(socket, data.len());
@@ -5298,26 +5918,30 @@ pub(super) fn send_udp_payload(
     }
 
     let datagram = net::socket_table()
-        .send_to_udp(socket, ctx, cap_id, src_ip, dst_ip, dst_port, data)
+        .send_to_udp_with_bind_ip(socket, ctx, cap_id, bind_ip, src_ip, dst_ip, dst_port, data)
         .map_err(socket_error_to_syscall)?;
 
     if udp_gso_size > 0 {
-        net::transmit_udp_datagram_gso_opts(
+        net::transmit_udp_datagram_gso_tos_opts_if(
             (!src_ip.is_unspecified()).then_some(src_ip),
             dst_ip,
             &datagram,
             udp_gso_size,
             socket.net_ns_id.0,
-            socket.ip_ttl(),
+            eff_ttl,
+            eff_tos,
+            ifindex_override,
         )
         .map_err(tx_error_to_syscall)?;
     } else {
-        net::transmit_udp_datagram_opts(
+        net::transmit_udp_datagram_tos_opts_if(
             (!src_ip.is_unspecified()).then_some(src_ip),
             dst_ip,
             &datagram,
             socket.net_ns_id.0,
-            socket.ip_ttl(),
+            eff_ttl,
+            eff_tos,
+            ifindex_override,
         )
         .map_err(tx_error_to_syscall)?;
     }
@@ -5821,6 +6445,27 @@ pub(super) fn recv_socket_into_iovecs(
     msg_name_out: Option<(*mut u8, u32)>,
     msg_hdr_user: Option<*mut MsgHdr>,
 ) -> SyscallResult {
+    recv_socket_into_iovecs_with_control(
+        fd,
+        iovs,
+        total_cap,
+        flag_bits,
+        msg_name_out,
+        None,
+        msg_hdr_user,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recv_socket_into_iovecs_with_control(
+    fd: i32,
+    iovs: &[Iovec],
+    total_cap: usize,
+    flag_bits: u32,
+    msg_name_out: Option<(*mut u8, u32)>,
+    msg_control_out: Option<(*mut u8, usize)>,
+    msg_hdr_user: Option<*mut MsgHdr>,
+) -> SyscallResult {
     if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
         return recv_unix_into_iovecs(
             cap_id,
@@ -5958,17 +6603,35 @@ pub(super) fn recv_socket_into_iovecs(
 
     let is_peek = (flag_bits & MSG_PEEK) != 0;
     if is_tcp {
+        let mut wrote_msghdr = false;
         let copied = net::socket_table()
-            .tcp_recv_with_commit_peek(&socket, &ctx, cap_id, total_cap, timeout, is_peek, |data| {
-                if !data.is_empty() {
-                    copy_slice_to_iovecs(iovs, data)?;
-                }
-                if let Some(user_msg) = msg_hdr_user {
-                    write_msghdr_out_fields(user_msg, None, 0)?;
-                }
-                Ok(())
-            })
+            .tcp_recv_with_commit_peek_ts(
+                &socket,
+                &ctx,
+                cap_id,
+                total_cap,
+                timeout,
+                is_peek,
+                |data, rx_ts| {
+                    if !data.is_empty() {
+                        copy_slice_to_iovecs(iovs, data)?;
+                    }
+                    if let Some(user_msg) = msg_hdr_user {
+                        let (ctrl_written, ctrunc) =
+                            write_inet_recv_cmsgs(&socket, None, Some(rx_ts), msg_control_out)?;
+                        let out_flags = if ctrunc { MSG_CTRUNC as i32 } else { 0 };
+                        write_msghdr_out_fields_full(user_msg, None, ctrl_written, out_flags)?;
+                        wrote_msghdr = true;
+                    }
+                    Ok(())
+                },
+            )
             .map_err(map_recv_err)?;
+        if !wrote_msghdr {
+            if let Some(user_msg) = msg_hdr_user {
+                write_msghdr_out_fields_full(user_msg, None, 0, 0)?;
+            }
+        }
         return Ok(copied);
     }
 
@@ -6011,13 +6674,18 @@ pub(super) fn recv_socket_into_iovecs(
                 let copy = payload.get(..copied).ok_or(SyscallError::EIO)?;
                 copy_slice_to_iovecs(iovs, copy)?;
             }
-            let out_flags = if payload.len() > total_cap {
+            let mut out_flags = if payload.len() > total_cap {
                 MSG_TRUNC as i32
             } else {
                 0
             };
             if let Some(user_msg) = msg_hdr_user {
-                write_msghdr_out_fields(user_msg, out_namelen, out_flags)?;
+                let (ctrl_written, ctrunc) =
+                    write_inet_recv_cmsgs(&socket, Some(pkt), None, msg_control_out)?;
+                if ctrunc {
+                    out_flags |= MSG_CTRUNC as i32;
+                }
+                write_msghdr_out_fields_full(user_msg, out_namelen, ctrl_written, out_flags)?;
             }
             Ok(copied)
         })
@@ -6247,11 +6915,12 @@ fn sys_sendmsg_inner(
     }
 
     let hdr = read_msghdr_from_user(msg)?;
-
-    // ancillary/control messages are not supported yet.
-    if hdr.msg_controllen != 0 {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
+    let send_cmsg = parse_inet_send_cmsgs(
+        &socket,
+        is_udp,
+        hdr.msg_control as *const u8,
+        hdr.msg_controllen,
+    )?;
 
     let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
     let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
@@ -6275,7 +6944,74 @@ fn sys_sendmsg_inner(
                     UDP_MAX_PAYLOAD,
                     SyscallError::EMSGSIZE,
                 )?;
-                return send_udp_payload(&socket, &ctx, cap_id, dst_ip, rport, &data);
+                return send_udp_payload_with_cmsg(
+                    &socket,
+                    &ctx,
+                    cap_id,
+                    dst_ip,
+                    rport,
+                    &data,
+                    Some(&send_cmsg),
+                );
+            }
+            if is_udp && socket.domain == net::SocketDomain::Inet6 {
+                let Some((rip6, rport, rscope)) = socket.remote_v6_with_scope() else {
+                    return Err(SyscallError::EDESTADDRREQ);
+                };
+                let dst_ip6 = net::Ipv6Addr(rip6);
+                let data = gather_iovecs_from_user(
+                    &iov_array,
+                    mm::HeapClass::SocketPayload,
+                    UDP_MAX_PAYLOAD,
+                    SyscallError::EMSGSIZE,
+                )?;
+                if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+                    if socket.ipv6_v6only() {
+                        return Err(SyscallError::ENETUNREACH);
+                    }
+                    let mapped_cmsg = send_cmsg.translate_for_v4_mapped()?;
+                    return send_udp_payload_with_cmsg(
+                        &socket,
+                        &ctx,
+                        cap_id,
+                        v4,
+                        rport,
+                        &data,
+                        Some(&mapped_cmsg),
+                    );
+                }
+                if send_cmsg.has_ip_cmsg || send_cmsg.has_ipv6_mapped_pktinfo {
+                    return Err(SyscallError::EINVAL);
+                }
+                if let Some(src6) = send_cmsg.ipv6_src_override {
+                    if !net::socket_table().is_valid_ipv6_src_for_send(
+                        &socket,
+                        dst_ip6,
+                        Some(rscope),
+                        send_cmsg.ipv6_ifindex_override,
+                        src6,
+                    ) {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                }
+                return net::socket_table()
+                    .send_udp_v6_loopback_opts(
+                        &socket,
+                        &ctx,
+                        cap_id,
+                        dst_ip6,
+                        rport,
+                        net::UdpV6SendOpts {
+                            scope_id: Some(rscope),
+                            src_ip6: send_cmsg.ipv6_src_override,
+                            out_ifindex: send_cmsg.ipv6_ifindex_override,
+                            hop_limit: send_cmsg.ipv6_hoplimit_override,
+                            tclass: send_cmsg.ipv6_tclass_override,
+                            gso_size: send_cmsg.udp_gso_override,
+                        },
+                        &data,
+                    )
+                    .map_err(socket_error_to_syscall);
             }
             if !is_tcp {
                 return Err(SyscallError::EDESTADDRREQ);
@@ -6351,19 +7087,49 @@ fn sys_sendmsg_inner(
                 if socket.ipv6_v6only() {
                     return Err(SyscallError::ENETUNREACH);
                 }
-                return send_udp_payload(&socket, &ctx, cap_id, v4, dst_port, &data);
+                let mapped_cmsg = send_cmsg.translate_for_v4_mapped()?;
+                return send_udp_payload_with_cmsg(
+                    &socket,
+                    &ctx,
+                    cap_id,
+                    v4,
+                    dst_port,
+                    &data,
+                    Some(&mapped_cmsg),
+                );
+            }
+            if send_cmsg.has_ip_cmsg || send_cmsg.has_ipv6_mapped_pktinfo {
+                return Err(SyscallError::EINVAL);
             }
             if dest6.sin6_scope_id != 0 {
                 let _ = resolve_ifindex_primary_ip_in_ns(socket.net_ns_id.0, dest6.sin6_scope_id)?;
             }
+            if let Some(src6) = send_cmsg.ipv6_src_override {
+                if !net::socket_table().is_valid_ipv6_src_for_send(
+                    &socket,
+                    dst_ip6,
+                    Some(dest6.sin6_scope_id),
+                    send_cmsg.ipv6_ifindex_override,
+                    src6,
+                ) {
+                    return Err(SyscallError::EADDRNOTAVAIL);
+                }
+            }
             return net::socket_table()
-                .send_udp_v6_loopback_scoped(
+                .send_udp_v6_loopback_opts(
                     &socket,
                     &ctx,
                     cap_id,
                     dst_ip6,
                     dst_port,
-                    Some(dest6.sin6_scope_id),
+                    net::UdpV6SendOpts {
+                        scope_id: Some(dest6.sin6_scope_id),
+                        src_ip6: send_cmsg.ipv6_src_override,
+                        out_ifindex: send_cmsg.ipv6_ifindex_override,
+                        hop_limit: send_cmsg.ipv6_hoplimit_override,
+                        tclass: send_cmsg.ipv6_tclass_override,
+                        gso_size: send_cmsg.udp_gso_override,
+                    },
                     &data,
                 )
                 .map_err(socket_error_to_syscall);
@@ -6385,7 +7151,15 @@ fn sys_sendmsg_inner(
             UDP_MAX_PAYLOAD,
             SyscallError::EMSGSIZE,
         )?;
-        send_udp_payload(&socket, &ctx, cap_id, dst_ip, dst_port, &data)
+        send_udp_payload_with_cmsg(
+            &socket,
+            &ctx,
+            cap_id,
+            dst_ip,
+            dst_port,
+            &data,
+            Some(&send_cmsg),
+        )
     })();
     let requested_len = iov_array
         .iter()
@@ -6545,11 +7319,6 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
         return Ok(0);
     }
 
-    // ancillary/control messages are not supported yet for non-errqueue INET recvmsg.
-    if hdr.msg_controllen != 0 {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
-
     let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
     let total_cap = iovec_total_len(&iov_array)?;
     if total_cap > MAX_RW_SIZE {
@@ -6561,8 +7330,21 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
     } else {
         Some((hdr.msg_name, hdr.msg_namelen))
     };
+    let control_out = if hdr.msg_controllen == 0 {
+        None
+    } else {
+        Some((hdr.msg_control, hdr.msg_controllen))
+    };
 
-    recv_socket_into_iovecs(fd, &iov_array, total_cap, flag_bits, name_out, Some(msg))
+    recv_socket_into_iovecs_with_control(
+        fd,
+        &iov_array,
+        total_cap,
+        flag_bits,
+        name_out,
+        control_out,
+        Some(msg),
+    )
 }
 
 /// Maximum number of messages processed in a single `sendmmsg`/`recvmmsg` call
@@ -7739,6 +8521,8 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_ZEROCOPY
+                | SO_TIMESTAMP
+                | SO_TIMESTAMPNS
                 | SO_RCVBUF
                 | SO_SNDBUF
                 | SO_RCVTIMEO
@@ -7863,6 +8647,14 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
                 })
             }
         }
+        (SOL_SOCKET, SO_TIMESTAMP) => read_i32_opt().map(|val| {
+            socket.set_so_timestamp(val != 0);
+            0
+        }),
+        (SOL_SOCKET, SO_TIMESTAMPNS) => read_i32_opt().map(|val| {
+            socket.set_so_timestampns(val != 0);
+            0
+        }),
         (SOL_SOCKET, SO_RCVBUF) => read_i32_opt().map(|val| {
             socket.set_rcvbuf(if val < 0 { 0u32 } else { val as u32 });
             0
@@ -8103,6 +8895,16 @@ pub(super) fn sys_setsockopt(
             }
             let val = read_i32_opt()?;
             socket.set_zerocopy(val != 0);
+            Ok(0)
+        }
+        (SOL_SOCKET, SO_TIMESTAMP) => {
+            let val = read_i32_opt()?;
+            socket.set_so_timestamp(val != 0);
+            Ok(0)
+        }
+        (SOL_SOCKET, SO_TIMESTAMPNS) => {
+            let val = read_i32_opt()?;
+            socket.set_so_timestampns(val != 0);
             Ok(0)
         }
         (SOL_SOCKET, SO_RCVBUF) => {
@@ -8364,6 +9166,16 @@ pub(super) fn sys_setsockopt(
             socket.set_ip_pktinfo(val != 0);
             Ok(0)
         }
+        (IPPROTO_IP, IP_RECVTTL) => {
+            let val = read_i32_opt()?;
+            socket.set_ip_recvttl(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_RECVTOS) => {
+            let val = read_i32_opt()?;
+            socket.set_ip_recvtos(val != 0);
+            Ok(0)
+        }
         (IPPROTO_IP, IP_RECVERR) => {
             let val = read_i32_opt()?;
             socket.set_ip_recverr(val != 0);
@@ -8594,7 +9406,24 @@ pub(super) fn sys_setsockopt(
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            let _val = read_i32_opt()?;
+            let val = read_i32_opt()?;
+            socket.set_ipv6_recvpktinfo(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_ipv6_recvhoplimit(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IPV6, IPV6_RECVTCLASS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            let val = read_i32_opt()?;
+            socket.set_ipv6_recvtclass(val != 0);
             Ok(0)
         }
         (IPPROTO_IPV6, IPV6_RECVERR) => {
@@ -8689,10 +9518,9 @@ pub(super) fn sys_setsockopt(
             }
             Ok(0)
         }
-        (17, 103) => {
-            // SOL_UDP (17) / UDP_SEGMENT (103): Linux UDPv4 GSO segment size (0..=65535).
-            if socket.domain != net::SocketDomain::Inet4 || socket.proto != net::SocketProtocol::Udp
-            {
+        (SOL_UDP, UDP_SEGMENT) => {
+            // SOL_UDP (17) / UDP_SEGMENT (103): Linux UDP GSO segment size (0..=65535).
+            if socket.proto != net::SocketProtocol::Udp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
             let val = read_i32_opt()?;
@@ -8735,6 +9563,8 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_ZEROCOPY
+                | SO_TIMESTAMP
+                | SO_TIMESTAMPNS
                 | SO_RCVBUF
                 | SO_SNDBUF
                 | SO_TYPE
@@ -8828,6 +9658,8 @@ pub(super) fn sys_getsockopt_fast_on_cpu(
         (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
         (SOL_SOCKET, SO_KEEPALIVE) => write_i32(i32::from(socket.keepalive())),
         (SOL_SOCKET, SO_ZEROCOPY) => write_i32(i32::from(socket.zerocopy())),
+        (SOL_SOCKET, SO_TIMESTAMP) => write_i32(i32::from(socket.so_timestamp())),
+        (SOL_SOCKET, SO_TIMESTAMPNS) => write_i32(i32::from(socket.so_timestampns())),
         (SOL_SOCKET, SO_RCVBUF) => write_i32(socket.rcvbuf() as i32),
         (SOL_SOCKET, SO_SNDBUF) => write_i32(socket.sndbuf() as i32),
         (SOL_SOCKET, SO_TYPE) => write_i32(match socket.ty {
@@ -8940,6 +9772,8 @@ pub(super) fn sys_getsockopt(
         (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
         (SOL_SOCKET, SO_KEEPALIVE) => write_i32(i32::from(socket.keepalive())),
         (SOL_SOCKET, SO_ZEROCOPY) => write_i32(i32::from(socket.zerocopy())),
+        (SOL_SOCKET, SO_TIMESTAMP) => write_i32(i32::from(socket.so_timestamp())),
+        (SOL_SOCKET, SO_TIMESTAMPNS) => write_i32(i32::from(socket.so_timestampns())),
         (SOL_SOCKET, SO_RCVBUF) => write_i32(socket.rcvbuf() as i32),
         (SOL_SOCKET, SO_SNDBUF) => write_i32(socket.sndbuf() as i32),
         (SOL_SOCKET, SO_TYPE) => {
@@ -9104,6 +9938,8 @@ pub(super) fn sys_getsockopt(
         (IPPROTO_IP, IP_TOS) => write_i32(socket.ip_tos() as i32),
         (IPPROTO_IP, IP_TTL) => write_i32(socket.ip_ttl() as i32),
         (IPPROTO_IP, IP_PKTINFO) => write_i32(i32::from(socket.ip_pktinfo())),
+        (IPPROTO_IP, IP_RECVTTL) => write_i32(i32::from(socket.ip_recvttl())),
+        (IPPROTO_IP, IP_RECVTOS) => write_i32(i32::from(socket.ip_recvtos())),
         (IPPROTO_IP, IP_RECVERR) => write_i32(i32::from(socket.ip_recverr())),
         (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
         (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32(socket.multicast_ttl() as i32),
@@ -9246,7 +10082,19 @@ pub(super) fn sys_getsockopt(
             if socket.domain != net::SocketDomain::Inet6 {
                 return Err(SyscallError::ENOPROTOOPT);
             }
-            write_i32(0)
+            write_i32(i32::from(socket.ipv6_recvpktinfo()))
+        }
+        (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.ipv6_recvhoplimit()))
+        }
+        (IPPROTO_IPV6, IPV6_RECVTCLASS) => {
+            if socket.domain != net::SocketDomain::Inet6 {
+                return Err(SyscallError::ENOPROTOOPT);
+            }
+            write_i32(i32::from(socket.ipv6_recvtclass()))
         }
         (IPPROTO_IPV6, IPV6_RECVERR) => {
             if socket.domain != net::SocketDomain::Inet6 {
@@ -9272,10 +10120,9 @@ pub(super) fn sys_getsockopt(
             }
             write_i32(i32::from(socket.ipv6_multicast_loop()))
         }
-        (17, 103) => {
+        (SOL_UDP, UDP_SEGMENT) => {
             // SOL_UDP (17) / UDP_SEGMENT (103)
-            if socket.domain != net::SocketDomain::Inet4 || socket.proto != net::SocketProtocol::Udp
-            {
+            if socket.proto != net::SocketProtocol::Udp {
                 return Err(SyscallError::ENOPROTOOPT);
             }
             write_i32(i32::from(socket.udp_gso_size()))
@@ -10335,5 +11182,408 @@ mod tests {
         assert_eq!(v6[22], 0);
         assert_eq!(u32::from_ne_bytes(v6[24..28].try_into().unwrap()), 12);
         assert_eq!(u32::from_ne_bytes(v6[28..32].try_into().unwrap()), 12);
+    }
+
+    fn append_test_cmsg(buf: &mut alloc::vec::Vec<u8>, level: i32, ty: i32, payload: &[u8]) {
+        let cmsg_len = INET_CMSG_HDR_LEN + payload.len();
+        let space = inet_cmsg_align(cmsg_len).unwrap();
+        let start = buf.len();
+        buf.resize(start + space, 0);
+        buf[start..start + 8].copy_from_slice(&cmsg_len.to_ne_bytes());
+        buf[start + 8..start + 12].copy_from_slice(&level.to_ne_bytes());
+        buf[start + 12..start + 16].copy_from_slice(&ty.to_ne_bytes());
+        buf[start + 16..start + 16 + payload.len()].copy_from_slice(payload);
+    }
+
+    #[test]
+    fn inet_send_cmsg_parses_v4_v6_and_udp_segment_overrides() {
+        let mut v4_buf = alloc::vec::Vec::new();
+        let mut pktinfo = [0u8; 12];
+        pktinfo[0..4].copy_from_slice(&(net::IFINDEX_LO as i32).to_ne_bytes());
+        pktinfo[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        append_test_cmsg(&mut v4_buf, IPPROTO_IP, IP_PKTINFO, &pktinfo);
+        append_test_cmsg(&mut v4_buf, IPPROTO_IP, IP_TTL, &33i32.to_ne_bytes());
+        append_test_cmsg(&mut v4_buf, IPPROTO_IP, IP_TOS, &[0x2cu8]);
+        append_test_cmsg(&mut v4_buf, SOL_UDP, UDP_SEGMENT, &1200u16.to_ne_bytes());
+
+        let parsed = parse_inet_send_cmsgs_slice(
+            net::SocketDomain::Inet4,
+            cap::NamespaceId(0),
+            true,
+            &v4_buf,
+        )
+        .expect("valid v4 cmsg chain");
+        assert_eq!(parsed.ip_src_override, Some(net::Ipv4Addr::LOCALHOST));
+        assert_eq!(parsed.ip_ifindex_override, Some(net::IFINDEX_LO));
+        assert_eq!(parsed.ip_ttl_override, Some(33));
+        assert_eq!(parsed.ip_tos_override, Some(0x2c));
+        assert_eq!(parsed.udp_gso_override, Some(1200));
+        assert!(parsed.has_ip_cmsg);
+        assert!(parsed.has_udp_cmsg);
+        assert!(!parsed.has_ipv6_native_cmsg);
+
+        // Also accept 4-byte IP_TOS integer form.
+        let mut tos4_buf = alloc::vec::Vec::new();
+        append_test_cmsg(&mut tos4_buf, IPPROTO_IP, IP_TOS, &0xb8i32.to_ne_bytes());
+        let parsed_tos4 = parse_inet_send_cmsgs_slice(
+            net::SocketDomain::Inet4,
+            cap::NamespaceId(0),
+            true,
+            &tos4_buf,
+        )
+        .expect("4-byte IP_TOS");
+        assert_eq!(parsed_tos4.ip_tos_override, Some(0xb8));
+
+        // IPv6 cmsg chain: IPV6_PKTINFO + IPV6_HOPLIMIT + IPV6_TCLASS.
+        let mut v6_buf = alloc::vec::Vec::new();
+        let mut pktinfo6 = [0u8; 20];
+        pktinfo6[0..16].copy_from_slice(&net::Ipv6Addr::LOOPBACK.0);
+        pktinfo6[16..20].copy_from_slice(&net::IFINDEX_LO.to_ne_bytes());
+        append_test_cmsg(&mut v6_buf, IPPROTO_IPV6, IPV6_PKTINFO, &pktinfo6);
+        append_test_cmsg(
+            &mut v6_buf,
+            IPPROTO_IPV6,
+            IPV6_HOPLIMIT,
+            &17i32.to_ne_bytes(),
+        );
+        append_test_cmsg(
+            &mut v6_buf,
+            IPPROTO_IPV6,
+            IPV6_TCLASS,
+            &0x48i32.to_ne_bytes(),
+        );
+        let parsed6 = parse_inet_send_cmsgs_slice(
+            net::SocketDomain::Inet6,
+            cap::NamespaceId(0),
+            true,
+            &v6_buf,
+        )
+        .expect("valid v6 cmsg chain");
+        assert_eq!(parsed6.ipv6_src_override, Some(net::Ipv6Addr::LOOPBACK));
+        assert_eq!(parsed6.ipv6_ifindex_override, Some(net::IFINDEX_LO));
+        assert_eq!(parsed6.ipv6_hoplimit_override, Some(17));
+        assert_eq!(parsed6.ipv6_tclass_override, Some(0x48));
+        assert!(parsed6.has_ipv6_native_cmsg);
+
+        // Dual-stack IPv4-mapped IPV6_PKTINFO translates cleanly for v4-mapped replies.
+        let mut mapped_buf = alloc::vec::Vec::new();
+        let mut mapped_pktinfo = [0u8; 20];
+        mapped_pktinfo[0..16]
+            .copy_from_slice(&net::Ipv6Addr::from_ipv4_mapped(net::Ipv4Addr::LOCALHOST).0);
+        mapped_pktinfo[16..20].copy_from_slice(&net::IFINDEX_LO.to_ne_bytes());
+        append_test_cmsg(&mut mapped_buf, IPPROTO_IPV6, IPV6_PKTINFO, &mapped_pktinfo);
+        let parsed_mapped = parse_inet_send_cmsgs_slice(
+            net::SocketDomain::Inet6,
+            cap::NamespaceId(0),
+            true,
+            &mapped_buf,
+        )
+        .expect("mapped IPV6_PKTINFO");
+        assert!(parsed_mapped.has_ipv6_mapped_pktinfo);
+        assert!(!parsed_mapped.has_ipv6_native_cmsg);
+        let translated = parsed_mapped
+            .translate_for_v4_mapped()
+            .expect("translate mapped IPV6_PKTINFO");
+        assert_eq!(translated.ip_src_override, Some(net::Ipv4Addr::LOCALHOST));
+        assert_eq!(translated.ip_ifindex_override, Some(net::IFINDEX_LO));
+    }
+
+    #[test]
+    fn inet_send_cmsg_rejects_malformed_and_invalid_entries() {
+        // Trailing bytes shorter than cmsghdr -> EINVAL.
+        assert_eq!(
+            parse_inet_send_cmsgs_slice(
+                net::SocketDomain::Inet4,
+                cap::NamespaceId(0),
+                true,
+                &[0u8; 8],
+            )
+            .unwrap_err(),
+            SyscallError::EINVAL
+        );
+        // Out-of-range IP_TTL (0 and 256) -> EINVAL.
+        let mut bad_ttl = alloc::vec::Vec::new();
+        append_test_cmsg(&mut bad_ttl, IPPROTO_IP, IP_TTL, &0i32.to_ne_bytes());
+        assert_eq!(
+            parse_inet_send_cmsgs_slice(
+                net::SocketDomain::Inet4,
+                cap::NamespaceId(0),
+                true,
+                &bad_ttl,
+            )
+            .unwrap_err(),
+            SyscallError::EINVAL
+        );
+        // Datagram-only IP_TTL rejected on TCP sockets -> EINVAL.
+        let mut good_ttl = alloc::vec::Vec::new();
+        append_test_cmsg(&mut good_ttl, IPPROTO_IP, IP_TTL, &64i32.to_ne_bytes());
+        assert_eq!(
+            parse_inet_send_cmsgs_slice(
+                net::SocketDomain::Inet4,
+                cap::NamespaceId(0),
+                false,
+                &good_ttl,
+            )
+            .unwrap_err(),
+            SyscallError::EINVAL
+        );
+        // IPv6 cmsg rejected on AF_INET socket -> EINVAL.
+        let mut v6_hop = alloc::vec::Vec::new();
+        append_test_cmsg(
+            &mut v6_hop,
+            IPPROTO_IPV6,
+            IPV6_HOPLIMIT,
+            &64i32.to_ne_bytes(),
+        );
+        assert_eq!(
+            parse_inet_send_cmsgs_slice(
+                net::SocketDomain::Inet4,
+                cap::NamespaceId(0),
+                true,
+                &v6_hop,
+            )
+            .unwrap_err(),
+            SyscallError::EINVAL
+        );
+        // Non-local IP_PKTINFO ipi_spec_dst -> EADDRNOTAVAIL.
+        let mut bad_src = alloc::vec::Vec::new();
+        let mut pktinfo = [0u8; 12];
+        pktinfo[4..8].copy_from_slice(&[203, 0, 113, 9]);
+        append_test_cmsg(&mut bad_src, IPPROTO_IP, IP_PKTINFO, &pktinfo);
+        assert_eq!(
+            parse_inet_send_cmsgs_slice(
+                net::SocketDomain::Inet4,
+                cap::NamespaceId(0),
+                true,
+                &bad_src,
+            )
+            .unwrap_err(),
+            SyscallError::EADDRNOTAVAIL
+        );
+    }
+
+    #[test]
+    fn inet_recv_cmsg_encodes_all_ancillary_headers_and_handles_ctrunc() {
+        let mut out = [0u8; 256];
+        let out_cap = out.len();
+        let mut written = 0usize;
+        let mut ctrunc = false;
+
+        let mut pktinfo = [0u8; 12];
+        pktinfo[0..4].copy_from_slice(&(net::IFINDEX_LO as i32).to_ne_bytes());
+        pktinfo[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        pktinfo[8..12].copy_from_slice(&[127, 0, 0, 1]);
+        put_inet_cmsg(
+            &mut out,
+            out_cap,
+            &mut written,
+            &mut ctrunc,
+            IPPROTO_IP,
+            IP_PKTINFO,
+            &pktinfo,
+        );
+        put_inet_cmsg(
+            &mut out,
+            out_cap,
+            &mut written,
+            &mut ctrunc,
+            IPPROTO_IP,
+            IP_TTL,
+            &55i32.to_ne_bytes(),
+        );
+        put_inet_cmsg(
+            &mut out,
+            out_cap,
+            &mut written,
+            &mut ctrunc,
+            IPPROTO_IP,
+            IP_TOS,
+            &[0x28u8],
+        );
+
+        assert!(!ctrunc);
+        // 32 (IP_PKTINFO) + 24 (IP_TTL) + 24 (IP_TOS) = 80 bytes.
+        assert_eq!(written, 80);
+        assert_eq!(usize::from_ne_bytes(out[0..8].try_into().unwrap()), 28);
+        assert_eq!(
+            i32::from_ne_bytes(out[8..12].try_into().unwrap()),
+            IPPROTO_IP
+        );
+        assert_eq!(
+            i32::from_ne_bytes(out[12..16].try_into().unwrap()),
+            IP_PKTINFO
+        );
+        assert_eq!(usize::from_ne_bytes(out[32..40].try_into().unwrap()), 20);
+        assert_eq!(i32::from_ne_bytes(out[48..52].try_into().unwrap()), 55);
+        assert_eq!(usize::from_ne_bytes(out[56..64].try_into().unwrap()), 17);
+        assert_eq!(out[72], 0x28);
+
+        // Exact CMSG_LEN(12) == 28 fits without MSG_CTRUNC; 27 triggers MSG_CTRUNC.
+        let mut exact_out = [0u8; 256];
+        let mut exact_written = 0usize;
+        let mut exact_ctrunc = false;
+        put_inet_cmsg(
+            &mut exact_out,
+            28,
+            &mut exact_written,
+            &mut exact_ctrunc,
+            IPPROTO_IP,
+            IP_PKTINFO,
+            &pktinfo,
+        );
+        assert!(!exact_ctrunc);
+        assert_eq!(exact_written, 28);
+
+        // Partial truncation (16 <= rem < 28): Linux put_cmsg clips cmsg_len and payload
+        // to `rem`, sets MSG_CTRUNC, and consumes remaining space so later cmsgs cannot fit.
+        let mut short_out = [0u8; 256];
+        let mut short_written = 0usize;
+        let mut short_ctrunc = false;
+        put_inet_cmsg(
+            &mut short_out,
+            27,
+            &mut short_written,
+            &mut short_ctrunc,
+            IPPROTO_IP,
+            IP_PKTINFO,
+            &pktinfo,
+        );
+        assert!(short_ctrunc);
+        assert_eq!(short_written, 27);
+        assert_eq!(
+            usize::from_ne_bytes(short_out[0..8].try_into().unwrap()),
+            27
+        );
+        assert_eq!(
+            i32::from_ne_bytes(short_out[8..12].try_into().unwrap()),
+            IPPROTO_IP
+        );
+        assert_eq!(
+            i32::from_ne_bytes(short_out[12..16].try_into().unwrap()),
+            IP_PKTINFO
+        );
+        assert_eq!(&short_out[16..27], &pktinfo[..11]);
+        // Subsequent IP_TTL must NOT overwrite or append into the exhausted buffer.
+        put_inet_cmsg(
+            &mut short_out,
+            27,
+            &mut short_written,
+            &mut short_ctrunc,
+            IPPROTO_IP,
+            IP_TTL,
+            &55i32.to_ne_bytes(),
+        );
+        assert_eq!(short_written, 27);
+
+        // Smaller than cmsghdr (< 16 bytes): MSG_CTRUNC and 0 bytes written.
+        let mut tiny_out = [0u8; 256];
+        let mut tiny_written = 0usize;
+        let mut tiny_ctrunc = false;
+        put_inet_cmsg(
+            &mut tiny_out,
+            15,
+            &mut tiny_written,
+            &mut tiny_ctrunc,
+            IPPROTO_IP,
+            IP_PKTINFO,
+            &pktinfo,
+        );
+        assert!(tiny_ctrunc);
+        assert_eq!(tiny_written, 0);
+    }
+
+    #[test]
+    fn so_timestamp_and_timestampns_toggle_mutually_exclusive() {
+        mm::publish_heap_budgets();
+        let table = net::SocketTable::new();
+        let label = net::SocketLabel {
+            creator: lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0),
+            secmark: 0,
+        };
+        let sock = table
+            .create_udp_socket(label, cap::NamespaceId(0))
+            .expect("create udp socket");
+        assert!(!sock.so_timestamp());
+        assert!(!sock.so_timestampns());
+
+        sock.set_so_timestamp(true);
+        assert!(sock.so_timestamp());
+        assert!(!sock.so_timestampns());
+
+        sock.set_so_timestampns(true);
+        assert!(!sock.so_timestamp());
+        assert!(sock.so_timestampns());
+        // Disabling SO_TIMESTAMP clears SO_TIMESTAMPNS as well (Linux net/core/sock.c).
+        sock.set_so_timestamp(false);
+        assert!(!sock.so_timestamp());
+        assert!(!sock.so_timestampns());
+        assert_eq!(sock.timestamp_mode(), 0);
+
+        sock.set_so_timestamp(true);
+        assert!(sock.so_timestamp());
+        assert!(!sock.so_timestampns());
+        // Disabling SO_TIMESTAMPNS clears SO_TIMESTAMP as well.
+        sock.set_so_timestampns(false);
+        assert!(!sock.so_timestamp());
+        assert!(!sock.so_timestampns());
+        assert_eq!(sock.timestamp_mode(), 0);
+
+        table.close(sock.id);
+    }
+
+    #[test]
+    fn dual_stack_ipv4_packet_gates_v6_hoplimit_and_tclass_cmsgs() {
+        mm::publish_heap_budgets();
+        let table = net::SocketTable::new();
+        let label = net::SocketLabel {
+            creator: lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0),
+            secmark: 0,
+        };
+        let sock = table
+            .create_udp_socket_in_domain(net::SocketDomain::Inet6, label, cap::NamespaceId(705))
+            .expect("create dual-stack v6 udp");
+        sock.set_ipv6_recvhoplimit(true);
+        sock.set_ipv6_recvtclass(true);
+        sock.set_ipv6_recvpktinfo(false);
+
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let port = table
+            .bind_udp(
+                &sock,
+                &ctx,
+                cap::CapId::INVALID,
+                net::Ipv4Addr::LOCALHOST,
+                Some(29_707),
+                true,
+                net::BindCharge::None,
+            )
+            .expect("bind dual-stack");
+        assert!(table.deliver_udp_for_dst_with_meta(
+            cap::NamespaceId(705),
+            net::Ipv4Addr::LOCALHOST,
+            port,
+            net::Ipv4Addr::LOCALHOST,
+            29_708,
+            b"v4-on-v6",
+            1,
+            net::UdpRxMeta::new(net::Ipv4Addr::LOCALHOST, net::IFINDEX_LO, 44, 0x10),
+        ));
+        let mut saw_ctrl = None;
+        let _ = table.recv_from_udp_with_commit_peek(
+            &sock,
+            &ctx,
+            cap::CapId::INVALID,
+            Some(0),
+            false,
+            |pkt| {
+                // Even with no control buffer, IPv4 datagram must not emit IPV6_HOPLIMIT/IPV6_TCLASS
+                // or spuriously flag MSG_CTRUNC.
+                saw_ctrl = Some(write_inet_recv_cmsgs(&sock, Some(pkt), None, None)?);
+                Ok::<usize, SyscallError>(pkt.payload().len())
+            },
+        );
+        assert_eq!(saw_ctrl, Some((0, false)));
+
+        table.close(sock.id);
     }
 }

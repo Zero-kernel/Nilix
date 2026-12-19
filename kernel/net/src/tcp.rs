@@ -1356,6 +1356,23 @@ pub struct TcpControlBlock {
     pub ns_charged_recv_bytes: usize,
     /// Receive buffer (in-order data, O(1) read cursor)
     pub(crate) recv_buffer: AdmittedByteQueue,
+    /// Wall-clock arrival timestamp (ns since Unix epoch) of the most recently
+    /// enqueued TCP payload segment (fallback for `SO_TIMESTAMP` / `SO_TIMESTAMPNS`).
+    pub(crate) last_rx_realtime_ns: u64,
+    /// Total in-order bytes drained from `recv_buffer` (monotonic stream cursor for `rx_ts_marks`).
+    rx_ts_consumed_bytes: u64,
+    /// Inline allocation-free slot for the first buffered timestamp range (used by
+    /// TFO SYN-ACK commit and pre-enable buffered bytes so commit never allocates or
+    /// drops already-acknowledged data).
+    rx_ts_inline: Option<(u64, u64)>,
+    /// Budgeted queue of `(end_stream_offset, arrival_realtime_ns)` marks so short
+    /// reads and `MSG_PEEK` always report the timestamp of the last packet actually returned.
+    rx_ts_marks: AdmittedVec<(u64, u64)>,
+    rx_ts_head: usize,
+    /// True once `SO_TIMESTAMP` or `SO_TIMESTAMPNS` has been enabled (or inherited)
+    /// on this socket. Sockets that never enable receive timestamps skip per-segment
+    /// mark and OOO span allocation so tiny writes cannot hit `SocketPayload` OOM.
+    rx_ts_tracking: bool,
     /// Out-of-order receive queue (sorted by sequence number)
     pub(crate) ooo_queue: AdmittedVec<OooSegment>,
 
@@ -1507,6 +1524,9 @@ pub struct OooSegment {
     pub seq: u32,
     /// Contiguous received data
     pub(crate) data: AdmittedVec<u8>,
+    /// Arrival timestamp boundaries `(end_offset_in_data, realtime_ns)` preserved
+    /// across OOO trimming and merging so reassembly reports original arrival times.
+    pub(crate) ts_spans: AdmittedVec<(usize, u64)>,
     /// True if this segment carries a FIN at the end of the data.
     /// FIN occupies one sequence number after the data payload.
     pub fin: bool,
@@ -1590,6 +1610,12 @@ impl TcpControlBlock {
             ns_charged_send_bytes: 0,
             ns_charged_recv_bytes: 0,
             recv_buffer: AdmittedByteQueue::new(HeapClass::SocketPayload),
+            last_rx_realtime_ns: 0,
+            rx_ts_consumed_bytes: 0,
+            rx_ts_inline: None,
+            rx_ts_marks: AdmittedVec::new(HeapClass::SocketPayload),
+            rx_ts_head: 0,
+            rx_ts_tracking: false,
             ooo_queue: AdmittedVec::new(HeapClass::SocketPayload),
             fin_sent: false,
             fin_sent_time: 0,
@@ -1673,6 +1699,195 @@ impl TcpControlBlock {
     #[inline]
     pub fn bytes_in_flight(&self) -> u32 {
         self.snd_nxt.wrapping_sub(self.snd_una)
+    }
+
+    /// Enable per-segment arrival timestamp boundary tracking on this TCB.
+    ///
+    /// If unread bytes are already buffered from before timestamping was enabled,
+    /// records their boundary in the allocation-free inline slot using `last_rx_realtime_ns`.
+    pub(crate) fn enable_rx_ts_tracking(&mut self) {
+        if self.rx_ts_tracking {
+            return;
+        }
+        self.rx_ts_tracking = true;
+        if !self.recv_buffer.is_empty()
+            && self.rx_ts_inline.is_none()
+            && self.rx_ts_head >= self.rx_ts_marks.len()
+            && self.last_rx_realtime_ns != 0
+        {
+            let end_off = self
+                .rx_ts_consumed_bytes
+                .saturating_add(self.recv_buffer.len() as u64);
+            self.rx_ts_inline = Some((end_off, self.last_rx_realtime_ns));
+        }
+    }
+
+    /// Pre-reserve `additional` timestamp-mark slots when receive timestamp tracking
+    /// is active (no-op when tracking is disabled).
+    #[inline]
+    pub(crate) fn ensure_rx_ts_mark_capacity(&mut self, additional: usize) -> Result<(), ()> {
+        if self.rx_ts_tracking && additional > 0 {
+            self.rx_ts_marks
+                .ensure_capacity_for(additional)
+                .map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
+    /// Commit an already-acknowledged, pre-reserved payload (e.g. TFO SYN-ACK response)
+    /// into `recv_buffer` without performing any timestamp-vector allocation.
+    ///
+    /// Stores the first range's arrival timestamp in the inline slot so delivery is
+    /// infallible at handshake commit even if `SO_TIMESTAMP*` was enabled after staging.
+    pub(crate) fn commit_staged_rx_bytes_at(&mut self, bytes: &[u8], now_ns: u64) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        if self.recv_buffer.try_extend_from_slice(bytes).is_err() {
+            return false;
+        }
+        self.last_rx_realtime_ns = now_ns;
+        let end_off = self
+            .rx_ts_consumed_bytes
+            .saturating_add(self.recv_buffer.len() as u64);
+        if self.rx_ts_inline.is_none() && self.rx_ts_head >= self.rx_ts_marks.len() {
+            self.rx_ts_inline = Some((end_off, now_ns));
+        } else if self.rx_ts_tracking && self.rx_ts_marks.ensure_capacity_for(1).is_ok() {
+            self.push_rx_timestamp_mark_reserved(end_off, now_ns);
+        }
+        true
+    }
+
+    /// Atomically reserve timestamp-mark capacity (when tracking is active) and
+    /// append `bytes` to `recv_buffer`, recording the current wall-clock arrival time.
+    ///
+    /// If either `rx_ts_marks` or `recv_buffer` admission fails, neither queue is
+    /// mutated, leaving all existing unread data and timestamps intact.
+    #[inline]
+    pub(crate) fn try_enqueue_rx_bytes(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        let now_ns = crate::socket::socket_wait_hooks_realtime_ns();
+        self.try_enqueue_rx_bytes_at(bytes, now_ns)
+    }
+
+    /// Atomically reserve timestamp-mark capacity (when tracking is active) and
+    /// append `bytes` to `recv_buffer` with an explicit arrival timestamp (ns since epoch).
+    pub(crate) fn try_enqueue_rx_bytes_at(&mut self, bytes: &[u8], now_ns: u64) -> Result<(), ()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.rx_ts_tracking {
+            self.rx_ts_marks.ensure_capacity_for(1).map_err(|_| ())?;
+        }
+        self.recv_buffer
+            .try_extend_from_slice(bytes)
+            .map_err(|_| ())?;
+        if self.rx_ts_tracking {
+            let end_off = self
+                .rx_ts_consumed_bytes
+                .saturating_add(self.recv_buffer.len() as u64);
+            self.push_rx_timestamp_mark_reserved(end_off, now_ns);
+        } else {
+            self.last_rx_realtime_ns = now_ns;
+        }
+        Ok(())
+    }
+
+    /// Push a timestamp mark assuming capacity for at least one new entry was already
+    /// reserved via `rx_ts_marks.ensure_capacity_for(...)`.
+    fn push_rx_timestamp_mark_reserved(&mut self, end_off: u64, now_ns: u64) {
+        self.last_rx_realtime_ns = now_ns;
+        let active_len = self.rx_ts_marks.len().saturating_sub(self.rx_ts_head);
+        if active_len > 0 {
+            let back_idx = self.rx_ts_marks.len() - 1;
+            let (back_end, back_ts) = self.rx_ts_marks[back_idx];
+            if back_end == end_off || back_ts == now_ns {
+                self.rx_ts_marks[back_idx] = (end_off, now_ns);
+                return;
+            }
+        }
+        let pushed = self.rx_ts_marks.try_push((end_off, now_ns));
+        debug_assert!(pushed.is_ok(), "rx_ts_marks capacity must be pre-reserved");
+    }
+
+    /// Detach an empty `rx_ts_marks` backing allocation so `finish_close` can release
+    /// its retained `SocketPayload` charge outside the TCP lock through FIN/TIME_WAIT.
+    pub(crate) fn take_empty_rx_ts_marks(&mut self) -> Option<AdmittedVec<(u64, u64)>> {
+        if !self.recv_buffer.is_empty() || self.rx_ts_head < self.rx_ts_marks.len() {
+            return None;
+        }
+        self.rx_ts_marks.clear();
+        self.rx_ts_head = 0;
+        self.rx_ts_marks.take_empty_backing()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rx_ts_marks_fail_next_growth_for_test(&mut self) {
+        self.rx_ts_marks.fail_next_growth_for_test();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rx_ts_marks_backing_capacity(&self) -> usize {
+        self.rx_ts_marks.backing_capacity()
+    }
+
+    /// Select the arrival timestamp covering the final byte returned by a `copied`-byte read.
+    pub(crate) fn rx_timestamp_for_len(&self, copied: usize) -> u64 {
+        if copied == 0 {
+            return 0;
+        }
+        let target_end = self.rx_ts_consumed_bytes.saturating_add(copied as u64);
+        if let Some((end_off, ts)) = self.rx_ts_inline {
+            if end_off >= target_end {
+                return ts;
+            }
+        }
+        let live = &self.rx_ts_marks.as_slice()[self.rx_ts_head..];
+        let idx = live.partition_point(|&(end_off, _)| end_off < target_end);
+        if let Some(&(_, ts)) = live.get(idx) {
+            return ts;
+        }
+        self.last_rx_realtime_ns
+    }
+
+    /// Advance byte-boundary arrival marks after draining `drained` bytes from `recv_buffer`.
+    pub(crate) fn advance_rx_timestamps(&mut self, drained: usize) {
+        if drained == 0 {
+            return;
+        }
+        self.rx_ts_consumed_bytes = self.rx_ts_consumed_bytes.saturating_add(drained as u64);
+        if self
+            .rx_ts_inline
+            .is_some_and(|(end_off, _)| end_off <= self.rx_ts_consumed_bytes)
+        {
+            self.rx_ts_inline = None;
+        }
+        let total = self.rx_ts_marks.len();
+        while self.rx_ts_head < total
+            && self.rx_ts_marks[self.rx_ts_head].0 <= self.rx_ts_consumed_bytes
+        {
+            self.rx_ts_head += 1;
+        }
+        if self.rx_ts_head >= total {
+            self.rx_ts_marks.clear();
+            self.rx_ts_head = 0;
+        } else if self.rx_ts_head >= 64 && self.rx_ts_head * 2 >= total {
+            let rem = total - self.rx_ts_head;
+            self.rx_ts_marks
+                .as_mut_slice()
+                .copy_within(self.rx_ts_head..total, 0);
+            while self.rx_ts_marks.len() > rem {
+                let _ = self.rx_ts_marks.pop();
+            }
+            self.rx_ts_head = 0;
+        }
+    }
+
+    /// Drop buffered arrival timestamp marks when `recv_buffer` is cleared.
+    #[inline]
+    pub(crate) fn clear_rx_timestamps(&mut self) {
+        self.rx_ts_inline = None;
+        self.rx_ts_marks.clear();
+        self.rx_ts_head = 0;
     }
 
     /// Get the amount of data available to read
@@ -1921,6 +2136,12 @@ impl TcpControlBlock {
     /// Returns the byte length of the final merged segment that was inserted.
     /// This may exceed the input `data.len()` if existing segments were merged.
     pub fn ooo_insert(&mut self, seq: u32, data: &[u8], fin: bool) -> u32 {
+        let now_ns = crate::socket::socket_wait_hooks_realtime_ns();
+        self.ooo_insert_at(seq, data, fin, now_ns)
+    }
+
+    /// Insert an out-of-order segment with an explicit arrival timestamp (ns since epoch).
+    pub(crate) fn ooo_insert_at(&mut self, seq: u32, data: &[u8], fin: bool, now_ns: u64) -> u32 {
         if data.is_empty() && !fin {
             return 0;
         }
@@ -2024,11 +2245,20 @@ impl TcpControlBlock {
 
         // Allocate and populate the complete replacement payload before the
         // first removal. Existing bytes are copied first and the newly received
-        // bytes overwrite overlaps, preserving the prior merge semantics.
+        // bytes overwrite overlaps, preserving the prior merge semantics and
+        // per-range arrival timestamps.
         let new_seg = if overlaps == 0 {
+            let mut ts_spans = AdmittedVec::new(HeapClass::SocketPayload);
+            if self.rx_ts_tracking
+                && !seg_data.is_empty()
+                && ts_spans.try_push((seg_data.len(), now_ns)).is_err()
+            {
+                return 0;
+            }
             OooSegment {
                 seq,
                 data: seg_data,
+                ts_spans,
                 fin,
             }
         } else {
@@ -2038,6 +2268,29 @@ impl TcpControlBlock {
                     Ok(data) => data,
                     Err(_) => return 0,
                 };
+            let new_offset = seq.wrapping_sub(merged_start) as usize;
+            let new_len = seg_data.len().min(merged_len.saturating_sub(new_offset));
+            let new_end = new_offset.saturating_add(new_len);
+
+            let mut merged_spans = AdmittedVec::new(HeapClass::SocketPayload);
+            let push_span =
+                |spans: &mut AdmittedVec<(usize, u64)>, end: usize, ts: u64| -> Result<(), ()> {
+                    if end == 0 {
+                        return Ok(());
+                    }
+                    if let Some(last) = spans.as_mut_slice().last_mut() {
+                        if last.0 >= end {
+                            return Ok(());
+                        }
+                        if last.1 == ts {
+                            last.0 = end;
+                            return Ok(());
+                        }
+                    }
+                    spans.try_push((end, ts)).map_err(|_| ())
+                };
+
+            let mut new_emitted = !self.rx_ts_tracking || new_len == 0;
             for existing in &self.ooo_queue {
                 let ex_data_end = existing.seq.wrapping_add(existing.data.len() as u32);
                 let ex_seq_end = ex_data_end.wrapping_add(if existing.fin { 1 } else { 0 });
@@ -2049,13 +2302,57 @@ impl TcpControlBlock {
                     let len = existing.data.len().min(merged_len.saturating_sub(offset));
                     merged_data.as_mut_slice()[offset..offset + len]
                         .copy_from_slice(&existing.data.as_slice()[..len]);
+
+                    if !self.rx_ts_tracking {
+                        continue;
+                    }
+                    // Replay existing segment's timestamp spans around `[new_offset..new_end)`.
+                    let mut prev_local = 0usize;
+                    let fallback_span = [(len, now_ns)];
+                    let spans_slice: &[(usize, u64)] = if existing.ts_spans.is_empty() {
+                        &fallback_span
+                    } else {
+                        existing.ts_spans.as_slice()
+                    };
+                    for &(local_end, span_ts) in spans_slice {
+                        let clamped_local = local_end.min(len);
+                        if clamped_local <= prev_local {
+                            continue;
+                        }
+                        let s = offset + prev_local;
+                        let e = offset + clamped_local;
+                        prev_local = clamped_local;
+                        if s < new_offset {
+                            if push_span(&mut merged_spans, e.min(new_offset), span_ts).is_err() {
+                                return 0;
+                            }
+                        }
+                        if !new_emitted && e >= new_offset {
+                            if push_span(&mut merged_spans, new_end, now_ns).is_err() {
+                                return 0;
+                            }
+                            new_emitted = true;
+                        }
+                        if e > new_end {
+                            if !new_emitted {
+                                if push_span(&mut merged_spans, new_end, now_ns).is_err() {
+                                    return 0;
+                                }
+                                new_emitted = true;
+                            }
+                            if push_span(&mut merged_spans, e, span_ts).is_err() {
+                                return 0;
+                            }
+                        }
+                    }
                 }
             }
-            let new_offset = seq.wrapping_sub(merged_start) as usize;
+            if !new_emitted && push_span(&mut merged_spans, new_end, now_ns).is_err() {
+                return 0;
+            }
             if new_offset < merged_len {
-                let len = seg_data.len().min(merged_len.saturating_sub(new_offset));
-                merged_data.as_mut_slice()[new_offset..new_offset + len]
-                    .copy_from_slice(&seg_data.as_slice()[..len]);
+                merged_data.as_mut_slice()[new_offset..new_offset + new_len]
+                    .copy_from_slice(&seg_data.as_slice()[..new_len]);
             }
             // The complete replacement now owns the incoming bytes. Release
             // the private preflight copy before live entries are removed so
@@ -2064,6 +2361,7 @@ impl TcpControlBlock {
             OooSegment {
                 seq: merged_start,
                 data: merged_data,
+                ts_spans: merged_spans,
                 fin: merged_fin_pos.is_some(),
             }
         };
@@ -2128,12 +2426,62 @@ impl TcpControlBlock {
                     if useful.len() > room {
                         break;
                     }
+                    let useful_len = useful.len() as u32;
+                    let take_end = skip + useful.len();
+                    let span_count = self.ooo_queue.front().unwrap().ts_spans.len();
+                    if self.rx_ts_tracking {
+                        let mut needed_marks = 0usize;
+                        for idx in 0..span_count {
+                            let (span_end, _) = self.ooo_queue.front().unwrap().ts_spans[idx];
+                            if span_end.min(take_end) > skip {
+                                needed_marks += 1;
+                            }
+                        }
+                        // Reserve timestamp-mark capacity BEFORE extending `recv_buffer` so
+                        // an admission failure leaves both queues untouched and never
+                        // overwrites an earlier unread timestamp.
+                        if self
+                            .rx_ts_marks
+                            .ensure_capacity_for(needed_marks.max(1))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let pre_stream_end = self
+                        .rx_ts_consumed_bytes
+                        .saturating_add(self.recv_buffer.len() as u64);
                     // Detached admitted growth means the in-order
                     // buffer cannot allocate during publication.
                     if self.recv_buffer.try_extend_from_slice(useful).is_err() {
                         break;
                     }
-                    let useful_len = useful.len() as u32;
+                    if self.rx_ts_tracking {
+                        let mut transferred = false;
+                        // Copy out span boundaries via index so we don't hold an immutable
+                        // borrow of `self.ooo_queue` while mutating `self.rx_ts_marks`.
+                        for idx in 0..span_count {
+                            let (span_end, span_ts) = self.ooo_queue.front().unwrap().ts_spans[idx];
+                            let clamped = span_end.min(take_end);
+                            if clamped > skip {
+                                let stream_end =
+                                    pre_stream_end.saturating_add((clamped - skip) as u64);
+                                self.push_rx_timestamp_mark_reserved(stream_end, span_ts);
+                                transferred = true;
+                            }
+                        }
+                        if !transferred {
+                            let end_off = self
+                                .rx_ts_consumed_bytes
+                                .saturating_add(self.recv_buffer.len() as u64);
+                            self.push_rx_timestamp_mark_reserved(
+                                end_off,
+                                crate::socket::socket_wait_hooks_realtime_ns(),
+                            );
+                        }
+                    } else {
+                        self.last_rx_realtime_ns = crate::socket::socket_wait_hooks_realtime_ns();
+                    }
                     self.rcv_nxt = self.rcv_nxt.wrapping_add(useful_len);
                     delivered = delivered.saturating_add(useful_len);
                 }
@@ -5449,6 +5797,7 @@ mod tests {
                     seq,
                     data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes)
                         .expect("OOO test payload admission"),
+                    ts_spans: AdmittedVec::new(HeapClass::SocketPayload),
                     fin: false,
                 })
                 .map_err(|_| ())
@@ -5508,6 +5857,7 @@ mod tests {
                     seq,
                     data: AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, bytes)
                         .expect("OOO wrap payload admission"),
+                    ts_spans: AdmittedVec::new(HeapClass::SocketPayload),
                     fin,
                 })
                 .map_err(|_| ())

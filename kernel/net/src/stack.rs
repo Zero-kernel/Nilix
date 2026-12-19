@@ -59,13 +59,14 @@ use crate::icmp::{
     ICMP_TYPE_DEST_UNREACHABLE, ICMP_TYPE_ECHO_REPLY, ICMP_TYPE_ECHO_REQUEST,
 };
 use crate::ipv4::{
-    build_ipv4_header, compute_checksum, parse_ipv4, parse_ipv4_loopback, Ipv4Addr, Ipv4Error,
-    Ipv4Header, Ipv4Proto, IPV4_HEADER_MIN_LEN,
+    build_ipv4_header, build_ipv4_header_with_tos, compute_checksum, parse_ipv4,
+    parse_ipv4_loopback, Ipv4Addr, Ipv4Error, Ipv4Header, Ipv4Proto, IPV4_HEADER_MIN_LEN,
 };
 use crate::ipv6::{
-    build_icmpv6_echo_reply, build_ipv6_header, build_ndp_neighbor_advertisement, parse_icmpv6,
-    parse_ipv6, parse_ndp_neighbor_solicitation, Ipv6Addr, Ipv6Error, ICMPV6_TYPE_ECHO_REQUEST,
-    ICMPV6_TYPE_NEIGHBOR_SOLICITATION, IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP, IPV6_NEXT_UDP,
+    build_icmpv6_echo_reply, build_ipv6_header, build_ipv6_header_verbatim,
+    build_ndp_neighbor_advertisement, parse_icmpv6, parse_ipv6, parse_ndp_neighbor_solicitation,
+    Ipv6Addr, Ipv6Error, ICMPV6_TYPE_ECHO_REQUEST, ICMPV6_TYPE_NEIGHBOR_SOLICITATION,
+    IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP, IPV6_NEXT_UDP,
 };
 use crate::nftables::{
     ct_decision_to_nft_bits, current_generation as nft_current_generation,
@@ -622,6 +623,7 @@ fn nft_check_ipv4_slice(
 /// with zero truncation (builds a 20-byte IPv4 header on the stack and borrows `l4_payload` directly).
 #[inline]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn nft_check_ipv4_parts(
     ns_id: u64,
     hook: u32,
@@ -635,15 +637,36 @@ fn nft_check_ipv4_parts(
     oif: u32,
     ct: Option<crate::conntrack::CtDecision>,
 ) -> NftVerdict {
+    nft_check_ipv4_parts_tos(
+        ns_id, hook, src_ip, dst_ip, proto, ttl, 0, l4_payload, ll, iif, oif, ct,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nft_check_ipv4_parts_tos(
+    ns_id: u64,
+    hook: u32,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: Ipv4Proto,
+    ttl: u8,
+    dscp_ecn: u8,
+    l4_payload: &[u8],
+    ll: &[u8],
+    iif: u32,
+    oif: u32,
+    ct: Option<crate::conntrack::CtDecision>,
+) -> NftVerdict {
     if !nft_has_active_hooks() {
         return NftVerdict::Accept;
     }
-    let hdr = build_ipv4_header(
+    let hdr = build_ipv4_header_with_tos(
         src_ip,
         dst_ip,
         proto,
         l4_payload.len().min(u16::MAX as usize) as u16,
         ttl.max(1),
+        dscp_ecn,
     );
     nft_check_ipv4_split(ns_id, hook, &hdr, l4_payload, ll, proto as u8, iif, oif, ct)
 }
@@ -3073,7 +3096,14 @@ fn process_ipv6_on_if(
                 });
             }
             let udp_data = &upper_payload[UDP_HEADER_LEN..];
-            let _ = socket_table().deliver_udp_v6(
+            let rx_meta = crate::socket::UdpRxMetaV6 {
+                dst_ip6: ip6_hdr.dst.0,
+                rx_ifindex: ingress_ifindex,
+                hop_limit: ip6_hdr.hop_limit,
+                tclass: ip6_hdr.traffic_class,
+                realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+            };
+            let _ = socket_table().deliver_udp_v6_with_meta(
                 net_ns_id,
                 ingress_ifindex,
                 ip6_hdr.src,
@@ -3082,6 +3112,7 @@ fn process_ipv6_on_if(
                 udp_hdr.dst_port,
                 udp_data,
                 now_ms,
+                rx_meta,
             );
             ProcessResult::Handled
         }
@@ -3723,8 +3754,15 @@ fn process_udp(
 
     // Deliver to socket layer
     // Multicast datagrams fan out to all joined sockets; unicast selects one.
+    let rx_meta = crate::socket::UdpRxMeta {
+        dst_ip: ip_hdr.dst,
+        rx_ifindex,
+        ttl: ip_hdr.ttl,
+        tos: ip_hdr.dscp_ecn,
+        realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+    };
     let delivered = if is_multicast_dst {
-        socket_table().deliver_udp_multicast(
+        socket_table().deliver_udp_multicast_with_meta(
             net_ns_id,
             ip_hdr.dst,
             header.dst_port,
@@ -3732,9 +3770,10 @@ fn process_udp(
             header.src_port,
             data,
             now_ms,
+            rx_meta,
         )
     } else {
-        socket_table().deliver_udp_for_dst(
+        socket_table().deliver_udp_for_dst_with_meta(
             net_ns_id,
             ip_hdr.dst,
             header.dst_port,
@@ -3742,6 +3781,7 @@ fn process_udp(
             header.src_port,
             data,
             now_ms,
+            rx_meta,
         )
     };
     if delivered {
@@ -3922,8 +3962,27 @@ fn build_multicast_eth_ipv4_frame(
     payload: &[u8],
     ttl: u8,
 ) -> Option<WirePacket> {
+    build_multicast_eth_ipv4_frame_tos(src_mac, src_ip, dst_ip, proto, payload, ttl, 0)
+}
+
+fn build_multicast_eth_ipv4_frame_tos(
+    src_mac: EthAddr,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    proto: Ipv4Proto,
+    payload: &[u8],
+    ttl: u8,
+    dscp_ecn: u8,
+) -> Option<WirePacket> {
     let payload_len = u16::try_from(payload.len()).ok()?;
-    let ip_hdr = crate::ipv4::try_build_ipv4_header(src_ip, dst_ip, proto, payload_len, ttl)?;
+    let ip_hdr = crate::ipv4::try_build_ipv4_header_with_tos(
+        src_ip,
+        dst_ip,
+        proto,
+        payload_len,
+        ttl,
+        dscp_ecn,
+    )?;
     let eth_hdr = EthHeader {
         dst: dst_ip.multicast_mac(),
         src: src_mac,
@@ -5007,7 +5066,7 @@ fn resolve_dst_mac_inner(
             RouteLookupV4::OnLink { ifindex } if ifindex == IFINDEX_ETH0 => {
                 hop = NextHop::OnLink;
             }
-            RouteLookupV4::Gateway { gw, .. } => {
+            RouteLookupV4::Gateway { gw, ifindex } if ifindex == IFINDEX_ETH0 => {
                 hop = NextHop::Gateway;
                 if gw != cfg.gateway_ip {
                     custom_gw = Some(gw);
@@ -6453,6 +6512,7 @@ fn transmit_veth(
     out_ifindex: u32,
     tcp_binding: Option<TcpReplyBinding>,
     ttl: u8,
+    dscp_ecn: u8,
 ) -> Result<(), TxError> {
     let (mtu, primary_ip, _src_mac) =
         resolve_virtual_egress_meta(net_ns_id, out_ifindex).ok_or(TxError::LinkDown)?;
@@ -6502,13 +6562,14 @@ fn transmit_veth(
     }
     let nft_gen_before = nft_current_generation();
     if !matches!(
-        nft_check_ipv4_parts(
+        nft_check_ipv4_parts_tos(
             net_ns_id,
             NF_INET_LOCAL_OUT,
             effective_src,
             dst_ip,
             proto,
             ttl.max(1),
+            dscp_ecn,
             payload,
             &[],
             0,
@@ -6517,13 +6578,14 @@ fn transmit_veth(
         ),
         NftVerdict::Accept
     ) || !matches!(
-        nft_check_ipv4_parts(
+        nft_check_ipv4_parts_tos(
             net_ns_id,
             NF_INET_POST_ROUTING,
             effective_src,
             dst_ip,
             proto,
             ttl.max(1),
+            dscp_ecn,
             payload,
             &[],
             0,
@@ -6537,7 +6599,14 @@ fn transmit_veth(
 
     let eff_ttl = ttl.max(1);
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    let ip_hdr = build_ipv4_header(effective_src, dst_ip, proto, payload.len() as u16, eff_ttl);
+    let ip_hdr = build_ipv4_header_with_tos(
+        effective_src,
+        dst_ip,
+        proto,
+        payload.len() as u16,
+        eff_ttl,
+        dscp_ecn,
+    );
     let ip_pkt = WirePacket::try_from_slices(&[&ip_hdr, payload]).map_err(|_| TxError::NoMemory)?;
 
     // Run POSTROUTING NAT and virtual egress strictly AFTER conntrack/socket commit.
@@ -6750,6 +6819,7 @@ enum LoopbackBacklogItem {
         dst_ip: Ipv4Addr,
         proto: Ipv4Proto,
         ttl: u8,
+        dscp_ecn: u8,
         net_ns_id: u64,
         now_ms: u64,
         hop: u8,
@@ -7400,13 +7470,21 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
             dst_ip,
             proto,
             ttl,
+            dscp_ecn,
             net_ns_id,
             now_ms,
             hop,
             payload,
         } => {
             if crate::packet_sock::has_active_capture_sockets() {
-                let ip_hdr = build_ipv4_header(src_ip, dst_ip, proto, payload.len() as u16, ttl);
+                let ip_hdr = build_ipv4_header_with_tos(
+                    src_ip,
+                    dst_ip,
+                    proto,
+                    payload.len() as u16,
+                    ttl,
+                    dscp_ecn,
+                );
                 if let Ok(ip_pkt) = WirePacket::try_from_slices(&[&ip_hdr, payload.as_slice()]) {
                     crate::packet_sock::tap_packet_ipv4(
                         net_ns_id,
@@ -7425,6 +7503,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 dst_ip,
                 proto,
                 ttl,
+                dscp_ecn,
                 payload.as_slice(),
                 stats,
                 NamespaceId::new(net_ns_id),
@@ -7494,7 +7573,14 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                         stats.inc_rx_errors();
                         return;
                     }
-                    let _ = socket_table().deliver_udp_v6(
+                    let rx_meta = crate::socket::UdpRxMetaV6 {
+                        dst_ip6: hdr.dst.0,
+                        rx_ifindex: ingress_ifindex,
+                        hop_limit: hdr.hop_limit,
+                        tclass: hdr.traffic_class,
+                        realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+                    };
+                    let _ = socket_table().deliver_udp_v6_with_meta(
                         NamespaceId::new(net_ns_id),
                         ingress_ifindex,
                         hdr.src,
@@ -7503,6 +7589,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                         udp_hdr.dst_port,
                         &payload[UDP_HEADER_LEN..],
                         now_ms,
+                        rx_meta,
                     );
                 }
                 IPV6_NEXT_TCP => {
@@ -7806,21 +7893,110 @@ pub fn deliver_loopback_v6_chain_on_if(
     traffic_class: u8,
     l4_payload: &[u8],
 ) -> Result<(), TxError> {
+    deliver_loopback_v6_chain_on_if_inner(
+        net_ns_id,
+        ingress_ifindex,
+        src,
+        dst,
+        next_header,
+        hop_limit.max(1),
+        traffic_class,
+        l4_payload,
+        false,
+    )
+    .map(|_| ())
+}
+
+/// Deliver one IPv6 TCP loopback segment synchronously and return the exact payload
+/// byte count accepted by the receiver under its TCP lock on the first hop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_loopback_v6_tcp_counted(
+    net_ns_id: u64,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    hop_limit: u8,
+    traffic_class: u8,
+    l4_payload: &[u8],
+) -> Result<usize, TxError> {
+    deliver_loopback_v6_chain_on_if_inner(
+        net_ns_id,
+        crate::route::IFINDEX_LO,
+        src,
+        dst,
+        IPV6_NEXT_TCP,
+        hop_limit.max(1),
+        traffic_class,
+        l4_payload,
+        false,
+    )
+}
+
+/// Deliver an IPv6 packet locally preserving an explicit `hop_limit == 0` verbatim
+/// (for UDP `IPV6_HOPLIMIT = 0` cmsg delivery on loopback).
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_loopback_v6_chain_on_if_verbatim(
+    net_ns_id: u64,
+    ingress_ifindex: u32,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: u8,
+    hop_limit: u8,
+    traffic_class: u8,
+    l4_payload: &[u8],
+) -> Result<(), TxError> {
+    deliver_loopback_v6_chain_on_if_inner(
+        net_ns_id,
+        ingress_ifindex,
+        src,
+        dst,
+        next_header,
+        hop_limit,
+        traffic_class,
+        l4_payload,
+        true,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_loopback_v6_chain_on_if_inner(
+    net_ns_id: u64,
+    ingress_ifindex: u32,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: u8,
+    hop_limit: u8,
+    traffic_class: u8,
+    l4_payload: &[u8],
+    verbatim_hop: bool,
+) -> Result<usize, TxError> {
     if ingress_ifindex == crate::route::IFINDEX_LO && !netns_has_live_loopback(net_ns_id) {
         return Err(TxError::LinkDown);
     }
     if l4_payload.is_empty() || l4_payload.len() > u16::MAX as usize {
         return Err(TxError::InvalidBuffer);
     }
-    let ip6_hdr = build_ipv6_header(
-        src,
-        dst,
-        next_header,
-        l4_payload.len() as u16,
-        hop_limit.max(1),
-        traffic_class,
-        0,
-    );
+    let ip6_hdr = if verbatim_hop {
+        build_ipv6_header_verbatim(
+            src,
+            dst,
+            next_header,
+            l4_payload.len() as u16,
+            hop_limit,
+            traffic_class,
+            0,
+        )
+    } else {
+        build_ipv6_header(
+            src,
+            dst,
+            next_header,
+            l4_payload.len() as u16,
+            hop_limit.max(1),
+            traffic_class,
+            0,
+        )
+    };
     let initial_pkt =
         WirePacket::try_from_slices(&[&ip6_hdr, l4_payload]).map_err(|_| TxError::NoMemory)?;
 
@@ -7837,6 +8013,7 @@ pub fn deliver_loopback_v6_chain_on_if(
         let stats = rx_ingress_net_stats();
         let mut current = Some(initial_pkt);
         let mut hop = 0usize;
+        let mut first_hop_accepted = 0usize;
         while let Some(pkt) = current.take() {
             if hop >= MAX_LOOPBACK_CHAIN {
                 NET_RX_SOFTIRQ_STATS.dropped.fetch_add(1, Ordering::Relaxed);
@@ -7866,13 +8043,17 @@ pub fn deliver_loopback_v6_chain_on_if(
                 break;
             }
             let tcp_data = &payload[tcp_hdr.header_len()..];
-            if let Some((r_src, r_dst, r_tcp)) = socket_table().handle_tcp_v6_segment(
+            let (accepted, reply) = socket_table().handle_tcp_v6_segment_counted(
                 NamespaceId::new(net_ns_id),
                 hdr.src,
                 hdr.dst,
                 &tcp_hdr,
                 tcp_data,
-            ) {
+            );
+            if hop == 1 {
+                first_hop_accepted = accepted;
+            }
+            if let Some((r_src, r_dst, r_tcp)) = reply {
                 if r_tcp.len() <= u16::MAX as usize {
                     let reply_hdr = build_ipv6_header(
                         r_src,
@@ -7898,7 +8079,7 @@ pub fn deliver_loopback_v6_chain_on_if(
                 }
             }
         }
-        return Ok(());
+        return Ok(first_hop_accepted);
     }
 
     let (sport, dport) = if (next_header == IPV6_NEXT_TCP || next_header == IPV6_NEXT_UDP)
@@ -7927,7 +8108,7 @@ pub fn deliver_loopback_v6_chain_on_if(
     }
     kick_net_rx_softirq(cpu);
 
-    Ok(())
+    Ok(0)
 }
 
 /// Deliver a committed loopback IPv4 packet and any resulting reply chain
@@ -7937,6 +8118,7 @@ fn process_ipv4_loopback_direct(
     dst_ip: Ipv4Addr,
     proto: Ipv4Proto,
     ttl: u8,
+    dscp_ecn: u8,
     payload: &[u8],
     stats: &NetStats,
     net_ns_id: NamespaceId,
@@ -7953,7 +8135,7 @@ fn process_ipv4_loopback_direct(
     let ip_hdr = Ipv4Header {
         version: 4,
         ihl: 5,
-        dscp_ecn: 0,
+        dscp_ecn,
         total_len,
         identification: 0,
         flags_fragment: 0x4000, // DF
@@ -7964,12 +8146,13 @@ fn process_ipv4_loopback_direct(
         dst: dst_ip,
         options_len: 0,
     };
-    let ip_hdr_bytes = build_ipv4_header(
+    let ip_hdr_bytes = build_ipv4_header_with_tos(
         src_ip,
         dst_ip,
         proto,
         payload.len().min(u16::MAX as usize) as u16,
         ttl.max(1),
+        dscp_ecn,
     );
     let synth_eth = EthHeader {
         dst: EthAddr::ZERO,
@@ -8064,6 +8247,7 @@ fn prepare_loopback_direct_item(
     dst_ip: Ipv4Addr,
     proto: Ipv4Proto,
     ttl: u8,
+    dscp_ecn: u8,
     payload: &[u8],
     net_ns_id: u64,
     now_ms: u64,
@@ -8077,6 +8261,7 @@ fn prepare_loopback_direct_item(
         dst_ip,
         proto,
         ttl,
+        dscp_ecn,
         net_ns_id,
         now_ms,
         hop: 0,
@@ -8277,6 +8462,7 @@ fn transmit_loopback(
     net_ns_id: u64,
     tcp_binding: Option<TcpReplyBinding>,
     ttl: u8,
+    dscp_ecn: u8,
 ) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
         return Err(TxError::InvalidBuffer);
@@ -8318,13 +8504,14 @@ fn transmit_loopback(
         return Err(TxError::FirewallDenied);
     }
     if !matches!(
-        nft_check_ipv4_parts(
+        nft_check_ipv4_parts_tos(
             net_ns_id,
             NF_INET_LOCAL_OUT,
             src_ip,
             dst_ip,
             proto,
             ttl.max(1),
+            dscp_ecn,
             payload,
             &[],
             0,
@@ -8333,13 +8520,14 @@ fn transmit_loopback(
         ),
         NftVerdict::Accept
     ) || !matches!(
-        nft_check_ipv4_parts(
+        nft_check_ipv4_parts_tos(
             net_ns_id,
             NF_INET_POST_ROUTING,
             src_ip,
             dst_ip,
             proto,
             ttl.max(1),
+            dscp_ecn,
             payload,
             &[],
             0,
@@ -8363,8 +8551,9 @@ fn transmit_loopback(
     };
     let flow_hash = compute_l3_flow_hash_v4(src_ip, dst_ip, proto as u8, sport, dport);
     let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
-    let pending_item =
-        prepare_loopback_direct_item(src_ip, dst_ip, proto, eff_ttl, payload, net_ns_id, now_ms)?;
+    let pending_item = prepare_loopback_direct_item(
+        src_ip, dst_ip, proto, eff_ttl, dscp_ecn, payload, net_ns_id, now_ms,
+    )?;
     let mut slot: Option<SoftnetSlotReservation> = None;
 
     #[cfg(feature = "conntrack")]
@@ -8867,7 +9056,7 @@ fn build_frame_and_transmit_opts(
     tcp_binding: Option<TcpReplyBinding>,
     ttl: u8,
 ) -> Result<(), TxError> {
-    build_frame_and_transmit_with_gso(
+    build_frame_and_transmit_with_gso_tos(
         proto,
         src_ip_hint,
         dst_ip,
@@ -8875,6 +9064,7 @@ fn build_frame_and_transmit_opts(
         net_ns_id,
         tcp_binding,
         ttl,
+        0,
         None,
     )
 }
@@ -8890,6 +9080,186 @@ fn build_frame_and_transmit_with_gso(
     ttl: u8,
     gso_mss: Option<u16>,
 ) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos(
+        proto,
+        src_ip_hint,
+        dst_ip,
+        payload,
+        net_ns_id,
+        tcp_binding,
+        ttl,
+        0,
+        gso_mss,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_and_transmit_with_gso_tos(
+    proto: Ipv4Proto,
+    src_ip_hint: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    payload: &[u8],
+    net_ns_id: u64,
+    tcp_binding: Option<TcpReplyBinding>,
+    ttl: u8,
+    dscp_ecn: u8,
+    gso_mss: Option<u16>,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if(
+        proto,
+        src_ip_hint,
+        dst_ip,
+        payload,
+        net_ns_id,
+        tcp_binding,
+        ttl,
+        dscp_ecn,
+        gso_mss,
+        None,
+    )
+}
+
+/// Resolve the exact IPv4 source address that will be placed into both the UDP
+/// pseudo-header checksum and the transmitted IPv4 header for a given optional
+/// `IP_PKTINFO` source (`src_override`) and egress interface (`out_ifindex_override`).
+/// Rejects unsatisfiable `(out_ifindex_override, dst_ip)` or mismatched `eth0` source pairs.
+pub fn resolve_ipv4_udp_egress_src(
+    net_ns_id: u64,
+    local_ip: Option<[u8; 4]>,
+    dst_ip: Ipv4Addr,
+    src_override: Option<Ipv4Addr>,
+    out_ifindex_override: Option<u32>,
+) -> Result<Ipv4Addr, TxError> {
+    let explicit_src = src_override.filter(|ip| !ip.is_unspecified());
+    if dst_ip.is_multicast() {
+        if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
+            if ifidx == crate::route::IFINDEX_LO {
+                if let Some(s) = explicit_src {
+                    if !s.is_loopback() {
+                        return Err(TxError::Unreachable);
+                    }
+                    return Ok(s);
+                }
+                return Ok(Ipv4Addr::LOCALHOST);
+            }
+            if ifidx == crate::route::IFINDEX_ETH0 {
+                let cfg = tx_net_config(net_ns_id)?;
+                if let Some(s) = explicit_src {
+                    if s != cfg.our_ip {
+                        return Err(TxError::Unreachable);
+                    }
+                }
+                return Ok(cfg.our_ip);
+            }
+            if crate::is_virtual_ifindex(ifidx) {
+                let (_mtu, primary_ip, _mac) =
+                    resolve_virtual_egress_meta(net_ns_id, ifidx).ok_or(TxError::LinkDown)?;
+                return explicit_src.or(primary_ip).ok_or(TxError::LinkDown);
+            }
+            return Err(TxError::Unreachable);
+        }
+        return Ok(explicit_src.unwrap_or_else(|| select_source_ip(local_ip, dst_ip, net_ns_id)));
+    }
+
+    if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
+        if dst_ip.is_loopback() {
+            if ifidx != crate::route::IFINDEX_LO {
+                return Err(TxError::Unreachable);
+            }
+            if let Some(s) = explicit_src {
+                if !s.is_valid_loopback_source() {
+                    return Err(TxError::Unreachable);
+                }
+                return Ok(s);
+            }
+            return Ok(Ipv4Addr::LOCALHOST);
+        }
+        if ifidx == crate::route::IFINDEX_LO {
+            let local_eth0 = tx_net_config(net_ns_id)
+                .ok()
+                .is_some_and(|cfg| cfg.our_ip == dst_ip);
+            if !is_local_virtual_ip(net_ns_id, dst_ip) && !local_eth0 {
+                return Err(TxError::Unreachable);
+            }
+            if let Some(s) = explicit_src {
+                if local_eth0 && !s.is_valid_loopback_source() {
+                    return Err(TxError::Unreachable);
+                }
+                return Ok(s);
+            }
+            return Ok(dst_ip);
+        }
+        if ifidx == crate::route::IFINDEX_ETH0 {
+            let cfg = tx_net_config(net_ns_id)?;
+            if let Some(s) = explicit_src {
+                if s != cfg.our_ip {
+                    return Err(TxError::Unreachable);
+                }
+            }
+            return Ok(cfg.our_ip);
+        }
+        if crate::is_virtual_ifindex(ifidx) {
+            let (_mtu, primary_ip, _mac) =
+                resolve_virtual_egress_meta(net_ns_id, ifidx).ok_or(TxError::LinkDown)?;
+            return explicit_src.or(primary_ip).ok_or(TxError::LinkDown);
+        }
+        return Err(TxError::Unreachable);
+    }
+
+    // No explicit egress ifindex: check whether the packet routes via loopback, virtual, or eth0.
+    if dst_ip.is_multicast() {
+        return Ok(explicit_src.unwrap_or_else(|| select_source_ip(local_ip, dst_ip, net_ns_id)));
+    }
+    if dst_ip.is_loopback() {
+        return Ok(explicit_src
+            .filter(|ip| ip.is_valid_loopback_source())
+            .unwrap_or_else(|| select_source_ip(local_ip, dst_ip, net_ns_id)));
+    }
+    if is_local_virtual_ip(net_ns_id, dst_ip) {
+        return Ok(explicit_src.unwrap_or(dst_ip));
+    }
+    let eth0_cfg = tx_net_config(net_ns_id).ok();
+    if let Some(
+        crate::route::RouteLookupV4::OnLink { ifindex }
+        | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+    ) = route_lookup_v4_for_ns(net_ns_id, dst_ip, eth0_cfg.as_ref().map(|c| c.our_ip))
+    {
+        if crate::is_virtual_ifindex(ifindex) {
+            let (_mtu, primary_ip, _mac) =
+                resolve_virtual_egress_meta(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+            return explicit_src.or(primary_ip).ok_or(TxError::LinkDown);
+        }
+    }
+    if let Some(cfg) = eth0_cfg {
+        if next_hop(dst_ip, &cfg) == NextHop::Local {
+            return Ok(explicit_src
+                .filter(|ip| ip.is_valid_loopback_source())
+                .unwrap_or(cfg.our_ip));
+        }
+        if let Some(s) = explicit_src {
+            if s.is_loopback() || (s != cfg.our_ip && !is_local_virtual_ip(net_ns_id, s)) {
+                return Err(TxError::Unreachable);
+            }
+            return Ok(s);
+        }
+        return Ok(cfg.our_ip);
+    }
+    Ok(explicit_src.unwrap_or_else(|| select_source_ip(local_ip, dst_ip, net_ns_id)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_and_transmit_with_gso_tos_if(
+    proto: Ipv4Proto,
+    src_ip_hint: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    payload: &[u8],
+    net_ns_id: u64,
+    tcp_binding: Option<TcpReplyBinding>,
+    ttl: u8,
+    dscp_ecn: u8,
+    gso_mss: Option<u16>,
+    out_ifindex_override: Option<u32>,
+) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
         return Err(TxError::InvalidBuffer);
     }
@@ -8900,6 +9270,58 @@ fn build_frame_and_transmit_with_gso(
     // statistics with input that never formed a valid packet.
     let transport =
         validate_transport_payload(proto, payload).map_err(|_| TxError::InvalidBuffer)?;
+
+    // Honor explicit IP_PKTINFO `ipi_ifindex` egress override before default route selection.
+    let forced_eth0 = match out_ifindex_override.filter(|&i| i != 0) {
+        Some(ifidx) if dst_ip.is_loopback() => {
+            if ifidx != crate::route::IFINDEX_LO {
+                return Err(TxError::Unreachable);
+            }
+            false
+        }
+        Some(ifidx) if ifidx == crate::route::IFINDEX_LO => {
+            if !netns_has_live_loopback(net_ns_id) {
+                return Err(TxError::LinkDown);
+            }
+            let local_eth0 = tx_net_config(net_ns_id)
+                .ok()
+                .is_some_and(|cfg| cfg.our_ip == dst_ip);
+            if !is_local_virtual_ip(net_ns_id, dst_ip) && !local_eth0 {
+                return Err(TxError::Unreachable);
+            }
+            let effective_src = src_ip_hint
+                .filter(|ip| !ip.is_unspecified())
+                .unwrap_or(dst_ip);
+            return transmit_loopback(
+                proto,
+                effective_src,
+                dst_ip,
+                payload,
+                transport,
+                net_ns_id,
+                tcp_binding,
+                ttl,
+                dscp_ecn,
+            );
+        }
+        Some(ifidx) if ifidx == crate::route::IFINDEX_ETH0 => true,
+        Some(ifidx) if crate::is_virtual_ifindex(ifidx) => {
+            return transmit_veth(
+                proto,
+                src_ip_hint,
+                dst_ip,
+                payload,
+                transport,
+                net_ns_id,
+                ifidx,
+                tcp_binding,
+                ttl,
+                dscp_ecn,
+            );
+        }
+        Some(_) => return Err(TxError::Unreachable),
+        None => false,
+    };
 
     // Per-namespace loopback (`lo`) delivery for 127.0.0.0/8.
     // Every live namespace owns its own loopback interface even without `eth0`
@@ -8920,11 +9342,13 @@ fn build_frame_and_transmit_with_gso(
             net_ns_id,
             tcp_binding,
             ttl,
+            dscp_ecn,
         );
     }
 
-    // Self-addressed traffic to any local virtual interface IP loops back within the same namespace.
-    if is_local_virtual_ip(net_ns_id, dst_ip) {
+    // Self-addressed traffic to any local virtual interface IP loops back within the same namespace
+    // unless caller explicitly pinned egress to `eth0`.
+    if !forced_eth0 && is_local_virtual_ip(net_ns_id, dst_ip) {
         if !netns_has_live_loopback(net_ns_id) {
             return Err(TxError::LinkDown);
         }
@@ -8940,30 +9364,34 @@ fn build_frame_and_transmit_with_gso(
             net_ns_id,
             tcp_binding,
             ttl,
+            dscp_ecn,
         );
     }
 
     // Check per-namespace routing table for a virtual egress route (`veth`, `bridge`,
     // or `tuntap`) BEFORE requiring `eth0` config, so child namespaces without `eth0`
-    // can communicate.
+    // can communicate (skipped when caller explicitly requested `eth0`).
     let eth0_ip_opt = tx_net_config(net_ns_id).ok().map(|c| c.our_ip);
-    if let Some(
-        crate::route::RouteLookupV4::OnLink { ifindex }
-        | crate::route::RouteLookupV4::Gateway { ifindex, .. },
-    ) = route_lookup_v4_for_ns(net_ns_id, dst_ip, eth0_ip_opt)
-    {
-        if crate::is_virtual_ifindex(ifindex) {
-            return transmit_veth(
-                proto,
-                src_ip_hint,
-                dst_ip,
-                payload,
-                transport,
-                net_ns_id,
-                ifindex,
-                tcp_binding,
-                ttl,
-            );
+    if !forced_eth0 {
+        if let Some(
+            crate::route::RouteLookupV4::OnLink { ifindex }
+            | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+        ) = route_lookup_v4_for_ns(net_ns_id, dst_ip, eth0_ip_opt)
+        {
+            if crate::is_virtual_ifindex(ifindex) {
+                return transmit_veth(
+                    proto,
+                    src_ip_hint,
+                    dst_ip,
+                    payload,
+                    transport,
+                    net_ns_id,
+                    ifindex,
+                    tcp_binding,
+                    ttl,
+                    dscp_ecn,
+                );
+            }
         }
     }
 
@@ -9001,6 +9429,7 @@ fn build_frame_and_transmit_with_gso(
             net_ns_id,
             tcp_binding,
             ttl,
+            dscp_ecn,
         );
     }
 
@@ -9027,13 +9456,26 @@ fn build_frame_and_transmit_with_gso(
         return Err(TxError::LinkDown);
     }
 
+    let eth_src = match src_ip_hint.filter(|ip| !ip.is_unspecified()) {
+        Some(s) => {
+            if s.is_loopback() || (forced_eth0 && s != cfg_pre.our_ip) {
+                return Err(TxError::Unreachable);
+            }
+            if s != cfg_pre.our_ip && !is_local_virtual_ip(net_ns_id, s) {
+                return Err(TxError::Unreachable);
+            }
+            s
+        }
+        None => cfg_pre.our_ip,
+    };
+
     // Conntrack-aware ct_state lookup (only with conntrack feature). Keep this
     // coupled to prepared-frame rechecks through one classifier.
     #[cfg(feature = "conntrack")]
     let ct_decision = egress_ct_decision(
         net_ns_id,
         proto,
-        cfg_pre.our_ip,
+        eth_src,
         dst_ip,
         src_port,
         dst_port,
@@ -9044,7 +9486,7 @@ fn build_frame_and_transmit_with_gso(
 
     let fw_pkt = FirewallPacket {
         net_ns_id,
-        src_ip: cfg_pre.our_ip,
+        src_ip: eth_src,
         dst_ip,
         proto,
         src_port,
@@ -9067,13 +9509,14 @@ fn build_frame_and_transmit_with_gso(
     }
     let nft_gen_before = nft_current_generation();
     if !matches!(
-        nft_check_ipv4_parts(
+        nft_check_ipv4_parts_tos(
             net_ns_id,
             NF_INET_LOCAL_OUT,
-            cfg_pre.our_ip,
+            eth_src,
             dst_ip,
             proto,
             ttl.max(1),
+            dscp_ecn,
             payload,
             &[],
             0,
@@ -9082,13 +9525,14 @@ fn build_frame_and_transmit_with_gso(
         ),
         NftVerdict::Accept
     ) || !matches!(
-        nft_check_ipv4_parts(
+        nft_check_ipv4_parts_tos(
             net_ns_id,
             NF_INET_POST_ROUTING,
-            cfg_pre.our_ip,
+            eth_src,
             dst_ip,
             proto,
             ttl.max(1),
+            dscp_ecn,
             payload,
             &[],
             0,
@@ -9130,6 +9574,7 @@ fn build_frame_and_transmit_with_gso(
             }
             return park_on_link_miss(
                 proto,
+                eth_src,
                 dst_ip,
                 payload,
                 transport,
@@ -9137,12 +9582,21 @@ fn build_frame_and_transmit_with_gso(
                 tcp_binding,
                 &cfg,
                 nft_gen_before,
+                ttl,
+                dscp_ecn,
             );
         }
     };
 
     // Build IPv4 header
-    let ip_hdr = build_ipv4_header(cfg.our_ip, dst_ip, proto, payload.len() as u16, ttl.max(1));
+    let ip_hdr = build_ipv4_header_with_tos(
+        eth_src,
+        dst_ip,
+        proto,
+        payload.len() as u16,
+        ttl.max(1),
+        dscp_ecn,
+    );
 
     // Build the complete wire frame with one admitted allocation.
     let frame = try_build_ethernet_frame_from_parts(
@@ -9213,7 +9667,7 @@ fn build_frame_and_transmit_with_gso(
                         .ok_or(TxError::InvalidBuffer)?;
                     let outcome = ct_egress_tcp_with_commit(
                         net_ns_id,
-                        cfg_pre.our_ip,
+                        eth_src,
                         dst_ip,
                         tcp.src_port,
                         tcp.dst_port,
@@ -9228,7 +9682,7 @@ fn build_frame_and_transmit_with_gso(
                 } else {
                     ct_egress_tcp(
                         net_ns_id,
-                        cfg_pre.our_ip,
+                        eth_src,
                         dst_ip,
                         tcp.src_port,
                         tcp.dst_port,
@@ -9248,7 +9702,7 @@ fn build_frame_and_transmit_with_gso(
                 }
                 ct_egress_udp(
                     net_ns_id,
-                    cfg_pre.our_ip,
+                    eth_src,
                     dst_ip,
                     udp.src_port,
                     udp.dst_port,
@@ -9458,8 +9912,10 @@ fn prepared_reply_error(error: PreparedReplyTxError) -> TxError {
 /// unresolved-neighbor queue semantics) — it retransmits on learn and
 /// drops on expiry ([`crate::arp::PENDING_FRAME_TTL_MS`]).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn park_on_link_miss(
     proto: Ipv4Proto,
+    src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     payload: &[u8],
     transport: ValidatedTransport,
@@ -9467,6 +9923,8 @@ fn park_on_link_miss(
     tcp_binding: Option<TcpReplyBinding>,
     cfg: &NetConfigSnapshot,
     nft_gen_before: u64,
+    ttl: u8,
+    dscp_ecn: u8,
 ) -> Result<(), TxError> {
     // (1) Ownership pre-gate — mint and drop.
     drop(resolve_authorized_tx_device(net_ns_id)?);
@@ -9479,7 +9937,14 @@ fn park_on_link_miss(
 
     // (2) Full wire frame, ZERO dst placeholder (RF180-41: one admitted
     // allocation; the DMA copy happens at delivery in the prepared path).
-    let ip_hdr = build_ipv4_header(cfg.our_ip, dst_ip, proto, payload.len() as u16, 64);
+    let ip_hdr = build_ipv4_header_with_tos(
+        src_ip,
+        dst_ip,
+        proto,
+        payload.len() as u16,
+        ttl.max(1),
+        dscp_ecn,
+    );
     let frame = try_build_ethernet_frame_from_parts(
         EthAddr::ZERO,
         cfg.our_mac,
@@ -10586,7 +11051,34 @@ pub fn transmit_udp_datagram_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    build_frame_and_transmit_opts(
+    transmit_udp_datagram_tos_opts(src_ip, dst_ip, datagram, net_ns_id, ttl, 0)
+}
+
+/// Transmit a serialized UDP datagram with explicit source IP hint, IPv4 TTL, and DSCP/ECN (`IP_TOS`).
+pub fn transmit_udp_datagram_tos_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+) -> Result<(), TxError> {
+    transmit_udp_datagram_tos_opts_if(src_ip, dst_ip, datagram, net_ns_id, ttl, dscp_ecn, None)
+}
+
+/// Transmit a serialized UDP datagram with explicit source IP hint, IPv4 TTL, DSCP/ECN (`IP_TOS`),
+/// and optional `IP_PKTINFO` egress interface override (`out_ifindex`).
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_udp_datagram_tos_opts_if(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+    out_ifindex: Option<u32>,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if(
         Ipv4Proto::Udp,
         src_ip,
         dst_ip,
@@ -10594,13 +11086,17 @@ pub fn transmit_udp_datagram_opts(
         net_ns_id,
         None,
         ttl,
+        dscp_ecn,
+        None,
+        out_ifindex,
     )
 }
 
 /// Split a serialized UDPv4 datagram (`header + payload`) into separate datagrams
 /// of at most `gso_size` payload bytes each and send each through standard
-/// `transmit_udp_datagram_opts` (preserving datagram boundaries on loopback,
+/// `transmit_udp_datagram_tos_opts_if` (preserving datagram boundaries on loopback,
 /// virtual links, and cold-ARP neighbor resolution).
+#[allow(clippy::too_many_arguments)]
 fn segment_and_transmit_udp_v4_datagrams(
     src_ip: Option<Ipv4Addr>,
     dst_ip: Ipv4Addr,
@@ -10608,6 +11104,8 @@ fn segment_and_transmit_udp_v4_datagrams(
     gso_size: u16,
     net_ns_id: u64,
     ttl: u8,
+    dscp_ecn: u8,
+    out_ifindex: Option<u32>,
 ) -> Result<(), TxError> {
     if datagram.len() < crate::udp::UDP_HEADER_LEN {
         return Err(TxError::InvalidBuffer);
@@ -10617,7 +11115,15 @@ fn segment_and_transmit_udp_v4_datagrams(
     let payload = &datagram[crate::udp::UDP_HEADER_LEN..];
     let mss = usize::from(gso_size);
     if payload.len() <= mss {
-        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+        return transmit_udp_datagram_tos_opts_if(
+            src_ip,
+            dst_ip,
+            datagram,
+            net_ns_id,
+            ttl,
+            dscp_ecn,
+            out_ifindex,
+        );
     }
     if payload.len().div_ceil(mss) > crate::gso_gro::UDP_GSO_MAX_SEGS {
         return Err(TxError::InvalidBuffer);
@@ -10646,7 +11152,15 @@ fn segment_and_transmit_udp_v4_datagrams(
         let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
         let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
         buf[6..8].copy_from_slice(&csum.to_be_bytes());
-        transmit_udp_datagram_opts(src_ip, dst_ip, buf, net_ns_id, ttl)?;
+        transmit_udp_datagram_tos_opts_if(
+            src_ip,
+            dst_ip,
+            buf,
+            net_ns_id,
+            ttl,
+            dscp_ecn,
+            out_ifindex,
+        )?;
         offset += chunk_len;
     }
     Ok(())
@@ -10666,31 +11180,83 @@ pub fn transmit_udp_datagram_gso_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
+    transmit_udp_datagram_gso_tos_opts_if(
+        src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl, 0, None,
+    )
+}
+
+/// Transmit a serialized UDP datagram with GSO segmentation, explicit TTL, and DSCP/ECN (`IP_TOS`).
+pub fn transmit_udp_datagram_gso_tos_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    gso_size: u16,
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+) -> Result<(), TxError> {
+    transmit_udp_datagram_gso_tos_opts_if(
+        src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl, dscp_ecn, None,
+    )
+}
+
+/// Transmit a serialized UDP datagram with GSO segmentation, explicit TTL, DSCP/ECN (`IP_TOS`),
+/// and optional `IP_PKTINFO` egress interface override (`out_ifindex`).
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_udp_datagram_gso_tos_opts_if(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    gso_size: u16,
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+    out_ifindex: Option<u32>,
+) -> Result<(), TxError> {
     if gso_size == 0
         || datagram.len() <= crate::udp::UDP_HEADER_LEN.saturating_add(usize::from(gso_size))
     {
-        return transmit_udp_datagram_opts(src_ip, dst_ip, datagram, net_ns_id, ttl);
+        return transmit_udp_datagram_tos_opts_if(
+            src_ip,
+            dst_ip,
+            datagram,
+            net_ns_id,
+            ttl,
+            dscp_ecn,
+            out_ifindex,
+        );
     }
-    let bypasses_eth0_gso = nft_has_active_hooks()
+    let forced_non_eth0 = out_ifindex.is_some_and(|i| i != 0 && i != crate::route::IFINDEX_ETH0);
+    let forced_eth0 = out_ifindex == Some(crate::route::IFINDEX_ETH0);
+    let bypasses_eth0_gso = forced_non_eth0
+        || nft_has_active_hooks()
         || dst_ip.is_loopback()
-        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || (!forced_eth0 && is_local_virtual_ip(net_ns_id, dst_ip))
         || tx_net_config(net_ns_id)
             .ok()
             .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
-        || matches!(
-            route_lookup_v4_for_ns(
-                net_ns_id,
-                dst_ip,
-                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
-            ),
-            Some(
-                crate::route::RouteLookupV4::OnLink { ifindex }
-                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
-            ) if crate::is_virtual_ifindex(ifindex)
-        );
+        || (!forced_eth0
+            && matches!(
+                route_lookup_v4_for_ns(
+                    net_ns_id,
+                    dst_ip,
+                    tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+                ),
+                Some(
+                    crate::route::RouteLookupV4::OnLink { ifindex }
+                        | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+                ) if crate::is_virtual_ifindex(ifindex)
+            ));
     if bypasses_eth0_gso {
         return segment_and_transmit_udp_v4_datagrams(
-            src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+            src_ip,
+            dst_ip,
+            datagram,
+            gso_size,
+            net_ns_id,
+            ttl,
+            dscp_ecn,
+            out_ifindex,
         );
     }
     let eth0_mtu = if net_ns_id == 0 {
@@ -10701,7 +11267,7 @@ pub fn transmit_udp_datagram_gso_opts(
     if IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + usize::from(gso_size) > eth0_mtu {
         return Err(TxError::InvalidBuffer);
     }
-    match build_frame_and_transmit_with_gso(
+    match build_frame_and_transmit_with_gso_tos_if(
         Ipv4Proto::Udp,
         src_ip,
         dst_ip,
@@ -10709,13 +11275,22 @@ pub fn transmit_udp_datagram_gso_opts(
         net_ns_id,
         None,
         ttl,
+        dscp_ecn,
         Some(gso_size),
+        out_ifindex,
     ) {
         Err(TxError::InvalidBuffer) => {
             // Cold-ARP on-link miss or oversized DMA frame: segment into ordinary
             // UDP datagrams so neighbor resolution parks and delivers each segment.
             segment_and_transmit_udp_v4_datagrams(
-                src_ip, dst_ip, datagram, gso_size, net_ns_id, ttl,
+                src_ip,
+                dst_ip,
+                datagram,
+                gso_size,
+                net_ns_id,
+                ttl,
+                dscp_ecn,
+                out_ifindex,
             )
         }
         other => other,
@@ -10735,6 +11310,37 @@ pub fn transmit_udp_multicast_opts(
     ttl: u8,
     mcast_loop: bool,
 ) -> Result<(), TxError> {
+    transmit_udp_multicast_tos_opts(src_ip, dst_ip, datagram, net_ns_id, ttl, 0, mcast_loop)
+}
+
+/// Transmit a serialized UDP multicast datagram with explicit IPv4 TTL and DSCP/ECN (`IP_TOS`).
+pub fn transmit_udp_multicast_tos_opts(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+    mcast_loop: bool,
+) -> Result<(), TxError> {
+    transmit_udp_multicast_tos_opts_if(
+        src_ip, dst_ip, datagram, net_ns_id, ttl, dscp_ecn, mcast_loop, None,
+    )
+}
+
+/// Transmit an IPv4 multicast UDP datagram with explicit DSCP/ECN and optional
+/// egress interface index override (`IP_PKTINFO` `ipi_ifindex`).
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_udp_multicast_tos_opts_if(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    datagram: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    dscp_ecn: u8,
+    mcast_loop: bool,
+    out_ifindex_override: Option<u32>,
+) -> Result<(), TxError> {
     if !dst_ip.is_multicast() {
         return Err(TxError::Unreachable);
     }
@@ -10744,7 +11350,8 @@ pub fn transmit_udp_multicast_opts(
     if udp_hdr.length as usize != datagram.len() {
         return Err(TxError::InvalidBuffer);
     }
-    let explicit_loopback_if = src_ip.is_some_and(|ip| ip.is_loopback());
+    let explicit_loopback_if = out_ifindex_override == Some(crate::route::IFINDEX_LO)
+        || (out_ifindex_override.is_none() && src_ip.is_some_and(|ip| ip.is_loopback()));
     // Re-validate caller-supplied source IP against live local interface IPs in
     // `net_ns_id` to prevent unprivileged IPv4 source spoofing (and TOCTOU across
     // interface reconfiguration).
@@ -10764,6 +11371,37 @@ pub fn transmit_udp_multicast_opts(
             s
         }
     });
+    // Validate any explicit interface selection up front.
+    if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
+        if ifidx != crate::route::IFINDEX_LO && ifidx != crate::route::IFINDEX_ETH0 {
+            if !crate::is_virtual_ifindex(ifidx)
+                || resolve_virtual_egress_meta(net_ns_id, ifidx).is_none()
+            {
+                return Err(TxError::Unreachable);
+            }
+        }
+    }
+    // Resolve one authoritative outgoing multicast interface purely from
+    // interface selection (`IP_PKTINFO.ipi_ifindex` / `IP_MULTICAST_IF`) or
+    // default route, independent of `IP_MULTICAST_LOOP` and `ipi_spec_dst`.
+    let mcast_out_ifindex = if explicit_loopback_if {
+        crate::route::IFINDEX_LO
+    } else if let Some(ifidx) = out_ifindex_override.filter(|&i| i != 0) {
+        ifidx
+    } else if crate::socket::netns_eth0_is_up(net_ns_id) {
+        crate::route::IFINDEX_ETH0
+    } else {
+        crate::route::IFINDEX_LO
+    };
+    // For positive TTL, validate wire egress independently of `IP_MULTICAST_LOOP`:
+    // - Wire multicast is supported only on `eth0` (virtual interfaces still allow
+    //   TTL == 0 local loopback delivery with their `rx_ifindex` preserved).
+    // - A loopback source (`127.0.0.0/8`) cannot egress onto `eth0`.
+    if ttl > 0 && mcast_out_ifindex != crate::route::IFINDEX_LO {
+        if mcast_out_ifindex != crate::route::IFINDEX_ETH0 || resolved_src.is_loopback() {
+            return Err(TxError::Unreachable);
+        }
+    }
 
     let Some(fw_table) = try_firewall_table_for_ns(net_ns_id) else {
         return Err(TxError::FirewallDenied);
@@ -10792,13 +11430,14 @@ pub fn transmit_udp_multicast_opts(
         let nft_mcast_lo_ok = if matches!(verdict.action, FirewallAction::Accept) {
             let lo = crate::route::IFINDEX_LO;
             matches!(
-                nft_check_ipv4_parts(
+                nft_check_ipv4_parts_tos(
                     net_ns_id,
                     NF_INET_LOCAL_OUT,
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
+                    dscp_ecn,
                     datagram,
                     &[],
                     0,
@@ -10807,13 +11446,14 @@ pub fn transmit_udp_multicast_opts(
                 ),
                 NftVerdict::Accept
             ) && matches!(
-                nft_check_ipv4_parts(
+                nft_check_ipv4_parts_tos(
                     net_ns_id,
                     NF_INET_POST_ROUTING,
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
+                    dscp_ecn,
                     datagram,
                     &[],
                     0,
@@ -10822,13 +11462,14 @@ pub fn transmit_udp_multicast_opts(
                 ),
                 NftVerdict::Accept
             ) && matches!(
-                nft_check_ipv4_parts(
+                nft_check_ipv4_parts_tos(
                     net_ns_id,
                     NF_INET_PRE_ROUTING,
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
+                    dscp_ecn,
                     datagram,
                     &[],
                     lo,
@@ -10837,13 +11478,14 @@ pub fn transmit_udp_multicast_opts(
                 ),
                 NftVerdict::Accept
             ) && matches!(
-                nft_check_ipv4_parts(
+                nft_check_ipv4_parts_tos(
                     net_ns_id,
                     NF_INET_LOCAL_IN,
                     resolved_src,
                     dst_ip,
                     Ipv4Proto::Udp,
-                    ttl.max(1),
+                    ttl,
+                    dscp_ecn,
                     datagram,
                     &[],
                     lo,
@@ -10857,7 +11499,14 @@ pub fn transmit_udp_multicast_opts(
         };
         if nft_mcast_lo_ok {
             loopback_allowed = true;
-            let _ = socket_table().deliver_udp_multicast(
+            let rx_meta = crate::socket::UdpRxMeta {
+                dst_ip,
+                rx_ifindex: mcast_out_ifindex,
+                ttl,
+                tos: dscp_ecn,
+                realtime_ns: crate::socket::socket_wait_hooks_realtime_ns(),
+            };
+            let _ = socket_table().deliver_udp_multicast_with_meta(
                 NamespaceId(net_ns_id),
                 dst_ip,
                 udp_hdr.dst_port,
@@ -10865,6 +11514,7 @@ pub fn transmit_udp_multicast_opts(
                 udp_hdr.src_port,
                 udp_payload,
                 now_ms,
+                rx_meta,
             );
         } else {
             lo_denied = true;
@@ -10877,7 +11527,11 @@ pub fn transmit_udp_multicast_opts(
     let mut wire_allowed = false;
     let mut wire_denied = false;
     let mut wire_mtu_exceeded = false;
-    if ttl > 0 && !explicit_loopback_if && crate::socket::netns_eth0_is_up(net_ns_id) {
+    if ttl > 0
+        && mcast_out_ifindex == crate::route::IFINDEX_ETH0
+        && !resolved_src.is_loopback()
+        && crate::socket::netns_eth0_is_up(net_ns_id)
+    {
         let eth0_mtu = if net_ns_id == 0 {
             root_eth0_mtu()
         } else {
@@ -10926,13 +11580,14 @@ pub fn transmit_udp_multicast_opts(
                     };
                     let nft_gen_before = nft_current_generation();
                     let wire_nft_ok = matches!(
-                        nft_check_ipv4_parts(
+                        nft_check_ipv4_parts_tos(
                             net_ns_id,
                             NF_INET_LOCAL_OUT,
                             wire_src,
                             dst_ip,
                             Ipv4Proto::Udp,
                             ttl.max(1),
+                            dscp_ecn,
                             wire_dgram,
                             &[],
                             0,
@@ -10941,13 +11596,14 @@ pub fn transmit_udp_multicast_opts(
                         ),
                         NftVerdict::Accept
                     ) && matches!(
-                        nft_check_ipv4_parts(
+                        nft_check_ipv4_parts_tos(
                             net_ns_id,
                             NF_INET_POST_ROUTING,
                             wire_src,
                             dst_ip,
                             Ipv4Proto::Udp,
                             ttl.max(1),
+                            dscp_ecn,
                             wire_dgram,
                             &[],
                             0,
@@ -10958,13 +11614,14 @@ pub fn transmit_udp_multicast_opts(
                     );
                     if wire_nft_ok {
                         wire_allowed = true;
-                        if let Some(frame) = build_multicast_eth_ipv4_frame(
+                        if let Some(frame) = build_multicast_eth_ipv4_frame_tos(
                             cfg.our_mac,
                             wire_src,
                             dst_ip,
                             Ipv4Proto::Udp,
                             wire_dgram,
                             ttl,
+                            dscp_ecn,
                         ) {
                             let mut reply = PreparedReply::new(frame)
                                 .with_deferred_outbound()
@@ -15973,6 +16630,7 @@ mod tests {
             lo_ip,
             Ipv4Proto::Udp,
             64,
+            0,
             udp_drop.as_slice(),
             &stats,
             NamespaceId(TEST_NS),
@@ -15987,6 +16645,7 @@ mod tests {
             lo_ip,
             Ipv4Proto::Udp,
             64,
+            0,
             udp_ok.as_slice(),
             &stats,
             NamespaceId(TEST_NS),

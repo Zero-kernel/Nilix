@@ -369,16 +369,39 @@ pub fn build_ipv6_header(
     traffic_class: u8,
     flow_label: u32,
 ) -> [u8; IPV6_HEADER_LEN] {
+    let eff_hop = if hop_limit == 0 {
+        DEFAULT_IPV6_HOP_LIMIT
+    } else {
+        hop_limit
+    };
+    build_ipv6_header_verbatim(
+        src,
+        dst,
+        next_header,
+        payload_len,
+        eff_hop,
+        traffic_class,
+        flow_label,
+    )
+}
+
+/// Build an IPv6 header writing `hop_limit` verbatim (preserving explicit `0`
+/// for local delivery of `IPV6_HOPLIMIT = 0` cmsgs).
+pub fn build_ipv6_header_verbatim(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: u8,
+    payload_len: u16,
+    hop_limit: u8,
+    traffic_class: u8,
+    flow_label: u32,
+) -> [u8; IPV6_HEADER_LEN] {
     let mut out = [0u8; IPV6_HEADER_LEN];
     let ver_tc_fl: u32 = (6u32 << 28) | ((traffic_class as u32) << 20) | (flow_label & 0x000f_ffff);
     out[0..4].copy_from_slice(&ver_tc_fl.to_be_bytes());
     out[4..6].copy_from_slice(&payload_len.to_be_bytes());
     out[6] = next_header;
-    out[7] = if hop_limit == 0 {
-        DEFAULT_IPV6_HOP_LIMIT
-    } else {
-        hop_limit
-    };
+    out[7] = hop_limit;
     out[8..24].copy_from_slice(&src.0);
     out[24..40].copy_from_slice(&dst.0);
     out

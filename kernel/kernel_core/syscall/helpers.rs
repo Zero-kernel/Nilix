@@ -3402,6 +3402,7 @@ pub(super) fn socket_error_to_syscall(err: net::SocketError) -> SyscallError {
         net::SocketError::NoMemory => SyscallError::ENOMEM,
         // A blocking socket op interrupted by a pending kill -> EINTR.
         net::SocketError::Interrupted => SyscallError::EINTR,
+        net::SocketError::Tx(e) => tx_error_to_syscall(e),
     }
 }
 
