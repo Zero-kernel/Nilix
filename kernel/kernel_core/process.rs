@@ -1458,6 +1458,7 @@ pub trait MmapFileBacking: Send + Sync {
 pub struct SharedFilePages {
     pub backing: Arc<dyn MmapFileBacking>,
     pub writable: AtomicBool,
+    peer_shared: AtomicBool,
     writable_upgrade_lock: spin::Mutex<()>,
     pub base_file_page: u64,
     pub pages: Vec<Option<Arc<mm::PageCacheEntry>>>,
@@ -1479,10 +1480,51 @@ impl SharedFilePages {
         Ok(Self {
             backing,
             writable: AtomicBool::new(writable),
+            peer_shared: AtomicBool::new(false),
             writable_upgrade_lock: spin::Mutex::new(()),
             base_file_page,
             pages,
         })
+    }
+
+    /// Record that a forked peer or split sibling still shares backing pages
+    /// with this mapping even if this `Arc` was replaced (e.g. after file
+    /// growth while `PROT_NONE`), so `msync(MS_SYNC)` keeps using `force_all`.
+    #[inline]
+    pub fn mark_peer_shared(&self) {
+        self.peer_shared.store(true, Ordering::Release);
+    }
+
+    /// Return whether a peer process may hold dirty PTEs on the same shared
+    /// page-cache entries outside this `Arc` reference count.
+    #[inline]
+    pub fn is_peer_shared(&self) -> bool {
+        self.peer_shared.load(Ordering::Acquire)
+    }
+
+    /// Return `true` when every in-EOF page of `[file_offset, file_offset + len)`
+    /// is already pinned in `self.pages` (so `mprotect` Path A can remap this
+    /// retained `SharedFilePages` directly without breaking peer `Arc` sharing).
+    pub fn covers_eof_range(&self, file_offset: u64, len: usize, file_size: u64) -> bool {
+        let vma_start = file_offset / 0x1000;
+        let total_pages = len / 0x1000;
+        let Some(base_slot_u64) = vma_start.checked_sub(self.base_file_page) else {
+            return false;
+        };
+        let base_slot = base_slot_u64 as usize;
+        let Some(end_slot) = base_slot.checked_add(total_pages) else {
+            return false;
+        };
+        if end_slot > self.pages.len() {
+            return false;
+        }
+        for page_idx in 0..total_pages {
+            let page_off = file_offset.saturating_add((page_idx as u64).saturating_mul(0x1000));
+            if page_off < file_size && self.pages[base_slot + page_idx].is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Count materialized `PageCacheEntry` slots intersecting `[file_offset, file_offset + len)`.
@@ -1656,7 +1698,7 @@ impl SharedFilePages {
         sync_to_disk: bool,
         force_all: bool,
     ) -> Result<(), SyscallError> {
-        if !self.writable.load(Ordering::Acquire) {
+        if !self.writable.load(Ordering::Acquire) && !(force_all && self.is_peer_shared()) {
             return Ok(());
         }
         let region_start = self.base_file_page;
@@ -1719,6 +1761,9 @@ impl SharedFilePages {
         let count = page_count.min(avail);
         let writable = self.writable.load(Ordering::Acquire);
         let mut next = Self::try_new(Arc::clone(&self.backing), writable, start_file_page, count)?;
+        if self.is_peer_shared() {
+            next.mark_peer_shared();
+        }
         for idx in 0..count {
             if let Some(ref page) = self.pages[start_slot + idx] {
                 let phys = page.physical_address() as usize;
@@ -1752,6 +1797,9 @@ impl SharedFilePages {
             self.base_file_page,
             total,
         )?;
+        if self.is_peer_shared() || tail.is_peer_shared() {
+            next.mark_peer_shared();
+        }
         for (idx, slot) in self.pages.iter().enumerate() {
             if let Some(ref page) = slot {
                 let phys = page.physical_address() as usize;
