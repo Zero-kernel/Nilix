@@ -9374,6 +9374,18 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 chunk_off += chunk_len;
             }
 
+            // Close the race between pre-unmap DIRTY sampling and PTE teardown,
+            // and stage modified bytes into the backing inode BEFORE detaching
+            // `fr.shared_pages`: every leaf PTE is now gone and the TLB shootdown
+            // has completed (so no concurrent CLONE_VM sibling can issue further
+            // stores), while `shared_file_sfp_hold` still pins every frame.
+            if let Some(Some((ref sfp, file_offset))) = shared_file_sfp_hold {
+                let fp_start = file_offset / 0x1000;
+                let fp_end = fp_start.saturating_add((region_len / 0x1000) as u64);
+                sfp.mark_range_dirty_if_writable(fp_start, fp_end);
+                let _ = sfp.sync_range(fp_start, fp_end, false, true);
+            }
+
             // Step 3: Commit real→PROT_NONE in the shared MmState, releasing the
             // PENDING_MPROTECT claim (prot_none() clears every flag but
             // PROT_NONE). Because we held the claim across the unmap window, the
@@ -9383,7 +9395,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // concurrent cgroup migration can never split the decrement from its
             // uncharge target. Write the LIVE entry length, not the
             // stale Phase-0 region_len.
-            let (transition, detached_sfp) = {
+            let (transition, detached_sfp): (
+                Option<(u64, u64)>,
+                Option<Arc<crate::process::SharedFilePages>>,
+            ) = {
                 let proc = process.lock();
                 let mut mm = mm_arc.lock();
                 match mm.mmap_regions.get(&region_base).copied() {
@@ -9402,14 +9417,21 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 MmapEntry::prot_none(live_len)
                             };
                         }
-                        let detached_sfp = if old.is_file() && old.is_shared() {
-                            mm.file_regions.get_mut(&region_base).and_then(|fr| {
-                                fr.set_demand_paged(false);
-                                fr.shared_pages.take()
-                            })
-                        } else {
-                            None
-                        };
+                        let (detached_sfp, was_demand_shared_file) =
+                            if old.is_file() && old.is_shared() {
+                                mm.file_regions
+                                    .get_mut(&region_base)
+                                    .map(|fr| {
+                                        let was_demand = fr.shared
+                                            && fr.shared_pages.is_none()
+                                            && fr.backing.mmio_phys_range().is_none();
+                                        fr.set_demand_paged(false);
+                                        (fr.shared_pages.take(), was_demand)
+                                    })
+                                    .unwrap_or((None, false))
+                            } else {
+                                (None, false)
+                            };
                         mm.invalidate_lazy_anon_cache();
                         if old.is_lazy_anon() && removed_leaf_count > 0 {
                             mm.lazy_anon_resident_bytes = mm
@@ -9432,11 +9454,19 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         }
                         mm.reclaim_empty_shared_fault_pt_capacity();
                         if old.is_shared() {
-                            (None, detached_sfp)
+                            if was_demand_shared_file && removed_leaf_count > 0 {
+                                let demand_bytes =
+                                    (removed_leaf_count as u64).saturating_mul(0x1000);
+                                mm.elf_charged_bytes =
+                                    mm.elf_charged_bytes.saturating_sub(demand_bytes);
+                                (Some((proc.cgroup_id, demand_bytes)), detached_sfp)
+                            } else {
+                                (None, detached_sfp)
+                            }
                         } else {
                             mm.vm_charged_bytes =
                                 mm.vm_charged_bytes.saturating_sub(live_len as u64);
-                            (Some((proc.cgroup_id, live_len)), detached_sfp)
+                            (Some((proc.cgroup_id, live_len as u64)), detached_sfp)
                         }
                     }
                     _ => {
@@ -9452,8 +9482,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             drop(detached_sfp);
             drop(shared_file_sfp_hold);
 
-            if let Some((uncharge_cgroup_id, uncharge_len)) = transition {
-                cgroup::uncharge_memory(uncharge_cgroup_id, uncharge_len as u64);
+            if let Some((uncharge_cgroup_id, uncharge_bytes)) = transition {
+                cgroup::uncharge_memory(uncharge_cgroup_id, uncharge_bytes);
             }
         }
     }
@@ -15621,7 +15651,11 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
         file_page_end: u64,
     }
 
-    let (mm_root_phys, slices): (u64, vec::Vec<SyncSlice>) = {
+    let (mm_root_phys, slices, sync_only_backings): (
+        u64,
+        vec::Vec<SyncSlice>,
+        vec::Vec<Arc<dyn crate::process::MmapFileBacking>>,
+    ) = {
         let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
         let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
         let (mm_root_phys, mm_arc) = {
@@ -15635,6 +15669,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
 
         let mut cursor = addr;
         let mut out: vec::Vec<SyncSlice> = vec::Vec::new();
+        let mut sync_backings: vec::Vec<Arc<dyn crate::process::MmapFileBacking>> = vec::Vec::new();
 
         // Check preceding VMA whose tail overlaps `addr`.
         if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
@@ -15665,6 +15700,14 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
                                 file_page_start: fp_start,
                                 file_page_end: fp_end,
                             });
+                        } else if sync_to_disk && fr.backing.mmio_phys_range().is_none() {
+                            // Demoted PROT_NONE shared file range: dirty bytes were
+                            // staged into the backing inode on demotion, so MS_SYNC
+                            // must still issue the backing file durability barrier.
+                            sync_backings
+                                .try_reserve(1)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                            sync_backings.push(Arc::clone(&fr.backing));
                         }
                     }
                 }
@@ -15705,6 +15748,11 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
                             file_page_start: fp_start,
                             file_page_end: fp_end,
                         });
+                    } else if sync_to_disk && fr.backing.mmio_phys_range().is_none() {
+                        sync_backings
+                            .try_reserve(1)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        sync_backings.push(Arc::clone(&fr.backing));
                     }
                 }
             }
@@ -15716,7 +15764,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
         if cursor < end {
             return Err(SyscallError::ENOMEM);
         }
-        (mm_root_phys, out)
+        (mm_root_phys, out, sync_backings)
     };
 
     // Perform all file writeback and fsync strictly outside `Process`/`MmState`/`PT_LOCK` (IF=1).
@@ -15744,6 +15792,10 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
             slice.shared_pages.backing.sync_file()?;
         }
     }
+    for backing in &sync_only_backings {
+        backing.sync_file()?;
+    }
+    drop(sync_only_backings);
     drop(slices);
     Ok(0)
 }
