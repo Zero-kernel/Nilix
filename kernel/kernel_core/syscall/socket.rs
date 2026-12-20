@@ -1402,6 +1402,10 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
         crate::net_namespace::device_ownership_matches(device_index, expected_ns_id, expected_gen)
     }
 
+    fn device_tx_gate_open(&self, device_index: u32) -> bool {
+        crate::net_namespace::device_tx_gate_open(device_index)
+    }
+
     /// Hand the net crate namespace `ns_id`'s ARP cache.
     ///
     /// Unknown/destroyed namespace => `None` (fail-closed at the net-side

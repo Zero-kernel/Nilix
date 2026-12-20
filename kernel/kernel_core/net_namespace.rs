@@ -85,6 +85,12 @@ static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 struct DeviceOwnershipSlot {
     owner_ns_id: AtomicU64,
     generation: AtomicU64,
+    /// Non-zero while an ownership transition affecting this device (move,
+    /// promotion to primary, demotion from primary, or Drop re-homing) has not
+    /// yet finished rebinding the owning namespace's primary device, MAC,
+    /// gateway, and ARP cache. While non-zero, TX mint and TX sink checks fail
+    /// closed without acquiring any namespace lock.
+    tx_rebind_inflight: AtomicU32,
 }
 
 impl DeviceOwnershipSlot {
@@ -92,6 +98,7 @@ impl DeviceOwnershipSlot {
         Self {
             owner_ns_id: AtomicU64::new(0),
             generation: AtomicU64::new(1),
+            tx_rebind_inflight: AtomicU32::new(0),
         }
     }
 }
@@ -108,6 +115,86 @@ static DEVICE_OWNERSHIP_LOCK: Mutex<()> = Mutex::new(());
 /// Compile-time guard: `NetNamespace::physical_devices` stores one bit per
 /// physical registry slot without any heap allocation.
 const _: () = assert!(net::MAX_NET_DEVICES <= 64);
+
+/// Close the lock-free TX rebind gate for `device_idx` until its owning
+/// namespace finishes primary-NIC / neighbor-state rebinding.
+#[inline]
+fn tx_gate_close_device(device_idx: usize) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        let _ = slot
+            .tx_rebind_inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            });
+    }
+}
+
+/// Release one TX rebind gate hold on `device_idx` after rebinding completes.
+#[inline]
+fn tx_gate_open_device(device_idx: usize) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        let _ = slot
+            .tx_rebind_inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+}
+
+/// Release one TX rebind gate hold for every device slot set in `mask`.
+#[inline]
+fn tx_gate_open_mask(mask: u64) {
+    for idx in 0..net::MAX_NET_DEVICES {
+        if (mask & (1u64 << idx)) != 0 {
+            tx_gate_open_device(idx);
+        }
+    }
+}
+
+/// Lock-free check: returns `true` iff `device_idx` is not currently blocked
+/// on a primary-NIC / neighbor-state rebind transition.
+#[inline]
+pub fn device_tx_gate_open(device_idx: u32) -> bool {
+    DEVICE_OWNERSHIP
+        .get(device_idx as usize)
+        .is_some_and(|slot| slot.tx_rebind_inflight.load(Ordering::Acquire) == 0)
+}
+
+/// Bump `device_idx`'s seqlock generation (`odd -> even -> odd`) under
+/// `DEVICE_OWNERSHIP_LOCK` without changing its owner, revoking any in-flight
+/// or pinned TX tokens when a device is promoted to or demoted from primary.
+#[inline]
+fn bump_device_generation_locked(device_idx: usize) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        let cur_gen = slot.generation.load(Ordering::Relaxed);
+        slot.generation
+            .store(cur_gen.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot.generation
+            .store(cur_gen.wrapping_add(2), Ordering::Release);
+    }
+}
+
+/// Lowest registered physical slot owned by `ns_id` in `0..check_count` under
+/// `DEVICE_OWNERSHIP_LOCK`.
+#[inline]
+fn primary_device_for_ns_locked(ns_id: u64, check_count: usize) -> Option<usize> {
+    (0..check_count)
+        .find(|&slot| DEVICE_OWNERSHIP[slot].owner_ns_id.load(Ordering::Acquire) == ns_id)
+}
+
+/// Lowest registered physical slot owned by `ns_id` in `0..check_count`
+/// excluding `exclude_idx`, under `DEVICE_OWNERSHIP_LOCK`.
+#[inline]
+fn primary_device_for_ns_excluding_locked(
+    ns_id: u64,
+    exclude_idx: usize,
+    check_count: usize,
+) -> Option<usize> {
+    (0..check_count).find(|&slot| {
+        slot != exclude_idx && DEVICE_OWNERSHIP[slot].owner_ns_id.load(Ordering::Acquire) == ns_id
+    })
+}
 
 /// Transition registered slot `device_idx` to `new_owner_ns_id` under
 /// `DEVICE_OWNERSHIP_LOCK`, bumping the seqlock generation odd -> even -> odd.
@@ -793,13 +880,16 @@ impl NetNamespace {
     /// inverse atomic ownership table under `DEVICE_OWNERSHIP_LOCK` (refusing
     /// to steal a device owned by another non-root namespace).
     pub fn add_device(&self, device_idx: u32) -> Result<(), NetNsError> {
-        let mut quiesce_idx: Option<usize> = None;
+        let mut quiesce_mask: u64 = 0;
+        let mut closed_from_mask: u64 = 0;
+        let mut closed_to_mask: u64 = 0;
         {
             let _guard = DEVICE_OWNERSHIP_LOCK.lock();
             let idx = device_idx as usize;
             if idx < net::MAX_NET_DEVICES {
                 let bit = 1u64 << idx;
                 let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
+                let check_count = net::device_count().min(net::MAX_NET_DEVICES);
                 if self.is_root() {
                     if current_owner == 0
                         && (idx < net::device_count()
@@ -810,9 +900,11 @@ impl NetNamespace {
                     if current_owner != 0 {
                         return Err(NetNsError::DeviceExists);
                     }
+                    tx_gate_close_device(idx);
+                    closed_to_mask |= bit;
+                    quiesce_mask |= bit;
                     self.physical_devices.fetch_or(bit, Ordering::AcqRel);
                     transition_device_owner_locked(idx, 0);
-                    quiesce_idx = Some(idx);
                 } else {
                     if current_owner == self.id.raw()
                         || current_owner != 0
@@ -820,12 +912,41 @@ impl NetNamespace {
                     {
                         return Err(NetNsError::DeviceExists);
                     }
+                    let root_primary_before = primary_device_for_ns_locked(0, check_count);
+                    let root_primary_after =
+                        primary_device_for_ns_excluding_locked(0, idx, check_count);
+                    let self_primary_before =
+                        primary_device_for_ns_locked(self.id.raw(), check_count);
+                    let self_primary_after = Some(match self_primary_before {
+                        Some(p) => p.min(idx),
+                        None => idx,
+                    });
+                    tx_gate_close_device(idx);
+                    closed_to_mask |= bit;
+                    quiesce_mask |= bit;
+                    if root_primary_after != root_primary_before {
+                        if let Some(promoted) = root_primary_after {
+                            tx_gate_close_device(promoted);
+                            bump_device_generation_locked(promoted);
+                            closed_from_mask |= 1u64 << promoted;
+                            quiesce_mask |= 1u64 << promoted;
+                        }
+                    }
+                    if self_primary_after != self_primary_before {
+                        if let Some(demoted) = self_primary_before {
+                            if demoted != idx {
+                                tx_gate_close_device(demoted);
+                                bump_device_generation_locked(demoted);
+                                closed_to_mask |= 1u64 << demoted;
+                                quiesce_mask |= 1u64 << demoted;
+                            }
+                        }
+                    }
                     self.physical_devices.fetch_or(bit, Ordering::AcqRel);
                     ROOT_NET_NAMESPACE
                         .physical_devices
                         .fetch_and(!bit, Ordering::AcqRel);
                     transition_device_owner_locked(idx, self.id.raw());
-                    quiesce_idx = Some(idx);
                 }
             } else {
                 let mut devices = self.devices.write();
@@ -835,8 +956,26 @@ impl NetNamespace {
                 devices.insert(device_idx);
             }
         }
-        if let Some(idx) = quiesce_idx {
-            net::quiesce_device_tx(idx);
+        if quiesce_mask != 0 {
+            for slot in 0..net::MAX_NET_DEVICES {
+                if (quiesce_mask & (1u64 << slot)) != 0 {
+                    net::quiesce_device_tx(slot);
+                }
+            }
+        }
+        if closed_from_mask != 0 {
+            let _cfg_guard = ROOT_NET_NAMESPACE.eth0_config_lock.lock();
+            if ROOT_NET_NAMESPACE.has_physical_eth0() {
+                ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();
+            }
+            tx_gate_open_mask(closed_from_mask);
+        }
+        if closed_to_mask != 0 {
+            let _cfg_guard = self.eth0_config_lock.lock();
+            if self.has_physical_eth0() {
+                self.rebind_primary_physical_mac_if_changed_locked();
+            }
+            tx_gate_open_mask(closed_to_mask);
         }
         Ok(())
     }
@@ -848,7 +987,9 @@ impl NetNamespace {
     /// ownership generation, and drains/flushes any in-flight TX/RX via
     /// `quiesce_device_tx` so no device is orphaned and no stale TX/RX remains.
     pub fn remove_device(&self, device_idx: u32) -> Result<(), NetNsError> {
-        let mut quiesce_idx: Option<usize> = None;
+        let mut quiesce_mask: u64 = 0;
+        let mut closed_self_mask: u64 = 0;
+        let mut closed_root_mask: u64 = 0;
         {
             let _guard = DEVICE_OWNERSHIP_LOCK.lock();
             let idx = device_idx as usize;
@@ -861,8 +1002,38 @@ impl NetNamespace {
                 if !self.is_root() {
                     let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
                     if current_owner == self.id.raw() {
+                        let check_count = net::device_count().min(net::MAX_NET_DEVICES);
+                        let self_primary_before =
+                            primary_device_for_ns_locked(self.id.raw(), check_count);
+                        let self_primary_after =
+                            primary_device_for_ns_excluding_locked(self.id.raw(), idx, check_count);
+                        let root_primary_before = primary_device_for_ns_locked(0, check_count);
+                        let root_primary_after = Some(match root_primary_before {
+                            Some(p) => p.min(idx),
+                            None => idx,
+                        });
+                        tx_gate_close_device(idx);
+                        closed_root_mask |= bit;
+                        quiesce_mask |= bit;
+                        if self_primary_after != self_primary_before {
+                            if let Some(promoted) = self_primary_after {
+                                tx_gate_close_device(promoted);
+                                bump_device_generation_locked(promoted);
+                                closed_self_mask |= 1u64 << promoted;
+                                quiesce_mask |= 1u64 << promoted;
+                            }
+                        }
+                        if root_primary_after != root_primary_before {
+                            if let Some(demoted) = root_primary_before {
+                                if demoted != idx {
+                                    tx_gate_close_device(demoted);
+                                    bump_device_generation_locked(demoted);
+                                    closed_root_mask |= 1u64 << demoted;
+                                    quiesce_mask |= 1u64 << demoted;
+                                }
+                            }
+                        }
                         transition_device_owner_locked(idx, 0);
-                        quiesce_idx = Some(idx);
                     }
                 }
             } else {
@@ -872,11 +1043,25 @@ impl NetNamespace {
                 }
             }
         }
-        if let Some(idx) = quiesce_idx {
-            net::quiesce_device_tx(idx);
-            let _cfg_guard = self.eth0_config_lock.lock();
-            if self.has_physical_eth0() {
-                self.rebind_primary_physical_mac_if_changed_locked();
+        if quiesce_mask != 0 {
+            for slot in 0..net::MAX_NET_DEVICES {
+                if (quiesce_mask & (1u64 << slot)) != 0 {
+                    net::quiesce_device_tx(slot);
+                }
+            }
+            {
+                let _cfg_guard = self.eth0_config_lock.lock();
+                if self.has_physical_eth0() {
+                    self.rebind_primary_physical_mac_if_changed_locked();
+                }
+                tx_gate_open_mask(closed_self_mask);
+            }
+            {
+                let _cfg_guard = ROOT_NET_NAMESPACE.eth0_config_lock.lock();
+                if ROOT_NET_NAMESPACE.has_physical_eth0() {
+                    ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();
+                }
+                tx_gate_open_mask(closed_root_mask);
             }
         }
         Ok(())
@@ -1951,11 +2136,16 @@ fn move_device_core(
     let mut cascade_vlans: Option<net::vlan::DrainedVlans> = None;
     {
         let _move_guard = MOVE_DEVICE_LOCK.lock();
+        let mut closed_from_mask: u64 = 0;
+        let mut closed_to_mask: u64 = 0;
+        let mut quiesce_mask: u64 = 0;
         let from_lost_last_nic = {
             let _guard = DEVICE_OWNERSHIP_LOCK.lock();
             let bit = 1u64 << idx;
+            let from_id = from.id().raw();
+            let to_id = to.id().raw();
             let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
-            if current_owner != from.id().raw() {
+            if current_owner != from_id {
                 return Err(NetNsError::DeviceNotFound);
             }
             if !from.is_root() && (from.physical_devices.load(Ordering::Acquire) & bit) == 0 {
@@ -1963,6 +2153,43 @@ fn move_device_core(
             }
             if !to.is_root() && (to.physical_devices.load(Ordering::Acquire) & bit) != 0 {
                 return Err(NetNsError::DeviceExists);
+            }
+
+            let check_count = registered_count.min(net::MAX_NET_DEVICES);
+            let from_primary_before = primary_device_for_ns_locked(from_id, check_count);
+            let from_primary_after =
+                primary_device_for_ns_excluding_locked(from_id, idx, check_count);
+            let to_primary_before = primary_device_for_ns_locked(to_id, check_count);
+            let to_primary_after = Some(match to_primary_before {
+                Some(p) => p.min(idx),
+                None => idx,
+            });
+
+            // Close TX rebind gates and bump generations on promoted/demoted
+            // primaries BEFORE publishing the ownership swap so there is zero
+            // window where a concurrent TX can resolve a newly promoted NIC
+            // against pre-rebind gateway/ARP state (even when two NICs share
+            // the same MAC on different LANs).
+            tx_gate_close_device(idx);
+            closed_to_mask |= bit;
+            quiesce_mask |= bit;
+            if from_primary_after != from_primary_before {
+                if let Some(promoted) = from_primary_after {
+                    tx_gate_close_device(promoted);
+                    bump_device_generation_locked(promoted);
+                    closed_from_mask |= 1u64 << promoted;
+                    quiesce_mask |= 1u64 << promoted;
+                }
+            }
+            if to_primary_after != to_primary_before {
+                if let Some(demoted) = to_primary_before {
+                    if demoted != idx {
+                        tx_gate_close_device(demoted);
+                        bump_device_generation_locked(demoted);
+                        closed_to_mask |= 1u64 << demoted;
+                        quiesce_mask |= 1u64 << demoted;
+                    }
+                }
             }
 
             // Allocation-free bitmask swap under `DEVICE_OWNERSHIP_LOCK`: cannot
@@ -1977,19 +2204,21 @@ fn move_device_core(
             if !to.is_root() {
                 to.physical_devices.fetch_or(bit, Ordering::AcqRel);
             }
-            transition_device_owner_locked(idx, to.id().raw());
-            let from_id = from.id().raw();
-            let check_count = registered_count.min(net::MAX_NET_DEVICES);
-            (0..check_count)
-                .all(|slot| DEVICE_OWNERSHIP[slot].owner_ns_id.load(Ordering::Acquire) != from_id)
+            transition_device_owner_locked(idx, to_id);
+            from_primary_after.is_none()
         };
 
         // Strong TX drain + one-shot RX ownership-boundary barrier outside
         // `DEVICE_OWNERSHIP_LOCK` (still serialized by `MOVE_DEVICE_LOCK`):
-        // waits for any single in-flight `NetDevice::transmit()` that passed
-        // the sink check before the generation bump, while any pre-move token
-        // arriving afterwards fails closed with `TxError::FirewallDenied`.
-        net::quiesce_device_tx(idx);
+        // waits for any single in-flight `NetDevice::transmit()` on the moved
+        // NIC and any promoted/demoted primary NIC whose generation was bumped,
+        // while any pre-move token arriving afterwards fails closed with
+        // `TxError::FirewallDenied`.
+        for slot in 0..net::MAX_NET_DEVICES {
+            if (quiesce_mask & (1u64 << slot)) != 0 {
+                net::quiesce_device_tx(slot);
+            }
+        }
 
         // Keep source and destination namespaces' primary physical MAC and
         // neighbor/config state coherent after ownership changes:
@@ -2031,6 +2260,7 @@ fn move_device_core(
             if from.has_physical_eth0() {
                 from.rebind_primary_physical_mac_if_changed_locked();
             }
+            tx_gate_open_mask(closed_from_mask);
         }
         // Drop any detached XDP program strictly outside `from.eth0_config_lock`.
         drop(detached_eth0_xdp);
@@ -2044,6 +2274,7 @@ fn move_device_core(
             if to.has_physical_eth0() {
                 to.rebind_primary_physical_mac_if_changed_locked();
             }
+            tx_gate_open_mask(closed_to_mask);
         }
     }
     if let Some(ref drained) = cascade_vlans {
@@ -2099,32 +2330,52 @@ impl Drop for NetNamespace {
             // Uses only the leaf `DEVICE_OWNERSHIP_LOCK` -> `self.devices`
             // locks inside the ownership transition block (no allocation).
             let mut rehomed_mask: u64 = 0;
+            let mut extra_gate_mask: u64 = 0;
             {
                 let _guard = DEVICE_OWNERSHIP_LOCK.lock();
                 let owned_mask = self.physical_devices.swap(0, Ordering::AcqRel);
+                let check_count = net::device_count().min(net::MAX_NET_DEVICES);
+                let root_primary_before = primary_device_for_ns_locked(0, check_count);
                 for idx in 0..net::MAX_NET_DEVICES {
                     let bit = 1u64 << idx;
                     if (owned_mask & bit) != 0
                         && DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire)
                             == self.id.raw()
                     {
-                        transition_device_owner_locked(idx, 0);
+                        tx_gate_close_device(idx);
                         rehomed_mask |= bit;
+                    }
+                }
+                if rehomed_mask != 0 {
+                    let lowest_rehomed = rehomed_mask.trailing_zeros() as usize;
+                    if let Some(old_p) = root_primary_before {
+                        if lowest_rehomed < old_p && (rehomed_mask & (1u64 << old_p)) == 0 {
+                            tx_gate_close_device(old_p);
+                            bump_device_generation_locked(old_p);
+                            extra_gate_mask |= 1u64 << old_p;
+                        }
+                    }
+                    for idx in 0..net::MAX_NET_DEVICES {
+                        if (rehomed_mask & (1u64 << idx)) != 0 {
+                            transition_device_owner_locked(idx, 0);
+                        }
                     }
                 }
                 self.devices.write().clear();
             }
             // After releasing the leaf `DEVICE_OWNERSHIP_LOCK`:
             // 1. Run the shared generation-checked TX/RX ownership boundary
-            //    drain for each re-homed device so old child RX completions are
-            //    recycled immediately and `LAST_RX_OWNER_GEN` advances to root's
-            //    generation before subsequent root traffic arrives (keeping the
-            //    poll-side fallback for any incomplete drain).
-            // 2. Refresh root's primary physical MAC (`network_config().our_mac`
-            //    and surviving root `IFINDEX_ETH0` VLAN sub-interfaces).
-            if rehomed_mask != 0 {
+            //    drain for each re-homed device and any displaced root primary
+            //    so old child RX completions are recycled immediately and any
+            //    in-flight TX on the displaced primary is drained before
+            //    rebind.
+            // 2. Refresh root's primary physical device/MAC (`network_config`
+            //    and surviving root `IFINDEX_ETH0` VLAN sub-interfaces) and
+            //    only then re-open the TX rebind gates.
+            let all_mask = rehomed_mask | extra_gate_mask;
+            if all_mask != 0 {
                 for idx in 0..net::MAX_NET_DEVICES {
-                    if (rehomed_mask & (1u64 << idx)) != 0 {
+                    if (all_mask & (1u64 << idx)) != 0 {
                         net::quiesce_device_tx(idx);
                     }
                 }
@@ -2132,6 +2383,7 @@ impl Drop for NetNamespace {
                 if ROOT_NET_NAMESPACE.has_physical_eth0() {
                     ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();
                 }
+                tx_gate_open_mask(all_mask);
             }
             // Remove the id -> namespace row so the
             // registry tracks live namespaces only. A stale Weak would upgrade
@@ -2829,9 +3081,20 @@ mod tests {
         let b_id = child_b.id().raw();
 
         let (owner0, gen0) = device_ownership_snapshot(0).expect("slot 0 snapshot");
+        let (slot1_owner_before, slot1_gen_before) =
+            device_ownership_snapshot(1).expect("slot 1 snapshot");
         assert_eq!(owner0, 0);
+        assert_eq!(slot1_owner_before, 0);
         assert_eq!(gen0 & 1, 1);
         assert!(device_ownership_matches(0, 0, gen0));
+        assert!(device_tx_gate_open(0));
+        assert!(device_tx_gate_open(1));
+
+        // Verify the lock-free TX rebind gate blocks TX while held and re-opens cleanly.
+        tx_gate_close_device(1);
+        assert!(!device_tx_gate_open(1));
+        tx_gate_open_device(1);
+        assert!(device_tx_gate_open(1));
 
         // Unregistered / out-of-range device index rejected with DeviceNotFound.
         assert_eq!(
@@ -2844,15 +3107,24 @@ mod tests {
             Err(NetNsError::InvalidState)
         );
 
-        // Move device 0: root -> child_a.
+        // Move device 0: root -> child_a (promotes slot 1 as root's primary NIC,
+        // bumping slot 1's generation while gating TX through rebind).
         assert_eq!(move_device_core(0, &root, &child_a, 2), Ok(()));
         assert!(!net_ns_owns_device(0, 0));
         assert!(net_ns_owns_device(a_id, 0));
         let (owner1, gen1) = device_ownership_snapshot(0).expect("slot 0 after move to a");
+        let (slot1_owner_after, slot1_gen_after) =
+            device_ownership_snapshot(1).expect("slot 1 after root promotion");
         assert_eq!(owner1, a_id);
         assert_eq!(gen1, gen0 + 2);
+        assert_eq!(slot1_owner_after, 0);
+        assert_eq!(slot1_gen_after, slot1_gen_before + 2);
         assert!(!device_ownership_matches(0, 0, gen0));
         assert!(device_ownership_matches(0, a_id, gen1));
+        assert!(!device_ownership_matches(1, 0, slot1_gen_before));
+        assert!(device_ownership_matches(1, 0, slot1_gen_after));
+        assert!(device_tx_gate_open(0));
+        assert!(device_tx_gate_open(1));
 
         // Root no longer owns device 0; moving from root again fails DeviceNotFound.
         assert_eq!(

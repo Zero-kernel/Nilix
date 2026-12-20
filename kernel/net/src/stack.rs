@@ -4631,7 +4631,7 @@ impl Default for NetConfig {
 /// child namespace stores and what `tx_net_config` returns for every
 /// namespace. `Copy` by design: dataplane consumers hold an inert
 /// by-value snapshot, never a reference into namespace state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetConfigSnapshot {
     pub our_ip: Ipv4Addr,
     pub our_mac: EthAddr,
@@ -5231,7 +5231,7 @@ fn rebind_root_primary_inner(primary_idx: Option<u32>, hw_mac: EthAddr) -> bool 
         Some(idx) => {
             let prev = state.primary_device_idx.swap(idx, Ordering::AcqRel);
             if prev == u32::MAX {
-                crate::device_index("eth0").is_some_and(|e0| e0 != idx as usize)
+                crate::device_index("eth0").map_or(idx != 0, |e0| e0 != idx as usize)
             } else {
                 prev != idx
             }
@@ -5692,14 +5692,15 @@ mod tx_auth {
 
         /// Lock-free seqlock verification that this token's `(device_index,
         /// owner_ns_id, ownership_gen)` still matches current physical device
-        /// ownership (safe to call while holding an ARP cache mutex).
+        /// ownership and is not gated behind a primary-NIC rebind (safe to
+        /// call while holding an ARP cache mutex).
         #[inline]
         pub(super) fn ownership_still_valid(&self) -> bool {
             crate::socket::netns_device_ownership_matches(
                 self.device_index,
                 self.owner_ns_id,
                 self.ownership_gen,
-            )
+            ) && crate::socket::netns_device_tx_gate_open(self.device_index)
         }
 
         pub(super) fn transmit_ref(&self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
@@ -5708,7 +5709,8 @@ mod tx_auth {
                 self.device_index,
                 self.owner_ns_id,
                 self.ownership_gen,
-            ) {
+            ) || !crate::socket::netns_device_tx_gate_open(self.device_index)
+            {
                 return Err((TxError::FirewallDenied, buf));
             }
             if !super::flush_rx_boundary_under_device_lock(
@@ -5766,6 +5768,9 @@ mod tx_auth {
                         crate::socket::netns_device_ownership(index)
                     {
                         if owner_ns_id == net_ns_id {
+                            if !crate::socket::netns_device_tx_gate_open(index) {
+                                return Err(TxError::FirewallDenied);
+                            }
                             let mac_ok = match required_src_mac {
                                 Some(src_mac) => {
                                     let dev_mac = dev.lock().mac_address();
@@ -5773,7 +5778,14 @@ mod tx_auth {
                                 }
                                 None => true,
                             };
-                            if mac_ok {
+                            if mac_ok
+                                && crate::socket::netns_device_ownership_matches(
+                                    index,
+                                    owner_ns_id,
+                                    ownership_gen,
+                                )
+                                && crate::socket::netns_device_tx_gate_open(index)
+                            {
                                 return Ok(AuthorizedTxDevice {
                                     dev,
                                     device_index: index,
@@ -5781,6 +5793,7 @@ mod tx_auth {
                                     ownership_gen,
                                 });
                             }
+                            return Err(TxError::FirewallDenied);
                         }
                     }
                 }
@@ -5802,6 +5815,9 @@ mod tx_auth {
             }
             if !crate::socket::netns_owns_device(net_ns_id, idx_u32) {
                 continue;
+            }
+            if !crate::socket::netns_device_tx_gate_open(idx_u32) {
+                return Err(TxError::FirewallDenied);
             }
             let Some((dev, reg_idx)) = crate::get_device_by_index_for_tx(idx) else {
                 continue;
@@ -5826,10 +5842,12 @@ mod tx_auth {
                 }
             };
             if dev.lock().mac_address() != configured_mac {
-                continue;
+                return Err(TxError::FirewallDenied);
             }
-            if !crate::socket::netns_device_ownership_matches(idx_u32, owner_ns_id, ownership_gen) {
-                continue;
+            if !crate::socket::netns_device_ownership_matches(idx_u32, owner_ns_id, ownership_gen)
+                || !crate::socket::netns_device_tx_gate_open(idx_u32)
+            {
+                return Err(TxError::FirewallDenied);
             }
             return Ok(AuthorizedTxDevice {
                 dev,
@@ -6437,6 +6455,9 @@ fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
         return Err(TxError::LinkDown);
     }
     let dev = resolve_authorized_tx_device_for_src_mac(net_ns_id, Some(cfg.our_mac.0))?;
+    if tx_net_config(net_ns_id)? != cfg {
+        return Err(TxError::FirewallDenied);
+    }
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(TxError::LinkDown);
     }
@@ -9925,11 +9946,15 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     }
 
     // Honor explicit IP_PKTINFO `ipi_ifindex` egress override before default route selection.
-    let forced_eth0 = if tx_device_pin.is_some() {
+    // Separate an explicit `IFINDEX_ETH0` override (which restricts the source
+    // IP to `cfg_pre.our_ip`) from a physical `tx_device_pin` (e.g., paced TCP
+    // segments whose socket is legitimately bound to a local virtual interface
+    // address routed over `eth0`).
+    let explicit_eth0_override = if tx_device_pin.is_some() {
         if dst_ip.is_loopback() {
             return Err(TxError::FirewallDenied);
         }
-        true
+        out_ifindex_override == Some(crate::route::IFINDEX_ETH0)
     } else {
         match out_ifindex_override.filter(|&i| i != 0) {
             Some(ifidx) if dst_ip.is_loopback() => {
@@ -9982,6 +10007,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
             None => false,
         }
     };
+    let force_physical_egress = explicit_eth0_override || tx_device_pin.is_some();
 
     // Per-namespace loopback (`lo`) delivery for 127.0.0.0/8.
     // Every live namespace owns its own loopback interface even without `eth0`
@@ -10007,8 +10033,8 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     }
 
     // Self-addressed traffic to any local virtual interface IP loops back within the same namespace
-    // unless caller explicitly pinned egress to `eth0`.
-    if !forced_eth0 && is_local_virtual_ip(net_ns_id, dst_ip) {
+    // unless caller explicitly pinned egress to `eth0` or a physical device token.
+    if !force_physical_egress && is_local_virtual_ip(net_ns_id, dst_ip) {
         if !netns_has_live_loopback(net_ns_id) {
             return Err(TxError::LinkDown);
         }
@@ -10030,9 +10056,10 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
 
     // Check per-namespace routing table for a virtual egress route (`veth`, `bridge`,
     // or `tuntap`) BEFORE requiring `eth0` config, so child namespaces without `eth0`
-    // can communicate (skipped when caller explicitly requested `eth0`).
+    // can communicate (skipped when caller explicitly requested `eth0` or pinned a
+    // physical device token).
     let eth0_ip_opt = tx_net_config(net_ns_id).ok().map(|c| c.our_ip);
-    if !forced_eth0 {
+    if !force_physical_egress {
         if let Some(
             crate::route::RouteLookupV4::OnLink { ifindex }
             | crate::route::RouteLookupV4::Gateway { ifindex, .. },
@@ -10141,13 +10168,20 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
             return Err(TxError::FirewallDenied);
         }
     }
+    // Re-verify the addressing/gateway snapshot after minting `dev` (whose TX
+    // rebind gate was observed open with Acquire ordering) so a send that
+    // snapshotted `cfg_pre` before a primary-NIC switch cannot pair the old
+    // LAN's gateway MAC with the newly promoted NIC.
+    if tx_net_config(net_ns_id)? != cfg_pre {
+        return Err(TxError::FirewallDenied);
+    }
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(TxError::LinkDown);
     }
 
     let eth_src = match src_ip_hint.filter(|ip| !ip.is_unspecified()) {
         Some(s) => {
-            if s.is_loopback() || (forced_eth0 && s != cfg_pre.our_ip) {
+            if s.is_loopback() || (explicit_eth0_override && s != cfg_pre.our_ip) {
                 return Err(TxError::Unreachable);
             }
             if s != cfg_pre.our_ip && !is_local_virtual_ip(net_ns_id, s) {
@@ -16621,8 +16655,61 @@ mod tests {
         // Root namespace: admitted by the unregistered-hook arm; a token mints.
         let token = resolve_authorized_tx_device(0)
             .expect("root ns must be admitted by the unregistered-hook arm");
+        let pin = token.device_pin();
         // Dropping an unconsumed token is safe (authorized-but-unsent).
         drop(token);
+
+        // Verify a physical pacing pin does not apply the eth0-only source IP
+        // restriction reserved for explicit `IP_PKTINFO` `IFINDEX_ETH0` overrides:
+        // a TCP socket bound to a local veth address with a physical route to
+        // its peer must pass the source check when pinned, while an explicit
+        // `IFINDEX_ETH0` override still rejects that non-eth0 source as Unreachable.
+        let (veth_a, _veth_b) =
+            crate::veth::create_veth_pair(0, "vethpin0", 0, "vethpin1").expect("create veth pair");
+        let veth_src = Ipv4Addr([10, 241, 0, 1]);
+        crate::veth::add_veth_ipv4(0, veth_a, veth_src, 24).expect("set veth ipv4");
+        let mut tcp_ack = [0u8; TCP_HEADER_MIN_LEN];
+        tcp_ack[0..2].copy_from_slice(&41234u16.to_be_bytes());
+        tcp_ack[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp_ack[12] = 5u8 << 4;
+        tcp_ack[13] = crate::tcp::TCP_FLAG_ACK;
+        let pinned_res = build_frame_and_transmit_with_gso_tos_if_pinned(
+            Ipv4Proto::Tcp,
+            Some(veth_src),
+            Ipv4Addr([10, 0, 2, 2]),
+            &tcp_ack,
+            0,
+            None,
+            64,
+            0,
+            None,
+            None,
+            Some(pin),
+        );
+        assert_ne!(
+            pinned_res,
+            Err(TxError::Unreachable),
+            "pinned paced TCP segment with local veth source IP must not fail eth0-only source check"
+        );
+        let explicit_res = build_frame_and_transmit_with_gso_tos_if_pinned(
+            Ipv4Proto::Tcp,
+            Some(veth_src),
+            Ipv4Addr([10, 0, 2, 2]),
+            &tcp_ack,
+            0,
+            None,
+            64,
+            0,
+            None,
+            Some(crate::route::IFINDEX_ETH0),
+            None,
+        );
+        assert_eq!(
+            explicit_res,
+            Err(TxError::Unreachable),
+            "explicit IP_PKTINFO IFINDEX_ETH0 override must still reject non-eth0 source IP"
+        );
+        let _ = crate::veth::delete_veth_link(0, veth_a);
     }
 
     #[test]

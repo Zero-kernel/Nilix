@@ -705,6 +705,12 @@ pub trait NetNsDeviceHooks: Send + Sync {
     ) -> bool {
         self.device_ownership(device_index) == Some((expected_ns_id, expected_gen))
     }
+
+    /// Lock-free check: returns `true` iff `device_index` is not currently
+    /// gated behind an in-flight primary-NIC / neighbor-state rebind.
+    fn device_tx_gate_open(&self, _device_index: u32) -> bool {
+        true
+    }
 }
 
 static NETNS_DEVICE_HOOKS: spin::Once<&'static dyn NetNsDeviceHooks> = spin::Once::new();
@@ -765,6 +771,16 @@ pub fn netns_device_ownership_matches(
                 && expected_gen == 1
                 && (device_index as usize) < crate::MAX_NET_DEVICES
         }
+    }
+}
+
+/// Lock-free check verifying that `device_index` is not currently gated behind
+/// an in-flight primary-NIC / neighbor-state rebind transition.
+#[inline]
+pub fn netns_device_tx_gate_open(device_index: u32) -> bool {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.device_tx_gate_open(device_index),
+        None => (device_index as usize) < crate::MAX_NET_DEVICES,
     }
 }
 
