@@ -377,6 +377,11 @@ pub struct VirtioNetDevice {
     /// deferred until a process-context receive/replenish call can block and
     /// release DMA owners safely.
     queue_fault_pending: bool,
+    /// Set when an ownership-boundary reset did not receive hardware
+    /// acknowledgement within the bounded spin window. Blocks all queue
+    /// submissions and completions until a subsequent flush observes reset
+    /// acknowledgement and reinitializes the queues.
+    ownership_reset_pending: bool,
 }
 
 /// Network device statistics.
@@ -584,6 +589,7 @@ impl VirtioNetDevice {
             dma_activated: false,
             teardown_complete: false,
             queue_fault_pending: false,
+            ownership_reset_pending: false,
         })
     }
 
@@ -1066,7 +1072,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn transmit(&mut self, mut buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
-        if self.teardown_complete || self.tx_queue.is_fatal() {
+        if self.teardown_complete || self.ownership_reset_pending || self.tx_queue.is_fatal() {
             return Err((TxError::LinkDown, buf));
         }
         // Validate buffer
@@ -1157,7 +1163,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn reclaim_tx(&mut self) -> usize {
-        if self.teardown_complete || self.queue_fault_pending {
+        if self.teardown_complete || self.queue_fault_pending || self.ownership_reset_pending {
             return 0;
         }
         let mut reclaimed = 0;
@@ -1185,7 +1191,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn tx_queue_space(&self) -> usize {
-        if self.queue_fault_pending || self.teardown_complete {
+        if self.queue_fault_pending || self.teardown_complete || self.ownership_reset_pending {
             return 0;
         }
         // Each TX needs 2 descriptors
@@ -1193,7 +1199,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn receive(&mut self) -> Result<Option<NetBuf>, RxError> {
-        if self.teardown_complete {
+        if self.teardown_complete || self.ownership_reset_pending {
             return Err(RxError::LinkDown);
         }
         if self.queue_fault_pending || self.rx_queue.is_fatal() || self.tx_queue.is_fatal() {
@@ -1255,7 +1261,9 @@ impl NetDevice for VirtioNetDevice {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         if !reset_ok {
             // RF186-4: never release in-flight DMA buffers or advance the
-            // ownership boundary without hardware reset acknowledgement.
+            // ownership boundary without hardware reset acknowledgement, and
+            // block all new TX/RX queue submissions until a retry succeeds.
+            self.ownership_reset_pending = true;
             return false;
         }
 
@@ -1337,12 +1345,16 @@ impl NetDevice for VirtioNetDevice {
             self.teardown_complete = true;
             self.link = LinkStatus::DOWN;
         }
+        self.ownership_reset_pending = false;
         true
     }
 
     fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize {
         if self.teardown_complete {
             self.return_quarantined_rx_buffers(pool);
+            return 0;
+        }
+        if self.ownership_reset_pending {
             return 0;
         }
         if self.queue_fault_pending || self.rx_queue.is_fatal() || self.tx_queue.is_fatal() {
@@ -1461,7 +1473,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn poll(&mut self) -> bool {
-        if self.teardown_complete || self.queue_fault_pending {
+        if self.teardown_complete || self.queue_fault_pending || self.ownership_reset_pending {
             return false;
         }
         let tx_done = self.reclaim_tx();

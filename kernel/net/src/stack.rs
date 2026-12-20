@@ -10276,6 +10276,41 @@ fn preflight_prepared_reply(reply: &PreparedReply, now_ms: u64) -> Result<u64, T
     if reply.is_empty() || reply.len() > DMA_PAGE_SIZE {
         return Err(TxError::InvalidBuffer);
     }
+    // Recheck the live namespace `eth0` MTU for prepared IPv4/IPv6 frames
+    // (accounting for Ethernet and any 802.1Q VLAN tag) so frames parked
+    // before an MTU decrease are rejected prior to queue submission.
+    if reply.frame.len() >= ETH_HEADER_SIZE {
+        let ethertype = u16::from_be_bytes([reply.frame[12], reply.frame[13]]);
+        let ip_payload_len = if ethertype == ETHERTYPE_IPV4 || ethertype == ETHERTYPE_IPV6 {
+            Some(reply.frame.len() - ETH_HEADER_SIZE)
+        } else if ethertype == crate::ethernet::ETHERTYPE_VLAN
+            && reply.frame.len() >= ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN
+        {
+            let inner = u16::from_be_bytes([reply.frame[16], reply.frame[17]]);
+            if inner == ETHERTYPE_IPV4 || inner == ETHERTYPE_IPV6 {
+                Some(reply.frame.len() - (ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ip_len) = ip_payload_len {
+            let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+            if ip_len > eth0_mtu {
+                return Err(TxError::InvalidBuffer);
+            }
+            if reply.out_ifindex != 0 && crate::vlan::is_vlan_ifindex(reply.out_ifindex) {
+                if let Some((vlan_mtu, _, _)) =
+                    resolve_virtual_egress_meta(net_ns_id, reply.out_ifindex)
+                {
+                    if ip_len > vlan_mtu as usize {
+                        return Err(TxError::InvalidBuffer);
+                    }
+                }
+            }
+        }
+    }
     match egress_firewall_allows_prepared(
         reply,
         net_ns_id,
@@ -15205,6 +15240,9 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         // new owner's first arriving packets.
         if LAST_RX_OWNER_GEN[dev_idx].load(Ordering::Acquire) != owner_gen {
             let drained = dev.flush_rx_boundary_if_needed(owner_ns_id, owner_gen, pool);
+            if !drained {
+                continue;
+            }
             if let Some(pool) = pool {
                 if let rx_auth::ReplenishOutcome::Attempted { requested, posted } =
                     dev.replenish_to_cap(pool)
@@ -15215,9 +15253,6 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                             .fetch_add(1, Ordering::Relaxed);
                     }
                 }
-            }
-            if !drained {
-                continue;
             }
         }
         // Pre-service completions even when the budget is already spent:
@@ -18220,6 +18255,56 @@ mod tests {
         assert_eq!(
             resolve_virtual_egress_meta(0, vlan_if).map(|(m, _, _)| m),
             Some(1200)
+        );
+        // Verify prepared IPv4 frames (untagged and 802.1Q VLAN-tagged) parked
+        // at MTU 1500 are rejected by `preflight_prepared_reply` once `eth0`
+        // MTU is lowered to 1200.
+        let udp_1300_ip = {
+            let mut pkt = alloc::vec![0u8; IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + 1300];
+            let hdr = build_ipv4_header(
+                local_ip,
+                remote_ip,
+                Ipv4Proto::Udp,
+                (crate::udp::UDP_HEADER_LEN + 1300) as u16,
+                64,
+            );
+            pkt[..IPV4_HEADER_MIN_LEN].copy_from_slice(&hdr);
+            let udp_len = (crate::udp::UDP_HEADER_LEN + 1300) as u16;
+            pkt[IPV4_HEADER_MIN_LEN..IPV4_HEADER_MIN_LEN + 2]
+                .copy_from_slice(&40000u16.to_be_bytes());
+            pkt[IPV4_HEADER_MIN_LEN + 2..IPV4_HEADER_MIN_LEN + 4]
+                .copy_from_slice(&53u16.to_be_bytes());
+            pkt[IPV4_HEADER_MIN_LEN + 4..IPV4_HEADER_MIN_LEN + 6]
+                .copy_from_slice(&udp_len.to_be_bytes());
+            pkt
+        };
+        let plain_eth = crate::build_ethernet_frame(
+            EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]),
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            ETHERTYPE_IPV4,
+            &udp_1300_ip,
+        );
+        let mut plain_reply = PreparedReply::new(
+            WirePacket::try_copy_from_slice(&plain_eth).expect("plain prepared frame"),
+        );
+        plain_reply.tx_context = Some(0);
+        assert_eq!(
+            preflight_prepared_reply(&plain_reply, 0),
+            Err(TxError::InvalidBuffer)
+        );
+        let vlan_eth = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+            EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]),
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            crate::ethernet::VlanTag::new(1200),
+            ETHERTYPE_IPV4,
+            &[&udp_1300_ip],
+        )
+        .expect("vlan prepared frame");
+        let mut vlan_reply = PreparedReply::new(vlan_eth);
+        vlan_reply.tx_context = Some(0);
+        assert_eq!(
+            preflight_prepared_reply(&vlan_reply, 0),
+            Err(TxError::InvalidBuffer)
         );
         let _ = crate::vlan::delete_vlan(0, vlan_if);
     }
