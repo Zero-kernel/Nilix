@@ -9705,33 +9705,33 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 MmapEntry::prot_none(live_len)
                             };
                         }
-                        let (detached_sfp, detached_lease, was_demand_shared_file) = if old
-                            .is_file()
-                            && old.is_shared()
-                        {
-                            mm.file_regions
-                                .get_mut(&region_base)
-                                .map(|fr| {
-                                    let was_demand = fr.shared
-                                        && fr.shared_pages.is_none()
-                                        && fr.backing.mmio_phys_range().is_none();
-                                    fr.set_demand_paged(false);
-                                    // Once our own dirty pages staged cleanly, detach both
-                                    // `shared_pages` and our writable-peer lease so `F_SEAL_WRITE`
-                                    // is unblocked and peers no longer see a stale writer; any
-                                    // live peer keeps its own independent registration in
-                                    // `fr.peer_state` for subsequent `msync(MS_SYNC)`.
-                                    let (detached, lease) = if shared_stage_ok {
-                                        (fr.shared_pages.take(), fr.set_writable_peer_lease(None))
-                                    } else {
-                                        (None, None)
-                                    };
-                                    (detached, lease, was_demand)
-                                })
-                                .unwrap_or((None, None, false))
-                        } else {
-                            (None, None, false)
-                        };
+                        let (detached_sfp, detached_lease, was_demand_shared_file) =
+                            if old.is_file() && old.is_shared() {
+                                mm.file_regions
+                                    .get_mut(&region_base)
+                                    .map(|fr| {
+                                        let was_demand = fr.shared
+                                            && fr.shared_pages.is_none()
+                                            && fr.backing.mmio_phys_range().is_none();
+                                        fr.set_demand_paged(false);
+                                        // All PTEs for this VMA have been unmapped and DIRTY bits
+                                        // harvested, so always retire our writable-peer lease here
+                                        // (preventing forced peer writeback on clean/sparse pages).
+                                        // Detach `shared_pages` only when staging succeeded; on
+                                        // staging failure keep `shared_pages` pinned so `known_sfps`
+                                        // can retry only genuinely dirty pages on the next `msync`.
+                                        let lease = fr.set_writable_peer_lease(None);
+                                        let detached = if shared_stage_ok {
+                                            fr.shared_pages.take()
+                                        } else {
+                                            None
+                                        };
+                                        (detached, lease, was_demand)
+                                    })
+                                    .unwrap_or((None, None, false))
+                            } else {
+                                (None, None, false)
+                            };
                         mm.invalidate_lazy_anon_cache();
                         if old.is_lazy_anon() && removed_leaf_count > 0 {
                             mm.lazy_anon_resident_bytes = mm
