@@ -1981,9 +1981,14 @@ fn move_device_core(
         // - If `from` still owns another physical NIC (or root regained one via
         //   concurrent child Drop), rebind to its current primary NIC's MAC.
         // - Rebind `to` to its current primary physical NIC's MAC.
+        let mut detached_eth0_xdp = None;
         {
             let _cfg_guard = from.eth0_config_lock.lock();
             if from_lost_last_nic || !from.has_physical_eth0() {
+                detached_eth0_xdp = Some(crate::syscall::detach_xdp_for_ifindex(
+                    from.id.0,
+                    net::IFINDEX_ETH0,
+                ));
                 let drained = net::vlan::delete_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
                 for &vidx in drained.as_slice() {
                     from.remove_routes_for_ifindex(vidx);
@@ -2008,6 +2013,13 @@ fn move_device_core(
             }
             if from.has_physical_eth0() {
                 from.rebind_primary_physical_mac_if_changed_locked();
+            }
+        }
+        // Drop any detached XDP program strictly outside `from.eth0_config_lock`.
+        drop(detached_eth0_xdp);
+        if let Some(ref drained) = cascade_vlans {
+            for &vidx in drained.as_slice() {
+                drop(crate::syscall::detach_xdp_for_ifindex(from.id.0, vidx));
             }
         }
         {
@@ -2121,6 +2133,7 @@ impl Drop for NetNamespace {
             let _ = net::bridge::bridge_drain_ns(self.id.0);
             net::tuntap::tuntap_drain_ns(self.id.0);
             net::vlan::vlan_drain_ns(self.id.0);
+            crate::syscall::drain_xdp_for_netns(self.id.0);
             net::packet_sock::packet_sock_drain_ns(self.id.0);
             net::veth::veth_drain_ns_each(self.id.0, |peer_ns_id, peer_ifindex| {
                 if peer_ns_id == 0 {
