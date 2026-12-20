@@ -4194,13 +4194,17 @@ impl Inode for RamFsInode {
                 self.publish_write_to_page_cache(offset, data_in);
 
                 // Update metadata (skip `meta.write()` on same-ms in-place overwrites).
-                let now_ms = kernel_core::current_timestamp_ms();
+                let now_ns = kernel_core::time::realtime_ns();
+                let now_ms = now_ns / 1_000_000;
                 if required_len > current_len
                     || self.cached_write_ms.load(Ordering::Acquire) != now_ms
                 {
                     let mut meta = self.meta.write();
                     meta.size = state.len() as u64;
-                    let now = TimeSpec::from_ms(now_ms);
+                    let now = TimeSpec {
+                        sec: (now_ns / 1_000_000_000) as i64,
+                        nsec: (now_ns % 1_000_000_000) as i64,
+                    };
                     meta.mtime = now;
                     meta.ctime = now;
                     self.cached_write_ms.store(now_ms, Ordering::Release);
@@ -4703,6 +4707,7 @@ impl Inode for RamFsInode {
                 let now = TimeSpec::now();
                 meta.mtime = now;
                 meta.ctime = now;
+                self.cached_write_ms.store(u64::MAX, Ordering::Release);
             }
         }
         if let Some(gen) = snap_gen {
@@ -6573,6 +6578,106 @@ mod tests {
         }
         assert_eq!(nonexec_mfd.add_seals(F_SEAL_EXEC), Ok(()));
         assert_eq!(nonexec_mfd.get_seals(), Ok(F_SEAL_EXEC));
+    }
+
+    #[test]
+    fn ramfs_timestamps_use_realtime_across_create_write_and_setattr() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct WallClockRestore(u64);
+        impl Drop for WallClockRestore {
+            fn drop(&mut self) {
+                if self.0 == 0 {
+                    kernel_core::time::set_wall_clock_epoch_secs(0);
+                } else {
+                    let target = self.0.saturating_add(kernel_core::time::monotonic_ns());
+                    let _ = kernel_core::time::set_wall_clock_ns(target);
+                }
+            }
+        }
+        let _restore = WallClockRestore(kernel_core::time::wall_clock_offset_ns());
+
+        const EPOCH_1: u64 = 1_760_000_000;
+        const EPOCH_2: u64 = 1_760_000_050;
+        kernel_core::time::set_wall_clock_epoch_secs(EPOCH_1);
+
+        let fs = RamFs::try_new().expect("create ramfs");
+        let root = fs.root_inode();
+        let file = {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            fs.create(&root, "ts.txt", FileMode::regular(0o644), &setup)
+                .expect("create file")
+        };
+
+        // 1. Creation stamps atime/mtime/ctime with CLOCK_REALTIME.
+        let st_create = file.stat().expect("stat after create");
+        assert!(st_create.atime.sec >= EPOCH_1 as i64);
+        assert_eq!(
+            (st_create.mtime.sec, st_create.mtime.nsec),
+            (st_create.atime.sec, st_create.atime.nsec)
+        );
+        assert_eq!(
+            (st_create.ctime.sec, st_create.ctime.nsec),
+            (st_create.atime.sec, st_create.atime.nsec)
+        );
+
+        // 2. Extending write + subsequent in-place overwrite after wall-clock step
+        //    must both stamp CLOCK_REALTIME (bypassing cached_write_ms stale ticks).
+        assert_eq!(file.write_at(0, b"hello").expect("write extend"), 5);
+        let st_w1 = file.stat().expect("stat after write 1");
+        assert!(st_w1.mtime.sec >= EPOCH_1 as i64);
+        assert_eq!(
+            (st_w1.ctime.sec, st_w1.ctime.nsec),
+            (st_w1.mtime.sec, st_w1.mtime.nsec)
+        );
+
+        kernel_core::time::set_wall_clock_epoch_secs(EPOCH_2);
+        assert_eq!(file.write_at(0, b"HELLO").expect("write overwrite"), 5);
+        let st_w2 = file.stat().expect("stat after write 2");
+        assert!(st_w2.mtime.sec >= EPOCH_2 as i64);
+        assert_eq!(
+            (st_w2.ctime.sec, st_w2.ctime.nsec),
+            (st_w2.mtime.sec, st_w2.mtime.nsec)
+        );
+
+        // 3. utimensat(UTIME_NOW) / touch keeps mtime and ctime on the same realtime clock.
+        let touch_now = TimeSpec::realtime_now();
+        {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            file.setattr(
+                &SetAttr {
+                    atime: Some(touch_now),
+                    mtime: Some(touch_now),
+                    ..SetAttr::default()
+                },
+                &setup,
+            )
+            .expect("touch setattr");
+        }
+        let st_touch = file.stat().expect("stat after touch");
+        assert!(st_touch.mtime.sec >= EPOCH_2 as i64);
+        assert!(st_touch.ctime.sec >= st_touch.mtime.sec);
+        assert!((st_touch.ctime.sec - st_touch.mtime.sec) <= 1);
+
+        // 4. Explicit past mtime updates mtime while ctime stays on CLOCK_REALTIME.
+        {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            file.setattr(
+                &SetAttr {
+                    mtime: Some(TimeSpec::new(1_600_000_000, 0)),
+                    ..SetAttr::default()
+                },
+                &setup,
+            )
+            .expect("past mtime setattr");
+        }
+        let st_past = file.stat().expect("stat after past mtime");
+        assert_eq!(st_past.mtime.sec, 1_600_000_000);
+        assert!(st_past.ctime.sec >= EPOCH_2 as i64);
     }
 }
 

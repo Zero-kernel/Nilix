@@ -450,6 +450,14 @@ pub fn wall_clock_offset_ns() -> u64 {
     WALL_CLOCK_OFFSET_NS.load(Ordering::Acquire)
 }
 
+/// System boot timestamp in Unix epoch seconds (`(realtime_ns - monotonic_ns) / 1e9`),
+/// matching Linux `getboottime64().tv_sec` for `/proc/stat` `btime`.
+/// Tracks `set_wall_clock_epoch_secs()` at boot and `clock_settime()`/`settimeofday()`.
+#[inline]
+pub fn boot_time_secs() -> u64 {
+    wall_clock_offset_ns() / 1_000_000_000
+}
+
 /// Read the authoritative hardware monotonic clock source directly (HPET MMIO).
 #[inline]
 fn raw_hardware_monotonic_ns() -> Option<u64> {

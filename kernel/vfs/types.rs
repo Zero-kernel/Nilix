@@ -190,13 +190,14 @@ impl TimeSpec {
         }
     }
 
-    /// Get current time from kernel timer
+    /// Get current wall-clock POSIX epoch time (`CLOCK_REALTIME`) for filesystem timestamps.
+    #[inline]
     pub fn now() -> Self {
-        let ms = kernel_core::current_timestamp_ms();
-        Self::from_ms(ms)
+        Self::realtime_now()
     }
 
     /// Get wall-clock POSIX epoch time (`CLOCK_REALTIME`) for filesystem timestamps.
+    #[inline]
     pub fn realtime_now() -> Self {
         let ns = kernel_core::time::realtime_ns();
         Self {

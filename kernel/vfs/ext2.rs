@@ -356,6 +356,15 @@ fn encode_ext2_timestamp(sec: i64) -> Result<u32, FsError> {
 fn decode_ext2_timestamp(raw: u32) -> i64 {
     (raw as i32) as i64
 }
+
+/// Encode the current `CLOCK_REALTIME` second into Ext2's signed 32-bit on-disk
+/// timestamp, clamping post-2038 values to `i32::MAX` instead of wrapping negative.
+#[inline]
+pub(super) fn ext2_now_timestamp() -> u32 {
+    let sec = TimeSpec::now().sec;
+    encode_ext2_timestamp(sec.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+        .unwrap_or(i32::MAX as u32)
+}
 /// Metadata homes of an indirect data transaction: bitmap, group descriptor,
 /// superblock, mapping block, inode.
 const INDIRECT_DATA_METADATA_BLOCKS: usize = 5;
@@ -18721,7 +18730,7 @@ impl Ext2Fs {
             // transaction records that preimage; the legacy create cannot.
             return Err(FsError::NoSpace);
         }
-        let now = TimeSpec::now();
+        let now = ext2_now_timestamp();
         let mut new_inode_raw = Ext2InodeRaw::default();
         new_inode_raw.mode = on_disk_mode as u16;
         let creator_os = fs.superblock.read().creator_os;
@@ -18732,14 +18741,14 @@ impl Ext2Fs {
         };
         new_inode_raw.set_owner_ids(creator_os, context.uid, gid)?;
         new_inode_raw.links_count = 1;
-        new_inode_raw.atime = now.sec as u32;
-        new_inode_raw.ctime = now.sec as u32;
-        new_inode_raw.mtime = now.sec as u32;
+        new_inode_raw.atime = now;
+        new_inode_raw.ctime = now;
+        new_inode_raw.mtime = now;
 
         // Parent transition: mtime/ctime bump; size/blocks unchanged (Case A).
         let mut new_parent_inode = committed_parent;
-        new_parent_inode.mtime = now.sec as u32;
-        new_parent_inode.ctime = now.sec as u32;
+        new_parent_inode.mtime = now;
+        new_parent_inode.ctime = now;
 
         // Free-count transitions (checked_sub, no u16/u32 wrap).
         let new_group_desc = Ext2GroupDesc {
@@ -19557,10 +19566,10 @@ impl FileSystem for Ext2Fs {
                         .all(|byte| *byte == 0)
                 {
                     // Parent transition: mtime/ctime bump; size/blocks unchanged.
-                    let now = TimeSpec::now();
+                    let now = ext2_now_timestamp();
                     let mut new_parent_inode = committed_parent;
-                    new_parent_inode.mtime = now.sec as u32;
-                    new_parent_inode.ctime = now.sec as u32;
+                    new_parent_inode.mtime = now;
+                    new_parent_inode.ctime = now;
 
                     if journal.contains_physical(dir_block_home)
                         || journal.contains_physical(parent_target.block)
@@ -21115,10 +21124,7 @@ impl Ext2Inode {
         if let Some(mtime) = encoded_mtime {
             next_raw.mtime = mtime;
         }
-        let realtime_sec = TimeSpec::realtime_now().sec;
-        next_raw.ctime =
-            encode_ext2_timestamp(realtime_sec.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
-                .unwrap_or(i32::MAX as u32);
+        next_raw.ctime = ext2_now_timestamp();
 
         let result = fs.commit_metadata_transaction(
             journal,
@@ -21200,7 +21206,7 @@ impl Ext2Inode {
                 return Err(FsError::ReadOnly);
             }
             fs.check_tree_size(&raw_guard, new_size)?;
-            let trunc_now = TimeSpec::now().sec as u32;
+            let trunc_now = ext2_now_timestamp();
             let on_disk_size =
                 ((raw_guard.size_high_or_dir_acl as u64) << 32) | u64::from(raw_guard.size_lo);
             if new_size == 0 && on_disk_size == 0 && raw_guard.blocks_lo == 0 {
@@ -21265,7 +21271,7 @@ impl Ext2Inode {
         fs.check_tree_size(&raw_guard, old_size)?;
         fs.check_tree_size(&raw_guard, new_size)?;
 
-        let now = TimeSpec::now();
+        let now = ext2_now_timestamp();
         if (raw_guard.flags & EXT4_EXTENTS_FL) != 0 {
             let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
             return fs.extent_truncate_locked(
@@ -21277,15 +21283,15 @@ impl Ext2Inode {
                 old_size,
                 prev_logical,
                 new_size,
-                now.sec as u32,
+                now,
             );
         }
         let stamped = |raw: &Ext2InodeRaw, size: u64| {
             let mut next = *raw;
             next.size_lo = size as u32;
             next.size_high_or_dir_acl = (size >> 32) as u32;
-            next.mtime = now.sec as u32;
-            next.ctime = now.sec as u32;
+            next.mtime = now;
+            next.ctime = now;
             next
         };
 
@@ -21378,7 +21384,7 @@ impl Ext2Inode {
                     first_freed,
                     disk_size,
                     new_size,
-                    now.sec as u32,
+                    now,
                     &mut scratch,
                 )? {
                     disk_size = step_size;
@@ -22362,7 +22368,7 @@ impl Ext2Inode {
         let mut scratch_opt: Option<Ext2MutationScratch> = None;
         let mut written = 0usize;
         let mut cursor = offset;
-        let now_sec = TimeSpec::now().sec as u32;
+        let now_sec = ext2_now_timestamp();
 
         while written < data.len() {
             let block_idx = match u32::try_from(cursor / PAGE_SIZE as u64) {
@@ -23688,7 +23694,7 @@ impl Ext2Inode {
                     u64::from(committed_raw.size_lo)
                 };
                 let published_size = on_disk_size.max(chunk_end);
-                let ts = timestamp_override.unwrap_or_else(|| TimeSpec::now().sec as u32);
+                let ts = timestamp_override.unwrap_or_else(ext2_now_timestamp);
                 let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
                 if let Err(error) = fs.extent_write_chunk_locked(
                     self,
@@ -23727,7 +23733,7 @@ impl Ext2Inode {
             let mut next_raw = committed_raw;
             next_raw.size_lo = published_size as u32;
             next_raw.size_high_or_dir_acl = (published_size >> 32) as u32;
-            let ts = timestamp_override.unwrap_or_else(|| TimeSpec::now().sec as u32);
+            let ts = timestamp_override.unwrap_or_else(ext2_now_timestamp);
             if !(data_only && phys_block.is_some() && published_size == on_disk_size) {
                 next_raw.mtime = ts;
                 next_raw.ctime = ts;

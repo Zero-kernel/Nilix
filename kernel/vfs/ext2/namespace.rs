@@ -2353,7 +2353,7 @@ impl Ext2Fs {
             drop(chain);
         }
         let old_head = self.superblock.read().last_orphan;
-        let now = TimeSpec::now().sec as u32;
+        let now = super::ext2_now_timestamp();
         let next_child = if use_unlink_free {
             Ext2InodeRaw::default()
         } else {
@@ -2605,7 +2605,7 @@ impl Ext2Fs {
         drop(chain);
 
         let old_head = self.superblock.read().last_orphan;
-        let now = TimeSpec::now().sec as u32;
+        let now = super::ext2_now_timestamp();
         let mut next_dest = *dest_raw;
         next_dest.links_count = if dir_overwrite {
             0
@@ -2869,7 +2869,7 @@ impl Ext2Fs {
                 };
 
             let old_head = self.superblock.read().last_orphan;
-            let now = TimeSpec::now().sec as u32;
+            let now = super::ext2_now_timestamp();
             let mut next_parent = *parent_raw;
             next_parent.mtime = now;
             next_parent.ctime = now;
@@ -3069,7 +3069,7 @@ impl Ext2Fs {
         };
 
         let old_head = self.superblock.read().last_orphan;
-        let now = TimeSpec::now().sec as u32;
+        let now = super::ext2_now_timestamp();
         let mut next_old_parent = *old_parent_raw;
         next_old_parent.links_count = next_old_parent
             .links_count
@@ -3319,7 +3319,7 @@ impl Ext2Fs {
         drop(chain);
 
         let old_head = self.superblock.read().last_orphan;
-        let now = TimeSpec::now().sec as u32;
+        let now = super::ext2_now_timestamp();
         let mut next_dest = *dest_raw;
         next_dest.links_count = 0;
         next_dest.dtime = old_head;
@@ -3494,7 +3494,7 @@ impl Ext2Fs {
         };
 
         let old_head = self.superblock.read().last_orphan;
-        let now = TimeSpec::now().sec as u32;
+        let now = super::ext2_now_timestamp();
         let mut next_child = *child_raw;
         next_child.links_count = next_child
             .links_count
@@ -3923,7 +3923,7 @@ impl Ext2Fs {
                 context.gid
             };
             raw.set_owner_ids(sb.creator_os, context.uid, gid)?;
-            raw.atime = TimeSpec::now().sec as u32;
+            raw.atime = super::ext2_now_timestamp();
             raw.mtime = raw.atime;
             raw.ctime = raw.atime;
             raw.dtime = sb.last_orphan;
@@ -4064,7 +4064,7 @@ impl Ext2Fs {
                 ..NamespaceExtra::default()
             },
         };
-        let now = TimeSpec::now().sec as u32;
+        let now = super::ext2_now_timestamp();
         let mut next_child = *child_raw;
         next_child.links_count = if directory { 2 } else { 1 };
         next_child.dtime = 0;
