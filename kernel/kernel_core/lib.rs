@@ -49,6 +49,12 @@ extern crate alloc;
 #[cfg(test)]
 pub(crate) static HOSTED_CPU_CONTEXT_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
+// Hosted tests in `wait_key` and `epoll` share global `EPOLL_TABLE`,
+// `EPOLL_SUBSCRIBERS`, `POLL_SLOTS_META`, and `NESTED_EPOLL_USED` state,
+// including non-blocking `try_read`/`try_lock` contention assertions.
+#[cfg(test)]
+pub(crate) static HOSTED_WAIT_KEY_EPOLL_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 // 导入 drivers crate，这会自动导入其导出的宏
 #[macro_use]
 extern crate drivers;

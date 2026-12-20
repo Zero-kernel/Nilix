@@ -1348,6 +1348,7 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
             loop {
                 let mut sub_ids = [0u64; SUB_CHUNK];
                 let mut sub_excl = [false; SUB_CHUNK];
+                let mut sub_has_parent = [false; SUB_CHUNK];
                 let mut sub_len = 0usize;
                 let mut more = false;
 
@@ -1361,6 +1362,8 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
                                 if sub_len < SUB_CHUNK {
                                     sub_ids[sub_len] = s.epoll_id;
                                     sub_excl[sub_len] = s.exclusive;
+                                    sub_has_parent[sub_len] = track_nested
+                                        && table.get_slice(&WaitKey::Epoll(s.epoll_id)).is_some();
                                     sub_len += 1;
                                 } else {
                                     more = true;
@@ -1393,7 +1396,7 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
                     if !try_wake_poll_slots_for(ep_key) {
                         return false;
                     }
-                    if track_nested
+                    if sub_has_parent[i]
                         && next_len < TRY_FRONTIER_CAP
                         && !next_ids[..next_len].contains(&epoll_id)
                     {
@@ -1425,6 +1428,7 @@ mod tests {
 
     #[test]
     fn wait_key_epoch_and_poll_slot_wake_lifecycle() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let key = WaitKey::Pipe(0x4242_0001);
         let e0 = current_epoch(key);
@@ -1446,6 +1450,7 @@ mod tests {
 
     #[test]
     fn wait_key_epoll_subscribe_unsubscribe_refcount() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let key = WaitKey::UnixSocket(0x4242_0002);
         subscribe_epoll(key, 777, false).expect("sub 1");
@@ -1460,6 +1465,7 @@ mod tests {
 
     #[test]
     fn wait_key_epoll_subscribe_overflow_and_multi_subscriber_lifecycle() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         // Exceed the 32 inline fast slots to exercise Phase 2 pre-allocated
         // overflow path with IF=1, plus multi-subscriber promotion on key 0.
@@ -1488,6 +1494,7 @@ mod tests {
 
     #[test]
     fn poll_wait_pool_scales_beyond_64_concurrent_slots_and_releases_cleanly() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         assert!(POLL_WAIT_POOL_SIZE >= 256);
         let mut guards = alloc::vec::Vec::new();
@@ -1510,6 +1517,7 @@ mod tests {
 
     #[test]
     fn try_notify_wait_key_handles_more_than_32_flat_epoll_subscribers_without_livelock() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let key = WaitKey::Pipe(0x8810_0001);
         let mut instances = alloc::vec::Vec::new();
@@ -1519,9 +1527,17 @@ mod tests {
             let seq = ep.begin_scan();
             instances.push((ep, seq));
         }
+        // Nest subscriber #40 inside an outer epoll so `NESTED_EPOLL_SUBS > 0`:
+        // flat subscribers #1..#39 must NOT crowd subscriber #40 out of the
+        // nested wakeup frontier.
+        let outer_ep = crate::epoll::create_epoll_instance().expect("create outer epoll");
+        let last_inner_id = instances[39].0.id;
+        subscribe_epoll(WaitKey::Epoll(last_inner_id), outer_ep.id, false)
+            .expect("subscribe outer epoll");
+        let outer_seq = outer_ep.begin_scan();
 
         // Must return `true` (never treat >32 flat subscribers as lock contention)
-        // and advance notify_seq on every subscriber including #33..#40.
+        // and advance notify_seq on every subscriber including #33..#40 and `outer_ep`.
         assert!(try_notify_wait_key(key));
         for (ep, before_seq) in &instances {
             assert!(
@@ -1530,7 +1546,13 @@ mod tests {
                 ep.id
             );
         }
+        assert!(
+            outer_ep.begin_scan() > outer_seq,
+            "outer nested epoll missed try_notify_wait_key after 39 flat subscribers"
+        );
 
+        unsubscribe_epoll(WaitKey::Epoll(last_inner_id), outer_ep.id, false);
+        crate::epoll::close_epoll_instance(outer_ep.id);
         for (ep, _) in instances {
             unsubscribe_epoll(key, ep.id, false);
             crate::epoll::close_epoll_instance(ep.id);

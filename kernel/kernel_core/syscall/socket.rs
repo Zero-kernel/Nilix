@@ -1281,7 +1281,7 @@ fn sleep_current_uninterruptible_step(
             return net::WaitOutcome::Woken;
         }
         guard.arm(wake_tick);
-        crate::force_reschedule();
+        crate::drain_and_force_reschedule();
         if queue.is_closed() {
             drop(guard);
             return net::WaitOutcome::Closed;

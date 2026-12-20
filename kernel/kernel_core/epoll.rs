@@ -2062,6 +2062,7 @@ mod tests {
 
     #[test]
     fn epoll_lt_et_oneshot_rdhup_on_unix_socketpair() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId(0);
         let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(50), test_cred(50))
@@ -2193,6 +2194,7 @@ mod tests {
 
     #[test]
     fn epoll_nested_cycle_depth_and_exclusive_validation() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId(0);
         let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(60), test_cred(60))
@@ -2334,6 +2336,7 @@ mod tests {
 
     #[test]
     fn epoll_atomic_oneshot_claim_efault_rollback_and_notify_seq() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId(0);
         let (a, b) = create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(70), test_cred(70))
@@ -2406,6 +2409,7 @@ mod tests {
 
     #[test]
     fn batch11a_nested_epoll_bipartite_dag_linear_depth_and_cycle_rejection() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         // Build a 5-layer bipartite DAG (6 nodes per layer = 30 epolls, depth 4):
         // without memoization this has 6^4 = 1,296 paths; with our O(V+E) u128
@@ -2500,6 +2504,7 @@ mod tests {
 
     #[test]
     fn poll_watching_epoll_woken_by_epoll_ctl_and_table_contention_returns_none() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ep = create_epoll_instance().expect("create epoll");
         let ep_key = WaitKey::Epoll(ep.id);
