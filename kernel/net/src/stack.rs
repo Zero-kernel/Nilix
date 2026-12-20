@@ -14976,29 +14976,16 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             Ok(cfg) if cfg.our_mac.0 != [0u8; 6] => Some(cfg),
             _ => None,
         };
-        // If `eth0` was moved away from root, recycle frames on any mismatched
-        // secondary root NIC without delivering them into protocol handlers.
-        let root_mismatched_secondary = |frame_mac: [u8; 6]| -> bool {
-            if owner_ns_id != 0 {
-                return false;
-            }
-            let Some(eth0_idx) = crate::device_index("eth0") else {
-                return false;
-            };
-            let eth0_moved_out = u32::try_from(eth0_idx).ok().is_some_and(|e_idx| {
-                crate::socket::netns_device_ownership(e_idx)
-                    .is_some_and(|(eth0_owner, _)| eth0_owner != 0)
-            });
-            eth0_moved_out && dev_idx != eth0_idx && dev.mac_address() != frame_mac
-        };
-        // Each child namespace exposes one active physical `eth0` identity
-        // bound to its lowest-index owned physical NIC. Re-evaluate after each
-        // dequeue so a concurrent `move_device` moving an earlier NIC out
-        // immediately promotes this NIC to primary without discarding its first
-        // arriving packets, while secondary NICs still have their RX rings
-        // serviced and recycled without cross-LAN protocol delivery.
-        let is_secondary_child_nic = || -> bool {
-            owner_ns_id != 0
+        // Each namespace (root on unfiltered production polls, and every child
+        // namespace) exposes one active physical `eth0` identity bound to its
+        // lowest-index owned physical NIC. Re-evaluate after each dequeue so a
+        // concurrent `move_device` moving an earlier NIC in or out immediately
+        // updates which NIC delivers protocol traffic, while secondary or
+        // mid-rebind NICs keep their RX rings serviced and recycled without
+        // cross-LAN protocol replies.
+        let enforce_primary_identity = owner_ns_id != 0 || filter.is_none();
+        let is_secondary_nic = || -> bool {
+            enforce_primary_identity
                 && (0..dev_idx).any(|earlier| {
                     u32::try_from(earlier)
                         .ok()
@@ -15138,7 +15125,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     ownership_revoked = true;
                     break;
                 }
-                if is_secondary_child_nic() || !crate::socket::netns_eth0_is_up(owner_ns_id) {
+                if is_secondary_nic() || !crate::socket::netns_eth0_is_up(owner_ns_id) {
                     match pool {
                         Some(pool) => {
                             if let Err(foreign) = pool.try_free(buf) {
@@ -15174,13 +15161,14 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         continue;
                     }
                 };
-                // If a concurrent `move_device` promoted a different physical
-                // NIC to primary (in a child or on root after `eth0` moved out),
-                // recycle this frame rather than answering with another NIC's
-                // MAC on the wrong LAN.
+                // If a concurrent `move_device` promoted or returned a different
+                // physical NIC before/during rebinding (for either root or a
+                // child namespace), recycle this frame rather than answering
+                // with another NIC's MAC on the wrong LAN.
                 let dev_hw_mac = dev.mac_address();
-                if (owner_ns_id != 0 && dev_hw_mac != [0u8; 6] && dev_hw_mac != frame_cfg.our_mac.0)
-                    || root_mismatched_secondary(frame_cfg.our_mac.0)
+                if enforce_primary_identity
+                    && dev_hw_mac != [0u8; 6]
+                    && dev_hw_mac != frame_cfg.our_mac.0
                 {
                     match pool {
                         Some(pool) => {
