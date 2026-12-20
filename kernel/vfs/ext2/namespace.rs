@@ -2839,6 +2839,18 @@ impl Ext2Fs {
                 match self.insertion_slot_excluding(&parent_raw, new_name, exclude, &mut scratch) {
                     Ok(slot) => slot,
                     Err(FsError::NoSpace) => {
+                        // Preflight journal capacity for the post-growth same-dir
+                        // `RENAME_DIR` transaction (superblock + parent inode +
+                        // old_dir_block + newly allocated dest_dir_block = 4
+                        // metadata blocks, plus descriptor and commit) so we never
+                        // grow the directory if the subsequent move cannot fit.
+                        if journal
+                            .first
+                            .checked_add(4 + 2)
+                            .is_none_or(|end| end > journal.max_len)
+                        {
+                            return Err(FsError::NotSupported);
+                        }
                         self.grow_directory(old_parent, &mut parent_raw, journal, &mut scratch)?;
                         self.insertion_slot_excluding(&parent_raw, new_name, exclude, &mut scratch)?
                     }
@@ -3023,6 +3035,22 @@ impl Ext2Fs {
         let dest_slot = match self.insertion_slot(&new_parent_raw, new_name, &mut scratch) {
             Ok(slot) => slot,
             Err(FsError::NoSpace) => {
+                // Preflight journal capacity for the post-growth cross-dir
+                // `RENAME_DIR` transaction (superblock + old_parent inode +
+                // optional distinct new_parent inode + old_dir_block + newly
+                // allocated dest_dir_block + dotdot_block = 5 or 6 metadata
+                // blocks, plus descriptor and commit) before mutating
+                // `new_parent` with `grow_directory`.
+                let old_p_blk = self.inode_write_target(old_parent.ino)?.block;
+                let new_p_blk = self.inode_write_target(new_parent.ino)?.block;
+                let needed_meta: u32 = if old_p_blk == new_p_blk { 5 } else { 6 };
+                if journal
+                    .first
+                    .checked_add(needed_meta + 2)
+                    .is_none_or(|end| end > journal.max_len)
+                {
+                    return Err(FsError::NotSupported);
+                }
                 self.grow_directory(new_parent, &mut new_parent_raw, journal, &mut scratch)?;
                 self.insertion_slot(&new_parent_raw, new_name, &mut scratch)?
             }

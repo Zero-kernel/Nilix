@@ -28595,6 +28595,57 @@ mod ext2_fastpath_tests {
                 .unwrap();
         }
         let long_name = alloc::format!("renamed_dir_{}", "y".repeat(200));
+
+        // Cross-directory move into full 1-block `container` with a small journal
+        // (`first = 1, max_len = 7` -> fits 4-block `DIR_GROW` but not 5-block
+        // cross-dir `RENAME_DIR`) must fail with `NotSupported` BEFORE calling
+        // `grow_directory`, leaving `container.size == 4096` and free blocks intact.
+        {
+            let ext_src = fs
+                .create(&root, "ext_src_dir", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let free_before = fs.superblock.read().free_blocks_count;
+            let saved_max_len = {
+                let mut jg = fs.journal.lock();
+                let j = jg.as_mut().unwrap();
+                let saved = j.max_len;
+                j.max_len = j.first + 6; // fits <= 4 metadata blocks, rejects >= 5
+                saved
+            };
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "ext_src_dir",
+                    &container,
+                    &long_name,
+                    false,
+                    ext_src.ino(),
+                    None,
+                    &ctx,
+                ),
+                Err(FsError::NotSupported)
+            );
+            {
+                let mut jg = fs.journal.lock();
+                jg.as_mut().unwrap().max_len = saved_max_len;
+            }
+            assert_eq!(
+                container.stat().unwrap().size,
+                4096,
+                "destination parent must not grow when RENAME_DIR exceeds journal capacity"
+            );
+            assert_eq!(
+                fs.superblock.read().free_blocks_count,
+                free_before,
+                "no free blocks may be consumed when RENAME_DIR preflight rejects"
+            );
+            assert_eq!(
+                fs.lookup(&root, "ext_src_dir").unwrap().ino(),
+                ext_src.ino()
+            );
+            drop(ext_src);
+        }
+
         fs.rename(
             &container, "d", &container, &long_name, false, target_ino, None, &ctx,
         )
