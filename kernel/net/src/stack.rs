@@ -254,6 +254,11 @@ pub struct PreparedReply {
     is_firewall_reject: bool,
     out_ifindex: u32,
     nft_gen: Option<u64>,
+    /// Original `(device_index, ownership_gen)` pinned when a frame is parked
+    /// on an ARP miss (`park_on_link_miss`), verified again in
+    /// `transmit_prepared_reply` so a pre-move deferred frame can never egress
+    /// even if the NIC moved out and later returned with a newer generation.
+    tx_device_pin: Option<(u32, u64)>,
 }
 
 /// Firewall semantics for the final prepared-frame policy recheck.
@@ -309,7 +314,17 @@ impl PreparedReply {
             is_firewall_reject: false,
             out_ifindex: crate::route::IFINDEX_ETH0,
             nft_gen: None,
+            tx_device_pin: None,
         }
+    }
+
+    /// Pin this deferred frame to the `(device_index, ownership_gen)` token
+    /// verified when it was queued so a move-out/move-back cycle cannot
+    /// transmit a pre-move parked datagram under a newer ownership generation.
+    #[inline]
+    fn with_tx_device_pin(mut self, pin: (u32, u64)) -> Self {
+        self.tx_device_pin = Some(pin);
+        self
     }
 
     fn with_firewall_reject(mut self) -> Self {
@@ -5429,6 +5444,20 @@ mod tx_auth {
             self.dev.lock().capabilities()
         }
 
+        /// Return `(device_index, ownership_gen)` for pinning deferred frames
+        /// across ARP resolution.
+        #[inline]
+        pub(super) fn device_pin(&self) -> (u32, u64) {
+            (self.device_index, self.ownership_gen)
+        }
+
+        /// Check whether this token resolves the exact `(device_index,
+        /// ownership_gen)` captured when a deferred frame was queued.
+        #[inline]
+        pub(super) fn matches_pin(&self, device_index: u32, ownership_gen: u64) -> bool {
+            self.device_index == device_index && self.ownership_gen == ownership_gen
+        }
+
         /// Lock-free seqlock verification that this token's `(device_index,
         /// owner_ns_id, ownership_gen)` still matches current physical device
         /// ownership (safe to call while holding an ARP cache mutex).
@@ -10157,12 +10186,28 @@ pub fn transmit_prepared_reply(
     } else {
         None
     };
+    if let Some((pin_idx, pin_gen)) = reply.tx_device_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+            return Err(PreparedReplyTxError::Retryable(
+                TxError::FirewallDenied,
+                reply,
+            ));
+        }
+    }
     let dev = match resolve_authorized_tx_device_for_src_mac(net_ns_id, frame_src_mac) {
         Ok(dev) => dev,
         Err(error) => {
             return Err(PreparedReplyTxError::Retryable(error, reply));
         }
     };
+    if let Some((pin_idx, pin_gen)) = reply.tx_device_pin {
+        if !dev.matches_pin(pin_idx, pin_gen) {
+            return Err(PreparedReplyTxError::Retryable(
+                TxError::FirewallDenied,
+                reply,
+            ));
+        }
+    }
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(PreparedReplyTxError::Retryable(TxError::LinkDown, reply));
     }
@@ -10334,7 +10379,9 @@ fn park_on_link_miss(
     )
     .map_err(|_| TxError::NoMemory)?;
 
-    let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+    let mut reply = PreparedReply::new(frame)
+        .with_deferred_outbound()
+        .with_tx_device_pin(dev_auth.device_pin());
     reply.mark_nft_checked(nft_gen_before);
     reply.authorize(net_ns_id, now_ms);
     if proto == Ipv4Proto::Udp {

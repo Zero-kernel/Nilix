@@ -1964,6 +1964,12 @@ fn move_device_core(
                 }
                 if !from.is_root() {
                     from.clear_eth0_state_after_last_nic_moved_locked();
+                } else {
+                    // Discard parked root frames and neighbor entries when
+                    // root loses its last physical NIC so pre-move traffic
+                    // cannot survive a move-out / move-back cycle.
+                    let flushed = from.arp_cache.lock().clear_all();
+                    drop(flushed);
                 }
             }
             if from.has_physical_eth0() {

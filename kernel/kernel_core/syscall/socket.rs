@@ -9376,24 +9376,36 @@ pub(super) fn sys_setsockopt(
                     net::transmit_igmp_v2(ns_id, group, false);
                 }
             } else {
-                // Allow explicit drops (by `imr_ifindex` or wildcard `0.0.0.0`)
-                // to match stored memberships even after the link has moved out
-                // or been deleted, freeing the socket's multicast slot cleanly.
-                let ifindex = if raw_ifindex > 0 {
-                    raw_ifindex
-                } else if imr_if_ip.is_unspecified() {
-                    0
-                } else {
-                    resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
+                // Preserve default-interface selection on `0.0.0.0` drops first
+                // (matching Linux `ip_mc_leave_group` when both `lo` and `eth0`
+                // hold memberships), falling back to wildcard `0` if the
+                // originally joined link has disappeared; explicit `imr_ifindex`
+                // drops always match the socket's stored membership directly.
+                let map_leave_err = |e: net::SocketError| match e {
+                    net::SocketError::InvalidState => SyscallError::EINVAL,
+                    net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
+                    other => socket_error_to_syscall(other),
                 };
-                let last_leave =
+                let last_leave = if raw_ifindex > 0 {
+                    socket
+                        .leave_multicast_group(group, raw_ifindex)
+                        .map_err(map_leave_err)?
+                } else if imr_if_ip.is_unspecified() {
+                    let default_if = resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).unwrap_or(0);
+                    match socket.leave_multicast_group(group, default_if) {
+                        Ok(last) => last,
+                        Err(net::SocketError::NotFound) if default_if != 0 => socket
+                            .leave_multicast_group(group, 0)
+                            .map_err(map_leave_err)?,
+                        Err(e) => return Err(map_leave_err(e)),
+                    }
+                } else {
+                    let ifindex = resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip)
+                        .ok_or(SyscallError::ENODEV)?;
                     socket
                         .leave_multicast_group(group, ifindex)
-                        .map_err(|e| match e {
-                            net::SocketError::InvalidState => SyscallError::EINVAL,
-                            net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
-                            other => socket_error_to_syscall(other),
-                        })?;
+                        .map_err(map_leave_err)?
+                };
                 if last_leave {
                     net::transmit_igmp_v2(ns_id, group, true);
                 }
