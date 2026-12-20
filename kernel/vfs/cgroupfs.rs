@@ -1694,6 +1694,12 @@ impl CgroupCtrlInode {
                 if proc_guard.exec_in_progress {
                     return Err(FsError::Busy);
                 }
+                {
+                    let mm_txn = proc_guard.mm.lock();
+                    if mm_txn.fork_in_progress || mm_txn.stack_grow_in_progress {
+                        return Err(FsError::Busy);
+                    }
+                }
 
                 // Authoritative source under the held lock; re-auth so a
                 // concurrent re-home cannot swap `from` after the preflight.

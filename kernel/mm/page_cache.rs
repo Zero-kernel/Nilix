@@ -188,9 +188,10 @@ pub struct PageCacheEntry {
     /// Lock-free mirror of 2-list LRU membership/reference bit (`LRU_STATE_*`).
     lru_state: AtomicU8,
 
-    /// Cgroup that caused this cache page to be allocated. Ownership
-    /// is origin-bound rather than re-read during eviction.
-    owner_cgroup_id: u64,
+    /// Cgroup that currently owns this cache page's memory charge. Starts as
+    /// the allocating cgroup and may be reparented to an ancestor when a dying
+    /// empty child cgroup is deleted.
+    owner_cgroup_id: AtomicU64,
 
     /// Exact amount paired with `uncharge_cgroup` in `Drop`.
     cgroup_charge_bytes: u64,
@@ -229,7 +230,7 @@ impl PageCacheEntry {
             io_lock: Mutex::new(()),
             lru_index: AtomicU64::new(u64::MAX),
             lru_state: AtomicU8::new(LRU_STATE_NONE),
-            owner_cgroup_id,
+            owner_cgroup_id: AtomicU64::new(owner_cgroup_id),
             cgroup_charge_bytes,
             uncharge_cgroup,
             detached: false,
@@ -256,7 +257,7 @@ impl PageCacheEntry {
             io_lock: Mutex::new(()),
             lru_index: AtomicU64::new(u64::MAX),
             lru_state: AtomicU8::new(LRU_STATE_NONE),
-            owner_cgroup_id,
+            owner_cgroup_id: AtomicU64::new(owner_cgroup_id),
             cgroup_charge_bytes,
             uncharge_cgroup,
             detached: true,
@@ -269,10 +270,10 @@ impl PageCacheEntry {
         self.detached
     }
 
-    /// Return the cgroup whose allocation populated this entry.
+    /// Return the cgroup that currently owns this entry's memory charge.
     #[inline]
     pub fn owner_cgroup_id(&self) -> u64 {
-        self.owner_cgroup_id
+        self.owner_cgroup_id.load(Ordering::Acquire)
     }
 
     /// Get the physical frame number
@@ -444,7 +445,10 @@ impl Drop for PageCacheEntry {
         // Charge lifetime follows the object, not just map
         // residency. A reader may retain an Arc after eviction; uncharging at
         // map removal would let that detached physical page bypass memory.max.
-        (self.uncharge_cgroup)(self.owner_cgroup_id, self.cgroup_charge_bytes);
+        (self.uncharge_cgroup)(
+            self.owner_cgroup_id.load(Ordering::Acquire),
+            self.cgroup_charge_bytes,
+        );
     }
 }
 
@@ -942,7 +946,7 @@ impl LruList {
         let mut activate = false;
         if let Some(dist) =
             self.workingset
-                .take_refault_distance(page.inode_id, page.index, page.owner_cgroup_id)
+                .take_refault_distance(page.inode_id, page.index, page.owner_cgroup_id())
         {
             crate::reclaim::record_workingset_refault_file();
             let ws_limit = self.active_count.saturating_add(self.inactive_count).max(1) as u64;
@@ -1279,7 +1283,7 @@ impl LruList {
             let owner_matches = self.entries[cur as usize]
                 .entry
                 .as_ref()
-                .map(|p| owner_cgroup_ids.contains(&p.owner_cgroup_id))
+                .map(|p| owner_cgroup_ids.contains(&p.owner_cgroup_id()))
                 .unwrap_or(false);
             if !owner_matches {
                 scanned += 1;
@@ -2154,6 +2158,141 @@ impl GlobalPageCache {
             .store(on_low_breach as usize, Ordering::Release);
     }
 
+    /// Reparent all indexed and detached `PageCacheEntry` objects currently owned
+    /// by `from_cgroup_id` to `to_cgroup_id`, invoking `reparent_fn(from, to, bytes)`
+    /// strictly outside every bucket lock while holding an `Arc<PageCacheEntry>`
+    /// so `Drop` cannot race the charge transfer.
+    ///
+    /// Returns the total reparented byte count.
+    pub fn reparent_cgroup(
+        &self,
+        from_cgroup_id: u64,
+        to_cgroup_id: u64,
+        reparent_fn: fn(u64, u64, u64),
+    ) -> u64 {
+        const REPARENT_BATCH: usize = 32;
+        if from_cgroup_id == 0 || from_cgroup_id == to_cgroup_id {
+            return 0;
+        }
+
+        #[inline]
+        fn next_key(key: (InodeId, PageIndex)) -> Option<(InodeId, PageIndex)> {
+            if let Some(next_idx) = key.1.checked_add(1) {
+                Some((key.0, next_idx))
+            } else {
+                key.0.checked_add(1).map(|next_ino| (next_ino, 0))
+            }
+        }
+
+        let mut reparented_bytes = 0u64;
+
+        if self.index.len() > 0 {
+            for bucket in &self.index.buckets {
+                let mut start_key = Some((0u64, 0u64));
+                while let Some(lo) = start_key {
+                    let mut batch: [Option<Arc<PageCacheEntry>>; REPARENT_BATCH] =
+                        [const { None }; REPARENT_BATCH];
+                    let mut batch_len = 0usize;
+                    let mut last_key: Option<(InodeId, PageIndex)> = None;
+                    {
+                        let guard = bucket.map.read();
+                        if guard.is_empty() {
+                            break;
+                        }
+                        for (&key, page) in guard.range(lo..=(u64::MAX, u64::MAX)) {
+                            last_key = Some(key);
+                            if page.owner_cgroup_id() == from_cgroup_id {
+                                batch[batch_len] = Some(Arc::clone(page));
+                                batch_len += 1;
+                                if batch_len == REPARENT_BATCH {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for slot in &mut batch[..batch_len] {
+                        if let Some(page) = slot.as_ref() {
+                            if page
+                                .owner_cgroup_id
+                                .compare_exchange(
+                                    from_cgroup_id,
+                                    to_cgroup_id,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                reparent_fn(from_cgroup_id, to_cgroup_id, page.cgroup_charge_bytes);
+                                reparented_bytes =
+                                    reparented_bytes.saturating_add(page.cgroup_charge_bytes);
+                            }
+                        }
+                        *slot = None;
+                    }
+                    if batch_len < REPARENT_BATCH {
+                        break;
+                    }
+                    start_key = last_key.and_then(next_key);
+                }
+            }
+        }
+
+        if self.detached.has_slots() {
+            for bucket in &self.detached.buckets {
+                let mut start_key = Some((0u64, 0u64));
+                while let Some(lo) = start_key {
+                    let mut batch: [Option<Arc<PageCacheEntry>>; REPARENT_BATCH] =
+                        [const { None }; REPARENT_BATCH];
+                    let mut batch_len = 0usize;
+                    let mut last_key: Option<(InodeId, PageIndex)> = None;
+                    {
+                        let guard = bucket.map.read();
+                        if guard.is_empty() {
+                            break;
+                        }
+                        for (&key, weak) in guard.range(lo..=(u64::MAX, u64::MAX)) {
+                            last_key = Some(key);
+                            if let Some(page) = weak.upgrade() {
+                                if page.owner_cgroup_id() == from_cgroup_id {
+                                    batch[batch_len] = Some(page);
+                                    batch_len += 1;
+                                    if batch_len == REPARENT_BATCH {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for slot in &mut batch[..batch_len] {
+                        if let Some(page) = slot.as_ref() {
+                            if page
+                                .owner_cgroup_id
+                                .compare_exchange(
+                                    from_cgroup_id,
+                                    to_cgroup_id,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                reparent_fn(from_cgroup_id, to_cgroup_id, page.cgroup_charge_bytes);
+                                reparented_bytes =
+                                    reparented_bytes.saturating_add(page.cgroup_charge_bytes);
+                            }
+                        }
+                        *slot = None;
+                    }
+                    if batch_len < REPARENT_BATCH {
+                        break;
+                    }
+                    start_key = last_key.and_then(next_key);
+                }
+            }
+        }
+
+        reparented_bytes
+    }
+
     #[inline]
     fn query_memcg_protection(&self, owner_cgroup_id: u64) -> MemcgProtection {
         if owner_cgroup_id == 0 {
@@ -2968,14 +3107,15 @@ impl GlobalPageCache {
                             saw_detached = true;
                             continue;
                         }
-                        let prot = self.query_memcg_protection(page.owner_cgroup_id);
+                        let owner_cg = page.owner_cgroup_id();
+                        let prot = self.query_memcg_protection(owner_cg);
                         if prot == MemcgProtection::Min {
                             continue;
                         }
                         if PageCacheEntry::can_reclaim(page) {
                             evict_keys[evict_len] = key;
                             evict_low_breach[evict_len] = if prot == MemcgProtection::Low {
-                                page.owner_cgroup_id
+                                owner_cg
                             } else {
                                 0
                             };
@@ -2995,7 +3135,7 @@ impl GlobalPageCache {
                             lru.workingset.record_eviction(
                                 indexed_arc.inode_id,
                                 indexed_arc.index,
-                                indexed_arc.owner_cgroup_id,
+                                indexed_arc.owner_cgroup_id(),
                             );
                             batch[batch_len] = Some((indexed_arc, lru_arc));
                             batch_len += 1;
@@ -3442,12 +3582,13 @@ impl GlobalPageCache {
                 continue;
             }
 
+            let owner_cg = page.owner_cgroup_id();
             let owner_matches = owner_cgroup_ids
-                .map(|owners| owners.contains(&page.owner_cgroup_id))
+                .map(|owners| owners.contains(&owner_cg))
                 .unwrap_or(true);
             // N-23: Always enforce child cgroup memory.min/memory.low protection
             // even during hierarchical subtree reclaim (`owner_cgroup_ids.is_some()`).
-            let prot = self.query_memcg_protection(page.owner_cgroup_id);
+            let prot = self.query_memcg_protection(owner_cg);
             let blocked_by_prot = match prot {
                 MemcgProtection::Min => true,
                 MemcgProtection::Low if !ignore_low_protection => {
@@ -3469,13 +3610,13 @@ impl GlobalPageCache {
             }
 
             let breached_low_cgroup = if prot == MemcgProtection::Low {
-                page.owner_cgroup_id
+                owner_cg
             } else {
                 0
             };
             let evict_inode = page.inode_id;
             let evict_index = page.index;
-            let evict_cgroup = page.owner_cgroup_id;
+            let evict_cgroup = owner_cg;
             let evict_pfn = page.pfn();
 
             let removed = bucket.remove(&(evict_inode, evict_index));
@@ -6803,5 +6944,101 @@ mod tests {
         drop((p1, p2, found, next, via_primary));
         assert!(cache.find_get_page(inode, 7).is_none());
         assert_eq!(cache.detached.total_slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn page_cache_reparent_cgroup_transfers_indexed_and_detached_entries() {
+        use core::sync::atomic::AtomicU64;
+
+        static REPARENTED_FROM: AtomicU64 = AtomicU64::new(0);
+        static REPARENTED_TO: AtomicU64 = AtomicU64::new(0);
+        static REPARENTED_BYTES: AtomicU64 = AtomicU64::new(0);
+        static UNCHARGED_CGROUP: AtomicU64 = AtomicU64::new(0);
+        static UNCHARGED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+        fn record_reparent(from: u64, to: u64, bytes: u64) {
+            REPARENTED_FROM.store(from, Ordering::SeqCst);
+            REPARENTED_TO.store(to, Ordering::SeqCst);
+            REPARENTED_BYTES.fetch_add(bytes, Ordering::SeqCst);
+        }
+
+        fn record_uncharge(cg: u64, bytes: u64) {
+            UNCHARGED_CGROUP.store(cg, Ordering::SeqCst);
+            UNCHARGED_BYTES.fetch_add(bytes, Ordering::SeqCst);
+        }
+
+        REPARENTED_FROM.store(0, Ordering::SeqCst);
+        REPARENTED_TO.store(0, Ordering::SeqCst);
+        REPARENTED_BYTES.store(0, Ordering::SeqCst);
+        UNCHARGED_CGROUP.store(0, Ordering::SeqCst);
+        UNCHARGED_BYTES.store(0, Ordering::SeqCst);
+
+        let cache = GlobalPageCache::new(64);
+        let inode = 0x3940_0001;
+
+        let indexed = find_or_create_page_in(
+            &cache,
+            inode,
+            0,
+            42,
+            |_, _| true,
+            record_uncharge,
+            || Some(0x7100),
+        )
+        .expect("indexed page");
+        indexed.set_state(PageState::Uptodate);
+
+        let detached = read_detached_page_in(
+            &cache,
+            inode,
+            1,
+            42,
+            |_, _| true,
+            record_uncharge,
+            || Some(0x7200),
+            |_| Ok(()),
+        )
+        .expect("detached page");
+
+        let other = find_or_create_page_in(
+            &cache,
+            inode,
+            2,
+            99,
+            |_, _| true,
+            record_uncharge,
+            || Some(0x7300),
+        )
+        .expect("unrelated owner page");
+        other.set_state(PageState::Uptodate);
+
+        let moved = cache.reparent_cgroup(42, 7, record_reparent);
+        assert_eq!(moved, 2 * PAGE_CACHE_CGROUP_CHARGE_BYTES);
+        assert_eq!(REPARENTED_FROM.load(Ordering::SeqCst), 42);
+        assert_eq!(REPARENTED_TO.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            REPARENTED_BYTES.load(Ordering::SeqCst),
+            2 * PAGE_CACHE_CGROUP_CHARGE_BYTES
+        );
+        assert_eq!(indexed.owner_cgroup_id(), 7);
+        assert_eq!(detached.owner_cgroup_id(), 7);
+        assert_eq!(other.owner_cgroup_id(), 99);
+
+        // Second reparent for the same source must be a no-op.
+        assert_eq!(cache.reparent_cgroup(42, 7, record_reparent), 0);
+
+        // Dropping the reparented entries must uncharge the new parent (7), not 42.
+        drop(indexed);
+        assert_eq!(cache.invalidate_range(inode, 0, 0), 1);
+        drop(detached);
+        assert_eq!(UNCHARGED_CGROUP.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            UNCHARGED_BYTES.load(Ordering::SeqCst),
+            2 * PAGE_CACHE_CGROUP_CHARGE_BYTES
+        );
+
+        // Clean up the unrelated entry.
+        drop(other);
+        assert_eq!(cache.invalidate_range(inode, 2, 2), 1);
     }
 }
