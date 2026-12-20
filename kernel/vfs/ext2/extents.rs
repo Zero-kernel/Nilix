@@ -1235,6 +1235,17 @@ impl ExtentTxBuilder {
             .copy_from_slice(Ext2Fs::inode_bytes(new_raw));
         self.stage_home(inode_target.block, pre_ino, &post_ino)?;
 
+        // Preflight the staged metadata block count (+ descriptor + commit) against
+        // journal capacity before invoking the transactional writer so a too-small
+        // journal fails cleanly with `NotSupported` without poisoning `io_faulted`.
+        let needed = u32::try_from(self.count)
+            .ok()
+            .and_then(|count| count.checked_add(2))
+            .and_then(|blocks| journal.first.checked_add(blocks));
+        if needed.is_none_or(|end| end > journal.max_len) {
+            return Err(FsError::NotSupported);
+        }
+
         let used_bytes = self.count * self.block_size;
         let plan = ExtentJournalPlan {
             inode_number: inode_no,

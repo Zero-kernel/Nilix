@@ -2841,20 +2841,20 @@ impl Ext2Fs {
                     Err(FsError::NoSpace) => {
                         // Preflight journal capacity for both `grow_directory`
                         // (5 metadata blocks when growing a non-extent directory
-                        // into an indirect block, 4 for direct growth) and the
-                        // post-growth same-dir `RENAME_DIR` transaction
-                        // (superblock + parent inode + old_dir_block + newly
-                        // allocated dest_dir_block = 4 metadata blocks), plus
-                        // descriptor and commit, so we never allocate an indirect
-                        // block or grow the parent if the move cannot fit.
+                        // into an indirect block or growing an extent directory
+                        // with an external/full root, 4 for direct/inline growth)
+                        // and the post-growth same-dir `RENAME_DIR` transaction
+                        // (4 metadata blocks), plus descriptor and commit, so we
+                        // never mutate the parent if the move cannot fit.
                         let next_logical = parent_raw.size_lo / self.block_size;
-                        let needed_meta: u32 = if (parent_raw.flags & EXT4_EXTENTS_FL) == 0
-                            && next_logical >= EXT2_NDIR_BLOCKS as u32
-                        {
-                            5
+                        let needs_five_meta = if (parent_raw.flags & EXT4_EXTENTS_FL) == 0 {
+                            next_logical >= EXT2_NDIR_BLOCKS as u32
                         } else {
-                            4
+                            let root = extents::root_bytes(&parent_raw);
+                            let hdr = extents::decode_header(&root)?;
+                            hdr.depth > 0 || hdr.entries >= hdr.max
                         };
+                        let needed_meta: u32 = if needs_five_meta { 5 } else { 4 };
                         if journal
                             .first
                             .checked_add(needed_meta + 2)
