@@ -5075,6 +5075,19 @@ impl RuntimeTest for NetNsTxIsolationTest {
             ));
         }
 
+        // Outer cleanup guard: on multi-NIC systems, moving `eth0` out of root
+        // promotes the secondary NIC and invalidates root's static gateway and
+        // auto default route. Restore the captured root network fixture after
+        // `guard` and Leg 6's `child` drop so subsequent runtime tests keep the
+        // boot gateway intact.
+        struct RootCfgRestoreGuard(net::NetConfigSnapshot);
+        impl Drop for RootCfgRestoreGuard {
+            fn drop(&mut self) {
+                net::restore_root_network_config(self.0);
+            }
+        }
+        let _root_cfg_guard = RootCfgRestoreGuard(cfg);
+
         // Cleanup guard: whatever leg fails, revoke any granted ownership and
         // restore the pristine root firewall rule set (both actions idempotent).
         struct TxIsoGuard {
@@ -5331,6 +5344,10 @@ impl RuntimeTest for NetNsTxIsolationTest {
             return TestResult::Fail(alloc::format!("leg 4: remove_device failed: {:?}", e));
         }
         guard.device_added = false;
+        // Restore root's saved gateway/default route after `eth0` returns so
+        // Leg 5 can still route off-subnet traffic on multi-NIC setups where
+        // temporary promotion of a secondary NIC cleared root's static gateway.
+        net::restore_root_network_config(cfg);
         match net::transmit_udp_datagram(dst, &datagram, cid) {
             Err(TxError::FirewallDenied) => {}
             other => {

@@ -5191,6 +5191,33 @@ pub fn network_config() -> NetConfigSnapshot {
     }
 }
 
+/// Restore a previously captured root [`NetConfigSnapshot`] (including its
+/// static gateway IP/MAC, connected/default routes, and root ARP static
+/// gateway seed). Used by runtime test fixtures that temporarily move `eth0`
+/// away from root on multi-NIC setups where promoting a secondary NIC clears
+/// root's static gateway.
+pub fn restore_root_network_config(snapshot: NetConfigSnapshot) {
+    let state = net_state();
+    {
+        let mut cfg = state.config.lock();
+        cfg.our_ip = snapshot.our_ip;
+        cfg.our_mac = snapshot.our_mac;
+        cfg.gateway_ip = snapshot.gateway_ip;
+        cfg.gateway_mac = snapshot.gateway_mac;
+        cfg.subnet_prefix_len = snapshot.subnet_prefix_len;
+    }
+    let gw = (!snapshot.gateway_ip.is_unspecified() && snapshot.gateway_mac != EthAddr::ZERO)
+        .then_some((snapshot.gateway_ip, snapshot.gateway_mac));
+    let id_policy =
+        (snapshot.our_mac != EthAddr::ZERO).then_some(Some((snapshot.our_ip, snapshot.our_mac)));
+    flush_root_arp_cache_for_identity(id_policy, gw);
+    {
+        let mut rt = state.routes.lock();
+        let _ = rt.try_sync_connected_and_default(&snapshot);
+        ROOT_FIB_RCU.publish(&rt);
+    }
+}
+
 /// Flush root namespace's live ARP cache (discarding stale neighbor entries
 /// and parked frames carrying a withdrawn IP/MAC) and publish the authorized
 /// active `(our_ip, our_mac)` identity and static gateway policy atomically

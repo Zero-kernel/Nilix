@@ -1319,25 +1319,30 @@ impl NetDevice for VirtioNetDevice {
                     self.rx_queue.avail_ring_phys(),
                     self.rx_queue.used_ring_phys(),
                 );
-                if let Some(vec) = self.rx_msix_vector {
-                    let _ = self
+                let msix_ok = match self.rx_msix_vector {
+                    Some(vec) => self
                         .transport
-                        .configure_pci_msix_queue_vector(QUEUE_RX, vec);
+                        .configure_pci_msix_queue_vector(QUEUE_RX, vec),
+                    None => true,
+                };
+                if !msix_ok {
+                    false
+                } else {
+                    self.transport.queue_ready(QUEUE_RX, true);
+
+                    self.transport.setup_queue(
+                        QUEUE_TX,
+                        self.tx_queue.size(),
+                        self.tx_queue.desc_table_phys(),
+                        self.tx_queue.avail_ring_phys(),
+                        self.tx_queue.used_ring_phys(),
+                    );
+                    self.transport.queue_ready(QUEUE_TX, true);
+
+                    self.transport
+                        .set_status(self.transport.status() | VIRTIO_STATUS_DRIVER_OK);
+                    (self.transport.status() & VIRTIO_STATUS_DRIVER_OK) != 0
                 }
-                self.transport.queue_ready(QUEUE_RX, true);
-
-                self.transport.setup_queue(
-                    QUEUE_TX,
-                    self.tx_queue.size(),
-                    self.tx_queue.desc_table_phys(),
-                    self.tx_queue.avail_ring_phys(),
-                    self.tx_queue.used_ring_phys(),
-                );
-                self.transport.queue_ready(QUEUE_TX, true);
-
-                self.transport
-                    .set_status(self.transport.status() | VIRTIO_STATUS_DRIVER_OK);
-                (self.transport.status() & VIRTIO_STATUS_DRIVER_OK) != 0
             }
         };
         if !reinit_ok {
