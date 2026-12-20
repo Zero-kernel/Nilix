@@ -551,7 +551,8 @@ impl Ext2Fs {
                 return Err(FsError::Invalid);
             }
         } else if freeing {
-            if new_size > old_size || (level == 0 && new_size > start) {
+            let punch_hole_keep_size = !directory && new_size == old_size;
+            if new_size > old_size || (level == 0 && new_size > start && !punch_hole_keep_size) {
                 return Err(FsError::Invalid);
             }
         } else if (level != 0 && new_size != old_size)

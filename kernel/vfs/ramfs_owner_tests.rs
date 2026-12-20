@@ -36,7 +36,7 @@ fn shared_file_growth_is_paid_by_writer_even_when_creator_is_full() {
         assert_eq!(data, [0x51, 0x52]);
         let live = mm::heap_admission::snapshot();
         let owned = writer.snapshot();
-        assert_eq!(file.truncate(480 * 1024), Err(FsError::NoSpace));
+        assert_eq!(file.fallocate(0, 0, 480 * 1024), Err(FsError::NoSpace));
         assert_eq!(writer.snapshot(), owned);
         assert_eq!(mm::heap_admission::snapshot(), live);
         assert_eq!(file.stat().unwrap().size, 8192);
@@ -82,7 +82,7 @@ fn boot_file_adoption_includes_existing_capacity_and_failure_changes_nothing() {
         assert_eq!(mm::heap_admission::snapshot(), live);
         // Replacement frees the old boot buffer from the correct owner; it
         // must not mistakenly refund newly acquired bytes of the replacement.
-        file.truncate(32 * 1024).unwrap();
+        file.fallocate(0, 0, 32 * 1024).unwrap();
         assert_eq!(owner.snapshot().used_bytes, file_charge(&file));
         set_current_owner(None);
         drop(file);
@@ -283,7 +283,7 @@ fn page_chunked_incremental_writes_avoid_double_peak_enospc() {
         }
 
         // Still fails closed above the per-owner RamFs ceiling.
-        assert_eq!(file.truncate(480 * 1024), Err(FsError::NoSpace));
+        assert_eq!(file.fallocate(0, 0, 480 * 1024), Err(FsError::NoSpace));
         assert_eq!(file.stat().unwrap().size, (CHUNKS * 4096) as u64);
 
         // Shrinking releases pages and shrinks owner charge.

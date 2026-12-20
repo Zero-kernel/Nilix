@@ -724,6 +724,31 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Locate the next data byte at or after `offset` (`lseek(SEEK_DATA)`).
+    ///
+    /// Returns `Err(FsError::NoDevice)` (`ENXIO`) when `offset >= file_size` or
+    /// when no allocated data exists at or beyond `offset`. Dense filesystems
+    /// treat `[0, size)` as data.
+    fn seek_data(&self, offset: u64) -> Result<u64, FsError> {
+        let size = self.stat()?.size;
+        if offset >= size {
+            return Err(FsError::NoDevice);
+        }
+        Ok(offset)
+    }
+
+    /// Locate the next sparse hole at or after `offset` (`lseek(SEEK_HOLE)`).
+    ///
+    /// Returns `Err(FsError::NoDevice)` (`ENXIO`) when `offset >= file_size`.
+    /// Every regular file has an implicit virtual hole starting at EOF (`size`).
+    fn seek_hole(&self, offset: u64) -> Result<u64, FsError> {
+        let size = self.stat()?.size;
+        if offset >= size {
+            return Err(FsError::NoDevice);
+        }
+        Ok(size)
+    }
+
     /// Mutate inode attributes (mode, uid, gid, atime, mtime).
     fn setattr(&self, attr: &SetAttr, context: &MutationContext<'_>) -> Result<(), FsError> {
         let _ = (attr, context);
@@ -3223,9 +3248,9 @@ impl FileHandle {
                 // Linux dcache_dir_lseek rejects SEEK_END/DATA/HOLE on directory fds.
                 return Err(FsError::Invalid);
             }
-            let stat = self.inode.stat()?;
             let new_offset = match whence {
                 crate::types::SeekWhence::End => {
+                    let stat = self.inode.stat()?;
                     let size = stat.size as i64;
                     let new = size.checked_add(off).ok_or(FsError::Invalid)?;
                     if new < 0 {
@@ -3234,20 +3259,16 @@ impl FileHandle {
                     new as u64
                 }
                 crate::types::SeekWhence::Data => {
-                    // Linux simple/dense SEEK_DATA: if 0 <= off < size, data
-                    // starts at `off`; otherwise ENXIO.
-                    if off < 0 || (off as u64) >= stat.size {
+                    if off < 0 {
                         return Err(FsError::NoDevice);
                     }
-                    off as u64
+                    self.inode.seek_data(off as u64)?
                 }
                 crate::types::SeekWhence::Hole => {
-                    // Linux simple/dense SEEK_HOLE: virtual hole begins at EOF
-                    // (`stat.size`) if 0 <= off < size; otherwise ENXIO.
-                    if off < 0 || (off as u64) >= stat.size {
+                    if off < 0 {
                         return Err(FsError::NoDevice);
                     }
-                    stat.size
+                    self.inode.seek_hole(off as u64)?
                 }
                 _ => unreachable!(),
             };
