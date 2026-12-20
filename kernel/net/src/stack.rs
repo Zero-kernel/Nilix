@@ -5208,9 +5208,7 @@ pub fn restore_root_network_config(snapshot: NetConfigSnapshot) {
     }
     let gw = (!snapshot.gateway_ip.is_unspecified() && snapshot.gateway_mac != EthAddr::ZERO)
         .then_some((snapshot.gateway_ip, snapshot.gateway_mac));
-    let id_policy =
-        (snapshot.our_mac != EthAddr::ZERO).then_some(Some((snapshot.our_ip, snapshot.our_mac)));
-    flush_root_arp_cache_for_identity(id_policy, gw);
+    flush_root_arp_cache_for_identity(None, gw);
     {
         let mut rt = state.routes.lock();
         let _ = rt.try_sync_connected_and_default(&snapshot);
