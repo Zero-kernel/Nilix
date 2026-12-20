@@ -5121,6 +5121,61 @@ fn sys_openat_inner(
     )
 }
 
+const OPENAT2_O_CREAT: u64 = 0o100;
+const OPENAT2_O_DIRECTORY: u64 = 0o200000;
+const OPENAT2_O_NOFOLLOW: u64 = 0o400000;
+const OPENAT2_O_CLOEXEC: u64 = 0o2000000;
+const OPENAT2_O_PATH: u64 = 0o10000000;
+const OPENAT2_VALID_FLAGS: u64 = 0o3
+    | OPENAT2_O_CREAT
+    | 0o200 // O_EXCL
+    | 0o400 // O_NOCTTY
+    | 0o1000 // O_TRUNC
+    | 0o2000 // O_APPEND
+    | 0o4000 // O_NONBLOCK
+    | 0o10000 // O_DSYNC
+    | 0o20000 // FASYNC
+    | 0o40000 // O_DIRECT
+    | 0o100000 // O_LARGEFILE
+    | OPENAT2_O_DIRECTORY
+    | OPENAT2_O_NOFOLLOW
+    | 0o1000000 // O_NOATIME
+    | OPENAT2_O_CLOEXEC
+    | 0o4000000 // __O_SYNC
+    | OPENAT2_O_PATH;
+const OPENAT2_O_PATH_FLAGS: u64 =
+    OPENAT2_O_PATH | OPENAT2_O_DIRECTORY | OPENAT2_O_NOFOLLOW | OPENAT2_O_CLOEXEC;
+const OPENAT2_RESOLVE_BENEATH: u64 = 0x08;
+const OPENAT2_RESOLVE_IN_ROOT: u64 = 0x10;
+const OPENAT2_KNOWN_RESOLVE: u64 = 0x3F;
+
+fn validate_open_how(how: &OpenHow) -> Result<(), SyscallError> {
+    if how.flags & !OPENAT2_VALID_FLAGS != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (how.flags & 0o3) == 0o3 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (how.flags & OPENAT2_O_PATH) != 0 && (how.flags & !OPENAT2_O_PATH_FLAGS) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (how.flags & OPENAT2_O_CREAT) != 0 {
+        if (how.mode & !0o7777) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+    } else if how.mode != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if how.resolve & !OPENAT2_KNOWN_RESOLVE != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (how.resolve & OPENAT2_RESOLVE_BENEATH) != 0 && (how.resolve & OPENAT2_RESOLVE_IN_ROOT) != 0
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
 /// sys_openat2 - N2.3: full general dirfd + RESOLVE_BENEATH / RESOLVE_IN_ROOT support.
 pub(super) fn sys_openat2(
     dirfd: i32,
@@ -5128,17 +5183,41 @@ pub(super) fn sys_openat2(
     how: *const OpenHow,
     size: usize,
 ) -> SyscallResult {
-    use crate::usercopy::{copy_from_user, copy_user_cstring, UserPtr};
+    use crate::usercopy::{copy_from_user, copy_from_user_safe, copy_user_cstring, UserPtr};
 
     if path.is_null() || how.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    if size < core::mem::size_of::<OpenHow>() {
+    let how_base_size = core::mem::size_of::<OpenHow>();
+    if size < how_base_size {
         return Err(SyscallError::EINVAL);
+    }
+    if size > mm::PAGE_SIZE {
+        return Err(SyscallError::E2BIG);
     }
     let mut how_local = OpenHow::default();
     let how_ptr = UserPtr::<OpenHow>::new(how as *mut OpenHow).map_err(|_| SyscallError::EFAULT)?;
     copy_from_user(&mut how_local, how_ptr).map_err(|_| SyscallError::EFAULT)?;
+
+    // Linux `copy_struct_from_user`: trailing bytes beyond `sizeof(open_how)`
+    // must be zero or fail with E2BIG.
+    if size > how_base_size {
+        let base_addr = how as usize;
+        let mut offset = how_base_size;
+        let mut chunk = [0u8; 64];
+        while offset < size {
+            let take = (size - offset).min(chunk.len());
+            let src_addr = base_addr.checked_add(offset).ok_or(SyscallError::EFAULT)?;
+            copy_from_user_safe(&mut chunk[..take], src_addr as *const u8)
+                .map_err(|()| SyscallError::EFAULT)?;
+            if chunk[..take].iter().any(|&b| b != 0) {
+                return Err(SyscallError::E2BIG);
+            }
+            offset += take;
+        }
+    }
+
+    validate_open_how(&how_local)?;
 
     let mut path_stack = [core::mem::MaybeUninit::<u8>::uninit(); 256];
     let heap_path: Option<alloc::string::String>;
@@ -5147,14 +5226,14 @@ pub(super) fn sys_openat2(
     {
         Some(slice) => {
             if slice.is_empty() {
-                return Err(SyscallError::EINVAL);
+                return Err(SyscallError::ENOENT);
             }
             core::str::from_utf8(slice).map_err(|_| SyscallError::EINVAL)?
         }
         None => {
             let path_bytes = copy_user_cstring(path).map_err(|_| SyscallError::EFAULT)?;
             if path_bytes.is_empty() {
-                return Err(SyscallError::EINVAL);
+                return Err(SyscallError::ENOENT);
             }
             heap_path = Some(try_str_to_string(
                 core::str::from_utf8(&path_bytes).map_err(|_| SyscallError::EINVAL)?,
@@ -5162,15 +5241,6 @@ pub(super) fn sys_openat2(
             heap_path.as_deref().unwrap_or("")
         }
     };
-
-    let known_flags: u64 = 0o17777777;
-    if how_local.flags & !known_flags != 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    let known_resolve: u64 = 0x3F;
-    if how_local.resolve & !known_resolve != 0 {
-        return Err(SyscallError::EINVAL);
-    }
 
     let open_flags = how_local.flags as u32;
     let mode = how_local.mode as u32;
@@ -11526,5 +11596,104 @@ mod vfs_abi_tests {
         assert!(!files.has_any_fd_in_range(8, 30));
         assert!(!files.has_any_fd_in_range(8, i32::MAX));
         assert!(files.has_any_fd_in_range(0, i32::MAX));
+    }
+
+    #[test]
+    fn openat2_validate_open_how_matches_linux_abi() {
+        // Basic valid flags & modes.
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: 0,
+                mode: 0,
+                resolve: 0x04, // RESOLVE_NO_SYMLINKS
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_CREAT | 0o2, // O_CREAT | O_RDWR
+                mode: 0o644,
+                resolve: OPENAT2_RESOLVE_BENEATH,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_PATH | OPENAT2_O_NOFOLLOW | OPENAT2_O_CLOEXEC,
+                mode: 0,
+                resolve: OPENAT2_RESOLVE_IN_ROOT | 0x04,
+            }),
+            Ok(())
+        );
+
+        // Nonzero mode without O_CREAT or out-of-range mode with O_CREAT -> EINVAL.
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: 0,
+                mode: 0o644,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_CREAT,
+                mode: 0o10000,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Reserved access mode 3, undefined flag bits (e.g. 0o4), and invalid O_PATH combos -> EINVAL.
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: 0o3,
+                mode: 0,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: 0o4,
+                mode: 0,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_PATH | 0o1, // O_PATH | O_WRONLY
+                mode: 0,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_PATH | OPENAT2_O_CREAT,
+                mode: 0o644,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // Unknown resolve bits or RESOLVE_BENEATH | RESOLVE_IN_ROOT -> EINVAL.
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: 0,
+                mode: 0,
+                resolve: 0x40,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: 0,
+                mode: 0,
+                resolve: OPENAT2_RESOLVE_BENEATH | OPENAT2_RESOLVE_IN_ROOT,
+            }),
+            Err(SyscallError::EINVAL)
+        );
     }
 }

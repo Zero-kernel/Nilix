@@ -6209,6 +6209,13 @@ impl Vfs {
     where
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
     {
+        if (resolve.bits() & !0x3f) != 0 || (resolve.beneath() && resolve.in_root()) {
+            return Err(FsError::Invalid);
+        }
+        flags.validate_access_mode()?;
+        if resolve.beneath() && name.starts_with('/') {
+            return Err(FsError::CrossDev);
+        }
         if let Some(fd_num) = Self::parse_dev_fd_number(name) {
             // `O_PATH | O_NOFOLLOW` opens the `/dev/fd/<N>` alias inode itself without
             // following the pinned appraised script (even under `RESOLVE_NO_MAGICLINKS`);
@@ -20470,6 +20477,326 @@ mod tests {
             )
             .err(),
             Some(FsError::NotFound)
+        );
+    }
+
+    #[test]
+    fn openat2_resolve_flags_rcu_and_ref_walk_linux_parity() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
+
+        let vfs = fixture();
+        let sub_fs = crate::RamFs::try_new().expect("sub ramfs");
+        vfs.create_trusted("/oa2", FileMode::directory(0o755))
+            .expect("mkdir /oa2");
+        vfs.create_trusted("/oa2/sub", FileMode::directory(0o755))
+            .expect("mkdir /oa2/sub");
+        vfs.create_trusted("/other", FileMode::directory(0o755))
+            .expect("mkdir /other");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/other", sub_fs)
+            .expect("mount /other");
+
+        let create_file = |path: &str| {
+            vfs.open_at_with_resolve_using(
+                -100,
+                path,
+                OpenFlags(OpenFlags::O_RDWR | OpenFlags::O_CREAT),
+                0o644,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+            )
+            .expect("create file")
+        };
+        drop(create_file("/oa2/reg"));
+        drop(create_file("/oa2/sub/inner"));
+        drop(create_file("/other/xdev_file"));
+
+        let name = kernel_core::process::ProcessNameSnapshot::from_parts("openat2-test", "");
+        let proc_arc = kernel_core::process::Process::try_new_pcb(0, 1, name, 120).unwrap();
+        let dir_fd_obj = vfs
+            .open_at_with_resolve_using(
+                -100,
+                "/oa2",
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+            )
+            .expect("open /oa2");
+        let dir_fd_num = proc_arc
+            .lock()
+            .allocate_fd_with_cloexec(dir_fd_obj, false)
+            .expect("allocate dirfd");
+        let pid = {
+            let mut table = kernel_core::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).unwrap();
+            }
+            let slot = table.len();
+            table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
+            {
+                let mut pcb = proc_arc.lock();
+                pcb.pid = slot;
+                pcb.tgid = slot;
+                pcb.state = kernel_core::process::ProcessState::Running;
+                let root_dir = vfs
+                    .lookup_using(
+                        "/",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &context_at(&vfs, "/", "/", 0),
+                    )
+                    .unwrap()
+                    .directory_handle()
+                    .unwrap();
+                let oa2_dir = vfs
+                    .lookup_using(
+                        "/oa2",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &context_at(&vfs, "/", "/", 0),
+                    )
+                    .unwrap()
+                    .directory_handle()
+                    .unwrap();
+                let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
+                    root: Some(root_dir),
+                    cwd: Some(oa2_dir),
+                    chrooted: false,
+                    generation: 1,
+                });
+            }
+            slot
+        };
+        kernel_core::process::set_current_pid(Some(pid));
+        struct ProcCleanup(usize);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(None);
+                let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = ProcCleanup(pid);
+
+        vfs.symlink_trusted("/oa2/final_lnk", "/oa2/reg")
+            .expect("symlink final_lnk");
+        vfs.symlink_trusted("/oa2/dirlnk", "/oa2/sub")
+            .expect("symlink dirlnk");
+        vfs.symlink_trusted("/oa2/inroot_lnk", "/reg")
+            .expect("symlink inroot_lnk");
+        vfs.symlink_trusted("/oa2/xdev_lnk", "/other/xdev_file")
+            .expect("symlink xdev_lnk");
+
+        let open2 = |dfd: i32, path: &str, flags: u32, resolve: u64| {
+            let ctx = OperationContext::current_using(None).expect("current ctx");
+            vfs.open_at_with_resolve_using(
+                dfd,
+                path,
+                OpenFlags(flags),
+                0,
+                ResolveFlags::from_bits(resolve),
+                PreparedFileHandle::try_new,
+                ctx,
+            )
+        };
+
+        // 1. RESOLVE_NO_SYMLINKS (0x04): symlinks fail ELOOP, cross-mount without symlink succeeds.
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "final_lnk",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_NO_SYMLINKS
+            )
+            .err(),
+            Some(FsError::SymlinkLoop)
+        );
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "dirlnk/inner",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_NO_SYMLINKS
+            )
+            .err(),
+            Some(FsError::SymlinkLoop)
+        );
+        assert!(open2(
+            dir_fd_num,
+            "reg",
+            OpenFlags::O_RDONLY,
+            ResolveFlags::RESOLVE_NO_SYMLINKS
+        )
+        .is_ok());
+        assert!(open2(
+            dir_fd_num,
+            "/other/xdev_file",
+            OpenFlags::O_RDONLY,
+            ResolveFlags::RESOLVE_NO_SYMLINKS
+        )
+        .is_ok());
+
+        // 2. Bug A regression: O_PATH | O_NOFOLLOW + RESOLVE_NO_SYMLINKS must succeed
+        //    on BOTH cold (REF-walk) and warm (RCU-walk) trailing symlinks.
+        let opath_nofollow = OpenFlags::O_PATH | OpenFlags::O_NOFOLLOW;
+        let cold = open2(
+            dir_fd_num,
+            "final_lnk",
+            opath_nofollow,
+            ResolveFlags::RESOLVE_NO_SYMLINKS,
+        )
+        .expect("cold O_PATH|O_NOFOLLOW + RESOLVE_NO_SYMLINKS");
+        assert_eq!(cold.stat().expect("stat cold").mode & 0o170000, 0o120000);
+        let warm = open2(
+            dir_fd_num,
+            "final_lnk",
+            opath_nofollow,
+            ResolveFlags::RESOLVE_NO_SYMLINKS | ResolveFlags::RESOLVE_CACHED,
+        )
+        .expect("warm cached O_PATH|O_NOFOLLOW + RESOLVE_NO_SYMLINKS");
+        assert_eq!(warm.stat().expect("stat warm").mode & 0o170000, 0o120000);
+
+        // 3. Bug B regression: RESOLVE_CACHED | RESOLVE_NO_SYMLINKS on a warm
+        //    intermediate or trailing-slash symlink must return ELOOP, not EAGAIN.
+        let _warm_dirlnk = open2(dir_fd_num, "dirlnk", opath_nofollow, 0).expect("warm dirlnk");
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "dirlnk/inner",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_CACHED | ResolveFlags::RESOLVE_NO_SYMLINKS,
+            )
+            .err(),
+            Some(FsError::SymlinkLoop)
+        );
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "final_lnk/",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_CACHED | ResolveFlags::RESOLVE_NO_SYMLINKS,
+            )
+            .err(),
+            Some(FsError::SymlinkLoop)
+        );
+
+        // 4. RESOLVE_NO_XDEV (0x01): crossing mount point fails EXDEV.
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "/other/xdev_file",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_NO_XDEV
+            )
+            .err(),
+            Some(FsError::CrossDev)
+        );
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "xdev_lnk",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_NO_XDEV
+            )
+            .err(),
+            Some(FsError::CrossDev)
+        );
+
+        // 5. RESOLVE_BENEATH (0x08): escapes and absolute paths fail EXDEV (even with bad dirfd).
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "../oa2/reg",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_BENEATH
+            )
+            .err(),
+            Some(FsError::CrossDev)
+        );
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "/oa2/reg",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_BENEATH
+            )
+            .err(),
+            Some(FsError::CrossDev)
+        );
+        assert_eq!(
+            open2(
+                999,
+                "/oa2/reg",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_BENEATH
+            )
+            .err(),
+            Some(FsError::CrossDev)
+        );
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "final_lnk",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_BENEATH
+            )
+            .err(),
+            Some(FsError::CrossDev)
+        );
+
+        // 6. RESOLVE_IN_ROOT (0x10): `..` clamps to dirfd root, `/` anchors to dirfd root.
+        assert!(open2(
+            dir_fd_num,
+            "../reg",
+            OpenFlags::O_RDONLY,
+            ResolveFlags::RESOLVE_IN_ROOT
+        )
+        .is_ok());
+        assert!(open2(
+            dir_fd_num,
+            "/reg",
+            OpenFlags::O_RDONLY,
+            ResolveFlags::RESOLVE_IN_ROOT
+        )
+        .is_ok());
+        assert!(open2(
+            dir_fd_num,
+            "inroot_lnk",
+            OpenFlags::O_RDONLY,
+            ResolveFlags::RESOLVE_IN_ROOT
+        )
+        .is_ok());
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "../oa2/reg",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_IN_ROOT
+            )
+            .err(),
+            Some(FsError::NotFound)
+        );
+
+        // 7. Conflicting RESOLVE_BENEATH | RESOLVE_IN_ROOT and invalid access mode 3 fail EINVAL
+        //    ahead of path/dirfd resolution.
+        assert_eq!(
+            open2(
+                dir_fd_num,
+                "reg",
+                OpenFlags::O_RDONLY,
+                ResolveFlags::RESOLVE_BENEATH | ResolveFlags::RESOLVE_IN_ROOT
+            )
+            .err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            open2(999, "/oa2/reg", 3, ResolveFlags::RESOLVE_BENEATH).err(),
+            Some(FsError::Invalid)
         );
     }
 }

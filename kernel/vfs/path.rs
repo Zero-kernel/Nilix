@@ -1478,6 +1478,7 @@ fn rcu_walk_components(
     epoch: u64,
     input: &str,
     final_link: FinalLink,
+    no_symlinks: bool,
     euid: u32,
     egid: u32,
     groups: &[u32],
@@ -1604,6 +1605,13 @@ fn rcu_walk_components(
                                         RcuWalkOutcome::Fallback
                                     };
                                 }
+                            }
+                            if no_symlinks {
+                                return if crate::topology::validate_rcu_walk(topo_seq) {
+                                    RcuWalkOutcome::Err(FsError::SymlinkLoop)
+                                } else {
+                                    RcuWalkOutcome::Fallback
+                                };
                             }
                             return RcuWalkOutcome::Fallback;
                         }
@@ -1762,6 +1770,7 @@ pub(crate) fn try_resolve_rcu_walk_fast(
         epoch,
         input,
         final_link,
+        false,
         euid,
         egid,
         &[],
@@ -1936,7 +1945,7 @@ fn try_resolve_rcu_walk_context_inner(
         return RcuWalkOutcome::Fallback;
     };
 
-    let effective_final_link = if flags.no_symlinks() {
+    let effective_final_link = if flags.no_symlinks() && !matches!(final_link, FinalLink::Return) {
         FinalLink::Reject
     } else {
         final_link
@@ -1967,6 +1976,7 @@ fn try_resolve_rcu_walk_context_inner(
         epoch,
         input,
         effective_final_link,
+        flags.no_symlinks(),
         context.fsuid,
         context.fsgid,
         &context.groups,
