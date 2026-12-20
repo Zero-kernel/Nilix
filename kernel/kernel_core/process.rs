@@ -1221,6 +1221,35 @@ pub trait FileOps: Send + Sync {
         Err(SyscallError::EINVAL)
     }
 
+    /// Perform a data-only (`fdatasync`) or full (`fsync`) durability barrier on
+    /// this pinned open file description outside `Process` lock.
+    fn fsync_file_mode(&self, _data_only: bool) -> Result<(), SyscallError> {
+        self.fsync_file()
+    }
+
+    /// Positioned write on this pinned open file description outside `Process` lock.
+    /// Returns `Some(res)` when handled directly by this descriptor (e.g. VFS/FUSE
+    /// `FileHandle`), or `None` to fall back to the legacy fd-indexed callback.
+    fn pwrite_file(&self, _offset: u64, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
+    /// Return `true` when this descriptor implements [`Self::write_file`].
+    /// Callers skip allocating/copying a staging buffer when `false` (routing
+    /// descriptors such as `eventfd` directly to `sys_write` without touching
+    /// unused iovec tail bytes).
+    #[inline]
+    fn supports_write_file(&self) -> bool {
+        false
+    }
+
+    /// Current-offset write on this pinned open file description outside `Process`
+    /// lock. Returns `Some(res)` when handled directly by this descriptor (e.g.
+    /// VFS/FUSE `FileHandle`), or `None` for non-VFS descriptors.
+    fn write_file(&self, _data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        None
+    }
+
     /// Acquire a regular-file backing handle for `mmap(2)`.
     ///
     /// Called OUTSIDE `Process` lock on a cloned `FileDescriptor` so inode stat,
@@ -1435,10 +1464,19 @@ pub trait MmapFileBacking: Send + Sync {
 ///    since `PageCacheEntry::Drop` owns the physical frame).
 /// 3. Drops the `Arc<PageCacheEntry>` references so `PAGE_CACHE` can reclaim
 ///    clean entries once no other mapping pins them.
+struct WritableUpgradeState {
+    /// True once at least one mapping has permanently committed writable access
+    /// on this `SharedFilePages` (never cleared).
+    committed: bool,
+    /// Number of in-flight `mprotect` calls holding a provisional writable
+    /// claim that has not yet committed or rolled back.
+    pending_claims: u32,
+}
+
 pub struct SharedFilePages {
     pub backing: Arc<dyn MmapFileBacking>,
     pub writable: AtomicBool,
-    writable_upgrade_lock: spin::Mutex<()>,
+    writable_upgrade_state: spin::Mutex<WritableUpgradeState>,
     pub base_file_page: u64,
     pub pages: Vec<Option<Arc<mm::PageCacheEntry>>>,
 }
@@ -1459,10 +1497,38 @@ impl SharedFilePages {
         Ok(Self {
             backing,
             writable: AtomicBool::new(writable),
-            writable_upgrade_lock: spin::Mutex::new(()),
+            writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
+                committed: writable,
+                pending_claims: 0,
+            }),
             base_file_page,
             pages,
         })
+    }
+
+    /// Return `true` when every in-EOF page of `[file_offset, file_offset + len)`
+    /// is already pinned in `self.pages` (so `mprotect` Path A can remap this
+    /// retained `SharedFilePages` directly without breaking peer `Arc` sharing).
+    pub fn covers_eof_range(&self, file_offset: u64, len: usize, file_size: u64) -> bool {
+        let vma_start = file_offset / 0x1000;
+        let total_pages = len / 0x1000;
+        let Some(base_slot_u64) = vma_start.checked_sub(self.base_file_page) else {
+            return false;
+        };
+        let base_slot = base_slot_u64 as usize;
+        let Some(end_slot) = base_slot.checked_add(total_pages) else {
+            return false;
+        };
+        if end_slot > self.pages.len() {
+            return false;
+        }
+        for page_idx in 0..total_pages {
+            let page_off = file_offset.saturating_add((page_idx as u64).saturating_mul(0x1000));
+            if page_off < file_size && self.pages[base_slot + page_idx].is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Count materialized `PageCacheEntry` slots intersecting `[file_offset, file_offset + len)`.
@@ -1486,36 +1552,51 @@ impl SharedFilePages {
             .count()
     }
 
-    /// Upgrade a read-only `MAP_SHARED` mapping on an `O_RDWR` fd to
-    /// writable after `mprotect(..., PROT_WRITE)`, enforcing memfd write seals
-    /// atomically and pinning pages dirty in LRU.
+    /// Acquire a provisional `RO -> RW` upgrade claim on an `O_RDWR` shared
+    /// file mapping, enforcing memfd write seals atomically on the first claim.
     ///
-    /// Returns `Ok(true)` if this call transitioned the mapping from read-only to
-    /// writable (so callers can roll back on multi-VMA failure), or `Ok(false)` if
-    /// it was already writable.
+    /// Returns `Ok(true)` if the caller acquired a provisional claim that MUST
+    /// be finalized with either [`Self::commit_writable`] or
+    /// [`Self::rollback_writable`], or `Ok(false)` if writable access was
+    /// already permanently committed.
+    ///
+    /// Tracking `committed` and `pending_claims` under the lock ensures that
+    /// if a concurrent caller commits writable access while this caller later
+    /// rolls back, this caller releases only its own provisional claim and
+    /// never clears `writable` or drops the inode's `F_SEAL_WRITE` pin.
     pub fn try_mark_writable(&self) -> Result<bool, SyscallError> {
-        let mut transitioned = false;
-        if !self.writable.load(Ordering::Acquire) {
-            let _guard = self.writable_upgrade_lock.lock();
-            if !self.writable.load(Ordering::Acquire) {
-                self.backing.try_on_shared_mmap_upgrade_writable()?;
-                self.writable.store(true, Ordering::Release);
-                transitioned = true;
-            }
+        let mut state = self.writable_upgrade_state.lock();
+        if state.committed {
+            return Ok(false);
         }
-        for slot in &self.pages {
-            if let Some(ref page) = slot {
-                mm::PAGE_CACHE.mark_dirty(page);
-            }
+        if state.pending_claims == u32::MAX {
+            return Err(SyscallError::ENOMEM);
         }
-        Ok(transitioned)
+        if state.pending_claims == 0 {
+            self.backing.try_on_shared_mmap_upgrade_writable()?;
+            self.writable.store(true, Ordering::Release);
+        }
+        state.pending_claims += 1;
+        Ok(true)
     }
 
-    /// Roll back a `RO -> RW` transition from [`Self::try_mark_writable`]
-    /// when a subsequent VMA in the same `mprotect` call fails validation.
+    /// Permanently commit a provisional `RO -> RW` claim acquired from
+    /// [`Self::try_mark_writable`].
+    pub fn commit_writable(&self) {
+        let mut state = self.writable_upgrade_state.lock();
+        state.committed = true;
+        state.pending_claims = state.pending_claims.saturating_sub(1);
+    }
+
+    /// Release a provisional `RO -> RW` claim from [`Self::try_mark_writable`]
+    /// when `mprotect` fails before committing. Clears `writable` and releases
+    /// the inode write pin only if no claim has committed and this was the
+    /// last in-flight provisional claim.
     pub fn rollback_writable(&self) {
-        let _guard = self.writable_upgrade_lock.lock();
-        if self.writable.swap(false, Ordering::AcqRel) {
+        let mut state = self.writable_upgrade_state.lock();
+        state.pending_claims = state.pending_claims.saturating_sub(1);
+        if !state.committed && state.pending_claims == 0 {
+            self.writable.store(false, Ordering::Release);
             self.backing.rollback_shared_mmap_writable();
         }
     }
@@ -1620,6 +1701,12 @@ impl SharedFilePages {
         }
     }
 
+    /// Return whether this shared file mapping currently holds a writable pin.
+    #[inline]
+    pub fn is_writable(&self) -> bool {
+        self.writable.load(Ordering::Acquire)
+    }
+
     /// Sync dirty resident pages intersecting `[file_page_start, file_page_end)`.
     /// When `force_all` is true (e.g. multiple processes sharing the same
     /// `SharedFilePages` during `msync`), syncs all resident pages in the range.
@@ -1630,7 +1717,7 @@ impl SharedFilePages {
         sync_to_disk: bool,
         force_all: bool,
     ) -> Result<(), SyscallError> {
-        if !self.writable.load(Ordering::Acquire) {
+        if !self.writable.load(Ordering::Acquire) && !force_all {
             return Ok(());
         }
         let region_start = self.base_file_page;
@@ -1789,6 +1876,264 @@ pub fn has_active_demand_file() -> bool {
     ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
+struct LiveWritablePeer {
+    mm_id: usize,
+    sfp: alloc::sync::Weak<SharedFilePages>,
+    lease: alloc::sync::Weak<()>,
+    fp_start: u64,
+    fp_end: u64,
+}
+
+struct SharedFilePeerInner {
+    live_writable: Vec<LiveWritablePeer>,
+    /// All writable `SharedFilePages` ever registered in this peer group whose
+    /// `Arc` is still alive. Used strictly for dirty-only staging (`force_all =
+    /// false`) during `msync` so harvested dirty pages on a `SharedFilePages`
+    /// kept alive by another VMA remain reachable after a writer unmaps or
+    /// demotes, without rewriting clean pages.
+    known_sfps: Vec<alloc::sync::Weak<SharedFilePages>>,
+    /// First unconsumed teardown writeback failure (e.g. ENOMEM/ENOSPC/EIO
+    /// during `munmap`/`exit`/`exec` staging) surfaced to the next `msync(MS_SYNC)`
+    /// even if the last strong `SharedFilePages` reference has already dropped.
+    pending_writeback_err: Option<SyscallError>,
+}
+
+/// Cross-`fork()` live writable-peer tracker shared by `MAP_SHARED`
+/// [`FileMmapRegion`]s.
+///
+/// Cloned across `fork()`, VMA splits, and `mremap()` so `msync(MS_SYNC)` can
+/// discover:
+/// 1. Every currently live writable peer VMA interval (`mm_id != caller_mm_id`)
+///    intersecting the synced file-page range, clipped to that surviving VMA's
+///    exact `[fp_start, fp_end)` interval for forced writeback.
+/// 2. Every still-alive writable `SharedFilePages` in this peer group for
+///    dirty-only staging (`force_all = false`), keeping harvested dirty pages
+///    reachable even after a writer unmaps while another VMA pins the `Arc`.
+pub struct SharedFilePeerState {
+    inner: spin::Mutex<SharedFilePeerInner>,
+}
+
+impl SharedFilePeerState {
+    pub fn try_new() -> Result<Arc<Self>, SyscallError> {
+        Arc::try_new(Self {
+            inner: spin::Mutex::new(SharedFilePeerInner {
+                live_writable: Vec::new(),
+                known_sfps: Vec::new(),
+                pending_writeback_err: None,
+            }),
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    /// Register `sfp` as an active writable VMA interval `[fp_start, fp_end)`
+    /// owned by `mm_id`, returning an RAII lease token. Dropping the returned
+    /// `Arc<()>` automatically retires the live-interval registration.
+    ///
+    /// Dead-entry compaction runs only when backing capacity is full so
+    /// repeated registrations (e.g. `fork()` of many split VMAs) stay
+    /// amortized O(1) per entry.
+    pub fn register_writable(
+        &self,
+        mm_id: usize,
+        sfp: &Arc<SharedFilePages>,
+        fp_start: u64,
+        fp_end: u64,
+    ) -> Result<Arc<()>, SyscallError> {
+        let lease = Arc::try_new(()).map_err(|_| SyscallError::ENOMEM)?;
+        let sfp_weak = Arc::downgrade(sfp);
+        let entry = LiveWritablePeer {
+            mm_id,
+            sfp: sfp_weak.clone(),
+            lease: Arc::downgrade(&lease),
+            fp_start,
+            fp_end,
+        };
+        let mut inner = self.inner.lock();
+        if inner.live_writable.len() == inner.live_writable.capacity() {
+            inner
+                .live_writable
+                .retain(|e| e.lease.strong_count() > 0 && e.sfp.strong_count() > 0);
+        }
+        if inner.live_writable.try_reserve(1).is_err() {
+            drop(inner);
+            return Err(SyscallError::ENOMEM);
+        }
+        let sfp_key = alloc::sync::Weak::as_ptr(&sfp_weak) as usize;
+        match inner
+            .known_sfps
+            .binary_search_by_key(&sfp_key, |w| alloc::sync::Weak::as_ptr(w) as usize)
+        {
+            Ok(idx) => {
+                if !alloc::sync::Weak::ptr_eq(&inner.known_sfps[idx], &sfp_weak) {
+                    inner.known_sfps[idx] = sfp_weak;
+                }
+            }
+            Err(mut insert_pos) => {
+                if inner.known_sfps.len() == inner.known_sfps.capacity() {
+                    inner.known_sfps.retain(|w| w.strong_count() > 0);
+                    match inner
+                        .known_sfps
+                        .binary_search_by_key(&sfp_key, |w| alloc::sync::Weak::as_ptr(w) as usize)
+                    {
+                        Ok(idx) => {
+                            inner.known_sfps[idx] = sfp_weak;
+                            inner.live_writable.push(entry);
+                            return Ok(lease);
+                        }
+                        Err(pos) => insert_pos = pos,
+                    }
+                }
+                if inner.known_sfps.try_reserve(1).is_err() {
+                    drop(inner);
+                    return Err(SyscallError::ENOMEM);
+                }
+                inner.known_sfps.insert(insert_pos, sfp_weak);
+            }
+        }
+        inner.live_writable.push(entry);
+        Ok(lease)
+    }
+
+    /// Latch a teardown writeback failure without allocating so a subsequent
+    /// `msync(MS_SYNC)` surfaces the error instead of succeeding after the
+    /// last strong `SharedFilePages` reference drops under memory pressure.
+    pub fn record_writeback_error(&self, err: SyscallError) {
+        let mut inner = self.inner.lock();
+        if inner.pending_writeback_err.is_none() {
+            inner.pending_writeback_err = Some(err);
+        }
+    }
+
+    /// Consume and return any latched teardown writeback error for `MS_SYNC`.
+    pub fn take_writeback_error(&self) -> Option<SyscallError> {
+        self.inner.lock().pending_writeback_err.take()
+    }
+
+    /// Collect `msync` writeback targets overlapping `[fp_start, fp_end)`:
+    ///
+    /// - `forced_peers`: `(sfp, clipped_start, clipped_end)` for every live
+    ///   writable peer VMA interval (`mm_id != caller_mm_id`) intersecting
+    ///   `[fp_start, fp_end)`, clipped to that surviving VMA interval.
+    /// - `dirty_only`: every distinct still-alive writable `SharedFilePages` in
+    ///   this peer group intersecting `[fp_start, fp_end)` for dirty-only
+    ///   staging (`force_all = false`).
+    ///
+    /// Never drops an upgraded `Arc<SharedFilePages>` while holding the
+    /// internal spinlock so `SharedFilePages::Drop` cannot run under spinlock.
+    #[allow(clippy::type_complexity)]
+    pub fn collect_sync_targets(
+        &self,
+        caller_mm_id: usize,
+        fp_start: u64,
+        fp_end: u64,
+    ) -> Result<
+        (
+            Vec<(Arc<SharedFilePages>, u64, u64)>,
+            Vec<Arc<SharedFilePages>>,
+        ),
+        SyscallError,
+    > {
+        if fp_start >= fp_end {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut forced_candidates: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
+        let mut dirty_candidates: Vec<Arc<SharedFilePages>> = Vec::new();
+        let reserve_err = {
+            let mut inner = self.inner.lock();
+            inner
+                .live_writable
+                .retain(|e| e.lease.strong_count() > 0 && e.sfp.strong_count() > 0);
+            inner.known_sfps.retain(|w| w.strong_count() > 0);
+            let peer_count = inner
+                .live_writable
+                .iter()
+                .filter(|e| e.mm_id != caller_mm_id && e.fp_start < fp_end && e.fp_end > fp_start)
+                .count();
+            let known_count = inner.known_sfps.len();
+            if (peer_count > 0 && forced_candidates.try_reserve(peer_count).is_err())
+                || (known_count > 0 && dirty_candidates.try_reserve(known_count).is_err())
+            {
+                true
+            } else {
+                for entry in inner.live_writable.iter() {
+                    if entry.mm_id == caller_mm_id
+                        || entry.fp_start >= fp_end
+                        || entry.fp_end <= fp_start
+                    {
+                        continue;
+                    }
+                    if let Some(sfp) = entry.sfp.upgrade() {
+                        let c_start = entry.fp_start.max(fp_start);
+                        let c_end = entry.fp_end.min(fp_end);
+                        forced_candidates.push((sfp, c_start, c_end));
+                    }
+                }
+                for weak in inner.known_sfps.iter() {
+                    if let Some(sfp) = weak.upgrade() {
+                        dirty_candidates.push(sfp);
+                    }
+                }
+                false
+            }
+        };
+        if reserve_err {
+            return Err(SyscallError::ENOMEM);
+        }
+        let mut forced_out: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
+        if forced_out.try_reserve(forced_candidates.len()).is_err() {
+            drop(forced_candidates);
+            drop(dirty_candidates);
+            return Err(SyscallError::ENOMEM);
+        }
+        for (sfp, c_start, c_end) in forced_candidates {
+            if !sfp.is_writable() || c_start >= c_end {
+                continue;
+            }
+            let sfp_start = sfp.base_file_page;
+            let sfp_end = sfp_start.saturating_add(sfp.pages.len() as u64);
+            let clipped_start = c_start.max(sfp_start);
+            let clipped_end = c_end.min(sfp_end);
+            if clipped_start >= clipped_end {
+                continue;
+            }
+            forced_out.push((sfp, clipped_start, clipped_end));
+        }
+        // Sort by (Arc ptr, start, end) and coalesce identical/overlapping/adjacent
+        // intervals on the same `SharedFilePages` in O(N log N), avoiding O(N^2)
+        // dedup across thousands of split peer VMAs.
+        forced_out.sort_unstable_by_key(|(sfp, s, e)| (Arc::as_ptr(sfp) as usize, *s, *e));
+        let mut write_idx = 0usize;
+        for read_idx in 0..forced_out.len() {
+            if write_idx > 0
+                && Arc::ptr_eq(&forced_out[write_idx - 1].0, &forced_out[read_idx].0)
+                && forced_out[read_idx].1 <= forced_out[write_idx - 1].2
+            {
+                if forced_out[read_idx].2 > forced_out[write_idx - 1].2 {
+                    forced_out[write_idx - 1].2 = forced_out[read_idx].2;
+                }
+            } else {
+                if write_idx != read_idx {
+                    forced_out.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        forced_out.truncate(write_idx);
+
+        // `known_sfps` is already strictly deduplicated by `Weak` pointer identity,
+        // so filter `dirty_candidates` directly in place in O(K).
+        dirty_candidates.retain(|sfp| {
+            if !sfp.is_writable() {
+                return false;
+            }
+            let sfp_start = sfp.base_file_page;
+            let sfp_end = sfp_start.saturating_add(sfp.pages.len() as u64);
+            sfp_start < fp_end && sfp_end > fp_start
+        });
+        Ok((forced_out, dirty_candidates))
+    }
+}
+
 /// Metadata for one file-backed VMA entry in `MmState::file_regions`.
 pub struct FileMmapRegion {
     /// Backing regular-file inode + filesystem lifetime anchor.
@@ -1803,6 +2148,13 @@ pub struct FileMmapRegion {
     pub mapped_eof: u64,
     /// Pinned `PageCacheEntry` backing slots for `MAP_SHARED` file VMAs.
     pub shared_pages: Option<Arc<SharedFilePages>>,
+    /// Cross-`fork()` peer tracker for `MAP_SHARED` regular-file reservations.
+    pub peer_state: Option<Arc<SharedFilePeerState>>,
+    /// RAII lease keeping this VMA's writable `shared_pages` registered in
+    /// `peer_state`. Shared across intra-AS VMA splits via `Clone`, NOT
+    /// inherited across `fork()` (`clone_for_fork` clears it so the child
+    /// acquires an independent lease tagged with its own `peer_mm_id`).
+    peer_writable_lease: Option<Arc<()>>,
     /// `true` when unfaulted pages in this VMA materialize on demand via
     /// `fork::handle_elf_demand_page_fault` (counted in `ACTIVE_DEMAND_FILE_REGIONS`).
     demand_paged: bool,
@@ -1831,7 +2183,86 @@ impl FileMmapRegion {
             shared,
             mapped_eof,
             shared_pages,
+            peer_state: None,
+            peer_writable_lease: None,
             demand_paged,
+        }
+    }
+
+    /// Clone this region for a `fork()` child: preserves `peer_state` so parent
+    /// and child share peer tracking, but drops `peer_writable_lease` so the
+    /// child registers its own lease under its distinct `peer_mm_id`.
+    pub fn clone_for_fork(&self) -> Self {
+        if self.demand_paged {
+            // lint-fetch-add: allow (bounded active demand-file region counter)
+            ACTIVE_DEMAND_FILE_REGIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Self {
+            backing: Arc::clone(&self.backing),
+            file_offset: self.file_offset,
+            len: self.len,
+            shared: self.shared,
+            mapped_eof: self.mapped_eof,
+            shared_pages: self.shared_pages.as_ref().map(Arc::clone),
+            peer_state: self.peer_state.as_ref().map(Arc::clone),
+            peer_writable_lease: None,
+            demand_paged: self.demand_paged,
+        }
+    }
+
+    /// Return this VMA's file-page interval `[fp_start, fp_end)`.
+    #[inline]
+    pub fn file_page_range(&self) -> (u64, u64) {
+        let start = self.file_offset / 0x1000;
+        let end = start.saturating_add((self.len / 0x1000) as u64);
+        (start, end)
+    }
+
+    /// Register `sfp` as writable in `self.peer_state` under `mm_id` for this
+    /// VMA's exact `[fp_start, fp_end)` interval and store the resulting RAII
+    /// lease on this region.
+    pub fn register_writable_peer(
+        &mut self,
+        mm_id: usize,
+        sfp: &Arc<SharedFilePages>,
+    ) -> Result<(), SyscallError> {
+        if let Some(ref peer) = self.peer_state {
+            let (fp_start, fp_end) = self.file_page_range();
+            let lease = peer.register_writable(mm_id, sfp, fp_start, fp_end)?;
+            self.peer_writable_lease = Some(lease);
+        }
+        Ok(())
+    }
+
+    /// Replace this region's active writable-peer lease and return the previous
+    /// lease (if any) so callers can drop it outside locks if desired.
+    #[inline]
+    pub fn set_writable_peer_lease(&mut self, lease: Option<Arc<()>>) -> Option<Arc<()>> {
+        core::mem::replace(&mut self.peer_writable_lease, lease)
+    }
+
+    /// Return whether this region currently holds a live writable-peer lease.
+    #[inline]
+    pub fn has_writable_peer_lease(&self) -> bool {
+        self.peer_writable_lease.is_some()
+    }
+
+    /// Stage any harvested dirty pages while this `FileMmapRegion` still holds
+    /// its strong `Arc<SharedFilePages>` and peer lease. Calling this outside
+    /// locks immediately before dropping a torn-down `FileMmapRegion` ensures
+    /// a concurrent peer `msync(MS_SYNC)` never observes `strong_count == 0`
+    /// while final writeback in `SharedFilePages::Drop` is still yielding
+    /// mid-range. Clean pages are skipped (`force_all = false`).
+    pub fn stage_dirty_shared_pages(&self) {
+        if self.shared {
+            if let Some(ref sfp) = self.shared_pages {
+                let (fp_start, fp_end) = self.file_page_range();
+                if let Err(err) = sfp.sync_range(fp_start, fp_end, false, false) {
+                    if let Some(ref peer) = self.peer_state {
+                        peer.record_writeback_error(err);
+                    }
+                }
+            }
         }
     }
 
@@ -1869,6 +2300,8 @@ impl Clone for FileMmapRegion {
             shared: self.shared,
             mapped_eof: self.mapped_eof,
             shared_pages: self.shared_pages.as_ref().map(Arc::clone),
+            peer_state: self.peer_state.as_ref().map(Arc::clone),
+            peer_writable_lease: self.peer_writable_lease.as_ref().map(Arc::clone),
             demand_paged: self.demand_paged,
         }
     }
@@ -4881,6 +5314,18 @@ impl MmState {
         }
     }
 
+    /// Return this address space's live identity (its pinned `MmState` address
+    /// inside `Arc<MmLock>`) without growing `MmState`'s slab footprint.
+    ///
+    /// Distinct live `Arc<MmLock>` instances always occupy distinct addresses;
+    /// `CLONE_VM` threads share the same `Arc<MmLock>` (same ID), and every
+    /// `SharedFilePeerState` lease drops before an `MmState` can be freed or
+    /// recycled.
+    #[inline]
+    pub fn peer_mm_id(&self) -> usize {
+        self as *const Self as usize
+    }
+
     /// Update and return this address space's resident high-water mark (KiB).
     ///
     /// Fast-paths in O(1) when the current conservative upper bound on resident
@@ -5088,8 +5533,12 @@ impl MmState {
 
     #[inline]
     pub(crate) fn has_demand_file_regions(&self) -> bool {
-        self.file_regions.values().any(|fr| {
+        self.file_regions.iter().any(|(&base, fr)| {
             fr.backing.mmio_phys_range().is_none()
+                && !self
+                    .mmap_regions
+                    .get(&base)
+                    .is_some_and(|e| e.is_prot_none())
                 && if fr.shared {
                     fr.shared_pages.is_none()
                 } else {
@@ -5115,6 +5564,10 @@ impl MmState {
         }
         for (&base, fr) in self.file_regions.iter() {
             let demand_eligible = fr.backing.mmio_phys_range().is_none()
+                && !self
+                    .mmap_regions
+                    .get(&base)
+                    .is_some_and(|e| e.is_prot_none())
                 && if fr.shared {
                     fr.shared_pages.is_none()
                 } else {
@@ -29633,8 +30086,15 @@ impl DeferredProcessTeardown {
             }
         }
         // Drop shared/file regions only after all address-space leaves have been
-        // detached so each region pin outlives every PTE release.
+        // detached so each region pin outlives every PTE release. Stage harvested
+        // dirty shared-file pages while strong references remain so concurrent
+        // peer `msync(MS_SYNC)` cannot flush an empty inode mid-drop.
         drop(self.shared_regions);
+        if let Some(ref file_regions) = self.file_regions {
+            for fr in file_regions.values() {
+                fr.stage_dirty_shared_pages();
+            }
+        }
         drop(self.file_regions);
         drop(self.exe_path);
         // Detach any epoll watches owned by this exiting thread group
@@ -32285,6 +32745,276 @@ mod process_hotpath_tests {
                 0,
                 "reclaim must release PT capacity once all demand regions are gone"
             );
+
+            // A MAP_SHARED | PROT_NONE file reservation (`shared_pages == None`) must NOT
+            // be treated as an active demand-paged file region until elevated via mprotect.
+            let shared_prot_none_region =
+                FileMmapRegion::new(Arc::clone(&backing), 0, 8192, true, 8192, None, false);
+            mm.mmap_regions
+                .try_insert(
+                    0x5000_0000,
+                    crate::syscall::MmapEntry::prot_none_shared_file(8192),
+                )
+                .expect("insert shared PROT_NONE mmap entry");
+            mm.file_regions
+                .try_insert(0x5000_0000, shared_prot_none_region)
+                .expect("insert shared PROT_NONE file region");
+            assert!(
+                !mm.has_demand_file_regions(),
+                "MAP_SHARED | PROT_NONE file reservation must not count as demand-paged"
+            );
+            mm.reserve_shared_fault_pt(None)
+                .expect("reserve PT slots with only PROT_NONE shared file");
+            assert_eq!(
+                mm.shared_fault_pt_frames.capacity(),
+                0,
+                "PROT_NONE shared file reservation must not reserve fault PT slots"
+            );
+            // Elevating the entry to readable (without shared_pages) activates demand paging.
+            mm.mmap_regions
+                .try_insert(
+                    0x5000_0000,
+                    crate::syscall::MmapEntry::from_len_flags(
+                        8192,
+                        crate::syscall::MMAP_REGION_FLAG_SHARED
+                            | crate::syscall::MMAP_REGION_FLAG_FILE
+                            | crate::syscall::MMAP_REGION_FLAG_PROT_READ,
+                    ),
+                )
+                .expect("promote shared file entry to PROT_READ");
+            assert!(
+                mm.has_demand_file_regions(),
+                "elevated read-only demand MAP_SHARED file VMA must report has_demand_file_regions"
+            );
+            mm.mmap_regions.remove(&0x5000_0000);
+            mm.file_regions.remove(&0x5000_0000);
+            assert!(!mm.has_demand_file_regions());
+
+            // SharedFilePeerState live-lease + dirty-only semantics:
+            // 1. Multiple independent promotions in a child stay simultaneously
+            //    visible for overlapping file-page queries.
+            // 2. Split VMAs carry clipped per-subinterval leases so demoting
+            //    page 0 leaves only page 1 in `forced_peers`, never forcing
+            //    untouched page 0 through writeback.
+            // 3. Even after a writer unmaps, any `SharedFilePages` kept alive
+            //    by another VMA stays in `dirty_only` so harvested dirty pages
+            //    remain reachable by `msync(MS_SYNC)` without touching clean pages.
+            // 4. mremap/growth replacement retires the old interval once old_fr
+            //    drops and exposes the new SFP.
+            let peer_state = SharedFilePeerState::try_new().expect("peer state");
+            let parent_mm = MmState::new(0);
+            let child_mm = MmState::new(0);
+            let parent_id = parent_mm.peer_mm_id();
+            let child_id = child_mm.peer_mm_id();
+            assert_ne!(parent_id, child_id);
+
+            let sfp_parent = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("parent sfp"),
+            );
+            let mut parent_fr = FileMmapRegion::new(
+                Arc::clone(&backing),
+                0,
+                8192,
+                true,
+                8192,
+                Some(Arc::clone(&sfp_parent)),
+                false,
+            );
+            parent_fr.peer_state = Some(Arc::clone(&peer_state));
+            parent_fr
+                .register_writable_peer(parent_id, &sfp_parent)
+                .expect("register parent");
+            let (forced0, dirty0) = peer_state
+                .collect_sync_targets(parent_id, 0, 2)
+                .expect("collect");
+            assert!(
+                forced0.is_empty(),
+                "parent must not treat its own mapping as a forced peer"
+            );
+            assert_eq!(dirty0.len(), 1);
+            assert!(Arc::ptr_eq(&dirty0[0], &sfp_parent));
+
+            // Simulate fork() + child independently promoting page 0 and page 1.
+            let mut child_fr0 = parent_fr.clone_for_fork();
+            child_fr0.len = 4096;
+            assert!(!child_fr0.has_writable_peer_lease());
+            let mut child_fr1 = parent_fr.clone_for_fork();
+            child_fr1.file_offset = 4096;
+            child_fr1.len = 4096;
+            let sfp_child0 = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).expect("child sfp0"),
+            );
+            let sfp_child1 = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), true, 1, 1).expect("child sfp1"),
+            );
+            child_fr0.shared_pages = Some(Arc::clone(&sfp_child0));
+            child_fr0
+                .register_writable_peer(child_id, &sfp_child0)
+                .expect("register child0");
+            child_fr1.shared_pages = Some(Arc::clone(&sfp_child1));
+            child_fr1
+                .register_writable_peer(child_id, &sfp_child1)
+                .expect("register child1");
+
+            let (p0, _) = peer_state
+                .collect_sync_targets(parent_id, 0, 1)
+                .expect("collect page 0");
+            assert_eq!(p0.len(), 1);
+            assert!(Arc::ptr_eq(&p0[0].0, &sfp_child0));
+            assert_eq!((p0[0].1, p0[0].2), (0, 1));
+
+            let (p1, _) = peer_state
+                .collect_sync_targets(parent_id, 1, 2)
+                .expect("collect page 1");
+            assert_eq!(p1.len(), 1);
+            assert!(Arc::ptr_eq(&p1[0].0, &sfp_child1));
+            assert_eq!((p1[0].1, p1[0].2), (1, 2));
+
+            let (p01, _) = peer_state
+                .collect_sync_targets(parent_id, 0, 2)
+                .expect("collect pages 0..2");
+            assert_eq!(p01.len(), 2);
+
+            // Simulate split of a 2-page child mapping sharing one 2-page SFP:
+            // retiring page 0 leaves ONLY [1, 2) in forced_peers, so parent
+            // querying [0, 1) gets ZERO forced peers (clean RamFS no-op), while
+            // querying [0, 2) clips forced writeback strictly to [1, 2).
+            let sfp_child_both = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("child both"),
+            );
+            let lease_both_p0 = peer_state
+                .register_writable(child_id, &sfp_child_both, 0, 1)
+                .expect("lease both p0");
+            let lease_both_p1 = peer_state
+                .register_writable(child_id, &sfp_child_both, 1, 2)
+                .expect("lease both p1");
+            drop(child_fr0);
+            drop(child_fr1);
+            drop(lease_both_p0);
+            let (after_demote_p0, dirty_p0) = peer_state
+                .collect_sync_targets(parent_id, 0, 1)
+                .expect("collect after demote p0");
+            assert!(
+                after_demote_p0.is_empty(),
+                "demoting child page 0 must stop forcing writeback on page 0"
+            );
+            assert!(
+                dirty_p0.iter().any(|s| Arc::ptr_eq(s, &sfp_child_both)),
+                "still-alive SharedFilePages must remain reachable for dirty-only staging"
+            );
+            let (after_demote_02, _) = peer_state
+                .collect_sync_targets(parent_id, 0, 2)
+                .expect("collect [0,2) after demote p0");
+            assert_eq!(after_demote_02.len(), 1);
+            assert!(Arc::ptr_eq(&after_demote_02[0].0, &sfp_child_both));
+            assert_eq!((after_demote_02[0].1, after_demote_02[0].2), (1, 2));
+            drop(lease_both_p1);
+
+            // After child retires all leases while parent still pins `sfp_parent`:
+            // forced_peers is empty (no clean writeback), yet `sfp_parent` stays
+            // in `dirty_only` so harvested dirty pages remain reachable.
+            let (after_child_exit, dirty_after_exit) = peer_state
+                .collect_sync_targets(parent_id, 0, 1)
+                .expect("collect after child exit");
+            assert!(after_child_exit.is_empty());
+            assert!(dirty_after_exit.iter().any(|s| Arc::ptr_eq(s, &sfp_parent)));
+
+            // Concurrent `try_mark_writable` claim tracking:
+            // - Two callers acquire provisional claims; if one commits and the
+            //   other rolls back, `writable` stays true and the pin is kept.
+            // - If all provisional callers roll back without committing,
+            //   `writable` clears back to false.
+            let sfp_ro_commit = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro sfp"),
+            );
+            assert!(!sfp_ro_commit.is_writable());
+            assert_eq!(sfp_ro_commit.try_mark_writable(), Ok(true));
+            assert!(sfp_ro_commit.is_writable());
+            assert_eq!(sfp_ro_commit.try_mark_writable(), Ok(true));
+            sfp_ro_commit.commit_writable();
+            sfp_ro_commit.rollback_writable();
+            assert!(
+                sfp_ro_commit.is_writable(),
+                "rollback of losing caller must not clear a committed concurrent upgrade"
+            );
+            assert_eq!(
+                sfp_ro_commit.try_mark_writable(),
+                Ok(false),
+                "already-committed SharedFilePages needs no new provisional claim"
+            );
+
+            let sfp_ro_abort = Arc::new(
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro abort sfp"),
+            );
+            assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
+            assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
+            sfp_ro_abort.rollback_writable();
+            assert!(
+                sfp_ro_abort.is_writable(),
+                "writable must stay pinned while a second provisional claim is still live"
+            );
+            sfp_ro_abort.rollback_writable();
+            assert!(
+                !sfp_ro_abort.is_writable(),
+                "writable must clear once the last uncommitted claim rolls back"
+            );
+
+            // Repeated forks across >8 distinct `SharedFilePages` keep `known_sfps`
+            // strictly deduplicated with zero unbounded growth.
+            let bound_peer = SharedFilePeerState::try_new().expect("bound peer");
+            let mut nine_sfps = Vec::new();
+            for page in 0..9u64 {
+                nine_sfps.push(Arc::new(
+                    SharedFilePages::try_new(Arc::clone(&backing), true, page, 1)
+                        .expect("page sfp"),
+                ));
+            }
+            for fork_round in 0..20usize {
+                let mut round_leases = Vec::new();
+                for (idx, sfp) in nine_sfps.iter().enumerate() {
+                    round_leases.push(
+                        bound_peer
+                            .register_writable(
+                                0x1000 + fork_round * 16,
+                                sfp,
+                                idx as u64,
+                                idx as u64 + 1,
+                            )
+                            .expect("register"),
+                    );
+                }
+                drop(round_leases);
+            }
+            assert_eq!(
+                bound_peer.inner.lock().known_sfps.len(),
+                9,
+                "known_sfps must stay strictly bounded at distinct live SFP count across forks"
+            );
+            // Teardown writeback failures latch without allocation and surface once on MS_SYNC.
+            assert_eq!(bound_peer.take_writeback_error(), None);
+            bound_peer.record_writeback_error(SyscallError::ENOMEM);
+            bound_peer.record_writeback_error(SyscallError::EIO);
+            assert_eq!(
+                bound_peer.take_writeback_error(),
+                Some(SyscallError::ENOMEM)
+            );
+            assert_eq!(bound_peer.take_writeback_error(), None);
+            drop(nine_sfps);
+            drop(sfp_ro_commit);
+            drop(sfp_ro_abort);
+
+            drop(forced0);
+            drop(dirty0);
+            drop(p0);
+            drop(p1);
+            drop(p01);
+            drop(after_demote_p0);
+            drop(dirty_p0);
+            drop(after_demote_02);
+            drop(after_child_exit);
+            drop(dirty_after_exit);
+            drop(sfp_child_both);
+            drop(parent_fr);
         }
         assert_eq!(
             ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),

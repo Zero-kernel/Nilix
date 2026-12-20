@@ -2632,38 +2632,7 @@ impl FileHandle {
         if self.flags.is_path() {
             return Err(FsError::BadFd);
         }
-        match self.inode.stat()?.mode.file_type {
-            FileType::Regular | FileType::Directory | FileType::Symlink => {
-                // Flush any inode-local buffered writes (including open
-                // unlinked descriptors no longer in the fs dirty registry)
-                // before issuing the durability barrier.
-                if let Some(res) = crate::virtiofs::virtiofs_inode_fsync(self.inode.as_ref()) {
-                    return res;
-                }
-                if let Some(fh) = self.fuse_open_fh() {
-                    if let Some(res) = crate::fuse::fuse_inode_fsync_fh(self.inode.as_ref(), fh) {
-                        res?;
-                    } else {
-                        self.inode.flush_buffered()?;
-                    }
-                    return self.offset.owner().filesystem().sync();
-                }
-                if let Some(res) = self.inode.sync_inode(data_only) {
-                    return res;
-                }
-                self.inode.flush_buffered()?;
-                self.offset.owner().filesystem().sync()
-            }
-            FileType::BlockDevice => {
-                if let Some(res) = crate::devfs::fsync_block_dev_inode(self.inode.as_ref()) {
-                    res
-                } else {
-                    Err(FsError::Invalid)
-                }
-            }
-            // Linux has no fsync for character devices, pipes, or sockets.
-            _ => Err(FsError::Invalid),
-        }
+        sync_open_file_barrier(&self.inode, &self.offset, data_only)
     }
 
     /// sync_file_range admission after argument validation.
@@ -3300,6 +3269,62 @@ impl FileHandle {
 /// Stack-inline direct I/O handle for non-FIFO regular [`FileHandle`] descriptors,
 /// allowing `sys_read`/`sys_write` to execute under ONE `Process.lock()` without
 /// re-entering `PROCESS_TABLE.read()` + `Process.lock()` through `fd_read_callback`.
+fn sync_open_file_barrier(
+    inode: &Arc<dyn Inode>,
+    offset: &SharedFileOffset,
+    data_only: bool,
+) -> Result<(), FsError> {
+    match inode.stat()?.mode.file_type {
+        FileType::Regular | FileType::Directory | FileType::Symlink => {
+            // Flush any inode-local buffered writes (including open
+            // unlinked descriptors no longer in the fs dirty registry)
+            // before issuing the durability barrier.
+            if let Some(res) = crate::virtiofs::virtiofs_inode_fsync(inode.as_ref()) {
+                return res;
+            }
+            if let Some(fh) = offset.fuse_open().map(|s| s.fh()) {
+                if let Some(res) = crate::fuse::fuse_inode_fsync_fh(inode.as_ref(), fh) {
+                    res?;
+                } else {
+                    inode.flush_buffered()?;
+                }
+                return offset.owner().filesystem().sync();
+            }
+            if let Some(res) = inode.sync_inode(data_only) {
+                return res;
+            }
+            inode.flush_buffered()?;
+            offset.owner().filesystem().sync()
+        }
+        FileType::BlockDevice => {
+            if let Some(res) = crate::devfs::fsync_block_dev_inode(inode.as_ref()) {
+                res
+            } else {
+                Err(FsError::Invalid)
+            }
+        }
+        // Linux has no fsync for character devices, pipes, or sockets.
+        _ => Err(FsError::Invalid),
+    }
+}
+
+fn finish_rwf_sync_barrier(
+    inode: &Arc<dyn Inode>,
+    offset: &SharedFileOffset,
+    rwf_flags: u32,
+) -> Result<(), SyscallError> {
+    const RWF_DSYNC: u32 = 0x0000_0002;
+    const RWF_SYNC: u32 = 0x0000_0004;
+    if rwf_flags & (RWF_DSYNC | RWF_SYNC) == 0 {
+        return Ok(());
+    }
+    let data_only = (rwf_flags & RWF_SYNC) == 0;
+    match sync_open_file_barrier(inode, offset, data_only) {
+        Ok(()) | Err(FsError::Invalid | FsError::NotSupported) => Ok(()),
+        Err(err) => Err(SyscallError::from(err)),
+    }
+}
+
 struct FileDirectRw {
     inode: Arc<dyn Inode>,
     offset: SharedFileOffset,
@@ -3722,6 +3747,16 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
+        self.write_flags(buf, 0)
+    }
+
+    fn write_flags(&self, buf: &[u8], rwf_flags: u32) -> Result<usize, SyscallError> {
+        // Linux RWF_* bitmask values (uapi/linux/fs.h)
+        const RWF_DSYNC: u32 = 0x0000_0002;
+        const RWF_SYNC: u32 = 0x0000_0004;
+        const RWF_APPEND: u32 = 0x0000_0010;
+        const RWF_NOAPPEND: u32 = 0x0000_0020;
+
         if self.inode.is_dir() {
             return Err(SyscallError::EISDIR);
         }
@@ -3740,23 +3775,26 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if inode_is_write_blocked(self.inode.as_ref()) {
             return Err(SyscallError::EBUSY);
         }
-        let sync = cur_flags.is_sync();
+        let sync = cur_flags.is_sync() || (rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0);
         let direct_align = if cur_flags.is_direct() {
             self.inode.direct_io_align()
         } else {
             None
         };
         // match `FileHandle::write` — use inode-level
-        // atomic `append_write*` for O_APPEND and `write_buffered_at` for
-        // non-O_SYNC writes so ext2 buffered writeback and multi-FD append
-        // atomicity are preserved identically, serialized via the sleepable
-        // per-OFD `pos_lock` without holding `SharedFileOffset` spinlock across I/O.
+        // atomic `append_write*` for O_APPEND / RWF_APPEND (overridden by Linux 6.9+
+        // RWF_NOAPPEND) and `write_buffered_at` for non-O_SYNC writes so ext2
+        // buffered writeback and multi-FD append atomicity are preserved identically,
+        // serialized via the sleepable per-OFD `pos_lock` without holding
+        // `SharedFileOffset` spinlock across I/O.
         let _pos_guard = if self.seekable {
             Some(self.offset.lock_pos())
         } else {
             None
         };
-        if cur_flags.is_append() && self.seekable {
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        if append && self.seekable {
             let (written, final_offset) = if let Some(align) = direct_align {
                 if !buf.is_empty() && !buf.len().is_multiple_of(align) {
                     return Err(SyscallError::EINVAL);
@@ -3945,6 +3983,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         Ok(count)
     }
+
+    fn sync_barrier(&self, rwf_flags: u32) -> Result<(), SyscallError> {
+        finish_rwf_sync_barrier(&self.inode, &self.offset, rwf_flags)
+    }
 }
 
 impl FileOps for FileHandle {
@@ -3987,10 +4029,43 @@ impl FileOps for FileHandle {
     }
 
     fn fsync_file(&self) -> Result<(), SyscallError> {
+        self.fsync_file_mode(false)
+    }
+
+    fn fsync_file_mode(&self, data_only: bool) -> Result<(), SyscallError> {
         if self.flags.is_path() {
             return Err(SyscallError::EBADF);
         }
-        self.fsync().map_err(SyscallError::from)
+        self.fsync_mode(data_only).map_err(SyscallError::from)
+    }
+
+    fn pwrite_file(&self, offset: u64, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Some(Err(SyscallError::EBADF));
+        }
+        if !self.seekable {
+            return Some(Err(SyscallError::ESPIPE));
+        }
+        match self.pwrite(offset, data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
+    }
+
+    #[inline]
+    fn supports_write_file(&self) -> bool {
+        true
+    }
+
+    fn write_file(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        match self.write(data) {
+            Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),
+            Ok(count) => Some(Ok(count)),
+            Err(err) => Some(Err(SyscallError::from(err))),
+        }
     }
 
     fn try_seek_fast(&self, offset: i64, whence: i32) -> Option<Result<u64, SyscallError>> {
@@ -5483,6 +5558,23 @@ mod tests {
         let mut bytes4 = [0; 4];
         assert_eq!(inode.read_at(0, &mut bytes4), Ok(4));
         assert_eq!(&bytes4, b"Xbc!");
+
+        // Current-offset `write_flags` (used by `pwritev2(..., -1, flags)`):
+        // - RWF_APPEND (0x10) appends to EOF and advances f_pos even without O_APPEND.
+        // - RWF_NOAPPEND (0x20) overrides O_APPEND (and RWF_APPEND) and writes at f_pos.
+        file.seek(1, crate::types::SeekWhence::Set).unwrap();
+        assert_eq!(direct.write_flags(b"?", 0x10), Ok(1));
+        assert_eq!(*file.offset.lock(), 5);
+        let mut bytes5 = [0; 5];
+        assert_eq!(inode.read_at(0, &mut bytes5), Ok(5));
+        assert_eq!(&bytes5, b"Xbc!?");
+
+        duplicate.set_status_flags(OpenFlags::O_APPEND).unwrap();
+        file.seek(1, crate::types::SeekWhence::Set).unwrap();
+        assert_eq!(direct.write_flags(b"Y", 0x20 | 0x10 | 0x02), Ok(1));
+        assert_eq!(*file.offset.lock(), 2);
+        assert_eq!(inode.read_at(0, &mut bytes5), Ok(5));
+        assert_eq!(&bytes5, b"XYc!?");
     }
 
     #[test]
@@ -5823,6 +5915,36 @@ mod durability_tests {
             let (fs, descriptor) = open(kind, OpenFlags::O_RDONLY);
             assert_eq!(handle(&descriptor).fsync(), Ok(()));
             assert_eq!(fs.syncs.load(Ordering::SeqCst), 1);
+        }
+        // Direct `sync_barrier` enforces RWF_DSYNC / RWF_SYNC on the pinned open
+        // file independently of chunked `write_flags` / `pwrite_flags` progress.
+        {
+            let inode: Arc<dyn Inode> =
+                crate::ramfs::RamFsInode::new_file(7, 1, 0o600, 0, 0).unwrap();
+            // lint-fallible: BOUNDED(test-only fixture)
+            let fs = Arc::new(CountingFs {
+                inode: inode.clone(),
+                syncs: AtomicUsize::new(0),
+                unhealthy: AtomicBool::new(false),
+            });
+            let descriptor = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+                .finalize(inode, OpenFlags::new(OpenFlags::O_RDWR), true);
+            let direct = descriptor.direct_rw_arm().unwrap();
+            assert_eq!(direct.write_flags(b"a", 0), Ok(1));
+            assert_eq!(direct.sync_barrier(0), Ok(()));
+            assert_eq!(fs.syncs.load(Ordering::SeqCst), 0);
+            assert_eq!(direct.write_flags(b"b", 0x02), Ok(1)); // RWF_DSYNC
+            assert_eq!(fs.syncs.load(Ordering::SeqCst), 0);
+            assert_eq!(direct.sync_barrier(0x02), Ok(()));
+            assert_eq!(fs.syncs.load(Ordering::SeqCst), 1);
+            assert_eq!(direct.write_flags(b"c", 0x04), Ok(1)); // RWF_SYNC
+            assert_eq!(direct.sync_barrier(0x04), Ok(()));
+            assert_eq!(fs.syncs.load(Ordering::SeqCst), 2);
+            assert_eq!(direct.pwrite_flags(0, b"Z", 0x04), Ok(1)); // RWF_SYNC positioned
+            assert_eq!(direct.sync_barrier(0x04), Ok(()));
+            assert_eq!(fs.syncs.load(Ordering::SeqCst), 3);
         }
         for kind in [FileType::CharDevice, FileType::BlockDevice, FileType::Fifo] {
             let (fs, descriptor) = open(kind, OpenFlags::O_RDWR);

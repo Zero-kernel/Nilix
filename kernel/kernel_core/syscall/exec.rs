@@ -2232,8 +2232,12 @@ pub(super) fn exec_from_bytes(
         }
     }
     // Shared-region pins and first-toucher charges outlive the old page-table
-    // walk and are released only after every leaf has been detached.
+    // walk and are released only after every leaf has been detached. Stage
+    // harvested dirty shared-file pages while strong references remain.
     drop(old_shared_regions);
+    for fr in old_file_regions.values() {
+        fr.stage_dirty_shared_pages();
+    }
     drop(old_file_regions);
     drop(old_elf_demand_segments);
     for r in old_uffd_ranges.as_slice() {
