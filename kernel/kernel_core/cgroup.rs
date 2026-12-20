@@ -4433,21 +4433,23 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
     }
 
     // BEFORE taking the
-    // registry write lock, FIRST sweep dead-`Weak` bindings across ALL namespaces,
-    // THEN flush the deferred per-cgroup port-uncharge queue in process context.
+    // registry write lock, FIRST drain any autoreaped zombie threads/leaders
+    // (which releases their remaining user-mm memory charges), sweep dead-`Weak`
+    // socket bindings across ALL namespaces, THEN flush the deferred per-cgroup
+    // port-uncharge queue in process context.
     // The sweep reclaims a charge stranded by a socket dropped without close() /
     // in a quiescent sibling netns (which the rate-gated reschedule sweep may not
     // have visited yet) so it stops inflating `ports_current` at the emptiness
     // gate below; the drain then applies every enqueued (swept + just-exited)
     // uncharge so the gate samples the true live count. A genuinely LIVE charge
     // (its `Weak` still upgrades) is left intact and correctly fails the delete
-    // closed (the R169-3 loud-strand guarantee). BOTH steps MUST run before
-    // `CGROUP_REGISTRY.write()` is held: the sweep takes the L8 binding locks and
-    // only enqueues (no L5), but the drain acquires the L5 read path
-    // (`uncharge_ports` -> `lookup_cgroup`) and the non-reentrant spin::RwLock
-    // would self-deadlock under a held write guard. `delete_cgroup` runs in
-    // process context (cgroupfs rmdir / sys path) with IRQs enabled, so the
-    // blocking sweep+drain is safe here.
+    // closed (the R169-3 loud-strand guarantee). ALL steps MUST run before
+    // `CGROUP_REGISTRY.write()` is held: `drain_thread_autoreap` and the port
+    // drain acquire `CGROUP_REGISTRY.read()` (via `uncharge_memory` /
+    // `uncharge_ports`), and the non-reentrant `spin::RwLock` would self-deadlock
+    // under a held write guard. `delete_cgroup` runs in process context (cgroupfs
+    // rmdir / sys path) with IRQs enabled, so these blocking drains are safe here.
+    crate::process::drain_thread_autoreap();
     net::socket_table().sweep_stranded_port_charges();
     net::socket_table().drain_deferred_port_uncharges();
 
@@ -4468,10 +4470,21 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
         return Err(CgroupError::NotEmpty);
     }
 
-    // Mark as deleting BEFORE checking emptiness to block any racing
-    // attach_task() callers who hold old Arc<CgroupNode> references.
-    // The deleted flag uses Acquire/Release ordering to ensure proper visibility.
-    node.deleted.store(true, Ordering::Release);
+    // Atomically claim the `deleted` bit BEFORE checking emptiness to block any
+    // racing `attach_task()`, `new_child()`, `try_charge_memory()`, or sibling
+    // `delete_cgroup()` callers. Only the CAS winner may clear `deleted` on
+    // rollback or unlink `node` from the registry (critical because we may drop
+    // `CGROUP_REGISTRY.write()` below to reparent surviving cache/shmem/shared
+    // memory charges into the parent cgroup).
+    if node
+        .deleted
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        drop(registry);
+        drop(node);
+        return Err(CgroupError::NotEmpty);
+    }
 
     // Check if empty while holding registry write lock
     // No new tasks can attach because:
@@ -4573,14 +4586,51 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
     // leniency, today's risk direction) — never permanently block deletion.
     let live_ports = node.stats.ports_pinned.load(Ordering::Acquire);
     let live_fds = node.stats.fds_pinned.load(Ordering::Acquire);
-    // MEMORY leg now samples the origin-keyed pinned witness
-    // (`mem_pinned`), not the controller-gated display counter `memory_current`.
-    let live_mem = node.stats.mem_pinned.load(Ordering::Acquire);
-    if live_ports != 0 || live_fds != 0 || live_mem != 0 {
+    if live_ports != 0 || live_fds != 0 {
         node.deleted.store(false, Ordering::Release);
         drop(registry);
         drop(node);
         return Err(CgroupError::NotEmpty);
+    }
+    // MEMORY leg samples the origin-keyed pinned witness (`mem_pinned`), not
+    // the controller-gated display counter `memory_current`. If the cgroup is
+    // already empty of tasks and children yet still owns surviving page-cache,
+    // tmpfs/ramfs/memfd, or `SharedAnonPages` charges (Linux memcg reparenting
+    // on `rmdir`), release `CGROUP_REGISTRY.write()` while keeping `deleted`
+    // claimed and `id` linked under `parent.children` (so neither `id` nor
+    // `parent` can accept new charges or be deleted concurrently), reparent
+    // those backing objects to `parent_id`, then re-acquire the write lock and
+    // verify `mem_pinned == 0`. Synthetic/unbacked pins (e.g.
+    // `run_cgroup_mem_pinned_delete_gate_self_test`) or live un-reaped process
+    // mappings remain non-zero and still fail closed with `NotEmpty`.
+    let mut live_mem = node.stats.mem_pinned.load(Ordering::Acquire);
+    let need_ramfs_swap_reparent = has_swapped_ramfs_pages();
+    if live_mem != 0 || need_ramfs_swap_reparent {
+        let Some(parent_id) = node.parent_id else {
+            node.deleted.store(false, Ordering::Release);
+            drop(registry);
+            drop(node);
+            return Err(CgroupError::NotFound);
+        };
+        drop(registry);
+
+        if live_mem != 0 {
+            mm::page_cache::PAGE_CACHE.reparent_cgroup(id, parent_id, reparent_memory_charge);
+            crate::fork::reparent_shared_anon_cgroup_pages(id, parent_id);
+        }
+        invoke_ramfs_cgroup_reparent(id, parent_id);
+
+        registry = CGROUP_REGISTRY.write();
+        let still_empty = node.children.lock().is_empty() && node.processes.lock().is_empty();
+        let recheck_ports = node.stats.ports_pinned.load(Ordering::Acquire);
+        let recheck_fds = node.stats.fds_pinned.load(Ordering::Acquire);
+        live_mem = node.stats.mem_pinned.load(Ordering::Acquire);
+        if !still_empty || recheck_ports != 0 || recheck_fds != 0 || live_mem != 0 {
+            node.deleted.store(false, Ordering::Release);
+            drop(registry);
+            drop(node);
+            return Err(CgroupError::NotEmpty);
+        }
     }
 
     // Validate and remove under canonical registry -> children order,
@@ -5884,6 +5934,103 @@ pub fn migrate_memory_charges(
     uncharge_memory(from_id, bytes);
 
     Ok(())
+}
+
+/// Callback registered by `vfs` so `delete_cgroup()` can reparent surviving
+/// `RamFsPage` / `tmpfs` / `memfd` memory charges to the dying cgroup's parent
+/// without introducing a `kernel_core -> vfs` dependency cycle.
+pub type RamfsCgroupReparentFn = fn(CgroupId, CgroupId);
+
+/// Lock-free predicate registered by `vfs` reporting whether any swapped-out
+/// `RamFsPage::Swapped` entries currently exist (which carry zero `mem_pinned`
+/// while swapped out yet still hold a `cgroup_id` tag that must be reparented
+/// before `delete_cgroup` removes the node).
+pub type RamfsHasSwappedPagesFn = fn() -> bool;
+
+static RAMFS_CGROUP_REPARENT_FN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static RAMFS_HAS_SWAPPED_PAGES_FN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the VFS `ramfs`/`tmpfs` cgroup memory reparenting hooks.
+pub fn register_ramfs_cgroup_reparent_callbacks(
+    reparent: RamfsCgroupReparentFn,
+    has_swapped: RamfsHasSwappedPagesFn,
+) {
+    RAMFS_CGROUP_REPARENT_FN.store(reparent as usize, Ordering::Release);
+    RAMFS_HAS_SWAPPED_PAGES_FN.store(has_swapped as usize, Ordering::Release);
+}
+
+#[inline]
+fn has_swapped_ramfs_pages() -> bool {
+    let raw = RAMFS_HAS_SWAPPED_PAGES_FN.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    // SAFETY: `raw` was published by `register_ramfs_cgroup_reparent_callbacks`.
+    let cb: RamfsHasSwappedPagesFn = unsafe { core::mem::transmute(raw) };
+    cb()
+}
+
+#[inline]
+fn invoke_ramfs_cgroup_reparent(from_id: CgroupId, to_parent_id: CgroupId) {
+    let raw = RAMFS_CGROUP_REPARENT_FN.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    // SAFETY: `raw` was published by `register_ramfs_cgroup_reparent_callbacks`.
+    let cb: RamfsCgroupReparentFn = unsafe { core::mem::transmute(raw) };
+    cb(from_id, to_parent_id);
+}
+
+/// Transfer `bytes` of origin-pinned memory ownership from a dying child cgroup
+/// `from_id` directly to its immediate parent `to_parent_id` (Linux memcg
+/// reparenting semantics).
+///
+/// Because `to_parent_id` and all of its ancestors up to root ALREADY include
+/// `+bytes` in their hierarchical `memory_current` from the original charge on
+/// `from_id`, this transfer:
+/// 1. Pins `to_parent_id.stats.mem_pinned += bytes` FIRST (keeping the parent
+///    undeletable until the backing object eventually calls `uncharge_memory`),
+/// 2. Unpins `from_id.stats.mem_pinned -= bytes` SECOND, and
+/// 3. Subtracts `bytes` from `from_id.stats.memory_current` (if `MEMORY` is
+///    enabled on `from_id`), leaving `to_parent_id..=root` `memory_current` and
+///    `memory_peak` completely untouched (no transient double-count, no false
+///    peak inflation, no `memory.max` rejection, exact `MEM_UNPIN_UNDERFLOW == 0`).
+pub fn reparent_memory_charge(from_id: CgroupId, to_parent_id: CgroupId, bytes: u64) {
+    if bytes == 0 || from_id == 0 || from_id == to_parent_id {
+        return;
+    }
+
+    // Ensure `ROOT_CGROUP` is initialized before taking `CGROUP_REGISTRY.read()`.
+    let root = &*ROOT_CGROUP;
+    let registry = CGROUP_REGISTRY.read();
+    let Some(from_node) = registry.get(&from_id) else {
+        return;
+    };
+    if from_node.parent_id != Some(to_parent_id) {
+        return;
+    }
+    let parent_node: &CgroupNode = if to_parent_id == 0 {
+        root
+    } else {
+        match registry.get(&to_parent_id) {
+            Some(parent) => parent,
+            None => return,
+        }
+    };
+
+    parent_node
+        .stats
+        .pin_origin(&parent_node.stats.mem_pinned, bytes);
+    from_node.stats.unpin_origin_mem(bytes);
+    if from_node.controllers.contains(CgroupControllers::MEMORY) {
+        let _ = from_node.stats.memory_current.fetch_update(
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(bytes)),
+        );
+    }
 }
 
 // ============================================================================
@@ -10912,5 +11059,133 @@ mod cgroup_limit_tests {
         while let Some(node) = chain.pop() {
             delete_cgroup(node.id()).expect("delete deep cgroup");
         }
+    }
+
+    #[test]
+    fn delete_cgroup_reparents_page_cache_and_shared_anon_without_underflow() {
+        mm::publish_heap_budgets();
+        init();
+        let _ = mem_unpin_underflow_take();
+
+        // Build 3-level tree: root -> P (MEMORY|PIDS) -> C (MEMORY|PIDS) -> G (PIDS-only).
+        let p = create_cgroup(0, CgroupControllers::MEMORY | CgroupControllers::PIDS)
+            .expect("create P");
+        let p_id = p.id();
+        let c = create_cgroup(p_id, CgroupControllers::MEMORY | CgroupControllers::PIDS)
+            .expect("create C");
+        let c_id = c.id();
+        let g = create_cgroup(c_id, CgroupControllers::PIDS).expect("create G");
+        let g_id = g.id();
+
+        let pc_bytes = mm::page_cache::PAGE_CACHE_CGROUP_CHARGE_BYTES;
+        let test_inode = 0x3940_C600_0001u64;
+
+        // 1. Charge a real global PAGE_CACHE entry to MEMORY-disabled grandchild G,
+        //    and another PAGE_CACHE entry to child C.
+        let pg_g = mm::page_cache::find_or_create_page(
+            test_inode,
+            0,
+            g_id,
+            |cg, bytes| try_charge_memory(cg, bytes).is_ok(),
+            uncharge_memory,
+            || Some(0x8100),
+        )
+        .expect("charge G page cache");
+        pg_g.set_state(mm::page_cache::PageState::Uptodate);
+        let pg_c = mm::page_cache::find_or_create_page(
+            test_inode,
+            1,
+            c_id,
+            |cg, bytes| try_charge_memory(cg, bytes).is_ok(),
+            uncharge_memory,
+            || Some(0x8200),
+        )
+        .expect("charge C page cache");
+        pg_c.set_state(mm::page_cache::PageState::Uptodate);
+
+        // 2. Also charge a tracked SharedAnonRegion/SharedAnonPages object
+        //    (1 primary + 1 alias slot) to child C (simulating a surviving
+        //    shared mapping / memfd / io_uring).
+        let shared =
+            crate::fork::SharedAnonRegion::try_new(0x1000_0000, 0x2000, 3).expect("shared anon");
+        try_charge_memory(c_id, 0x1000).expect("charge C shared anon");
+        shared.with_slots(|slots| {
+            slots[0] = Some(crate::fork::SharedPage {
+                phys_addr: 0x0,
+                owner: c_id,
+                secret_aliases: 0,
+                is_alias: false,
+            });
+            slots[1] = Some(crate::fork::SharedPage {
+                phys_addr: 0x0,
+                owner: c_id,
+                secret_aliases: 0,
+                is_alias: true,
+            });
+        });
+
+        let expected_total = 2 * pc_bytes + 0x1000;
+        assert_eq!(g.stats.mem_pinned.load(Ordering::SeqCst), pc_bytes);
+        assert_eq!(g.stats.memory_current.load(Ordering::SeqCst), 0);
+        assert_eq!(c.stats.mem_pinned.load(Ordering::SeqCst), pc_bytes + 0x1000);
+        assert_eq!(
+            c.stats.memory_current.load(Ordering::SeqCst),
+            expected_total
+        );
+        assert_eq!(
+            p.stats.memory_current.load(Ordering::SeqCst),
+            expected_total
+        );
+        let p_peak_before = p.stats.memory_peak.load(Ordering::SeqCst);
+
+        // 3. Deleting MEMORY-disabled leaf G reparents pg_g -> C without double-counting
+        //    or inflating P's memory.peak.
+        delete_cgroup(g_id).expect("delete G reparents page cache to C");
+        assert!(lookup_cgroup(g_id).is_none());
+        assert_eq!(pg_g.owner_cgroup_id(), c_id);
+        assert_eq!(
+            c.stats.mem_pinned.load(Ordering::SeqCst),
+            2 * pc_bytes + 0x1000
+        );
+        assert_eq!(
+            c.stats.memory_current.load(Ordering::SeqCst),
+            expected_total
+        );
+        assert_eq!(
+            p.stats.memory_current.load(Ordering::SeqCst),
+            expected_total
+        );
+        assert_eq!(p.stats.memory_peak.load(Ordering::SeqCst), p_peak_before);
+
+        // 4. Deleting C reparents both PAGE_CACHE entries + SharedAnonPages -> P.
+        delete_cgroup(c_id).expect("delete C reparents page cache and shared anon to P");
+        assert!(lookup_cgroup(c_id).is_none());
+        assert_eq!(pg_g.owner_cgroup_id(), p_id);
+        assert_eq!(pg_c.owner_cgroup_id(), p_id);
+        assert_eq!(shared.slot(0).unwrap().owner, p_id);
+        assert_eq!(shared.slot(1).unwrap().owner, p_id);
+        assert_eq!(p.stats.mem_pinned.load(Ordering::SeqCst), expected_total);
+        assert_eq!(
+            p.stats.memory_current.load(Ordering::SeqCst),
+            expected_total
+        );
+        assert_eq!(p.stats.memory_peak.load(Ordering::SeqCst), p_peak_before);
+
+        // 5. Release the backing objects: charges uncharge cleanly from P (0 underflow)
+        //    and P itself now deletes cleanly.
+        drop(pg_g);
+        drop(pg_c);
+        assert_eq!(
+            mm::page_cache::PAGE_CACHE.invalidate_range(test_inode, 0, 1),
+            2
+        );
+        drop(shared);
+        assert_eq!(p.stats.mem_pinned.load(Ordering::SeqCst), 0);
+        assert_eq!(p.stats.memory_current.load(Ordering::SeqCst), 0);
+        assert_eq!(mem_unpin_underflow_take(), 0);
+        delete_cgroup(p_id).expect("delete reconciled P");
+
+        // 6. Unbacked synthetic charges must still be rejected fail-closed.
+        run_cgroup_mem_pinned_delete_gate_self_test();
     }
 }

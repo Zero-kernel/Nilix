@@ -26216,10 +26216,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let _ = lsm::hook_task_exit(&lsm_ctx, exit_code);
         }
 
-        // Detach from cgroup (decrement task count)
-        // This must happen before other cleanup to maintain correct stats
-        crate::cgroup::detach_task_by_id(cgroup_id, pid as u64);
-
         // Clear FPU ownership on all CPUs to prevent use-after-free.
         // If this process was the FPU owner on any CPU, its FPU state would be saved
         // to the PCB which is about to be deallocated. Clear ownership now.
@@ -26468,6 +26464,53 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
             let _ = detach_vfork_child_shared_vm(pid, &process);
         }
+
+        // Release `_swap_out_inhibit_guard` now that `robust_list`,
+        // `clear_child_tid`, and `vfork` detach have completed; it holds an
+        // extra `Arc<MmLock>` clone that would otherwise keep
+        // `Arc::strong_count(&proc.mm) >= 2` and block early sole-owner
+        // `exit_mm` below.
+        drop(_swap_out_inhibit_guard);
+
+        // Early `exit_mm` (Linux `do_exit()` semantics): detach any shared
+        // `CLONE_VM` / `CLONE_THREAD` address-space reference first so the last
+        // exiting member (leader or worker) observes `Arc::strong_count == 1`
+        // even if earlier zombie siblings have not been reaped yet, then tear
+        // down and uncharge a sole-owner user address space BEFORE detaching
+        // from `cgroup.procs`. Uses non-preemptible `finish(false)` because
+        // `state == Zombie` must never call `cond_resched()`.
+        let self_exit_mm = current_pid() == Some(pid);
+        let can_detach_mm = self_exit_mm || !process.lock().on_cpu.load(Ordering::Acquire);
+        if can_detach_mm {
+            let has_shared_mm = {
+                let proc = process.lock();
+                proc.memory_space != 0 && Arc::strong_count(&proc.mm) > 1
+            };
+            if has_shared_mm {
+                if self_exit_mm {
+                    activate_memory_space(0, Some(0));
+                }
+                let _ = detach_vfork_child_shared_vm(pid, &process);
+            }
+            let early_mm = {
+                let mut proc = process.lock();
+                detach_sole_owner_mm_for_exit(&mut proc, self_exit_mm)
+            };
+            if let Some((early_mm_teardown, uncharge_bytes)) = early_mm {
+                if self_exit_mm {
+                    activate_memory_space(0, Some(0));
+                }
+                early_mm_teardown.finish(false);
+                if uncharge_bytes > 0 {
+                    crate::cgroup::uncharge_memory(cgroup_id, uncharge_bytes);
+                }
+            }
+        }
+
+        // Detach from cgroup (decrement task count) AFTER early `exit_mm` has
+        // released this task's user memory charges, and strictly BEFORE
+        // publishing `teardown_done` / notifying the parent.
+        crate::cgroup::detach_task_by_id(cgroup_id, pid as u64);
 
         // Capture stable real UID outside PCB lock if a sibling held the
         // credentials write lock during teardown so `waitid` `si_uid` never
@@ -30078,6 +30121,7 @@ impl DeferredProcessTeardown {
         mut self,
         allow_preempt: bool,
     ) -> AdmittedMap<i32, FileDescriptor> {
+        let _no_preempt = (!allow_preempt).then(crate::scheduler_hook::PreemptDisableGuard::new);
         if self.memory_space != 0 || self.user_memory_space != 0 {
             if self.memory_space != 0 {
                 if let Some(ref file_regions) = self.file_regions {
@@ -30134,6 +30178,91 @@ impl DeferredProcessTeardown {
         self.fds.clear_retaining_capacity();
         self.fds
     }
+}
+
+/// Detach a sole-owner dying task's user address space and collect its cgroup
+/// memory uncharge during `terminate_process()` before detaching from
+/// `cgroup.procs`. Leaves `proc.memory_space = 0` and `proc.user_memory_space = 0`
+/// so `free_process_resources()` at reap time is 100% idempotent.
+fn detach_sole_owner_mm_for_exit(
+    proc: &mut Process,
+    self_exit: bool,
+) -> Option<(DeferredProcessTeardown, u64)> {
+    if proc.memory_space == 0
+        || Arc::strong_count(&proc.mm) > 1
+        || (!self_exit && proc.on_cpu.load(Ordering::Acquire))
+    {
+        return None;
+    }
+
+    let mut mm = proc.mm.lock();
+    let shared_regions = Some(core::mem::replace(
+        &mut mm.shared_regions,
+        mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+    ));
+    let file_regions = Some(core::mem::replace(
+        &mut mm.file_regions,
+        mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+    ));
+    mm.uffd_ranges.clear();
+
+    let mut total_uncharge: u64 = 0;
+    for (_base, len_with_flags) in mm.mmap_regions.iter() {
+        let len_with_flags: &crate::syscall::MmapEntry = len_with_flags;
+        if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
+            continue;
+        }
+        let len = crate::syscall::mmap_region_len(*len_with_flags) as u64;
+        total_uncharge = total_uncharge.saturating_add(len);
+    }
+
+    const PAGE_SIZE: usize = 0x1000;
+    let brk_aligned = (mm.brk + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let brk_start_aligned = (mm.brk_start + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let heap_bytes = brk_aligned.saturating_sub(brk_start_aligned) as u64;
+    total_uncharge = total_uncharge.saturating_add(heap_bytes);
+    mm.brk = mm.brk_start;
+
+    let elf_bytes = mm.elf_charged_bytes;
+    if elf_bytes > 0 {
+        total_uncharge = total_uncharge.saturating_add(elf_bytes);
+        mm.elf_charged_bytes = 0;
+    }
+
+    let pt_bytes = mm.pt_charged_bytes;
+    if pt_bytes > 0 {
+        total_uncharge = total_uncharge.saturating_add(pt_bytes);
+        mm.pt_charged_bytes = 0;
+    }
+
+    mm.pt_charged_frames.clear();
+    mm.shared_fault_pt_frames.clear();
+    mm.lazy_anon_resident_bytes = 0;
+    mm.private_file_resident_pages = 0;
+    mm.locked_vm_bytes = 0;
+    mm.mlockall_flags = 0;
+    mm.membarrier_state = 0;
+    mm.pt_inherited_bytes = 0;
+    mm.pt_ledger_authoritative = true;
+    mm.vm_charged_bytes = 0;
+    mm.mmap_regions.clear();
+    mm.reset_lazy_anon_cache_empty();
+    drop(mm);
+
+    let memory_space = core::mem::replace(&mut proc.memory_space, 0);
+    let user_memory_space = core::mem::replace(&mut proc.user_memory_space, 0);
+    Some((
+        DeferredProcessTeardown {
+            owner_tgid: proc.tgid,
+            fds: AdmittedMap::new(HeapClass::CoreProcess),
+            memory_space,
+            user_memory_space,
+            shared_regions,
+            file_regions,
+            exe_path: None,
+        },
+        total_uncharge,
+    ))
 }
 
 fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> DeferredProcessTeardown {

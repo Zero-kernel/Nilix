@@ -6480,6 +6480,83 @@ fn alloc_shared_anon_futex_id() -> usize {
     NEXT_SHARED_ANON_FUTEX_ID.fetch_add(4, Ordering::Relaxed)
 }
 
+static SHARED_ANON_CGROUP_REGISTRY: Mutex<mm::AdmittedVec<alloc::sync::Weak<SharedAnonPages>>> =
+    Mutex::new(mm::AdmittedVec::new(HeapClass::CoreProcess));
+
+fn register_shared_anon_for_cgroup_reparent(weak: alloc::sync::Weak<SharedAnonPages>) -> bool {
+    let mut reg = SHARED_ANON_CGROUP_REGISTRY.lock();
+    for slot in reg.as_mut_slice() {
+        if slot.strong_count() == 0 {
+            *slot = weak;
+            return true;
+        }
+    }
+    reg.try_push(weak).is_ok()
+}
+
+/// Reparent every materialized `SharedAnonPages` frame currently owned by
+/// `from_id` to `to_parent_id`. Runs strictly outside `CGROUP_REGISTRY` and
+/// holds each `Arc<SharedAnonPages>` alive across `reparent_memory_charge` so
+/// `SharedAnonPages::drop` cannot race the charge transfer.
+pub(crate) fn reparent_shared_anon_cgroup_pages(
+    from_id: crate::cgroup::CgroupId,
+    to_parent_id: crate::cgroup::CgroupId,
+) -> u64 {
+    const BATCH: usize = 16;
+    if from_id == 0 || from_id == to_parent_id {
+        return 0;
+    }
+    let mut reparented_bytes = 0u64;
+    let mut cursor = 0usize;
+    loop {
+        let mut batch: [Option<Arc<SharedAnonPages>>; BATCH] = [const { None }; BATCH];
+        let mut batch_len = 0usize;
+        {
+            let mut reg = SHARED_ANON_CGROUP_REGISTRY.lock();
+            while cursor < reg.len() && batch_len < BATCH {
+                if let Some(shared) = reg.as_slice()[cursor].upgrade() {
+                    batch[batch_len] = Some(shared);
+                    batch_len += 1;
+                }
+                cursor += 1;
+            }
+            if cursor >= reg.len() {
+                while reg
+                    .as_slice()
+                    .last()
+                    .is_some_and(|weak| weak.strong_count() == 0)
+                {
+                    let _ = reg.pop();
+                }
+            }
+        }
+        if batch_len == 0 {
+            break;
+        }
+        for shared in batch[..batch_len].iter().flatten() {
+            let mut bytes = 0u64;
+            {
+                let mut pages = shared.pages.lock();
+                for slot in pages.iter_mut() {
+                    if let Some(page) = slot.as_mut() {
+                        if page.owner == from_id {
+                            page.owner = to_parent_id;
+                            if !page.is_alias {
+                                bytes = bytes.saturating_add(0x1000);
+                            }
+                        }
+                    }
+                }
+            }
+            if bytes > 0 {
+                crate::cgroup::reparent_memory_charge(from_id, to_parent_id, bytes);
+                reparented_bytes = reparented_bytes.saturating_add(bytes);
+            }
+        }
+    }
+    reparented_bytes
+}
+
 #[derive(Debug)]
 pub struct SharedAnonPages {
     futex_space_id: usize,
@@ -6508,7 +6585,7 @@ impl SharedAnonPages {
             .map_err(|_| ())?
             .commit()
             .map_err(|_| ())?;
-        Arc::try_new(Self {
+        let arc = Arc::try_new(Self {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret: false,
@@ -6516,7 +6593,11 @@ impl SharedAnonPages {
             hosted_buf: Some(Mutex::new(alloc::vec![0u8; page_count * 0x1000])),
             _metadata_charge: charge,
         })
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+        if !register_shared_anon_for_cgroup_reparent(Arc::downgrade(&arc)) {
+            return Err(());
+        }
+        Ok(arc)
     }
 
     pub fn try_new_secret(length: usize) -> Result<Arc<Self>, ()> {
@@ -6556,7 +6637,7 @@ impl SharedAnonPages {
             // lint-fetch-add: allow
             ACTIVE_SECRETMEM_COUNT.fetch_add(1, Ordering::AcqRel);
         }
-        Arc::try_new(Self {
+        let arc = Arc::try_new(Self {
             futex_space_id: alloc_shared_anon_futex_id(),
             page_count,
             is_secret,
@@ -6565,7 +6646,11 @@ impl SharedAnonPages {
             hosted_buf: None,
             _metadata_charge: charge,
         })
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+        if !register_shared_anon_for_cgroup_reparent(Arc::downgrade(&arc)) {
+            return Err(());
+        }
+        Ok(arc)
     }
 
     #[inline]

@@ -157,6 +157,116 @@ impl TmpfsSwapRegistry {
 static TMPFS_SWAP_REGISTRY: spin::Mutex<TmpfsSwapRegistry> =
     spin::Mutex::new(TmpfsSwapRegistry::new());
 
+/// Growable, fallibly admitted registry of all `RamFsInode` regular files
+/// (`tmpfs`, `ramfs`, `memfd`, `O_TMPFILE`) that have allocated pages charged
+/// to a non-root cgroup, so `delete_cgroup()` can reparent surviving pages to
+/// the dying cgroup's parent instead of failing `rmdir` with permanent `EBUSY`.
+static RAMFS_CGROUP_REGISTRY: spin::Mutex<mm::AdmittedVec<Weak<RamFsInode>>> =
+    spin::Mutex::new(mm::AdmittedVec::new(HeapClass::RamFs));
+
+/// Exact global count of currently live `RamFsPage::Swapped` entries across all
+/// inodes (incremented on swap-out commit, decremented in `RamFsPage::drop`).
+static TOTAL_SWAPPED_RAMFS_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free fast check used by `delete_cgroup()` to decide whether swapped-out
+/// `RamFsPage::Swapped` owner tags must be reparented even when `mem_pinned == 0`.
+#[inline]
+pub fn has_swapped_ramfs_pages() -> bool {
+    TOTAL_SWAPPED_RAMFS_PAGES.load(Ordering::Acquire) > 0
+}
+
+fn register_ramfs_file_for_cgroup_reparent(inode: &RamFsInode, weak: Weak<RamFsInode>) -> bool {
+    let mut reg = RAMFS_CGROUP_REGISTRY.lock();
+    if inode.cgroup_tracked.load(Ordering::Acquire) {
+        return true;
+    }
+    for slot in reg.as_mut_slice() {
+        if slot.strong_count() == 0 {
+            *slot = weak;
+            inode.cgroup_tracked.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    if reg.try_push(weak).is_ok() {
+        inode.cgroup_tracked.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Reparent all `RamFsPage` charges (`Resident` and `Swapped` owner tags)
+/// currently belonging to dying cgroup `from_id` to `to_parent_id`.
+pub fn reparent_ramfs_cgroup_pages(from_id: u64, to_parent_id: u64) {
+    #[cfg(any(test, feature = "host_harness"))]
+    {
+        let _ = (from_id, to_parent_id);
+    }
+    #[cfg(not(any(test, feature = "host_harness")))]
+    {
+        const BATCH: usize = 16;
+        if from_id == 0 || from_id == to_parent_id {
+            return;
+        }
+        let mut cursor = 0usize;
+        loop {
+            let mut batch: [Option<Arc<RamFsInode>>; BATCH] = [const { None }; BATCH];
+            let mut batch_len = 0usize;
+            {
+                let mut reg = RAMFS_CGROUP_REGISTRY.lock();
+                while cursor < reg.len() && batch_len < BATCH {
+                    if let Some(inode) = reg.as_slice()[cursor].upgrade() {
+                        batch[batch_len] = Some(inode);
+                        batch_len += 1;
+                    }
+                    cursor += 1;
+                }
+                if cursor >= reg.len() {
+                    while reg
+                        .as_slice()
+                        .last()
+                        .is_some_and(|weak| weak.strong_count() == 0)
+                    {
+                        let _ = reg.pop();
+                    }
+                }
+            }
+            if batch_len == 0 {
+                break;
+            }
+            for inode in batch[..batch_len].iter().flatten() {
+                let NodeKind::File { state: state_lock } = &inode.kind else {
+                    continue;
+                };
+                let mut state = state_lock.write();
+                let mut resident_bytes = 0u64;
+                for page in &mut state.pages {
+                    match page {
+                        RamFsPage::Resident { cgroup_id, .. } if *cgroup_id == from_id => {
+                            *cgroup_id = to_parent_id;
+                            resident_bytes = resident_bytes.saturating_add(RAMFS_PAGE_SIZE as u64);
+                        }
+                        RamFsPage::Swapped { cgroup_id, .. } if *cgroup_id == from_id => {
+                            *cgroup_id = to_parent_id;
+                        }
+                        _ => {}
+                    }
+                }
+                if resident_bytes > 0 {
+                    // Hold `state_lock.write()` across `reparent_memory_charge` so no
+                    // concurrent truncate/drop can uncharge `to_parent_id` before the
+                    // origin pin moves from `from_id` to `to_parent_id`.
+                    kernel_core::cgroup::reparent_memory_charge(
+                        from_id,
+                        to_parent_id,
+                        resident_bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn register_tmpfs_file_for_swap(weak: Weak<RamFsInode>) -> bool {
     let mut reg = TMPFS_SWAP_REGISTRY.lock();
     for slot in reg.slots.as_mut_slice() {
@@ -577,19 +687,29 @@ enum RamFsPage {
 }
 
 #[cfg(not(any(test, feature = "host_harness")))]
+enum RamFsPageAllocError {
+    CgroupDeleted,
+    NoMem,
+}
+
+#[cfg(not(any(test, feature = "host_harness")))]
 impl RamFsPage {
-    fn try_alloc_zeroed(cgroup_id: u64) -> Result<Self, FsError> {
-        if kernel_core::cgroup::try_charge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64).is_err() {
-            return Err(FsError::NoMem);
+    fn try_alloc_zeroed_strict(cgroup_id: u64) -> Result<Self, RamFsPageAllocError> {
+        match kernel_core::cgroup::try_charge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64) {
+            Ok(()) => {}
+            Err(kernel_core::cgroup::CgroupError::NotFound) if cgroup_id != 0 => {
+                return Err(RamFsPageAllocError::CgroupDeleted);
+            }
+            Err(_) => return Err(RamFsPageAllocError::NoMem),
         }
         let Some(frame) = mm::buddy_allocator::alloc_physical_pages(1) else {
             kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
-            return Err(FsError::NoMem);
+            return Err(RamFsPageAllocError::NoMem);
         };
         let Some(virt) = mm::try_phys_to_virt(frame.start_address(), RAMFS_PAGE_SIZE as u64) else {
             mm::buddy_allocator::free_physical_pages(frame, 1);
             kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
-            return Err(FsError::NoMem);
+            return Err(RamFsPageAllocError::NoMem);
         };
         // SAFETY: `frame` is an exclusively owned 4 KiB physical page validated
         // through `mm::try_phys_to_virt`.
@@ -597,6 +717,18 @@ impl RamFsPage {
             core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, RAMFS_PAGE_SIZE);
         }
         Ok(Self::Resident { frame, cgroup_id })
+    }
+
+    fn try_alloc_zeroed(cgroup_id: u64) -> Result<Self, FsError> {
+        match Self::try_alloc_zeroed_strict(cgroup_id) {
+            Ok(page) => Ok(page),
+            Err(RamFsPageAllocError::CgroupDeleted) => {
+                // Concurrent cgroup deletion during regular allocation: fall
+                // back to the root cgroup rather than failing with spurious ENOMEM.
+                Self::try_alloc_zeroed_strict(0).map_err(|_| FsError::NoMem)
+            }
+            Err(RamFsPageAllocError::NoMem) => Err(FsError::NoMem),
+        }
     }
 
     #[inline]
@@ -677,6 +809,7 @@ impl Drop for RamFsPage {
                 kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
             }
             Self::Swapped { swap_key, .. } => {
+                TOTAL_SWAPPED_RAMFS_PAGES.fetch_sub(1, Ordering::AcqRel);
                 kernel_core::swap::free_kernel_swap_slot(swap_key);
             }
         }
@@ -870,6 +1003,7 @@ impl FileState {
         &mut self,
         new_len: usize,
         mount_quota: Option<&TmpfsQuota>,
+        charge_cgroup_id: u64,
     ) -> Result<(), FsError> {
         let old_len = self.len;
         if new_len == old_len {
@@ -919,7 +1053,6 @@ impl FileState {
             };
 
             let added_count = new_pages.saturating_sub(old_pages);
-            let charge_cgroup_id = kernel_core::process::current_cgroup_id_fast();
             if let Some((_, ref mut idx_vec)) = reservation {
                 idx_vec.extend(self.pages.drain(..));
                 for _ in 0..added_count {
@@ -1176,7 +1309,9 @@ impl FileState {
         &mut self,
         new_len: usize,
         mount_quota: Option<&TmpfsQuota>,
+        charge_cgroup_id: u64,
     ) -> Result<(), FsError> {
+        let _ = charge_cgroup_id;
         let old_len = self.len;
         if new_len == old_len {
             return Ok(());
@@ -2155,6 +2290,8 @@ pub struct RamFsInode {
     swap_write_seq: AtomicU64,
     /// `true` once this `tmpfs` regular file is registered in `TMPFS_SWAP_REGISTRY`.
     swap_registered: AtomicBool,
+    /// `true` once this regular file is registered in `RAMFS_CGROUP_REGISTRY`.
+    cgroup_tracked: AtomicBool,
     kind: NodeKind,
     /// A removed directory may remain alive through an open file
     /// description, but it is no longer a valid topology parent.
@@ -2368,6 +2505,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::Dir {
                 state: RwLock::new(DirectoryState {
                     entries: FallibleOrderedMap::new(),
@@ -2428,6 +2566,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::File {
                 state: RwLock::new(FileState::new(charge)),
             },
@@ -2480,6 +2619,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::File {
                 state: RwLock::new(FileState::new(charge)),
             },
@@ -2520,6 +2660,23 @@ impl RamFsInode {
         }
     }
 
+    /// Ensure this regular file is tracked in `RAMFS_CGROUP_REGISTRY` BEFORE
+    /// charging any non-root cgroup `RamFsPage`, so `delete_cgroup()` can always
+    /// discover and reparent surviving pages.
+    #[inline]
+    fn ensure_registered_for_cgroup_reparent(&self) -> Result<(), FsError> {
+        if self.cgroup_tracked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(weak) = self.self_weak.get() else {
+            return Err(FsError::NoMem);
+        };
+        if !register_ramfs_file_for_cgroup_reparent(self, weak.clone()) {
+            return Err(FsError::NoMem);
+        }
+        Ok(())
+    }
+
     /// Swap in a single swapped-out tmpfs page without holding `state` locks
     /// across swap I/O or physical frame allocation.
     ///
@@ -2545,38 +2702,75 @@ impl RamFsInode {
             let NodeKind::File { state: state_lock } = &self.kind else {
                 return Ok(());
             };
-            let (swap_key, cgroup_id, _slot_pin) = {
-                let state = state_lock.read();
-                let Some(page) = state.pages.get(page_idx) else {
-                    return Ok(());
-                };
-                let Some((key, cg)) = page.swapped_info() else {
-                    return Ok(());
-                };
-                if !kernel_core::swap::dup_kernel_swap_slot(key) {
-                    return Err(FsError::Again);
-                }
-                (key, cg, KernelSwapPin(key))
-            };
-            let mut resident = RamFsPage::try_alloc_zeroed(cgroup_id)?;
-            kernel_core::swap::swap_in_kernel_page(swap_key, resident.as_mut_page_array())
-                .map_err(|e| match e {
-                    kernel_core::SyscallError::ENOMEM => FsError::NoMem,
-                    _ => FsError::Io,
-                })?;
-            {
-                let mut state = state_lock.write();
-                if let Some(slot) = state.pages.get_mut(page_idx) {
-                    if slot.swapped_info().is_some_and(|(k, _)| k == swap_key) {
-                        // Replace Swapped slot; its Drop releases the inode's refcount,
-                        // and `_slot_pin` releases our transient pin on scope exit.
-                        *slot = resident;
-                        self.swapped_pages.fetch_sub(1, Ordering::AcqRel);
-                        self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+            let mut delete_race_retries = 0u32;
+            loop {
+                let (swap_key, cgroup_id, _slot_pin) = {
+                    let state = state_lock.read();
+                    let Some(page) = state.pages.get(page_idx) else {
+                        return Ok(());
+                    };
+                    let Some((key, cg)) = page.swapped_info() else {
+                        return Ok(());
+                    };
+                    if !kernel_core::swap::dup_kernel_swap_slot(key) {
+                        return Err(FsError::Again);
                     }
+                    (key, cg, KernelSwapPin(key))
+                };
+                let (mut resident, fallback_to_root) =
+                    match RamFsPage::try_alloc_zeroed_strict(cgroup_id) {
+                        Ok(page) => (page, false),
+                        Err(RamFsPageAllocError::CgroupDeleted) => {
+                            // `delete_cgroup(cgroup_id)` is concurrently reparenting
+                            // swapped tags to the parent cgroup. Yield briefly and
+                            // re-read the slot so we charge the authoritative parent
+                            // instead of escaping to root (0).
+                            if delete_race_retries < 64 {
+                                delete_race_retries += 1;
+                                drop(_slot_pin);
+                                kernel_core::scheduler_hook::cond_resched();
+                                continue;
+                            }
+                            (RamFsPage::try_alloc_zeroed(0)?, true)
+                        }
+                        Err(RamFsPageAllocError::NoMem) => return Err(FsError::NoMem),
+                    };
+                kernel_core::swap::swap_in_kernel_page(swap_key, resident.as_mut_page_array())
+                    .map_err(|e| match e {
+                        kernel_core::SyscallError::ENOMEM => FsError::NoMem,
+                        _ => FsError::Io,
+                    })?;
+                let retry_reparented = {
+                    let mut state = state_lock.write();
+                    match state.pages.get_mut(page_idx) {
+                        Some(slot) => match slot.swapped_info() {
+                            Some((k, cg)) if k == swap_key => {
+                                let resident_cg =
+                                    resident.resident_info().map(|(_, rcg)| rcg).unwrap_or(0);
+                                if cg == resident_cg || (fallback_to_root && cg == cgroup_id) {
+                                    // Replace Swapped slot; its Drop releases the inode's refcount,
+                                    // and `_slot_pin` releases our transient pin on scope exit.
+                                    *slot = resident;
+                                    self.swapped_pages.fetch_sub(1, Ordering::AcqRel);
+                                    self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+                                    false
+                                } else {
+                                    // Concurrent `delete_cgroup` reparented this swapped slot
+                                    // from `cgroup_id` to `cg`; drop `resident` (uncharging
+                                    // the old cgroup) and retry against `cg`.
+                                    true
+                                }
+                            }
+                            _ => false,
+                        },
+                        None => false,
+                    }
+                };
+                if retry_reparented {
+                    continue;
                 }
+                return Ok(());
             }
-            Ok(())
         }
     }
 
@@ -2670,6 +2864,7 @@ impl RamFsInode {
                         .is_some_and(|(f, cg)| f == orig_frame && cg == cgroup_id);
                 if still_eligible {
                     // Replace Resident with Swapped; old Resident drops -> frees frame & uncharges cgroup.
+                    TOTAL_SWAPPED_RAMFS_PAGES.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (global tmpfs swapped page count)
                     state.pages[idx] = RamFsPage::Swapped {
                         swap_key,
                         cgroup_id,
@@ -2777,6 +2972,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::File {
                 state: RwLock::new(FileState::new(charge)),
             },
@@ -2827,6 +3023,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::Fifo {
                 channel,
                 _heap_charge: charge,
@@ -2874,6 +3071,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::Socket {
                 _heap_charge: charge,
             },
@@ -2932,6 +3130,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::CharDevice {
                 rdev,
                 _heap_charge: charge,
@@ -2997,6 +3196,7 @@ impl RamFsInode {
             swapped_pages: AtomicUsize::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_registered: AtomicBool::new(false),
+            cgroup_tracked: AtomicBool::new(false),
             kind: NodeKind::Symlink {
                 state: RwLock::new(SymlinkState {
                     target: target_owned,
@@ -4209,6 +4409,10 @@ impl Inode for RamFsInode {
             NodeKind::File { state: state_lock } => {
                 let offset = usize::try_from(offset).map_err(|_| FsError::Invalid)?;
                 let required_len = offset.checked_add(data_in.len()).ok_or(FsError::Invalid)?;
+                let charge_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                if charge_cgroup_id != 0 {
+                    self.ensure_registered_for_cgroup_reparent()?;
+                }
                 let mut state = loop {
                     let guard = state_lock.write();
                     let cur_len = guard.len();
@@ -4246,7 +4450,11 @@ impl Inode for RamFsInode {
                 }
 
                 if required_len > current_len {
-                    state.resize_data(required_len, self.mount_quota.as_deref())?;
+                    state.resize_data(
+                        required_len,
+                        self.mount_quota.as_deref(),
+                        charge_cgroup_id,
+                    )?;
                 } else if !data_in.is_empty() {
                     state.claim_for_write()?;
                 }
@@ -4312,6 +4520,10 @@ impl Inode for RamFsInode {
     fn append_write(&self, data_in: &[u8]) -> Result<(usize, u64), FsError> {
         match &self.kind {
             NodeKind::File { state: state_lock } => {
+                let charge_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                if charge_cgroup_id != 0 {
+                    self.ensure_registered_for_cgroup_reparent()?;
+                }
                 // Lock file data (inode-level) for atomic EOF + write
                 let mut state = loop {
                     let guard = state_lock.write();
@@ -4351,7 +4563,11 @@ impl Inode for RamFsInode {
                 }
 
                 if required_len > offset {
-                    state.resize_data(required_len, self.mount_quota.as_deref())?;
+                    state.resize_data(
+                        required_len,
+                        self.mount_quota.as_deref(),
+                        charge_cgroup_id,
+                    )?;
                 }
 
                 // Write data at EOF
@@ -4413,6 +4629,11 @@ impl Inode for RamFsInode {
                     return Err(FsError::NoSpace);
                 }
 
+                let charge_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                if charge_cgroup_id != 0 && new_len > 0 {
+                    self.ensure_registered_for_cgroup_reparent()?;
+                }
+
                 let mut state = loop {
                     let guard = state_lock.write();
                     let old_len = guard.len();
@@ -4451,7 +4672,7 @@ impl Inode for RamFsInode {
                     0
                 };
                 self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
-                state.resize_data(new_len, self.mount_quota.as_deref())?;
+                state.resize_data(new_len, self.mount_quota.as_deref(), charge_cgroup_id)?;
                 if dropped_swapped > 0 {
                     self.swapped_pages
                         .fetch_sub(dropped_swapped, Ordering::AcqRel);
@@ -4498,6 +4719,10 @@ impl Inode for RamFsInode {
         match &self.kind {
             NodeKind::File { state: state_lock } => {
                 let end_u64 = offset.checked_add(len).ok_or(FsError::Invalid)?;
+                let charge_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                if charge_cgroup_id != 0 && !keep_size && end_u64 > 0 {
+                    self.ensure_registered_for_cgroup_reparent()?;
+                }
                 let mut state = loop {
                     let guard = state_lock.write();
                     if (punch_hole || zero_range) && self.swapped_pages.load(Ordering::Acquire) > 0
@@ -4539,7 +4764,7 @@ impl Inode for RamFsInode {
                     if new_len > runtime_max_file_size() {
                         return Err(FsError::NoSpace);
                     }
-                    state.resize_data(new_len, self.mount_quota.as_deref())?;
+                    state.resize_data(new_len, self.mount_quota.as_deref(), charge_cgroup_id)?;
                     mutated = true;
                 }
 

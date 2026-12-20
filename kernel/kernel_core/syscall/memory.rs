@@ -9067,6 +9067,8 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                         rollback_tables.iter().map(|f| f.start_address().as_u64()),
                                     );
                                     if pt_freed > 0 {
+                                        mm.pt_charged_bytes =
+                                            mm.pt_charged_bytes.saturating_sub(pt_freed);
                                         cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
                                     }
                                 }
@@ -13685,6 +13687,17 @@ fn evict_map_fixed_overlaps(
                         .saturating_sub(removed_leaf_count as u32);
                 }
                 cgroup::uncharge_memory(cgroup_id, vma_len as u64);
+            } else if was_present
+                && (vma_flags & MMAP_REGION_FLAG_SHARED) != 0
+                && (vma_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
+                && removed_leaf_count > 0
+                && file_region.as_ref().is_some_and(|fr| {
+                    fr.shared && fr.shared_pages.is_none() && fr.backing.mmio_phys_range().is_none()
+                })
+            {
+                let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
+                mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
+                cgroup::uncharge_memory(cgroup_id, demand_bytes);
             }
             if mm.pt_ledger_authoritative {
                 let pt_freed =
