@@ -1466,7 +1466,7 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
 
     fn ns_eth0_is_up(&self, ns_id: u64) -> bool {
         if ns_id == 0 {
-            return (net::root_eth0_flags() & net::IFF_UP) != 0;
+            return crate::net_namespace::ROOT_NET_NAMESPACE.eth0_is_up();
         }
         crate::net_namespace::lookup_net_ns(ns_id)
             .map(|ns| ns.eth0_is_up())
@@ -9341,16 +9341,16 @@ pub(super) fn sys_setsockopt(
             } else {
                 0
             };
-            // Canonicalize to a live existing interface in `ns_id` so bogus ifindexes
-            // cannot exhaust the namespace multicast table and `ip_mreq`/`ip_mreqn`
-            // share the same canonical refcount key.
-            let ifindex = if raw_ifindex > 0 {
-                let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
-                raw_ifindex
-            } else {
-                resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
-            };
             if optname == IP_ADD_MEMBERSHIP {
+                // Canonicalize to a live existing interface in `ns_id` on join
+                // so bogus ifindexes cannot exhaust the namespace multicast
+                // table and `ip_mreq`/`ip_mreqn` share one canonical refcount key.
+                let ifindex = if raw_ifindex > 0 {
+                    let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    raw_ifindex
+                } else {
+                    resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
+                };
                 let first_join =
                     socket
                         .join_multicast_group(group, ifindex)
@@ -9364,6 +9364,16 @@ pub(super) fn sys_setsockopt(
                     net::transmit_igmp_v2(ns_id, group, false);
                 }
             } else {
+                // Allow explicit drops (by `imr_ifindex` or wildcard `0.0.0.0`)
+                // to match stored memberships even after the link has moved out
+                // or been deleted, freeing the socket's multicast slot cleanly.
+                let ifindex = if raw_ifindex > 0 {
+                    raw_ifindex
+                } else if imr_if_ip.is_unspecified() {
+                    0
+                } else {
+                    resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
+                };
                 let last_leave =
                     socket
                         .leave_multicast_group(group, ifindex)
@@ -9504,13 +9514,13 @@ pub(super) fn sys_setsockopt(
             let group = net::Ipv6Addr(g_bytes);
             let raw_ifindex = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
             let ns_id = socket.net_ns_id.0;
-            let ifindex = if raw_ifindex > 0 {
-                let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
-                raw_ifindex
-            } else {
-                0
-            };
             if optname == IPV6_ADD_MEMBERSHIP {
+                let ifindex = if raw_ifindex > 0 {
+                    let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    raw_ifindex
+                } else {
+                    0
+                };
                 let (first_join, eff_if) = socket
                     .join_ipv6_multicast_group(group, ifindex)
                     .map_err(|e| match e {
@@ -9523,8 +9533,10 @@ pub(super) fn sys_setsockopt(
                     net::transmit_mld_report(ns_id, eff_if, group, false);
                 }
             } else {
+                // Match stored membership even if `raw_ifindex` disappeared
+                // (e.g. physical NIC moved out or virtual link deleted).
                 let (last_leave, eff_if) = socket
-                    .leave_ipv6_multicast_group(group, ifindex)
+                    .leave_ipv6_multicast_group(group, raw_ifindex)
                     .map_err(|e| match e {
                         net::SocketError::InvalidState => SyscallError::EINVAL,
                         net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,

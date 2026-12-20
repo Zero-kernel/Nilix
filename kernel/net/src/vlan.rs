@@ -207,6 +207,40 @@ pub fn vlan_name_exists_in_ns(net_ns_id: u64, name: &str) -> bool {
     found
 }
 
+/// Zero-allocation check whether VLAN `ifindex` currently exists in `net_ns_id`.
+pub fn vlan_exists_in_ns(net_ns_id: u64, ifindex: u32) -> bool {
+    let reg = VLAN_REGISTRY.read();
+    let found = reg
+        .by_index
+        .get(&ifindex)
+        .is_some_and(|e| e.net_ns_id == net_ns_id);
+    found
+}
+
+/// Update the inherited hardware MAC address on all VLAN interfaces in
+/// `net_ns_id` whose parent is `parent_ifindex`.
+///
+/// Allocation-free and infallible: updates `entry.mac` in place under
+/// `VLAN_REGISTRY.write()` so surviving `IFINDEX_ETH0` VLANs track the
+/// active primary physical NIC's MAC after a multi-NIC ownership change.
+pub fn update_vlans_mac_for_parent(net_ns_id: u64, parent_ifindex: u32, mac: EthAddr) -> usize {
+    if mac.is_zero() {
+        return 0;
+    }
+    let mut reg = VLAN_REGISTRY.write();
+    let mut updated = 0usize;
+    for (_, entry) in reg.by_index.iter_mut() {
+        if entry.net_ns_id == net_ns_id
+            && entry.parent_ifindex == parent_ifindex
+            && entry.mac != mac
+        {
+            entry.mac = mac;
+            updated += 1;
+        }
+    }
+    updated
+}
+
 /// Create a new 802.1Q VLAN sub-interface in `net_ns_id` attached to `parent_ifindex`.
 pub fn create_vlan(
     net_ns_id: u64,
@@ -720,11 +754,25 @@ mod tests {
         let tx = resolve_vlan_tx(ns, vid100).expect("tx target");
         assert_eq!(tx.parent_ifindex, parent);
         assert_eq!(tx.vlan_id, 100);
+        assert_eq!(tx.mac, mac);
         assert_eq!(tx.src_ip, Some(Ipv4Addr::new(10, 100, 0, 1)));
+        assert!(vlan_exists_in_ns(ns, vid100));
+
+        // Primary physical NIC change refreshes inherited VLAN MAC in place.
+        let new_mac = EthAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x99]);
+        assert_eq!(update_vlans_mac_for_parent(ns, parent, new_mac), 1);
+        assert_eq!(
+            resolve_vlan_tx(ns, vid100)
+                .expect("tx after mac update")
+                .mac,
+            new_mac
+        );
+        assert_eq!(lookup_vlan_by_index(ns, vid100).expect("snap").mac, new_mac);
 
         // Parent cascade deletion removes the VLAN cleanly.
         let removed = delete_vlans_for_parent(ns, parent);
         assert_eq!(removed.as_slice(), &[vid100]);
+        assert!(!vlan_exists_in_ns(ns, vid100));
         assert_eq!(
             lookup_vlan_by_index(ns, vid100).err(),
             Some(VlanError::NotFound)

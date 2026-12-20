@@ -4910,7 +4910,13 @@ fn handle_rtm_newaddr(
                 } else {
                     let _ = net::tuntap::del_tuntap_ipv4(ns_id, ifindex, ip, prefix_len);
                 }
-                return Err(map_route_err(e));
+                return Err(
+                    if net::vlan::is_vlan_ifindex(ifindex) && e == net::RouteError::NotFound {
+                        SyscallError::ENODEV
+                    } else {
+                        map_route_err(e)
+                    },
+                );
             }
         }
         broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
@@ -5128,7 +5134,9 @@ fn handle_rtm_newroute(
             },
     };
     ns.add_v4_route(entry).map_err(|e| {
-        if oif == net::IFINDEX_ETH0 && e == net::RouteError::NotFound {
+        if (oif == net::IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(oif))
+            && e == net::RouteError::NotFound
+        {
             SyscallError::ENODEV
         } else {
             map_route_err(e)

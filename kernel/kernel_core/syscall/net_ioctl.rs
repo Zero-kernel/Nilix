@@ -1073,7 +1073,9 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             let rt = read_rtentry(arg)?;
             let (entry, _gw) = parse_rtentry_to_route(&rt, &ns)?;
             ns.add_v4_route(entry).map(|_| 0).map_err(|e| {
-                if entry.ifindex == IFINDEX_ETH0 && e == RouteError::NotFound {
+                if (entry.ifindex == IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(entry.ifindex))
+                    && e == RouteError::NotFound
+                {
                     SyscallError::ENODEV
                 } else {
                     map_route_err(e)
