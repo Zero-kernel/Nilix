@@ -532,6 +532,11 @@ pub struct NetNamespace {
     /// Per-namespace `lo` txqueuelen (`SIOCGIFTXQLEN`/`SIOCSIFTXQLEN`, default 1000).
     lo_txqlen: AtomicU32,
 
+    /// Most recently bound primary physical device index (`u32::MAX` = none).
+    /// Tracked alongside `our_mac` so switching between two NICs on separate
+    /// LANs that share a MAC still invalidates link-specific ARP and gateway state.
+    bound_primary_device: AtomicU32,
+
     /// exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
     /// `None`; every user-reachable child stores `Some`.
@@ -593,6 +598,7 @@ impl NetNamespace {
             lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
+            bound_primary_device: AtomicU32::new(u32::MAX),
             _arc_heap_charge: None,
         }
     }
@@ -696,6 +702,7 @@ impl NetNamespace {
             lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
+            bound_primary_device: AtomicU32::new(u32::MAX),
             _arc_heap_charge: Some(namespace_charge),
         };
 
@@ -910,20 +917,25 @@ impl NetNamespace {
         // including on root and on children whose VLAN was created before
         // `net_config` had an IP address.
         let _ = net::vlan::update_vlans_mac_for_parent(self.id.0, net::IFINDEX_ETH0, hw_eth);
+        let prev_idx = self
+            .bound_primary_device
+            .swap(primary_idx, Ordering::AcqRel);
+        let index_switched = prev_idx != u32::MAX && prev_idx != primary_idx;
         if self.is_root() {
             // Keep root's active `network_config().our_mac` bound to the owned
             // primary NIC (and clear stale gateway/ARP state when the primary
-            // identity switched or was revoked on last-NIC loss) so TX/RX and
-            // `RTM_NEWADDR` stay coherent.
-            let _ = net::rebind_root_primary_mac(hw_eth);
+            // device index or MAC switched, or was revoked on last-NIC loss)
+            // so TX/RX and `RTM_NEWADDR` stay coherent.
+            let switched = net::rebind_root_primary_device(primary_idx, hw_eth);
             // When netns hooks are unregistered (hosted tests), ensure root's
-            // own `arp_cache` mirror is also cleanly restored if revoked.
+            // own `arp_cache` mirror is also cleanly flushed/restored.
             let root_cfg = net::network_config();
-            let restored_gw = (!root_cfg.gateway_ip.is_unspecified()
+            let restored_gw = (!switched
+                && !root_cfg.gateway_ip.is_unspecified()
                 && root_cfg.gateway_mac != net::EthAddr::ZERO)
                 .then_some((root_cfg.gateway_ip, root_cfg.gateway_mac));
             let mut arp = self.arp_cache.lock();
-            if !arp.allows_identity(root_cfg.our_ip, hw_eth) {
+            if switched || !arp.allows_identity(root_cfg.our_ip, hw_eth) {
                 let flushed =
                     arp.clear_all_for_identity(Some(Some((root_cfg.our_ip, hw_eth))), restored_gw);
                 drop(arp);
@@ -935,7 +947,7 @@ impl NetNamespace {
         {
             let mut cfg_guard = self.net_config.lock();
             if let Some(ref mut cfg) = *cfg_guard {
-                if cfg.our_mac != hw_eth {
+                if cfg.our_mac != hw_eth || index_switched {
                     cfg.our_mac = hw_eth;
                     cfg.gateway_ip = net::Ipv4Addr::UNSPECIFIED;
                     cfg.gateway_mac = net::EthAddr::ZERO;
@@ -962,6 +974,7 @@ impl NetNamespace {
         if self.is_root() {
             return;
         }
+        self.bound_primary_device.store(u32::MAX, Ordering::Release);
         {
             *self.net_config.lock() = None;
         }
@@ -1275,6 +1288,10 @@ impl NetNamespace {
         }
         {
             *self.net_config.lock() = Some(cfg);
+        }
+        if let Some(primary_idx) = self.owned_physical_device_index() {
+            self.bound_primary_device
+                .store(primary_idx, Ordering::Release);
         }
         // Reconfiguration flush (config mutex already released; see the
         // lock-context doc). Capacity and its budget charge are retained, and

@@ -4563,6 +4563,7 @@ struct NetState {
     eth0_flags: AtomicU16,
     eth0_mtu: AtomicU32,
     lo_mtu: AtomicU32,
+    primary_device_idx: AtomicU32,
 }
 
 static NET_STATE: Once<NetState> = Once::new();
@@ -4591,6 +4592,7 @@ fn net_state() -> &'static NetState {
             eth0_flags: AtomicU16::new(IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST),
             eth0_mtu: AtomicU32::new(DEFAULT_ETH_MTU),
             lo_mtu: AtomicU32::new(DEFAULT_LO_MTU),
+            primary_device_idx: AtomicU32::new(u32::MAX),
         }
     })
 }
@@ -5116,28 +5118,56 @@ pub fn revoke_root_arp_identity() {
 /// changed or was previously revoked on last-NIC loss (even if the same MAC
 /// returned). Returns `true` if `our_mac` changed.
 pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
+    rebind_root_primary_inner(None, hw_mac)
+}
+
+/// Rebind root namespace's active primary physical device `(primary_idx, hw_mac)`.
+///
+/// Tracks `primary_idx` alongside `hw_mac` so switching between two distinct
+/// physical NICs on different LANs that happen to share the same MAC still
+/// clears stale link-specific gateway and ARP neighbor state.
+pub fn rebind_root_primary_device(primary_idx: u32, hw_mac: EthAddr) -> bool {
+    rebind_root_primary_inner(Some(primary_idx), hw_mac)
+}
+
+fn rebind_root_primary_inner(primary_idx: Option<u32>, hw_mac: EthAddr) -> bool {
     if hw_mac == EthAddr::ZERO || (hw_mac.0[0] & 0x01) != 0 {
         return false;
     }
     let eth0_mac = crate::device_mac("eth0");
     let state = net_state();
+    let index_switched = match primary_idx {
+        Some(idx) => {
+            let prev = state.primary_device_idx.swap(idx, Ordering::AcqRel);
+            if prev == u32::MAX {
+                crate::device_index("eth0").is_some_and(|e0| e0 != idx as usize)
+            } else {
+                prev != idx
+            }
+        }
+        None => false,
+    };
     let (changed, clear_neighbor_state, our_ip, orig_gw) = {
         let mut cfg = state.config.lock();
         let preserved_gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
-        if cfg.our_mac == hw_mac {
-            (false, false, cfg.our_ip, preserved_gw)
-        } else {
-            let was_zero = cfg.our_mac == EthAddr::ZERO;
-            let moved_off_eth0 = was_zero && eth0_mac.is_some_and(|m| m != hw_mac.0);
+        let mac_changed = cfg.our_mac != hw_mac;
+        let was_zero = cfg.our_mac == EthAddr::ZERO;
+        let moved_off_eth0 = was_zero && eth0_mac.is_some_and(|m| m != hw_mac.0);
+        if mac_changed {
             cfg.our_mac = hw_mac;
-            let clear_neighbor = !was_zero || moved_off_eth0;
-            if clear_neighbor {
-                cfg.gateway_ip = Ipv4Addr::UNSPECIFIED;
-                cfg.gateway_mac = EthAddr::ZERO;
-            }
-            (true, clear_neighbor, cfg.our_ip, preserved_gw)
         }
+        let clear_neighbor = index_switched || (mac_changed && (!was_zero || moved_off_eth0));
+        if clear_neighbor {
+            cfg.gateway_ip = Ipv4Addr::UNSPECIFIED;
+            cfg.gateway_mac = EthAddr::ZERO;
+        }
+        (
+            mac_changed || index_switched,
+            clear_neighbor,
+            cfg.our_ip,
+            preserved_gw,
+        )
     };
     if clear_neighbor_state {
         {
@@ -5148,8 +5178,8 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
         flush_root_arp_cache_for_identity(Some(Some((our_ip, hw_mac))), None);
     } else if !root_arp_allows_identity(our_ip, hw_mac) {
         // Root previously lost its last physical NIC (revoking its ARP
-        // identity) and has now reacquired a NIC with the same MAC (or
-        // completed initial binding). Restore authorization on a clean cache.
+        // identity) and has now reacquired the same NIC. Restore authorization
+        // on a clean cache.
         flush_root_arp_cache_for_identity(Some(Some((our_ip, hw_mac))), orig_gw);
     }
     changed
@@ -18167,6 +18197,15 @@ mod tests {
                 .expect("insert after same-MAC reacquisition");
             assert_eq!(arp.lookup(peer_ip, 220), Some(peer_mac));
         }
+        // Switching to a different primary device index with the SAME MAC must
+        // still flush cached neighbors from the previous LAN and clear gateway.
+        assert!(!rebind_root_primary_device(0, mac_b));
+        assert_eq!(net_state().arp.lock().lookup(peer_ip, 220), Some(peer_mac));
+        assert!(rebind_root_primary_device(1, mac_b));
+        assert_eq!(net_state().arp.lock().lookup(peer_ip, 220), None);
+        net_state()
+            .primary_device_idx
+            .store(u32::MAX, Ordering::Release);
         {
             let mut cfg = net_state().config.lock();
             cfg.our_ip = orig_cfg.our_ip;
