@@ -13340,7 +13340,9 @@ fn transmit_ipv6_eth_frame_step(
                 };
             }
         }
-        if raw.len() > ETH_HEADER_SIZE + eth0_mtu {
+        let (_, _, l3_payload) =
+            crate::ethernet::parse_ethernet_vlan(raw).map_err(|_| TxError::InvalidBuffer)?;
+        if l3_payload.len() > eth0_mtu {
             return Err(TxError::InvalidBuffer);
         }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
