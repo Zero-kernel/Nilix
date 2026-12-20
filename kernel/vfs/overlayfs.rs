@@ -4230,6 +4230,16 @@ impl Inode for OverlayInode {
         upper.fallocate(mode, offset, len)
     }
 
+    fn seek_data(&self, offset: u64) -> Result<u64, FsError> {
+        let backing = self.data_backing()?;
+        backing.seek_data(offset)
+    }
+
+    fn seek_hole(&self, offset: u64) -> Result<u64, FsError> {
+        let backing = self.data_backing()?;
+        backing.seek_hole(offset)
+    }
+
     fn flush_buffered(&self) -> Result<(), FsError> {
         if let Some(upper) = self.inner.read().upper.clone() {
             upper.flush_buffered()

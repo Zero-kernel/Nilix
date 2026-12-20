@@ -11277,13 +11277,15 @@ impl Ext2Fs {
                     .file_block
                     .checked_sub(EXT2_NDIR_BLOCKS as u32)
                     .ok_or(FsError::Invalid)?;
+                let punch_hole_keep_size =
+                    new_size == old_size && (old.mode & EXT2_S_IFMT) == EXT2_S_IFREG;
                 let transition_valid = if intent.kind == ZERO_INTENT_KIND_INDIRECT_DATA_ALLOCATION {
                     new.blocks_lo == old.blocks_lo.checked_add(sectors).ok_or(FsError::Invalid)?
                         && new_size > start
                 } else {
                     old.blocks_lo == new.blocks_lo.checked_add(sectors).ok_or(FsError::Invalid)?
                         && new_size <= old_size
-                        && new_size <= start
+                        && (new_size <= start || punch_hole_keep_size)
                 };
                 if pointer >= self.block_size / 4
                     || intent.physical == 0
@@ -11302,6 +11304,8 @@ impl Ext2Fs {
             }
             ZERO_INTENT_KIND_DIRECT_FREE => {
                 let index = usize::try_from(intent.file_block).map_err(|_| FsError::Invalid)?;
+                let punch_hole_keep_size =
+                    new_size == old_size && (old.mode & EXT2_S_IFMT) == EXT2_S_IFREG;
                 if index >= EXT2_NDIR_BLOCKS
                     || intent.physical == 0
                     || old.block[index] != intent.physical
@@ -11312,10 +11316,11 @@ impl Ext2Fs {
                             .checked_add(self.block_size / 512)
                             .ok_or(FsError::Invalid)?
                     || new_size > old_size
-                    || new_size
+                    || (new_size
                         > (index as u64)
                             .checked_mul(self.block_size as u64)
                             .ok_or(FsError::Invalid)?
+                        && !punch_hole_keep_size)
                 {
                     return Err(FsError::NotSupported);
                 }
@@ -21520,6 +21525,273 @@ impl Ext2Inode {
         }
     }
 
+    /// Punch a hole in `[offset, end)` on an Ext2/Ext4 regular file
+    /// (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`): flushes any pending
+    /// buffered writes, zeroes partial head/tail blocks, reclaims every fully
+    /// covered data block (and newly empty mapping blocks) through JBD2 while
+    /// keeping `i_size` unchanged, and zeroes cached pages in `[offset, end)`.
+    fn punch_hole_mutation(&self, offset: u64, end: u64) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        if !self.is_file_inner() {
+            return Err(self.non_regular_io_error());
+        }
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        if !fs.has_journal.load(Ordering::Acquire) {
+            return Err(FsError::ReadOnly);
+        }
+        if offset >= end {
+            return Ok(());
+        }
+
+        let _write_guard = self.write_lock.lock();
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
+        {
+            let raw_guard = self.raw.read();
+            if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
+                return Err(FsError::PermDenied);
+            }
+            if raw_guard.flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL != 0 {
+                return Err(FsError::NotSupported);
+            }
+            let journal_inum = fs.superblock.read().journal_inum;
+            if self.ino == journal_inum {
+                return Err(FsError::PermDenied);
+            }
+            let cur_size = self.size.load(Ordering::Acquire);
+            fs.check_tree_size(&raw_guard, end.min(cur_size))?;
+        }
+
+        // Flush any RAM-buffered dirty pages before punching on-disk blocks so
+        // later writeback cannot resurrect bytes inside the punched hole.
+        let _ = self.flush_dirty_holding_write_lock_with_scratch(&fs, &mut scratch, None, None)?;
+
+        let mut raw_guard = self.raw.write();
+        let _meta = fs.meta_lock.lock();
+        fs.ensure_io_healthy()?;
+        if raw_guard.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
+            return Err(FsError::PermDenied);
+        }
+        if raw_guard.flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL != 0 {
+            return Err(FsError::NotSupported);
+        }
+        let inode_target = fs.inode_write_target(self.ino)?;
+        let journal_inum = fs.superblock.read().journal_inum;
+        let mut journal_guard = fs.journal.lock();
+        if journal_guard.is_none() {
+            return Err(FsError::ReadOnly);
+        }
+        if self.ino == journal_inum {
+            return Err(FsError::PermDenied);
+        }
+
+        let block_size = u64::from(fs.block_size);
+        let disk_size =
+            ((raw_guard.size_high_or_dir_acl as u64) << 32) | u64::from(raw_guard.size_lo);
+        let punch_end = end.min(disk_size);
+        if offset >= punch_end {
+            return Ok(());
+        }
+        let now = ext2_now_timestamp();
+
+        if (raw_guard.flags & EXT4_EXTENTS_FL) != 0 {
+            let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+            return fs.extent_punch_hole_locked(
+                self,
+                &mut raw_guard,
+                journal,
+                inode_target,
+                &mut scratch,
+                offset,
+                punch_end,
+                now,
+            );
+        }
+
+        let stamped = |base: &Ext2InodeRaw| {
+            let mut next = *base;
+            next.mtime = now;
+            next.ctime = now;
+            next
+        };
+
+        {
+            let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+            if journal.pending_txs > 0 {
+                if let Err(err) = fs.checkpoint_pending_journal(journal, &mut scratch) {
+                    fs.io_faulted.store(true, Ordering::Release);
+                    return Err(err);
+                }
+            }
+        }
+
+        // 1. Ordered-data zeroing of partial head and tail blocks, updating
+        //    `PAGE_CACHE` incrementally per exact mutated sub-range so
+        //    mid-operation errors never corrupt un-punched cached blocks.
+        let mut zeroed_any = false;
+        let head_off = (offset % block_size) as usize;
+        if head_off != 0 {
+            let head_blk = u32::try_from(offset / block_size).map_err(|_| FsError::Invalid)?;
+            let head_end = (punch_end
+                .min((u64::from(head_blk) + 1).saturating_mul(block_size))
+                .saturating_sub(u64::from(head_blk).saturating_mul(block_size)))
+                as usize;
+            let committed_raw = *raw_guard;
+            if let Some(physical) =
+                fs.map_file_block_with_scratch(&committed_raw, head_blk, &mut scratch)?
+            {
+                fs.read_block(physical, scratch.block_mut())?;
+                scratch.block_mut()[head_off..head_end].fill(0);
+                if let Err(error) = fs.write_block(physical, scratch.block()) {
+                    fs.io_faulted.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                self.zero_cached_range(
+                    offset,
+                    u64::from(head_blk)
+                        .saturating_mul(block_size)
+                        .saturating_add(head_end as u64),
+                    false,
+                );
+                zeroed_any = true;
+            }
+        }
+        let tail_off = (punch_end % block_size) as usize;
+        if tail_off != 0 && (head_off == 0 || punch_end / block_size != offset / block_size) {
+            let tail_blk = u32::try_from(punch_end / block_size).map_err(|_| FsError::Invalid)?;
+            let committed_raw = *raw_guard;
+            if let Some(physical) =
+                fs.map_file_block_with_scratch(&committed_raw, tail_blk, &mut scratch)?
+            {
+                fs.read_block(physical, scratch.block_mut())?;
+                scratch.block_mut()[..tail_off].fill(0);
+                if let Err(error) = fs.write_block(physical, scratch.block()) {
+                    fs.io_faulted.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                self.zero_cached_range(
+                    u64::from(tail_blk).saturating_mul(block_size),
+                    punch_end,
+                    false,
+                );
+                zeroed_any = true;
+            }
+        }
+        if zeroed_any {
+            if let Err(error) = fs.flush_device() {
+                fs.io_faulted.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
+
+        // 2. Reclaim every fully aligned block in `[full_start, full_end)` and
+        //    any indirect/dindirect/tindirect mapping blocks that become empty.
+        let full_start = offset.div_ceil(block_size);
+        let full_end = punch_end / block_size;
+        let mut freed_any = false;
+        if full_start < full_end {
+            let mut cursor = TreeCursor::new(full_start, full_end, true);
+            while let Some((edge, exiting)) = cursor.next(&fs, &raw_guard, &mut scratch)? {
+                cursor.invalidate_buffer();
+                if edge.level != 0 {
+                    if !exiting {
+                        continue;
+                    }
+                    fs.read_block(edge.physical, scratch.block_mut())?;
+                    if scratch.block().iter().any(|byte| *byte != 0) {
+                        continue;
+                    }
+                }
+                let committed_raw = *raw_guard;
+                let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+                let block = fs.plan_direct_free(
+                    self.ino,
+                    &committed_raw,
+                    stamped(&committed_raw),
+                    edge.logical,
+                    edge.parent.is_none().then_some(edge.root),
+                    edge.physical,
+                    inode_target,
+                    journal,
+                    &mut scratch,
+                )?;
+                let tree_plan = fs.tree_metadata_plan(&block, edge, tree::DETACH, journal)?;
+                let indirect_plan;
+                let metadata = if edge.root < 12 {
+                    JournalMetadataPlan::DirectFree(&block)
+                } else if edge.root == EXT2_IND_BLOCK && edge.level == 0 {
+                    indirect_plan = fs.indirect_data_plan(
+                        &block,
+                        edge.parent.ok_or(FsError::Invalid)?.0,
+                        journal,
+                    )?;
+                    JournalMetadataPlan::IndirectData {
+                        plan: &indirect_plan,
+                        freeing: true,
+                    }
+                } else if edge.root == EXT2_IND_BLOCK
+                    && edge.level == 1
+                    && disk_size <= 12 * block_size
+                {
+                    JournalMetadataPlan::IndirectRootFree(&block)
+                } else {
+                    JournalMetadataPlan::Tree(&tree_plan)
+                };
+                let result = fs.commit_metadata_transaction(journal, metadata, &mut scratch);
+                if !result.as_ref().is_err_and(|failure| !failure.committed) {
+                    fs.superblock.write().free_blocks_count = block.new_super_free_blocks;
+                    fs.group_descs.write()[block.group] = block.new_group_desc;
+                    *raw_guard = block.new_inode;
+                    freed_any = true;
+                    if edge.level == 0 {
+                        let blk = u64::from(edge.logical);
+                        self.zero_cached_range(
+                            blk.saturating_mul(block_size),
+                            blk.saturating_add(1).saturating_mul(block_size),
+                            false,
+                        );
+                    }
+                }
+                if let Err(failure) = result {
+                    if failure.poison {
+                        fs.io_faulted.store(true, Ordering::Release);
+                    }
+                    return Err(failure.error);
+                }
+            }
+        }
+
+        if zeroed_any && !freed_any {
+            let committed_raw = *raw_guard;
+            let next_raw = stamped(&committed_raw);
+            let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
+            let result = fs.commit_metadata_transaction(
+                journal,
+                JournalMetadataPlan::InodeUpdate {
+                    inode_number: self.ino,
+                    inode_target,
+                    old_inode: committed_raw,
+                    new_inode: next_raw,
+                },
+                &mut scratch,
+            );
+            if !result.as_ref().is_err_and(|failure| !failure.committed) {
+                *raw_guard = next_raw;
+            }
+            if let Err(failure) = result {
+                if failure.poison {
+                    fs.io_faulted.store(true, Ordering::Release);
+                }
+                return Err(failure.error);
+            }
+        }
+
+        self.zero_cached_range(offset, punch_end, false);
+        Ok(())
+    }
+
     pub(super) fn discard_dirty_locked(&self, fs: &Ext2Fs) {
         let mut dirty = self.dirty.write();
         let count = dirty.pages.len();
@@ -24677,7 +24949,13 @@ impl Inode for Ext2Inode {
         if !self.is_file_inner() {
             return Err(self.non_regular_io_error());
         }
+        if len == 0 {
+            return Err(FsError::Invalid);
+        }
         let end = offset.checked_add(len).ok_or(FsError::Invalid)?;
+        if end > i64::MAX as u64 {
+            return Err(FsError::Invalid);
+        }
 
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -24699,7 +24977,12 @@ impl Inode for Ext2Inode {
             if self.ino == journal_inum {
                 return Err(FsError::PermDenied);
             }
-            fs.check_tree_size(&raw_guard, end)?;
+            let check_end = if punch_hole {
+                end.min(self.size.load(Ordering::Acquire))
+            } else {
+                end
+            };
+            fs.check_tree_size(&raw_guard, check_end)?;
         }
 
         // Grow-only extension serialized under `self.write_lock` (never truncates
@@ -24708,7 +24991,11 @@ impl Inode for Ext2Inode {
             self.truncate_mutation_inner(end, false, true)?;
         }
 
-        if punch_hole || zero_range {
+        if punch_hole {
+            return self.punch_hole_mutation(offset, end);
+        }
+
+        if zero_range {
             let cur_size = self.size.load(Ordering::Acquire);
             let zero_end = end.min(cur_size);
             let zeros = [0u8; 4096];
@@ -24736,6 +25023,180 @@ impl Inode for Ext2Inode {
             }
         }
         Ok(())
+    }
+
+    fn seek_data(&self, offset: u64) -> Result<u64, FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        if !self.is_file_inner() {
+            let size = self.stat()?.size;
+            if offset >= size {
+                return Err(FsError::NoDevice);
+            }
+            return Ok(offset);
+        }
+        let raw_guard = self.raw.read();
+        let dirty_guard = self.dirty.read();
+        let cur_size = if dirty_guard.size_dirty {
+            dirty_guard.logical_size
+        } else {
+            ((raw_guard.size_high_or_dir_acl as u64) << 32) | u64::from(raw_guard.size_lo)
+        };
+        if offset >= cur_size {
+            return Err(FsError::NoDevice);
+        }
+        let block_size = u64::from(fs.block_size);
+        let start_blk = offset / block_size;
+        let end_blk = cur_size.div_ceil(block_size);
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
+
+        let dirty_next = u32::try_from(start_blk).ok().and_then(|sb| {
+            let pos = dirty_guard.pages.partition_point(|p| p.block_index < sb);
+            dirty_guard.pages.get(pos).map(|p| u64::from(p.block_index))
+        });
+
+        let disk_next = if (raw_guard.flags & EXT4_EXTENTS_FL) != 0 {
+            if let Ok(sb) = u32::try_from(start_blk) {
+                fs.next_written_extent_from(&raw_guard, sb, &mut scratch)?
+                    .map(|(ext_logical, _, _)| u64::from(ext_logical).max(start_blk))
+            } else {
+                None
+            }
+        } else {
+            let mut cursor = TreeCursor::new(start_blk, end_blk, false);
+            let mut found = None;
+            while let Some((edge, _)) = cursor.next(&fs, &raw_guard, &mut scratch)? {
+                if edge.level == 0 {
+                    found = Some(u64::from(edge.logical));
+                    break;
+                }
+            }
+            found
+        };
+
+        let best = match (dirty_next, disk_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let block_off = best.map(|blk| {
+            if blk == start_blk {
+                offset
+            } else {
+                blk.saturating_mul(block_size)
+            }
+        });
+        let mut cache_off: Option<u64> = None;
+        if self.cache_id != 0 && block_off != Some(offset) {
+            let start_pg = offset / PAGE_SIZE as u64;
+            let last_pg = (cur_size - 1) / PAGE_SIZE as u64;
+            let mut next_pg = start_pg;
+            while let Some(page) = PAGE_CACHE.next_inode_page(self.cache_id, next_pg, last_pg) {
+                let pg_idx = page.index;
+                let dirty = page.is_dirty();
+                page.put();
+                if dirty {
+                    cache_off = Some(if pg_idx == start_pg {
+                        offset
+                    } else {
+                        pg_idx.saturating_mul(PAGE_SIZE as u64)
+                    });
+                    break;
+                }
+                let Some(n) = pg_idx.checked_add(1) else {
+                    break;
+                };
+                next_pg = n;
+            }
+        }
+        let data_off = match (block_off, cache_off) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return Err(FsError::NoDevice),
+        };
+        if data_off < cur_size {
+            Ok(data_off)
+        } else {
+            Err(FsError::NoDevice)
+        }
+    }
+
+    fn seek_hole(&self, offset: u64) -> Result<u64, FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
+        if !self.is_file_inner() {
+            let size = self.stat()?.size;
+            if offset >= size {
+                return Err(FsError::NoDevice);
+            }
+            return Ok(size);
+        }
+        let raw_guard = self.raw.read();
+        let dirty_guard = self.dirty.read();
+        let cur_size = if dirty_guard.size_dirty {
+            dirty_guard.logical_size
+        } else {
+            ((raw_guard.size_high_or_dir_acl as u64) << 32) | u64::from(raw_guard.size_lo)
+        };
+        if offset >= cur_size {
+            return Err(FsError::NoDevice);
+        }
+        let block_size = u64::from(fs.block_size);
+        let start_blk = offset / block_size;
+        let end_blk = cur_size.div_ceil(block_size);
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
+        let is_extent = (raw_guard.flags & EXT4_EXTENTS_FL) != 0;
+
+        let mut cur_blk = start_blk;
+        while cur_blk < end_blk {
+            let Ok(cur_u32) = u32::try_from(cur_blk) else {
+                break;
+            };
+            if dirty_guard.find_page(cur_u32).is_some() {
+                cur_blk = cur_blk.saturating_add(1);
+                continue;
+            }
+            if is_extent {
+                if let Some((ext_logical, _, ext_len)) =
+                    fs.next_written_extent_from(&raw_guard, cur_u32, &mut scratch)?
+                {
+                    let ext_start = u64::from(ext_logical);
+                    if ext_start <= cur_blk {
+                        cur_blk = ext_start.saturating_add(u64::from(ext_len));
+                        continue;
+                    }
+                }
+            } else if fs
+                .map_file_block_with_scratch(&raw_guard, cur_u32, &mut scratch)?
+                .is_some()
+            {
+                cur_blk = cur_blk.saturating_add(1);
+                continue;
+            }
+            if self.cache_id != 0 {
+                let cur_pg = cur_blk.saturating_mul(block_size) / PAGE_SIZE as u64;
+                let dirty_in_cache =
+                    PAGE_CACHE
+                        .find_get_page(self.cache_id, cur_pg)
+                        .is_some_and(|p| {
+                            let d = p.is_dirty();
+                            p.put();
+                            d
+                        });
+                if dirty_in_cache {
+                    let next_pg_blk =
+                        cur_pg.saturating_add(1).saturating_mul(PAGE_SIZE as u64) / block_size;
+                    cur_blk = next_pg_blk.max(cur_blk.saturating_add(1));
+                    continue;
+                }
+            }
+            break;
+        }
+        if cur_blk == start_blk {
+            Ok(offset)
+        } else {
+            Ok(cur_blk.saturating_mul(block_size).min(cur_size))
+        }
     }
 
     fn setattr(
@@ -28693,5 +29154,119 @@ mod ext2_fastpath_tests {
         )
         .expect("clean remount after multi-block directory rename");
         assert!(final_fs.namespace_links_verified.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ext2_indirect_punch_hole_reclaims_direct_and_indirect_blocks_and_seek_data_hole() {
+        const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+        const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+
+        let file = fs
+            .create(&root, "sparse_ind.bin", FileMode::regular(0o644), &ctx)
+            .expect("create sparse_ind.bin");
+
+        // Write 14 contiguous 4 KiB blocks (12 direct + 2 single-indirect = 15 blocks
+        // including the single-indirect metadata block).
+        let mut page = [0u8; 4096];
+        for blk in 0..14u64 {
+            page.fill((blk as u8) + 1);
+            assert_eq!(file.write_at(blk * 4096, &page).unwrap(), 4096);
+        }
+        fs.sync().expect("sync written 14 blocks");
+
+        let st_before = file.stat().unwrap();
+        assert_eq!(st_before.size, 14 * 4096);
+        // 14 data blocks + 1 single-indirect root block = 15 * 8 = 120 512-byte sectors.
+        assert_eq!(st_before.blocks, 15 * 8);
+        let free_before = fs.statfs().unwrap().f_bfree;
+        assert_eq!(file.seek_data(0), Ok(0));
+        assert_eq!(file.seek_hole(0), Ok(14 * 4096));
+
+        // 1) Punch direct block 1 ([4096, 8192)): size unchanged, 1 block reclaimed.
+        file.fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096, 4096)
+            .expect("punch direct block 1");
+        assert_eq!(file.stat().unwrap().size, 14 * 4096);
+        assert_eq!(file.stat().unwrap().blocks, 14 * 8);
+        assert_eq!(fs.statfs().unwrap().f_bfree, free_before + 1);
+        assert_eq!(file.seek_hole(0), Ok(4096));
+        assert_eq!(file.seek_data(4096), Ok(8192));
+
+        let mut verify = [0u8; 4096];
+        assert_eq!(file.read_at(4096, &mut verify).unwrap(), 4096);
+        assert!(verify.iter().all(|&b| b == 0));
+
+        // 2) Unaligned punch spanning [2*4096 + 1000 .. 4*4096 + 500):
+        //    zeroes tail of block 2, reclaims full block 3, zeroes head of block 4.
+        file.fallocate(
+            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            2 * 4096 + 1000,
+            2 * 4096 - 500,
+        )
+        .expect("unaligned punch across blocks 2..4");
+        assert_eq!(file.stat().unwrap().size, 14 * 4096);
+        assert_eq!(file.stat().unwrap().blocks, 13 * 8);
+        assert_eq!(file.seek_hole(2 * 4096), Ok(3 * 4096));
+        assert_eq!(file.seek_data(3 * 4096), Ok(4 * 4096));
+
+        assert_eq!(file.read_at(2 * 4096, &mut verify).unwrap(), 4096);
+        assert!(verify[..1000].iter().all(|&b| b == 3));
+        assert!(verify[1000..].iter().all(|&b| b == 0));
+        assert_eq!(file.read_at(3 * 4096, &mut verify).unwrap(), 4096);
+        assert!(verify.iter().all(|&b| b == 0));
+        assert_eq!(file.read_at(4 * 4096, &mut verify).unwrap(), 4096);
+        assert!(verify[..500].iter().all(|&b| b == 0));
+        assert!(verify[500..].iter().all(|&b| b == 5));
+
+        // 3) Punch both single-indirect data blocks using a huge length (1 TiB):
+        //    PUNCH_HOLE | KEEP_SIZE clamps at i_size instead of failing with EFBIG,
+        //    and reclaims both data blocks AND the now-empty single-indirect root block!
+        assert_eq!(
+            file.fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 0),
+            Err(FsError::Invalid)
+        );
+        file.fallocate(
+            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            12 * 4096,
+            1u64 << 40,
+        )
+        .expect("punch single-indirect blocks with huge length");
+        assert_eq!(file.stat().unwrap().size, 14 * 4096);
+        assert_eq!(file.stat().unwrap().blocks, 10 * 8);
+        assert_eq!(fs.statfs().unwrap().f_bfree, free_before + 5);
+        assert_eq!(file.seek_data(12 * 4096), Err(FsError::NoDevice));
+        assert_eq!(file.seek_hole(12 * 4096), Ok(12 * 4096));
+
+        // 4) Crash-replay and clean remount verify journal recovery consistency.
+        {
+            let snap = dev.durable_snapshot();
+            let rec = Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap())
+                .expect("crash replay after indirect PUNCH_HOLE");
+            let rf = rec.lookup(&rec.root_inode(), "sparse_ind.bin").unwrap();
+            assert_eq!(rf.stat().unwrap().size, 14 * 4096);
+            assert_eq!(rf.stat().unwrap().blocks, 10 * 8);
+            assert_eq!(rf.seek_hole(0), Ok(4096));
+            assert_eq!(rf.seek_data(4096), Ok(8192));
+        }
+
+        drop((file, root));
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        drop(fs);
+        let final_fs = Ext2Fs::mount(
+            Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap(),
+        )
+        .expect("clean remount after indirect PUNCH_HOLE");
+        let ff = final_fs
+            .lookup(&final_fs.root_inode(), "sparse_ind.bin")
+            .unwrap();
+        assert_eq!(ff.stat().unwrap().blocks, 10 * 8);
     }
 }
