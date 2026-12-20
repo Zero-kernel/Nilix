@@ -1289,6 +1289,12 @@ fn ipc_cleanup(
 ///
 /// 实际唤醒的进程数量
 fn futex_wake_callback(tgid: process::ProcessId, uaddr: usize, max_wake: usize) -> usize {
+    // Reject unaligned clear_child_tid addresses before forming a futex key
+    // (matching Linux `do_futex` -> EINVAL, waking 0 waiters) so an odd
+    // address like `x + 1` cannot collide with `(mm, x | FUTEX_KEY_MMSHARED_BIT)`.
+    if uaddr & 0x3 != 0 {
+        return 0;
+    }
     // The process subsystem calls this from `terminate_process` for a task
     // that may not be current (a deferred kill), passing only its TGID. The
     // group leader shares the task's address space and stays in the process

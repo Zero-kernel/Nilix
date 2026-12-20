@@ -1911,28 +1911,29 @@ fn mark_robust_futex(uaddr: usize, owner_tids: [u32; 2]) -> Result<bool, ()> {
 /// and interrupts enabled (see [`exit_robust_futexes_with_tid`]); it reads
 /// no user memory.
 #[inline(never)]
-fn release_robust_futex(space: usize, uaddr: usize) {
+fn release_robust_futex(space: usize, uaddr: usize) -> usize {
     let key = (space, uaddr);
     let Some(bucket) = lookup_bucket(key) else {
         // It is valid for a robust mutex to have no kernel bucket until a
         // waiter executes FUTEX_WAIT.  The OWNER_DIED bit in user memory is the
         // durable state for that case.
-        return;
+        return 0;
     };
 
     let mut deferred = FutexDeferredWakes::<4>::new_bounded();
-    let retired = {
+    let (woken, retired) = {
         let mut b = bucket.lock();
         if b.pi_owner.is_some() {
-            return;
+            return 0;
         }
         // A non-PI robust mutex: wake its oldest FUTEX_WAIT waiter.
-        take_waiters_locked(&mut b, key, 1, FUTEX_BITSET_MATCH_ANY, &mut deferred);
-        b.waiters.take_empty_capacity()
+        let woken = take_waiters_locked(&mut b, key, 1, FUTEX_BITSET_MATCH_ANY, &mut deferred);
+        (woken, b.waiters.take_empty_capacity())
     };
     drop(retired);
     deferred.run();
     cleanup_empty_bucket(key, &bucket);
+    woken
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2429,7 +2430,6 @@ fn walk_dying_robust_list(
     // For any robust futex residing in a `MAP_SHARED` VMA, also wake cross-process
     // waiters keyed on the backing object's stable `(space_id, byte_offset)` (N-24).
     for uaddr in releases.iter() {
-        release_robust_futex(space, uaddr);
         enum SharedRobustTarget {
             Anon(usize, usize),
             File((u64, u64), usize),
@@ -2478,20 +2478,26 @@ fn walk_dying_robust_list(
                     })
             }
         };
-        match shared_target {
+        // Linux `handle_futex_death` issues a single non-private wake of 1
+        // waiter. Try the non-private bucket first (shared backing for
+        // `MAP_SHARED`, or the MMSHARED-tagged mm key for `MAP_PRIVATE`), and
+        // fall back to the private untagged key only if no waiter was taken so
+        // one robust owner death never wakes two waiters.
+        let woken = match shared_target {
             Some(SharedRobustTarget::Anon(shared_space, byte_offset)) => {
-                release_robust_futex(shared_space, byte_offset);
+                release_robust_futex(shared_space, byte_offset)
             }
             Some(SharedRobustTarget::File((fs_id, ino), byte_offset)) => {
                 if let Some(shared_space) = lookup_shared_file_space(fs_id, ino) {
-                    release_robust_futex(shared_space, byte_offset);
+                    release_robust_futex(shared_space, byte_offset)
+                } else {
+                    0
                 }
             }
-            None => {
-                // Also wake any non-private robust futex waiters on a private
-                // VMA, whose mm-backed key carries `FUTEX_KEY_MMSHARED_BIT`.
-                release_robust_futex(space, uaddr | FUTEX_KEY_MMSHARED_BIT);
-            }
+            None => release_robust_futex(space, uaddr | FUTEX_KEY_MMSHARED_BIT),
+        };
+        if woken == 0 {
+            let _ = release_robust_futex(space, uaddr);
         }
     }
 
@@ -5952,7 +5958,17 @@ fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
             let mut table = shard.map.lock();
             let Some(key) = table
                 .iter()
-                .find(|(_, bucket)| bucket.lock().space_is_dead())
+                .find(|(key, bucket)| {
+                    let b = bucket.lock();
+                    // Keep dead-space buckets that still hold foreign requeued
+                    // records (e.g. a live waiter moved from a shared space
+                    // into another process's private space that later exited)
+                    // until the originating waits remove them and reap the
+                    // empty bucket via `cleanup_empty_bucket`.
+                    b.space_is_dead()
+                        && !b.waiters.iter().any(|r| r.sleep_origin(**key).0 != key.0)
+                        && !b.pi_waiters.iter().any(|(_, w)| w.origin.0 != key.0)
+                })
                 .map(|(key, _)| *key)
             else {
                 continue;
@@ -9889,6 +9905,52 @@ mod tests {
         cleanup_empty_bucket(ORIG_B, &b1);
         drop(b0);
         drop(b1);
+
+        // Case 4: shared-to-private requeue puts entry 0 into another mm's
+        // bucket whose address space subsequently exits (`space_is_dead() == true`).
+        // `unlink_first_dead_space_bucket` must keep the bucket while the
+        // foreign requeued record is present so entry 1's wake attributes
+        // accurately to Some(1) and `unwind_waitv_published` reaps the dead
+        // bucket cleanly.
+        const DEAD_DEST: FutexKey = (0x8800_dead, 0x3000);
+        let b0 = get_or_create_bucket(ORIG_A).expect("b0");
+        let b1 = get_or_create_bucket(ORIG_B).expect("b1");
+        let b_dead = get_or_create_bucket(DEAD_DEST).expect("b_dead");
+        {
+            let mut g0 = b0.lock();
+            g0.waiter_count = 1;
+            let mut g1 = b1.lock();
+            g1.waiter_count = 1;
+            let mut gd = b_dead.lock();
+            gd.space_pin = Some(FutexSpacePin::Mm(alloc::sync::Weak::new()));
+            gd.waiters.try_reserve_exact(1).expect("reserve b_dead");
+            gd.waiters
+                .push_back_reserved(FutexWaiterRecord::waitv(ORIG_A, PID, 0))
+                .expect("push foreign requeued idx 0");
+            assert!(gd.space_is_dead());
+        }
+        assert!(
+            unlink_first_dead_space_bucket().is_none(),
+            "dead-space reaper must retain buckets carrying foreign requeued records"
+        );
+        let published = [(0usize, ORIG_A, b0.clone()), (1usize, ORIG_B, b1.clone())];
+        assert_eq!(
+            unwind_waitv_published(&published, ORIG_A, PID, None),
+            Some(1),
+            "foreign requeued record in dead-space bucket must preserve idx 1 wake attribution"
+        );
+        assert!(b_dead.lock().waiters.is_empty());
+        assert!(b_dead.lock().unlinked);
+        drop(published);
+        drain_test_bucket(&b0);
+        drain_test_bucket(&b1);
+        drain_test_bucket(&b_dead);
+        cleanup_empty_bucket(ORIG_A, &b0);
+        cleanup_empty_bucket(ORIG_B, &b1);
+        cleanup_empty_bucket(DEAD_DEST, &b_dead);
+        drop(b0);
+        drop(b1);
+        drop(b_dead);
 
         assert_eq!(active_futex_count(), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
