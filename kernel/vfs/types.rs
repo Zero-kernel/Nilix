@@ -616,7 +616,7 @@ impl ResolveFlags {
     pub const RESOLVE_BENEATH: u64 = 0x08;
     /// Treat the starting directory as the filesystem root
     pub const RESOLVE_IN_ROOT: u64 = 0x10;
-    /// Treat trailing symlinks as final (don't follow even without O_NOFOLLOW)
+    /// Resolve strictly from in-memory caches (fail with EAGAIN on cache miss or fallback)
     pub const RESOLVE_CACHED: u64 = 0x20;
 
     /// Empty flag set (default behavior)
