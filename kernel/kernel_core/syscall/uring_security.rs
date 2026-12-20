@@ -312,10 +312,51 @@ const IORING_MSG_SEND_FD: u64 = 1;
 const IORING_MSG_RING_CQE_SKIP: u32 = 1 << 0;
 const IORING_MSG_RING_FLAGS_PASS: u32 = 1 << 1;
 const IORING_MSG_RING_SUPPORTED_FLAGS: u32 = IORING_MSG_RING_CQE_SKIP | IORING_MSG_RING_FLAGS_PASS;
-const MAX_MSG_RING_DRAIN_DEPTH: u8 = 4;
 
-static MSG_RING_DRAIN_DEPTH: [AtomicU8; cpu_local::MAX_CPUS] =
-    [const { AtomicU8::new(0) }; cpu_local::MAX_CPUS];
+/// Inline, allocation-free queue of `IORING_OP_MSG_RING` target ring IDs
+/// handed back to the outermost `drain_ring_completions` loop so arbitrary
+/// cross-ring `MSG_RING` chains drain iteratively in O(1) stack space without
+/// relying on fallible workqueue enqueues.
+struct MsgRingDrainQueue {
+    ids: [u64; 64],
+    head: usize,
+    len: usize,
+    overflow: bool,
+}
+
+impl MsgRingDrainQueue {
+    const fn new() -> Self {
+        Self {
+            ids: [0; 64],
+            head: 0,
+            len: 0,
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, ring_id: u64) {
+        if self.len < self.ids.len() {
+            let tail = (self.head + self.len) % self.ids.len();
+            self.ids[tail] = ring_id;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u64> {
+        if self.len == 0 {
+            return None;
+        }
+        let id = self.ids[self.head];
+        self.head = (self.head + 1) % self.ids.len();
+        self.len -= 1;
+        Some(id)
+    }
+}
+
+static MSG_RING_PENDING_DRAINS: spin::Mutex<MsgRingDrainQueue> =
+    spin::Mutex::new(MsgRingDrainQueue::new());
 
 const IOSQE_FIXED_FILE: u8 = 1 << 0;
 const IOSQE_IO_DRAIN: u8 = 1 << 1;
@@ -1820,22 +1861,6 @@ fn io_uring_poll_recheck_work(ring_id: usize) {
     check_async_polls_and_timeouts(&state);
 }
 
-fn io_uring_msg_ring_drain_work(ring_id: usize) {
-    let rid = ring_id as u64;
-    let state = {
-        let rings = IO_URING_RINGS.lock();
-        rings.get(&rid).and_then(|w| w.upgrade())
-    };
-    let Some(state) = state else {
-        return;
-    };
-    state.msg_drain_queued.store(false, Ordering::Release);
-    if state.closing.load(Ordering::Acquire) {
-        return;
-    }
-    drain_ring_completions(&state);
-}
-
 fn io_uring_timeout_work(req_id_arg: usize) {
     let req_id = req_id_arg as u64;
     let ring_id = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
@@ -1994,7 +2019,7 @@ pub struct IoUringState {
     owner: Option<IoUringOwnerCtx>,
     closing: AtomicBool,
     poll_recheck_queued: AtomicBool,
-    msg_drain_queued: AtomicBool,
+    msg_drain_pending: AtomicBool,
     cq_posted_seq: AtomicU64,
     iowq_inflight: AtomicU32,
     pending_iowq: spin::Mutex<mm::AdmittedVec<u64>>,
@@ -2401,8 +2426,86 @@ fn execute_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pr
         chain.sqes.as_slice(),
         Some(chain.iovecs.as_mut_slice()),
         true,
+        true,
         chain.owner.as_ref(),
     );
+}
+
+fn enqueue_msg_ring_drain(target_state: &IoUringState) {
+    target_state
+        .msg_drain_pending
+        .store(true, Ordering::Release);
+    mark_completion_drain_needed(target_state);
+    MSG_RING_PENDING_DRAINS.lock().push(target_state.id);
+}
+
+fn pop_next_msg_ring_drain() -> Option<Arc<IoUringState>> {
+    loop {
+        let popped_id = MSG_RING_PENDING_DRAINS.lock().pop();
+        if let Some(rid) = popped_id {
+            let state = {
+                let rings = IO_URING_RINGS.lock();
+                rings.get(&rid).and_then(|w| w.upgrade())
+            };
+            if let Some(state) = state {
+                if state.msg_drain_pending.swap(false, Ordering::AcqRel)
+                    && !state.closing.load(Ordering::Acquire)
+                {
+                    return Some(state);
+                }
+            }
+            continue;
+        }
+        let had_overflow = {
+            let mut q = MSG_RING_PENDING_DRAINS.lock();
+            if q.overflow {
+                q.overflow = false;
+                true
+            } else {
+                false
+            }
+        };
+        if !had_overflow {
+            return None;
+        }
+        let mut cursor = 0u64;
+        loop {
+            let mut batch_ids = [0u64; 64];
+            let mut count = 0usize;
+            {
+                let rings = IO_URING_RINGS.lock();
+                for (&rid, _) in rings.range((
+                    core::ops::Bound::Excluded(cursor),
+                    core::ops::Bound::Unbounded,
+                )) {
+                    batch_ids[count] = rid;
+                    count += 1;
+                    if count == batch_ids.len() {
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            for &rid in &batch_ids[..count] {
+                let state = {
+                    let rings = IO_URING_RINGS.lock();
+                    rings.get(&rid).and_then(|w| w.upgrade())
+                };
+                if let Some(state) = state {
+                    if !state.closing.load(Ordering::Acquire)
+                        && state.msg_drain_pending.swap(false, Ordering::AcqRel)
+                    {
+                        // Re-arm overflow scan so any additional pending rings are also drained.
+                        MSG_RING_PENDING_DRAINS.lock().overflow = true;
+                        return Some(state);
+                    }
+                }
+            }
+            cursor = batch_ids[count - 1];
+        }
+    }
 }
 
 const DRAIN_IDLE: u8 = 0;
@@ -2450,11 +2553,21 @@ fn complete_ready_count_timeouts_no_drain(state: &IoUringState) {
 }
 
 /// Iteratively drain all queued deferred link chains and armed standalone
-/// count-based `IORING_OP_TIMEOUT` entries whose `target_events` threshold has
-/// been satisfied. Uses a single `AtomicU8` state machine (`IDLE` / `ACTIVE` /
-/// `NEEDED`) so producer publication and drainer retirement serialize atomically
-/// with O(1) stack depth and no lost-wakeup window.
+/// count-based `IORING_OP_TIMEOUT` entries on `state`, plus any cross-ring
+/// `IORING_OP_MSG_RING` targets handed back to the outermost drainer, in O(1)
+/// stack space with no fallible workqueue dependency.
 fn drain_ring_completions(state: &IoUringState) {
+    if drain_ring_completions_single(state) {
+        while let Some(next_ring) = pop_next_msg_ring_drain() {
+            let _ = drain_ring_completions_single(&next_ring);
+        }
+    }
+}
+
+/// Drain `state` alone, returning `true` iff this call acquired `DRAIN_ACTIVE`
+/// and ran the drain loop (as opposed to marking `DRAIN_NEEDED` for an active
+/// enclosing drainer).
+fn drain_ring_completions_single(state: &IoUringState) -> bool {
     struct DrainGuard<'a> {
         state: &'a IoUringState,
         armed: bool,
@@ -2490,7 +2603,7 @@ fn drain_ring_completions(state: &IoUringState) {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return,
+                    Ok(_) => return false,
                     Err(actual) => cur = actual,
                 }
             }
@@ -2504,7 +2617,7 @@ fn drain_ring_completions(state: &IoUringState) {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return,
+                    Ok(_) => return false,
                     Err(actual) => cur = actual,
                 }
             }
@@ -2548,7 +2661,7 @@ fn drain_ring_completions(state: &IoUringState) {
         ) {
             Ok(_) => {
                 guard.armed = false;
-                return;
+                return true;
             }
             Err(_) => {
                 // Transition `DRAIN_NEEDED -> DRAIN_ACTIVE` with `AcqRel` so any
@@ -5856,7 +5969,7 @@ fn submit_sqe_batch(
     from_async_ctx: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
 ) -> usize {
-    submit_sqe_batch_inner(state, batch, None, from_async_ctx, owner_ctx)
+    submit_sqe_batch_inner(state, batch, None, from_async_ctx, false, owner_ctx)
 }
 
 fn submit_sqe_batch_inner(
@@ -5864,6 +5977,7 @@ fn submit_sqe_batch_inner(
     batch: &[IoUringSqe],
     mut preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
     from_async_ctx: bool,
+    in_completion_drain: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
 ) -> usize {
     let mut in_link_chain = false;
@@ -6363,6 +6477,7 @@ fn submit_sqe_batch_inner(
                         fixed,
                         (sqe.flags & IOSQE_BUFFER_SELECT) != 0,
                         owner_ctx,
+                        in_completion_drain,
                     ) {
                         Ok(v) => (v as i32, 0),
                         Err(e) => (e as i32, 0),
@@ -6697,7 +6812,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         owner: Some(owner_ctx),
         closing: AtomicBool::new(false),
         poll_recheck_queued: AtomicBool::new(false),
-        msg_drain_queued: AtomicBool::new(false),
+        msg_drain_pending: AtomicBool::new(false),
         cq_posted_seq: AtomicU64::new(0),
         iowq_inflight: AtomicU32::new(0),
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -7097,59 +7212,28 @@ fn validate_msg_ring_sqe(
 
 /// Post one auxiliary `IORING_OP_MSG_RING` CQE to `target_state`, waking any
 /// waiters/eventfd (`from_async = true`) and draining count-based timeouts /
-/// deferred chains with O(1) bounded kernel stack depth.
+/// deferred chains iteratively in O(1) kernel stack space (handing nested
+/// targets back to the outermost `drain_ring_completions` loop when
+/// `defer_drain` is true).
 fn post_msg_ring_cqe(
     target_state: &IoUringState,
     user_data: u64,
     res: i32,
     cqe_flags: u32,
+    defer_drain: bool,
 ) -> Result<(), SyscallError> {
-    if target_state.closing.load(Ordering::Acquire) {
+    if target_state.closing.load(Ordering::Acquire) || target_state.disabled.load(Ordering::Acquire)
+    {
         return Err(SyscallError::EBADF);
     }
     if write_cqe_slot_inner(target_state, user_data, res, cqe_flags, false).is_none() {
         return Err(SyscallError::EOVERFLOW);
     }
     notify_cqe_published(target_state, true);
-
-    struct MsgRingDepthGuard(usize);
-    impl Drop for MsgRingDepthGuard {
-        fn drop(&mut self) {
-            let _ = MSG_RING_DRAIN_DEPTH[self.0].fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |d| Some(d.saturating_sub(1)),
-            );
-        }
-    }
-    let cpu = cpu_local::current_cpu_id() % cpu_local::MAX_CPUS;
-    if MSG_RING_DRAIN_DEPTH[cpu]
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| {
-            (d < MAX_MSG_RING_DRAIN_DEPTH).then_some(d + 1)
-        })
-        .is_ok()
-    {
-        let _guard = MsgRingDepthGuard(cpu);
-        drain_ring_completions(target_state);
+    if defer_drain {
+        enqueue_msg_ring_drain(target_state);
     } else {
-        mark_completion_drain_needed(target_state);
-        if target_state
-            .msg_drain_queued
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let queued = io_uring_ctrl_wq()
-                .map(|wq| {
-                    wq.queue_work(io_uring_msg_ring_drain_work, target_state.id as usize)
-                        .is_ok()
-                })
-                .unwrap_or(false);
-            if !queued {
-                target_state
-                    .msg_drain_queued
-                    .store(false, Ordering::Release);
-            }
-        }
+        drain_ring_completions(target_state);
     }
     Ok(())
 }
@@ -7159,6 +7243,7 @@ fn execute_io_uring_msg_ring(
     fixed: bool,
     buf_select: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
+    defer_drain: bool,
 ) -> SyscallResult {
     let target_cqe_flags = validate_msg_ring_sqe(sqe, fixed, buf_select)?;
     if sqe.fd < 0 {
@@ -7182,7 +7267,13 @@ fn execute_io_uring_msg_ring(
         )
         .ok_or(SyscallError::ESRCH)??
     };
-    post_msg_ring_cqe(&target_state, sqe.off, sqe.len as i32, target_cqe_flags)?;
+    post_msg_ring_cqe(
+        &target_state,
+        sqe.off,
+        sqe.len as i32,
+        target_cqe_flags,
+        defer_drain,
+    )?;
     Ok(0)
 }
 
@@ -7790,7 +7881,7 @@ fn execute_io_uring_sqe(
                 sys_epoll_ctl(sqe.fd, op, sqe.len as i32, sqe.addr as *const u8, None)
             }
         }
-        IORING_OP_MSG_RING => execute_io_uring_msg_ring(sqe, fixed, buf_select, owner_ctx),
+        IORING_OP_MSG_RING => execute_io_uring_msg_ring(sqe, fixed, buf_select, owner_ctx, false),
         IORING_OP_FSETXATTR => {
             if fixed
                 || sqe.ioprio != 0
@@ -18333,7 +18424,7 @@ mod uring_wave4_tests {
             owner: None,
             closing: AtomicBool::new(false),
             poll_recheck_queued: AtomicBool::new(false),
-            msg_drain_queued: AtomicBool::new(false),
+            msg_drain_pending: AtomicBool::new(false),
             cq_posted_seq: AtomicU64::new(0),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -19420,12 +19511,27 @@ mod uring_wave4_tests {
         }
         assert_eq!(pop_test_cqe(&state), None);
 
-        // Verify `post_msg_ring_cqe` delivers target user_data/res/flags, wakes
-        // a count-based timeout on the target ring, fails with EOVERFLOW without
-        // inflating target `cq_overflow` drop counter when completely full, and
-        // rejects a closing target ring with EBADF.
+        // Verify `post_msg_ring_cqe` rejects disabled (`IORING_SETUP_R_DISABLED`)
+        // target rings with EBADF without altering CQ state, delivers target
+        // user_data/res/flags once enabled, wakes a count-based timeout on the
+        // target ring, drains deferred cross-ring handoffs iteratively (including
+        // the overflow-scan path), fails with EOVERFLOW without inflating target
+        // `cq_overflow` drop counter when completely full, and rejects closing
+        // target rings with EBADF.
         let target = make_test_io_uring_state(98_003, 4, 4);
-        assert_eq!(post_msg_ring_cqe(&target, 0xcafe_babe, -5, 0x55aa), Ok(()));
+        target.disabled.store(true, Ordering::Release);
+        assert_eq!(
+            post_msg_ring_cqe(&target, 0xdead_0001, 1, 0, false),
+            Err(SyscallError::EBADF)
+        );
+        assert_eq!(pop_test_cqe(&target), None);
+        assert_eq!(target.cq_posted_seq.load(Ordering::Acquire), 0);
+        target.disabled.store(false, Ordering::Release);
+
+        assert_eq!(
+            post_msg_ring_cqe(&target, 0xcafe_babe, -5, 0x55aa, false),
+            Ok(())
+        );
         assert_eq!(pop_test_cqe(&target), Some((0xcafe_babe, -5, 0x55aa)));
 
         // Arm a count-based timeout (target_events = 1) on `target`; posting one
@@ -19449,10 +19555,55 @@ mod uring_wave4_tests {
                 deferred_chain: None,
             })
             .expect("push count timeout");
-        assert_eq!(post_msg_ring_cqe(&target, 0x1111, 7, 0), Ok(()));
+        assert_eq!(post_msg_ring_cqe(&target, 0x1111, 7, 0, false), Ok(()));
         assert_eq!(pop_test_cqe(&target), Some((0x1111, 7, 0)));
         assert_eq!(pop_test_cqe(&target), Some((0x7777, 0, 0)));
         assert_eq!(pop_test_cqe(&target), None);
+
+        // Verify deferred cross-ring handoff (`defer_drain = true`) hands the
+        // target ring to the outermost `drain_ring_completions` loop without
+        // recursion or workqueue enqueue, even across 6 rings and under queue
+        // overflow fallback.
+        {
+            let mut chain_rings = alloc::vec::Vec::new();
+            for i in 0u64..6 {
+                let r = make_test_io_uring_state(98_100 + i, 4, 4);
+                let s0 = r.cq_posted_seq.load(Ordering::Acquire);
+                r.async_reqs
+                    .lock()
+                    .try_push(AsyncReqEntry {
+                        req_id: 77_100 + i,
+                        user_data: 0x8000 + i,
+                        kind: AsyncReqKind::Timeout {
+                            deadline_ns: u64::MAX,
+                            start_cq_seq: s0,
+                            target_events: 1,
+                            linked_target_id: None,
+                            timer_gen: 0,
+                        },
+                        linked_timeout_id: None,
+                        work_id: None,
+                        deferred_chain: None,
+                    })
+                    .expect("push chained count timeout");
+                IO_URING_RINGS
+                    .lock()
+                    .try_insert(r.id, Arc::downgrade(&r))
+                    .expect("insert test ring");
+                assert_eq!(post_msg_ring_cqe(&r, 0x9000 + i, i as i32, 0, true), Ok(()));
+                chain_rings.push(r);
+            }
+            // Force overflow-scan path as well and run outermost drain.
+            MSG_RING_PENDING_DRAINS.lock().overflow = true;
+            drain_ring_completions(&target);
+            for (idx, r) in chain_rings.iter().enumerate() {
+                let i = idx as u64;
+                assert_eq!(pop_test_cqe(r), Some((0x9000 + i, i as i32, 0)));
+                assert_eq!(pop_test_cqe(r), Some((0x8000 + i, 0, 0)));
+                assert_eq!(pop_test_cqe(r), None);
+                IO_URING_RINGS.lock().remove(&r.id);
+            }
+        }
 
         // Fill target CQ ring + full software overflow queue, then confirm
         // `post_msg_ring_cqe` returns EOVERFLOW and does not bump `RING_OFF_CQ_OVERFLOW`.
@@ -19464,7 +19615,7 @@ mod uring_wave4_tests {
             .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
             .unwrap_or(0);
         assert_eq!(
-            post_msg_ring_cqe(&target, 0x9999, 1, 0),
+            post_msg_ring_cqe(&target, 0x9999, 1, 0, false),
             Err(SyscallError::EOVERFLOW)
         );
         assert_eq!(
@@ -19475,9 +19626,10 @@ mod uring_wave4_tests {
         // Closing target ring fails with EBADF.
         target.closing.store(true, Ordering::Release);
         assert_eq!(
-            post_msg_ring_cqe(&target, 0x8888, 1, 0),
+            post_msg_ring_cqe(&target, 0x8888, 1, 0, false),
             Err(SyscallError::EBADF)
         );
+        drop(target);
 
         // Reserved-field & IOSQE_FIXED_FILE validation on the new syscall-backed opcodes.
         let dummy = make_test_io_uring_state(98_099, 4, 4);
