@@ -5206,11 +5206,12 @@ pub(super) fn send_tcp_payload(
                 // timer will re-send on failure.
                 let pacing_rate_bps = socket.tcp_pacing_rate_bps();
                 let now_ns = crate::time::monotonic_ns();
+                let gso_mss = socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16;
                 let _ = net::transmit_tcp_batch_paced_opts(
                     local_ip,
                     remote_ip,
                     segments,
-                    net::TCP_ETHERNET_MSS,
+                    gso_mss,
                     pacing_rate_bps,
                     now_ns,
                     socket.net_ns_id.0,

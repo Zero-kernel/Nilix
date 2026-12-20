@@ -4621,6 +4621,26 @@ pub fn root_eth0_mtu() -> u32 {
     net_state().eth0_mtu.load(Ordering::Acquire)
 }
 
+/// Clamp a requested TCPv4 GSO MSS to the maximum payload that fits within
+/// `eth0_mtu` after subtracting the IPv4 header and the full TCP header
+/// (including any TCP options). Returns `None` if the headers alone exceed
+/// `eth0_mtu`.
+#[inline]
+fn clamp_tcp_gso_mss_for_mtu(
+    eth0_mtu: usize,
+    tcp_hdr_len: usize,
+    requested_mss: u16,
+) -> Option<u16> {
+    let mtu_mss = eth0_mtu
+        .saturating_sub(IPV4_HEADER_MIN_LEN.saturating_add(tcp_hdr_len))
+        .min(usize::from(u16::MAX)) as u16;
+    if mtu_mss == 0 {
+        None
+    } else {
+        Some(requested_mss.min(mtu_mss))
+    }
+}
+
 /// Set root namespace `eth0` MTU (`MIN_ETH_MTU..=MAX_ETH_MTU`).
 pub fn set_root_eth0_mtu(mtu: u32) -> Result<(), RouteError> {
     if !(MIN_ETH_MTU..=MAX_ETH_MTU).contains(&mtu) {
@@ -4628,6 +4648,49 @@ pub fn set_root_eth0_mtu(mtu: u32) -> Result<(), RouteError> {
     }
     net_state().eth0_mtu.store(mtu, Ordering::Release);
     Ok(())
+}
+
+/// Compute the effective IPv4 path MTU for outbound TCP traffic to `dst_ip` in
+/// namespace `net_ns_id`, or `None` when traffic stays on loopback
+/// (`127.0.0.0/8`, a local virtual IP, or `NextHop::Local`).
+pub(crate) fn ipv4_tcp_path_mtu(net_ns_id: u64, dst_ip: Ipv4Addr) -> Option<usize> {
+    if dst_ip.is_loopback() || is_local_virtual_ip(net_ns_id, dst_ip) {
+        return None;
+    }
+    let eth0_cfg = tx_net_config(net_ns_id).ok();
+    let eth0_ip_opt = eth0_cfg.map(|c| c.our_ip);
+    if let Some(
+        crate::route::RouteLookupV4::OnLink { ifindex }
+        | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+    ) = route_lookup_v4_for_ns(net_ns_id, dst_ip, eth0_ip_opt)
+    {
+        if crate::is_virtual_ifindex(ifindex) {
+            return resolve_virtual_egress_meta(net_ns_id, ifindex).map(|(mtu, _, _)| mtu as usize);
+        }
+    }
+    if let Some(cfg) = eth0_cfg {
+        if next_hop(dst_ip, &cfg) == NextHop::Local {
+            return None;
+        }
+    }
+    Some(crate::socket::netns_eth0_mtu(net_ns_id) as usize)
+}
+
+/// Compute the maximum IPv4 TCP payload length that fits within the egress
+/// interface MTU for `dst_ip` in `net_ns_id`, deducting the IPv4 header and
+/// the full TCP header length (including any TCP options such as timestamps).
+/// Returns `None` for loopback / local-delivery destinations.
+pub(crate) fn ipv4_tcp_payload_cap(
+    net_ns_id: u64,
+    dst_ip: Ipv4Addr,
+    tcp_hdr_len: usize,
+) -> Option<usize> {
+    let path_mtu = ipv4_tcp_path_mtu(net_ns_id, dst_ip)?;
+    Some(
+        path_mtu
+            .saturating_sub(IPV4_HEADER_MIN_LEN.saturating_add(tcp_hdr_len))
+            .max(1),
+    )
 }
 
 /// Get root namespace `lo` MTU.
@@ -9820,8 +9883,20 @@ fn build_frame_and_transmit_with_gso_tos_if(
 
     // External Ethernet MTU limit (relaxed up to single-page GSO super-frame leaving
     // DEFAULT_HEADROOM bytes so `NetBuf::new(dma, frame.len(), DEFAULT_HEADROOM, 0)` fits).
+    // For TCP GSO, clamp `gso_mss` to the namespace `eth0` MTU minus IPv4 and full TCP
+    // header (including options) so neither hardware TSO nor software GSO emits an
+    // oversized wire frame.
     let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
-    let max_eth_l4 = if gso_mss.is_some() {
+    let effective_gso_mss = match gso_mss {
+        Some(mss) if proto == Ipv4Proto::Tcp => {
+            let tcp_hdr_len = usize::from((payload[12] >> 4) & 0x0f) * 4;
+            let clamped = clamp_tcp_gso_mss_for_mtu(eth0_mtu, tcp_hdr_len, mss)
+                .ok_or(TxError::InvalidBuffer)?;
+            Some(clamped)
+        }
+        other => other,
+    };
+    let max_eth_l4 = if effective_gso_mss.is_some() {
         DMA_PAGE_SIZE
             .saturating_sub(crate::DEFAULT_HEADROOM + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN)
     } else {
@@ -10033,7 +10108,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
                 return Err(TxError::FirewallDenied);
             }
         }
-        transmit_eth0_with_offload(&dev, net_ns_id, buf, proto, gso_mss)
+        transmit_eth0_with_offload(&dev, net_ns_id, buf, proto, effective_gso_mss)
     };
 
     #[cfg(feature = "conntrack")]
@@ -11072,8 +11147,10 @@ pub fn transmit_tcp_batch_opts(
     if segments.is_empty() {
         return Ok(());
     }
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+    let effective_mss = clamp_tcp_gso_mss_for_mtu(eth0_mtu, TCP_HEADER_MIN_LEN, mss).unwrap_or(0);
     let can_gso_route = segments.len() >= 2
-        && mss >= 64
+        && effective_mss >= 64
         && !dst_ip.is_loopback()
         && !is_local_virtual_ip(net_ns_id, dst_ip)
         && tx_net_config(net_ns_id)
@@ -11186,7 +11263,7 @@ pub fn transmit_tcp_batch_opts(
             net_ns_id,
             None,
             ttl,
-            Some(mss),
+            Some(effective_mss),
         ) {
             // Fall back to transmitting the individual MSS segments if the coalesced
             // frame cannot fit in the outgoing buffer or link MTU.
@@ -11211,11 +11288,15 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
                        segs: &mut mm::AdmittedVec<WirePacket>| {
         if let Some((src_ip, dst_ip, net_ns_id, ttl)) = key.take() {
             if segs.len() >= 2 {
+                let batch_mss = (crate::socket::netns_eth0_mtu(net_ns_id) as usize)
+                    .saturating_sub(IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN)
+                    .min(usize::from(crate::tcp::TCP_ETHERNET_MSS))
+                    as u16;
                 let _ = transmit_tcp_batch_opts(
                     src_ip,
                     dst_ip,
                     segs.as_slice(),
-                    crate::tcp::TCP_ETHERNET_MSS,
+                    batch_mss,
                     net_ns_id,
                     ttl,
                 );
@@ -17999,5 +18080,52 @@ mod tests {
             let _ = rt.try_sync_connected_and_default(&orig_cfg);
             ROOT_FIB_RCU.publish(&rt);
         }
+
+        // Verify TCP GSO MSS clamping respects a lowered namespace `eth0` MTU
+        // (both plain 20B and timestamped 32B TCP headers) so software GSO and
+        // hardware TSO never emit wire frames exceeding the link MTU.
+        assert_eq!(
+            clamp_tcp_gso_mss_for_mtu(1200, TCP_HEADER_MIN_LEN, crate::tcp::TCP_ETHERNET_MSS),
+            Some(1160)
+        );
+        assert_eq!(
+            clamp_tcp_gso_mss_for_mtu(
+                1200,
+                TCP_HEADER_MIN_LEN + crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN,
+                crate::tcp::TCP_ETHERNET_MSS
+            ),
+            Some(1148)
+        );
+        let clamped_mss =
+            clamp_tcp_gso_mss_for_mtu(1200, TCP_HEADER_MIN_LEN, crate::tcp::TCP_ETHERNET_MSS)
+                .unwrap();
+        let local_ip = Ipv4Addr([10, 0, 2, 15]);
+        let remote_ip = Ipv4Addr([10, 0, 2, 2]);
+        let ip_hdr = build_ipv4_header(local_ip, remote_ip, Ipv4Proto::Tcp, (20 + 1300) as u16, 64);
+        let mut tcp_super = alloc::vec![0u8; TCP_HEADER_MIN_LEN + 1300];
+        tcp_super[0..2].copy_from_slice(&41005u16.to_be_bytes());
+        tcp_super[2..4].copy_from_slice(&80u16.to_be_bytes());
+        tcp_super[4..8].copy_from_slice(&1000u32.to_be_bytes());
+        tcp_super[12] = 5u8 << 4;
+        tcp_super[13] = crate::tcp::TCP_FLAG_ACK | crate::tcp::TCP_FLAG_PSH;
+        let mut frame = crate::build_ethernet_frame(
+            EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]),
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            ETHERTYPE_IPV4,
+            &[&ip_hdr[..], &tcp_super[..]].concat(),
+        );
+        let mut sw_ip_lens = alloc::vec::Vec::new();
+        dispatch_eth0_tx_offload(
+            crate::DeviceCaps::default(),
+            &mut frame,
+            Ipv4Proto::Tcp,
+            Some(clamped_mss),
+            |seg, _| {
+                sw_ip_lens.push(seg.len() - ETH_HEADER_SIZE);
+                Ok(())
+            },
+        )
+        .expect("sw gso at clamped MTU 1200");
+        assert_eq!(sw_ip_lens, alloc::vec![1200, 180]);
     }
 }
