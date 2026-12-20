@@ -368,6 +368,7 @@ pub(crate) struct PendingProbe {
     pub(crate) target_ip: Ipv4Addr,
     pub(crate) our_mac: EthAddr,
     pub(crate) our_ip: Ipv4Addr,
+    pub(crate) tx_device_pin: Option<(u32, u64)>,
 }
 
 /// D3 PENDING-FRAME v2: bounded batch of admitted re-probe intents.
@@ -940,9 +941,15 @@ impl ArpCache {
         let mut seen: [Option<Ipv4Addr>; PENDING_FRAME_SLOTS] = [None; PENDING_FRAME_SLOTS];
         let mut seen_len = 0usize;
         for slot in 0..PENDING_FRAME_SLOTS {
-            let Some((target_ip, our_mac, our_ip)) = self.parked[slot]
-                .as_ref()
-                .map(|frame| (frame.target_ip, frame.our_mac, frame.our_ip))
+            let Some((target_ip, our_mac, our_ip, tx_device_pin)) =
+                self.parked[slot].as_ref().map(|frame| {
+                    (
+                        frame.target_ip,
+                        frame.our_mac,
+                        frame.our_ip,
+                        frame.reply.tx_device_pin(),
+                    )
+                })
             else {
                 continue;
             };
@@ -958,6 +965,7 @@ impl ArpCache {
                     target_ip,
                     our_mac,
                     our_ip,
+                    tx_device_pin,
                 });
             }
         }

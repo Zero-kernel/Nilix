@@ -492,6 +492,7 @@ pub struct FqTxTcpSegment {
     pub dst_ip: Ipv4Addr,
     pub net_ns_id: u64,
     pub ttl: u8,
+    pub tx_device_pin: Option<(u32, u64)>,
     pub segment: WirePacket,
 }
 

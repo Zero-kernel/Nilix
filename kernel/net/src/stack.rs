@@ -327,6 +327,11 @@ impl PreparedReply {
         self
     }
 
+    #[inline]
+    pub(crate) fn tx_device_pin(&self) -> Option<(u32, u64)> {
+        self.tx_device_pin
+    }
+
     fn with_firewall_reject(mut self) -> Self {
         self.is_firewall_reject = true;
         self
@@ -5362,6 +5367,7 @@ struct ProbeIntent {
     our_ip: Ipv4Addr,
     target_ip: Ipv4Addr,
     net_ns_id: u64,
+    tx_device_pin: Option<(u32, u64)>,
 }
 
 /// D3 PENDING-FRAME v2: the resolver's routing outcome. An on-link miss is
@@ -9823,6 +9829,35 @@ fn build_frame_and_transmit_with_gso_tos_if(
     gso_mss: Option<u16>,
     out_ifindex_override: Option<u32>,
 ) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if_pinned(
+        proto,
+        src_ip_hint,
+        dst_ip,
+        payload,
+        net_ns_id,
+        tcp_binding,
+        ttl,
+        dscp_ecn,
+        gso_mss,
+        out_ifindex_override,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_and_transmit_with_gso_tos_if_pinned(
+    proto: Ipv4Proto,
+    src_ip_hint: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    payload: &[u8],
+    net_ns_id: u64,
+    tcp_binding: Option<TcpReplyBinding>,
+    ttl: u8,
+    dscp_ecn: u8,
+    gso_mss: Option<u16>,
+    out_ifindex_override: Option<u32>,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
         return Err(TxError::InvalidBuffer);
     }
@@ -10027,10 +10062,20 @@ fn build_frame_and_transmit_with_gso_tos_if(
     // allocator/cache resources on a denied path.  The token is retained for
     // the complete send and is the same device object used by the final
     // transmit closure, eliminating a check/use gap.
+    if let Some((pin_idx, pin_gen)) = tx_device_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+            return Err(TxError::FirewallDenied);
+        }
+    }
     let dev = resolve_authorized_tx_device_for_src_mac(
         net_ns_id,
         (cfg_pre.our_mac != EthAddr::ZERO).then_some(cfg_pre.our_mac.0),
     )?;
+    if let Some((pin_idx, pin_gen)) = tx_device_pin {
+        if !dev.matches_pin(pin_idx, pin_gen) {
+            return Err(TxError::FirewallDenied);
+        }
+    }
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(TxError::LinkDown);
     }
@@ -10721,6 +10766,7 @@ fn park_or_resolve_late(
             our_ip: cfg.our_ip,
             target_ip,
             net_ns_id,
+            tx_device_pin: Some(dev_auth.device_pin()),
         }),
         crate::arp::ProbeAdmission::DuplicateSuppressed => {
             stats.arp_stats.inc_probe_duplicate_suppressed();
@@ -10823,6 +10869,7 @@ fn drain_parked_snapshot(
             our_ip: probe.our_ip,
             target_ip: probe.target_ip,
             net_ns_id,
+            tx_device_pin: probe.tx_device_pin,
         });
     }
     accepted as usize
@@ -10872,6 +10919,9 @@ fn emit_arp_probe(intent: ProbeIntent) {
         return;
     }
     let mut probe = PreparedReply::new(frame).with_stat(PreparedReplyStat::ArpProbe);
+    if let Some(pin) = intent.tx_device_pin {
+        probe = probe.with_tx_device_pin(pin);
+    }
     probe.authorize(intent.net_ns_id, now_ms);
     match transmit_prepared_reply(probe, now_ms, stats) {
         Ok(()) => {}
@@ -11294,6 +11344,41 @@ pub fn transmit_tcp_batch_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
+    transmit_tcp_batch_opts_pinned(src_ip, dst_ip, segments, mss, net_ns_id, ttl, None)
+}
+
+fn transmit_tcp_segment_opts_pinned(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segment: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if_pinned(
+        Ipv4Proto::Tcp,
+        src_ip,
+        dst_ip,
+        segment,
+        net_ns_id,
+        None,
+        ttl,
+        0,
+        None,
+        None,
+        tx_device_pin,
+    )
+}
+
+fn transmit_tcp_batch_opts_pinned(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segments: &[WirePacket],
+    mss: u16,
+    net_ns_id: u64,
+    ttl: u8,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if segments.is_empty() {
         return Ok(());
     }
@@ -11319,7 +11404,14 @@ pub fn transmit_tcp_batch_opts(
         );
     if !can_gso_route {
         for seg in segments {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, seg, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                seg,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
         }
         return Ok(());
     }
@@ -11330,7 +11422,14 @@ pub fn transmit_tcp_batch_opts(
     while idx < segments.len() {
         let first = segments[idx].as_slice();
         let Ok(h0) = parse_tcp_header(first) else {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                first,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
             idx += 1;
             continue;
         };
@@ -11341,7 +11440,14 @@ pub fn transmit_tcp_batch_opts(
             && first_payload_len > 0
             && (h0.flags & (TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_FIN)) == 0;
         if !coalesceable_first || idx + 1 >= segments.len() {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                first,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
             idx += 1;
             continue;
         }
@@ -11379,7 +11485,14 @@ pub fn transmit_tcp_batch_opts(
         }
 
         if end == idx + 1 {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                first,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
             idx += 1;
             continue;
         }
@@ -11387,7 +11500,14 @@ pub fn transmit_tcp_batch_opts(
         // Build one admitted GSO super-segment containing `segments[idx..end]`.
         let Ok(mut super_seg) = WirePacket::try_zeroed(combined_l4_len) else {
             for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, seg, net_ns_id, ttl);
+                let _ = transmit_tcp_segment_opts_pinned(
+                    src_ip,
+                    dst_ip,
+                    seg,
+                    net_ns_id,
+                    ttl,
+                    tx_device_pin,
+                );
             }
             idx = end;
             continue;
@@ -11405,7 +11525,7 @@ pub fn transmit_tcp_batch_opts(
                 off += p.len();
             }
         }
-        if let Err(TxError::InvalidBuffer) = build_frame_and_transmit_with_gso(
+        if let Err(TxError::InvalidBuffer) = build_frame_and_transmit_with_gso_tos_if_pinned(
             Ipv4Proto::Tcp,
             src_ip,
             dst_ip,
@@ -11413,12 +11533,22 @@ pub fn transmit_tcp_batch_opts(
             net_ns_id,
             None,
             ttl,
+            0,
             Some(effective_mss),
+            None,
+            tx_device_pin,
         ) {
             // Fall back to transmitting the individual MSS segments if the coalesced
             // frame cannot fit in the outgoing buffer or link MTU.
             for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, seg, net_ns_id, ttl);
+                let _ = transmit_tcp_segment_opts_pinned(
+                    src_ip,
+                    dst_ip,
+                    seg,
+                    net_ns_id,
+                    ttl,
+                    tx_device_pin,
+                );
             }
         }
         idx = end;
@@ -11428,37 +11558,52 @@ pub fn transmit_tcp_batch_opts(
 
 /// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
 /// whose EDT (`edt_ns <= now_ns`) has matured, batching contiguous same-destination
-/// ready segments through `transmit_tcp_batch_opts` so hardware TSO4/software GSO
-/// remains active for ready bursts while honoring per-segment EDT for later segments.
+/// ready segments through `transmit_tcp_batch_opts_pinned` so hardware TSO4/software GSO
+/// remains active for ready bursts while honoring per-segment EDT and device-pin
+/// ownership boundaries.
 pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
-    let mut batch_key: Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)> = None;
+    type BatchKey = (Option<Ipv4Addr>, Ipv4Addr, u64, u8, Option<(u32, u64)>);
+    let mut batch_key: Option<BatchKey> = None;
     let mut batch_segs: mm::AdmittedVec<WirePacket> =
         mm::AdmittedVec::new(mm::HeapClass::SocketObject);
-    let flush_batch = |key: &mut Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)>,
-                       segs: &mut mm::AdmittedVec<WirePacket>| {
-        if let Some((src_ip, dst_ip, net_ns_id, ttl)) = key.take() {
+    let flush_batch = |key: &mut Option<BatchKey>, segs: &mut mm::AdmittedVec<WirePacket>| {
+        if let Some((src_ip, dst_ip, net_ns_id, ttl, tx_device_pin)) = key.take() {
             if segs.len() >= 2 {
                 let batch_mss = (crate::socket::netns_eth0_mtu(net_ns_id) as usize)
                     .saturating_sub(IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN)
                     .min(usize::from(crate::tcp::TCP_ETHERNET_MSS))
                     as u16;
-                let _ = transmit_tcp_batch_opts(
+                let _ = transmit_tcp_batch_opts_pinned(
                     src_ip,
                     dst_ip,
                     segs.as_slice(),
                     batch_mss,
                     net_ns_id,
                     ttl,
+                    tx_device_pin,
                 );
             } else if let Some(first) = segs.as_slice().first() {
-                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first.as_slice(), net_ns_id, ttl);
+                let _ = transmit_tcp_segment_opts_pinned(
+                    src_ip,
+                    dst_ip,
+                    first.as_slice(),
+                    net_ns_id,
+                    ttl,
+                    tx_device_pin,
+                );
             }
             segs.clear();
         }
     };
     crate::qdisc::fq_drain_ready_tcp_v4_scoped(now_ns, budget, |ev| match ev {
         Some(pkt) => {
-            let key = (pkt.src_ip, pkt.dst_ip, pkt.net_ns_id, pkt.ttl);
+            let key = (
+                pkt.src_ip,
+                pkt.dst_ip,
+                pkt.net_ns_id,
+                pkt.ttl,
+                pkt.tx_device_pin,
+            );
             if batch_key != Some(key) {
                 flush_batch(&mut batch_key, &mut batch_segs);
                 batch_key = Some(key);
@@ -11469,12 +11614,13 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
             }
             // Memory pressure on scratch batch: flush accumulated segments then send directly.
             flush_batch(&mut batch_key, &mut batch_segs);
-            let _ = transmit_tcp_segment_opts(
+            let _ = transmit_tcp_segment_opts_pinned(
                 pkt.src_ip,
                 pkt.dst_ip,
                 pkt.segment.as_slice(),
                 pkt.net_ns_id,
                 pkt.ttl,
+                pkt.tx_device_pin,
             );
         }
         None => {
@@ -11520,11 +11666,14 @@ pub fn transmit_tcp_batch_paced_opts(
     if is_local_or_virtual {
         return transmit_tcp_batch_opts(src_ip, dst_ip, segments.as_slice(), mss, net_ns_id, ttl);
     }
-    let effective_src = src_ip.unwrap_or_else(|| {
-        tx_net_config(net_ns_id)
-            .map(|c| c.our_ip)
-            .unwrap_or(Ipv4Addr::UNSPECIFIED)
-    });
+    let cfg = tx_net_config(net_ns_id)?;
+    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+    )?;
+    let tx_device_pin = Some(dev_auth.device_pin());
+    drop(dev_auth);
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
     let seg_count = segments.len();
     for seg in segments {
         let (src_port, dst_port) = if seg.len() >= 4 {
@@ -11543,6 +11692,7 @@ pub fn transmit_tcp_batch_paced_opts(
             dst_ip,
             net_ns_id,
             ttl,
+            tx_device_pin,
             segment: seg,
         };
         if let Err((err, rejected)) =
@@ -11557,12 +11707,13 @@ pub fn transmit_tcp_batch_paced_opts(
                     | crate::qdisc::FqEnqueueError::GlobalLimit
                     | crate::qdisc::FqEnqueueError::NoMemory
             ) {
-                let _ = transmit_tcp_segment_opts(
+                let _ = transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
                     rejected.segment.as_slice(),
                     rejected.net_ns_id,
                     rejected.ttl,
+                    rejected.tx_device_pin,
                 );
             }
         }
@@ -11586,9 +11737,33 @@ pub fn transmit_tcp_paced_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    if pacing_rate_bps == 0 || dst_ip.is_loopback() || is_local_virtual_ip(net_ns_id, dst_ip) {
+    let is_local_or_virtual = pacing_rate_bps == 0
+        || dst_ip.is_loopback()
+        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || tx_net_config(net_ns_id)
+            .ok()
+            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
+        || matches!(
+            route_lookup_v4_for_ns(
+                net_ns_id,
+                dst_ip,
+                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+            ),
+            Some(
+                crate::route::RouteLookupV4::OnLink { ifindex }
+                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+            ) if crate::is_virtual_ifindex(ifindex)
+        );
+    if is_local_or_virtual {
         return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
     }
+    let cfg = tx_net_config(net_ns_id)?;
+    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+    )?;
+    let tx_device_pin = Some(dev_auth.device_pin());
+    drop(dev_auth);
     let (src_port, dst_port) = if segment.len() >= 4 {
         let s = segment.as_slice();
         (
@@ -11598,11 +11773,7 @@ pub fn transmit_tcp_paced_opts(
     } else {
         (0, 0)
     };
-    let effective_src = src_ip.unwrap_or_else(|| {
-        tx_net_config(net_ns_id)
-            .map(|c| c.our_ip)
-            .unwrap_or(Ipv4Addr::UNSPECIFIED)
-    });
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
     let flow_hash =
         crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
     let item = crate::qdisc::FqTxTcpSegment {
@@ -11610,6 +11781,7 @@ pub fn transmit_tcp_paced_opts(
         dst_ip,
         net_ns_id,
         ttl,
+        tx_device_pin,
         segment,
     };
     match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns) {
@@ -11627,12 +11799,13 @@ pub fn transmit_tcp_paced_opts(
                     | crate::qdisc::FqEnqueueError::GlobalLimit
                     | crate::qdisc::FqEnqueueError::NoMemory
             ) {
-                transmit_tcp_segment_opts(
+                transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
                     rejected.segment.as_slice(),
                     rejected.net_ns_id,
                     rejected.ttl,
+                    rejected.tx_device_pin,
                 )
             } else {
                 Err(TxError::QueueFull)
