@@ -12883,7 +12883,7 @@ impl Ext2Fs {
                     if let Some(intent) = intent {
                         if namespace::is_kind(intent.kind)
                             && ((intent.physical != 0 && entry.home == intent.physical)
-                                || namespace::extra_dir_home(intent) == Some(entry.home))
+                                || namespace::is_extra_dir_home(intent, entry.home))
                         {
                             continue;
                         }
@@ -19171,7 +19171,9 @@ impl FileSystem for Ext2Fs {
     ///   splitting/growth (e.g., `new_name` longer than `src_rec_len`), symlink
     ///   renames, and cross-directory regular-file/symlink renames execute via
     ///   journaled `link_namespace` + `unlink_namespace`.
-    /// - Directory renames return `NotSupported`.
+    /// - Directory renames (same-directory long names, cross-directory moves
+    ///   updating `..` and parent link counts, and overwriting empty
+    ///   directories) execute via journaled `RENAME_DIR` / `RENAME_OVERWRITE`.
     #[allow(clippy::too_many_arguments)]
     fn rename(
         &self,
@@ -19212,7 +19214,7 @@ impl FileSystem for Ext2Fs {
         }
         let source_ino = u32::try_from(expected_src_ino).map_err(|_| FsError::Invalid)?;
         if source_ino == old_parent_ext2.ino || source_ino == new_parent_ext2.ino {
-            return Err(FsError::NotSupported);
+            return Err(FsError::Invalid);
         }
         let src_inode = fs.load_inode(source_ino)?;
         // Ext4 `auto_da_alloc` crash-safety contract: serialize with and flush
@@ -19323,15 +19325,26 @@ impl FileSystem for Ext2Fs {
                 return Err(FsError::NotDir);
             }
             if same_dir
-                && matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
-                && matches!(dest_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+                && matches!(
+                    src_mode,
+                    EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK | EXT2_S_IFDIR
+                )
+                && matches!(
+                    dest_mode,
+                    EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK | EXT2_S_IFDIR
+                )
             {
                 // Same-directory overwrite rename (`dest_ino != source_ino`): commit
                 // atomically in ONE single JBD2 `RENAME_OVERWRITE` transaction so
                 // `new_name` never disappears on crash or to concurrent readers, and
-                // any `new_name` length is supported.
+                // any `new_name` length is supported (both non-dirs and empty dirs).
                 return self.rename_overwrite_namespace(
                     old_parent, old_name, new_name, source_ino, dest_ino,
+                );
+            }
+            if src_mode == EXT2_S_IFDIR && dest_mode == EXT2_S_IFDIR {
+                return self.rename_dir_overwrite_cross_namespace(
+                    old_parent, old_name, new_parent, new_name, source_ino, dest_ino,
                 );
             }
             if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
@@ -19615,9 +19628,13 @@ impl FileSystem for Ext2Fs {
             }
         }
 
-        // General absent-dest rename via journaled link + unlink (handles long
-        // target names exceeding `src_rec_len`, dirty slack, symlinks, sockets,
-        // and cross-directory moves).
+        // General absent-dest rename: directories use single-transaction
+        // journaled `RENAME_DIR`; files/symlinks/sockets use journaled
+        // `link_namespace` + `unlink_namespace`.
+        if src_mode == EXT2_S_IFDIR {
+            return self
+                .rename_dir_namespace(old_parent, old_name, new_parent, new_name, source_ino);
+        }
         if !matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK) {
             return Err(FsError::NotSupported);
         }
@@ -27985,5 +28002,690 @@ mod ext2_fastpath_tests {
             let bad_dev2 = Arc::try_new(CoalescingCrashDevice::new(bad_img)).unwrap();
             assert_eq!(Ext2Fs::mount(bad_dev2).err(), Some(FsError::Invalid));
         }
+    }
+
+    #[test]
+    fn ext2_directory_rename_same_dir_long_name_cross_dir_overwrite_and_recovery() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        for enable_extents in [false, true] {
+            let mut img = synthetic_4k_ext3_image();
+            if enable_extents {
+                let off = 1024 + 96;
+                let incompat = u32::from_le_bytes(img[off..off + 4].try_into().unwrap())
+                    | EXT4_FEATURE_INCOMPAT_EXTENTS;
+                img[off..off + 4].copy_from_slice(&incompat.to_le_bytes());
+            }
+
+            let dev = Arc::try_new(CoalescingCrashDevice::new(img)).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).expect("mount ext2/ext4");
+            let root = fs.root_inode();
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+
+            // 1. Reproduce npm/Claude auto-update pattern: create `claude-code`
+            //    followed by another entry (`keep`) so `claude-code` has a tight
+            //    rec_len (20 bytes), then rename `claude-code` -> `.claude-code-le9Wxy3I`
+            //    (longer than rec_len, forcing `RENAME_DIR` instead of in-place rename).
+            let pkg_dir = fs
+                .create(&root, "claude-code", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let pkg_ino = pkg_dir.ino();
+            let payload_file = fs
+                .create(&pkg_dir, "cli.js", FileMode::regular(0o644), &ctx)
+                .unwrap();
+            assert_eq!(payload_file.write_at(0, b"console.log(2.1);\n"), Ok(18));
+            let _keep = fs
+                .create(&root, "keep", FileMode::regular(0o644), &ctx)
+                .unwrap();
+            let root_nlink_before = root.stat().unwrap().nlink;
+
+            fs.rename(
+                &root,
+                "claude-code",
+                &root,
+                ".claude-code-le9Wxy3I",
+                false,
+                pkg_ino,
+                None,
+                &ctx,
+            )
+            .expect("same-dir long-name directory rename must succeed");
+            assert_eq!(
+                fs.lookup(&root, "claude-code").err(),
+                Some(FsError::NotFound)
+            );
+            let renamed = fs.lookup(&root, ".claude-code-le9Wxy3I").unwrap();
+            assert_eq!(renamed.ino(), pkg_ino);
+            assert_eq!(root.stat().unwrap().nlink, root_nlink_before);
+            assert_eq!(fs.lookup(&renamed, "..").unwrap().ino(), root.ino());
+            assert_eq!(
+                fs.lookup(&renamed, "cli.js").unwrap().ino(),
+                payload_file.ino()
+            );
+
+            // Uncheckpointed crash-replay BEFORE sync must cleanly recover RENAME_DIR.
+            {
+                let snap = dev.durable_snapshot();
+                let rec = Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap())
+                    .expect("crash replay after same-dir RENAME_DIR");
+                let rroot = rec.root_inode();
+                assert_eq!(
+                    rec.lookup(&rroot, "claude-code").err(),
+                    Some(FsError::NotFound)
+                );
+                let rdir = rec.lookup(&rroot, ".claude-code-le9Wxy3I").unwrap();
+                assert_eq!(rdir.ino(), pkg_ino);
+                assert_eq!(rec.lookup(&rdir, "..").unwrap().ino(), rroot.ino());
+                assert_eq!(
+                    rec.lookup(&rdir, "cli.js").unwrap().ino(),
+                    payload_file.ino()
+                );
+            }
+
+            // 2. Cross-directory directory move: root -> subdir, then subdir -> another subdir,
+            //    then back to root. Verify `..` and parent nlinks at every step.
+            let parent_a = fs
+                .create(&root, "parent_a", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let parent_b = fs
+                .create(&root, "parent_b", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let root_nlink_pre_move = root.stat().unwrap().nlink;
+            let pa_nlink_pre_move = parent_a.stat().unwrap().nlink;
+
+            fs.rename(
+                &root,
+                ".claude-code-le9Wxy3I",
+                &parent_a,
+                "moved_pkg_into_a",
+                false,
+                pkg_ino,
+                None,
+                &ctx,
+            )
+            .expect("cross-dir move root -> parent_a");
+            assert_eq!(
+                fs.lookup(&root, ".claude-code-le9Wxy3I").err(),
+                Some(FsError::NotFound)
+            );
+            let moved_a = fs.lookup(&parent_a, "moved_pkg_into_a").unwrap();
+            assert_eq!(moved_a.ino(), pkg_ino);
+            assert_eq!(fs.lookup(&moved_a, "..").unwrap().ino(), parent_a.ino());
+            assert_eq!(root.stat().unwrap().nlink, root_nlink_pre_move - 1);
+            assert_eq!(parent_a.stat().unwrap().nlink, pa_nlink_pre_move + 1);
+
+            // Crash-replay cross-dir RENAME_DIR before sync.
+            {
+                let snap = dev.durable_snapshot();
+                let rec = Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap())
+                    .expect("crash replay after cross-dir RENAME_DIR");
+                let rroot = rec.root_inode();
+                let rpa = rec.lookup(&rroot, "parent_a").unwrap();
+                let rpkg = rec.lookup(&rpa, "moved_pkg_into_a").unwrap();
+                assert_eq!(rpkg.ino(), pkg_ino);
+                assert_eq!(rec.lookup(&rpkg, "..").unwrap().ino(), rpa.ino());
+                assert_eq!(rroot.stat().unwrap().nlink, root_nlink_pre_move - 1);
+                assert_eq!(rpa.stat().unwrap().nlink, pa_nlink_pre_move + 1);
+            }
+
+            // 3. Cycle / ancestry rejection: moving parent_a into itself or its descendant
+            //    must return FsError::Invalid without mutating anything.
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "parent_a",
+                    &parent_a,
+                    "self_loop",
+                    false,
+                    parent_a.ino(),
+                    None,
+                    &ctx,
+                ),
+                Err(FsError::Invalid)
+            );
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "parent_a",
+                    &moved_a,
+                    "descendant_loop",
+                    false,
+                    parent_a.ino(),
+                    None,
+                    &ctx,
+                ),
+                Err(FsError::Invalid)
+            );
+
+            // 4. Same-directory directory overwrite:
+            //    - RENAME_NOREPLACE onto existing dir -> Exists
+            //    - Overwriting non-empty dir -> NotEmpty
+            //    - Overwriting file with dir -> NotDir; dir with file -> IsDir
+            //    - Overwriting empty dir -> single-tx RENAME_OVERWRITE succeeds, parent nlink--
+            let empty_in_a = fs
+                .create(&parent_a, "empty_target", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let nonempty_in_a = fs
+                .create(
+                    &parent_a,
+                    "nonempty_target",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .unwrap();
+            let _child_in_nonempty = fs
+                .create(&nonempty_in_a, "blocker", FileMode::regular(0o644), &ctx)
+                .unwrap();
+            let nonempty_subdir_in_a = fs
+                .create(
+                    &parent_a,
+                    "nonempty_subdir_target",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .unwrap();
+            let _nested_dir_blocker = fs
+                .create(
+                    &nonempty_subdir_in_a,
+                    "sub_blocker",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .unwrap();
+            assert_eq!(nonempty_subdir_in_a.stat().unwrap().nlink, 3);
+            let reg_in_a = fs
+                .create(&parent_a, "plain.txt", FileMode::regular(0o644), &ctx)
+                .unwrap();
+
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "moved_pkg_into_a",
+                    &parent_a,
+                    "empty_target",
+                    true,
+                    pkg_ino,
+                    Some(empty_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::Exists)
+            );
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "moved_pkg_into_a",
+                    &parent_a,
+                    "nonempty_target",
+                    false,
+                    pkg_ino,
+                    Some(nonempty_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotEmpty)
+            );
+            // A target directory containing a subdirectory has nlink == 3 and
+            // must return NotEmpty (not Invalid) for both same-dir and cross-dir.
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "moved_pkg_into_a",
+                    &parent_a,
+                    "nonempty_subdir_target",
+                    false,
+                    pkg_ino,
+                    Some(nonempty_subdir_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotEmpty)
+            );
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "parent_b",
+                    &parent_a,
+                    "nonempty_subdir_target",
+                    false,
+                    parent_b.ino(),
+                    Some(nonempty_subdir_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotEmpty)
+            );
+            // Overwriting a directory with one of its own children (`rename("/a/b", "/a")`,
+            // where dest_ino == old_parent.ino) must return NotEmpty (not PermDenied).
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "moved_pkg_into_a",
+                    &root,
+                    "parent_a",
+                    false,
+                    pkg_ino,
+                    Some(parent_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotEmpty)
+            );
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "moved_pkg_into_a",
+                    &parent_a,
+                    "plain.txt",
+                    false,
+                    pkg_ino,
+                    Some(reg_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotDir)
+            );
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "plain.txt",
+                    &parent_a,
+                    "empty_target",
+                    false,
+                    reg_in_a.ino(),
+                    Some(empty_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::IsDir)
+            );
+
+            let pa_nlink_before_ow = parent_a.stat().unwrap().nlink;
+            fs.rename(
+                &parent_a,
+                "moved_pkg_into_a",
+                &parent_a,
+                "empty_target",
+                false,
+                pkg_ino,
+                Some(empty_in_a.ino()),
+                &ctx,
+            )
+            .expect("same-dir directory overwrite of empty dir must succeed");
+            assert_eq!(
+                fs.lookup(&parent_a, "moved_pkg_into_a").err(),
+                Some(FsError::NotFound)
+            );
+            assert_eq!(fs.lookup(&parent_a, "empty_target").unwrap().ino(), pkg_ino);
+            assert_eq!(parent_a.stat().unwrap().nlink, pa_nlink_before_ow - 1);
+
+            // Crash-replay same-dir directory RENAME_OVERWRITE before sync.
+            {
+                let snap = dev.durable_snapshot();
+                let rec = Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap())
+                    .expect("crash replay after same-dir dir RENAME_OVERWRITE");
+                let rpa = rec.lookup(&rec.root_inode(), "parent_a").unwrap();
+                assert_eq!(
+                    rec.lookup(&rpa, "moved_pkg_into_a").err(),
+                    Some(FsError::NotFound)
+                );
+                assert_eq!(rec.lookup(&rpa, "empty_target").unwrap().ino(), pkg_ino);
+                assert_eq!(rpa.stat().unwrap().nlink, pa_nlink_before_ow - 1);
+            }
+            drop(empty_in_a);
+
+            // 5. Cross-directory directory overwrite of empty directory:
+            //    - Rejects non-empty dest without unlinking it.
+            //    - Rejects cycle (moving parent_a onto empty_sub inside parent_a) without unlinking empty_sub.
+            //    - Moves pkg_ino from parent_a/empty_target -> parent_b/empty_in_b.
+            let empty_sub_in_a = fs
+                .create(
+                    &parent_a,
+                    "empty_sub_cycle",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .unwrap();
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "parent_a",
+                    &parent_a,
+                    "empty_sub_cycle",
+                    false,
+                    parent_a.ino(),
+                    Some(empty_sub_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::Invalid)
+            );
+            // Must NOT have unlinked empty_sub_cycle!
+            assert_eq!(
+                fs.lookup(&parent_a, "empty_sub_cycle").unwrap().ino(),
+                empty_sub_in_a.ino()
+            );
+
+            let empty_in_b = fs
+                .create(&parent_b, "empty_in_b", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let empty_in_b_ino = empty_in_b.ino();
+
+            // 5a. Small-journal rejection (first = 1, max_len = 7 fits <= 4 metadata
+            //     blocks but not a 5-block single-tx cross-dir overwrite): must fail
+            //     with NotSupported BEFORE mutating either entry or orphaning dest.
+            {
+                let saved_max_len = {
+                    let mut jg = fs.journal.lock();
+                    let j = jg.as_mut().unwrap();
+                    let saved = j.max_len;
+                    j.max_len = j.first + 6; // allows 4 metadata blocks (+2), rejects >= 5
+                    saved
+                };
+                assert_eq!(
+                    fs.rename(
+                        &parent_a,
+                        "empty_target",
+                        &parent_b,
+                        "empty_in_b",
+                        false,
+                        pkg_ino,
+                        Some(empty_in_b_ino),
+                        &ctx,
+                    ),
+                    Err(FsError::NotSupported)
+                );
+                {
+                    let mut jg = fs.journal.lock();
+                    jg.as_mut().unwrap().max_len = saved_max_len;
+                }
+                assert_eq!(
+                    fs.lookup(&parent_a, "empty_target").unwrap().ino(),
+                    pkg_ino,
+                    "source must stay linked when journal budget rejects overwrite"
+                );
+                assert_eq!(
+                    fs.lookup(&parent_b, "empty_in_b").unwrap().ino(),
+                    empty_in_b_ino,
+                    "destination must NOT be orphaned when journal budget rejects overwrite"
+                );
+                assert_eq!(fs.superblock.read().last_orphan, 0);
+            }
+
+            let pa_nlink_pre_xow = parent_a.stat().unwrap().nlink;
+            let pb_nlink_pre_xow = parent_b.stat().unwrap().nlink;
+            fs.rename(
+                &parent_a,
+                "empty_target",
+                &parent_b,
+                "empty_in_b",
+                false,
+                pkg_ino,
+                Some(empty_in_b_ino),
+                &ctx,
+            )
+            .expect("single-tx cross-dir directory overwrite of empty dir must succeed");
+            assert_eq!(
+                fs.lookup(&parent_a, "empty_target").err(),
+                Some(FsError::NotFound)
+            );
+            let final_pkg = fs.lookup(&parent_b, "empty_in_b").unwrap();
+            assert_eq!(final_pkg.ino(), pkg_ino);
+            assert_eq!(fs.lookup(&final_pkg, "..").unwrap().ino(), parent_b.ino());
+            assert_eq!(
+                fs.lookup(&final_pkg, "cli.js").unwrap().ino(),
+                payload_file.ino()
+            );
+            assert_eq!(parent_a.stat().unwrap().nlink, pa_nlink_pre_xow - 1);
+            assert_eq!(parent_b.stat().unwrap().nlink, pb_nlink_pre_xow);
+
+            // Crash-replay single-tx cross-dir directory RENAME_OVERWRITE BEFORE sync.
+            {
+                let snap = dev.durable_snapshot();
+                let rec = Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap())
+                    .expect("crash replay after single-tx cross-dir dir RENAME_OVERWRITE");
+                let rroot = rec.root_inode();
+                let rpa = rec.lookup(&rroot, "parent_a").unwrap();
+                let rpb = rec.lookup(&rroot, "parent_b").unwrap();
+                assert_eq!(
+                    rec.lookup(&rpa, "empty_target").err(),
+                    Some(FsError::NotFound)
+                );
+                let rpkg = rec.lookup(&rpb, "empty_in_b").unwrap();
+                assert_eq!(rpkg.ino(), pkg_ino);
+                assert_eq!(rec.lookup(&rpkg, "..").unwrap().ino(), rpb.ino());
+                assert_eq!(rpa.stat().unwrap().nlink, pa_nlink_pre_xow - 1);
+                assert_eq!(rpb.stat().unwrap().nlink, pb_nlink_pre_xow);
+            }
+
+            // 5b. Cross-dir overwrite where old_name == new_name ("empty_in_b") must also succeed.
+            let same_name_empty_in_a = fs
+                .create(&parent_a, "empty_in_b", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            fs.rename(
+                &parent_b,
+                "empty_in_b",
+                &parent_a,
+                "empty_in_b",
+                false,
+                pkg_ino,
+                Some(same_name_empty_in_a.ino()),
+                &ctx,
+            )
+            .expect("cross-dir overwrite with identical basename must succeed");
+            assert_eq!(
+                fs.lookup(&parent_b, "empty_in_b").err(),
+                Some(FsError::NotFound)
+            );
+            let moved_back = fs.lookup(&parent_a, "empty_in_b").unwrap();
+            assert_eq!(moved_back.ino(), pkg_ino);
+            assert_eq!(fs.lookup(&moved_back, "..").unwrap().ino(), parent_a.ino());
+            // Move back to parent_b/empty_in_b so final remount assertions stay identical.
+            fs.rename(
+                &parent_a,
+                "empty_in_b",
+                &parent_b,
+                "empty_in_b",
+                false,
+                pkg_ino,
+                None,
+                &ctx,
+            )
+            .expect("move pkg back to parent_b/empty_in_b");
+            drop((same_name_empty_in_a, moved_back));
+
+            // Drop handles, shutdown_sync, and remount to prove whole-FS link counts
+            // (`namespace_links_verified == true`) and clean persistence.
+            drop((
+                pkg_dir,
+                payload_file,
+                renamed,
+                moved_a,
+                final_pkg,
+                empty_in_b,
+                empty_sub_in_a,
+                nonempty_in_a,
+                _child_in_nonempty,
+                nonempty_subdir_in_a,
+                _nested_dir_blocker,
+                reg_in_a,
+                parent_a,
+                parent_b,
+                _keep,
+                root,
+            ));
+            FileSystem::shutdown_sync(&*fs).unwrap();
+            drop(fs);
+            let final_snap = dev.durable_snapshot();
+            let final_fs =
+                Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(final_snap)).unwrap())
+                    .expect("clean remount after all directory renames");
+            assert!(
+                final_fs.namespace_links_verified.load(Ordering::Acquire),
+                "whole-filesystem link-count proof must pass after directory renames"
+            );
+            let froot = final_fs.root_inode();
+            let fpb = final_fs.lookup(&froot, "parent_b").unwrap();
+            let fpkg = final_fs.lookup(&fpb, "empty_in_b").unwrap();
+            assert_eq!(fpkg.ino(), pkg_ino);
+            assert_eq!(final_fs.lookup(&fpkg, "..").unwrap().ino(), fpb.ino());
+            let fcli = final_fs.lookup(&fpkg, "cli.js").unwrap();
+            let mut buf = [0u8; 18];
+            assert_eq!(fcli.read_at(0, &mut buf), Ok(18));
+            assert_eq!(&buf, b"console.log(2.1);\n");
+        }
+
+        // Same-directory directory overwrite must reject a corrupted source directory
+        // with links_count == 1 BEFORE committing RENAME_OVERWRITE (so recovery cannot
+        // later fail with Invalid).
+        {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).unwrap();
+            let root = fs.root_inode();
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let bad_src = fs
+                .create(&root, "bad_src_dir", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let good_dst = fs
+                .create(&root, "good_empty_dir", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let bad_src_ino = bad_src.ino() as u32;
+            let good_dst_ino = good_dst.ino();
+            let target = fs.inode_write_target(bad_src_ino).unwrap();
+            drop((bad_src, good_dst, root));
+            FileSystem::shutdown_sync(&*fs).unwrap();
+            drop(fs);
+
+            let mut corrupt = dev.durable_snapshot();
+            let off = (target.block as usize) * 4096 + target.start;
+            // Corrupt bad_src_dir.links_count (offset 26) from 2 -> 1.
+            corrupt[off + 26..off + 28].copy_from_slice(&1u16.to_le_bytes());
+
+            let dev_bad = Arc::try_new(CoalescingCrashDevice::new(corrupt)).unwrap();
+            let fs_bad = Ext2Fs::mount(dev_bad).expect("mount with link mismatch clears verified");
+            assert!(!fs_bad.namespace_links_verified.load(Ordering::Acquire));
+            let r = fs_bad.root_inode();
+            assert_eq!(
+                fs_bad.rename(
+                    &r,
+                    "bad_src_dir",
+                    &r,
+                    "good_empty_dir",
+                    false,
+                    bad_src_ino as u64,
+                    Some(good_dst_ino),
+                    &ctx,
+                ),
+                Err(FsError::Invalid)
+            );
+            assert_eq!(
+                fs_bad.lookup(&r, "good_empty_dir").unwrap().ino(),
+                good_dst_ino
+            );
+        }
+    }
+
+    #[test]
+    fn ext2_directory_rename_grows_parent_block_and_replays_cleanly() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+
+        let container = fs
+            .create(&root, "container", FileMode::directory(0o755), &ctx)
+            .unwrap();
+        let target_dir = fs
+            .create(&container, "d", FileMode::directory(0o755), &ctx)
+            .unwrap();
+        let target_ino = target_dir.ino();
+
+        // Fill block 0 of `container` tightly (~4004 bytes used, 92 bytes slack)
+        // using 16 entries (within the synthetic image's 21 free inodes) so no
+        // entry in block 0 has room for a 212-byte directory name, forcing
+        // `grow_directory` + `RENAME_DIR` across two distinct directory blocks.
+        for i in 0..16usize {
+            let filler = alloc::format!("filler_{:02}_{}", i, "x".repeat(230));
+            let _ = fs
+                .create(&container, &filler, FileMode::regular(0o644), &ctx)
+                .unwrap();
+        }
+        let long_name = alloc::format!("renamed_dir_{}", "y".repeat(200));
+
+        // Cross-directory move into full 1-block `container` with a small journal
+        // (`first = 1, max_len = 7` -> fits 4-block `DIR_GROW` but not 5-block
+        // cross-dir `RENAME_DIR`) must fail with `NotSupported` BEFORE calling
+        // `grow_directory`, leaving `container.size == 4096` and free blocks intact.
+        {
+            let ext_src = fs
+                .create(&root, "ext_src_dir", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let free_before = fs.superblock.read().free_blocks_count;
+            let saved_max_len = {
+                let mut jg = fs.journal.lock();
+                let j = jg.as_mut().unwrap();
+                let saved = j.max_len;
+                j.max_len = j.first + 6; // fits <= 4 metadata blocks, rejects >= 5
+                saved
+            };
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "ext_src_dir",
+                    &container,
+                    &long_name,
+                    false,
+                    ext_src.ino(),
+                    None,
+                    &ctx,
+                ),
+                Err(FsError::NotSupported)
+            );
+            {
+                let mut jg = fs.journal.lock();
+                jg.as_mut().unwrap().max_len = saved_max_len;
+            }
+            assert_eq!(
+                container.stat().unwrap().size,
+                4096,
+                "destination parent must not grow when RENAME_DIR exceeds journal capacity"
+            );
+            assert_eq!(
+                fs.superblock.read().free_blocks_count,
+                free_before,
+                "no free blocks may be consumed when RENAME_DIR preflight rejects"
+            );
+            assert_eq!(
+                fs.lookup(&root, "ext_src_dir").unwrap().ino(),
+                ext_src.ino()
+            );
+            drop(ext_src);
+        }
+
+        fs.rename(
+            &container, "d", &container, &long_name, false, target_ino, None, &ctx,
+        )
+        .expect("long-name directory rename across grown directory block");
+        assert_eq!(fs.lookup(&container, "d").err(), Some(FsError::NotFound));
+        assert_eq!(fs.lookup(&container, &long_name).unwrap().ino(), target_ino);
+        assert!(container.stat().unwrap().size >= 8192);
+
+        // Crash-replay BEFORE sync must recover both DIR_GROW and RENAME_DIR.
+        {
+            let snap = dev.durable_snapshot();
+            let rec = Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap())
+                .expect("crash replay after DIR_GROW + RENAME_DIR");
+            let rcont = rec.lookup(&rec.root_inode(), "container").unwrap();
+            assert_eq!(rec.lookup(&rcont, "d").err(), Some(FsError::NotFound));
+            assert_eq!(rec.lookup(&rcont, &long_name).unwrap().ino(), target_ino);
+        }
+
+        drop((target_dir, container, root));
+        FileSystem::shutdown_sync(&*fs).unwrap();
+        drop(fs);
+        let final_fs = Ext2Fs::mount(
+            Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap(),
+        )
+        .expect("clean remount after multi-block directory rename");
+        assert!(final_fs.namespace_links_verified.load(Ordering::Acquire));
     }
 }
