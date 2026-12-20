@@ -3568,7 +3568,7 @@ fn sys_clone_with_extra(
                 }
                 parent.enter_blocked_at(crate::get_ticks());
             }
-            crate::force_reschedule();
+            crate::drain_and_force_reschedule();
             if parent_arc.lock().state == ProcessState::Blocked {
                 crate::wait_kick::halt_blocked_wait(snapshot);
             }

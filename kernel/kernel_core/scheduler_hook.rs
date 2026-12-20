@@ -256,7 +256,7 @@ pub const DEFERRED_BIT_RCU_OR_KSTACK: u32 = 1 << 8;
 pub const DEFERRED_BIT_PERIODIC_TICK: u32 = 1 << 9;
 pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
-const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
+pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
 /// Mark one or more coalesced deferred-work bits pending (`SeqCst`).

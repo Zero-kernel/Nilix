@@ -255,7 +255,7 @@ pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
 /// Maximum concurrent event-driven `poll`/`select` tasks registered in the
 /// `.bss` pool. Beyond this bound, `poll_wait_loop` safely degrades to bounded
 /// 1ms tick polling without losing wakeups or allocating unbounded memory.
-pub const POLL_WAIT_POOL_SIZE: usize = 64;
+pub const POLL_WAIT_POOL_SIZE: usize = 256;
 /// Inline `WaitKey` watch capacity per `poll`/`select` waiter slot.
 /// Callers watching more than `POLL_SLOT_MAX_KEYS` distinct wait-keys set
 /// `watch_all = true` so any wait-key event wakes them immediately without
@@ -368,11 +368,9 @@ impl PollWaitGuard {
                     entry.watch_all = watch_all;
                     entry.key_count = count as u8;
                     entry.keys[..count].copy_from_slice(&dedup[..count]);
-                    let _ = ACTIVE_POLL_WAITERS.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |c| c.checked_add(1),
-                    );
+                    let _ =
+                        ACTIVE_POLL_WAITERS
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
                     return Some(idx);
                 }
             }
@@ -614,10 +612,10 @@ pub fn subscribe_epoll_with_weak(
         }
 
         let _ = ACTIVE_EPOLL_SUBS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
         if matches!(key, WaitKey::Epoll(_)) {
             let _ = NESTED_EPOLL_SUBS
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
         }
         Ok(FastPathOutcome::Done)
     })?;
@@ -698,14 +696,14 @@ pub fn subscribe_epoll_with_weak(
                         Ok(()) => {
                             table.fast[idx] = None;
                             let _ = ACTIVE_EPOLL_SUBS.fetch_update(
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
                                 |c| c.checked_add(1),
                             );
                             if matches!(key, WaitKey::Epoll(_)) {
                                 let _ = NESTED_EPOLL_SUBS.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
                                     |c| c.checked_add(1),
                                 );
                             }
@@ -769,13 +767,12 @@ pub fn subscribe_epoll_with_weak(
                 };
                 if pushed {
                     let _ =
-                        ACTIVE_EPOLL_SUBS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                            c.checked_add(1)
-                        });
+                        ACTIVE_EPOLL_SUBS
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
                     if matches!(key, WaitKey::Epoll(_)) {
                         let _ = NESTED_EPOLL_SUBS.fetch_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
                             |c| c.checked_add(1),
                         );
                     }
@@ -787,10 +784,10 @@ pub fn subscribe_epoll_with_weak(
         } else if let Some(idx) = free_idx {
             table.fast[idx] = Some((key, new_sub));
             let _ = ACTIVE_EPOLL_SUBS
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
             if matches!(key, WaitKey::Epoll(_)) {
                 let _ = NESTED_EPOLL_SUBS
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
             }
             Ok(())
         } else if table.overflow.try_reserve(1).is_err() {
@@ -805,14 +802,14 @@ pub fn subscribe_epoll_with_weak(
                 match table.overflow.insert_unique_reserved(key, vec) {
                     Ok(()) => {
                         let _ = ACTIVE_EPOLL_SUBS.fetch_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
                             |c| c.checked_add(1),
                         );
                         if matches!(key, WaitKey::Epoll(_)) {
                             let _ = NESTED_EPOLL_SUBS.fetch_update(
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
                                 |c| c.checked_add(1),
                             );
                         }
@@ -903,11 +900,26 @@ pub fn unsubscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) {
 
 /// Lock-free hint indicating whether any `poll`/`select` waiter, `epoll`
 /// subscriber, or armed `io_uring` async poll is currently active across the kernel.
+///
+/// Uses a `SeqCst` fence so a producer's prior `Release` state publication cannot
+/// reorder past the `ACTIVE_*` loads on x86-64 TSO (Dekker pair with
+/// `PollWaitGuard::try_acquire` / `subscribe_epoll` / `inc_active_io_uring_polls`).
 #[inline]
 pub fn has_active_watchers() -> bool {
-    ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0
-        || ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0
-        || ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0
+    core::sync::atomic::fence(Ordering::SeqCst);
+    ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) != 0
+        || ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) != 0
+        || ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0
+}
+
+/// Returns true when at least one `poll`/`select` or `io_uring` async-poll
+/// waiter is active (used by `epoll_ctl(ADD/MOD)` to wake `poll(epfd)` callers
+/// even when no epoll-in-epoll nesting is present).
+#[inline]
+pub fn has_active_poll_or_uring_waiters() -> bool {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) != 0
+        || ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0
 }
 
 /// Notify all event-driven `poll`/`select` waiters, `epoll` instances, and armed
@@ -921,9 +933,7 @@ pub fn has_active_watchers() -> bool {
 /// `epoll`, or `io_uring` poll waiters are active.
 #[inline]
 pub fn has_active_waiters() -> bool {
-    ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0
-        || ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0
-        || ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0
+    has_active_watchers()
 }
 
 pub fn notify_wait_key(key: WaitKey) {
@@ -937,16 +947,18 @@ pub fn notify_wait_key_direct(key: WaitKey) {
 }
 
 fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
-    let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::Acquire) != 0;
-    let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) != 0;
-    let uring_active = invoke_uring_hook && ACTIVE_IO_URING_POLLS.load(Ordering::Acquire) != 0;
+    // Advance the lock-free epoch FIRST with a SeqCst RMW so:
+    // 1. EPOLLET / poll scans always observe a monotonic edge transition, and
+    // 2. The SeqCst RMW establishes a full Dekker barrier between the producer's
+    //    prior state publication and the `ACTIVE_*` waiter-count loads below.
+    let _ = bump_wait_key_epoch_irq(key);
+
+    let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) != 0;
+    let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) != 0;
+    let uring_active = invoke_uring_hook && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0;
     if !poll_active && !epoll_active && !uring_active {
         return;
     }
-
-    // Advance the lock-free epoch first so EPOLLET / poll scan sees the
-    // transition even if subscribers race concurrently.
-    let _ = bump_wait_key_epoch_irq(key);
 
     // 1. Wake any matching event-driven poll/select slots (outside lock!).
     if poll_active {
@@ -971,7 +983,7 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
 
     // Fast path (99%+ of events): no nested epoll subscriptions exist AND no
     // poll/select waiter is active.
-    if NESTED_EPOLL_SUBS.load(Ordering::Acquire) == 0 && !poll_active {
+    if NESTED_EPOLL_SUBS.load(Ordering::SeqCst) == 0 && !poll_active {
         // Dekker SeqCst check: `bump_wait_key_epoch_irq` above already ran with
         // `SeqCst` after the target state mutation. If zero tasks are armed in
         // `epoll_wait`, no `notify_seq` wake is needed (EPOLLET edge transitions
@@ -1184,42 +1196,45 @@ fn notify_wait_key_nested_slow(key: WaitKey) {
     }
 }
 
-const _: () = assert!(POLL_WAIT_POOL_SIZE <= 64);
+const POLL_WAIT_POOL_WORDS: usize = POLL_WAIT_POOL_SIZE / 64;
+const _: () = assert!(POLL_WAIT_POOL_SIZE % 64 == 0 && POLL_WAIT_POOL_WORDS > 0);
 
 #[inline]
 fn wake_poll_slots_for(key: WaitKey) {
-    if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0 {
+    if ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let mut mask = 0u64;
+    let mut masks = [0u64; POLL_WAIT_POOL_WORDS];
     with_irq_disabled(|| {
         let meta = POLL_SLOTS_META.lock();
         for (idx, entry) in meta.iter().enumerate() {
             if entry.matches(key) {
-                mask |= 1u64 << idx;
+                masks[idx / 64] |= 1u64 << (idx % 64);
             }
         }
     });
-    while mask != 0 {
-        let idx = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        POLL_WAIT_QUEUES[idx].wake_all();
+    for (word_idx, mut mask) in masks.into_iter().enumerate() {
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            POLL_WAIT_QUEUES[word_idx * 64 + bit].wake_all();
+        }
     }
 }
 
 #[inline]
 fn try_wake_poll_slots_for(key: WaitKey) -> bool {
-    if ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0 {
+    if ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) == 0 {
         return true;
     }
-    let mut mask = 0u64;
+    let mut masks = [0u64; POLL_WAIT_POOL_WORDS];
     let ok = with_irq_disabled(|| {
         let Some(meta) = POLL_SLOTS_META.try_lock() else {
             return false;
         };
         for (idx, entry) in meta.iter().enumerate() {
             if entry.matches(key) {
-                mask |= 1u64 << idx;
+                masks[idx / 64] |= 1u64 << (idx % 64);
             }
         }
         true
@@ -1227,10 +1242,12 @@ fn try_wake_poll_slots_for(key: WaitKey) -> bool {
     if !ok {
         return false;
     }
-    while mask != 0 {
-        let idx = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        POLL_WAIT_QUEUES[idx].wake_all();
+    for (word_idx, mut mask) in masks.into_iter().enumerate() {
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            POLL_WAIT_QUEUES[word_idx * 64 + bit].wake_all();
+        }
     }
     true
 }
@@ -1247,12 +1264,12 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
         return false;
     }
 
-    if ACTIVE_EPOLL_SUBS.load(Ordering::Acquire) == 0 {
+    if ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) == 0 {
         return true;
     }
 
-    if NESTED_EPOLL_SUBS.load(Ordering::Acquire) == 0
-        && ACTIVE_POLL_WAITERS.load(Ordering::Acquire) == 0
+    if NESTED_EPOLL_SUBS.load(Ordering::SeqCst) == 0
+        && ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) == 0
     {
         const FAST_SUB_CAP: usize = 8;
         let mut fast_ids = [0u64; FAST_SUB_CAP];
@@ -1287,7 +1304,10 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
                 if exclusive && exclusive_woken {
                     continue;
                 }
-                let woke = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive);
+                let Some(woke) = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive)
+                else {
+                    return false;
+                };
                 if exclusive && woke {
                     exclusive_woken = true;
                 }
@@ -1314,6 +1334,8 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
         }
         let mut next_ids = [0u64; TRY_FRONTIER_CAP];
         let mut next_len = 0usize;
+        let track_nested =
+            depth < EPOLL_MAX_WAKE_DEPTH && NESTED_EPOLL_SUBS.load(Ordering::SeqCst) > 0;
 
         for idx in 0..count {
             let cur_key = if depth == 0 {
@@ -1326,6 +1348,7 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
             loop {
                 let mut sub_ids = [0u64; SUB_CHUNK];
                 let mut sub_excl = [false; SUB_CHUNK];
+                let mut sub_has_parent = [false; SUB_CHUNK];
                 let mut sub_len = 0usize;
                 let mut more = false;
 
@@ -1339,6 +1362,8 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
                                 if sub_len < SUB_CHUNK {
                                     sub_ids[sub_len] = s.epoll_id;
                                     sub_excl[sub_len] = s.exclusive;
+                                    sub_has_parent[sub_len] = track_nested
+                                        && table.get_slice(&WaitKey::Epoll(s.epoll_id)).is_some();
                                     sub_len += 1;
                                 } else {
                                     more = true;
@@ -1359,7 +1384,10 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
                     if exclusive && exclusive_woken {
                         continue;
                     }
-                    let woke = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive);
+                    let Some(woke) = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive)
+                    else {
+                        return false;
+                    };
                     if exclusive && woke {
                         exclusive_woken = true;
                     }
@@ -1368,10 +1396,10 @@ fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
                     if !try_wake_poll_slots_for(ep_key) {
                         return false;
                     }
-                    if !next_ids[..next_len].contains(&epoll_id) {
-                        if next_len >= TRY_FRONTIER_CAP {
-                            return false;
-                        }
+                    if sub_has_parent[i]
+                        && next_len < TRY_FRONTIER_CAP
+                        && !next_ids[..next_len].contains(&epoll_id)
+                    {
                         next_ids[next_len] = epoll_id;
                         next_len += 1;
                     }
@@ -1400,6 +1428,7 @@ mod tests {
 
     #[test]
     fn wait_key_epoch_and_poll_slot_wake_lifecycle() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let key = WaitKey::Pipe(0x4242_0001);
         let e0 = current_epoch(key);
@@ -1421,6 +1450,7 @@ mod tests {
 
     #[test]
     fn wait_key_epoll_subscribe_unsubscribe_refcount() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let key = WaitKey::UnixSocket(0x4242_0002);
         subscribe_epoll(key, 777, false).expect("sub 1");
@@ -1435,6 +1465,7 @@ mod tests {
 
     #[test]
     fn wait_key_epoll_subscribe_overflow_and_multi_subscriber_lifecycle() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         // Exceed the 32 inline fast slots to exercise Phase 2 pre-allocated
         // overflow path with IF=1, plus multi-subscriber promotion on key 0.
@@ -1458,6 +1489,73 @@ mod tests {
             let key = WaitKey::Pipe(base_id + i as u64);
             unsubscribe_epoll(key, 1000 + i as u64, false);
             assert!(!EPOLL_SUBSCRIBERS.read().contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn poll_wait_pool_scales_beyond_64_concurrent_slots_and_releases_cleanly() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        assert!(POLL_WAIT_POOL_SIZE >= 256);
+        let mut guards = alloc::vec::Vec::new();
+        for i in 0..128u64 {
+            let key = WaitKey::Pipe(0x8800_0000 + i);
+            let guard = PollWaitGuard::try_acquire(&[key])
+                .expect("acquire >64 concurrent event-driven poll slots");
+            guard.prepare_scan();
+            guards.push((key, guard));
+        }
+        // Verify the 128th slot receives immediate event-driven notification.
+        let (last_key, ref last_guard) = guards[127];
+        notify_wait_key(last_key);
+        assert_eq!(
+            last_guard.wait_with_timeout(Some(1_000_000)),
+            net::WaitOutcome::Woken
+        );
+        drop(guards);
+    }
+
+    #[test]
+    fn try_notify_wait_key_handles_more_than_32_flat_epoll_subscribers_without_livelock() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let key = WaitKey::Pipe(0x8810_0001);
+        let mut instances = alloc::vec::Vec::new();
+        for _ in 0..40 {
+            let ep = crate::epoll::create_epoll_instance().expect("create epoll");
+            subscribe_epoll(key, ep.id, false).expect("subscribe epoll");
+            let seq = ep.begin_scan();
+            instances.push((ep, seq));
+        }
+        // Nest subscriber #40 inside an outer epoll so `NESTED_EPOLL_SUBS > 0`:
+        // flat subscribers #1..#39 must NOT crowd subscriber #40 out of the
+        // nested wakeup frontier.
+        let outer_ep = crate::epoll::create_epoll_instance().expect("create outer epoll");
+        let last_inner_id = instances[39].0.id;
+        subscribe_epoll(WaitKey::Epoll(last_inner_id), outer_ep.id, false)
+            .expect("subscribe outer epoll");
+        let outer_seq = outer_ep.begin_scan();
+
+        // Must return `true` (never treat >32 flat subscribers as lock contention)
+        // and advance notify_seq on every subscriber including #33..#40 and `outer_ep`.
+        assert!(try_notify_wait_key(key));
+        for (ep, before_seq) in &instances {
+            assert!(
+                ep.begin_scan() > *before_seq,
+                "epoll {} missed try_notify_wait_key",
+                ep.id
+            );
+        }
+        assert!(
+            outer_ep.begin_scan() > outer_seq,
+            "outer nested epoll missed try_notify_wait_key after 39 flat subscribers"
+        );
+
+        unsubscribe_epoll(WaitKey::Epoll(last_inner_id), outer_ep.id, false);
+        crate::epoll::close_epoll_instance(outer_ep.id);
+        for (ep, _) in instances {
+            unsubscribe_epoll(key, ep.id, false);
+            crate::epoll::close_epoll_instance(ep.id);
         }
     }
 }

@@ -238,9 +238,37 @@ pub(super) fn stdin_finish_wait() -> bool {
         if STDIN_WAKE_PENDING.load(AtomicOrdering::Acquire) {
             continue;
         }
+        if crate::process::blocked_wait_work_pending() {
+            crate::process::run_blocked_wait_drains();
+            if cpu_local::current_cpu()
+                .need_resched
+                .load(AtomicOrdering::Acquire)
+                || crate::process::blocked_wait_work_pending()
+            {
+                crate::force_reschedule();
+            }
+            continue;
+        }
+        if cpu_local::current_cpu()
+            .need_resched
+            .load(AtomicOrdering::Acquire)
+        {
+            crate::force_reschedule();
+            continue;
+        }
 
         // Dekker-ordered halt with cross-CPU IPI wakeup and hardware IRQ exit.
         crate::wait_kick::halt_blocked_wait(snapshot);
+        if crate::process::blocked_wait_work_pending() {
+            crate::process::run_blocked_wait_drains();
+        }
+        if cpu_local::current_cpu()
+            .need_resched
+            .load(AtomicOrdering::Acquire)
+            || crate::process::blocked_wait_work_pending()
+        {
+            crate::force_reschedule();
+        }
     }
 
     if aborted_by_kill {

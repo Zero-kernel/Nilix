@@ -648,14 +648,17 @@ pub(super) fn poll_wait_loop(
     }
 
     let mut keys = [crate::wait_key::WaitKey::ConsoleOut; crate::wait_key::POLL_SLOT_MAX_KEYS + 1];
-    let key_len = collect_poll_wait_keys(entries, &mut keys);
-    let wait_guard = if key_len > 0 {
+    let mut key_len = collect_poll_wait_keys(entries, &mut keys);
+    let mut wait_guard = if key_len > 0 {
         crate::wait_key::PollWaitGuard::try_acquire(&keys[..key_len])
     } else {
         None
     };
 
     loop {
+        if wait_guard.is_none() && key_len > 0 {
+            wait_guard = crate::wait_key::PollWaitGuard::try_acquire(&keys[..key_len]);
+        }
         if let Some(ref guard) = wait_guard {
             // Drain stale wakeups BEFORE scanning so any event arriving during
             // or after poll_scan leaves a pending wake token for wait_with_timeout.
@@ -705,10 +708,27 @@ pub(super) fn poll_wait_loop(
         };
 
         // Keep watched keys fresh if a sibling thread replaced an FD in fd_table.
-        if let Some(ref guard) = wait_guard {
-            let updated_len = collect_poll_wait_keys(entries, &mut keys);
-            if updated_len > 0 {
-                guard.update_keys(&keys[..updated_len]);
+        // If the watched key set changed during `poll_scan`, update the guard
+        // and re-scan BEFORE blocking so a readiness event arriving on the new
+        // FD between `poll_scan` and `update_keys` cannot be lost.
+        let mut updated_keys =
+            [crate::wait_key::WaitKey::ConsoleOut; crate::wait_key::POLL_SLOT_MAX_KEYS + 1];
+        let updated_len = collect_poll_wait_keys(entries, &mut updated_keys);
+        if updated_len != key_len || updated_keys[..updated_len] != keys[..key_len] {
+            keys = updated_keys;
+            key_len = updated_len;
+            if key_len == 0 {
+                wait_guard = None;
+            } else if let Some(ref guard) = wait_guard {
+                guard.update_keys(&keys[..key_len]);
+                crate::cond_resched();
+                continue;
+            } else {
+                wait_guard = crate::wait_key::PollWaitGuard::try_acquire(&keys[..key_len]);
+                if wait_guard.is_some() {
+                    crate::cond_resched();
+                    continue;
+                }
             }
         }
 
@@ -772,41 +792,59 @@ pub(super) fn poll_wait_loop(
                 net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
             }
         } else {
-            // Empty fd set (sleep-via-poll/select) or all 64 `.bss` slots busy:
-            // honor exact `monotonic_ns()` deadline using hrtimer when active,
-            // otherwise halt until the next timer tick.
+            // Two distinct cases enter this fallback:
+            // 1. Empty fd set (`key_len == 0`, sleep-via-poll/select): sleep
+            //    accurately until `deadline_mono` (or bounded 10ms steps on
+            //    infinite pause-via-poll so the task parks cleanly in Blocked
+            //    state rather than spinning Running in bare `hlt`).
+            // 2. Pool-saturated live-fd wait (`key_len > 0`, all `.bss` slots
+            //    temporarily busy): cap each hrtimer sleep step to 1ms so fd
+            //    readiness is observed within <=1ms (never stalling for the full
+            //    multi-second timeout, fixing #395), and retry `PollWaitGuard`
+            //    acquisition on the next iteration.
             debug_assert!(
                 x86_64::instructions::interrupts::are_enabled(),
                 "poll wait loop must hlt with IRQs enabled"
             );
-            if let (Some(dl), Some(rem_ns)) = (deadline_mono, remaining_ns) {
-                if crate::hrtimer::is_highres_active() {
-                    let slack_ns = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
-                    let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(Some(pid));
-                    hr_guard.arm_before_yield(dl, slack_ns);
-                    crate::scheduler_hook::force_reschedule();
-                    if crate::time::monotonic_ns() < dl
-                        && !wait_should_abort(pid)
-                        && !crate::signal::has_deliverable_signal(pid)
-                    {
-                        x86_64::instructions::interrupts::disable();
-                        if crate::time::monotonic_ns() < dl {
-                            hr_guard.ensure_armed_on_current_cpu_irq_disabled(dl, slack_ns);
-                            unsafe {
-                                core::arch::asm!(
-                                    "sti",
-                                    "hlt",
-                                    options(nomem, nostack, preserves_flags)
-                                );
-                            }
-                        } else {
-                            x86_64::instructions::interrupts::enable();
+            const FALLBACK_POLL_STEP_NS: u64 = 1_000_000;
+            const EMPTY_INFINITE_STEP_NS: u64 = 10_000_000;
+            if crate::hrtimer::is_highres_active() {
+                let now = crate::time::monotonic_ns();
+                let (step_dl, slack_ns) = if key_len > 0 {
+                    let step = now.saturating_add(FALLBACK_POLL_STEP_NS);
+                    let dl = deadline_mono.map_or(step, |d| d.min(step));
+                    (dl, 0)
+                } else if let (Some(dl), Some(rem_ns)) = (deadline_mono, remaining_ns) {
+                    let slack = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
+                    (dl, slack)
+                } else {
+                    (now.saturating_add(EMPTY_INFINITE_STEP_NS), 0)
+                };
+                let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(Some(pid));
+                hr_guard.arm_before_yield(step_dl, slack_ns);
+                crate::scheduler_hook::force_reschedule();
+                if crate::time::monotonic_ns() < step_dl
+                    && !wait_should_abort(pid)
+                    && !crate::signal::has_deliverable_signal(pid)
+                {
+                    x86_64::instructions::interrupts::disable();
+                    if crate::time::monotonic_ns() < step_dl {
+                        hr_guard.ensure_armed_on_current_cpu_irq_disabled(step_dl, slack_ns);
+                        unsafe {
+                            core::arch::asm!(
+                                "sti",
+                                "hlt",
+                                options(nomem, nostack, preserves_flags)
+                            );
                         }
+                    } else {
+                        x86_64::instructions::interrupts::enable();
                     }
-                    drop(hr_guard);
-                    continue;
                 }
+                drop(hr_guard);
+                continue;
             }
+            crate::scheduler_hook::force_reschedule();
             unsafe {
                 core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
             }

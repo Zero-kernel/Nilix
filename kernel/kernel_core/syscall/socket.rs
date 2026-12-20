@@ -893,11 +893,22 @@ impl KernelSocketWaitHooks {
                 break;
             }
 
+            if crate::process::blocked_wait_work_pending() {
+                crate::process::run_blocked_wait_drains();
+                if reblocked
+                    || cpu_local::current_cpu()
+                        .need_resched
+                        .load(core::sync::atomic::Ordering::Acquire)
+                    || crate::process::blocked_wait_work_pending()
+                {
+                    crate::force_reschedule();
+                }
+                continue;
+            }
             if reblocked
                 || cpu_local::current_cpu()
                     .need_resched
                     .load(core::sync::atomic::Ordering::Acquire)
-                || crate::process::blocked_wait_work_pending()
             {
                 crate::force_reschedule();
                 continue;
@@ -906,10 +917,12 @@ impl KernelSocketWaitHooks {
             // Adaptive pre-halt poll + Dekker-ordered halt with cross-CPU IPI
             // wakeup (avoids 1 ms timer-tick stalls on cross-CPU socket wakes).
             crate::wait_kick::halt_blocked_wait(snapshot);
+            if crate::process::blocked_wait_work_pending() {
+                crate::process::run_blocked_wait_drains();
+            }
             if cpu_local::current_cpu()
                 .need_resched
                 .load(core::sync::atomic::Ordering::Acquire)
-                || crate::process::blocked_wait_work_pending()
             {
                 crate::force_reschedule();
             }
@@ -1268,7 +1281,7 @@ fn sleep_current_uninterruptible_step(
             return net::WaitOutcome::Woken;
         }
         guard.arm(wake_tick);
-        crate::force_reschedule();
+        crate::drain_and_force_reschedule();
         if queue.is_closed() {
             drop(guard);
             return net::WaitOutcome::Closed;
