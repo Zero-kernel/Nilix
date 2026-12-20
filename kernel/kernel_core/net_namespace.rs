@@ -911,6 +911,10 @@ impl NetNamespace {
         // `net_config` had an IP address.
         let _ = net::vlan::update_vlans_mac_for_parent(self.id.0, net::IFINDEX_ETH0, hw_eth);
         if self.is_root() {
+            // Keep root's active `network_config().our_mac` bound to the owned
+            // primary NIC (and clear stale gateway/ARP state when the primary
+            // identity switched) so TX/RX and `RTM_NEWADDR` stay coherent.
+            let _ = net::rebind_root_primary_mac(hw_eth);
             return;
         }
         let mut changed = false;
@@ -1992,7 +1996,8 @@ impl Drop for NetNamespace {
             // this dying child namespace back to the root namespace (ns 0)
             // before removing its registry row so no device is ever orphaned.
             // Uses only the leaf `DEVICE_OWNERSHIP_LOCK` -> `self.devices`
-            // locks (safe in arbitrary Drop context, no allocation).
+            // locks inside the ownership transition block (no allocation).
+            let mut rehomed_any = false;
             {
                 let _guard = DEVICE_OWNERSHIP_LOCK.lock();
                 let owned_mask = self.physical_devices.swap(0, Ordering::AcqRel);
@@ -2002,9 +2007,20 @@ impl Drop for NetNamespace {
                             == self.id.raw()
                     {
                         transition_device_owner_locked(idx, 0);
+                        rehomed_any = true;
                     }
                 }
                 self.devices.write().clear();
+            }
+            // After releasing the leaf `DEVICE_OWNERSHIP_LOCK`, refresh root's
+            // primary physical MAC (both `network_config().our_mac` and
+            // surviving root `IFINDEX_ETH0` VLAN sub-interfaces) so a re-homed
+            // lower-index NIC immediately restores root's active identity.
+            if rehomed_any {
+                let _cfg_guard = ROOT_NET_NAMESPACE.eth0_config_lock.lock();
+                if ROOT_NET_NAMESPACE.has_physical_eth0() {
+                    ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();
+                }
             }
             // Remove the id -> namespace row so the
             // registry tracks live namespaces only. A stale Weak would upgrade

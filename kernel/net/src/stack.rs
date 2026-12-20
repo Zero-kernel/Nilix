@@ -4893,6 +4893,48 @@ pub fn network_config() -> NetConfigSnapshot {
     }
 }
 
+/// Rebind root namespace's active `our_mac` to `hw_mac` when root's primary
+/// physical NIC changes (e.g. `eth0` moved out so a secondary NIC became
+/// primary, or a lower-index NIC moved/re-homed back to root).
+///
+/// Allocation-free and infallible: updates `our_mac`, clears stale gateway
+/// IP/MAC and any auto-installed default gateway route, republishes the RCU
+/// FIB, and flushes root's ARP cache whenever the active NIC identity changed.
+/// Returns `true` if `our_mac` changed.
+pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
+    if hw_mac == EthAddr::ZERO || (hw_mac.0[0] & 0x01) != 0 {
+        return false;
+    }
+    let eth0_mac = crate::device_mac("eth0");
+    let state = net_state();
+    let (changed, clear_neighbor_state) = {
+        let mut cfg = state.config.lock();
+        if cfg.our_mac == hw_mac {
+            (false, false)
+        } else {
+            let was_zero = cfg.our_mac == EthAddr::ZERO;
+            let moved_off_eth0 = was_zero && eth0_mac.is_some_and(|m| m != hw_mac.0);
+            cfg.our_mac = hw_mac;
+            let clear_neighbor = !was_zero || moved_off_eth0;
+            if clear_neighbor {
+                cfg.gateway_ip = Ipv4Addr::UNSPECIFIED;
+                cfg.gateway_mac = EthAddr::ZERO;
+            }
+            (true, clear_neighbor)
+        }
+    };
+    if clear_neighbor_state {
+        {
+            let mut rt = state.routes.lock();
+            rt.clear_auto_default_gateway_v4();
+            ROOT_FIB_RCU.publish(&rt);
+        }
+        let flushed = state.arp.lock().clear_all();
+        drop(flushed);
+    }
+    changed
+}
+
 /// D3 NETNS-CONFIG: Resolve the network configuration the TX path must use
 /// for namespace `net_ns_id` — the namespace's OWN addressing, never another
 /// namespace's (per-ns identity is the Phase 2 half of PO-NET-01 §4.3;
@@ -17525,5 +17567,46 @@ mod tests {
             Err(crate::bridge::BridgeError::TableFull)
         );
         let _ = crate::bridge::bridge_drain_ns(ns);
+
+        // Verify `rebind_root_primary_mac` rejects zero/multicast MACs, updates
+        // root `our_mac`, clears stale gateway state on switch, and restore the
+        // original root config so sibling tests see unchanged global state.
+        let orig_cfg = {
+            let cfg = net_state().config.lock();
+            NetConfigSnapshot {
+                our_ip: cfg.our_ip,
+                our_mac: cfg.our_mac,
+                gateway_ip: cfg.gateway_ip,
+                gateway_mac: cfg.gateway_mac,
+                subnet_prefix_len: cfg.subnet_prefix_len,
+            }
+        };
+        assert!(!rebind_root_primary_mac(EthAddr::ZERO));
+        assert!(!rebind_root_primary_mac(EthAddr([
+            0x01, 0x00, 0x5e, 0x00, 0x00, 0x01
+        ])));
+        let mac_a = EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]);
+        let mac_b = EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x02]);
+        assert!(rebind_root_primary_mac(mac_a));
+        assert_eq!(network_config().our_mac, mac_a);
+        assert!(!rebind_root_primary_mac(mac_a));
+        assert!(rebind_root_primary_mac(mac_b));
+        let rebound = network_config();
+        assert_eq!(rebound.our_mac, mac_b);
+        assert_eq!(rebound.gateway_ip, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(rebound.gateway_mac, EthAddr::ZERO);
+        {
+            let mut cfg = net_state().config.lock();
+            cfg.our_ip = orig_cfg.our_ip;
+            cfg.our_mac = orig_cfg.our_mac;
+            cfg.gateway_ip = orig_cfg.gateway_ip;
+            cfg.gateway_mac = orig_cfg.gateway_mac;
+            cfg.subnet_prefix_len = orig_cfg.subnet_prefix_len;
+        }
+        {
+            let mut rt = net_state().routes.lock();
+            let _ = rt.try_sync_connected_and_default(&orig_cfg);
+            ROOT_FIB_RCU.publish(&rt);
+        }
     }
 }

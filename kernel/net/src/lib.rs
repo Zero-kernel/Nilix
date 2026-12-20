@@ -244,7 +244,7 @@ pub use stack::{
     deliver_loopback_v6_chain_on_if_verbatim, drain_net_rx_softirq, drain_paced_tx_queue,
     drain_parked_ready, handle_timer_tick, has_local_net_rx_backlog_pending,
     mark_rx_napi_resched_pending, net_rx_softirq_stats, network_config, next_hop,
-    prepare_arp_probe, process_frame, quiesce_rx_ingress_background,
+    prepare_arp_probe, process_frame, quiesce_rx_ingress_background, rebind_root_primary_mac,
     register_net_rx_softirq_cpu_hook, register_net_rx_softirq_hook, resolve_dst_mac,
     resolve_ipv4_udp_egress_src, resolve_ipv6_link_local_for_if, root_add_v4_route,
     root_add_v6_route, root_del_v4_route, root_del_v4_route_scoped, root_del_v6_route,
