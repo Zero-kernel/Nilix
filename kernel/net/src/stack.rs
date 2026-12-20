@@ -4929,8 +4929,13 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
             rt.clear_auto_default_gateway_v4();
             ROOT_FIB_RCU.publish(&rt);
         }
-        let flushed = state.arp.lock().clear_all();
-        drop(flushed);
+        if let Some(cache) = crate::socket::netns_arp_cache(0) {
+            let flushed = cache.lock().clear_all();
+            drop(flushed);
+        } else if !crate::socket::netns_device_hooks_registered() {
+            let flushed = state.arp.lock().clear_all();
+            drop(flushed);
+        }
     }
     changed
 }
@@ -5213,6 +5218,8 @@ fn resolve_dst_mac_inner(
             // resolve through real ARP instead of a fabricated MAC.
             if has_static_gateway {
                 let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            } else {
+                cache.clear_static_gateways();
             }
 
             if needs_arp {
@@ -5238,6 +5245,8 @@ fn resolve_dst_mac_inner(
 
             if has_static_gateway {
                 let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            } else {
+                cache.clear_static_gateways();
             }
 
             if needs_arp {
@@ -17595,6 +17604,22 @@ mod tests {
         assert_eq!(rebound.our_mac, mac_b);
         assert_eq!(rebound.gateway_ip, Ipv4Addr::UNSPECIFIED);
         assert_eq!(rebound.gateway_mac, EthAddr::ZERO);
+        // Simulate an in-flight pre-move send re-seeding a stale static gateway
+        // after `clear_all()`; the next lookup under an unset gateway must purge
+        // the obsolete static seed instead of returning the stale MAC.
+        let stale_gw = Ipv4Addr([10, 0, 2, 2]);
+        let stale_gw_mac = EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+        {
+            let mut arp = net_state().arp.lock();
+            arp.seed_static_gateway(stale_gw, stale_gw_mac, 100)
+                .expect("seed stale static gateway");
+            assert!(arp.has_static_entry(stale_gw));
+        }
+        assert_eq!(
+            resolve_dst_mac(stale_gw, &rebound, 0),
+            Err(TxError::NeighborUnresolved)
+        );
+        assert!(!net_state().arp.lock().has_static_entry(stale_gw));
         {
             let mut cfg = net_state().config.lock();
             cfg.our_ip = orig_cfg.our_ip;

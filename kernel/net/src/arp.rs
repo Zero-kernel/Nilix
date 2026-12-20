@@ -1109,6 +1109,17 @@ impl ArpCache {
         self.insert(ip, mac, ArpEntryKind::Static, now_ms)
     }
 
+    /// Remove all static gateway seed entries from this cache.
+    ///
+    /// Called before lookup when the namespace's current configuration has no
+    /// static gateway (`gateway_ip == 0.0.0.0` or `gateway_mac == 00:..:00`),
+    /// so a bounded in-flight send from a previous configuration generation
+    /// that re-seeded the old static gateway after `clear_all()` cannot leave
+    /// a permanent stale mapping behind.
+    pub fn clear_static_gateways(&mut self) {
+        self.entries.retain(|e| e.kind != ArpEntryKind::Static);
+    }
+
     /// Check if a static entry exists for the given IP.
     ///
     /// Used by gratuitous ARP processing to protect static entries (e.g., gateway)
