@@ -1442,7 +1442,9 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
     /// as `ns_arp_cache` above.
     fn ns_net_config(&self, ns_id: u64) -> Option<net::NetConfigSnapshot> {
         if ns_id == 0 {
-            return Some(net::network_config());
+            return crate::net_namespace::ROOT_NET_NAMESPACE
+                .has_physical_eth0()
+                .then(net::network_config);
         }
         crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
     }
@@ -1454,6 +1456,9 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
         our_ip: Option<net::Ipv4Addr>,
     ) -> Option<net::RouteLookupV4> {
         if ns_id == 0 {
+            if !crate::net_namespace::ROOT_NET_NAMESPACE.has_physical_eth0() {
+                return Some(net::root_lookup_v4_route_excluding_eth0(dst));
+            }
             return net::root_lookup_v4_route(dst);
         }
         crate::net_namespace::lookup_net_ns(ns_id).map(|ns| ns.lookup_v4_route(dst, our_ip))

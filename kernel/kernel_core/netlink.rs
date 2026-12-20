@@ -186,6 +186,7 @@ pub const NLM_F_ACK: u16 = 0x0004;
 pub const NLM_F_ROOT: u16 = 0x0100;
 pub const NLM_F_MATCH: u16 = 0x0200;
 pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
+pub const NLM_F_REPLACE: u16 = 0x0100;
 pub const NLM_F_EXCL: u16 = 0x0200;
 pub const NLM_F_CREATE: u16 = 0x0400;
 
@@ -4912,13 +4913,39 @@ fn handle_rtm_newaddr(
         if !sock.net_ns.has_physical_eth0() {
             return Err(SyscallError::ENODEV);
         }
-        sock.net_ns
-            .configure_eth0_ipv4(ip, Some(prefix_len))
-            .map_err(|e| match e {
-                net::RouteError::NotFound => SyscallError::ENODEV,
-                other => map_route_err(other),
-            })?;
-        broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
+        let has_excl = (hdr.nlmsg_flags & NLM_F_EXCL) != 0;
+        let has_replace = (hdr.nlmsg_flags & NLM_F_REPLACE) != 0;
+        let mut should_configure = true;
+        if let Some(cur) = effective_net_config(&sock.net_ns) {
+            if cur.our_ip == ip && cur.subnet_prefix_len == prefix_len {
+                if has_excl {
+                    return Err(SyscallError::EEXIST);
+                }
+                if !has_replace {
+                    // Idempotent duplicate without `NLM_F_REPLACE`: do not
+                    // flush ARP cache or pending frames.
+                    should_configure = false;
+                }
+            } else if !has_replace {
+                // `eth0` holds a single primary IPv4 address; reject adding a
+                // second distinct address without `NLM_F_REPLACE` so the live
+                // address is never silently overwritten.
+                return Err(if has_excl {
+                    SyscallError::EEXIST
+                } else {
+                    SyscallError::EOPNOTSUPP
+                });
+            }
+        }
+        if should_configure {
+            sock.net_ns
+                .configure_eth0_ipv4(ip, Some(prefix_len))
+                .map_err(|e| match e {
+                    net::RouteError::NotFound => SyscallError::ENODEV,
+                    other => map_route_err(other),
+                })?;
+            broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
+        }
     } else {
         return Err(SyscallError::EOPNOTSUPP);
     }

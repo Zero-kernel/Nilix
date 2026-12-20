@@ -824,8 +824,52 @@ impl NetNamespace {
         }
         if let Some(idx) = quiesce_idx {
             net::quiesce_device_tx(idx);
+            if !self.is_root() && self.has_physical_eth0() {
+                self.rebind_primary_physical_mac_if_changed();
+            }
         }
         Ok(())
+    }
+
+    /// Rebind this child namespace's `net_config.our_mac` to the currently owned
+    /// primary physical NIC when its hardware MAC changed (e.g. a different NIC
+    /// became primary after moving devices in or out), clearing any stale static
+    /// gateway and flushing the ARP cache.
+    fn rebind_primary_physical_mac_if_changed(&self) {
+        if self.is_root() {
+            return;
+        }
+        if let (Some(prev), Some(primary_idx)) =
+            (self.net_config(), self.owned_physical_device_index())
+        {
+            if let Some(hw_mac) = net::device_mac_by_index(primary_idx as usize) {
+                let hw_eth = net::EthAddr(hw_mac);
+                if prev.our_mac != hw_eth && is_configurable_unicast_mac(hw_eth) {
+                    let rebound = net::NetConfigSnapshot {
+                        our_ip: prev.our_ip,
+                        our_mac: hw_eth,
+                        gateway_ip: net::Ipv4Addr::UNSPECIFIED,
+                        gateway_mac: net::EthAddr::ZERO,
+                        subnet_prefix_len: prev.subnet_prefix_len,
+                    };
+                    let _ = self.apply_validated_net_config(rebound, true);
+                }
+            }
+        }
+    }
+
+    /// Clear a child namespace's `eth0` configuration, routes, and ARP cache
+    /// when its last physical NIC is moved out via `move_device`.
+    fn clear_eth0_state_after_last_nic_moved(&self) {
+        if self.is_root() {
+            return;
+        }
+        {
+            *self.net_config.lock() = None;
+        }
+        self.remove_routes_for_ifindex(net::IFINDEX_ETH0);
+        let flushed = self.arp_cache.lock().clear_all();
+        drop(flushed);
     }
 
     /// Check if device is in this namespace.
@@ -1370,6 +1414,11 @@ impl NetNamespace {
     }
 
     /// Longest-prefix-match IPv4 route lookup in this namespace.
+    ///
+    /// When this namespace currently owns no physical NIC (`!has_physical_eth0()`),
+    /// excludes `IFINDEX_ETH0` routes and `eth0`'s IP from local matching so
+    /// virtual routes (e.g. `veth`) to the old IP resolve normally instead of
+    /// looping back locally.
     pub fn lookup_v4_route(
         &self,
         dst: net::Ipv4Addr,
@@ -1378,14 +1427,19 @@ impl NetNamespace {
         if net::stack::is_local_virtual_ip(self.id.0, dst) {
             return net::RouteLookupV4::Local;
         }
+        let has_eth0 = self.has_physical_eth0();
         if self.level == 0 {
+            if !has_eth0 {
+                return net::root_lookup_v4_route_excluding_eth0(dst);
+            }
             return net::root_lookup_v4_route(dst).unwrap_or(net::RouteLookupV4::Unreachable);
         }
         let rt = self.route_table.lock();
         match rt.as_ref() {
-            Some(table) => table.lookup_v4(dst, our_ip),
+            Some(table) if has_eth0 => table.lookup_v4(dst, our_ip),
+            Some(table) => table.lookup_v4_excluding_ifindex(dst, None, net::IFINDEX_ETH0),
             None => {
-                if dst.is_loopback() || our_ip == Some(dst) {
+                if dst.is_loopback() || (has_eth0 && our_ip == Some(dst)) {
                     net::RouteLookupV4::Local
                 } else {
                     net::RouteLookupV4::Unreachable
@@ -1395,13 +1449,22 @@ impl NetNamespace {
     }
 
     /// List all IPv4 routes in this namespace (fallible, heap-accounted).
+    ///
+    /// Excludes `IFINDEX_ETH0` routes while no physical NIC is owned by this
+    /// namespace so `RTM_GETROUTE` and `/proc/net/route` agree with `RTM_GETLINK`.
     pub fn list_v4_routes(&self) -> Result<mm::AdmittedVec<net::Ipv4RouteEntry>, net::RouteError> {
+        let has_eth0 = self.has_physical_eth0();
         if self.level == 0 {
-            return net::root_list_v4_routes();
+            return if has_eth0 {
+                net::root_list_v4_routes()
+            } else {
+                net::root_list_v4_routes_excluding_eth0()
+            };
         }
         let rt = self.route_table.lock();
         match rt.as_ref() {
-            Some(table) => table.try_list_v4(),
+            Some(table) if has_eth0 => table.try_list_v4(),
+            Some(table) => table.try_list_v4_excluding_ifindex(net::IFINDEX_ETH0),
             None => {
                 let mut out = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
                 out.try_push(net::Ipv4RouteEntry {
@@ -1646,27 +1709,23 @@ fn move_device_core(
     // token arriving afterwards fails closed with `TxError::FirewallDenied`.
     net::quiesce_device_tx(idx);
 
-    // If a child destination already carried an older `net_config` (e.g. from a
-    // previous NIC that was moved out), rebind `our_mac` to the currently owned
-    // primary physical NIC's hardware MAC and clear any stale static gateway
-    // mapping from the prior link.
-    if !to.is_root() {
-        if let (Some(prev), Some(primary_idx)) = (to.net_config(), to.owned_physical_device_index())
-        {
-            if let Some(hw_mac) = net::device_mac_by_index(primary_idx as usize) {
-                let hw_eth = net::EthAddr(hw_mac);
-                if prev.our_mac != hw_eth && is_configurable_unicast_mac(hw_eth) {
-                    let rebound = net::NetConfigSnapshot {
-                        our_ip: prev.our_ip,
-                        our_mac: hw_eth,
-                        gateway_ip: net::Ipv4Addr::UNSPECIFIED,
-                        gateway_mac: net::EthAddr::ZERO,
-                        subnet_prefix_len: prev.subnet_prefix_len,
-                    };
-                    let _ = to.apply_validated_net_config(rebound, true);
-                }
-            }
+    // Keep source and destination child namespaces' primary physical MAC and
+    // neighbor/config state coherent after ownership changes:
+    // - If `from` is a child that still owns another physical NIC whose MAC
+    //   differs from `from.net_config.our_mac`, rebind to the new primary NIC
+    //   and reset neighbor state; if `from` lost its last physical NIC, clear
+    //   its stale `eth0` config, routes, and ARP cache.
+    // - If `to` is a child that already carried an older `net_config`, rebind
+    //   to its current primary physical NIC's MAC and reset neighbor state.
+    if !from.is_root() {
+        if from.has_physical_eth0() {
+            from.rebind_primary_physical_mac_if_changed();
+        } else {
+            from.clear_eth0_state_after_last_nic_moved();
         }
+    }
+    if !to.is_root() {
+        to.rebind_primary_physical_mac_if_changed();
     }
     Ok(())
 }
@@ -2120,11 +2179,13 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
     )
     .map_err(|_| ())?;
     for r in routes.as_slice() {
-        let ifname = ifaces
+        let Some(ifname) = ifaces
             .iter()
             .find(|i| i.ifindex == r.ifindex)
             .map(|i| i.name.as_str())
-            .unwrap_or("lo");
+        else {
+            continue;
+        };
         let dst_le = u32::from_le_bytes(r.dst.0);
         let gw_le = r.gateway.map(|g| u32::from_le_bytes(g.0)).unwrap_or(0);
         let mask_host = if r.prefix_len == 0 {
@@ -2533,11 +2594,32 @@ mod tests {
             cfg_child.net_config().unwrap().our_ip,
             net::Ipv4Addr([10, 88, 0, 10])
         );
+        // Explicit user-added metric-0 route on IFINDEX_ETH0 is preserved when
+        // configuring or reconfiguring the eth0 IPv4 address.
+        let explicit_route = net::Ipv4RouteEntry {
+            dst: net::Ipv4Addr([192, 0, 2, 0]),
+            prefix_len: 24,
+            gateway: None,
+            ifindex: net::IFINDEX_ETH0,
+            metric: 0,
+            flags: net::RTF_UP,
+        };
+        assert_eq!(cfg_child.add_v4_route(explicit_route), Ok(()));
         // Moving to a different subnet leaves gateway unset (0.0.0.0 / 00:..:00)
         // rather than fabricating a gateway IP or copying root's gateway MAC.
         assert_eq!(
             cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 1, 25]), Some(24)),
             Ok(())
+        );
+        let child_routes = cfg_child.list_v4_routes().expect("list child routes");
+        assert!(
+            child_routes
+                .as_slice()
+                .iter()
+                .any(|r| r.dst == net::Ipv4Addr([192, 0, 2, 0])
+                    && r.prefix_len == 24
+                    && r.ifindex == net::IFINDEX_ETH0),
+            "explicit metric-0 eth0 route must be preserved across address updates"
         );
         let updated = cfg_child.net_config().unwrap();
         assert_eq!(updated.our_ip, net::Ipv4Addr([10, 88, 1, 25]));

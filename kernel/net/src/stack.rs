@@ -4758,13 +4758,41 @@ pub fn root_remove_routes_for_ifindex(ifindex: u32) {
 }
 
 /// Look up an IPv4 destination in the root namespace routing table (lockless RCU fast path).
+///
+/// When `netns_device_hooks` are registered and root no longer owns any physical
+/// NIC (`netns_net_config(0)` is `None`), excludes root's `eth0` IP and
+/// `IFINDEX_ETH0` routes so traffic to the moved IP can route over virtual links
+/// (such as `veth`) instead of looping back locally.
 pub fn root_lookup_v4_route(dst: Ipv4Addr) -> Option<RouteLookupV4> {
+    if crate::socket::netns_device_hooks_registered()
+        && crate::socket::netns_net_config(0).is_none()
+    {
+        return Some(root_lookup_v4_route_excluding_eth0(dst));
+    }
     let state = net_state();
     let our_ip = state.config.lock().our_ip;
     if let Some(hit) = ROOT_FIB_RCU.try_lookup_v4(dst, Some(our_ip)) {
         return Some(hit);
     }
     Some(state.routes.lock().lookup_v4(dst, Some(our_ip)))
+}
+
+/// Look up an IPv4 destination in the root namespace routing table while
+/// excluding `IFINDEX_ETH0` routes and root's `eth0` local IP.
+pub fn root_lookup_v4_route_excluding_eth0(dst: Ipv4Addr) -> RouteLookupV4 {
+    net_state()
+        .routes
+        .lock()
+        .lookup_v4_excluding_ifindex(dst, None, IFINDEX_ETH0)
+}
+
+/// Snapshot all IPv4 routes in the root namespace routing table excluding
+/// `IFINDEX_ETH0` (used when root currently owns no physical NIC).
+pub fn root_list_v4_routes_excluding_eth0() -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteError> {
+    net_state()
+        .routes
+        .lock()
+        .try_list_v4_excluding_ifindex(IFINDEX_ETH0)
 }
 
 /// Delete an IPv4 route from the root namespace routing table optionally scoped to `ifindex`.
@@ -14262,14 +14290,24 @@ mod rx_auth {
         pub(super) fn registry_index(&self) -> usize {
             self.registry_index
         }
-        /// Pop at most one received frame. Takes ONLY the per-device spin
-        /// Mutex, released before the caller touches the frame — never call
-        /// back into the stack (process_frame / transmit paths) while this
-        /// guard is live: root `network_config()` re-enters the device
-        /// registry (lazy MAC autodetect) and reply TX takes the egress
-        /// device's own mutex.
-        pub(super) fn receive_one(&self) -> Result<Option<NetBuf>, RxError> {
+        /// Pop at most one received frame IFF `self.registry_index` is still
+        /// stably owned by `(expected_ns_id, expected_gen)` under the per-device
+        /// mutex. Re-checking inside `self.dev.lock()` closes the race where a
+        /// paused pre-move poll resumes after `move_device` + drain complete and
+        /// pops/discards the new owner's first arriving packet.
+        pub(super) fn receive_one_if_owned(
+            &self,
+            expected_ns_id: u64,
+            expected_gen: u64,
+        ) -> Result<Option<NetBuf>, RxError> {
             let mut device = self.dev.lock();
+            let Ok(idx_u32) = u32::try_from(self.registry_index) else {
+                return Err(RxError::LinkDown);
+            };
+            if !crate::socket::netns_device_ownership_matches(idx_u32, expected_ns_id, expected_gen)
+            {
+                return Err(RxError::LinkDown);
+            }
             device.receive()
         }
 
@@ -14788,11 +14826,21 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     ownership_revoked = true;
                     break;
                 }
-                let buf = match dev.receive_one() {
+                let buf = match dev.receive_one_if_owned(owner_ns_id, owner_gen) {
                     Ok(Some(buf)) => buf,
                     // Err(NoPacket) is the "empty" convention for drivers that
                     // signal it as an error; neither is a device fault.
                     Ok(None) | Err(RxError::NoPacket) => break,
+                    Err(RxError::LinkDown)
+                        if !crate::socket::netns_device_ownership_matches(
+                            dev_idx_u32,
+                            owner_ns_id,
+                            owner_gen,
+                        ) =>
+                    {
+                        ownership_revoked = true;
+                        break;
+                    }
                     Err(_) => {
                         RX_INGRESS_STATS.rx_errors.fetch_add(1, Ordering::Relaxed);
                         break;
