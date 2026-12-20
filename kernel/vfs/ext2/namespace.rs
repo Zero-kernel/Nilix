@@ -3176,13 +3176,16 @@ impl Ext2Fs {
         if old_p.ino == new_p.ino || source_ino == dest_ino {
             return Err(FsError::Invalid);
         }
+        if dest_ino == old_p.ino {
+            return Err(FsError::NotEmpty);
+        }
+        if source_ino == old_p.ino || source_ino == new_p.ino {
+            return Err(FsError::Invalid);
+        }
         let sb_snap = *self.superblock.read();
         let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if source_ino < sb_snap.first_ino
             || dest_ino < sb_snap.first_ino
-            || source_ino == old_p.ino
-            || source_ino == new_p.ino
-            || dest_ino == old_p.ino
             || dest_ino == new_p.ino
             || source_ino == sb_snap.journal_inum
             || dest_ino == sb_snap.journal_inum

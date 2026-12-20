@@ -28253,6 +28253,21 @@ mod ext2_fastpath_tests {
                 ),
                 Err(FsError::NotEmpty)
             );
+            // Overwriting a directory with one of its own children (`rename("/a/b", "/a")`,
+            // where dest_ino == old_parent.ino) must return NotEmpty (not PermDenied).
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "moved_pkg_into_a",
+                    &root,
+                    "parent_a",
+                    false,
+                    pkg_ino,
+                    Some(parent_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotEmpty)
+            );
             assert_eq!(
                 fs.rename(
                     &parent_a,
