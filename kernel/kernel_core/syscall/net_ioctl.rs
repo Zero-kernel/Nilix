@@ -962,6 +962,9 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                             if !ns.has_physical_eth0() {
                                 return Err(SyscallError::ENODEV);
                             }
+                            if !ns.is_root() && ns.net_config().is_none() {
+                                return Err(SyscallError::ENETDOWN);
+                            }
                             net::vlan::create_vlan(
                                 ns_id,
                                 vlan_name,

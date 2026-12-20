@@ -9355,7 +9355,10 @@ pub(super) fn sys_setsockopt(
                 // so bogus ifindexes cannot exhaust the namespace multicast
                 // table and `ip_mreq`/`ip_mreqn` share one canonical refcount key.
                 let ifindex = if raw_ifindex > 0 {
-                    let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    let primary_ip = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    if raw_ifindex == net::IFINDEX_ETH0 && primary_ip.is_unspecified() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
                     raw_ifindex
                 } else {
                     resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
@@ -9525,7 +9528,10 @@ pub(super) fn sys_setsockopt(
             let ns_id = socket.net_ns_id.0;
             if optname == IPV6_ADD_MEMBERSHIP {
                 let ifindex = if raw_ifindex > 0 {
-                    let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    let primary_ip = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    if raw_ifindex == net::IFINDEX_ETH0 && primary_ip.is_unspecified() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
                     raw_ifindex
                 } else {
                     0

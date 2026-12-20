@@ -4157,6 +4157,9 @@ fn handle_rtm_newlink(
                     if !target_ns.has_physical_eth0() {
                         return Err(SyscallError::ENODEV);
                     }
+                    if !target_ns.is_root() && target_ns.net_config().is_none() {
+                        return Err(SyscallError::ENETDOWN);
+                    }
                     let parent_mac = net::EthAddr(target_ns.physical_eth0_mac());
                     let parent_mtu = target_ns.eth0_mtu();
                     net::vlan::create_vlan(tns_id, vname, parent_idx, vid, parent_mac, parent_mtu)

@@ -1305,11 +1305,13 @@ impl NetNamespace {
         }
     }
 
-    /// Check whether `eth0` is physically present and administratively UP in
-    /// this namespace.
+    /// Check whether `eth0` is physically present, configured (for children),
+    /// and administratively UP in this namespace.
     #[inline]
     pub fn eth0_is_up(&self) -> bool {
-        self.has_physical_eth0() && (self.eth0_flags() & net::IFF_UP) != 0
+        self.has_physical_eth0()
+            && (self.is_root() || self.net_config().is_some())
+            && (self.eth0_flags() & net::IFF_UP) != 0
     }
 
     /// Get `eth0` MTU for this namespace.
