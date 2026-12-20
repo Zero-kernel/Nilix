@@ -933,7 +933,10 @@ impl NetNamespace {
             if let Some(table) = self.route_table.lock().as_mut() {
                 table.clear_auto_default_gateway_v4();
             }
-            let flushed = self.arp_cache.lock().clear_all_for_gateway(None);
+            let flushed = self
+                .arp_cache
+                .lock()
+                .clear_all_for_identity(Some(Some(hw_eth)), None);
             drop(flushed);
         }
     }
@@ -949,7 +952,10 @@ impl NetNamespace {
             *self.net_config.lock() = None;
         }
         self.remove_routes_for_ifindex(net::IFINDEX_ETH0);
-        let flushed = self.arp_cache.lock().clear_all_for_gateway(None);
+        let flushed = self
+            .arp_cache
+            .lock()
+            .clear_all_for_identity(Some(None), None);
         drop(flushed);
     }
 
@@ -1258,10 +1264,12 @@ impl NetNamespace {
         }
         // Reconfiguration flush (config mutex already released; see the
         // lock-context doc). Capacity and its budget charge are retained, and
-        // the cache records the authorized static gateway pair atomically.
+        // the cache records the authorized active source MAC and static gateway
+        // pair atomically.
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != net::EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
-        let flushed = self.arp_cache.lock().clear_all_for_gateway(gw);
+        let active_mac = (cfg.our_mac != net::EthAddr::ZERO).then_some(Some(cfg.our_mac));
+        let flushed = self.arp_cache.lock().clear_all_for_identity(active_mac, gw);
         drop(flushed);
         Ok(())
     }

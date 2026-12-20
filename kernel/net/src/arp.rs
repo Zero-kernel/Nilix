@@ -435,6 +435,18 @@ pub(crate) struct PendingDrain {
     pub(crate) probes: PendingProbeBatch,
 }
 
+/// Authorized active source MAC policy enforced under `ArpCache`'s mutex.
+///
+/// Updated atomically alongside `StaticGatewayPolicy` on reconfiguration and
+/// primary-NIC rebinds (`clear_all_for_identity`) so a paused pre-rebind send
+/// whose original secondary NIC stayed owned by the namespace cannot park or
+/// deliver a frame stamped with the previous primary NIC's MAC after the flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMacPolicy {
+    Unset,
+    Explicit(Option<EthAddr>),
+}
+
 /// Authorized static gateway seed policy enforced under `ArpCache`'s mutex.
 ///
 /// Before any reconfiguration flush (`Unset`), `seed_static_gateway` accepts
@@ -490,6 +502,9 @@ pub struct ArpCache {
     /// global [`ARP_PROBE_RATE_LIMITER`] backstops the AGGREGATE behind it,
     /// mirroring the established RX/TX dual-limiter pattern.
     probe_rate_limiter: TokenBucket,
+    /// Authorized source MAC policy updated atomically on reconfiguration and
+    /// primary-NIC rebinds (`clear_all_for_identity`).
+    active_mac_policy: ActiveMacPolicy,
     /// Authorized static gateway policy updated atomically on reconfiguration
     /// flushes (`clear_all_for_gateway`) so stale pre-rebind sends cannot
     /// re-seed an obsolete gateway mapping into the live cache.
@@ -529,6 +544,7 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
+            active_mac_policy: ActiveMacPolicy::Unset,
             gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
@@ -567,6 +583,7 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
+            active_mac_policy: ActiveMacPolicy::Unset,
             gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
@@ -1101,6 +1118,36 @@ impl ArpCache {
     pub fn clear_all_for_gateway(&mut self, gw: Option<(Ipv4Addr, EthAddr)>) -> PendingFrameBatch {
         self.gw_policy = StaticGatewayPolicy::Explicit(gw);
         self.clear_all()
+    }
+
+    /// Reconfiguration / primary-NIC rebind flush that publishes BOTH the
+    /// authorized active source MAC (`Some(Some(mac))` to pin a concrete MAC,
+    /// `Some(None)` to reject all pending frames after the last NIC left, or
+    /// `None` to leave the source-MAC policy unset when no NIC is registered)
+    /// and the authorized static gateway pair atomically under this cache lock.
+    pub fn clear_all_for_identity(
+        &mut self,
+        active_mac: Option<Option<EthAddr>>,
+        gw: Option<(Ipv4Addr, EthAddr)>,
+    ) -> PendingFrameBatch {
+        self.active_mac_policy = match active_mac {
+            Some(mac_opt) => ActiveMacPolicy::Explicit(mac_opt),
+            None => ActiveMacPolicy::Unset,
+        };
+        self.gw_policy = StaticGatewayPolicy::Explicit(gw);
+        self.clear_all()
+    }
+
+    /// Check whether `our_mac` still matches this cache's published active
+    /// source MAC policy (call while holding this cache's mutex before parking
+    /// or delivering a late-hit frame).
+    #[inline]
+    pub fn allows_source_mac(&self, our_mac: EthAddr) -> bool {
+        match self.active_mac_policy {
+            ActiveMacPolicy::Unset => true,
+            ActiveMacPolicy::Explicit(Some(expected)) => expected == our_mac,
+            ActiveMacPolicy::Explicit(None) => false,
+        }
     }
 
     /// D3 NETNS-CONFIG: authoritatively (re)seed the static gateway mapping

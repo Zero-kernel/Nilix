@@ -4702,7 +4702,7 @@ pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rout
         rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
     }
-    let (changed, gw) = {
+    let (changed, our_mac, gw) = {
         let mut cfg = state.config.lock();
         let changed = cfg.our_ip != ip
             || cfg.subnet_prefix_len != prefix_len
@@ -4714,10 +4714,11 @@ pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rout
         cfg.gateway_mac = snap.gateway_mac;
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
-        (changed, gw)
+        (changed, cfg.our_mac, gw)
     };
     if changed {
-        flush_root_arp_cache_for_gateway(gw);
+        let active_mac = (our_mac != EthAddr::ZERO).then_some(Some(our_mac));
+        flush_root_arp_cache_for_identity(active_mac, gw);
     }
     Ok(())
 }
@@ -4743,7 +4744,7 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
         rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
     }
-    let (changed, gw) = {
+    let (changed, our_mac, gw) = {
         let mut cfg = state.config.lock();
         let changed = cfg.our_ip != ip
             || cfg.gateway_ip != snap.gateway_ip
@@ -4753,10 +4754,11 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
         cfg.gateway_mac = snap.gateway_mac;
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
-        (changed, gw)
+        (changed, cfg.our_mac, gw)
     };
     if changed {
-        flush_root_arp_cache_for_gateway(gw);
+        let active_mac = (our_mac != EthAddr::ZERO).then_some(Some(our_mac));
+        flush_root_arp_cache_for_identity(active_mac, gw);
     }
     Ok(())
 }
@@ -4785,7 +4787,7 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
         rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
     }
-    let (changed, gw) = {
+    let (changed, our_mac, gw) = {
         let mut cfg = state.config.lock();
         let changed = cfg.subnet_prefix_len != prefix_len
             || cfg.gateway_ip != snap.gateway_ip
@@ -4795,10 +4797,11 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
         cfg.gateway_mac = snap.gateway_mac;
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
-        (changed, gw)
+        (changed, cfg.our_mac, gw)
     };
     if changed {
-        flush_root_arp_cache_for_gateway(gw);
+        let active_mac = (our_mac != EthAddr::ZERO).then_some(Some(our_mac));
+        flush_root_arp_cache_for_identity(active_mac, gw);
     }
     Ok(())
 }
@@ -4965,13 +4968,19 @@ pub fn network_config() -> NetConfigSnapshot {
 
 /// Flush root namespace's live ARP cache (discarding stale neighbor entries
 /// and parked frames carrying a withdrawn IP/MAC) and publish the authorized
-/// static gateway policy atomically under the cache lock.
-fn flush_root_arp_cache_for_gateway(gw: Option<(Ipv4Addr, EthAddr)>) {
+/// active source MAC and static gateway policy atomically under the cache lock.
+fn flush_root_arp_cache_for_identity(
+    active_mac: Option<Option<EthAddr>>,
+    gw: Option<(Ipv4Addr, EthAddr)>,
+) {
     if let Some(cache) = crate::socket::netns_arp_cache(0) {
-        let flushed = cache.lock().clear_all_for_gateway(gw);
+        let flushed = cache.lock().clear_all_for_identity(active_mac, gw);
         drop(flushed);
     } else if !crate::socket::netns_device_hooks_registered() {
-        let flushed = net_state().arp.lock().clear_all_for_gateway(gw);
+        let flushed = net_state()
+            .arp
+            .lock()
+            .clear_all_for_identity(active_mac, gw);
         drop(flushed);
     }
 }
@@ -5012,7 +5021,7 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
             rt.clear_auto_default_gateway_v4();
             ROOT_FIB_RCU.publish(&rt);
         }
-        flush_root_arp_cache_for_gateway(None);
+        flush_root_arp_cache_for_identity(Some(Some(hw_mac)), None);
     }
     changed
 }
@@ -10108,6 +10117,9 @@ pub fn transmit_prepared_reply(
             return Err(PreparedReplyTxError::Retryable(error, reply));
         }
     };
+    if !crate::socket::netns_eth0_is_up(net_ns_id) {
+        return Err(PreparedReplyTxError::Retryable(TxError::LinkDown, reply));
+    }
     transmit_prepared_reply_with_queue(reply, now_ms, net_ns_id, stats, move |buf| {
         dev.transmit(buf)
     })
@@ -10278,7 +10290,7 @@ fn park_on_link_miss(
         }
         {
             let guard = cache.lock();
-            if !dev_auth.ownership_still_valid() {
+            if !dev_auth.ownership_still_valid() || !guard.allows_source_mac(cfg.our_mac) {
                 drop(guard);
                 return Err(TxError::FirewallDenied);
             }
@@ -10339,7 +10351,7 @@ fn park_or_resolve_late(
 ) -> Result<(), TxError> {
     let stats = &RX_INGRESS_NET_STATS;
     let mut guard = cache.lock();
-    if !dev_auth.ownership_still_valid() {
+    if !dev_auth.ownership_still_valid() || !guard.allows_source_mac(cfg.our_mac) {
         drop(guard);
         return Err(TxError::FirewallDenied);
     }
@@ -15048,7 +15060,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     ownership_revoked = true;
                     break;
                 }
-                if is_secondary_child_nic() {
+                if is_secondary_child_nic() || !crate::socket::netns_eth0_is_up(owner_ns_id) {
                     match pool {
                         Some(pool) => {
                             if let Err(foreign) = pool.try_free(buf) {
@@ -15060,37 +15072,38 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     dev_done += 1;
                     continue;
                 }
-                // For child namespaces (`owner_ns_id != 0`), re-capture
-                // addressing per frame (since `set_net_config` can mutate
-                // child configs concurrently) and bypass GRO so every frame
-                // carries coherent config+cache attribution.
-                let frame_cfg = if owner_ns_id == 0 {
-                    cfg
-                } else {
-                    match tx_net_config(owner_ns_id) {
-                        Ok(c) if c.our_mac.0 != [0u8; 6] => c,
-                        _ => {
-                            match pool {
-                                Some(pool) => {
-                                    if let Err(foreign) = pool.try_free(buf) {
-                                        drop(foreign);
-                                    }
+                // Re-capture addressing per frame for BOTH root and child
+                // namespaces so a mid-poll primary-NIC rebind or address update
+                // immediately applies to arriving frames rather than filtering
+                // them against a stale cached MAC.
+                let frame_cfg = match tx_net_config(owner_ns_id) {
+                    Ok(c) if c.our_mac.0 != [0u8; 6] => c,
+                    _ => {
+                        match pool {
+                            Some(pool) => {
+                                if let Err(foreign) = pool.try_free(buf) {
+                                    drop(foreign);
                                 }
-                                None => drop(buf),
                             }
-                            RX_INGRESS_STATS
-                                .owner_unavailable_skips
-                                .fetch_add(1, Ordering::Relaxed);
-                            break;
+                            None => drop(buf),
                         }
+                        RX_INGRESS_STATS
+                            .owner_unavailable_skips
+                            .fetch_add(1, Ordering::Relaxed);
+                        break;
                     }
                 };
                 dev_done += 1;
                 // Re-check XDP, capture sockets, netfilter, BPF, and NAT state on
                 // every frame so a mid-poll attach/enable immediately flushes any
                 // held GRO flows and switches to exact per-wire-frame delivery.
+                // Also bypass GRO whenever `frame_cfg` diverged from the `(our_mac,
+                // our_ip)` captured by the GRO closure so promoted-NIC frames are
+                // delivered with the refreshed identity.
                 let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
                 let gro_allowed = owner_ns_id == 0
+                    && frame_cfg.our_mac == cfg.our_mac
+                    && frame_cfg.our_ip == cfg.our_ip
                     && !xdp_active
                     && !crate::packet_sock::has_active_capture_sockets()
                     && !nft_has_active_hooks()
@@ -17798,6 +17811,8 @@ mod tests {
             let mut arp = net_state().arp.lock();
             let _ = arp.seed_static_gateway(stale_gw, stale_gw_mac, 200);
             assert!(!arp.has_static_entry(stale_gw));
+            assert!(arp.allows_source_mac(mac_b));
+            assert!(!arp.allows_source_mac(mac_a));
         }
         {
             let mut cfg = net_state().config.lock();
@@ -17810,7 +17825,8 @@ mod tests {
         let orig_gw = (!orig_cfg.gateway_ip.is_unspecified()
             && orig_cfg.gateway_mac != EthAddr::ZERO)
             .then_some((orig_cfg.gateway_ip, orig_cfg.gateway_mac));
-        flush_root_arp_cache_for_gateway(orig_gw);
+        let orig_mac_policy = (orig_cfg.our_mac != EthAddr::ZERO).then_some(Some(orig_cfg.our_mac));
+        flush_root_arp_cache_for_identity(orig_mac_policy, orig_gw);
         {
             let mut rt = net_state().routes.lock();
             let _ = rt.try_sync_connected_and_default(&orig_cfg);
