@@ -7235,6 +7235,9 @@ fn sys_munmap_impl(
             reclaim.drained = true;
 
             drop(shared_region_to_drop);
+            if let Some(ref fr) = file_region_to_drop {
+                fr.stage_dirty_shared_pages();
+            }
             drop(file_region_to_drop);
 
             #[cfg(debug_assertions)]
@@ -7710,8 +7713,13 @@ fn sys_munmap_impl(
 
     // Drop the region outside Process/MmState locks and only after the PT
     // transaction has removed every present leaf. Its Drop releases the region
-    // pin and first-toucher cgroup charges.
+    // pin and first-toucher cgroup charges. Stage harvested dirty shared-file
+    // pages while `file_region_to_drop` still holds its strong `Arc` so a
+    // concurrent peer `msync(MS_SYNC)` cannot miss pages while `Drop` yields.
     drop(shared_region_to_drop);
+    if let Some(ref fr) = file_region_to_drop {
+        fr.stage_dirty_shared_pages();
+    }
     drop(file_region_to_drop);
 
     // Gate address-revealing log behind debug_assertions.
@@ -10805,7 +10813,7 @@ fn sys_mremap_shared_file(
     let new_fp_end = new_fp_start.saturating_add((new_len / 0x1000) as u64);
     let register_mremap_lease =
         |sfp: &Arc<crate::process::SharedFilePages>| -> Result<Option<Arc<()>>, SyscallError> {
-            if sfp.is_writable() {
+            if page_flags.contains(PageTableFlags::WRITABLE) && sfp.is_writable() {
                 if let Some(ref peer) = old_peer_state {
                     return peer
                         .register_writable(mm_peer_id, sfp, new_fp_start, new_fp_end)
@@ -11030,6 +11038,9 @@ fn sys_mremap_shared_file(
         for f in old_pt_frames.drain(..) {
             fa.deallocate_frame(f);
         }
+    }
+    if let Some(ref fr) = old_fr {
+        fr.stage_dirty_shared_pages();
     }
     drop(old_fr);
 
@@ -12322,7 +12333,7 @@ fn split_mmap_boundaries(
     let mm_peer_id = mm.peer_mm_id();
     let mut prev_file_leases: Option<(Arc<()>, Arc<()>, Option<Arc<()>>)> = None;
     if let Some((prev_base, prev_lf)) = preceding {
-        if prev_needs_split && prev_lf.is_file() {
+        if prev_needs_split && prev_lf.is_file() && prev_lf.prot_write() {
             if let Some(orig) = mm.file_regions.get(&prev_base) {
                 if orig.has_writable_peer_lease() {
                     if let (Some(ref sfp), Some(ref peer)) =
@@ -12361,7 +12372,7 @@ fn split_mmap_boundaries(
     }
     let mut tail_file_leases: Option<(Arc<()>, Arc<()>)> = None;
     if let Some((last_base, last_lf)) = trailing {
-        if tail_needs_split && last_lf.is_file() {
+        if tail_needs_split && last_lf.is_file() && last_lf.prot_write() {
             if let Some(orig) = mm.file_regions.get(&last_base) {
                 if orig.has_writable_peer_lease() {
                     if let (Some(ref sfp), Some(ref peer)) =
@@ -13534,6 +13545,9 @@ fn evict_map_fixed_overlaps(
             fast_uffd_removed,
         )
     };
+    for fr in &fast_removed_files {
+        fr.stage_dirty_shared_pages();
+    }
     drop(fast_removed_files);
     drop(fast_removed_shared);
     for (uffd, ustart, uend) in fast_uffd_removed.as_slice() {
@@ -13644,6 +13658,9 @@ fn evict_map_fixed_overlaps(
             }
         }
         drop(shared_region);
+        if let Some(ref fr) = file_region {
+            fr.stage_dirty_shared_pages();
+        }
         drop(file_region);
         for (uffd, ustart, uend) in uffd_removed.as_slice() {
             uffd.wake_range(*ustart, uend.saturating_sub(*ustart));

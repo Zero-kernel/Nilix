@@ -2067,38 +2067,41 @@ impl SharedFilePeerState {
             if clipped_start >= clipped_end {
                 continue;
             }
-            if forced_out.iter().any(|(existing, es, ee)| {
-                Arc::ptr_eq(existing, &sfp) && *es == clipped_start && *ee == clipped_end
-            }) {
-                continue;
-            }
             forced_out.push((sfp, clipped_start, clipped_end));
         }
-
-        let mut dirty_out: Vec<Arc<SharedFilePages>> = Vec::new();
-        if dirty_out.try_reserve(dirty_candidates.len()).is_err() {
-            drop(dirty_candidates);
-            drop(forced_out);
-            return Err(SyscallError::ENOMEM);
+        // Sort by (Arc ptr, start, end) and coalesce identical/overlapping/adjacent
+        // intervals on the same `SharedFilePages` in O(N log N), avoiding O(N^2)
+        // dedup across thousands of split peer VMAs.
+        forced_out.sort_unstable_by_key(|(sfp, s, e)| (Arc::as_ptr(sfp) as usize, *s, *e));
+        let mut write_idx = 0usize;
+        for read_idx in 0..forced_out.len() {
+            if write_idx > 0
+                && Arc::ptr_eq(&forced_out[write_idx - 1].0, &forced_out[read_idx].0)
+                && forced_out[read_idx].1 <= forced_out[write_idx - 1].2
+            {
+                if forced_out[read_idx].2 > forced_out[write_idx - 1].2 {
+                    forced_out[write_idx - 1].2 = forced_out[read_idx].2;
+                }
+            } else {
+                if write_idx != read_idx {
+                    forced_out.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
         }
-        for sfp in dirty_candidates {
+        forced_out.truncate(write_idx);
+
+        // `known_sfps` is already strictly deduplicated by `Weak` pointer identity,
+        // so filter `dirty_candidates` directly in place in O(K).
+        dirty_candidates.retain(|sfp| {
             if !sfp.is_writable() {
-                continue;
+                return false;
             }
             let sfp_start = sfp.base_file_page;
             let sfp_end = sfp_start.saturating_add(sfp.pages.len() as u64);
-            if sfp_start >= fp_end || sfp_end <= fp_start {
-                continue;
-            }
-            if dirty_out
-                .iter()
-                .any(|existing: &Arc<SharedFilePages>| Arc::ptr_eq(existing, &sfp))
-            {
-                continue;
-            }
-            dirty_out.push(sfp);
-        }
-        Ok((forced_out, dirty_out))
+            sfp_start < fp_end && sfp_end > fp_start
+        });
+        Ok((forced_out, dirty_candidates))
     }
 }
 
@@ -2213,6 +2216,21 @@ impl FileMmapRegion {
     #[inline]
     pub fn has_writable_peer_lease(&self) -> bool {
         self.peer_writable_lease.is_some()
+    }
+
+    /// Stage any harvested dirty pages while this `FileMmapRegion` still holds
+    /// its strong `Arc<SharedFilePages>` and peer lease. Calling this outside
+    /// locks immediately before dropping a torn-down `FileMmapRegion` ensures
+    /// a concurrent peer `msync(MS_SYNC)` never observes `strong_count == 0`
+    /// while final writeback in `SharedFilePages::Drop` is still yielding
+    /// mid-range. Clean pages are skipped (`force_all = false`).
+    pub fn stage_dirty_shared_pages(&self) {
+        if self.shared {
+            if let Some(ref sfp) = self.shared_pages {
+                let (fp_start, fp_end) = self.file_page_range();
+                let _ = sfp.sync_range(fp_start, fp_end, false, false);
+            }
+        }
     }
 
     /// Return whether unfaulted pages in this file VMA are demand-paged.
@@ -30035,8 +30053,15 @@ impl DeferredProcessTeardown {
             }
         }
         // Drop shared/file regions only after all address-space leaves have been
-        // detached so each region pin outlives every PTE release.
+        // detached so each region pin outlives every PTE release. Stage harvested
+        // dirty shared-file pages while strong references remain so concurrent
+        // peer `msync(MS_SYNC)` cannot flush an empty inode mid-drop.
         drop(self.shared_regions);
+        if let Some(ref file_regions) = self.file_regions {
+            for fr in file_regions.values() {
+                fr.stage_dirty_shared_pages();
+            }
+        }
         drop(self.file_regions);
         drop(self.exe_path);
         // Detach any epoll watches owned by this exiting thread group
