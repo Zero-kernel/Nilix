@@ -4055,6 +4055,11 @@ impl FileOps for FileHandle {
         }
     }
 
+    #[inline]
+    fn supports_write_file(&self) -> bool {
+        true
+    }
+
     fn write_file(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
         match self.write(data) {
             Ok(count) if count > data.len() => Some(Err(SyscallError::EIO)),

@@ -2597,7 +2597,9 @@ fn sys_writev_with_flags(
     const FALLBACK_WRITEV_CHUNK: usize = 32 * 1024;
     let fallback_buf_cap = total_req.min(FALLBACK_WRITEV_CHUNK);
     let mut chunk_buf = None;
-    let mut use_pinned_write = pinned_fallback_fd.is_some();
+    let mut use_pinned_write = pinned_fallback_fd
+        .as_ref()
+        .is_some_and(|f| f.supports_write_file());
     let mut total_written: usize = 0;
     'iovs: for entry in iov_array.iter() {
         if entry.iov_len == 0 {

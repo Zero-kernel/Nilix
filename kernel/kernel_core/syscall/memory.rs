@@ -16524,6 +16524,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
     }
     peer_reqs.sort_unstable_by_key(|&(ptr, _, s, e)| (ptr, s, e));
 
+    let mut latched_wb_err: Option<SyscallError> = None;
     let mut req_intervals: vec::Vec<(u64, u64)> = vec::Vec::new();
     let mut group_idx = 0usize;
     while group_idx < peer_reqs.len() {
@@ -16581,6 +16582,13 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
             drop(forced_peers);
             drop(dirty_only);
         }
+        if sync_to_disk {
+            if let Some(err) = peer_reqs[group_idx].1.take_writeback_error() {
+                if latched_wb_err.is_none() {
+                    latched_wb_err = Some(err);
+                }
+            }
+        }
         group_idx = group_end;
     }
     drop(peer_reqs);
@@ -16606,6 +16614,11 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
             if synced_backings.try_reserve(1).is_ok() {
                 synced_backings.insert(pos, ptr);
             }
+        }
+        if let Some(err) = latched_wb_err {
+            drop(sync_only_backings);
+            drop(slices);
+            return Err(err);
         }
     }
     drop(sync_only_backings);

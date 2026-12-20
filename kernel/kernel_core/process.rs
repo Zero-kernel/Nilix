@@ -1234,6 +1234,15 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Return `true` when this descriptor implements [`Self::write_file`].
+    /// Callers skip allocating/copying a staging buffer when `false` (routing
+    /// descriptors such as `eventfd` directly to `sys_write` without touching
+    /// unused iovec tail bytes).
+    #[inline]
+    fn supports_write_file(&self) -> bool {
+        false
+    }
+
     /// Current-offset write on this pinned open file description outside `Process`
     /// lock. Returns `Some(res)` when handled directly by this descriptor (e.g.
     /// VFS/FUSE `FileHandle`), or `None` for non-VFS descriptors.
@@ -1883,6 +1892,10 @@ struct SharedFilePeerInner {
     /// kept alive by another VMA remain reachable after a writer unmaps or
     /// demotes, without rewriting clean pages.
     known_sfps: Vec<alloc::sync::Weak<SharedFilePages>>,
+    /// First unconsumed teardown writeback failure (e.g. ENOMEM/ENOSPC/EIO
+    /// during `munmap`/`exit`/`exec` staging) surfaced to the next `msync(MS_SYNC)`
+    /// even if the last strong `SharedFilePages` reference has already dropped.
+    pending_writeback_err: Option<SyscallError>,
 }
 
 /// Cross-`fork()` live writable-peer tracker shared by `MAP_SHARED`
@@ -1906,6 +1919,7 @@ impl SharedFilePeerState {
             inner: spin::Mutex::new(SharedFilePeerInner {
                 live_writable: Vec::new(),
                 known_sfps: Vec::new(),
+                pending_writeback_err: None,
             }),
         })
         .map_err(|_| SyscallError::ENOMEM)
@@ -1978,6 +1992,21 @@ impl SharedFilePeerState {
         }
         inner.live_writable.push(entry);
         Ok(lease)
+    }
+
+    /// Latch a teardown writeback failure without allocating so a subsequent
+    /// `msync(MS_SYNC)` surfaces the error instead of succeeding after the
+    /// last strong `SharedFilePages` reference drops under memory pressure.
+    pub fn record_writeback_error(&self, err: SyscallError) {
+        let mut inner = self.inner.lock();
+        if inner.pending_writeback_err.is_none() {
+            inner.pending_writeback_err = Some(err);
+        }
+    }
+
+    /// Consume and return any latched teardown writeback error for `MS_SYNC`.
+    pub fn take_writeback_error(&self) -> Option<SyscallError> {
+        self.inner.lock().pending_writeback_err.take()
     }
 
     /// Collect `msync` writeback targets overlapping `[fp_start, fp_end)`:
@@ -2228,7 +2257,11 @@ impl FileMmapRegion {
         if self.shared {
             if let Some(ref sfp) = self.shared_pages {
                 let (fp_start, fp_end) = self.file_page_range();
-                let _ = sfp.sync_range(fp_start, fp_end, false, false);
+                if let Err(err) = sfp.sync_range(fp_start, fp_end, false, false) {
+                    if let Some(ref peer) = self.peer_state {
+                        peer.record_writeback_error(err);
+                    }
+                }
             }
         }
     }
@@ -32957,6 +32990,15 @@ mod process_hotpath_tests {
                 9,
                 "known_sfps must stay strictly bounded at distinct live SFP count across forks"
             );
+            // Teardown writeback failures latch without allocation and surface once on MS_SYNC.
+            assert_eq!(bound_peer.take_writeback_error(), None);
+            bound_peer.record_writeback_error(SyscallError::ENOMEM);
+            bound_peer.record_writeback_error(SyscallError::EIO);
+            assert_eq!(
+                bound_peer.take_writeback_error(),
+                Some(SyscallError::ENOMEM)
+            );
+            assert_eq!(bound_peer.take_writeback_error(), None);
             drop(nine_sfps);
             drop(sfp_ro_commit);
             drop(sfp_ro_abort);
