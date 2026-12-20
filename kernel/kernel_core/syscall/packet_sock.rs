@@ -437,11 +437,14 @@ pub(super) fn sys_packet_bind(
                 && !ip.is_loopback()
                 && !net::stack::is_local_virtual_ip(ns_id, ip)
             {
-                let eth0_ip = sock
-                    .net_ns
-                    .net_config()
-                    .or_else(|| (ns_id == 0).then(net::network_config))
-                    .map(|c| c.our_ip);
+                let eth0_ip = if sock.net_ns.has_physical_eth0() {
+                    sock.net_ns
+                        .net_config()
+                        .or_else(|| (ns_id == 0).then(net::network_config))
+                        .map(|c| c.our_ip)
+                } else {
+                    None
+                };
                 if eth0_ip != Some(ip) {
                     return Err(SyscallError::EADDRNOTAVAIL);
                 }

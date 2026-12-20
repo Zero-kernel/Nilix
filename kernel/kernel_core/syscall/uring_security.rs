@@ -14999,8 +14999,8 @@ fn xdp_ifindex_valid_in_netns(ns_id: u64, ifindex: u32) -> bool {
     if ifindex == net::route::IFINDEX_LO {
         return true;
     }
-    if ifindex == net::route::IFINDEX_ETH0 && ns_id == 0 {
-        return true;
+    if ifindex == net::route::IFINDEX_ETH0 {
+        return crate::net_namespace::lookup_net_ns(ns_id).is_some_and(|ns| ns.has_physical_eth0());
     }
     if net::is_virtual_ifindex(ifindex) {
         if net::veth::lookup_veth_by_index(ns_id, ifindex).is_ok()
