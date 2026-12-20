@@ -1549,6 +1549,30 @@ pub fn process_frame(
         now_ms,
         true,
         crate::route::IFINDEX_ETH0,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_frame_for_ingress(
+    frame: &[u8],
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    stats: &NetStats,
+    net_ns_id: NamespaceId,
+    now_ms: u64,
+    ingress_pin: Option<(u32, u64)>,
+) -> ProcessResult {
+    process_frame_inner(
+        frame,
+        our_mac,
+        our_ip,
+        stats,
+        net_ns_id,
+        now_ms,
+        true,
+        crate::route::IFINDEX_ETH0,
+        ingress_pin,
     )
 }
 
@@ -1562,6 +1586,7 @@ fn process_frame_inner(
     now_ms: u64,
     allow_xdp: bool,
     parent_ifindex: u32,
+    ingress_pin: Option<(u32, u64)>,
 ) -> ProcessResult {
     stats.inc_rx_packets();
 
@@ -1798,6 +1823,22 @@ fn process_frame_inner(
             let mut arp_cache_guard = arp_cache.lock();
             if !arp_cache_guard.allows_identity(our_ip, our_mac) {
                 return ProcessResult::Dropped(DropReason::NetNsUnavailable);
+            }
+            // Validate physical ingress device ownership generation AND primary-NIC
+            // status strictly under `arp_cache_guard` so a paused RX poll from a
+            // moved-out or demoted NIC (even sharing the same MAC on another LAN)
+            // cannot insert stale peer mappings into the new primary LAN's cache.
+            if let Some((pin_idx, pin_gen)) = ingress_pin {
+                if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id.0, pin_gen) {
+                    return ProcessResult::Dropped(DropReason::NetNsUnavailable);
+                }
+                let still_primary = !(0..pin_idx).any(|earlier| {
+                    crate::socket::netns_device_ownership(earlier)
+                        .is_some_and(|(o, _)| o == net_ns_id.0)
+                });
+                if !still_primary {
+                    return ProcessResult::Dropped(DropReason::NetNsUnavailable);
+                }
             }
 
             // Process ARP packet
@@ -8196,6 +8237,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 now_ms,
                 false,
                 parent_ifindex,
+                None,
             ) {
                 let tx_ok = if parent_ifindex == crate::route::IFINDEX_ETH0 {
                     transmit_prepared_reply(reply, now_ms, stats).is_ok()
@@ -15309,6 +15351,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         let gro = &mut scratch.gro;
         let pending_replies = &mut scratch.pending_replies;
         let owner_ns = NamespaceId::new(owner_ns_id);
+        let ingress_pin = enforce_primary_identity.then_some((dev_idx_u32, owner_gen));
         let process_gro_frame = |frame: &[u8], seg_count: usize| -> Option<PreparedReply> {
             let gro_cfg = cfg?;
             // Preserve accurate wire packet accounting when GRO coalesces
@@ -15316,16 +15359,17 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             for _ in 1..seg_count {
                 stats.inc_rx_packets();
             }
-            match process_frame(
+            match process_frame_for_ingress(
                 frame,
                 gro_cfg.our_mac,
                 gro_cfg.our_ip,
                 stats,
                 owner_ns,
                 now_ms,
+                ingress_pin,
             ) {
-                ProcessResult::Reply(reply) => Some(if enforce_primary_identity {
-                    reply.with_tx_device_pin((dev_idx_u32, owner_gen))
+                ProcessResult::Reply(reply) => Some(if let Some(pin) = ingress_pin {
+                    reply.with_tx_device_pin(pin)
                 } else {
                     reply
                 }),
@@ -15533,13 +15577,14 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                             }
                         }
                     });
-                    let result = process_frame(
+                    let result = process_frame_for_ingress(
                         data,
                         frame_cfg.our_mac,
                         frame_cfg.our_ip,
                         stats,
                         owner_ns,
                         now_ms,
+                        ingress_pin,
                     );
                     // Release RX DMA buffer BEFORE reply TX allocates its own.
                     match pool {
