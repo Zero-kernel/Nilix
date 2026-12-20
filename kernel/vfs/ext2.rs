@@ -28303,6 +28303,49 @@ mod ext2_fastpath_tests {
             let empty_in_b = fs
                 .create(&parent_b, "empty_in_b", FileMode::directory(0o755), &ctx)
                 .unwrap();
+            let empty_in_b_ino = empty_in_b.ino();
+
+            // 5a. Small-journal rejection (first = 1, max_len = 7 fits <= 4 metadata
+            //     blocks but not a 5-block single-tx cross-dir overwrite): must fail
+            //     with NotSupported BEFORE mutating either entry or orphaning dest.
+            {
+                let saved_max_len = {
+                    let mut jg = fs.journal.lock();
+                    let j = jg.as_mut().unwrap();
+                    let saved = j.max_len;
+                    j.max_len = j.first + 6; // allows 4 metadata blocks (+2), rejects >= 5
+                    saved
+                };
+                assert_eq!(
+                    fs.rename(
+                        &parent_a,
+                        "empty_target",
+                        &parent_b,
+                        "empty_in_b",
+                        false,
+                        pkg_ino,
+                        Some(empty_in_b_ino),
+                        &ctx,
+                    ),
+                    Err(FsError::NotSupported)
+                );
+                {
+                    let mut jg = fs.journal.lock();
+                    jg.as_mut().unwrap().max_len = saved_max_len;
+                }
+                assert_eq!(
+                    fs.lookup(&parent_a, "empty_target").unwrap().ino(),
+                    pkg_ino,
+                    "source must stay linked when journal budget rejects overwrite"
+                );
+                assert_eq!(
+                    fs.lookup(&parent_b, "empty_in_b").unwrap().ino(),
+                    empty_in_b_ino,
+                    "destination must NOT be orphaned when journal budget rejects overwrite"
+                );
+                assert_eq!(fs.superblock.read().last_orphan, 0);
+            }
+
             let pa_nlink_pre_xow = parent_a.stat().unwrap().nlink;
             let pb_nlink_pre_xow = parent_b.stat().unwrap().nlink;
             fs.rename(
@@ -28312,10 +28355,10 @@ mod ext2_fastpath_tests {
                 "empty_in_b",
                 false,
                 pkg_ino,
-                Some(empty_in_b.ino()),
+                Some(empty_in_b_ino),
                 &ctx,
             )
-            .expect("cross-dir directory overwrite of empty dir must succeed");
+            .expect("single-tx cross-dir directory overwrite of empty dir must succeed");
             assert_eq!(
                 fs.lookup(&parent_a, "empty_target").err(),
                 Some(FsError::NotFound)
@@ -28329,6 +28372,61 @@ mod ext2_fastpath_tests {
             );
             assert_eq!(parent_a.stat().unwrap().nlink, pa_nlink_pre_xow - 1);
             assert_eq!(parent_b.stat().unwrap().nlink, pb_nlink_pre_xow);
+
+            // Crash-replay single-tx cross-dir directory RENAME_OVERWRITE BEFORE sync.
+            {
+                let snap = dev.durable_snapshot();
+                let rec = Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap())
+                    .expect("crash replay after single-tx cross-dir dir RENAME_OVERWRITE");
+                let rroot = rec.root_inode();
+                let rpa = rec.lookup(&rroot, "parent_a").unwrap();
+                let rpb = rec.lookup(&rroot, "parent_b").unwrap();
+                assert_eq!(
+                    rec.lookup(&rpa, "empty_target").err(),
+                    Some(FsError::NotFound)
+                );
+                let rpkg = rec.lookup(&rpb, "empty_in_b").unwrap();
+                assert_eq!(rpkg.ino(), pkg_ino);
+                assert_eq!(rec.lookup(&rpkg, "..").unwrap().ino(), rpb.ino());
+                assert_eq!(rpa.stat().unwrap().nlink, pa_nlink_pre_xow - 1);
+                assert_eq!(rpb.stat().unwrap().nlink, pb_nlink_pre_xow);
+            }
+
+            // 5b. Cross-dir overwrite where old_name == new_name ("empty_in_b") must also succeed.
+            let same_name_empty_in_a = fs
+                .create(&parent_a, "empty_in_b", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            fs.rename(
+                &parent_b,
+                "empty_in_b",
+                &parent_a,
+                "empty_in_b",
+                false,
+                pkg_ino,
+                Some(same_name_empty_in_a.ino()),
+                &ctx,
+            )
+            .expect("cross-dir overwrite with identical basename must succeed");
+            assert_eq!(
+                fs.lookup(&parent_b, "empty_in_b").err(),
+                Some(FsError::NotFound)
+            );
+            let moved_back = fs.lookup(&parent_a, "empty_in_b").unwrap();
+            assert_eq!(moved_back.ino(), pkg_ino);
+            assert_eq!(fs.lookup(&moved_back, "..").unwrap().ino(), parent_a.ino());
+            // Move back to parent_b/empty_in_b so final remount assertions stay identical.
+            fs.rename(
+                &parent_a,
+                "empty_in_b",
+                &parent_b,
+                "empty_in_b",
+                false,
+                pkg_ino,
+                None,
+                &ctx,
+            )
+            .expect("move pkg back to parent_b/empty_in_b");
+            drop((same_name_empty_in_a, moved_back));
 
             // Drop handles, shutdown_sync, and remount to prove whole-FS link counts
             // (`namespace_links_verified == true`) and clean persistence.
