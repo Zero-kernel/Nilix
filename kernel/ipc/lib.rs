@@ -921,6 +921,17 @@ fn resolve_futex_key(
             ino: u64,
             byte_offset: usize,
         },
+        /// `MAP_PRIVATE` file-backed mapping: inspect the leaf PTE outside the
+        /// `mm` lock to distinguish a clean file page (uses `(inode, offset)`
+        /// matching Linux `get_futex_key`) from a written private copy (`DIRTY`
+        /// set -> behaves like a private anonymous page, rejecting read-only
+        /// with `EFAULT`).
+        PrivateFile {
+            fs_id: u64,
+            ino: u64,
+            byte_offset: usize,
+            vma_writable: bool,
+        },
         /// Non-shared, non-file-backed address (private anonymous VMA or heap/
         /// `brk`/stack/ELF mapping): check effective write access outside the
         /// `mm` lock before forming the MMSHARED key.
@@ -938,19 +949,28 @@ fn resolve_futex_key(
             });
         let is_shared_vma = vma.is_some_and(|entry| entry.is_shared());
         if !is_shared_vma {
-            let is_private_file =
+            if let Some(private_file) =
                 mm.file_regions
                     .range(..=uaddr)
                     .next_back()
-                    .is_some_and(|(&base, fr)| {
-                        !fr.shared && fr.len > 0 && uaddr < base.saturating_add(fr.len)
-                    });
-            // Linux `get_futex_key` rejects non-private futex keys on read-only
-            // private anonymous pages (both `mmap` VMAs and `brk`/heap pages)
-            // with `EFAULT`, while still permitting read-only `MAP_SHARED`
-            // mappings and private file-backed mappings.
-            if is_private_file {
-                None
+                    .and_then(|(&base, fr)| {
+                        (!fr.shared && fr.len > 0 && uaddr < base.saturating_add(fr.len)).then(
+                            || {
+                                let off_u64 = fr.file_offset.saturating_add((uaddr - base) as u64);
+                                let byte_offset =
+                                    usize::try_from(off_u64).map_err(|_| SyscallError::EINVAL)?;
+                                let (fs_id, ino) = fr.backing.dev_ino();
+                                Ok(SharedResolved::PrivateFile {
+                                    fs_id,
+                                    ino,
+                                    byte_offset,
+                                    vma_writable: vma.is_some_and(|entry| entry.prot_write()),
+                                })
+                            },
+                        )
+                    })
+            {
+                Some(private_file)
             } else if vma.is_some_and(|entry| !entry.prot_write()) {
                 Some(Err(SyscallError::EFAULT))
             } else {
@@ -999,6 +1019,43 @@ fn resolve_futex_key(
         }
     };
     match resolved {
+        // `MAP_PRIVATE` regular-file mapping: inspect the leaf PTE outside the
+        // `mm` lock. A clean page (`DIRTY == 0`) shares the backing file's
+        // `(inode, offset)` key with `MAP_SHARED` mappings per Linux
+        // `get_futex_key`; a written private copy (`DIRTY == 1`, preserved
+        // across `mprotect(PROT_READ)`) behaves as a private anonymous page
+        // and rejects read-only mappings with `EFAULT`.
+        Some(Ok(SharedResolved::PrivateFile {
+            fs_id,
+            ino,
+            byte_offset,
+            vma_writable,
+        })) => {
+            let pte_flags = unsafe {
+                mm::page_table::with_current_manager(x86_64::VirtAddr::new(0), |mgr| {
+                    mgr.translate_with_flags(x86_64::VirtAddr::new(uaddr as u64))
+                        .map(|(_, flags)| flags)
+                })
+            };
+            let Some(flags) = pte_flags else {
+                return Err(SyscallError::EFAULT);
+            };
+            if flags.contains(x86_64::structures::paging::PageTableFlags::DIRTY) {
+                if !vma_writable {
+                    return Err(SyscallError::EFAULT);
+                }
+                kernel_core::usercopy::fault_in_user_page(
+                    kernel_core::usercopy::UserAddr::new(uaddr),
+                    true,
+                )
+                .map_err(|()| SyscallError::EFAULT)?;
+                Ok((private_space.clone(), uaddr | futex::FUTEX_KEY_MMSHARED_BIT))
+            } else {
+                let space = futex::FutexSpace::try_shared_file(fs_id, ino)
+                    .map_err(futex_error_to_syscall)?;
+                Ok((space, byte_offset))
+            }
+        }
         // Non-private futex on a private/anonymous page remains keyed in the
         // process's `mm` space, but carries `FUTEX_KEY_MMSHARED_BIT` (matching
         // Linux `FUT_OFF_MMSHARED`) so it is distinct from a `FUTEX_PRIVATE`
@@ -1058,7 +1115,12 @@ fn futex_callback(
     // via hardware SMAP + exception-table probe instead of acquiring exclusive
     // `AS_PT_LOCKS[shard]` (`with_current_manager`) on every futex call.
     validate_futex_uaddr(uaddr)?;
-    fault_in_user_page(UserAddr::new(uaddr), false).map_err(|()| SyscallError::EFAULT)?;
+    let uaddr_write_intent = matches!(
+        request,
+        FutexRequest::LockPi { .. } | FutexRequest::UnlockPi
+    );
+    fault_in_user_page(UserAddr::new(uaddr), uaddr_write_intent)
+        .map_err(|()| SyscallError::EFAULT)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
@@ -1145,7 +1207,7 @@ fn futex_callback(
         } => {
             validate_futex_uaddr(uaddr2)?;
             if !private {
-                fault_in_user_page(UserAddr::new(uaddr2), false)
+                fault_in_user_page(UserAddr::new(uaddr2), true)
                     .map_err(|()| SyscallError::EFAULT)?;
             }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
@@ -1199,7 +1261,7 @@ fn futex_callback(
         } => {
             validate_futex_uaddr(uaddr2)?;
             if !private {
-                fault_in_user_page(UserAddr::new(uaddr2), false)
+                fault_in_user_page(UserAddr::new(uaddr2), true)
                     .map_err(|()| SyscallError::EFAULT)?;
             }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;

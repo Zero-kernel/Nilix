@@ -7894,9 +7894,12 @@ pub(super) fn reconcile_cow_mprotect_flags(
         requested.insert(mm::page_table::PTE_SWAP_WP);
     }
     // Preserve hardware device-memory cache attributes (e.g. /dev/fb0 MMIO VRAM)
-    // across mprotect permission changes so MMIO PTEs never become write-back RAM.
-    let mmio_cache_attrs = current & (PageTableFlags::WRITE_THROUGH | PageTableFlags::NO_CACHE);
-    requested.insert(mmio_cache_attrs);
+    // and the hardware DIRTY bit across mprotect permission transitions so MMIO
+    // PTEs never become write-back RAM and written `MAP_PRIVATE` file pages
+    // remain distinguishable from clean file pages after `mprotect(PROT_READ)`.
+    let preserved_hw_attrs = current
+        & (PageTableFlags::WRITE_THROUGH | PageTableFlags::NO_CACHE | PageTableFlags::DIRTY);
+    requested.insert(preserved_hw_attrs);
     requested
 }
 
@@ -7921,6 +7924,10 @@ pub fn run_cow_mprotect_self_test() {
     assert!(exclusive.contains(PageTableFlags::WRITABLE));
     assert!(!exclusive.contains(cow_flag()));
     assert!(!exclusive.contains(cow_readonly_flag()));
+
+    let dirty_demoted = reconcile_cow_mprotect_flags(write | PageTableFlags::DIRTY, read);
+    assert!(!dirty_demoted.contains(PageTableFlags::WRITABLE));
+    assert!(dirty_demoted.contains(PageTableFlags::DIRTY));
 }
 
 /// sys_mprotect - 设置内存区域保护属性
