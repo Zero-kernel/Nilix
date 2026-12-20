@@ -6410,7 +6410,8 @@ pub fn futex_drop_space(space: usize) -> usize {
                 Some(key) => Bound::Excluded(key),
                 None => Bound::Included((space, 0)),
             };
-            let (removed, retired, retired_records, retired_pi) = {
+            let mut deferred = FutexDeferredWakes::new();
+            let (advance_to, removed, retired, retired_records, retired_pi) = {
                 let mut table = shard.map.lock();
                 let Some((key, bucket)) = table
                     .range((lower, Bound::Included((space, usize::MAX))))
@@ -6419,9 +6420,32 @@ pub fn futex_drop_space(space: usize) -> usize {
                 else {
                     break;
                 };
-                after = Some(key);
-                let unlinked = {
+                let (unlinked, drained_more) = {
                     let mut b = bucket.lock();
+                    // A cross-space requeue (e.g. `futex_requeue` from a shared
+                    // mapping into this process's private space) can leave
+                    // foreign waiter records in `space` even after `execve` has
+                    // terminated every other thread of `space`. Drain those
+                    // foreign records through the deferred wake path so the
+                    // bucket can be unlinked and the new image never inherits
+                    // stale foreign waiters at the same virtual address.
+                    let can_drain_foreign = b.waiter_count == 0
+                        && b.queue.is_empty()
+                        && b.pi_waiters.is_empty()
+                        && !b.waiters.is_empty()
+                        && b.waiters
+                            .iter()
+                            .all(|r| r.sleep_origin(key).0 != space && r.bitset != 0);
+                    let mut drained = 0usize;
+                    if can_drain_foreign {
+                        drained = take_waiters_locked(
+                            &mut b,
+                            key,
+                            usize::MAX,
+                            FUTEX_BITSET_MATCH_ANY,
+                            &mut deferred,
+                        );
+                    }
                     let idle = b.waiter_count == 0
                         && b.waiters.is_empty()
                         && b.queue.is_empty()
@@ -6432,12 +6456,15 @@ pub fn futex_drop_space(space: usize) -> usize {
                         // with no waiter left goes with the bucket.
                         b.unlinked = true;
                         b.pi_owner = None;
-                        Some((
-                            b.waiters.take_empty_capacity(),
-                            b.pi_waiters.take_empty_capacity(),
-                        ))
+                        (
+                            Some((
+                                b.waiters.take_empty_capacity(),
+                                b.pi_waiters.take_empty_capacity(),
+                            )),
+                            false,
+                        )
                     } else {
-                        None
+                        (None, drained > 0)
                     }
                 };
                 match unlinked {
@@ -6448,22 +6475,33 @@ pub fn futex_drop_space(space: usize) -> usize {
                             release_global_futex_slot();
                         }
                         (
+                            Some(key),
                             removed,
                             table.take_empty_capacity(),
                             retired_records,
                             retired_pi,
                         )
                     }
+                    None if drained_more => {
+                        // More than `MAX_DEFERRED_WAKES` foreign records live
+                        // in this bucket; flush this batch outside the locks
+                        // and revisit `key` on the next iteration.
+                        (None, None, None, None, None)
+                    }
                     None => {
                         left += 1;
-                        (None, None, None, None)
+                        (Some(key), None, None, None, None)
                     }
                 }
             };
+            if let Some(key) = advance_to {
+                after = Some(key);
+            }
             drop(retired_records);
             drop(retired_pi);
             drop(retired);
             drop(removed);
+            deferred.run();
         }
     }
     left
@@ -8238,6 +8276,8 @@ mod tests {
         let idle = get_or_create_bucket((SPACE, 0x1000)).expect("GAP-5 exec test bucket");
         let stale_pi = get_or_create_bucket((SPACE, 0x2000)).expect("GAP-5 exec test bucket");
         let busy = get_or_create_bucket((SPACE, 0x3000)).expect("GAP-5 exec test bucket");
+        let foreign_requeued =
+            get_or_create_bucket((SPACE, 0x4000)).expect("GAP-5 exec foreign requeued bucket");
         let other = get_or_create_bucket((OTHER, 0x1000)).expect("GAP-5 exec test bucket");
         // An owner-death hand-off whose grantee never stored its TID.
         stale_pi.lock().pi_owner = Some(PiOwner {
@@ -8247,14 +8287,29 @@ mod tests {
         });
         // A task still attached: kept (exec's drain leaves none).
         busy.lock().waiter_count = 1;
+        // A foreign waiter requeued from a shared mapping into this private
+        // space: exec must wake/drain it and unlink the bucket so the new
+        // image cannot inherit it at the same private virtual address.
+        const FOREIGN_PID: u32 = 0x6f99;
+        clear_wake_mark(FOREIGN_PID as ProcessId);
+        queue_records(
+            &mut foreign_requeued.lock(),
+            &[record((OTHER, 0x9000), FOREIGN_PID, FUTEX_BITSET_MATCH_ANY)],
+        );
 
         assert_eq!(futex_drop_space(SPACE), 1);
         assert!(idle.lock().unlinked);
         assert!(stale_pi.lock().unlinked && stale_pi.lock().pi_owner.is_none());
+        assert!(
+            foreign_requeued.lock().unlinked && foreign_requeued.lock().waiters.is_empty(),
+            "exec drop must drain foreign requeued waiters and unlink the bucket"
+        );
+        assert!(wake_mark_is_set(FOREIGN_PID as ProcessId));
         assert!(!busy.lock().unlinked);
         assert!(!other.lock().unlinked);
         assert!(lookup_bucket((SPACE, 0x1000)).is_none());
         assert!(lookup_bucket((SPACE, 0x2000)).is_none());
+        assert!(lookup_bucket((SPACE, 0x4000)).is_none());
         assert!(lookup_bucket((SPACE, 0x3000)).is_some());
         assert!(lookup_bucket((OTHER, 0x1000)).is_some());
 
@@ -8265,6 +8320,7 @@ mod tests {
         drop(idle);
         drop(stale_pi);
         drop(busy);
+        drop(foreign_requeued);
         cleanup_global_test_bucket((OTHER, 0x1000));
         drop(other);
         assert_eq!(active_futex_count(), 0);
