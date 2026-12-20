@@ -1109,7 +1109,7 @@ fn tier1_futex_waitv_fast(
     let wflags = u32::from_ne_bytes(raw[16..20].try_into().unwrap());
     let reserved = u32::from_ne_bytes(raw[20..24].try_into().unwrap());
     if reserved != 0
-        || (wflags != (2 | 128) && wflags != 2)
+        || wflags != (2 | 128)
         || val > u32::MAX as u64
         || uaddr == 0
         || (uaddr & 3) != 0
@@ -1147,20 +1147,25 @@ fn tier1_futex_requeue_v2_fast(
     let uaddr0 = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
     let fl0 = u32::from_ne_bytes(raw[16..20].try_into().unwrap());
     let r0 = u32::from_ne_bytes(raw[20..24].try_into().unwrap());
+    let val1 = u64::from_ne_bytes(raw[24..32].try_into().unwrap());
     let uaddr1 = u64::from_ne_bytes(raw[32..40].try_into().unwrap()) as usize;
     let fl1 = u32::from_ne_bytes(raw[40..44].try_into().unwrap());
     let r1 = u32::from_ne_bytes(raw[44..48].try_into().unwrap());
     if r0 != 0
         || r1 != 0
-        || fl0 != fl1
-        || (fl0 != (2 | 128) && fl0 != 2)
+        || fl0 != (2 | 128)
+        || fl1 != (2 | 128)
         || val0 > u32::MAX as u64
+        || val1 > u32::MAX as u64
         || uaddr0 == 0
         || (uaddr0 & 3) != 0
         || uaddr1 == 0
         || (uaddr1 & 3) != 0
     {
         return None;
+    }
+    if validate_user_ptr(uaddr1 as *const u8, core::mem::size_of::<u32>()).is_err() {
+        return Some(Err(SyscallError::EFAULT));
     }
     let mut value_bytes = [0u8; 4];
     if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr0 as *const u8)
@@ -2736,9 +2741,11 @@ fn try_dispatch_tier1_leaf(
         98 if arg0 == 0 => sys_getrusage(0, arg1 as *mut u8, None),
         100 => sys_times_on_cpu(cpu, pid, arg0 as *mut u8),
         202 => {
-            let op_masked = (arg1 as u32) & !0x80;
-            if op_masked == 1 {
-                // FUTEX_WAKE / FUTEX_WAKE_PRIVATE: zero-bucket inline fast path.
+            let op_u32 = arg1 as u32;
+            if op_u32 == (1 | 0x80) {
+                // FUTEX_WAKE_PRIVATE: zero-bucket inline fast path. Non-private
+                // wakes fall through so `resolve_futex_key` validates mapping
+                // permissions consistently whether or not buckets are active.
                 let uaddr = arg0 as usize;
                 if uaddr == 0 {
                     Err(SyscallError::EFAULT)
@@ -2770,8 +2777,8 @@ fn try_dispatch_tier1_leaf(
                         }
                     }
                 }
-            } else if op_masked == 0 && arg3 == 0 {
-                // FUTEX_WAIT / FUTEX_WAIT_PRIVATE with NULL timeout:
+            } else if op_u32 == 0x80 && arg3 == 0 {
+                // FUTEX_WAIT_PRIVATE with NULL timeout:
                 // fast EAGAIN check before touching wait queues or frame owner.
                 let uaddr = arg0 as usize;
                 if uaddr == 0 {
@@ -3632,14 +3639,16 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        // Futex2 non-blocking fast paths (empty buckets / immediate EAGAIN)
-        454 if (arg3 as u32) == (2 | 128) || (arg3 as u32) == 2 => {
+        // Futex2 private non-blocking fast paths (empty buckets / immediate EAGAIN).
+        // Non-private calls defer to slow path so `resolve_futex_key` enforces
+        // mapping validation (e.g. read-only private anonymous pages) first.
+        454 if (arg3 as u32) == (2 | 128) => {
             match tier1_futex_wake_v2_fast(cpu, pid, arg0 as usize, arg1, arg2 as i32) {
                 Some(r) => r,
                 None => return None,
             }
         }
-        455 if arg4 == 0 && ((arg3 as u32) == (2 | 128) || (arg3 as u32) == 2) => {
+        455 if arg4 == 0 && (arg3 as u32) == (2 | 128) => {
             match tier1_futex_wait_v2_fast(cpu, pid, arg0 as usize, arg1, arg2) {
                 Some(r) => r,
                 None => return None,

@@ -921,19 +921,68 @@ fn resolve_futex_key(
             ino: u64,
             byte_offset: usize,
         },
+        /// Read-only `MAP_PRIVATE` file-backed mapping: inspect the leaf PTE
+        /// outside the `mm` lock to distinguish a clean read-only file page
+        /// (`DIRTY == 0` -> uses `(inode, offset)` matching `MAP_SHARED`) from
+        /// a written private copy (`DIRTY == 1`, preserved across
+        /// `mprotect(PROT_READ)` -> rejects with `EFAULT`). Writable
+        /// `MAP_PRIVATE` file mappings always route through
+        /// `PrivateAnonNeedsWriteCheck` so the first user store cannot shift a
+        /// waiter's key from the inode bucket to `(mm, uaddr | 1)`.
+        ReadOnlyPrivateFile {
+            fs_id: u64,
+            ino: u64,
+            byte_offset: usize,
+        },
+        /// Non-shared, non-file-backed address (private anonymous VMA or heap/
+        /// `brk`/stack/ELF mapping): check effective write access outside the
+        /// `mm` lock before forming the MMSHARED key.
+        PrivateAnonNeedsWriteCheck,
     }
     let resolved = {
         let mm = mm_arc.lock();
-        let is_shared_vma =
-            mm.mmap_regions
-                .range(..=uaddr)
-                .next_back()
-                .is_some_and(|(&base, &entry)| {
-                    let len = entry.len();
-                    len > 0 && uaddr < base.saturating_add(len) && entry.is_shared()
-                });
+        let vma = mm
+            .mmap_regions
+            .range(..=uaddr)
+            .next_back()
+            .and_then(|(&base, &entry)| {
+                let len = entry.len();
+                (len > 0 && uaddr < base.saturating_add(len)).then_some(entry)
+            });
+        let is_shared_vma = vma.is_some_and(|entry| entry.is_shared());
         if !is_shared_vma {
-            None
+            let vma_writable = vma.is_some_and(|entry| entry.prot_write());
+            if let Some(private_file) =
+                mm.file_regions
+                    .range(..=uaddr)
+                    .next_back()
+                    .and_then(|(&base, fr)| {
+                        (!fr.shared && fr.len > 0 && uaddr < base.saturating_add(fr.len)).then(
+                            || {
+                                if vma_writable {
+                                    Ok(SharedResolved::PrivateAnonNeedsWriteCheck)
+                                } else {
+                                    let off_u64 =
+                                        fr.file_offset.saturating_add((uaddr - base) as u64);
+                                    let byte_offset = usize::try_from(off_u64)
+                                        .map_err(|_| SyscallError::EINVAL)?;
+                                    let (fs_id, ino) = fr.backing.dev_ino();
+                                    Ok(SharedResolved::ReadOnlyPrivateFile {
+                                        fs_id,
+                                        ino,
+                                        byte_offset,
+                                    })
+                                }
+                            },
+                        )
+                    })
+            {
+                Some(private_file)
+            } else if vma.is_some_and(|entry| !entry.prot_write()) {
+                Some(Err(SyscallError::EFAULT))
+            } else {
+                Some(Ok(SharedResolved::PrivateAnonNeedsWriteCheck))
+            }
         } else if let Some(anon) =
             mm.shared_regions
                 .range(..=uaddr)
@@ -977,7 +1026,45 @@ fn resolve_futex_key(
         }
     };
     match resolved {
-        None => Ok((private_space.clone(), uaddr)),
+        // Read-only `MAP_PRIVATE` regular-file mapping: inspect the leaf PTE
+        // outside the `mm` lock. A clean page (`DIRTY == 0`) shares the backing
+        // file's `(inode, offset)` key with `MAP_SHARED` mappings per Linux
+        // `get_futex_key`; a written private copy (`DIRTY == 1`, preserved
+        // across `mprotect(PROT_READ)`) is rejected with `EFAULT`.
+        Some(Ok(SharedResolved::ReadOnlyPrivateFile {
+            fs_id,
+            ino,
+            byte_offset,
+        })) => {
+            let pte_flags = unsafe {
+                mm::page_table::with_current_manager(x86_64::VirtAddr::new(0), |mgr| {
+                    mgr.translate_with_flags(x86_64::VirtAddr::new(uaddr as u64))
+                        .map(|(_, flags)| flags)
+                })
+            };
+            let Some(flags) = pte_flags else {
+                return Err(SyscallError::EFAULT);
+            };
+            if flags.contains(x86_64::structures::paging::PageTableFlags::DIRTY) {
+                return Err(SyscallError::EFAULT);
+            }
+            let space =
+                futex::FutexSpace::try_shared_file(fs_id, ino).map_err(futex_error_to_syscall)?;
+            Ok((space, byte_offset))
+        }
+        // Non-private futex on a private/anonymous page remains keyed in the
+        // process's `mm` space, but carries `FUTEX_KEY_MMSHARED_BIT` (matching
+        // Linux `FUT_OFF_MMSHARED`) so it is distinct from a `FUTEX_PRIVATE`
+        // queue at the same 4-byte-aligned user address.
+        Some(Ok(SharedResolved::PrivateAnonNeedsWriteCheck)) => {
+            kernel_core::usercopy::fault_in_user_page(
+                kernel_core::usercopy::UserAddr::new(uaddr),
+                true,
+            )
+            .map_err(|()| SyscallError::EFAULT)?;
+            Ok((private_space.clone(), uaddr | futex::FUTEX_KEY_MMSHARED_BIT))
+        }
+        None => Ok((private_space.clone(), uaddr | futex::FUTEX_KEY_MMSHARED_BIT)),
         Some(Err(e)) => Err(e),
         Some(Ok(SharedResolved::Anon {
             space_id,
@@ -1004,24 +1091,32 @@ fn futex_callback(
     use kernel_core::usercopy::{fault_in_user_page, UserAddr, MMAP_MIN_ADDR, USER_SPACE_TOP};
     use process::current_pid;
 
-    // Validate alignment (u32 must be 4-byte aligned)
-    if uaddr & 0x3 != 0 {
-        return Err(SyscallError::EINVAL);
-    }
+    let validate_futex_uaddr = |addr: usize| -> Result<(), SyscallError> {
+        if addr & 0x3 != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if addr < MMAP_MIN_ADDR
+            || addr
+                .checked_add(core::mem::size_of::<u32>())
+                .is_none_or(|end| end > USER_SPACE_TOP)
+        {
+            return Err(SyscallError::EFAULT);
+        }
+        Ok(())
+    };
 
-    // + Issue #90 follow-up (P0): Validate user-space address range
+    // Validate alignment (u32 must be 4-byte aligned) and user-space bounds
     // [MMAP_MIN_ADDR, USER_SPACE_TOP] (inclusive of the final 4-byte word at
     // USER_SPACE_TOP - 4), non-boot CR3, and PRESENT | USER_ACCESSIBLE mapping
     // via hardware SMAP + exception-table probe instead of acquiring exclusive
     // `AS_PT_LOCKS[shard]` (`with_current_manager`) on every futex call.
-    if uaddr < MMAP_MIN_ADDR
-        || uaddr
-            .checked_add(core::mem::size_of::<u32>())
-            .is_none_or(|end| end > USER_SPACE_TOP)
-    {
-        return Err(SyscallError::EFAULT);
-    }
-    fault_in_user_page(UserAddr::new(uaddr), false).map_err(|()| SyscallError::EFAULT)?;
+    validate_futex_uaddr(uaddr)?;
+    let uaddr_write_intent = matches!(
+        request,
+        FutexRequest::LockPi { .. } | FutexRequest::UnlockPi
+    );
+    fault_in_user_page(UserAddr::new(uaddr), uaddr_write_intent)
+        .map_err(|()| SyscallError::EFAULT)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
@@ -1079,9 +1174,16 @@ fn futex_callback(
             nr_wake,
             nr_requeue,
             uaddr2,
+            uaddr2_private,
             compare,
         } => {
-            let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
+            validate_futex_uaddr(uaddr2)?;
+            if !uaddr2_private {
+                fault_in_user_page(UserAddr::new(uaddr2), false)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
+            let (space2, key_addr2) =
+                resolve_futex_key(&mm_arc, &private_space, uaddr2, uaddr2_private)?;
             futex_requeue_with_keys(
                 &space,
                 key_addr,
@@ -1099,6 +1201,11 @@ fn futex_callback(
             uaddr2,
             op,
         } => {
+            validate_futex_uaddr(uaddr2)?;
+            if !private {
+                fault_in_user_page(UserAddr::new(uaddr2), true)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             futex_wake_op_with_keys(
                 (space.id(), key_addr),
@@ -1129,6 +1236,11 @@ fn futex_callback(
             timeout_ns,
             uaddr2,
         } => {
+            validate_futex_uaddr(uaddr2)?;
+            if !private {
+                fault_in_user_page(UserAddr::new(uaddr2), false)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             match pi_caller.as_ref() {
                 Some(caller) => futex_wait_requeue_pi_with_keys(
@@ -1143,6 +1255,11 @@ fn futex_callback(
             uaddr2,
             expected,
         } => {
+            validate_futex_uaddr(uaddr2)?;
+            if !private {
+                fault_in_user_page(UserAddr::new(uaddr2), true)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             match pi_caller.as_ref() {
                 Some(caller) => futex_cmp_requeue_pi_with_keys(
@@ -1164,6 +1281,9 @@ fn futex_callback(
             len,
             timeout_ns,
         } => {
+            if len == 0 || len > 128 {
+                return Err(SyscallError::EINVAL);
+            }
             // lint-repr-c-copy: allow (caller-owned live slice of (usize, u32, bool) for synchronous futex_op)
             let slice = unsafe { core::slice::from_raw_parts(entries, len) };
             let mut resolved: mm::AdmittedVec<(futex::FutexSpace, usize, usize, u32)> =
@@ -1171,7 +1291,14 @@ fn futex_callback(
             resolved
                 .try_reserve(len)
                 .map_err(|_| SyscallError::ENOMEM)?;
-            for &(entry_uaddr, expected, entry_private) in slice {
+            for (idx, &(entry_uaddr, expected, entry_private)) in slice.iter().enumerate() {
+                if idx > 0 || entry_uaddr != uaddr {
+                    validate_futex_uaddr(entry_uaddr)?;
+                    if !entry_private {
+                        fault_in_user_page(UserAddr::new(entry_uaddr), false)
+                            .map_err(|()| SyscallError::EFAULT)?;
+                    }
+                }
                 let (es, ek) =
                     resolve_futex_key(&mm_arc, &private_space, entry_uaddr, entry_private)?;
                 resolved
@@ -1250,6 +1377,12 @@ fn ipc_cleanup(
 ///
 /// 实际唤醒的进程数量
 fn futex_wake_callback(tgid: process::ProcessId, uaddr: usize, max_wake: usize) -> usize {
+    // Reject unaligned clear_child_tid addresses before forming a futex key
+    // (matching Linux `do_futex` -> EINVAL, waking 0 waiters) so an odd
+    // address like `x + 1` cannot collide with `(mm, x | FUTEX_KEY_MMSHARED_BIT)`.
+    if uaddr & 0x3 != 0 {
+        return 0;
+    }
     // The process subsystem calls this from `terminate_process` for a task
     // that may not be current (a deferred kill), passing only its TGID. The
     // group leader shares the task's address space and stays in the process
@@ -1260,7 +1393,15 @@ fn futex_wake_callback(tgid: process::ProcessId, uaddr: usize, max_wake: usize) 
         Some(leader) => futex::FutexSpace::id_of_mm(&leader.lock().mm),
         None => return 0,
     };
-    futex_wake(space, uaddr, max_wake)
+    // Linux `mm_release` issues a non-private `FUTEX_WAKE` on `clear_child_tid`,
+    // which lands on `(mm, uaddr | FUTEX_KEY_MMSHARED_BIT)` for private VMAs.
+    // Wake that key first, then fall back to private `(mm, uaddr)` for any
+    // remaining budget so both `FUTEX_WAIT` and `FUTEX_WAIT_PRIVATE` joiners wake.
+    let mut woken = futex_wake(space, uaddr | futex::FUTEX_KEY_MMSHARED_BIT, max_wake);
+    if woken < max_wake {
+        woken += futex_wake(space, uaddr, max_wake - woken);
+    }
+    woken
 }
 
 /// 初始化IPC子系统
