@@ -5176,6 +5176,9 @@ mod tx_auth {
     /// physical-TX site must route through this type.
     pub(super) struct AuthorizedTxDevice {
         dev: NetDeviceHandle,
+        device_index: u32,
+        owner_ns_id: u64,
+        ownership_gen: u64,
     }
 
     impl AuthorizedTxDevice {
@@ -5189,53 +5192,107 @@ mod tx_auth {
         /// dropping the token's Arc clone never runs a device destructor — re-audit
         /// destructor timing if hot-unregister is ever added.
         ///
-        /// revocation contract (safe-scope): authority is granted at MINT
-        /// time; a later `remove_device`/`move_device` is NOT synchronous with an
-        /// already-minted token (in-flight window = this one enqueue). No concurrent
-        /// production mutator exists today: `move_device` is CAP-gated and unwired
-        /// to any syscall, and the only runtime add/remove_device callers are the
-        /// single-threaded boot-time runtime tests. A sink re-check here (to honor
-        /// in-kernel reassignment landing after mint) is deferred to Phase I.3
-        /// (NETNS-DATAPLANE-CONFIG) and requires an ownership-generation / token-
-        /// pinning design: a naive re-check would upgrade a `NET_NS_BY_ID` Weak
-        /// whose last-ref drop could run `NetNamespace::Drop` teardown under the
-        /// per-socket `operation` spinlock the TCP reply sinks hold — so the safe
-        /// closure is: check at mint, carry the verified handle, no namespace lock
-        /// at the sink.
+        /// Phase I.3 revocation contract: the token captures `(device_index,
+        /// owner_ns_id, ownership_gen)` at mint time and performs a lock-free
+        /// non-blocking atomic re-check inside `self.dev.lock()` right before
+        /// `device.transmit(buf)` (never acquires namespace locks or upgrades
+        /// `Weak<NetNamespace>` refs). Paired with `quiesce_device_tx()` after
+        /// `move_device` bumps the seqlock generation, no frame from a prior
+        /// owner can be enqueued after `move_device` returns.
         pub(super) fn capabilities(&self) -> crate::DeviceCaps {
             self.dev.lock().capabilities()
         }
 
         pub(super) fn transmit_ref(&self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
             let mut device = self.dev.lock();
+            if !crate::socket::netns_device_ownership_matches(
+                self.device_index,
+                self.owner_ns_id,
+                self.ownership_gen,
+            ) {
+                return Err((TxError::FirewallDenied, buf));
+            }
             device.transmit(buf)
         }
 
         pub(super) fn transmit(self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
             let mut device = self.dev.lock();
+            if !crate::socket::netns_device_ownership_matches(
+                self.device_index,
+                self.owner_ns_id,
+                self.ownership_gen,
+            ) {
+                return Err((TxError::FirewallDenied, buf));
+            }
             device.transmit(buf)
         }
     }
 
     /// Resolve the egress device for `net_ns_id`, fail-closed, minting a token only
-    /// when the namespace owns the device.
+    /// when the namespace stably owns the device.
+    ///
+    /// Fast-paths `"eth0"` when owned by `net_ns_id`, and falls back to scanning
+    /// registered devices `0..MAX_NET_DEVICES` so namespaces owning a secondary
+    /// physical device (e.g. `eth1` moved via `sys_move_net_device`) can also
+    /// transmit through their owned NIC without widening the `tx_auth` boundary.
     pub(super) fn resolve_authorized_tx_device(
         net_ns_id: u64,
     ) -> Result<AuthorizedTxDevice, TxError> {
-        let (dev, index) = match crate::get_device_with_index("eth0") {
-            Some(pair) => pair,
-            None => return Err(TxError::LinkDown),
-        };
-        // Checked narrowing: a theoretical > u32::MAX index must deny, never alias
-        // another device's index (fail-closed).
-        let index = match u32::try_from(index) {
-            Ok(index) => index,
-            Err(_) => return Err(TxError::FirewallDenied),
-        };
-        if !crate::socket::netns_owns_device(net_ns_id, index) {
-            return Err(TxError::FirewallDenied);
+        let mut saw_any_device = false;
+        if let Some((dev, index)) = crate::get_device_with_index("eth0") {
+            saw_any_device = true;
+            if let Ok(index) = u32::try_from(index) {
+                if crate::socket::netns_owns_device(net_ns_id, index) {
+                    if let Some((owner_ns_id, ownership_gen)) =
+                        crate::socket::netns_device_ownership(index)
+                    {
+                        if owner_ns_id == net_ns_id {
+                            return Ok(AuthorizedTxDevice {
+                                dev,
+                                device_index: index,
+                                owner_ns_id,
+                                ownership_gen,
+                            });
+                        }
+                    }
+                }
+            }
         }
-        Ok(AuthorizedTxDevice { dev })
+
+        let reg_count = crate::device_count().min(crate::MAX_NET_DEVICES);
+        if reg_count == 0 && !saw_any_device {
+            return Err(TxError::LinkDown);
+        }
+        for idx in 0..reg_count {
+            let idx_u32 = idx as u32;
+            let Some((owner_ns_id, ownership_gen)) = crate::socket::netns_device_ownership(idx_u32)
+            else {
+                continue;
+            };
+            if owner_ns_id != net_ns_id {
+                continue;
+            }
+            if !crate::socket::netns_owns_device(net_ns_id, idx_u32) {
+                continue;
+            }
+            let Some((dev, reg_idx)) = crate::get_device_by_index_for_tx(idx) else {
+                continue;
+            };
+            if reg_idx != idx {
+                continue;
+            }
+            if !crate::socket::netns_device_ownership_matches(idx_u32, owner_ns_id, ownership_gen) {
+                continue;
+            }
+            return Ok(AuthorizedTxDevice {
+                dev,
+                device_index: idx_u32,
+                owner_ns_id,
+                ownership_gen,
+            });
+        }
+
+        Err(TxError::FirewallDenied)
     }
 }
 use tx_auth::resolve_authorized_tx_device;
@@ -14116,14 +14173,13 @@ fn ensure_rx_ingress_pool() -> Option<&'static BufPool> {
 /// fail-closed `NetNsUnavailable`). Re-resolving the registry per frame would
 /// buy no isolation and add lock churn (Efficiency).
 ///
-/// v1 ATTRIBUTION CONTRACT: every registered device is attributed to the ROOT
-/// namespace (ns 0). No inverse device→owner mapping exists in the tree —
-/// `net_ns_owns_device(0, _)` admits root for every device and
-/// `sys_move_net_device` is hard-gated ENOSYS — so root is the only owner any
-/// device can have today. ARMING `move_device` MUST introduce an inverse
-/// ownership lookup (+ generation, so a mid-poll move cannot attribute a frame
-/// to a stale owner) and rework `resolve_rx_devices` to carry per-device
-/// attribution; this comment is the tripwire.
+/// Phase I.3 ATTRIBUTION CONTRACT: each registered device carries an inverse
+/// atomic `(owner_ns_id, ownership_generation)` slot in `net_namespace`.
+/// `rx_ingress_poll_locked` resolves each device's owning namespace and
+/// generation per device, re-verifies ownership generation after every
+/// `receive_one()` and before GRO flush so a mid-poll `move_device` can never
+/// attribute a frame to a stale owner, and captures per-frame addressing for
+/// non-root namespaces (whose `set_net_config` may mutate concurrently).
 mod rx_auth {
     use crate::device::RxError;
     use crate::{BufPool, NetBuf, NetDeviceHandle, MAX_NET_DEVICES};
@@ -14441,34 +14497,61 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     // when eth0 MAC autodetect hasn't run yet.
     let pool = ensure_rx_ingress_pool();
 
-    let cfg = match tx_net_config(0) {
-        Ok(cfg) => cfg,
-        Err(_) => {
+    let (devices, device_count) = rx_auth::resolve_rx_devices(filter);
+    if device_count == 0 {
+        let root_ready = tx_net_config(0).is_ok_and(|cfg| cfg.our_mac.0 != [0u8; 6]);
+        if !root_ready {
             RX_INGRESS_STATS
                 .owner_unavailable_skips
                 .fetch_add(1, Ordering::Relaxed);
-            return 0;
         }
-    };
-    // Zero-MAC = root autodetect still pending. Processing would filter
-    // against (and stamp replies with) an all-zero MAC — skip fail-closed;
-    // queued frames are retried once autodetect fills the MAC.
-    if cfg.our_mac.0 == [0u8; 6] {
-        RX_INGRESS_STATS
-            .owner_unavailable_skips
-            .fetch_add(1, Ordering::Relaxed);
         return 0;
     }
-    let (devices, device_count) = rx_auth::resolve_rx_devices(filter);
+
     let stats = &RX_INGRESS_NET_STATS;
     let mut remaining = budget;
     let mut processed = 0usize;
+    let mut polled_child_ns: [u64; crate::MAX_NET_DEVICES] = [0; crate::MAX_NET_DEVICES];
+    let mut polled_child_ns_count = 0usize;
 
     for (index, slot) in devices.iter().enumerate().take(device_count) {
         let Some(dev) = slot.as_ref() else {
             continue;
         };
         let dev_idx = dev.registry_index();
+        let Ok(dev_idx_u32) = u32::try_from(dev_idx) else {
+            RX_INGRESS_STATS
+                .owner_unavailable_skips
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let Some((owner_ns_id, owner_gen)) = crate::socket::netns_device_ownership(dev_idx_u32)
+        else {
+            RX_INGRESS_STATS
+                .owner_unavailable_skips
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        // Acquire owner addressing BEFORE taking per-device scratch or device
+        // locks (root's `network_config()` re-enters the device registry for
+        // lazy MAC autodetect). Fail-closed on unconfigured / zero-MAC owners:
+        // nothing is dequeued and nothing is stocked on the skip path.
+        let cfg = match tx_net_config(owner_ns_id) {
+            Ok(cfg) if cfg.our_mac.0 != [0u8; 6] => cfg,
+            _ => {
+                RX_INGRESS_STATS
+                    .owner_unavailable_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        };
+        if owner_ns_id != 0
+            && polled_child_ns_count < polled_child_ns.len()
+            && !polled_child_ns[..polled_child_ns_count].contains(&owner_ns_id)
+        {
+            polled_child_ns[polled_child_ns_count] = owner_ns_id;
+            polled_child_ns_count += 1;
+        }
         let Some(raw_scratch) = RX_INGRESS_SCRATCH.get(dev_idx).and_then(|m| m.try_lock()) else {
             // Another CPU is already polling this device; skip without spinning.
             continue;
@@ -14489,20 +14572,14 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         scratch.reset();
         let gro = &mut scratch.gro;
         let pending_replies = &mut scratch.pending_replies;
+        let owner_ns = NamespaceId::new(owner_ns_id);
         let process_gro_frame = |frame: &[u8], seg_count: usize| -> Option<PreparedReply> {
             // Preserve accurate wire packet accounting when GRO coalesces
             // multiple segments into one super-frame (`process_frame` counts 1).
             for _ in 1..seg_count {
                 stats.inc_rx_packets();
             }
-            match process_frame(
-                frame,
-                cfg.our_mac,
-                cfg.our_ip,
-                stats,
-                NamespaceId::new(0),
-                now_ms,
-            ) {
+            match process_frame(frame, cfg.our_mac, cfg.our_ip, stats, owner_ns, now_ms) {
                 ProcessResult::Reply(reply) => Some(reply),
                 _ => None,
             }
@@ -14517,9 +14594,18 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             }
         };
         let our_ll_v6 = Ipv6Addr::from_eui64(cfg.our_mac);
+        let mut ownership_revoked = false;
         let mut drain_dev = |pass_budget: usize| -> usize {
             let mut dev_done = 0usize;
             while dev_done < pass_budget {
+                if !crate::socket::netns_device_ownership_matches(
+                    dev_idx_u32,
+                    owner_ns_id,
+                    owner_gen,
+                ) {
+                    ownership_revoked = true;
+                    break;
+                }
                 let buf = match dev.receive_one() {
                     Ok(Some(buf)) => buf,
                     // Err(NoPacket) is the "empty" convention for drivers that
@@ -14530,24 +14616,69 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         break;
                     }
                 };
+                // Re-verify ownership generation AFTER dequeuing so a mid-poll
+                // `move_device` never attributes a freshly popped frame to a
+                // stale owner.
+                if !crate::socket::netns_device_ownership_matches(
+                    dev_idx_u32,
+                    owner_ns_id,
+                    owner_gen,
+                ) {
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    ownership_revoked = true;
+                    break;
+                }
+                // For child namespaces (`owner_ns_id != 0`), re-capture
+                // addressing per frame (since `set_net_config` can mutate
+                // child configs concurrently) and bypass GRO so every frame
+                // carries coherent config+cache attribution.
+                let frame_cfg = if owner_ns_id == 0 {
+                    cfg
+                } else {
+                    match tx_net_config(owner_ns_id) {
+                        Ok(c) if c.our_mac.0 != [0u8; 6] => c,
+                        _ => {
+                            match pool {
+                                Some(pool) => {
+                                    if let Err(foreign) = pool.try_free(buf) {
+                                        drop(foreign);
+                                    }
+                                }
+                                None => drop(buf),
+                            }
+                            RX_INGRESS_STATS
+                                .owner_unavailable_skips
+                                .fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                };
                 dev_done += 1;
                 // Re-check XDP, capture sockets, netfilter, BPF, and NAT state on
                 // every frame so a mid-poll attach/enable immediately flushes any
                 // held GRO flows and switches to exact per-wire-frame delivery.
                 let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
-                let gro_allowed = !xdp_active
+                let gro_allowed = owner_ns_id == 0
+                    && !xdp_active
                     && !crate::packet_sock::has_active_capture_sockets()
                     && !nft_has_active_hooks()
                     && !crate::socket::has_active_socket_bpf_or_cgroup_hooks();
-                let ipv4_gro_allowed = gro_allowed && !crate::nat::has_nat_or_forward(0);
+                let ipv4_gro_allowed = gro_allowed && !crate::nat::has_nat_or_forward(owner_ns_id);
                 let data = buf.data();
                 let gro_eligible = gro_allowed
                     && data.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
-                    && data[0..6] == cfg.our_mac.0
+                    && data[0..6] == frame_cfg.our_mac.0
                     && ((ipv4_gro_allowed
                         && u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV4
                         && data[ETH_HEADER_SIZE + 9] == crate::tcp::TCP_PROTO
-                        && data[ETH_HEADER_SIZE + 16..ETH_HEADER_SIZE + 20] == cfg.our_ip.0)
+                        && data[ETH_HEADER_SIZE + 16..ETH_HEADER_SIZE + 20] == frame_cfg.our_ip.0)
                         || (u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV6
                             && data.len()
                                 >= ETH_HEADER_SIZE
@@ -14609,10 +14740,10 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     });
                     let result = process_frame(
                         data,
-                        cfg.our_mac,
-                        cfg.our_ip,
+                        frame_cfg.our_mac,
+                        frame_cfg.our_ip,
                         stats,
-                        NamespaceId::new(0),
+                        owner_ns,
                         now_ms,
                     );
                     // Release RX DMA buffer BEFORE reply TX allocates its own.
@@ -14642,7 +14773,15 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     }
                 }
             }
-            gro.flush_all(deliver_frame);
+            if !ownership_revoked
+                && crate::socket::netns_device_ownership_matches(
+                    dev_idx_u32,
+                    owner_ns_id,
+                    owner_gen,
+                )
+            {
+                gro.flush_all(deliver_frame);
+            }
             dev_done
         };
         let mut napi_rescheduled = false;
@@ -14679,6 +14818,9 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     }
     let pending_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(now_ms);
     drain_parked_ready(0, pending_now_ms);
+    for &child_ns_id in &polled_child_ns[..polled_child_ns_count] {
+        drain_parked_ready(child_ns_id, pending_now_ms);
+    }
     // Drain any paced TCP segments whose EDT has matured inside the `sch_fq` qdisc
     // using the same monotonic nanosecond clock domain as `tcp_send`.
     if crate::qdisc::fq_tx_next_wakeup_ns().is_some() {

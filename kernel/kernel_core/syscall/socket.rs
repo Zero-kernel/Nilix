@@ -1389,6 +1389,19 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
         crate::net_namespace::net_ns_owns_device(ns_id, device_index)
     }
 
+    fn device_ownership(&self, device_index: u32) -> Option<(u64, u64)> {
+        crate::net_namespace::device_ownership_snapshot(device_index)
+    }
+
+    fn device_ownership_matches(
+        &self,
+        device_index: u32,
+        expected_ns_id: u64,
+        expected_gen: u64,
+    ) -> bool {
+        crate::net_namespace::device_ownership_matches(device_index, expected_ns_id, expected_gen)
+    }
+
     /// Hand the net crate namespace `ns_id`'s ARP cache.
     ///
     /// Unknown/destroyed namespace => `None` (fail-closed at the net-side

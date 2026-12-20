@@ -673,6 +673,33 @@ pub trait NetNsDeviceHooks: Send + Sync {
     fn ns_eth0_is_up(&self, _ns_id: u64) -> bool {
         true
     }
+
+    /// Lock-free atomic `(owner_ns_id, ownership_generation)` snapshot for
+    /// registered device `device_index`, or `None` if out of range.
+    ///
+    /// Must NOT acquire namespace locks or upgrade `Weak<NetNamespace>` refs
+    /// so it is safe to call from TX/RX paths under per-device or per-socket
+    /// spinlocks.
+    fn device_ownership(&self, device_index: u32) -> Option<(u64, u64)> {
+        if (device_index as usize) < crate::MAX_NET_DEVICES && self.ns_owns_device(0, device_index)
+        {
+            Some((0, 1))
+        } else {
+            None
+        }
+    }
+
+    /// Lock-free non-blocking sink re-check: returns `true` iff `device_index`
+    /// is stably owned by `expected_ns_id` at `expected_gen` with no
+    /// ownership transition in progress.
+    fn device_ownership_matches(
+        &self,
+        device_index: u32,
+        expected_ns_id: u64,
+        expected_gen: u64,
+    ) -> bool {
+        self.device_ownership(device_index) == Some((expected_ns_id, expected_gen))
+    }
 }
 
 static NETNS_DEVICE_HOOKS: spin::Once<&'static dyn NetNsDeviceHooks> = spin::Once::new();
@@ -699,6 +726,40 @@ pub fn netns_owns_device(ns_id: u64, device_index: u32) -> bool {
     match netns_device_hooks() {
         Some(hooks) => hooks.ns_owns_device(ns_id, device_index),
         None => ns_id == 0,
+    }
+}
+
+/// Lock-free atomic `(owner_ns_id, ownership_generation)` snapshot for device
+/// `device_index`.
+///
+/// Fail-closed contract:
+/// - Hook registered   => exact inverse ownership table snapshot from `kernel_core`.
+/// - Hook unregistered => root (ns 0, generation 1) for valid indices `< MAX_NET_DEVICES`
+///   (early boot / host tests without hooks).
+#[inline]
+pub fn netns_device_ownership(device_index: u32) -> Option<(u64, u64)> {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.device_ownership(device_index),
+        None => ((device_index as usize) < crate::MAX_NET_DEVICES).then_some((0, 1)),
+    }
+}
+
+/// Lock-free non-blocking sink re-check verifying that `device_index` is still
+/// stably owned by `expected_ns_id` at `expected_gen` (no concurrent move in
+/// progress or completed).
+#[inline]
+pub fn netns_device_ownership_matches(
+    device_index: u32,
+    expected_ns_id: u64,
+    expected_gen: u64,
+) -> bool {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.device_ownership_matches(device_index, expected_ns_id, expected_gen),
+        None => {
+            expected_ns_id == 0
+                && expected_gen == 1
+                && (device_index as usize) < crate::MAX_NET_DEVICES
+        }
     }
 }
 

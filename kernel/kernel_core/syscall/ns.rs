@@ -355,15 +355,21 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     };
 
     let prepared_net_ns = if flags & CLONE_NEWNET != 0 {
+        let owner_user_ns = prepared_user_ns
+            .as_ref()
+            .unwrap_or(&current_user_ns)
+            .clone();
         Some(
-            crate::net_namespace::clone_net_namespace(current_net_ns.clone()).map_err(
-                |e| match e {
-                    crate::net_namespace::NetNsError::MaxDepthExceeded
-                    | crate::net_namespace::NetNsError::MaxNamespaces
-                    | crate::net_namespace::NetNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
-                    _ => SyscallError::ENOMEM,
-                },
-            )?,
+            crate::net_namespace::clone_net_namespace_in_user_ns(
+                current_net_ns.clone(),
+                owner_user_ns,
+            )
+            .map_err(|e| match e {
+                crate::net_namespace::NetNsError::MaxDepthExceeded
+                | crate::net_namespace::NetNsError::MaxNamespaces
+                | crate::net_namespace::NetNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                _ => SyscallError::ENOMEM,
+            })?,
         )
     } else {
         None
@@ -1102,63 +1108,43 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
 
 /// D3 NETNS-DATAPLANE-CONFIG: Move a network device between namespaces.
 ///
-/// **HARD-GATED ENOSYS (2026-07-25, Codex round-2 finding):** the body below
-/// is INCOMPLETE and is now explicitly disabled at the top of the function
-/// rather than "unreachable by convention". Previously the only barrier was
-/// that no `NetNamespaceFd` construction path exists (fd resolution always
-/// fails EBADF) — but that is a property of TODAY's tree; the first commit
-/// that constructs a `NetNamespaceFd` (e.g. wiring /proc/[pid]/ns/net) would
-/// have silently armed this path with its known gaps. The explicit gate makes
-/// un-arming a deliberate act tied to closing the blockers:
-/// 1. No NetNamespaceFd construction path exists (fd resolution always fails EBADF)
-/// 2. Root namespace device set is never seeded (can't move devices OUT of root)
-/// 3. move_device() checks global CAP_ADMIN once, not per-namespace CAP_NET_ADMIN
-/// 4. TX authorization revocation protocol not implemented (ownership generation deferred)
-/// 5. Namespace Drop doesn't re-home devices (orphaning risk)
-///
-/// See D3 NETNS-DATAPLANE-CONFIG in plan v15.41 for full Phase I.3 requirements.
-/// Adversarial review findings: 1 UNSAFE + 4 INCOMPLETE (2026-07-25).
-///
-/// Reassigns ownership of a network device from the current process's network
-/// namespace to a target namespace identified by a file descriptor.
+/// Reassigns ownership of a registered network device from the current
+/// process's network namespace to a target namespace identified by a
+/// `/proc/[pid]/ns/net` file descriptor (`NetNamespaceFd`).
 ///
 /// # Arguments
 ///
-/// * `device_idx` - Network device index (from ifconfig or ip link)
-/// * `target_netns_fd` - File descriptor referencing the target NetNamespace
+/// * `device_idx` - Network device registry index
+/// * `target_netns_fd` - File descriptor referencing the target `NetNamespace`
 ///
 /// # Returns
 ///
-/// ENOSYS unconditionally until the Phase I.3 blockers above are closed.
-/// Design-target errno contract once armed:
-/// - EBADF: `target_netns_fd` is invalid or not a network namespace fd
-/// - EPERM: Missing CAP_NET_ADMIN in source or target namespace
-/// - ENODEV: Device not found or not owned by current namespace
-/// - EINVAL: Source and target namespaces are the same
-/// - EBUSY: Device is in use and cannot be moved
+/// - `Ok(0)` on success
+/// - `EBADF`: `target_netns_fd` is invalid or not a network namespace fd
+/// - `EPERM`: Missing `CAP_NET_ADMIN` in source or target namespace, or denied by LSM
+/// - `ENODEV`: Device not found or not owned by current namespace
+/// - `EINVAL`: Source and target namespaces are the same, or caller is multi-threaded
+/// - `EBUSY`: Device already exists in target namespace
 ///
-/// # Security
+/// # Security & Revocation
 ///
-/// DOCUMENTED (not yet enforced): Requires CAP_NET_ADMIN in BOTH source and target namespaces.
-/// ACTUAL: Checks global CAP_ADMIN once via move_device() (isolation gap).
-/// LSM policies may impose additional restrictions.
-///
-/// # Safety
-///
-/// The device ownership transfer has a bounded in-flight window: one transmit
-/// call may reach the driver queue after the move completes. Strong drain
-/// semantics are not implemented (would require per-device ownership
-/// generation synchronized with driver enqueue).
+/// - Enforces per-namespace `CAP_NET_ADMIN` in BOTH source and target
+///   namespaces (`ns_capable(net->user_ns, CAP_NET_ADMIN)`) plus LSM
+///   `hook_net_device_move`.
+/// - Atomically bumps the per-device seqlock ownership generation and runs
+///   `net::quiesce_device_tx()` so no in-flight TX from the old owner can
+///   enqueue after return, and subsequent RX polls attribute frames strictly
+///   to the new owner.
+/// - Destroying a child namespace automatically re-homes its devices back to
+///   the root namespace (`NetNamespace::Drop`).
 pub(super) fn sys_move_net_device(device_idx: u32, target_netns_fd: i32) -> SyscallResult {
-    // D3 NETNS-DATAPLANE-CONFIG hard gate: the implementation below has a
-    // known per-ns capability-model gap (blocker 3) and no revocation
-    // protocol (blocker 4). Fail-closed with ENOSYS until Phase I.3 closes
-    // them. Arming this syscall = flipping the const AFTER closing blockers
-    // 2-5 above — a deliberate, reviewable act, not a side effect of adding
-    // the first NetNamespaceFd constructor.
-    const MOVE_NET_DEVICE_ARMED: bool = false;
+    const MOVE_NET_DEVICE_ARMED: bool = true;
     if !MOVE_NET_DEVICE_ARMED {
         return Err(SyscallError::ENOSYS);
+    }
+
+    if target_netns_fd < 0 {
+        return Err(SyscallError::EBADF);
     }
 
     // Get current process and validate single-threaded
@@ -1213,6 +1199,14 @@ pub(super) fn sys_move_net_device(device_idx: u32, target_netns_fd: i32) -> Sysc
         return Err(SyscallError::EINVAL);
     }
 
+    // Require per-namespace CAP_NET_ADMIN in BOTH source and target namespaces
+    // before invoking LSM or mutating ownership.
+    if !crate::net_namespace::current_has_net_admin_in(&source_ns)
+        || !crate::net_namespace::current_has_net_admin_in(&target_ns)
+    {
+        return Err(SyscallError::EPERM);
+    }
+
     // LSM hook: gate device reassignment (after validation, before mutation)
     {
         let ctx = {
@@ -1243,11 +1237,11 @@ pub(super) fn sys_move_net_device(device_idx: u32, target_netns_fd: i32) -> Sysc
         target_ns.level()
     );
 
-    // Perform the device move (checks CAP_NET_ADMIN internally)
+    // Perform the device move (re-checks per-ns CAP_NET_ADMIN internally)
     crate::net_namespace::move_device(device_idx, &source_ns, &target_ns).map_err(|e| {
         kprintln!("[sys_move_net_device] move_device failed: {:?}", e);
         match e {
-            crate::net_namespace::NetNsError::DeviceNotFound => SyscallError::ENXIO,
+            crate::net_namespace::NetNsError::DeviceNotFound => SyscallError::ENODEV,
             crate::net_namespace::NetNsError::DeviceExists => SyscallError::EBUSY,
             crate::net_namespace::NetNsError::PermissionDenied => SyscallError::EPERM,
             _ => SyscallError::EINVAL,

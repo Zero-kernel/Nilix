@@ -432,6 +432,16 @@ impl NetDeviceRegistry {
             .map(|d| (d.device.clone(), d.index))
     }
 
+    /// Resolve a device by its stable registry index in ONE read-lock critical
+    /// section for `tx_auth::resolve_authorized_tx_device` multi-NIC fallback.
+    fn get_by_index(&self, index: usize) -> Option<(NetDeviceHandle, usize)> {
+        let devices = self.devices.read();
+        devices
+            .iter()
+            .find(|d| d.index == index)
+            .map(|d| (d.device.clone(), d.index))
+    }
+
     /// RX-INGRESS: snapshot every registered device handle in
     /// ONE read-lock critical section. Registration order is preserved and the
     /// registry lock is released before ANY per-device mutex is taken (the RX
@@ -457,6 +467,22 @@ impl NetDeviceRegistry {
     fn list(&self) -> Vec<String> {
         let devices = self.devices.read();
         devices.iter().map(|d| d.name.clone()).collect()
+    }
+
+    /// Wait for any in-flight `NetDevice::transmit` call holding `device_idx`'s
+    /// per-device mutex to finish, without ever exposing `NetDeviceHandle`
+    /// outside the `net` crate.
+    fn quiesce_device_lock(&self, device_idx: usize) {
+        let handle = {
+            let devices = self.devices.read();
+            devices
+                .iter()
+                .find(|d| d.index == device_idx)
+                .map(|d| d.device.clone())
+        };
+        if let Some(handle) = handle {
+            let _guard = handle.lock();
+        }
     }
 }
 
@@ -484,6 +510,15 @@ pub fn register_device<D: NetDevice + 'static>(device: D) -> Result<usize, NetEr
 /// do NOT widen this one for ingress.
 pub(crate) fn get_device_with_index(name: &str) -> Option<(NetDeviceHandle, usize)> {
     registry().get_by_name_with_index(name)
+}
+
+/// Resolve (handle, stable index) by index for the SOLE sanctioned consumer —
+/// `stack::tx_auth::resolve_authorized_tx_device` (multi-NIC fallback when a
+/// namespace owns a non-`eth0` physical device). Contract-pinned identically to
+/// [`get_device_with_index`]: adding any other non-test caller re-opens the
+/// ungated-TX bypass.
+pub(crate) fn get_device_by_index_for_tx(index: usize) -> Option<(NetDeviceHandle, usize)> {
+    registry().get_by_index(index)
 }
 
 /// RX-INGRESS: snapshot ALL registered device handles for the
@@ -517,6 +552,21 @@ pub fn device_index(name: &str) -> Option<usize> {
     registry()
         .get_by_name_with_index(name)
         .map(|(_, index)| index)
+}
+
+/// Synchronize with any in-flight driver `transmit()` call on `device_idx`.
+///
+/// Called by `net_namespace::move_device` AFTER atomically publishing the new
+/// `(owner_ns_id, generation)` and releasing `DEVICE_OWNERSHIP_LOCK`:
+/// - Any TX that passed the sink ownership check before the move finishes while
+///   holding the per-device mutex, and this barrier waits for it to exit.
+/// - Any TX minted before the move that has not yet taken the per-device mutex
+///   will acquire it after the generation bump and fail closed with
+///   `TxError::FirewallDenied`.
+///
+/// Never exposes a raw `NetDeviceHandle` outside the `net` crate.
+pub fn quiesce_device_tx(device_idx: usize) {
+    registry().quiesce_device_lock(device_idx);
 }
 
 /// One coherent TX-side stats snapshot of a registered device (numbers only,

@@ -70,6 +70,91 @@ pub const MAX_NET_NS_COUNT: u32 = 4096;
 static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
 // ============================================================================
+// Inverse Device Ownership Table + Seqlock Generation (Phase I.3)
+// ============================================================================
+
+/// Per-device atomic ownership slot indexed by physical registry index
+/// (`0..net::MAX_NET_DEVICES`).
+///
+/// Uses a seqlock on `generation` so TX mint, TX sink re-check (under the
+/// per-device spinlock), and RX per-frame attribution can read a tear-free
+/// `(owner_ns_id, generation)` without taking any namespace lock or upgrading
+/// `Weak<NetNamespace>` refs:
+/// - Odd `generation` (starts at `1`): stable committed ownership in `owner_ns_id`.
+/// - Even `generation`: ownership transition in progress (TX sink / RX fail closed).
+struct DeviceOwnershipSlot {
+    owner_ns_id: AtomicU64,
+    generation: AtomicU64,
+}
+
+impl DeviceOwnershipSlot {
+    const fn new_root() -> Self {
+        Self {
+            owner_ns_id: AtomicU64::new(0),
+            generation: AtomicU64::new(1),
+        }
+    }
+}
+
+static DEVICE_OWNERSHIP: [DeviceOwnershipSlot; net::MAX_NET_DEVICES] =
+    [const { DeviceOwnershipSlot::new_root() }; net::MAX_NET_DEVICES];
+
+/// Leaf mutex serializing all device ownership mutations (`move_device`,
+/// `add_device`, `remove_device`, `NetNamespace::Drop` re-homing).
+/// Lock order: `DEVICE_OWNERSHIP_LOCK` -> `ns.devices` (leaf RwLock).
+/// Never held across `net::quiesce_device_tx()` or per-device mutexes.
+static DEVICE_OWNERSHIP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Transition registered slot `device_idx` to `new_owner_ns_id` under
+/// `DEVICE_OWNERSHIP_LOCK`, bumping the seqlock generation odd -> even -> odd.
+#[inline]
+fn transition_device_owner_locked(device_idx: usize, new_owner_ns_id: u64) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        // Odd -> even: mark transition in progress.
+        slot.generation.fetch_add(1, Ordering::AcqRel);
+        slot.owner_ns_id.store(new_owner_ns_id, Ordering::Release);
+        // Even -> odd: publish new committed ownership + bumped generation.
+        slot.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Lock-free atomic `(owner_ns_id, ownership_generation)` snapshot for
+/// physical device `device_idx`, or `None` if `device_idx >= MAX_NET_DEVICES`.
+pub fn device_ownership_snapshot(device_idx: u32) -> Option<(u64, u64)> {
+    let slot = DEVICE_OWNERSHIP.get(device_idx as usize)?;
+    loop {
+        let g1 = slot.generation.load(Ordering::Acquire);
+        if (g1 & 1) == 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let owner = slot.owner_ns_id.load(Ordering::Acquire);
+        let g2 = slot.generation.load(Ordering::Acquire);
+        if g1 == g2 {
+            return Some((owner, g1));
+        }
+    }
+}
+
+/// Lock-free non-blocking ownership re-check for TX/RX sinks.
+///
+/// Returns `true` iff `device_idx` is stably owned by `expected_ns_id` at
+/// `expected_gen` (no transition in progress, no stale generation).
+#[inline]
+pub fn device_ownership_matches(device_idx: u32, expected_ns_id: u64, expected_gen: u64) -> bool {
+    let Some(slot) = DEVICE_OWNERSHIP.get(device_idx as usize) else {
+        return false;
+    };
+    let g1 = slot.generation.load(Ordering::Acquire);
+    if g1 != expected_gen || (g1 & 1) == 0 {
+        return false;
+    }
+    let owner = slot.owner_ns_id.load(Ordering::Acquire);
+    let g2 = slot.generation.load(Ordering::Acquire);
+    g1 == g2 && owner == expected_ns_id
+}
+
+// ============================================================================
 // Error Types
 // ============================================================================
 
@@ -317,6 +402,10 @@ pub struct NetNamespace {
     /// Parent namespace (None for root)
     parent: Option<Arc<NetNamespace>>,
 
+    /// Owning user namespace (Linux `struct net::user_ns`) used for per-ns
+    /// `CAP_NET_ADMIN` authorization (`ns_capable(net->user_ns, CAP_NET_ADMIN)`).
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+
     /// Nesting level (0 = root)
     level: u8,
 
@@ -421,6 +510,7 @@ impl NetNamespace {
         Self {
             id: NamespaceId::new(0),
             parent: None,
+            owner_user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
             level: 0,
             refcount: AtomicU32::new(1),
             devices: RwLock::new(BTreeSet::new()),
@@ -449,7 +539,7 @@ impl NetNamespace {
         }
     }
 
-    /// Create a new child namespace.
+    /// Create a new child namespace inheriting its parent's owning user namespace.
     ///
     /// Child namespaces start with only a loopback interface.
     /// Physical devices must be explicitly moved into child namespaces.
@@ -459,6 +549,15 @@ impl NetNamespace {
     /// Uses `NsCountGuard` to own the global namespace count until a concrete
     /// `NetNamespace` exists; ownership then transfers to `NetNamespace::drop`.
     pub fn new_child(parent: Arc<NetNamespace>) -> Result<Arc<Self>, NetNsError> {
+        let owner_user_ns = Arc::clone(&parent.owner_user_ns);
+        Self::new_child_in_user_ns(parent, owner_user_ns)
+    }
+
+    /// Create a new child network namespace owned by `owner_user_ns`.
+    pub fn new_child_in_user_ns(
+        parent: Arc<NetNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    ) -> Result<Arc<Self>, NetNsError> {
         if parent.level >= MAX_NET_NS_LEVEL {
             return Err(NetNsError::MaxDepthExceeded);
         }
@@ -516,6 +615,7 @@ impl NetNamespace {
         let child = Self {
             id: NamespaceId::new(id),
             parent: Some(parent.clone()),
+            owner_user_ns,
             level: parent.level.saturating_add(1),
             refcount: AtomicU32::new(1),
             devices: RwLock::new(BTreeSet::new()), // Empty - only loopback
@@ -588,6 +688,12 @@ impl NetNamespace {
         self.parent.is_none()
     }
 
+    /// Return the owning user namespace for per-namespace capability checks.
+    #[inline]
+    pub fn owner_user_ns(&self) -> &Arc<crate::user_namespace::UserNamespace> {
+        &self.owner_user_ns
+    }
+
     /// Get current reference count.
     #[inline]
     pub fn ref_count(&self) -> u32 {
@@ -616,38 +722,124 @@ impl NetNamespace {
 
     /// Add a device to this namespace.
     ///
-    /// Note: Device must be removed from its current namespace first.
+    /// For physical registry indices `< net::MAX_NET_DEVICES`, updates the
+    /// inverse atomic ownership table under `DEVICE_OWNERSHIP_LOCK` (refusing
+    /// to steal a device owned by another non-root namespace).
     pub fn add_device(&self, device_idx: u32) -> Result<(), NetNsError> {
-        let mut devices = self.devices.write();
-        if devices.contains(&device_idx) {
-            return Err(NetNsError::DeviceExists);
+        let mut quiesce_idx: Option<usize> = None;
+        {
+            let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+            if (device_idx as usize) < net::MAX_NET_DEVICES {
+                let current_owner = DEVICE_OWNERSHIP[device_idx as usize]
+                    .owner_ns_id
+                    .load(Ordering::Acquire);
+                if self.is_root() {
+                    if current_owner == 0
+                        && ((device_idx as usize) < net::device_count()
+                            || self.devices.read().contains(&device_idx))
+                    {
+                        return Err(NetNsError::DeviceExists);
+                    }
+                    if current_owner != 0 {
+                        return Err(NetNsError::DeviceExists);
+                    }
+                    self.devices.write().insert(device_idx);
+                    transition_device_owner_locked(device_idx as usize, 0);
+                    quiesce_idx = Some(device_idx as usize);
+                } else {
+                    if current_owner == self.id.raw() || current_owner != 0 {
+                        return Err(NetNsError::DeviceExists);
+                    }
+                    {
+                        let mut devices = self.devices.write();
+                        if devices.contains(&device_idx) {
+                            return Err(NetNsError::DeviceExists);
+                        }
+                        devices.insert(device_idx);
+                    }
+                    ROOT_NET_NAMESPACE.devices.write().remove(&device_idx);
+                    transition_device_owner_locked(device_idx as usize, self.id.raw());
+                    quiesce_idx = Some(device_idx as usize);
+                }
+            } else {
+                let mut devices = self.devices.write();
+                if devices.contains(&device_idx) {
+                    return Err(NetNsError::DeviceExists);
+                }
+                devices.insert(device_idx);
+            }
         }
-        devices.insert(device_idx);
+        if let Some(idx) = quiesce_idx {
+            net::quiesce_device_tx(idx);
+        }
         Ok(())
     }
 
     /// Remove a device from this namespace.
+    ///
+    /// For child namespaces owning a physical index `< net::MAX_NET_DEVICES`,
+    /// re-homes ownership back to the root namespace (ns 0), bumps the
+    /// ownership generation, and drains any in-flight TX via `quiesce_device_tx`
+    /// so no device is orphaned and no stale TX remains active.
     pub fn remove_device(&self, device_idx: u32) -> Result<(), NetNsError> {
-        let mut devices = self.devices.write();
-        if devices.remove(&device_idx) {
-            Ok(())
-        } else {
-            Err(NetNsError::DeviceNotFound)
+        let mut quiesce_idx: Option<usize> = None;
+        {
+            let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+            let removed = self.devices.write().remove(&device_idx);
+            if !removed {
+                return Err(NetNsError::DeviceNotFound);
+            }
+            if !self.is_root() && (device_idx as usize) < net::MAX_NET_DEVICES {
+                let current_owner = DEVICE_OWNERSHIP[device_idx as usize]
+                    .owner_ns_id
+                    .load(Ordering::Acquire);
+                if current_owner == self.id.raw() {
+                    transition_device_owner_locked(device_idx as usize, 0);
+                    quiesce_idx = Some(device_idx as usize);
+                }
+            }
         }
+        if let Some(idx) = quiesce_idx {
+            net::quiesce_device_tx(idx);
+        }
+        Ok(())
     }
 
     /// Check if device is in this namespace.
     pub fn has_device(&self, device_idx: u32) -> bool {
+        if self.is_root() && (device_idx as usize) < net::MAX_NET_DEVICES {
+            let owner_is_root =
+                device_ownership_snapshot(device_idx).is_some_and(|(owner, _)| owner == 0);
+            if (device_idx as usize) < net::device_count() {
+                return owner_is_root;
+            }
+            return owner_is_root && self.devices.read().contains(&device_idx);
+        }
         self.devices.read().contains(&device_idx)
     }
 
     /// Get list of devices in this namespace.
     pub fn devices(&self) -> Vec<u32> {
+        if self.is_root() {
+            let mut set = self.devices.read().clone();
+            let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
+            for idx in 0..reg_count {
+                if device_ownership_snapshot(idx as u32).is_some_and(|(owner, _)| owner == 0) {
+                    set.insert(idx as u32);
+                } else {
+                    set.remove(&(idx as u32));
+                }
+            }
+            return set.into_iter().collect();
+        }
         self.devices.read().iter().copied().collect()
     }
 
     /// Get number of devices in this namespace.
     pub fn device_count(&self) -> usize {
+        if self.is_root() {
+            return self.devices().len();
+        }
         self.devices.read().len()
     }
 
@@ -1082,6 +1274,14 @@ pub fn clone_net_namespace(parent: Arc<NetNamespace>) -> Result<Arc<NetNamespace
     NetNamespace::new_child(parent)
 }
 
+/// Create a new child network namespace owned by `owner_user_ns`.
+pub fn clone_net_namespace_in_user_ns(
+    parent: Arc<NetNamespace>,
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+) -> Result<Arc<NetNamespace>, NetNsError> {
+    NetNamespace::new_child_in_user_ns(parent, owner_user_ns)
+}
+
 /// Print namespace information for debugging.
 pub fn print_net_namespace_info(ns: &Arc<NetNamespace>) {
     kprintln!(
@@ -1125,6 +1325,22 @@ pub fn root_net_namespace() -> Arc<NetNamespace> {
 /// released (scoped block below) before `ns` drops, so `NetNamespace::Drop`'s
 /// NET_NS_BY_ID.write() cannot self-deadlock.
 pub fn net_ns_owns_device(ns_id: u64, device_idx: u32) -> bool {
+    if (device_idx as usize) < net::MAX_NET_DEVICES {
+        let Some((owner, _)) = device_ownership_snapshot(device_idx) else {
+            return false;
+        };
+        if owner != ns_id {
+            return false;
+        }
+        if ns_id == 0 {
+            return true;
+        }
+        let ns = {
+            let map = NET_NS_BY_ID.read();
+            map.get(&ns_id).and_then(|weak| weak.upgrade())
+        };
+        return ns.is_some_and(|ns| ns.has_device(device_idx));
+    }
     if ns_id == 0 {
         return true;
     }
@@ -1158,56 +1374,125 @@ pub fn lookup_net_ns(ns_id: u64) -> Option<Arc<NetNamespace>> {
     map.get(&ns_id).and_then(|weak| weak.upgrade())
 }
 
-/// Move a device from one namespace to another.
+/// Pure per-namespace `CAP_NET_ADMIN` predicate (`ns_capable(target->user_ns, CAP_NET_ADMIN)`).
+///
+/// A caller in `caller_user_ns` holding effective `CAP_NET_ADMIN` (or
+/// `CAP_SYS_ADMIN` / root-userns `CapRights::ADMIN`) has network-admin
+/// authority over `target` iff `caller_user_ns` is the same as or an ancestor
+/// of `target.owner_user_ns()`. A process inside a child or sibling user
+/// namespace is always denied over parent/root/sibling network namespaces.
+#[inline]
+pub fn caller_has_net_admin_in(
+    caller_user_ns: &crate::user_namespace::UserNamespace,
+    has_effective_net_admin: bool,
+    target: &NetNamespace,
+) -> bool {
+    has_effective_net_admin && caller_user_ns.is_same_or_ancestor_of(target.owner_user_ns())
+}
+
+/// Returns `true` iff the current process holds `CAP_NET_ADMIN` in `target`'s
+/// owning user namespace (`ns_capable(target->user_ns, CAP_NET_ADMIN)`).
+pub fn current_has_net_admin_in(target: &NetNamespace) -> bool {
+    let Some(pid) = crate::process::current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return false;
+    };
+    let (caller_user_ns, creds_arc, has_root_cap_admin) = {
+        let proc = proc_arc.lock();
+        (
+            Arc::clone(&proc.user_ns),
+            proc.shared_credentials(),
+            proc.user_ns.is_root() && proc.has_cap_rights(cap::CapRights::ADMIN),
+        )
+    };
+    let has_effective_net_admin = if has_root_cap_admin {
+        true
+    } else {
+        let auth = creds_arc.begin_authorization();
+        let creds = auth.read();
+        creds.has_cap(crate::process::CAP_NET_ADMIN) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+    };
+    caller_has_net_admin_in(&caller_user_ns, has_effective_net_admin, target)
+}
+
+/// Internal device-move core shared by [`move_device`] and unit tests.
+///
+/// Validates registration bounds (`device_idx < registered_count.min(MAX_NET_DEVICES)`),
+/// atomically moves `device_idx` from `from` to `to` under `DEVICE_OWNERSHIP_LOCK`
+/// while bumping the seqlock generation (`odd -> even -> odd`), and then runs
+/// `net::quiesce_device_tx()` outside the lock so no in-flight TX from `from`
+/// can remain active when this function returns.
+fn move_device_core(
+    device_idx: u32,
+    from: &Arc<NetNamespace>,
+    to: &Arc<NetNamespace>,
+    registered_count: usize,
+) -> Result<(), NetNsError> {
+    if from.id() == to.id() {
+        return Err(NetNsError::InvalidState);
+    }
+    let idx = device_idx as usize;
+    if idx >= net::MAX_NET_DEVICES || idx >= registered_count {
+        return Err(NetNsError::DeviceNotFound);
+    }
+
+    {
+        let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+        let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
+        if current_owner != from.id().raw() {
+            return Err(NetNsError::DeviceNotFound);
+        }
+        if !from.is_root() && !from.devices.read().contains(&device_idx) {
+            return Err(NetNsError::DeviceNotFound);
+        }
+        if !to.is_root() && to.devices.read().contains(&device_idx) {
+            return Err(NetNsError::DeviceExists);
+        }
+
+        if !from.is_root() {
+            from.devices.write().remove(&device_idx);
+        } else {
+            ROOT_NET_NAMESPACE.devices.write().remove(&device_idx);
+        }
+        if !to.is_root() {
+            to.devices.write().insert(device_idx);
+        }
+        transition_device_owner_locked(idx, to.id().raw());
+    }
+
+    // Strong TX drain barrier outside `DEVICE_OWNERSHIP_LOCK`: waits for any
+    // single in-flight `NetDevice::transmit()` that passed the sink check
+    // before the generation bump, while any pre-move token arriving afterwards
+    // fails closed with `TxError::FirewallDenied`.
+    net::quiesce_device_tx(idx);
+    Ok(())
+}
+
+/// Move a registered network device from `from` to `to`.
 ///
 /// # Security
 ///
-/// This operation requires CAP_NET_ADMIN in both the source and
-/// destination namespaces.
+/// Enforces per-namespace `CAP_NET_ADMIN` in **both** `from` and `to`
+/// (`current_has_net_admin_in(from) && current_has_net_admin_in(to)`).
 ///
-/// # R75-3 FIX
+/// # Phase I.3 TX/RX Revocation Contract
 ///
-/// Added permission check: requires CAP_ADMIN (CAP_NET_ADMIN equivalent)
-/// or root (euid == 0) to move devices between namespaces. Without this
-/// check, unprivileged processes could hijack network devices from the
-/// host namespace or inject devices into other namespaces.
-///
-/// # D1-ISO-NETNS-DATAPLANE: TX revocation contract
-///
-/// TX authorization linearizes at the ownership CHECK (`net_ns_owns_device`
-/// inside the net crate's `resolve_authorized_tx_device`), not at device
-/// enqueue. A transmit that passed the check before `move_device` returns may
-/// still hit the driver queue afterwards; the window is bounded by one
-/// in-flight `build_frame_and_transmit` / `transmit_prepared_reply` call (no
-/// handle caching across calls). Strong drain-before-return semantics would
-/// require a per-device ownership generation synchronized with driver
-/// enqueue — deliberately NOT implemented; do not claim drain semantics here.
+/// Updates the inverse atomic `DEVICE_OWNERSHIP` seqlock (bumping generation
+/// `odd -> even -> odd`) and then synchronizes with the per-device mutex via
+/// `net::quiesce_device_tx()`, guaranteeing that no frame from `from` can be
+/// enqueued onto the driver after `move_device` returns and no subsequent RX
+/// poll attributes frames to `from`.
 pub fn move_device(
     device_idx: u32,
     from: &Arc<NetNamespace>,
     to: &Arc<NetNamespace>,
 ) -> Result<(), NetNsError> {
-    // Security check - require CAP_NET_ADMIN (mapped to ADMIN) or root
-    let has_cap_admin = crate::process::current_has_cap_rights(cap::CapRights::ADMIN);
-    // Host-global gates must check host-mapped identity.
-    // Fail-closed: if we can't determine host identity, assume non-root.
-    let is_root = crate::current_is_host_root();
-    if !is_root && !has_cap_admin {
+    if !current_has_net_admin_in(from) || !current_has_net_admin_in(to) {
         return Err(NetNsError::PermissionDenied);
     }
-
-    // Remove from source namespace
-    from.remove_device(device_idx)?;
-
-    // Add to destination namespace
-    match to.add_device(device_idx) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // Rollback: put device back in source
-            let _ = from.add_device(device_idx);
-            Err(e)
-        }
-    }
+    move_device_core(device_idx, from, to, net::device_count())
 }
 
 // ============================================================================
@@ -1226,6 +1511,25 @@ impl Drop for NetNamespace {
         // immortal — a static Arc — so this fires for children only.)
         self.config_budget.close();
         if self.level > 0 {
+            // Phase I.3 (Blocker 5): re-home every physical device owned by
+            // this dying child namespace back to the root namespace (ns 0)
+            // before removing its registry row so no device is ever orphaned.
+            // Uses only the leaf `DEVICE_OWNERSHIP_LOCK` -> `self.devices`
+            // locks (safe in arbitrary Drop context, no allocation).
+            {
+                let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+                let mut owned = self.devices.write();
+                for &dev_idx in owned.iter() {
+                    let idx = dev_idx as usize;
+                    if idx < net::MAX_NET_DEVICES
+                        && DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire)
+                            == self.id.raw()
+                    {
+                        transition_device_owner_locked(idx, 0);
+                    }
+                }
+                owned.clear();
+            }
             // Remove the id -> namespace row so the
             // registry tracks live namespaces only. A stale Weak would upgrade
             // to None anyway (fail-closed at the gate), but removing keeps the
@@ -1884,26 +2188,118 @@ mod tests {
 
     #[test]
     fn test_device_management() {
-        let ns = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let root = ROOT_NET_NAMESPACE.clone();
+        let ns = clone_net_namespace(root.clone()).unwrap();
 
         // Add device
         assert!(ns.add_device(1).is_ok());
         assert!(ns.has_device(1));
         assert_eq!(ns.device_count(), 1);
+        assert!(net_ns_owns_device(ns.id().raw(), 1));
+        assert!(!net_ns_owns_device(0, 1));
 
         // Duplicate add fails
         assert!(matches!(ns.add_device(1), Err(NetNsError::DeviceExists)));
 
-        // Remove device
+        // Remove device re-homes back to root
         assert!(ns.remove_device(1).is_ok());
         assert!(!ns.has_device(1));
         assert_eq!(ns.device_count(), 0);
+        assert!(!net_ns_owns_device(ns.id().raw(), 1));
+        assert!(net_ns_owns_device(0, 1));
 
         // Remove non-existent fails
         assert!(matches!(
             ns.remove_device(1),
             Err(NetNsError::DeviceNotFound)
         ));
+
+        // Phase I.3: move_device_core ownership exclusivity, seqlock generation
+        // monotonicity, revocation, and Drop re-homing back to root.
+        let child_a = clone_net_namespace(root.clone()).unwrap();
+        let child_b = clone_net_namespace(root.clone()).unwrap();
+        let a_id = child_a.id().raw();
+        let b_id = child_b.id().raw();
+
+        let (owner0, gen0) = device_ownership_snapshot(0).expect("slot 0 snapshot");
+        assert_eq!(owner0, 0);
+        assert_eq!(gen0 & 1, 1);
+        assert!(device_ownership_matches(0, 0, gen0));
+
+        // Unregistered / out-of-range device index rejected with DeviceNotFound.
+        assert_eq!(
+            move_device_core(2, &root, &child_a, 2),
+            Err(NetNsError::DeviceNotFound)
+        );
+        // Same-namespace move rejected with InvalidState.
+        assert_eq!(
+            move_device_core(0, &root, &root, 2),
+            Err(NetNsError::InvalidState)
+        );
+
+        // Move device 0: root -> child_a.
+        assert_eq!(move_device_core(0, &root, &child_a, 2), Ok(()));
+        assert!(!net_ns_owns_device(0, 0));
+        assert!(net_ns_owns_device(a_id, 0));
+        let (owner1, gen1) = device_ownership_snapshot(0).expect("slot 0 after move to a");
+        assert_eq!(owner1, a_id);
+        assert_eq!(gen1, gen0 + 2);
+        assert!(!device_ownership_matches(0, 0, gen0));
+        assert!(device_ownership_matches(0, a_id, gen1));
+
+        // Root no longer owns device 0; moving from root again fails DeviceNotFound.
+        assert_eq!(
+            move_device_core(0, &root, &child_b, 2),
+            Err(NetNsError::DeviceNotFound)
+        );
+
+        // Move device 0: child_a -> child_b.
+        assert_eq!(move_device_core(0, &child_a, &child_b, 2), Ok(()));
+        assert!(!net_ns_owns_device(a_id, 0));
+        assert!(net_ns_owns_device(b_id, 0));
+        let (owner2, gen2) = device_ownership_snapshot(0).expect("slot 0 after move to b");
+        assert_eq!(owner2, b_id);
+        assert_eq!(gen2, gen1 + 2);
+        assert!(!device_ownership_matches(0, a_id, gen1));
+        assert!(device_ownership_matches(0, b_id, gen2));
+
+        // Drop child_b: device 0 must re-home automatically to root with bumped gen.
+        drop(child_b);
+        assert!(!net_ns_owns_device(b_id, 0));
+        assert!(net_ns_owns_device(0, 0));
+        let (owner3, gen3) = device_ownership_snapshot(0).expect("slot 0 after drop b");
+        assert_eq!(owner3, 0);
+        assert_eq!(gen3, gen2 + 2);
+        assert!(!device_ownership_matches(0, b_id, gen2));
+        assert!(device_ownership_matches(0, 0, gen3));
+
+        // Phase I.3 (Blocker 3): per-namespace CAP_NET_ADMIN matrix.
+        let root_uns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let child_uns_a =
+            crate::user_namespace::UserNamespace::new_child(root_uns.clone()).expect("child uns a");
+        let child_uns_b =
+            crate::user_namespace::UserNamespace::new_child(root_uns.clone()).expect("child uns b");
+        let grand_uns_a = crate::user_namespace::UserNamespace::new_child(child_uns_a.clone())
+            .expect("grand uns a");
+        let netns_ua =
+            clone_net_namespace_in_user_ns(root.clone(), child_uns_a.clone()).expect("netns_ua");
+        let netns_ub =
+            clone_net_namespace_in_user_ns(root.clone(), child_uns_b.clone()).expect("netns_ub");
+        let netns_ga = clone_net_namespace_in_user_ns(netns_ua.clone(), grand_uns_a.clone())
+            .expect("netns_ga");
+
+        // Root userns admin manages root and all descendant netns.
+        assert!(caller_has_net_admin_in(&root_uns, true, &root));
+        assert!(caller_has_net_admin_in(&root_uns, true, &netns_ua));
+        assert!(caller_has_net_admin_in(&root_uns, true, &netns_ga));
+        // Unprivileged caller denied everywhere.
+        assert!(!caller_has_net_admin_in(&root_uns, false, &root));
+        assert!(!caller_has_net_admin_in(&child_uns_a, false, &netns_ua));
+        // Child userns A admin manages own + grandchild netns, NEVER root or sibling B.
+        assert!(caller_has_net_admin_in(&child_uns_a, true, &netns_ua));
+        assert!(caller_has_net_admin_in(&child_uns_a, true, &netns_ga));
+        assert!(!caller_has_net_admin_in(&child_uns_a, true, &root));
+        assert!(!caller_has_net_admin_in(&child_uns_a, true, &netns_ub));
     }
 
     #[test]
