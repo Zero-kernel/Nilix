@@ -715,7 +715,7 @@ impl NetDevice for E1000Device {
         Ok(self.rx_ready.pop_front())
     }
 
-    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) {
+    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) -> bool {
         let _ = self.drain_rx_completions();
         while let Some(mut buf) = self.rx_ready.pop_front() {
             buf.reset();
@@ -727,6 +727,7 @@ impl NetDevice for E1000Device {
                 self.rx_recycle.push_back(buf);
             }
         }
+        self.rx_ready.is_empty()
     }
 
     fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize {

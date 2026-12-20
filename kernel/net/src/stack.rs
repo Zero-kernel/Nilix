@@ -4626,8 +4626,11 @@ pub fn set_root_lo_mtu(mtu: u32) -> Result<(), RouteError> {
     Ok(())
 }
 
-/// Update root namespace `eth0` IPv4 address (`SIOCSIFADDR`) and sync connected route.
-pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
+/// Validate that `ip` is a legal host IPv4 address under `prefix_len`.
+fn validate_root_ipv4_for_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), RouteError> {
+    if prefix_len == 0 || prefix_len > 32 {
+        return Err(RouteError::InvalidPrefix);
+    }
     if ip.is_unspecified()
         || ip.is_multicast()
         || ip.is_broadcast()
@@ -4636,16 +4639,48 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
     {
         return Err(RouteError::InvalidAddress);
     }
+    if prefix_len <= 30 {
+        let mask: u32 = u32::MAX << (32 - u32::from(prefix_len));
+        let host = u32::from_be_bytes(ip.octets()) & !mask;
+        if host == 0 || host == !mask {
+            return Err(RouteError::InvalidAddress);
+        }
+    }
+    Ok(())
+}
+
+/// Atomically validate and update root namespace `eth0` IPv4 address and subnet
+/// prefix length together (`RTM_NEWADDR`), publishing a single config and route
+/// update.
+pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), RouteError> {
+    validate_root_ipv4_for_prefix(ip, prefix_len)?;
     let state = net_state();
     let snap = {
         let mut cfg = state.config.lock();
-        if cfg.subnet_prefix_len <= 30 {
-            let mask: u32 = u32::MAX << (32 - u32::from(cfg.subnet_prefix_len));
-            let host = u32::from_be_bytes(ip.octets()) & !mask;
-            if host == 0 || host == !mask {
-                return Err(RouteError::InvalidAddress);
-            }
+        cfg.our_ip = ip;
+        cfg.subnet_prefix_len = prefix_len;
+        NetConfigSnapshot {
+            our_ip: cfg.our_ip,
+            our_mac: cfg.our_mac,
+            gateway_ip: cfg.gateway_ip,
+            gateway_mac: cfg.gateway_mac,
+            subnet_prefix_len: cfg.subnet_prefix_len,
         }
+    };
+    {
+        let mut rt = state.routes.lock();
+        rt.sync_connected_and_default(&snap);
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    Ok(())
+}
+
+/// Update root namespace `eth0` IPv4 address (`SIOCSIFADDR`) and sync connected route.
+pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
+    let state = net_state();
+    let snap = {
+        let mut cfg = state.config.lock();
+        validate_root_ipv4_for_prefix(ip, cfg.subnet_prefix_len)?;
         cfg.our_ip = ip;
         NetConfigSnapshot {
             our_ip: cfg.our_ip,
@@ -4671,6 +4706,7 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
     let state = net_state();
     let snap = {
         let mut cfg = state.config.lock();
+        validate_root_ipv4_for_prefix(cfg.our_ip, prefix_len)?;
         cfg.subnet_prefix_len = prefix_len;
         NetConfigSnapshot {
             our_ip: cfg.our_ip,
@@ -4967,9 +5003,9 @@ enum ResolvedDst {
     /// A deliverable L2 destination (neighbor entry, or the configured
     /// gateway for off-link routes).
     Mac(EthAddr),
-    /// On-link destination with no neighbor entry in a LIVE per-ns cache —
-    /// park-and-probe territory.
-    OnLinkMiss,
+    /// On-link destination or custom next-hop gateway IP with no neighbor entry
+    /// in a LIVE per-ns cache — park-and-probe territory for the carried IP.
+    OnLinkMiss(Ipv4Addr),
 }
 
 /// Resolve the L2 destination for `dst_ip` in namespace `net_ns_id`.
@@ -5031,7 +5067,7 @@ pub fn resolve_dst_mac(
 ) -> Result<EthAddr, TxError> {
     match resolve_dst_mac_inner(dst_ip, cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => Ok(mac),
-        ResolvedDst::OnLinkMiss => Err(TxError::NeighborUnresolved),
+        ResolvedDst::OnLinkMiss(_) => Err(TxError::NeighborUnresolved),
     }
 }
 
@@ -5076,6 +5112,11 @@ fn resolve_dst_mac_inner(
         }
     }
 
+    let has_static_gateway = !cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO;
+    if hop == NextHop::Gateway && custom_gw.is_none() && !has_static_gateway {
+        return Err(TxError::Unreachable);
+    }
+
     // Use actual kernel time for ARP cache TTL checks.
     // Previously hardcoded to 0, causing dynamic entries to never expire.
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
@@ -5086,11 +5127,14 @@ fn resolve_dst_mac_inner(
         Some(cache) => {
             let mut cache = cache.lock();
 
-            // Ensure gateway is always in cache. D3 NETNS-CONFIG:
-            // authoritative seed — the caller's config snapshot outranks
-            // the cache, healing a stale post-reconfiguration gateway
-            // entry (see ArpCache::seed_static_gateway).
-            let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            // Seed the static gateway mapping ONLY when a concrete gateway IP
+            // and MAC pair were explicitly configured for this link. Address-only
+            // configs (`gateway_ip = 0.0.0.0`, `gateway_mac = 00:..:00`) leave
+            // ARP unseeded so on-link peers and dynamically added gateways
+            // resolve through real ARP instead of a fabricated MAC.
+            if has_static_gateway {
+                let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            }
 
             if needs_arp {
                 if let Some(mac) = cache.lookup(arp_target, now_ms) {
@@ -5099,7 +5143,7 @@ fn resolve_dst_mac_inner(
                 // v2: no fallback, no metering, no probe claims — the TX
                 // path parks post-gate; the pub seam maps this to
                 // NeighborUnresolved.
-                return Ok(ResolvedDst::OnLinkMiss);
+                return Ok(ResolvedDst::OnLinkMiss(arp_target));
             }
         }
         None if net_ns_id == 0 && !crate::socket::netns_device_hooks_registered() => {
@@ -5113,11 +5157,9 @@ fn resolve_dst_mac_inner(
             let state = net_state();
             let mut cache = state.arp.lock();
 
-            // Ensure gateway is always in cache. D3 NETNS-CONFIG:
-            // authoritative seed — the caller's config snapshot outranks
-            // the cache, healing a stale post-reconfiguration gateway
-            // entry (see ArpCache::seed_static_gateway).
-            let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            if has_static_gateway {
+                let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            }
 
             if needs_arp {
                 if let Some(mac) = cache.lookup(arp_target, now_ms) {
@@ -5906,7 +5948,7 @@ fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
     }
     let dst_mac = match resolve_dst_mac_inner(ip_hdr.dst, &cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => mac,
-        ResolvedDst::OnLinkMiss => return Err(TxError::NeighborUnresolved),
+        ResolvedDst::OnLinkMiss(_) => return Err(TxError::NeighborUnresolved),
     };
     let frame =
         try_build_ethernet_frame_from_parts(dst_mac, cfg.our_mac, ETHERTYPE_IPV4, &[ip_pkt])
@@ -9640,7 +9682,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
     // the resolved HIT path.
     let dst_mac = match resolve_dst_mac_inner(dst_ip, &cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => mac,
-        ResolvedDst::OnLinkMiss => {
+        ResolvedDst::OnLinkMiss(arp_target) => {
             if gso_mss.is_some() {
                 // Never park a checksum-zeroed coalesced GSO super-segment across
                 // ARP resolution because `transmit_prepared_reply` transmits parked
@@ -9653,6 +9695,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
                 proto,
                 eth_src,
                 dst_ip,
+                arp_target,
                 payload,
                 transport,
                 net_ns_id,
@@ -9994,6 +10037,7 @@ fn park_on_link_miss(
     proto: Ipv4Proto,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
+    arp_target: Ipv4Addr,
     payload: &[u8],
     transport: ValidatedTransport,
     net_ns_id: u64,
@@ -10049,7 +10093,7 @@ fn park_on_link_miss(
         }
         {
             let guard = cache.lock();
-            if let Some(mac) = guard.lookup(dst_ip, now_ms) {
+            if let Some(mac) = guard.lookup(arp_target, now_ms) {
                 drop(guard);
                 if !reply.patch_dst_mac(mac) {
                     return Err(TxError::InvalidBuffer);
@@ -10082,7 +10126,7 @@ fn park_on_link_miss(
     }
 
     // (4) Park or late-hit; probe admission strictly post-gate.
-    park_or_resolve_late(&cache, reply, dst_ip, net_ns_id, cfg, now_ms)
+    park_or_resolve_late(&cache, reply, arp_target, net_ns_id, cfg, now_ms)
 }
 
 /// D3 PENDING-FRAME v2: under ONE cache-lock hold, either the neighbor was
@@ -14241,9 +14285,20 @@ mod rx_auth {
             self.dev.lock().mac_address()
         }
 
-        pub(super) fn flush_rx_for_ownership_change(&self, pool: Option<&BufPool>) {
+        pub(super) fn flush_rx_boundary_if_needed(
+            &self,
+            expected_ns_id: u64,
+            expected_gen: u64,
+            pool: Option<&BufPool>,
+        ) -> bool {
             let mut device = self.dev.lock();
-            device.flush_rx_for_ownership_change(pool);
+            super::flush_rx_boundary_under_device_lock(
+                &mut **device,
+                self.registry_index,
+                expected_ns_id,
+                expected_gen,
+                pool,
+            )
         }
 
         pub(super) fn service_completions(&self) {
@@ -14506,6 +14561,44 @@ pub(crate) fn rx_ingress_pool_if_ready() -> Option<&'static BufPool> {
     RX_INGRESS_POOL.get()
 }
 
+/// Generation-checked RX ownership-boundary flush running strictly under the
+/// per-device mutex `device`.
+///
+/// Shared between `quiesce_device_tx` (ordinary moves/adds/removes) and
+/// `rx_ingress_poll_locked` (fallback for `NetNamespace::Drop` teardown or
+/// incomplete drains) so each ownership transition drains **at most once** and
+/// never discards fresh frames that arrive for the new owner after the move
+/// returns.
+pub(crate) fn flush_rx_boundary_under_device_lock(
+    device: &mut dyn crate::NetDevice,
+    device_idx: usize,
+    expected_ns_id: u64,
+    expected_gen: u64,
+    pool: Option<&BufPool>,
+) -> bool {
+    let Some(slot) = LAST_RX_OWNER_GEN.get(device_idx) else {
+        return false;
+    };
+    if slot.load(Ordering::Acquire) == expected_gen {
+        return true;
+    }
+    let Ok(idx_u32) = u32::try_from(device_idx) else {
+        return false;
+    };
+    if !crate::socket::netns_device_ownership_matches(idx_u32, expected_ns_id, expected_gen) {
+        return false;
+    }
+    let drained = device.flush_rx_for_ownership_change(pool);
+    if drained
+        && crate::socket::netns_device_ownership_matches(idx_u32, expected_ns_id, expected_gen)
+    {
+        slot.store(expected_gen, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 /// Per-device off-stack scratch slots (`[Mutex<RxIngressScratch>; MAX_NET_DEVICES]`)
 /// so distinct NIC devices can poll concurrently on different CPUs while each
 /// individual device remains strictly non-reentrant via `try_lock()`.
@@ -14624,12 +14717,14 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         let mut scratch_guard = RxIngressScratchGuard(raw_scratch);
         let scratch = &mut *scratch_guard.0;
         // Phase I.3 RX ownership boundary: if this device's ownership generation
-        // advanced since the last poll (via `move_device`, `add_device`,
-        // `remove_device`, or `NetNamespace::Drop` re-homing after an
-        // unconfigured child skipped polling), reap and recycle any pre-boundary
-        // completions + ready frames before delivering traffic to the new owner.
+        // has not yet been drained (e.g. after `NetNamespace::Drop` re-homing or
+        // an incomplete prior drain), run the shared generation-checked flush
+        // under the device mutex before delivering traffic to the new owner.
+        // Ordinary moves already drained and advanced `LAST_RX_OWNER_GEN` inside
+        // `quiesce_device_tx`, so they skip this branch without discarding the
+        // new owner's first arriving packets.
         if LAST_RX_OWNER_GEN[dev_idx].load(Ordering::Acquire) != owner_gen {
-            dev.flush_rx_for_ownership_change(pool);
+            let drained = dev.flush_rx_boundary_if_needed(owner_ns_id, owner_gen, pool);
             if let Some(pool) = pool {
                 if let rx_auth::ReplenishOutcome::Attempted { requested, posted } =
                     dev.replenish_to_cap(pool)
@@ -14641,9 +14736,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     }
                 }
             }
-            if crate::socket::netns_device_ownership_matches(dev_idx_u32, owner_ns_id, owner_gen) {
-                LAST_RX_OWNER_GEN[dev_idx].store(owner_gen, Ordering::Release);
-            } else {
+            if !drained {
                 continue;
             }
         }

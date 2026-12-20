@@ -253,20 +253,20 @@ pub use stack::{
     rps_select_cpu, rps_select_cpu_with_mask, rps_set_cpu_mask, rps_xps_stats, rx_ingress_counters,
     rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered, rx_ingress_poll_throttled,
     rx_ingress_pool_stats, rx_napi_resched_pending, select_source_ip, set_root_eth0_flags,
-    set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2,
-    transmit_ipv6_multicast_udp, transmit_ipv6_multicast_udp_gso, transmit_mld_report,
-    transmit_mld_v1, transmit_prepared_reply, transmit_tcp_batch_opts,
-    transmit_tcp_batch_paced_opts, transmit_tcp_connect, transmit_tcp_connect_opts,
-    transmit_tcp_paced_opts, transmit_tcp_segment, transmit_tcp_segment_opts,
-    transmit_udp_datagram, transmit_udp_datagram_gso_opts, transmit_udp_datagram_gso_tos_opts,
-    transmit_udp_datagram_gso_tos_opts_if, transmit_udp_datagram_opts,
-    transmit_udp_datagram_tos_opts, transmit_udp_datagram_tos_opts_if, transmit_udp_multicast_opts,
-    transmit_udp_multicast_tos_opts, transmit_udp_multicast_tos_opts_if, tx_net_config,
-    xps_cpu_queue, xps_select_tx_queue, xps_set_cpu_queue, DropReason, NetConfigSnapshot,
-    NetRxSoftirqStats, NetStats, NextHop, PreparedReply, PreparedReplyTxError, ProcessResult,
-    RpsXpsStats, RxIngressCounters, RxIngressQuiesceGuard, RxPoolStats, MAX_TX_QUEUES,
-    NET_RX_BACKLOG_CAPACITY, NET_RX_SOFTIRQ_BUDGET, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP,
-    RX_INGRESS_POLL_BUDGET,
+    set_root_eth0_mtu, set_root_ipv4, set_root_ipv4_and_prefix, set_root_lo_mtu,
+    set_root_prefix_len, transmit_igmp_v2, transmit_ipv6_multicast_udp,
+    transmit_ipv6_multicast_udp_gso, transmit_mld_report, transmit_mld_v1, transmit_prepared_reply,
+    transmit_tcp_batch_opts, transmit_tcp_batch_paced_opts, transmit_tcp_connect,
+    transmit_tcp_connect_opts, transmit_tcp_paced_opts, transmit_tcp_segment,
+    transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_gso_opts,
+    transmit_udp_datagram_gso_tos_opts, transmit_udp_datagram_gso_tos_opts_if,
+    transmit_udp_datagram_opts, transmit_udp_datagram_tos_opts, transmit_udp_datagram_tos_opts_if,
+    transmit_udp_multicast_opts, transmit_udp_multicast_tos_opts,
+    transmit_udp_multicast_tos_opts_if, tx_net_config, xps_cpu_queue, xps_select_tx_queue,
+    xps_set_cpu_queue, DropReason, NetConfigSnapshot, NetRxSoftirqStats, NetStats, NextHop,
+    PreparedReply, PreparedReplyTxError, ProcessResult, RpsXpsStats, RxIngressCounters,
+    RxIngressQuiesceGuard, RxPoolStats, MAX_TX_QUEUES, NET_RX_BACKLOG_CAPACITY,
+    NET_RX_SOFTIRQ_BUDGET, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
 };
 pub use tcp::{
     build_tcp_segment, build_tcp_segment_with_options, calc_wscale, compute_tcp_checksum,
@@ -471,7 +471,8 @@ impl NetDeviceRegistry {
 
     /// Wait for any in-flight `NetDevice::transmit` call holding `device_idx`'s
     /// per-device mutex to finish and flush any pre-move completed/ready RX
-    /// frames, without ever exposing `NetDeviceHandle` outside the `net` crate.
+    /// frames once for the newly published ownership generation, without ever
+    /// exposing `NetDeviceHandle` outside the `net` crate.
     fn quiesce_device_lock(&self, device_idx: usize) {
         let handle = {
             let devices = self.devices.read();
@@ -481,8 +482,19 @@ impl NetDeviceRegistry {
                 .map(|d| d.device.clone())
         };
         if let Some(handle) = handle {
+            let owner_snap = u32::try_from(device_idx)
+                .ok()
+                .and_then(crate::socket::netns_device_ownership);
             let mut device = handle.lock();
-            device.flush_rx_for_ownership_change(crate::stack::rx_ingress_pool_if_ready());
+            if let Some((owner_ns_id, owner_gen)) = owner_snap {
+                let _ = crate::stack::flush_rx_boundary_under_device_lock(
+                    &mut **device,
+                    device_idx,
+                    owner_ns_id,
+                    owner_gen,
+                    crate::stack::rx_ingress_pool_if_ready(),
+                );
+            }
         }
     }
 }

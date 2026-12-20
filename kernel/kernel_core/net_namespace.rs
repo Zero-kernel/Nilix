@@ -1029,6 +1029,18 @@ impl NetNamespace {
     /// Takes the config mutex, releases it, THEN takes the ARP-cache mutex
     /// — strictly sequential leaf locks, never nested.
     pub fn set_net_config(&self, cfg: net::NetConfigSnapshot) -> Result<(), NetConfigError> {
+        self.apply_validated_net_config(cfg, false)
+    }
+
+    /// Internal validated configuration committer shared by [`Self::set_net_config`]
+    /// (strict static gateway required) and [`Self::configure_eth0_ipv4`] (which
+    /// permits an explicitly unset gateway `(0.0.0.0, 00:..:00)` so address-only
+    /// configuration never seeds a fabricated static gateway MAC into ARP).
+    fn apply_validated_net_config(
+        &self,
+        cfg: net::NetConfigSnapshot,
+        allow_unset_gateway: bool,
+    ) -> Result<(), NetConfigError> {
         if self.level == 0 {
             return Err(NetConfigError::RootImmutable);
         }
@@ -1038,47 +1050,42 @@ impl NetNamespace {
         if !is_configurable_unicast_mac(cfg.our_mac) {
             return Err(NetConfigError::InvalidSourceMac);
         }
-        if !is_configurable_unicast_mac(cfg.gateway_mac) {
-            return Err(NetConfigError::InvalidGatewayMac);
-        }
-        // Round-11: prefix-independent validity only — the exact
-        // subnet-relative check below owns broadcast/network rejection
-        // (the wire path's prefix-blind .255 heuristic would wrongly
-        // block RFC 3021 /31 endpoints and mid-subnet .255 hosts).
         if !is_configurable_host_ip(cfg.our_ip) {
             return Err(NetConfigError::InvalidSourceIp);
         }
-        if !is_configurable_host_ip(cfg.gateway_ip) {
-            return Err(NetConfigError::InvalidGatewayIp);
-        }
-        if cfg.gateway_ip == cfg.our_ip {
-            return Err(NetConfigError::GatewayIsSelf);
-        }
-        // On-link check. Prefix is 1..=32 here, so the shift is 0..=31 —
-        // never the undefined 32-bit shift.
         let mask: u32 = u32::MAX << (32 - u32::from(cfg.subnet_prefix_len));
         let our = u32::from_be_bytes(cfg.our_ip.octets());
-        let gw = u32::from_be_bytes(cfg.gateway_ip.octets());
-        if (our ^ gw) & mask != 0 {
-            return Err(NetConfigError::GatewayOffSubnet);
-        }
-        // D3 round-10 FIX: prefix-relative validation — `is_valid_source`
-        // has no prefix, so it cannot see subnet-specific special
-        // addresses (e.g. 10.83.0.63/26 is a directed broadcast and
-        // 10.83.0.0/26 a network address, both generically "valid"). For
-        // ordinary subnets (/1../30) the all-zeros host part is the
-        // network address and the all-ones host part the directed
-        // broadcast — neither is a host. /31 (RFC 3021 point-to-point:
-        // both values ARE hosts) and /32 are deliberately exempt.
         if cfg.subnet_prefix_len <= 30 {
             let host_mask = !mask;
             let our_host = our & host_mask;
             if our_host == 0 || our_host == host_mask {
                 return Err(NetConfigError::InvalidSourceIp);
             }
-            let gw_host = gw & host_mask;
-            if gw_host == 0 || gw_host == host_mask {
+        }
+
+        let gateway_unset = allow_unset_gateway
+            && cfg.gateway_ip.is_unspecified()
+            && cfg.gateway_mac == net::EthAddr::ZERO;
+        if !gateway_unset {
+            if !is_configurable_unicast_mac(cfg.gateway_mac) {
+                return Err(NetConfigError::InvalidGatewayMac);
+            }
+            if !is_configurable_host_ip(cfg.gateway_ip) {
                 return Err(NetConfigError::InvalidGatewayIp);
+            }
+            if cfg.gateway_ip == cfg.our_ip {
+                return Err(NetConfigError::GatewayIsSelf);
+            }
+            let gw = u32::from_be_bytes(cfg.gateway_ip.octets());
+            if (our ^ gw) & mask != 0 {
+                return Err(NetConfigError::GatewayOffSubnet);
+            }
+            if cfg.subnet_prefix_len <= 30 {
+                let host_mask = !mask;
+                let gw_host = gw & host_mask;
+                if gw_host == 0 || gw_host == host_mask {
+                    return Err(NetConfigError::InvalidGatewayIp);
+                }
             }
         }
 
@@ -1094,14 +1101,6 @@ impl NetNamespace {
         }
         // Reconfiguration flush (config mutex already released; see the
         // lock-context doc). Capacity and its budget charge are retained.
-        // A bounded in-flight send from the OLD configuration generation
-        // may re-seed the old gateway mapping after this flush — that is
-        // self-healing, not persistent: every send re-asserts its own
-        // snapshot's gateway via ArpCache::seed_static_gateway (round-10).
-        // D3 PENDING-FRAME v2: parked frames embed the old identity — the
-        // flush RETURNS them and their heap-releasing drop runs strictly
-        // after the cache mutex (the guard is a temporary that ends with
-        // the statement).
         let flushed = self.arp_cache.lock().clear_all();
         drop(flushed);
         Ok(())
@@ -1209,6 +1208,14 @@ impl NetNamespace {
     ///
     /// Used by both `SIOCSIFADDR` (`prefix_len = None`, defaults to `/24` on
     /// initial setup) and `RTM_NEWADDR` (`prefix_len = Some(ifa_prefixlen)`).
+    ///
+    /// - Rebinds `our_mac` to the currently owned primary physical NIC first
+    ///   (falling back to an existing configured MAC or root MAC only in
+    ///   headless setups with no registered physical NICs).
+    /// - Leaves the static gateway unset (`0.0.0.0` / `00:..:00`) for
+    ///   address-only setup so on-link peers and subsequently added gateway
+    ///   routes resolve via real ARP instead of a copied/fabricated MAC.
+    /// - Validates root IP + prefix atomically via `net::set_root_ipv4_and_prefix`.
     pub fn configure_eth0_ipv4(
         &self,
         ip: net::Ipv4Addr,
@@ -1218,14 +1225,10 @@ impl NetNamespace {
             return Err(net::RouteError::NotFound);
         }
         if self.level == 0 {
-            if let Some(p) = prefix_len {
-                if p == 0 || p > 32 {
-                    return Err(net::RouteError::InvalidPrefix);
-                }
-                net::set_root_ipv4(ip)?;
-                return net::set_root_prefix_len(p);
-            }
-            return net::set_root_ipv4(ip);
+            return match prefix_len {
+                Some(p) => net::set_root_ipv4_and_prefix(ip, p),
+                None => net::set_root_ipv4(ip),
+            };
         }
         if !is_configurable_host_ip(ip) {
             return Err(net::RouteError::InvalidAddress);
@@ -1238,72 +1241,47 @@ impl NetNamespace {
             return Err(net::RouteError::InvalidPrefix);
         }
 
-        let root_cfg = net::network_config();
-        let our_mac = existing
-            .map(|c| c.our_mac)
-            .or_else(|| {
-                self.owned_physical_device_index()
-                    .and_then(|idx| net::device_mac_by_index(idx as usize))
-                    .map(net::EthAddr)
-            })
-            .or_else(|| (net::device_count() == 0).then_some(root_cfg.our_mac))
+        // Always bind to the currently owned physical NIC's MAC first so moving
+        // `eth0` out and `eth1` into the same child updates `our_mac` cleanly;
+        // preserve configured MAC fallback for headless setups (`device_count == 0`).
+        let our_mac = self
+            .owned_physical_device_index()
+            .and_then(|idx| net::device_mac_by_index(idx as usize))
+            .map(net::EthAddr)
+            .or_else(|| existing.map(|c| c.our_mac))
+            .or_else(|| (net::device_count() == 0).then(|| net::network_config().our_mac))
             .unwrap_or(net::EthAddr::ZERO);
 
-        let ip_u32 = u32::from_be_bytes(ip.octets());
-        let gateway_ip = if eff_prefix == 32 {
-            // `/32` cannot host a distinct on-subnet gateway; let `set_net_config`
-            // reject it cleanly without mutating state.
-            ip
-        } else {
-            let mask: u32 = u32::MAX << (32 - u32::from(eff_prefix));
-            let host_mask = !mask;
-            let on_subnet_valid_gw = |cand: net::Ipv4Addr| -> bool {
-                if cand == ip || !is_configurable_host_ip(cand) {
-                    return false;
-                }
-                let gw_u32 = u32::from_be_bytes(cand.octets());
-                if (gw_u32 ^ ip_u32) & mask != 0 {
-                    return false;
-                }
-                if eff_prefix <= 30 {
-                    let host = gw_u32 & host_mask;
-                    host != 0 && host != host_mask
+        // Preserve a previously configured static `(gateway_ip, gateway_mac)`
+        // ONLY when the same physical link MAC is still bound and that gateway
+        // remains a valid distinct on-subnet host. Never fabricate a gateway IP
+        // or copy root's gateway MAC onto another link/subnet.
+        let (gateway_ip, gateway_mac) = match existing {
+            Some(prev)
+                if prev.our_mac == our_mac
+                    && !prev.gateway_ip.is_unspecified()
+                    && is_configurable_unicast_mac(prev.gateway_mac)
+                    && is_configurable_host_ip(prev.gateway_ip)
+                    && prev.gateway_ip != ip =>
+            {
+                let mask: u32 = u32::MAX << (32 - u32::from(eff_prefix));
+                let ip_u32 = u32::from_be_bytes(ip.octets());
+                let gw_u32 = u32::from_be_bytes(prev.gateway_ip.octets());
+                let on_subnet = (gw_u32 ^ ip_u32) & mask == 0;
+                let host_ok = if eff_prefix <= 30 {
+                    let host = gw_u32 & !mask;
+                    host != 0 && host != !mask
                 } else {
                     true
-                }
-            };
-            if let Some(prev) = existing {
-                if on_subnet_valid_gw(prev.gateway_ip) {
-                    prev.gateway_ip
-                } else if on_subnet_valid_gw(root_cfg.gateway_ip) {
-                    root_cfg.gateway_ip
-                } else if eff_prefix == 31 {
-                    net::Ipv4Addr((ip_u32 ^ 1).to_be_bytes())
+                };
+                if on_subnet && host_ok {
+                    (prev.gateway_ip, prev.gateway_mac)
                 } else {
-                    let net_base = ip_u32 & mask;
-                    let first = net_base | 1;
-                    let gw_u32 = if first != ip_u32 { first } else { net_base | 2 };
-                    net::Ipv4Addr(gw_u32.to_be_bytes())
+                    (net::Ipv4Addr::UNSPECIFIED, net::EthAddr::ZERO)
                 }
-            } else if on_subnet_valid_gw(root_cfg.gateway_ip) {
-                root_cfg.gateway_ip
-            } else if eff_prefix == 31 {
-                net::Ipv4Addr((ip_u32 ^ 1).to_be_bytes())
-            } else {
-                let net_base = ip_u32 & mask;
-                let first = net_base | 1;
-                let gw_u32 = if first != ip_u32 { first } else { net_base | 2 };
-                net::Ipv4Addr(gw_u32.to_be_bytes())
             }
+            _ => (net::Ipv4Addr::UNSPECIFIED, net::EthAddr::ZERO),
         };
-
-        let gateway_mac = existing
-            .map(|c| c.gateway_mac)
-            .filter(|&m| is_configurable_unicast_mac(m))
-            .or_else(|| {
-                is_configurable_unicast_mac(root_cfg.gateway_mac).then_some(root_cfg.gateway_mac)
-            })
-            .unwrap_or(net::EthAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]));
 
         let candidate = net::NetConfigSnapshot {
             our_ip: ip,
@@ -1312,16 +1290,17 @@ impl NetNamespace {
             gateway_mac,
             subnet_prefix_len: eff_prefix,
         };
-        self.set_net_config(candidate).map_err(|e| match e {
-            NetConfigError::InvalidPrefix => net::RouteError::InvalidPrefix,
-            NetConfigError::GatewayOffSubnet
-            | NetConfigError::GatewayIsSelf
-            | NetConfigError::InvalidGatewayIp
-            | NetConfigError::InvalidGatewayMac => net::RouteError::InvalidGateway,
-            NetConfigError::InvalidSourceIp
-            | NetConfigError::InvalidSourceMac
-            | NetConfigError::RootImmutable => net::RouteError::InvalidAddress,
-        })
+        self.apply_validated_net_config(candidate, true)
+            .map_err(|e| match e {
+                NetConfigError::InvalidPrefix => net::RouteError::InvalidPrefix,
+                NetConfigError::GatewayOffSubnet
+                | NetConfigError::GatewayIsSelf
+                | NetConfigError::InvalidGatewayIp
+                | NetConfigError::InvalidGatewayMac => net::RouteError::InvalidGateway,
+                NetConfigError::InvalidSourceIp
+                | NetConfigError::InvalidSourceMac
+                | NetConfigError::RootImmutable => net::RouteError::InvalidAddress,
+            })
     }
 
     /// Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.
@@ -1661,11 +1640,34 @@ fn move_device_core(
         transition_device_owner_locked(idx, to.id().raw());
     }
 
-    // Strong TX drain barrier outside `DEVICE_OWNERSHIP_LOCK`: waits for any
-    // single in-flight `NetDevice::transmit()` that passed the sink check
-    // before the generation bump, while any pre-move token arriving afterwards
-    // fails closed with `TxError::FirewallDenied`.
+    // Strong TX drain + one-shot RX ownership-boundary barrier outside
+    // `DEVICE_OWNERSHIP_LOCK`: waits for any single in-flight `NetDevice::transmit()`
+    // that passed the sink check before the generation bump, while any pre-move
+    // token arriving afterwards fails closed with `TxError::FirewallDenied`.
     net::quiesce_device_tx(idx);
+
+    // If a child destination already carried an older `net_config` (e.g. from a
+    // previous NIC that was moved out), rebind `our_mac` to the currently owned
+    // primary physical NIC's hardware MAC and clear any stale static gateway
+    // mapping from the prior link.
+    if !to.is_root() {
+        if let (Some(prev), Some(primary_idx)) = (to.net_config(), to.owned_physical_device_index())
+        {
+            if let Some(hw_mac) = net::device_mac_by_index(primary_idx as usize) {
+                let hw_eth = net::EthAddr(hw_mac);
+                if prev.our_mac != hw_eth && is_configurable_unicast_mac(hw_eth) {
+                    let rebound = net::NetConfigSnapshot {
+                        our_ip: prev.our_ip,
+                        our_mac: hw_eth,
+                        gateway_ip: net::Ipv4Addr::UNSPECIFIED,
+                        gateway_mac: net::EthAddr::ZERO,
+                        subnet_prefix_len: prev.subnet_prefix_len,
+                    };
+                    let _ = to.apply_validated_net_config(rebound, true);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2158,17 +2160,14 @@ pub fn lookup_netns_sysfs_iface(
             up: true,
         }));
     }
-    if name == "eth0" && (ns.net_config().is_some() || ns_id == 0) {
-        let cfg = ns
-            .net_config()
-            .or_else(|| (ns_id == 0).then(net::network_config));
+    if name == "eth0" && ns.has_physical_eth0() {
         let flags = ns.eth0_flags();
         return Ok(Some(SysfsNetIfaceSnapshot {
             name: try_copy_string("eth0")?,
             ifindex: net::IFINDEX_ETH0,
             mtu: ns.eth0_mtu(),
             flags,
-            mac: cfg.map(|c| c.our_mac.0).unwrap_or([0u8; 6]),
+            mac: ns.physical_eth0_mac(),
             arphrd: net::packet_sock::ARPHRD_ETHER,
             up: (flags & net::IFF_UP) != 0,
         }));
@@ -2497,16 +2496,19 @@ mod tests {
         assert!(!caller_has_net_admin_in(&child_uns_a, true, &netns_ub));
 
         // Initial eth0 configuration path on child namespaces validates through
-        // `set_net_config` and keeps traffic disabled (`net_config == None`) on error.
+        // `apply_validated_net_config` and keeps traffic disabled (`net_config == None`) on error.
         let cfg_child = clone_net_namespace(root.clone()).unwrap();
         assert!(!cfg_child.has_physical_eth0());
+        assert!(lookup_netns_sysfs_iface(&cfg_child, "eth0")
+            .unwrap()
+            .is_none());
         assert_eq!(
             cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 10]), Some(24)),
             Err(net::RouteError::NotFound)
         );
         assert!(cfg_child.net_config().is_none());
 
-        // Invalid address/prefix fails closed without populating `net_config`.
+        // Strict `set_net_config` preserves concrete gateway requirement.
         let valid_cfg = net::NetConfigSnapshot {
             our_ip: net::Ipv4Addr([10, 88, 0, 10]),
             our_mac: net::EthAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]),
@@ -2516,10 +2518,14 @@ mod tests {
         };
         assert_eq!(cfg_child.set_net_config(valid_cfg), Ok(()));
         assert!(cfg_child.has_physical_eth0());
-        // Reject /32 and broadcast addresses without corrupting existing config.
-        assert!(cfg_child
-            .configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 20]), Some(32))
-            .is_err());
+        assert_eq!(
+            lookup_netns_sysfs_iface(&cfg_child, "eth0")
+                .unwrap()
+                .expect("eth0 sysfs lookup")
+                .mac,
+            valid_cfg.our_mac.0
+        );
+        // Reject directed broadcast without corrupting existing config.
         assert!(cfg_child
             .configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 255]), Some(24))
             .is_err());
@@ -2527,7 +2533,8 @@ mod tests {
             cfg_child.net_config().unwrap().our_ip,
             net::Ipv4Addr([10, 88, 0, 10])
         );
-        // Valid reconfiguration succeeds and preserves concrete unicast MAC.
+        // Moving to a different subnet leaves gateway unset (0.0.0.0 / 00:..:00)
+        // rather than fabricating a gateway IP or copying root's gateway MAC.
         assert_eq!(
             cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 1, 25]), Some(24)),
             Ok(())
@@ -2536,7 +2543,24 @@ mod tests {
         assert_eq!(updated.our_ip, net::Ipv4Addr([10, 88, 1, 25]));
         assert_eq!(updated.our_mac, valid_cfg.our_mac);
         assert_eq!(updated.subnet_prefix_len, 24);
-        assert_eq!(updated.gateway_ip, net::Ipv4Addr([10, 88, 1, 1]));
+        assert_eq!(updated.gateway_ip, net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(updated.gateway_mac, net::EthAddr::ZERO);
+
+        // Root joint IP + prefix validation rejects directed broadcasts under
+        // the requested prefix and accepts valid mid-subnet hosts.
+        let orig_root = net::network_config();
+        assert_eq!(
+            net::set_root_ipv4_and_prefix(net::Ipv4Addr([10, 0, 2, 127]), 25),
+            Err(net::RouteError::InvalidAddress)
+        );
+        assert_eq!(
+            net::set_root_ipv4_and_prefix(net::Ipv4Addr([10, 0, 3, 0]), 23),
+            Ok(())
+        );
+        assert_eq!(
+            net::set_root_ipv4_and_prefix(orig_root.our_ip, orig_root.subnet_prefix_len),
+            Ok(())
+        );
     }
 
     #[test]

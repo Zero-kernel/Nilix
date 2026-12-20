@@ -1210,9 +1210,9 @@ impl NetDevice for VirtioNetDevice {
         result
     }
 
-    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) {
+    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) -> bool {
         if self.teardown_complete || self.queue_fault_pending {
-            return;
+            return true;
         }
         let recycle_one = |this: &mut Self, mut buf: NetBuf| {
             buf.reset();
@@ -1224,15 +1224,39 @@ impl NetDevice for VirtioNetDevice {
                 this.rx_recycle.push(buf);
             }
         };
-        while let Ok(Some(buf)) = self.pop_rx_used(pool) {
-            recycle_one(self, buf);
+        let max_steps = usize::from(self.rx_queue.size()).max(1);
+        let mut ring_drained = false;
+        for _ in 0..max_steps {
+            match self.pop_rx_used(pool) {
+                Ok(Some(buf)) => recycle_one(self, buf),
+                Ok(None) => {
+                    ring_drained = true;
+                    break;
+                }
+                // `pop_rx_used` already consumed the bad completion, freed its
+                // descriptors, and recycled its buffer; keep draining older
+                // completions behind it within the ring bound.
+                Err(RxError::InvalidPacket) => continue,
+                Err(_) => {
+                    if self.queue_fault_pending
+                        || self.rx_queue.is_fatal()
+                        || self.tx_queue.is_fatal()
+                    {
+                        self.queue_fault_pending = true;
+                        ring_drained = true;
+                    }
+                    break;
+                }
+            }
         }
         while let Some(buf) = self.rx_ready.pop_front() {
             recycle_one(self, buf);
         }
         if self.queue_fault_pending || self.rx_queue.is_fatal() || self.tx_queue.is_fatal() {
             self.queue_fault_pending = true;
+            return true;
         }
+        ring_drained && self.rx_ready.is_empty()
     }
 
     fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize {
