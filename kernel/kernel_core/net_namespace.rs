@@ -237,6 +237,39 @@ pub enum NetConfigError {
     GatewayIsSelf,
 }
 
+/// Netlink / ioctl address-update flags for [`NetNamespace::configure_eth0_ipv4_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eth0AddrFlags {
+    pub excl: bool,
+    pub replace: bool,
+}
+
+impl Eth0AddrFlags {
+    pub const REPLACE: Self = Self {
+        excl: false,
+        replace: true,
+    };
+}
+
+/// Errors returned by [`NetNamespace::configure_eth0_ipv4_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eth0AddrError {
+    /// Namespace does not currently own a physical `eth0` link.
+    NoDevice,
+    /// `NLM_F_EXCL` rejected an already-configured address.
+    Exists,
+    /// Multi-address addition without `NLM_F_REPLACE` is unsupported on `eth0`.
+    NotSupported,
+    /// Address, prefix, or routing-table capacity validation failed.
+    Route(net::RouteError),
+}
+
+enum Eth0ApplyError {
+    NoDevice,
+    Config(NetConfigError),
+    Route(net::RouteError),
+}
+
 /// D3 NETNS-CONFIG: a MAC a namespace may be CONFIGURED with — a concrete
 /// unicast address only. Zero (autodetect-pending) is a root-only state,
 /// and any address with the I/G bit set (multicast, including broadcast)
@@ -466,6 +499,14 @@ pub struct NetNamespace {
     /// fallback (Codex round-9). Mutation is child-only via
     /// [`Self::set_net_config`]; nothing mutates the global config.
     ///
+    /// Serializes `eth0` configuration updates (`set_net_config`,
+    /// `configure_eth0_ipv4_checked`, `set_eth0_prefix_len`) against concurrent
+    /// `RTM_NEWADDR`/`SIOCSIFADDR` calls and post-move NIC rebinding/cleanup.
+    /// Lock order: strictly above `net_config`, `route_table`, `arp_cache`,
+    /// and `net::device_mac_by_index`; never nested across two namespaces and
+    /// never acquired while holding `DEVICE_OWNERSHIP_LOCK` or `NET_NS_BY_ID`.
+    eth0_config_lock: Mutex<()>,
+
     /// Tiny inline `Copy` value behind a leaf mutex — no heap, no
     /// `config_budget` interaction.
     net_config: Mutex<Option<net::NetConfigSnapshot>>,
@@ -539,6 +580,7 @@ impl NetNamespace {
                 Arc::clone(&config_budget),
             ))),
             config_budget,
+            eth0_config_lock: Mutex::new(()),
             // D3 NETNS-CONFIG: root NEVER stores a config here — the
             // ns_net_config hook delegates ns 0 to the net crate's global
             // config (single authority, see the field doc).
@@ -639,6 +681,7 @@ impl NetNamespace {
             has_loopback: true,
             arp_cache,
             config_budget,
+            eth0_config_lock: Mutex::new(()),
             // D3 NETNS-CONFIG: children are born UNCONFIGURED — TX fails
             // closed (LinkDown) until set_net_config gives this namespace
             // its own identity. No inherited addressing: inheriting the
@@ -824,8 +867,11 @@ impl NetNamespace {
         }
         if let Some(idx) = quiesce_idx {
             net::quiesce_device_tx(idx);
-            if !self.is_root() && self.has_physical_eth0() {
-                self.rebind_primary_physical_mac_if_changed();
+            if !self.is_root() {
+                let _cfg_guard = self.eth0_config_lock.lock();
+                if self.has_physical_eth0() {
+                    self.rebind_primary_physical_mac_if_changed_locked();
+                }
             }
         }
         Ok(())
@@ -834,8 +880,8 @@ impl NetNamespace {
     /// Rebind this child namespace's `net_config.our_mac` to the currently owned
     /// primary physical NIC when its hardware MAC changed (e.g. a different NIC
     /// became primary after moving devices in or out), clearing any stale static
-    /// gateway and flushing the ARP cache.
-    fn rebind_primary_physical_mac_if_changed(&self) {
+    /// gateway and flushing the ARP cache. Caller MUST hold `self.eth0_config_lock`.
+    fn rebind_primary_physical_mac_if_changed_locked(&self) {
         if self.is_root() {
             return;
         }
@@ -852,15 +898,16 @@ impl NetNamespace {
                         gateway_mac: net::EthAddr::ZERO,
                         subnet_prefix_len: prev.subnet_prefix_len,
                     };
-                    let _ = self.apply_validated_net_config(rebound, true);
+                    let _ = self.apply_validated_net_config_locked(rebound, true, false);
                 }
             }
         }
     }
 
     /// Clear a child namespace's `eth0` configuration, routes, and ARP cache
-    /// when its last physical NIC is moved out via `move_device`.
-    fn clear_eth0_state_after_last_nic_moved(&self) {
+    /// when its last physical NIC is moved out via `move_device`. Caller MUST
+    /// hold `self.eth0_config_lock`.
+    fn clear_eth0_state_after_last_nic_moved_locked(&self) {
         if self.is_root() {
             return;
         }
@@ -1073,29 +1120,45 @@ impl NetNamespace {
     /// Takes the config mutex, releases it, THEN takes the ARP-cache mutex
     /// — strictly sequential leaf locks, never nested.
     pub fn set_net_config(&self, cfg: net::NetConfigSnapshot) -> Result<(), NetConfigError> {
-        self.apply_validated_net_config(cfg, false)
+        let _cfg_guard = self.eth0_config_lock.lock();
+        self.apply_validated_net_config_locked(cfg, false, false)
+            .map_err(|e| match e {
+                Eth0ApplyError::Config(ce) => ce,
+                // `set_net_config` preserves its historical signature; route table
+                // overflow on direct internal calls should not happen on fresh
+                // children, and falls back to `InvalidSourceIp` if ever hit.
+                Eth0ApplyError::Route(_) | Eth0ApplyError::NoDevice => {
+                    NetConfigError::InvalidSourceIp
+                }
+            })
     }
 
     /// Internal validated configuration committer shared by [`Self::set_net_config`]
-    /// (strict static gateway required) and [`Self::configure_eth0_ipv4`] (which
-    /// permits an explicitly unset gateway `(0.0.0.0, 00:..:00)` so address-only
-    /// configuration never seeds a fabricated static gateway MAC into ARP).
-    fn apply_validated_net_config(
+    /// (strict static gateway required) and [`Self::configure_eth0_ipv4_checked`]
+    /// (which permits an explicitly unset gateway `(0.0.0.0, 00:..:00)` so
+    /// address-only configuration never seeds a fabricated static gateway MAC
+    /// into ARP).
+    ///
+    /// Caller MUST hold `self.eth0_config_lock`. Reserves and installs connected
+    /// route capacity BEFORE publishing `net_config` so `RouteError::TableFull`
+    /// leaves existing addressing and routes completely unchanged.
+    fn apply_validated_net_config_locked(
         &self,
         cfg: net::NetConfigSnapshot,
         allow_unset_gateway: bool,
-    ) -> Result<(), NetConfigError> {
+        require_physical_eth0: bool,
+    ) -> Result<(), Eth0ApplyError> {
         if self.level == 0 {
-            return Err(NetConfigError::RootImmutable);
+            return Err(Eth0ApplyError::Config(NetConfigError::RootImmutable));
         }
         if cfg.subnet_prefix_len == 0 || cfg.subnet_prefix_len > 32 {
-            return Err(NetConfigError::InvalidPrefix);
+            return Err(Eth0ApplyError::Config(NetConfigError::InvalidPrefix));
         }
         if !is_configurable_unicast_mac(cfg.our_mac) {
-            return Err(NetConfigError::InvalidSourceMac);
+            return Err(Eth0ApplyError::Config(NetConfigError::InvalidSourceMac));
         }
         if !is_configurable_host_ip(cfg.our_ip) {
-            return Err(NetConfigError::InvalidSourceIp);
+            return Err(Eth0ApplyError::Config(NetConfigError::InvalidSourceIp));
         }
         let mask: u32 = u32::MAX << (32 - u32::from(cfg.subnet_prefix_len));
         let our = u32::from_be_bytes(cfg.our_ip.octets());
@@ -1103,7 +1166,7 @@ impl NetNamespace {
             let host_mask = !mask;
             let our_host = our & host_mask;
             if our_host == 0 || our_host == host_mask {
-                return Err(NetConfigError::InvalidSourceIp);
+                return Err(Eth0ApplyError::Config(NetConfigError::InvalidSourceIp));
             }
         }
 
@@ -1112,36 +1175,49 @@ impl NetNamespace {
             && cfg.gateway_mac == net::EthAddr::ZERO;
         if !gateway_unset {
             if !is_configurable_unicast_mac(cfg.gateway_mac) {
-                return Err(NetConfigError::InvalidGatewayMac);
+                return Err(Eth0ApplyError::Config(NetConfigError::InvalidGatewayMac));
             }
             if !is_configurable_host_ip(cfg.gateway_ip) {
-                return Err(NetConfigError::InvalidGatewayIp);
+                return Err(Eth0ApplyError::Config(NetConfigError::InvalidGatewayIp));
             }
             if cfg.gateway_ip == cfg.our_ip {
-                return Err(NetConfigError::GatewayIsSelf);
+                return Err(Eth0ApplyError::Config(NetConfigError::GatewayIsSelf));
             }
             let gw = u32::from_be_bytes(cfg.gateway_ip.octets());
             if (our ^ gw) & mask != 0 {
-                return Err(NetConfigError::GatewayOffSubnet);
+                return Err(Eth0ApplyError::Config(NetConfigError::GatewayOffSubnet));
             }
             if cfg.subnet_prefix_len <= 30 {
                 let host_mask = !mask;
                 let gw_host = gw & host_mask;
                 if gw_host == 0 || gw_host == host_mask {
-                    return Err(NetConfigError::InvalidGatewayIp);
+                    return Err(Eth0ApplyError::Config(NetConfigError::InvalidGatewayIp));
                 }
             }
         }
 
-        {
-            *self.net_config.lock() = Some(cfg);
+        if require_physical_eth0 && !self.has_physical_eth0() {
+            return Err(Eth0ApplyError::NoDevice);
         }
+
+        // Sync routes FIRST (fallible capacity reservation) so a full routing
+        // table never publishes an address without its connected subnet route.
         {
             let mut rt = self.route_table.lock();
-            match rt.as_mut() {
-                Some(table) => table.sync_connected_and_default(&cfg),
-                None => *rt = Some(net::RouteTable::default_for_config(&cfg)),
+            if let Some(table) = rt.as_mut() {
+                table
+                    .try_sync_connected_and_default(&cfg)
+                    .map_err(Eth0ApplyError::Route)?;
+            } else {
+                let mut table = net::RouteTable::new_loopback_only();
+                table
+                    .try_sync_connected_and_default(&cfg)
+                    .map_err(Eth0ApplyError::Route)?;
+                *rt = Some(table);
             }
+        }
+        {
+            *self.net_config.lock() = Some(cfg);
         }
         // Reconfiguration flush (config mutex already released; see the
         // lock-context doc). Capacity and its budget charge are retained.
@@ -1245,45 +1321,76 @@ impl NetNamespace {
         self.lo_txqlen.store(qlen, Ordering::Release);
     }
 
-    /// Configure (or reconfigure) `eth0` IPv4 addressing in this namespace,
-    /// routing child configurations through [`Self::set_net_config`] so traffic
-    /// stays disabled (`net_config = None`) until a fully validated addressing
-    /// identity is established.
+    /// Configure (or reconfigure) `eth0` IPv4 addressing under `self.eth0_config_lock`,
+    /// atomically serializing presence checks, `NLM_F_EXCL`/`NLM_F_REPLACE`
+    /// policy, MAC binding, route-table capacity reservation, and config commit
+    /// against concurrent `RTM_NEWADDR`/`SIOCSIFADDR` calls and `move_device`
+    /// cleanup/rebind.
     ///
-    /// Used by both `SIOCSIFADDR` (`prefix_len = None`, defaults to `/24` on
-    /// initial setup) and `RTM_NEWADDR` (`prefix_len = Some(ifa_prefixlen)`).
-    ///
-    /// - Rebinds `our_mac` to the currently owned primary physical NIC first
-    ///   (falling back to an existing configured MAC or root MAC only in
-    ///   headless setups with no registered physical NICs).
-    /// - Leaves the static gateway unset (`0.0.0.0` / `00:..:00`) for
-    ///   address-only setup so on-link peers and subsequently added gateway
-    ///   routes resolve via real ARP instead of a copied/fabricated MAC.
-    /// - Validates root IP + prefix atomically via `net::set_root_ipv4_and_prefix`.
-    pub fn configure_eth0_ipv4(
+    /// Returns `Ok(true)` when configuration changed, or `Ok(false)` for an
+    /// idempotent duplicate without `replace` (leaving ARP/pending frames intact).
+    pub fn configure_eth0_ipv4_checked(
         &self,
         ip: net::Ipv4Addr,
         prefix_len: Option<u8>,
-    ) -> Result<(), net::RouteError> {
+        flags: Eth0AddrFlags,
+    ) -> Result<bool, Eth0AddrError> {
+        let _cfg_guard = self.eth0_config_lock.lock();
+        self.configure_eth0_ipv4_locked(ip, prefix_len, flags)
+    }
+
+    fn configure_eth0_ipv4_locked(
+        &self,
+        ip: net::Ipv4Addr,
+        prefix_len: Option<u8>,
+        flags: Eth0AddrFlags,
+    ) -> Result<bool, Eth0AddrError> {
         if !self.has_physical_eth0() {
-            return Err(net::RouteError::NotFound);
+            return Err(Eth0AddrError::NoDevice);
         }
+
+        let current_addr = if self.level == 0 {
+            let root_cfg = net::network_config();
+            Some((root_cfg.our_ip, root_cfg.subnet_prefix_len))
+        } else {
+            self.net_config().map(|c| (c.our_ip, c.subnet_prefix_len))
+        };
+        let eff_prefix = prefix_len.unwrap_or_else(|| current_addr.map(|(_, p)| p).unwrap_or(24));
+        if eff_prefix == 0 || eff_prefix > 32 {
+            return Err(Eth0AddrError::Route(net::RouteError::InvalidPrefix));
+        }
+
+        if let Some((cur_ip, cur_prefix)) = current_addr {
+            if cur_ip == ip && cur_prefix == eff_prefix {
+                if flags.excl {
+                    return Err(Eth0AddrError::Exists);
+                }
+                if !flags.replace {
+                    return Ok(false);
+                }
+            } else if !flags.replace {
+                return Err(if flags.excl {
+                    Eth0AddrError::Exists
+                } else {
+                    Eth0AddrError::NotSupported
+                });
+            }
+        }
+
         if self.level == 0 {
-            return match prefix_len {
+            let res = match prefix_len {
                 Some(p) => net::set_root_ipv4_and_prefix(ip, p),
                 None => net::set_root_ipv4(ip),
             };
+            res.map_err(Eth0AddrError::Route)?;
+            return Ok(true);
         }
+
         if !is_configurable_host_ip(ip) {
-            return Err(net::RouteError::InvalidAddress);
+            return Err(Eth0AddrError::Route(net::RouteError::InvalidAddress));
         }
 
         let existing = self.net_config();
-        let eff_prefix =
-            prefix_len.unwrap_or_else(|| existing.map(|c| c.subnet_prefix_len).unwrap_or(24));
-        if eff_prefix == 0 || eff_prefix > 32 {
-            return Err(net::RouteError::InvalidPrefix);
-        }
 
         // Always bind to the currently owned physical NIC's MAC first so moving
         // `eth0` out and `eth1` into the same child updates `our_mac` cleanly;
@@ -1334,16 +1441,38 @@ impl NetNamespace {
             gateway_mac,
             subnet_prefix_len: eff_prefix,
         };
-        self.apply_validated_net_config(candidate, true)
+        self.apply_validated_net_config_locked(candidate, true, true)
             .map_err(|e| match e {
-                NetConfigError::InvalidPrefix => net::RouteError::InvalidPrefix,
-                NetConfigError::GatewayOffSubnet
-                | NetConfigError::GatewayIsSelf
-                | NetConfigError::InvalidGatewayIp
-                | NetConfigError::InvalidGatewayMac => net::RouteError::InvalidGateway,
-                NetConfigError::InvalidSourceIp
-                | NetConfigError::InvalidSourceMac
-                | NetConfigError::RootImmutable => net::RouteError::InvalidAddress,
+                Eth0ApplyError::NoDevice => Eth0AddrError::NoDevice,
+                Eth0ApplyError::Route(re) => Eth0AddrError::Route(re),
+                Eth0ApplyError::Config(ce) => Eth0AddrError::Route(match ce {
+                    NetConfigError::InvalidPrefix => net::RouteError::InvalidPrefix,
+                    NetConfigError::GatewayOffSubnet
+                    | NetConfigError::GatewayIsSelf
+                    | NetConfigError::InvalidGatewayIp
+                    | NetConfigError::InvalidGatewayMac => net::RouteError::InvalidGateway,
+                    NetConfigError::InvalidSourceIp
+                    | NetConfigError::InvalidSourceMac
+                    | NetConfigError::RootImmutable => net::RouteError::InvalidAddress,
+                }),
+            })?;
+        Ok(true)
+    }
+
+    /// Configure (or reconfigure) `eth0` IPv4 addressing with replace semantics
+    /// (used by `SIOCSIFADDR` and unit tests).
+    pub fn configure_eth0_ipv4(
+        &self,
+        ip: net::Ipv4Addr,
+        prefix_len: Option<u8>,
+    ) -> Result<(), net::RouteError> {
+        self.configure_eth0_ipv4_checked(ip, prefix_len, Eth0AddrFlags::REPLACE)
+            .map(|_| ())
+            .map_err(|e| match e {
+                Eth0AddrError::NoDevice => net::RouteError::NotFound,
+                Eth0AddrError::Exists => net::RouteError::Exists,
+                Eth0AddrError::NotSupported => net::RouteError::InvalidAddress,
+                Eth0AddrError::Route(re) => re,
             })
     }
 
@@ -1354,13 +1483,24 @@ impl NetNamespace {
 
     /// Update `eth0` IPv4 netmask prefix length (`SIOCSIFNETMASK`) in this namespace.
     pub fn set_eth0_prefix_len(&self, prefix_len: u8) -> Result<(), net::RouteError> {
+        let _cfg_guard = self.eth0_config_lock.lock();
+        if !self.has_physical_eth0() {
+            return Err(net::RouteError::NotFound);
+        }
         if self.level == 0 {
             return net::set_root_prefix_len(prefix_len);
         }
         let Some(existing) = self.net_config() else {
             return Err(net::RouteError::NotFound);
         };
-        self.configure_eth0_ipv4(existing.our_ip, Some(prefix_len))
+        self.configure_eth0_ipv4_locked(existing.our_ip, Some(prefix_len), Eth0AddrFlags::REPLACE)
+            .map(|_| ())
+            .map_err(|e| match e {
+                Eth0AddrError::NoDevice => net::RouteError::NotFound,
+                Eth0AddrError::Exists => net::RouteError::Exists,
+                Eth0AddrError::NotSupported => net::RouteError::InvalidAddress,
+                Eth0AddrError::Route(re) => re,
+            })
     }
 
     /// Add an IPv4 route to this namespace's routing table.
@@ -1718,14 +1858,18 @@ fn move_device_core(
     // - If `to` is a child that already carried an older `net_config`, rebind
     //   to its current primary physical NIC's MAC and reset neighbor state.
     if !from.is_root() {
+        let _cfg_guard = from.eth0_config_lock.lock();
         if from.has_physical_eth0() {
-            from.rebind_primary_physical_mac_if_changed();
+            from.rebind_primary_physical_mac_if_changed_locked();
         } else {
-            from.clear_eth0_state_after_last_nic_moved();
+            from.clear_eth0_state_after_last_nic_moved_locked();
         }
     }
     if !to.is_root() {
-        to.rebind_primary_physical_mac_if_changed();
+        let _cfg_guard = to.eth0_config_lock.lock();
+        if to.has_physical_eth0() {
+            to.rebind_primary_physical_mac_if_changed_locked();
+        }
     }
     Ok(())
 }
@@ -2172,6 +2316,7 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
     use core::fmt::Write;
     let ns = current_or_root_net_ns();
     let ifaces = list_netns_sysfs_ifaces(&ns)?;
+    let vlans = net::vlan::list_vlans_in_ns(ns.id().0).map_err(|_| ())?;
     let routes = ns.list_v4_routes().map_err(|_| ())?;
     let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
     out.try_push_str(
@@ -2179,11 +2324,17 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
     )
     .map_err(|_| ())?;
     for r in routes.as_slice() {
-        let Some(ifname) = ifaces
+        let ifname = ifaces
             .iter()
             .find(|i| i.ifindex == r.ifindex)
             .map(|i| i.name.as_str())
-        else {
+            .or_else(|| {
+                vlans
+                    .iter()
+                    .find(|v| v.ifindex == r.ifindex)
+                    .map(|v| v.name_str())
+            });
+        let Some(ifname) = ifname else {
             continue;
         };
         let dst_le = u32::from_le_bytes(r.dst.0);
@@ -2594,8 +2745,9 @@ mod tests {
             cfg_child.net_config().unwrap().our_ip,
             net::Ipv4Addr([10, 88, 0, 10])
         );
-        // Explicit user-added metric-0 route on IFINDEX_ETH0 is preserved when
-        // configuring or reconfiguring the eth0 IPv4 address.
+        // Explicit user-added metric-0 route on IFINDEX_ETH0 is preserved even
+        // when its subnet matches a subsequent address assignment and that
+        // address is later replaced by a different subnet.
         let explicit_route = net::Ipv4RouteEntry {
             dst: net::Ipv4Addr([192, 0, 2, 0]),
             prefix_len: 24,
@@ -2605,8 +2757,37 @@ mod tests {
             flags: net::RTF_UP,
         };
         assert_eq!(cfg_child.add_v4_route(explicit_route), Ok(()));
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4(net::Ipv4Addr([192, 0, 2, 10]), Some(24)),
+            Ok(())
+        );
+        // Exclusive duplicate and non-replace distinct add must both fail
+        // without altering the live address.
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4_checked(
+                net::Ipv4Addr([192, 0, 2, 10]),
+                Some(24),
+                Eth0AddrFlags {
+                    excl: true,
+                    replace: false,
+                },
+            ),
+            Err(Eth0AddrError::Exists)
+        );
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4_checked(
+                net::Ipv4Addr([10, 88, 1, 25]),
+                Some(24),
+                Eth0AddrFlags {
+                    excl: true,
+                    replace: false,
+                },
+            ),
+            Err(Eth0AddrError::Exists)
+        );
         // Moving to a different subnet leaves gateway unset (0.0.0.0 / 00:..:00)
-        // rather than fabricating a gateway IP or copying root's gateway MAC.
+        // rather than fabricating a gateway IP or copying root's gateway MAC,
+        // and preserves the previously explicit 192.0.2.0/24 route.
         assert_eq!(
             cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 1, 25]), Some(24)),
             Ok(())

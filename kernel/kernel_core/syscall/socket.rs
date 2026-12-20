@@ -11067,9 +11067,12 @@ fn resolve_ifindex_primary_ip_in_ns(
 /// IP in `ns_id`) to its canonical interface index within `ns_id`.
 fn resolve_local_ip_ifindex_in_ns(ns_id: u64, ip: net::Ipv4Addr) -> Option<u32> {
     let eth0_cfg = if ns_id == 0 {
-        Some(net::network_config())
+        crate::net_namespace::ROOT_NET_NAMESPACE
+            .has_physical_eth0()
+            .then(net::network_config)
     } else {
-        crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
+        crate::net_namespace::lookup_net_ns(ns_id)
+            .and_then(|ns| ns.has_physical_eth0().then(|| ns.net_config()).flatten())
     };
     if ip.is_unspecified() {
         return Some(if eth0_cfg.is_some() {

@@ -4650,27 +4650,30 @@ fn validate_root_ipv4_for_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rou
 }
 
 /// Atomically validate and update root namespace `eth0` IPv4 address and subnet
-/// prefix length together (`RTM_NEWADDR`), publishing a single config and route
-/// update.
+/// prefix length together (`RTM_NEWADDR`), reserving route-table capacity before
+/// publishing the new configuration so `TableFull` leaves root state unchanged.
 pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), RouteError> {
     validate_root_ipv4_for_prefix(ip, prefix_len)?;
     let state = net_state();
     let snap = {
-        let mut cfg = state.config.lock();
-        cfg.our_ip = ip;
-        cfg.subnet_prefix_len = prefix_len;
+        let cfg = state.config.lock();
         NetConfigSnapshot {
-            our_ip: cfg.our_ip,
+            our_ip: ip,
             our_mac: cfg.our_mac,
             gateway_ip: cfg.gateway_ip,
             gateway_mac: cfg.gateway_mac,
-            subnet_prefix_len: cfg.subnet_prefix_len,
+            subnet_prefix_len: prefix_len,
         }
     };
     {
         let mut rt = state.routes.lock();
-        rt.sync_connected_and_default(&snap);
+        rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
+    }
+    {
+        let mut cfg = state.config.lock();
+        cfg.our_ip = ip;
+        cfg.subnet_prefix_len = prefix_len;
     }
     Ok(())
 }
@@ -4679,11 +4682,10 @@ pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rout
 pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
     let state = net_state();
     let snap = {
-        let mut cfg = state.config.lock();
+        let cfg = state.config.lock();
         validate_root_ipv4_for_prefix(ip, cfg.subnet_prefix_len)?;
-        cfg.our_ip = ip;
         NetConfigSnapshot {
-            our_ip: cfg.our_ip,
+            our_ip: ip,
             our_mac: cfg.our_mac,
             gateway_ip: cfg.gateway_ip,
             gateway_mac: cfg.gateway_mac,
@@ -4692,8 +4694,12 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
     };
     {
         let mut rt = state.routes.lock();
-        rt.sync_connected_and_default(&snap);
+        rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
+    }
+    {
+        let mut cfg = state.config.lock();
+        cfg.our_ip = ip;
     }
     Ok(())
 }
@@ -4705,21 +4711,24 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
     }
     let state = net_state();
     let snap = {
-        let mut cfg = state.config.lock();
+        let cfg = state.config.lock();
         validate_root_ipv4_for_prefix(cfg.our_ip, prefix_len)?;
-        cfg.subnet_prefix_len = prefix_len;
         NetConfigSnapshot {
             our_ip: cfg.our_ip,
             our_mac: cfg.our_mac,
             gateway_ip: cfg.gateway_ip,
             gateway_mac: cfg.gateway_mac,
-            subnet_prefix_len: cfg.subnet_prefix_len,
+            subnet_prefix_len: prefix_len,
         }
     };
     {
         let mut rt = state.routes.lock();
-        rt.sync_connected_and_default(&snap);
+        rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
+    }
+    {
+        let mut cfg = state.config.lock();
+        cfg.subnet_prefix_len = prefix_len;
     }
     Ok(())
 }

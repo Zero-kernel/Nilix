@@ -4910,40 +4910,20 @@ fn handle_rtm_newaddr(
         }
         broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
     } else if ifindex == net::IFINDEX_ETH0 {
-        if !sock.net_ns.has_physical_eth0() {
-            return Err(SyscallError::ENODEV);
-        }
-        let has_excl = (hdr.nlmsg_flags & NLM_F_EXCL) != 0;
-        let has_replace = (hdr.nlmsg_flags & NLM_F_REPLACE) != 0;
-        let mut should_configure = true;
-        if let Some(cur) = effective_net_config(&sock.net_ns) {
-            if cur.our_ip == ip && cur.subnet_prefix_len == prefix_len {
-                if has_excl {
-                    return Err(SyscallError::EEXIST);
-                }
-                if !has_replace {
-                    // Idempotent duplicate without `NLM_F_REPLACE`: do not
-                    // flush ARP cache or pending frames.
-                    should_configure = false;
-                }
-            } else if !has_replace {
-                // `eth0` holds a single primary IPv4 address; reject adding a
-                // second distinct address without `NLM_F_REPLACE` so the live
-                // address is never silently overwritten.
-                return Err(if has_excl {
-                    SyscallError::EEXIST
-                } else {
-                    SyscallError::EOPNOTSUPP
-                });
-            }
-        }
-        if should_configure {
-            sock.net_ns
-                .configure_eth0_ipv4(ip, Some(prefix_len))
-                .map_err(|e| match e {
-                    net::RouteError::NotFound => SyscallError::ENODEV,
-                    other => map_route_err(other),
-                })?;
+        let flags = crate::net_namespace::Eth0AddrFlags {
+            excl: (hdr.nlmsg_flags & NLM_F_EXCL) != 0,
+            replace: (hdr.nlmsg_flags & NLM_F_REPLACE) != 0,
+        };
+        let changed = sock
+            .net_ns
+            .configure_eth0_ipv4_checked(ip, Some(prefix_len), flags)
+            .map_err(|e| match e {
+                crate::net_namespace::Eth0AddrError::NoDevice => SyscallError::ENODEV,
+                crate::net_namespace::Eth0AddrError::Exists => SyscallError::EEXIST,
+                crate::net_namespace::Eth0AddrError::NotSupported => SyscallError::EOPNOTSUPP,
+                crate::net_namespace::Eth0AddrError::Route(re) => map_route_err(re),
+            })?;
+        if changed {
             broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
         }
     } else {
