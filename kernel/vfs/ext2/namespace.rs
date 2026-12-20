@@ -2842,8 +2842,8 @@ impl Ext2Fs {
                         // Preflight journal capacity for both `grow_directory`
                         // (5 metadata blocks when growing a non-extent directory
                         // into an indirect block or growing an extent directory
-                        // with an external/full root, 4 for direct/inline growth)
-                        // and the post-growth same-dir `RENAME_DIR` transaction
+                        // with an external tree, 4 for direct/inline growth) and
+                        // the post-growth same-dir `RENAME_DIR` transaction
                         // (4 metadata blocks), plus descriptor and commit, so we
                         // never mutate the parent if the move cannot fit.
                         let next_logical = parent_raw.size_lo / self.block_size;
@@ -2852,7 +2852,7 @@ impl Ext2Fs {
                         } else {
                             let root = extents::root_bytes(&parent_raw);
                             let hdr = extents::decode_header(&root)?;
-                            hdr.depth > 0 || hdr.entries >= hdr.max
+                            hdr.depth > 0
                         };
                         let needed_meta: u32 = if needs_five_meta { 5 } else { 4 };
                         if journal
