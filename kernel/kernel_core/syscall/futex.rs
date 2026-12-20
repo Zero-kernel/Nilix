@@ -459,16 +459,15 @@ fn sys_futex_inner(
 
     // CMP_REQUEUE's fast mismatch path; the IPC side repeats the comparison
     // under the bucket lock that serializes it with queueing waiters.
-    // Skip the early mismatch return whenever the destination key is
-    // non-private so IPC probes `uaddr2` readability before comparing `*uaddr`,
-    // matching Linux's `EFAULT`-over-`EAGAIN` precedence during key resolution.
+    // Keep this shortcut only when BOTH keys are private so non-private keys
+    // always run full key/mapping validation in IPC before returning EAGAIN.
     let src_private = (op & FUTEX_PRIVATE_FLAG_OP) != 0;
     let uaddr2_is_private = match request {
         LinuxFutexOp::Requeue { .. } => uaddr2_private_override.unwrap_or(src_private),
         LinuxFutexOp::CmpRequeuePi { .. } => src_private,
         _ => true,
     };
-    if compares_word && uaddr2_is_private && current_value != val3 {
+    if compares_word && src_private && uaddr2_is_private && current_value != val3 {
         return Err(SyscallError::EAGAIN);
     }
 
@@ -554,17 +553,22 @@ fn sys_futex_inner(
         }
     };
 
-    // Fast EAGAIN on FUTEX_WAIT / FUTEX_WAIT_BITSET value mismatch (after
-    // pointer, LSM, and timespec validation): avoids entering IPC/FUTEX_TABLE.
-    if matches!(request, LinuxFutexOp::Wait { .. }) && current_value != val {
+    // Fast EAGAIN on FUTEX_WAIT_PRIVATE / FUTEX_WAIT_BITSET_PRIVATE value
+    // mismatch (after pointer, LSM, and timespec validation): avoids entering
+    // IPC/FUTEX_TABLE. Non-private waits go through IPC so `resolve_futex_key`
+    // validates mapping permissions (e.g. read-only private anonymous pages)
+    // before reporting EAGAIN.
+    if src_private && matches!(request, LinuxFutexOp::Wait { .. }) && current_value != val {
         return Err(SyscallError::EAGAIN);
     }
 
     // 获取回调函数（无锁原子读取）
     let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
 
-    // Fast empty-table return for FUTEX_WAKE / FUTEX_WAKE_BITSET (after
-    // pointer, alignment, hardware-TLB readability probe, and LSM mediation).
+    // Fast empty-table return for FUTEX_WAKE_PRIVATE / FUTEX_WAKE_BITSET_PRIVATE
+    // (after pointer, alignment, hardware-TLB readability probe, and LSM
+    // mediation). Non-private wakes enter IPC so `resolve_futex_key` enforces
+    // mapping validation consistently regardless of whether any bucket is active.
     // The `SeqCst` fence orders the caller's prior userspace futex-word store
     // strictly before observing `FUTEX_ACTIVE_BUCKETS == 0` (matching Linux's
     // `smp_mb()` in `hb_waiters_pending()`), preventing store-buffer missed wakes.
@@ -572,9 +576,11 @@ fn sys_futex_inner(
         if bitset == 0 {
             return Err(SyscallError::EINVAL);
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        if !futex_has_active_buckets() {
-            return Ok(0);
+        if src_private {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            if !futex_has_active_buckets() {
+                return Ok(0);
+            }
         }
     }
 

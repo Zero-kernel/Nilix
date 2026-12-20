@@ -921,6 +921,10 @@ fn resolve_futex_key(
             ino: u64,
             byte_offset: usize,
         },
+        /// Non-shared, non-file-backed address (private anonymous VMA or heap/
+        /// `brk`/stack/ELF mapping): check effective write access outside the
+        /// `mm` lock before forming the MMSHARED key.
+        PrivateAnonNeedsWriteCheck,
     }
     let resolved = {
         let mm = mm_arc.lock();
@@ -942,12 +946,15 @@ fn resolve_futex_key(
                         !fr.shared && fr.len > 0 && uaddr < base.saturating_add(fr.len)
                     });
             // Linux `get_futex_key` rejects non-private futex keys on read-only
-            // private anonymous VMAs with `EFAULT`, while still permitting
-            // read-only `MAP_SHARED` mappings and private file-backed mappings.
-            if !is_private_file && vma.is_some_and(|entry| !entry.prot_write()) {
+            // private anonymous pages (both `mmap` VMAs and `brk`/heap pages)
+            // with `EFAULT`, while still permitting read-only `MAP_SHARED`
+            // mappings and private file-backed mappings.
+            if is_private_file {
+                None
+            } else if vma.is_some_and(|entry| !entry.prot_write()) {
                 Some(Err(SyscallError::EFAULT))
             } else {
-                None
+                Some(Ok(SharedResolved::PrivateAnonNeedsWriteCheck))
             }
         } else if let Some(anon) =
             mm.shared_regions
@@ -992,10 +999,18 @@ fn resolve_futex_key(
         }
     };
     match resolved {
-        // Non-private futex on a private/anonymous VMA remains keyed in the
+        // Non-private futex on a private/anonymous page remains keyed in the
         // process's `mm` space, but carries `FUTEX_KEY_MMSHARED_BIT` (matching
         // Linux `FUT_OFF_MMSHARED`) so it is distinct from a `FUTEX_PRIVATE`
         // queue at the same 4-byte-aligned user address.
+        Some(Ok(SharedResolved::PrivateAnonNeedsWriteCheck)) => {
+            kernel_core::usercopy::fault_in_user_page(
+                kernel_core::usercopy::UserAddr::new(uaddr),
+                true,
+            )
+            .map_err(|()| SyscallError::EFAULT)?;
+            Ok((private_space.clone(), uaddr | futex::FUTEX_KEY_MMSHARED_BIT))
+        }
         None => Ok((private_space.clone(), uaddr | futex::FUTEX_KEY_MMSHARED_BIT)),
         Some(Err(e)) => Err(e),
         Some(Ok(SharedResolved::Anon {
