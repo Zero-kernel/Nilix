@@ -1292,6 +1292,16 @@ fn xdp_transmit_eth_frame(
     frame: &[u8],
     now_ms: u64,
 ) -> Result<(), TxError> {
+    xdp_transmit_eth_frame_pinned(net_ns_id, dst_ifindex, frame, now_ms, None)
+}
+
+fn xdp_transmit_eth_frame_pinned(
+    net_ns_id: u64,
+    dst_ifindex: u32,
+    frame: &[u8],
+    now_ms: u64,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if frame.len() < ETH_HEADER_SIZE {
         return Err(TxError::InvalidBuffer);
     }
@@ -1319,7 +1329,17 @@ fn xdp_transmit_eth_frame(
     let tx_frame = tagged_buf.as_deref().unwrap_or(frame);
 
     let res = if target_ifindex == crate::route::IFINDEX_ETH0 {
+        if let Some((pin_idx, pin_gen)) = tx_device_pin {
+            if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+                return Err(TxError::FirewallDenied);
+            }
+        }
         let dev = resolve_authorized_tx_device(net_ns_id)?;
+        if let Some((pin_idx, pin_gen)) = tx_device_pin {
+            if !dev.matches_pin(pin_idx, pin_gen) {
+                return Err(TxError::FirewallDenied);
+            }
+        }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
         let data = buf
@@ -1499,6 +1519,22 @@ fn handle_xdp_eth_verdict(
     now_ms: u64,
     verdict: crate::socket::XdpVerdict,
 ) -> bool {
+    handle_xdp_eth_verdict_pinned(
+        net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, verdict, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_xdp_eth_verdict_pinned(
+    net_ns_id: NamespaceId,
+    rx_ifindex: u32,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    frame: &[u8],
+    now_ms: u64,
+    verdict: crate::socket::XdpVerdict,
+    ingress_pin: Option<(u32, u64)>,
+) -> bool {
     match verdict.action {
         crate::socket::XDP_DROP | crate::socket::XDP_ABORTED => true,
         crate::socket::XDP_TX => {
@@ -1507,7 +1543,9 @@ fn handle_xdp_eth_verdict(
                 XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            if xdp_transmit_eth_frame(net_ns_id.0, rx_ifindex, frame, now_ms).is_ok() {
+            if xdp_transmit_eth_frame_pinned(net_ns_id.0, rx_ifindex, frame, now_ms, ingress_pin)
+                .is_ok()
+            {
                 // lint-fetch-add: allow (monotonic XDP_TX telemetry counter)
                 XDP_REDIRECT_STATS.tx_ok.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -1620,8 +1658,15 @@ fn process_frame_inner(
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
                 let verdict = hooks.run_xdp_verdict(net_ns_id.0, rx_ifindex, frame);
-                if handle_xdp_eth_verdict(
-                    net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, verdict,
+                if handle_xdp_eth_verdict_pinned(
+                    net_ns_id,
+                    rx_ifindex,
+                    our_mac,
+                    our_ip,
+                    frame,
+                    now_ms,
+                    verdict,
+                    ingress_pin,
                 ) {
                     return ProcessResult::Handled;
                 }
@@ -9869,56 +9914,73 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     let transport =
         validate_transport_payload(proto, payload).map_err(|_| TxError::InvalidBuffer)?;
 
+    // Physically pinned segments (e.g., queued in the TCP pacing qdisc on a
+    // specific physical NIC and ownership generation) must fail closed before
+    // route dispatch if their pinned device/generation moved, and must never
+    // fall back to virtual-interface or loopback delivery.
+    if let Some((pin_idx, pin_gen)) = tx_device_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+            return Err(TxError::FirewallDenied);
+        }
+    }
+
     // Honor explicit IP_PKTINFO `ipi_ifindex` egress override before default route selection.
-    let forced_eth0 = match out_ifindex_override.filter(|&i| i != 0) {
-        Some(ifidx) if dst_ip.is_loopback() => {
-            if ifidx != crate::route::IFINDEX_LO {
-                return Err(TxError::Unreachable);
-            }
-            false
+    let forced_eth0 = if tx_device_pin.is_some() {
+        if dst_ip.is_loopback() {
+            return Err(TxError::FirewallDenied);
         }
-        Some(ifidx) if ifidx == crate::route::IFINDEX_LO => {
-            if !netns_has_live_loopback(net_ns_id) {
-                return Err(TxError::LinkDown);
+        true
+    } else {
+        match out_ifindex_override.filter(|&i| i != 0) {
+            Some(ifidx) if dst_ip.is_loopback() => {
+                if ifidx != crate::route::IFINDEX_LO {
+                    return Err(TxError::Unreachable);
+                }
+                false
             }
-            let local_eth0 = tx_net_config(net_ns_id)
-                .ok()
-                .is_some_and(|cfg| cfg.our_ip == dst_ip);
-            if !is_local_virtual_ip(net_ns_id, dst_ip) && !local_eth0 {
-                return Err(TxError::Unreachable);
+            Some(ifidx) if ifidx == crate::route::IFINDEX_LO => {
+                if !netns_has_live_loopback(net_ns_id) {
+                    return Err(TxError::LinkDown);
+                }
+                let local_eth0 = tx_net_config(net_ns_id)
+                    .ok()
+                    .is_some_and(|cfg| cfg.our_ip == dst_ip);
+                if !is_local_virtual_ip(net_ns_id, dst_ip) && !local_eth0 {
+                    return Err(TxError::Unreachable);
+                }
+                let effective_src = src_ip_hint
+                    .filter(|ip| !ip.is_unspecified())
+                    .unwrap_or(dst_ip);
+                return transmit_loopback(
+                    proto,
+                    effective_src,
+                    dst_ip,
+                    payload,
+                    transport,
+                    net_ns_id,
+                    tcp_binding,
+                    ttl,
+                    dscp_ecn,
+                );
             }
-            let effective_src = src_ip_hint
-                .filter(|ip| !ip.is_unspecified())
-                .unwrap_or(dst_ip);
-            return transmit_loopback(
-                proto,
-                effective_src,
-                dst_ip,
-                payload,
-                transport,
-                net_ns_id,
-                tcp_binding,
-                ttl,
-                dscp_ecn,
-            );
+            Some(ifidx) if ifidx == crate::route::IFINDEX_ETH0 => true,
+            Some(ifidx) if crate::is_virtual_ifindex(ifidx) => {
+                return transmit_veth(
+                    proto,
+                    src_ip_hint,
+                    dst_ip,
+                    payload,
+                    transport,
+                    net_ns_id,
+                    ifidx,
+                    tcp_binding,
+                    ttl,
+                    dscp_ecn,
+                );
+            }
+            Some(_) => return Err(TxError::Unreachable),
+            None => false,
         }
-        Some(ifidx) if ifidx == crate::route::IFINDEX_ETH0 => true,
-        Some(ifidx) if crate::is_virtual_ifindex(ifidx) => {
-            return transmit_veth(
-                proto,
-                src_ip_hint,
-                dst_ip,
-                payload,
-                transport,
-                net_ns_id,
-                ifidx,
-                tcp_binding,
-                ttl,
-                dscp_ecn,
-            );
-        }
-        Some(_) => return Err(TxError::Unreachable),
-        None => false,
     };
 
     // Per-namespace loopback (`lo`) delivery for 127.0.0.0/8.
@@ -10012,6 +10074,9 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     // checksum-zeroed coalesced GSO super-segment to loopback; fall back to
     // individual checksummed MSS segments instead.
     if next_hop(dst_ip, &cfg_pre) == NextHop::Local {
+        if tx_device_pin.is_some() {
+            return Err(TxError::FirewallDenied);
+        }
         if gso_mss.is_some() {
             return Err(TxError::InvalidBuffer);
         }
