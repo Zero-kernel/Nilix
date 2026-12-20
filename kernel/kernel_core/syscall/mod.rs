@@ -1153,8 +1153,8 @@ fn tier1_futex_requeue_v2_fast(
     let r1 = u32::from_ne_bytes(raw[44..48].try_into().unwrap());
     if r0 != 0
         || r1 != 0
-        || fl0 != fl1
-        || (fl0 != (2 | 128) && fl0 != 2)
+        || fl0 != (2 | 128)
+        || fl1 != (2 | 128)
         || val0 > u32::MAX as u64
         || val1 > u32::MAX as u64
         || uaddr0 == 0
@@ -1166,23 +1166,6 @@ fn tier1_futex_requeue_v2_fast(
     }
     if validate_user_ptr(uaddr1 as *const u8, core::mem::size_of::<u32>()).is_err() {
         return Some(Err(SyscallError::EFAULT));
-    }
-    // Non-private (shared) destination requires a readable user page before
-    // source comparison, matching Linux `get_futex_key`. Fall back to the
-    // slow path on fault so demand-paged mappings can be faulted in or
-    // unmapped pages report EFAULT.
-    if (fl1 & 128) == 0 {
-        let mut dest_probe = [0u8; 4];
-        if crate::usercopy::copy_from_user_safe_on_cpu(
-            cpu,
-            pid,
-            &mut dest_probe,
-            uaddr1 as *const u8,
-        )
-        .is_err()
-        {
-            return None;
-        }
     }
     let mut value_bytes = [0u8; 4];
     if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr0 as *const u8)

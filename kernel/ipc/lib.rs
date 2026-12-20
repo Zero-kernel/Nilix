@@ -924,16 +924,31 @@ fn resolve_futex_key(
     }
     let resolved = {
         let mm = mm_arc.lock();
-        let is_shared_vma =
-            mm.mmap_regions
-                .range(..=uaddr)
-                .next_back()
-                .is_some_and(|(&base, &entry)| {
-                    let len = entry.len();
-                    len > 0 && uaddr < base.saturating_add(len) && entry.is_shared()
-                });
+        let vma = mm
+            .mmap_regions
+            .range(..=uaddr)
+            .next_back()
+            .and_then(|(&base, &entry)| {
+                let len = entry.len();
+                (len > 0 && uaddr < base.saturating_add(len)).then_some(entry)
+            });
+        let is_shared_vma = vma.is_some_and(|entry| entry.is_shared());
         if !is_shared_vma {
-            None
+            let is_private_file =
+                mm.file_regions
+                    .range(..=uaddr)
+                    .next_back()
+                    .is_some_and(|(&base, fr)| {
+                        !fr.shared && fr.len > 0 && uaddr < base.saturating_add(fr.len)
+                    });
+            // Linux `get_futex_key` rejects non-private futex keys on read-only
+            // private anonymous VMAs with `EFAULT`, while still permitting
+            // read-only `MAP_SHARED` mappings and private file-backed mappings.
+            if !is_private_file && vma.is_some_and(|entry| !entry.prot_write()) {
+                Some(Err(SyscallError::EFAULT))
+            } else {
+                None
+            }
         } else if let Some(anon) =
             mm.shared_regions
                 .range(..=uaddr)
