@@ -348,10 +348,16 @@ impl NamespacePlan {
             if fs.is_structural_metadata_block(ro.dest_dir_block)? {
                 return Err(FsError::Invalid);
             }
-            let expected_reg = fs.disk_dirent_type(EXT2_FT_REG_FILE);
-            if ro.new_dest_ft != expected_reg
-                || (ro.old_dest_ft != expected_reg && ro.old_dest_ft != 0)
-            {
+            let expected_dest_ft = fs.disk_dirent_type(match x.old_child.mode & EXT2_S_IFMT {
+                EXT2_S_IFREG => EXT2_FT_REG_FILE,
+                EXT2_S_IFLNK => EXT2_FT_SYMLINK,
+                EXT2_S_IFSOCK => EXT2_FT_SOCK,
+                _ => return Err(FsError::Invalid),
+            });
+            let valid_src_ft = ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_REG_FILE)
+                || ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_SYMLINK)
+                || ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_SOCK);
+            if !valid_src_ft || (ro.old_dest_ft != expected_dest_ft && ro.old_dest_ft != 0) {
                 return Err(FsError::Invalid);
             }
         } else if x.old_tail[tail_len..].iter().any(|b| *b != 0)
@@ -453,9 +459,15 @@ impl NamespacePlan {
             EXT2_S_IFREG => EXT2_FT_REG_FILE,
             EXT2_S_IFDIR => EXT2_FT_DIR,
             EXT2_S_IFLNK => EXT2_FT_SYMLINK,
+            EXT2_S_IFSOCK => EXT2_FT_SOCK,
             _ => return Err(FsError::Invalid),
         });
-        if x.file_type != expected_type && !(removing && x.file_type == 0) {
+        if i.kind == RENAME_OVERWRITE {
+            let ro = decode_rename_overwrite(x)?;
+            if x.file_type != ro.new_dest_ft && x.file_type != 0 {
+                return Err(FsError::Invalid);
+            }
+        } else if x.file_type != expected_type && !(removing && x.file_type == 0) {
             return Err(FsError::Invalid);
         }
         let mut child = x.old_child;
@@ -481,7 +493,11 @@ impl NamespacePlan {
             }
         } else {
             if matches!(i.kind, UNLINK | RENAME_OVERWRITE) {
-                if (i.kind == RENAME_OVERWRITE && (x.old_child.mode & EXT2_S_IFMT) != EXT2_S_IFREG)
+                if (i.kind == RENAME_OVERWRITE
+                    && !matches!(
+                        x.old_child.mode & EXT2_S_IFMT,
+                        EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK
+                    ))
                     || child.links_count == 0
                     || child.dtime != 0
                     || (dir && child.links_count != 2)
@@ -984,19 +1000,28 @@ impl Ext2Fs {
             .ok_or(FsError::NotSupported)
     }
 
-    fn check_reclaim_layout(&self, raw: &Ext2InodeRaw) -> Result<(), FsError> {
+    pub(super) fn check_reclaim_layout(&self, raw: &Ext2InodeRaw) -> Result<(), FsError> {
         if raw.mode & EXT2_S_IFMT == EXT2_S_IFLNK && raw.size_lo >= self.block_size {
             return Err(FsError::Invalid);
         }
 
         if !matches!(
             raw.mode & EXT2_S_IFMT,
-            EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK
+            EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK | EXT2_S_IFSOCK
         ) || raw.file_acl != 0
             || raw.faddr != 0
             || raw.flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL != 0
         {
             return Err(FsError::NotSupported);
+        }
+        if raw.mode & EXT2_S_IFMT == EXT2_S_IFSOCK
+            && (raw.size_lo != 0
+                || raw.size_high_or_dir_acl != 0
+                || raw.blocks_lo != 0
+                || (raw.flags & EXT4_EXTENTS_FL) != 0
+                || raw.block.iter().any(|&b| b != 0))
+        {
+            return Err(FsError::Invalid);
         }
         let inline = raw.mode & EXT2_S_IFMT == EXT2_S_IFLNK
             && raw.blocks_lo == 0
@@ -1834,7 +1859,9 @@ impl Ext2Fs {
         if src_type == EXT2_S_IFDIR && dest_type != EXT2_S_IFDIR {
             return Err(FsError::NotDir);
         }
-        if src_type != EXT2_S_IFREG || dest_type != EXT2_S_IFREG {
+        if !matches!(src_type, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+            || !matches!(dest_type, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+        {
             return Err(FsError::NotSupported);
         }
         self.check_reclaim_layout(&dest_raw)?;
@@ -1896,13 +1923,18 @@ impl Ext2Fs {
 
         let mut old_name_buf = [0u8; 255];
         old_name_buf[..old_name.len()].copy_from_slice(old_name.as_bytes());
-        let expected_reg_ft = self.disk_dirent_type(EXT2_FT_REG_FILE);
+        let expected_src_ft = self.disk_dirent_type(match src_type {
+            EXT2_S_IFREG => EXT2_FT_REG_FILE,
+            EXT2_S_IFLNK => EXT2_FT_SYMLINK,
+            EXT2_S_IFSOCK => EXT2_FT_SOCK,
+            _ => return Err(FsError::NotSupported),
+        });
         let ro_extra = RenameOverwriteExtra {
             src_ino: source_ino,
             dest_dir_block: dest_slot.home,
             dest_dir_off: dest_slot.offset,
             old_dest_ft: dest_slot.file_type,
-            new_dest_ft: expected_reg_ft,
+            new_dest_ft: expected_src_ft,
         };
         let intent = JournalCommitIntent {
             kind: RENAME_OVERWRITE,
@@ -2024,6 +2056,7 @@ impl Ext2Fs {
         let dirent_ft = match child_type {
             EXT2_S_IFREG => EXT2_FT_REG_FILE,
             EXT2_S_IFLNK => EXT2_FT_SYMLINK,
+            EXT2_S_IFSOCK => EXT2_FT_SOCK,
             _ => return Err(FsError::NotSupported),
         };
         self.check_directory_shape(&parent_raw)?;
@@ -2395,17 +2428,18 @@ impl Ext2Fs {
             return Err(FsError::ReadOnly);
         }
         let directory = mode.is_dir();
-        if !directory && !mode.is_symlink() && !mode.is_file() {
+        let socket = mode.is_socket();
+        if !directory && !mode.is_symlink() && !mode.is_file() && !socket {
             return Err(FsError::NotSupported);
         }
         if let Some(target) = target {
-            if target.is_empty() || target.as_bytes().contains(&0) {
+            if !mode.is_symlink() || target.is_empty() || target.as_bytes().contains(&0) {
                 return Err(FsError::Invalid);
             }
             if target.len() >= self.block_size as usize || target.len() >= 4096 {
                 return Err(FsError::NameTooLong);
             }
-        } else if !directory && !mode.is_file() {
+        } else if !directory && !mode.is_file() && !socket {
             return Err(FsError::Invalid);
         }
         let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
@@ -2453,6 +2487,8 @@ impl Ext2Fs {
                 EXT2_S_IFDIR | (mode.perm & 0o7777) | (parent_raw.mode & 0o2000)
             } else if mode.is_file() {
                 EXT2_S_IFREG | (mode.perm & 0o7777)
+            } else if socket {
+                EXT2_S_IFSOCK | (mode.perm & 0o7777)
             } else {
                 EXT2_S_IFLNK | 0o777
             };
@@ -2595,6 +2631,8 @@ impl Ext2Fs {
                     EXT2_FT_DIR
                 } else if mode.is_file() {
                     EXT2_FT_REG_FILE
+                } else if socket {
+                    EXT2_FT_SOCK
                 } else {
                     EXT2_FT_SYMLINK
                 }),
@@ -2659,7 +2697,24 @@ impl Ext2Fs {
             return Ok(());
         }
         let ro_dest = if intent.kind == RENAME_OVERWRITE {
-            Some(decode_rename_overwrite(&intent.namespace)?)
+            let ro = decode_rename_overwrite(&intent.namespace)?;
+            let src_target = self.inode_write_target(ro.src_ino)?;
+            self.read_virtual_block(journal, overlay, pre, src_target.block, scratch)?;
+            let src_raw = inode_from(scratch.block(), src_target.start)?;
+            let expected_src_ft = self.disk_dirent_type(match src_raw.mode & EXT2_S_IFMT {
+                EXT2_S_IFREG => EXT2_FT_REG_FILE,
+                EXT2_S_IFLNK => EXT2_FT_SYMLINK,
+                EXT2_S_IFSOCK => EXT2_FT_SOCK,
+                _ => return Err(FsError::Invalid),
+            });
+            if src_raw.links_count == 0
+                || src_raw.dtime != 0
+                || src_raw.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0
+                || ro.new_dest_ft != expected_src_ft
+            {
+                return Err(FsError::Invalid);
+            }
+            Some(ro)
         } else {
             None
         };
