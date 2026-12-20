@@ -1781,6 +1781,9 @@ fn process_frame_inner(
                 }
             };
             let mut arp_cache_guard = arp_cache.lock();
+            if !arp_cache_guard.allows_identity(our_ip, our_mac) {
+                return ProcessResult::Dropped(DropReason::NetNsUnavailable);
+            }
 
             // Process ARP packet
             match process_arp(
@@ -4717,8 +4720,8 @@ pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rout
         (changed, cfg.our_mac, gw)
     };
     if changed {
-        let active_mac = (our_mac != EthAddr::ZERO).then_some(Some(our_mac));
-        flush_root_arp_cache_for_identity(active_mac, gw);
+        let active_identity = (our_mac != EthAddr::ZERO).then_some(Some((ip, our_mac)));
+        flush_root_arp_cache_for_identity(active_identity, gw);
     }
     Ok(())
 }
@@ -4757,8 +4760,8 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
         (changed, cfg.our_mac, gw)
     };
     if changed {
-        let active_mac = (our_mac != EthAddr::ZERO).then_some(Some(our_mac));
-        flush_root_arp_cache_for_identity(active_mac, gw);
+        let active_identity = (our_mac != EthAddr::ZERO).then_some(Some((ip, our_mac)));
+        flush_root_arp_cache_for_identity(active_identity, gw);
     }
     Ok(())
 }
@@ -4787,7 +4790,7 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
         rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
     }
-    let (changed, our_mac, gw) = {
+    let (changed, our_ip, our_mac, gw) = {
         let mut cfg = state.config.lock();
         let changed = cfg.subnet_prefix_len != prefix_len
             || cfg.gateway_ip != snap.gateway_ip
@@ -4797,11 +4800,11 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
         cfg.gateway_mac = snap.gateway_mac;
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
-        (changed, cfg.our_mac, gw)
+        (changed, cfg.our_ip, cfg.our_mac, gw)
     };
     if changed {
-        let active_mac = (our_mac != EthAddr::ZERO).then_some(Some(our_mac));
-        flush_root_arp_cache_for_identity(active_mac, gw);
+        let active_identity = (our_mac != EthAddr::ZERO).then_some(Some((our_ip, our_mac)));
+        flush_root_arp_cache_for_identity(active_identity, gw);
     }
     Ok(())
 }
@@ -4968,19 +4971,20 @@ pub fn network_config() -> NetConfigSnapshot {
 
 /// Flush root namespace's live ARP cache (discarding stale neighbor entries
 /// and parked frames carrying a withdrawn IP/MAC) and publish the authorized
-/// active source MAC and static gateway policy atomically under the cache lock.
+/// active `(our_ip, our_mac)` identity and static gateway policy atomically
+/// under the cache lock.
 fn flush_root_arp_cache_for_identity(
-    active_mac: Option<Option<EthAddr>>,
+    active_identity: Option<Option<(Ipv4Addr, EthAddr)>>,
     gw: Option<(Ipv4Addr, EthAddr)>,
 ) {
     if let Some(cache) = crate::socket::netns_arp_cache(0) {
-        let flushed = cache.lock().clear_all_for_identity(active_mac, gw);
+        let flushed = cache.lock().clear_all_for_identity(active_identity, gw);
         drop(flushed);
     } else if !crate::socket::netns_device_hooks_registered() {
         let flushed = net_state()
             .arp
             .lock()
-            .clear_all_for_identity(active_mac, gw);
+            .clear_all_for_identity(active_identity, gw);
         drop(flushed);
     }
 }
@@ -4999,10 +5003,10 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
     }
     let eth0_mac = crate::device_mac("eth0");
     let state = net_state();
-    let (changed, clear_neighbor_state) = {
+    let (changed, clear_neighbor_state, our_ip) = {
         let mut cfg = state.config.lock();
         if cfg.our_mac == hw_mac {
-            (false, false)
+            (false, false, cfg.our_ip)
         } else {
             let was_zero = cfg.our_mac == EthAddr::ZERO;
             let moved_off_eth0 = was_zero && eth0_mac.is_some_and(|m| m != hw_mac.0);
@@ -5012,7 +5016,7 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
                 cfg.gateway_ip = Ipv4Addr::UNSPECIFIED;
                 cfg.gateway_mac = EthAddr::ZERO;
             }
-            (true, clear_neighbor)
+            (true, clear_neighbor, cfg.our_ip)
         }
     };
     if clear_neighbor_state {
@@ -5021,7 +5025,7 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
             rt.clear_auto_default_gateway_v4();
             ROOT_FIB_RCU.publish(&rt);
         }
-        flush_root_arp_cache_for_identity(Some(Some(hw_mac)), None);
+        flush_root_arp_cache_for_identity(Some(Some((our_ip, hw_mac))), None);
     }
     changed
 }
@@ -5466,7 +5470,26 @@ mod tx_auth {
     pub(super) fn resolve_authorized_tx_device(
         net_ns_id: u64,
     ) -> Result<AuthorizedTxDevice, TxError> {
+        resolve_authorized_tx_device_for_src_mac(net_ns_id, None)
+    }
+
+    /// Resolve the egress device for `net_ns_id` optionally pinned to a
+    /// pre-captured Ethernet source MAC (`required_src_mac`).
+    ///
+    /// When `required_src_mac` is supplied (e.g. for stack-generated frames,
+    /// ARP probes, and drained pending-frame batches):
+    /// - Multi-NIC environments require the selected physical device's hardware
+    ///   MAC to match `required_src_mac` even on the `"eth0"` fast path so a
+    ///   frame built for one NIC/LAN can never egress out a different NIC.
+    /// - Single-NIC environments preserve synthetic test MAC configurations
+    ///   (`net_ns_tx_isolation`) while still checking `live_cfg.our_mac` in
+    ///   `transmit_prepared_reply`.
+    pub(super) fn resolve_authorized_tx_device_for_src_mac(
+        net_ns_id: u64,
+        required_src_mac: Option<[u8; 6]>,
+    ) -> Result<AuthorizedTxDevice, TxError> {
         let mut saw_any_device = false;
+        let reg_count = crate::device_count().min(crate::MAX_NET_DEVICES);
         if let Some((dev, index)) = crate::get_device_with_index("eth0") {
             saw_any_device = true;
             if let Ok(index) = u32::try_from(index) {
@@ -5475,23 +5498,30 @@ mod tx_auth {
                         crate::socket::netns_device_ownership(index)
                     {
                         if owner_ns_id == net_ns_id {
-                            return Ok(AuthorizedTxDevice {
-                                dev,
-                                device_index: index,
-                                owner_ns_id,
-                                ownership_gen,
-                            });
+                            let mac_ok = match required_src_mac {
+                                Some(src_mac) if reg_count > 1 => {
+                                    dev.lock().mac_address() == src_mac
+                                }
+                                _ => true,
+                            };
+                            if mac_ok {
+                                return Ok(AuthorizedTxDevice {
+                                    dev,
+                                    device_index: index,
+                                    owner_ns_id,
+                                    ownership_gen,
+                                });
+                            }
                         }
                     }
                 }
             }
         }
 
-        let reg_count = crate::device_count().min(crate::MAX_NET_DEVICES);
         if reg_count == 0 && !saw_any_device {
             return Err(TxError::LinkDown);
         }
-        let mut expected_mac: Option<[u8; 6]> = None;
+        let mut expected_mac: Option<[u8; 6]> = required_src_mac;
         for idx in 0..reg_count {
             let idx_u32 = idx as u32;
             let Some((owner_ns_id, ownership_gen)) = crate::socket::netns_device_ownership(idx_u32)
@@ -5510,9 +5540,9 @@ mod tx_auth {
             if reg_idx != idx {
                 continue;
             }
-            // Bind fallback NIC selection to the namespace's configured MAC so
-            // TX can never stamp a different NIC's cached MAC (e.g. root's
-            // cached eth0 MAC) onto a secondary device like eth1.
+            // Bind fallback NIC selection to the frame's source MAC (when
+            // supplied) or the namespace's configured MAC so TX can never
+            // stamp one NIC's MAC onto a different physical device.
             let configured_mac = match expected_mac {
                 Some(mac) => mac,
                 None => {
@@ -5543,7 +5573,7 @@ mod tx_auth {
         Err(TxError::FirewallDenied)
     }
 }
-use tx_auth::resolve_authorized_tx_device;
+use tx_auth::{resolve_authorized_tx_device, resolve_authorized_tx_device_for_src_mac};
 
 /// Select the IPv4 source address for an outbound packet from a socket.
 ///
@@ -10111,7 +10141,14 @@ pub fn transmit_prepared_reply(
     // Retryable(FirewallDenied, reply)): it hands the admitted owner back so
     // the caller decides to drop; callers must treat FirewallDenied as a
     // terminal policy verdict, not a transient queue state.
-    let dev = match resolve_authorized_tx_device(net_ns_id) {
+    let frame_src_mac = if reply.frame.len() >= ETH_HEADER_SIZE {
+        let mut m = [0u8; 6];
+        m.copy_from_slice(&reply.frame[6..12]);
+        Some(m)
+    } else {
+        None
+    };
+    let dev = match resolve_authorized_tx_device_for_src_mac(net_ns_id, frame_src_mac) {
         Ok(dev) => dev,
         Err(error) => {
             return Err(PreparedReplyTxError::Retryable(error, reply));
@@ -10119,6 +10156,23 @@ pub fn transmit_prepared_reply(
     };
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(PreparedReplyTxError::Retryable(TxError::LinkDown, reply));
+    }
+    // Reject frames whose stamped Ethernet source MAC no longer matches the
+    // namespace's active primary NIC (e.g. a batch popped from `drain_pending`
+    // right before `move_device` promoted a different NIC on another LAN).
+    if let Some(src_mac) = frame_src_mac {
+        let live_cfg = match tx_net_config(net_ns_id) {
+            Ok(cfg) if cfg.our_mac.0 != [0u8; 6] => cfg,
+            _ => {
+                return Err(PreparedReplyTxError::Retryable(TxError::LinkDown, reply));
+            }
+        };
+        if src_mac != live_cfg.our_mac.0 {
+            return Err(PreparedReplyTxError::Retryable(
+                TxError::FirewallDenied,
+                reply,
+            ));
+        }
     }
     transmit_prepared_reply_with_queue(reply, now_ms, net_ns_id, stats, move |buf| {
         dev.transmit(buf)
@@ -10290,7 +10344,8 @@ fn park_on_link_miss(
         }
         {
             let guard = cache.lock();
-            if !dev_auth.ownership_still_valid() || !guard.allows_source_mac(cfg.our_mac) {
+            if !dev_auth.ownership_still_valid() || !guard.allows_identity(cfg.our_ip, cfg.our_mac)
+            {
                 drop(guard);
                 return Err(TxError::FirewallDenied);
             }
@@ -10351,7 +10406,7 @@ fn park_or_resolve_late(
 ) -> Result<(), TxError> {
     let stats = &RX_INGRESS_NET_STATS;
     let mut guard = cache.lock();
-    if !dev_auth.ownership_still_valid() || !guard.allows_source_mac(cfg.our_mac) {
+    if !dev_auth.ownership_still_valid() || !guard.allows_identity(cfg.our_ip, cfg.our_mac) {
         drop(guard);
         return Err(TxError::FirewallDenied);
     }
@@ -17811,8 +17866,9 @@ mod tests {
             let mut arp = net_state().arp.lock();
             let _ = arp.seed_static_gateway(stale_gw, stale_gw_mac, 200);
             assert!(!arp.has_static_entry(stale_gw));
-            assert!(arp.allows_source_mac(mac_b));
-            assert!(!arp.allows_source_mac(mac_a));
+            assert!(arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b));
+            assert!(!arp.allows_identity(Ipv4Addr([10, 0, 2, 16]), mac_b));
+            assert!(!arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_a));
         }
         {
             let mut cfg = net_state().config.lock();
@@ -17825,8 +17881,9 @@ mod tests {
         let orig_gw = (!orig_cfg.gateway_ip.is_unspecified()
             && orig_cfg.gateway_mac != EthAddr::ZERO)
             .then_some((orig_cfg.gateway_ip, orig_cfg.gateway_mac));
-        let orig_mac_policy = (orig_cfg.our_mac != EthAddr::ZERO).then_some(Some(orig_cfg.our_mac));
-        flush_root_arp_cache_for_identity(orig_mac_policy, orig_gw);
+        let orig_id_policy = (orig_cfg.our_mac != EthAddr::ZERO)
+            .then_some(Some((orig_cfg.our_ip, orig_cfg.our_mac)));
+        flush_root_arp_cache_for_identity(orig_id_policy, orig_gw);
         {
             let mut rt = net_state().routes.lock();
             let _ = rt.try_sync_connected_and_default(&orig_cfg);

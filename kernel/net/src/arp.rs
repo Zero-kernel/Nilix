@@ -435,16 +435,18 @@ pub(crate) struct PendingDrain {
     pub(crate) probes: PendingProbeBatch,
 }
 
-/// Authorized active source MAC policy enforced under `ArpCache`'s mutex.
+/// Authorized active `(our_ip, our_mac)` identity policy enforced under
+/// `ArpCache`'s mutex.
 ///
-/// Updated atomically alongside `StaticGatewayPolicy` on reconfiguration and
-/// primary-NIC rebinds (`clear_all_for_identity`) so a paused pre-rebind send
-/// whose original secondary NIC stayed owned by the namespace cannot park or
-/// deliver a frame stamped with the previous primary NIC's MAC after the flush.
+/// Updated atomically alongside `StaticGatewayPolicy` on address updates,
+/// reconfigurations, and primary-NIC rebinds (`clear_all_for_identity`) so a
+/// paused pre-change send or in-flight ARP reply carrying an older IP or MAC
+/// cannot park frames, poison neighbor entries, or take a late hit after the
+/// flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveMacPolicy {
+enum ActiveIdentityPolicy {
     Unset,
-    Explicit(Option<EthAddr>),
+    Explicit(Option<(Ipv4Addr, EthAddr)>),
 }
 
 /// Authorized static gateway seed policy enforced under `ArpCache`'s mutex.
@@ -502,9 +504,10 @@ pub struct ArpCache {
     /// global [`ARP_PROBE_RATE_LIMITER`] backstops the AGGREGATE behind it,
     /// mirroring the established RX/TX dual-limiter pattern.
     probe_rate_limiter: TokenBucket,
-    /// Authorized source MAC policy updated atomically on reconfiguration and
-    /// primary-NIC rebinds (`clear_all_for_identity`).
-    active_mac_policy: ActiveMacPolicy,
+    /// Authorized `(our_ip, our_mac)` identity policy updated atomically on
+    /// address changes, reconfigurations, and primary-NIC rebinds
+    /// (`clear_all_for_identity`).
+    active_identity_policy: ActiveIdentityPolicy,
     /// Authorized static gateway policy updated atomically on reconfiguration
     /// flushes (`clear_all_for_gateway`) so stale pre-rebind sends cannot
     /// re-seed an obsolete gateway mapping into the live cache.
@@ -544,7 +547,7 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
-            active_mac_policy: ActiveMacPolicy::Unset,
+            active_identity_policy: ActiveIdentityPolicy::Unset,
             gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
@@ -583,7 +586,7 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
-            active_mac_policy: ActiveMacPolicy::Unset,
+            active_identity_policy: ActiveIdentityPolicy::Unset,
             gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
@@ -1121,32 +1124,35 @@ impl ArpCache {
     }
 
     /// Reconfiguration / primary-NIC rebind flush that publishes BOTH the
-    /// authorized active source MAC (`Some(Some(mac))` to pin a concrete MAC,
-    /// `Some(None)` to reject all pending frames after the last NIC left, or
-    /// `None` to leave the source-MAC policy unset when no NIC is registered)
-    /// and the authorized static gateway pair atomically under this cache lock.
+    /// authorized active `(our_ip, our_mac)` identity (`Some(Some((ip, mac)))`
+    /// to pin a concrete identity, `Some(None)` to reject all stale sends/ARP
+    /// replies after the last NIC left, or `None` to leave the identity policy
+    /// unset when no NIC is registered) and the authorized static gateway pair
+    /// atomically under this cache lock.
     pub fn clear_all_for_identity(
         &mut self,
-        active_mac: Option<Option<EthAddr>>,
+        active_identity: Option<Option<(Ipv4Addr, EthAddr)>>,
         gw: Option<(Ipv4Addr, EthAddr)>,
     ) -> PendingFrameBatch {
-        self.active_mac_policy = match active_mac {
-            Some(mac_opt) => ActiveMacPolicy::Explicit(mac_opt),
-            None => ActiveMacPolicy::Unset,
+        self.active_identity_policy = match active_identity {
+            Some(id_opt) => ActiveIdentityPolicy::Explicit(id_opt),
+            None => ActiveIdentityPolicy::Unset,
         };
         self.gw_policy = StaticGatewayPolicy::Explicit(gw);
         self.clear_all()
     }
 
-    /// Check whether `our_mac` still matches this cache's published active
-    /// source MAC policy (call while holding this cache's mutex before parking
-    /// or delivering a late-hit frame).
+    /// Check whether `(our_ip, our_mac)` still matches this cache's published
+    /// active identity policy (call while holding this cache's mutex before
+    /// parking/delivering a late-hit frame or processing an ARP packet).
     #[inline]
-    pub fn allows_source_mac(&self, our_mac: EthAddr) -> bool {
-        match self.active_mac_policy {
-            ActiveMacPolicy::Unset => true,
-            ActiveMacPolicy::Explicit(Some(expected)) => expected == our_mac,
-            ActiveMacPolicy::Explicit(None) => false,
+    pub fn allows_identity(&self, our_ip: Ipv4Addr, our_mac: EthAddr) -> bool {
+        match self.active_identity_policy {
+            ActiveIdentityPolicy::Unset => true,
+            ActiveIdentityPolicy::Explicit(Some((expected_ip, expected_mac))) => {
+                expected_ip == our_ip && expected_mac == our_mac
+            }
+            ActiveIdentityPolicy::Explicit(None) => false,
         }
     }
 

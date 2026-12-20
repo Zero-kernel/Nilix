@@ -917,7 +917,7 @@ impl NetNamespace {
             let _ = net::rebind_root_primary_mac(hw_eth);
             return;
         }
-        let mut changed = false;
+        let mut changed_ip: Option<net::Ipv4Addr> = None;
         {
             let mut cfg_guard = self.net_config.lock();
             if let Some(ref mut cfg) = *cfg_guard {
@@ -925,18 +925,18 @@ impl NetNamespace {
                     cfg.our_mac = hw_eth;
                     cfg.gateway_ip = net::Ipv4Addr::UNSPECIFIED;
                     cfg.gateway_mac = net::EthAddr::ZERO;
-                    changed = true;
+                    changed_ip = Some(cfg.our_ip);
                 }
             }
         }
-        if changed {
+        if let Some(our_ip) = changed_ip {
             if let Some(table) = self.route_table.lock().as_mut() {
                 table.clear_auto_default_gateway_v4();
             }
             let flushed = self
                 .arp_cache
                 .lock()
-                .clear_all_for_identity(Some(Some(hw_eth)), None);
+                .clear_all_for_identity(Some(Some((our_ip, hw_eth))), None);
             drop(flushed);
         }
     }
@@ -1268,8 +1268,12 @@ impl NetNamespace {
         // pair atomically.
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != net::EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
-        let active_mac = (cfg.our_mac != net::EthAddr::ZERO).then_some(Some(cfg.our_mac));
-        let flushed = self.arp_cache.lock().clear_all_for_identity(active_mac, gw);
+        let active_identity =
+            (cfg.our_mac != net::EthAddr::ZERO).then_some(Some((cfg.our_ip, cfg.our_mac)));
+        let flushed = self
+            .arp_cache
+            .lock()
+            .clear_all_for_identity(active_identity, gw);
         drop(flushed);
         Ok(())
     }
