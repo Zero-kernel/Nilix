@@ -4910,6 +4910,22 @@ pub fn root_del_v4_route_scoped(
     res
 }
 
+/// Delete an IPv4 route from the root routing table while excluding hidden
+/// `IFINDEX_ETH0` entries (used when root currently owns no physical NIC).
+pub fn root_del_v4_route_scoped_excluding_eth0(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+    ifindex: Option<u32>,
+) -> Result<(), RouteError> {
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v4_scoped_excluding_eth0(dst, prefix_len, gateway, ifindex);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
+}
+
 /// Snapshot all IPv4 routes in the root namespace routing table (fallible, heap-accounted).
 pub fn root_list_v4_routes() -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteError> {
     net_state().routes.lock().try_list_v4()

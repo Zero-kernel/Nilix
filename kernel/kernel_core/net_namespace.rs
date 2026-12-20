@@ -1601,6 +1601,11 @@ impl NetNamespace {
     }
 
     /// Delete an IPv4 route optionally restricted to `ifindex`.
+    ///
+    /// When this namespace currently owns no physical NIC (`!has_physical_eth0()`),
+    /// excludes retained `IFINDEX_ETH0` routes so deleting an overlapping virtual
+    /// route (e.g. `veth`) without `RTA_OIF` removes the visible route and leaves
+    /// hidden root `eth0` routes intact across re-homing.
     pub fn del_v4_route_scoped(
         &self,
         dst: net::Ipv4Addr,
@@ -1608,14 +1613,24 @@ impl NetNamespace {
         gateway: Option<net::Ipv4Addr>,
         ifindex: Option<u32>,
     ) -> Result<(), net::RouteError> {
+        let exclude_eth0 = !self.has_physical_eth0();
         if self.level == 0 {
+            if exclude_eth0 {
+                return net::root_del_v4_route_scoped_excluding_eth0(
+                    dst, prefix_len, gateway, ifindex,
+                );
+            }
             return net::root_del_v4_route_scoped(dst, prefix_len, gateway, ifindex);
         }
         let mut rt = self.route_table.lock();
         let Some(table) = rt.as_mut() else {
             return Err(net::RouteError::NotFound);
         };
-        table.del_v4_scoped(dst, prefix_len, gateway, ifindex)
+        if exclude_eth0 {
+            table.del_v4_scoped_excluding_eth0(dst, prefix_len, gateway, ifindex)
+        } else {
+            table.del_v4_scoped(dst, prefix_len, gateway, ifindex)
+        }
     }
 
     /// Remove all IPv4 and IPv6 routes referencing `ifindex` in this namespace.

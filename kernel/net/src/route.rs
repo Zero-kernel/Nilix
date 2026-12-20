@@ -454,12 +454,41 @@ impl RouteTable {
         gateway: Option<Ipv4Addr>,
         ifindex: Option<u32>,
     ) -> Result<(), RouteError> {
+        self.del_v4_scoped_inner(dst, prefix_len, gateway, ifindex, false)
+    }
+
+    /// Delete an IPv4 route optionally restricted to `ifindex`, excluding
+    /// retained `IFINDEX_ETH0` routes while no physical NIC is owned by this
+    /// namespace (matching `lookup_v4_excluding_eth0` and
+    /// `try_list_v4_excluding_eth0`).
+    pub fn del_v4_scoped_excluding_eth0(
+        &mut self,
+        dst: Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<Ipv4Addr>,
+        ifindex: Option<u32>,
+    ) -> Result<(), RouteError> {
+        self.del_v4_scoped_inner(dst, prefix_len, gateway, ifindex, true)
+    }
+
+    fn del_v4_scoped_inner(
+        &mut self,
+        dst: Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<Ipv4Addr>,
+        ifindex: Option<u32>,
+        exclude_eth0: bool,
+    ) -> Result<(), RouteError> {
         if prefix_len > 32 {
             return Err(RouteError::InvalidPrefix);
         }
+        if exclude_eth0 && ifindex == Some(IFINDEX_ETH0) {
+            return Err(RouteError::NotFound);
+        }
         let masked = mask_v4_prefix(dst, prefix_len);
         let pos = self.v4.iter().position(|r| {
-            r.dst == masked
+            (!exclude_eth0 || r.ifindex != IFINDEX_ETH0)
+                && r.dst == masked
                 && r.prefix_len == prefix_len
                 && gateway.map_or(true, |g| r.gateway == Some(g))
                 && ifindex.map_or(true, |idx| r.ifindex == idx)
