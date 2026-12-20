@@ -4089,13 +4089,14 @@ impl Inode for ProcStatInode {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let ticks = time::get_ticks();
+        let btime = time::boot_time_secs();
         let mut out = AdmittedString::new(HeapClass::Procfs);
         write!(
             &mut out,
             "cpu  0 0 {} 0 0 0 0 0 0 0\n\
              cpu0 0 0 {} 0 0 0 0 0 0 0\n\
-             intr 0\nctxt 0\nbtime 0\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n",
-            ticks, ticks
+             intr 0\nctxt 0\nbtime {}\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n",
+            ticks, ticks, btime
         )
         .map_err(|_| FsError::NoMem)?;
         read_from_content(out.as_str(), offset, buf)
@@ -12734,5 +12735,44 @@ mod thread_listing_tests {
         kernel_core::fs_notify::set_inotify_max_user_watches(131_072).expect("set watches");
         assert_eq!(read_all(&max_watches).trim(), "131072");
         kernel_core::fs_notify::set_inotify_max_user_watches(orig).expect("restore watches");
+    }
+
+    #[test]
+    fn procfs_stat_reports_realtime_btime() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct WallClockRestore(u64);
+        impl Drop for WallClockRestore {
+            fn drop(&mut self) {
+                if self.0 == 0 {
+                    kernel_core::time::set_wall_clock_epoch_secs(0);
+                } else {
+                    let target = self.0.saturating_add(kernel_core::time::monotonic_ns());
+                    let _ = kernel_core::time::set_wall_clock_ns(target);
+                }
+            }
+        }
+        let _restore = WallClockRestore(kernel_core::time::wall_clock_offset_ns());
+
+        const EPOCH: u64 = 1_760_000_000;
+        kernel_core::time::set_wall_clock_epoch_secs(EPOCH);
+
+        let proc_fs = ProcFs::try_new().expect("create procfs");
+        let root = proc_fs.root_inode();
+        let stat_inode = proc_fs.lookup(&root, "stat").expect("/proc/stat");
+        let text = read_all(&stat_inode);
+        let btime_line = text
+            .lines()
+            .find(|l| l.starts_with("btime "))
+            .expect("btime line in /proc/stat");
+        let btime: u64 = btime_line
+            .strip_prefix("btime ")
+            .unwrap()
+            .trim()
+            .parse()
+            .expect("parse btime");
+        assert_eq!(btime, kernel_core::time::boot_time_secs());
+        assert!(btime >= EPOCH - 60 && btime <= EPOCH);
     }
 }

@@ -635,7 +635,7 @@ impl Ext2Fs {
             // The commit path rechecks and publishes the same budget delta.
             self.mapping_usage_after(1)?;
             let mut next = *raw;
-            next.mtime = timestamp_override.unwrap_or_else(|| TimeSpec::now().sec as u32);
+            next.mtime = timestamp_override.unwrap_or_else(super::ext2_now_timestamp);
             next.ctime = next.mtime;
             let block = self.plan_direct_allocation(
                 inode.ino,
@@ -709,7 +709,7 @@ impl Ext2Fs {
                 .map_err(|_| FsError::NoMem)?;
             empty_dir.resize(self.block_size as usize, 0u8);
             empty_dir[4..6].copy_from_slice(&(self.block_size as u16).to_le_bytes());
-            let ts = TimeSpec::now().sec as u32;
+            let ts = super::ext2_now_timestamp();
             let inode_target = self.inode_write_target(parent.ino)?;
             return self.extent_write_chunk_locked(
                 parent,
@@ -734,7 +734,7 @@ impl Ext2Fs {
         }
         let mut next = *raw;
         next.size_lo = size;
-        next.mtime = TimeSpec::now().sec as u32;
+        next.mtime = super::ext2_now_timestamp();
         next.ctime = next.mtime;
         let block = self.plan_direct_allocation(
             parent.ino,
