@@ -933,7 +933,7 @@ impl NetNamespace {
             if let Some(table) = self.route_table.lock().as_mut() {
                 table.clear_auto_default_gateway_v4();
             }
-            let flushed = self.arp_cache.lock().clear_all();
+            let flushed = self.arp_cache.lock().clear_all_for_gateway(None);
             drop(flushed);
         }
     }
@@ -949,7 +949,7 @@ impl NetNamespace {
             *self.net_config.lock() = None;
         }
         self.remove_routes_for_ifindex(net::IFINDEX_ETH0);
-        let flushed = self.arp_cache.lock().clear_all();
+        let flushed = self.arp_cache.lock().clear_all_for_gateway(None);
         drop(flushed);
     }
 
@@ -1257,8 +1257,11 @@ impl NetNamespace {
             *self.net_config.lock() = Some(cfg);
         }
         // Reconfiguration flush (config mutex already released; see the
-        // lock-context doc). Capacity and its budget charge are retained.
-        let flushed = self.arp_cache.lock().clear_all();
+        // lock-context doc). Capacity and its budget charge are retained, and
+        // the cache records the authorized static gateway pair atomically.
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != net::EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        let flushed = self.arp_cache.lock().clear_all_for_gateway(gw);
         drop(flushed);
         Ok(())
     }
@@ -1997,26 +2000,36 @@ impl Drop for NetNamespace {
             // before removing its registry row so no device is ever orphaned.
             // Uses only the leaf `DEVICE_OWNERSHIP_LOCK` -> `self.devices`
             // locks inside the ownership transition block (no allocation).
-            let mut rehomed_any = false;
+            let mut rehomed_mask: u64 = 0;
             {
                 let _guard = DEVICE_OWNERSHIP_LOCK.lock();
                 let owned_mask = self.physical_devices.swap(0, Ordering::AcqRel);
                 for idx in 0..net::MAX_NET_DEVICES {
-                    if (owned_mask & (1u64 << idx)) != 0
+                    let bit = 1u64 << idx;
+                    if (owned_mask & bit) != 0
                         && DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire)
                             == self.id.raw()
                     {
                         transition_device_owner_locked(idx, 0);
-                        rehomed_any = true;
+                        rehomed_mask |= bit;
                     }
                 }
                 self.devices.write().clear();
             }
-            // After releasing the leaf `DEVICE_OWNERSHIP_LOCK`, refresh root's
-            // primary physical MAC (both `network_config().our_mac` and
-            // surviving root `IFINDEX_ETH0` VLAN sub-interfaces) so a re-homed
-            // lower-index NIC immediately restores root's active identity.
-            if rehomed_any {
+            // After releasing the leaf `DEVICE_OWNERSHIP_LOCK`:
+            // 1. Run the shared generation-checked TX/RX ownership boundary
+            //    drain for each re-homed device so old child RX completions are
+            //    recycled immediately and `LAST_RX_OWNER_GEN` advances to root's
+            //    generation before subsequent root traffic arrives (keeping the
+            //    poll-side fallback for any incomplete drain).
+            // 2. Refresh root's primary physical MAC (`network_config().our_mac`
+            //    and surviving root `IFINDEX_ETH0` VLAN sub-interfaces).
+            if rehomed_mask != 0 {
+                for idx in 0..net::MAX_NET_DEVICES {
+                    if (rehomed_mask & (1u64 << idx)) != 0 {
+                        net::quiesce_device_tx(idx);
+                    }
+                }
                 let _cfg_guard = ROOT_NET_NAMESPACE.eth0_config_lock.lock();
                 if ROOT_NET_NAMESPACE.has_physical_eth0() {
                     ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();

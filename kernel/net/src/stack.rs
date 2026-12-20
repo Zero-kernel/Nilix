@@ -4670,10 +4670,17 @@ pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rout
         rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
     }
-    {
+    let (changed, gw) = {
         let mut cfg = state.config.lock();
+        let changed = cfg.our_ip != ip || cfg.subnet_prefix_len != prefix_len;
         cfg.our_ip = ip;
         cfg.subnet_prefix_len = prefix_len;
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        (changed, gw)
+    };
+    if changed {
+        flush_root_arp_cache_for_gateway(gw);
     }
     Ok(())
 }
@@ -4697,9 +4704,16 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
         rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
     }
-    {
+    let (changed, gw) = {
         let mut cfg = state.config.lock();
+        let changed = cfg.our_ip != ip;
         cfg.our_ip = ip;
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        (changed, gw)
+    };
+    if changed {
+        flush_root_arp_cache_for_gateway(gw);
     }
     Ok(())
 }
@@ -4726,9 +4740,16 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
         rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
     }
-    {
+    let (changed, gw) = {
         let mut cfg = state.config.lock();
+        let changed = cfg.subnet_prefix_len != prefix_len;
         cfg.subnet_prefix_len = prefix_len;
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        (changed, gw)
+    };
+    if changed {
+        flush_root_arp_cache_for_gateway(gw);
     }
     Ok(())
 }
@@ -4893,14 +4914,27 @@ pub fn network_config() -> NetConfigSnapshot {
     }
 }
 
+/// Flush root namespace's live ARP cache (discarding stale neighbor entries
+/// and parked frames carrying a withdrawn IP/MAC) and publish the authorized
+/// static gateway policy atomically under the cache lock.
+fn flush_root_arp_cache_for_gateway(gw: Option<(Ipv4Addr, EthAddr)>) {
+    if let Some(cache) = crate::socket::netns_arp_cache(0) {
+        let flushed = cache.lock().clear_all_for_gateway(gw);
+        drop(flushed);
+    } else if !crate::socket::netns_device_hooks_registered() {
+        let flushed = net_state().arp.lock().clear_all_for_gateway(gw);
+        drop(flushed);
+    }
+}
+
 /// Rebind root namespace's active `our_mac` to `hw_mac` when root's primary
 /// physical NIC changes (e.g. `eth0` moved out so a secondary NIC became
 /// primary, or a lower-index NIC moved/re-homed back to root).
 ///
 /// Allocation-free and infallible: updates `our_mac`, clears stale gateway
 /// IP/MAC and any auto-installed default gateway route, republishes the RCU
-/// FIB, and flushes root's ARP cache whenever the active NIC identity changed.
-/// Returns `true` if `our_mac` changed.
+/// FIB, and flushes root's live ARP cache whenever the active NIC identity
+/// changed. Returns `true` if `our_mac` changed.
 pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
     if hw_mac == EthAddr::ZERO || (hw_mac.0[0] & 0x01) != 0 {
         return false;
@@ -4929,13 +4963,7 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
             rt.clear_auto_default_gateway_v4();
             ROOT_FIB_RCU.publish(&rt);
         }
-        if let Some(cache) = crate::socket::netns_arp_cache(0) {
-            let flushed = cache.lock().clear_all();
-            drop(flushed);
-        } else if !crate::socket::netns_device_hooks_registered() {
-            let flushed = state.arp.lock().clear_all();
-            drop(flushed);
-        }
+        flush_root_arp_cache_for_gateway(None);
     }
     changed
 }
@@ -17604,22 +17632,37 @@ mod tests {
         assert_eq!(rebound.our_mac, mac_b);
         assert_eq!(rebound.gateway_ip, Ipv4Addr::UNSPECIFIED);
         assert_eq!(rebound.gateway_mac, EthAddr::ZERO);
-        // Simulate an in-flight pre-move send re-seeding a stale static gateway
-        // after `clear_all()`; the next lookup under an unset gateway must purge
-        // the obsolete static seed instead of returning the stale MAC.
+        // Simulate an in-flight pre-move send trying to seed the old static
+        // gateway after `rebind_root_primary_mac` cleared the gateway: the
+        // cache's gateway policy must reject the stale seed atomically under
+        // the cache lock so parked frames cannot see the old gateway MAC.
         let stale_gw = Ipv4Addr([10, 0, 2, 2]);
         let stale_gw_mac = EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
         {
             let mut arp = net_state().arp.lock();
             arp.seed_static_gateway(stale_gw, stale_gw_mac, 100)
-                .expect("seed stale static gateway");
-            assert!(arp.has_static_entry(stale_gw));
+                .expect("stale seed is safely ignored");
+            assert!(!arp.has_static_entry(stale_gw));
         }
         assert_eq!(
             resolve_dst_mac(stale_gw, &rebound, 0),
             Err(TxError::NeighborUnresolved)
         );
-        assert!(!net_state().arp.lock().has_static_entry(stale_gw));
+        // Changing root IPv4 address via `set_root_ipv4_and_prefix` flushes
+        // dynamic entries and any parked frames carrying the withdrawn IP.
+        let peer_ip = Ipv4Addr([10, 0, 2, 99]);
+        let peer_mac = EthAddr([0x02, 0x99, 0x00, 0x00, 0x00, 0x01]);
+        {
+            let mut arp = net_state().arp.lock();
+            arp.insert(peer_ip, peer_mac, crate::arp::ArpEntryKind::Dynamic, 100)
+                .expect("insert dynamic peer");
+            assert_eq!(arp.lookup(peer_ip, 100), Some(peer_mac));
+        }
+        assert_eq!(
+            set_root_ipv4_and_prefix(Ipv4Addr([10, 0, 2, 16]), 24),
+            Ok(())
+        );
+        assert_eq!(net_state().arp.lock().lookup(peer_ip, 100), None);
         {
             let mut cfg = net_state().config.lock();
             cfg.our_ip = orig_cfg.our_ip;
@@ -17628,6 +17671,10 @@ mod tests {
             cfg.gateway_mac = orig_cfg.gateway_mac;
             cfg.subnet_prefix_len = orig_cfg.subnet_prefix_len;
         }
+        let orig_gw = (!orig_cfg.gateway_ip.is_unspecified()
+            && orig_cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((orig_cfg.gateway_ip, orig_cfg.gateway_mac));
+        flush_root_arp_cache_for_gateway(orig_gw);
         {
             let mut rt = net_state().routes.lock();
             let _ = rt.try_sync_connected_and_default(&orig_cfg);

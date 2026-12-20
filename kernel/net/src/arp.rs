@@ -435,6 +435,20 @@ pub(crate) struct PendingDrain {
     pub(crate) probes: PendingProbeBatch,
 }
 
+/// Authorized static gateway seed policy enforced under `ArpCache`'s mutex.
+///
+/// Before any reconfiguration flush (`Unset`), `seed_static_gateway` accepts
+/// the snapshot's gateway pair (boot default / unit tests). Once a
+/// reconfiguration or primary-NIC rebind calls `clear_all_for_gateway(gw)`,
+/// stale pre-reconfiguration sends attempting to re-seed an obsolete gateway
+/// pair are rejected atomically under the cache lock so they can never poison
+/// freshly parked frames waiting for `drain_pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticGatewayPolicy {
+    Unset,
+    Explicit(Option<(Ipv4Addr, EthAddr)>),
+}
+
 /// ARP cache with anti-spoofing protection
 ///
 /// # Security Features
@@ -476,6 +490,10 @@ pub struct ArpCache {
     /// global [`ARP_PROBE_RATE_LIMITER`] backstops the AGGREGATE behind it,
     /// mirroring the established RX/TX dual-limiter pattern.
     probe_rate_limiter: TokenBucket,
+    /// Authorized static gateway policy updated atomically on reconfiguration
+    /// flushes (`clear_all_for_gateway`) so stale pre-rebind sends cannot
+    /// re-seed an obsolete gateway mapping into the live cache.
+    gw_policy: StaticGatewayPolicy,
     /// Optional charge for an enclosing retained Arc allocation. Per-netns
     /// caches attach this before `Arc::try_new`; global boot caches leave it
     /// empty because they predate runtime heap-admission publication.
@@ -511,6 +529,7 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
+            gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
     }
@@ -548,6 +567,7 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
+            gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
     }
@@ -1074,6 +1094,15 @@ impl ArpCache {
         flushed
     }
 
+    /// Reconfiguration flush that also publishes the authorized static gateway
+    /// pair (`Some((gw_ip, gw_mac))` or `None` when no static gateway is
+    /// configured) atomically under this cache's mutex so in-flight sends from
+    /// an earlier configuration cannot re-seed an obsolete static gateway.
+    pub fn clear_all_for_gateway(&mut self, gw: Option<(Ipv4Addr, EthAddr)>) -> PendingFrameBatch {
+        self.gw_policy = StaticGatewayPolicy::Explicit(gw);
+        self.clear_all()
+    }
+
     /// D3 NETNS-CONFIG: authoritatively (re)seed the static gateway mapping
     /// from the sending namespace's OWN configuration snapshot.
     ///
@@ -1097,6 +1126,11 @@ impl ArpCache {
         mac: EthAddr,
         now_ms: u64,
     ) -> Result<(), ArpError> {
+        if let StaticGatewayPolicy::Explicit(allowed) = self.gw_policy {
+            if allowed != Some((ip, mac)) {
+                return Ok(());
+            }
+        }
         if let Some(pos) = self.entries.iter().position(|e| e.ip == ip) {
             let existing = &self.entries[pos];
             if existing.kind == ArpEntryKind::Static && existing.mac == mac {
