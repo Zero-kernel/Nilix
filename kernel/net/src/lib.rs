@@ -470,8 +470,8 @@ impl NetDeviceRegistry {
     }
 
     /// Wait for any in-flight `NetDevice::transmit` call holding `device_idx`'s
-    /// per-device mutex to finish, without ever exposing `NetDeviceHandle`
-    /// outside the `net` crate.
+    /// per-device mutex to finish and flush any pre-move completed/ready RX
+    /// frames, without ever exposing `NetDeviceHandle` outside the `net` crate.
     fn quiesce_device_lock(&self, device_idx: usize) {
         let handle = {
             let devices = self.devices.read();
@@ -481,7 +481,8 @@ impl NetDeviceRegistry {
                 .map(|d| d.device.clone())
         };
         if let Some(handle) = handle {
-            let _guard = handle.lock();
+            let mut device = handle.lock();
+            device.flush_rx_for_ownership_change(crate::stack::rx_ingress_pool_if_ready());
         }
     }
 }
@@ -538,6 +539,17 @@ pub(crate) fn rx_device_handles() -> ([Option<NetDeviceHandle>; MAX_NET_DEVICES]
 /// the per-device Mutex is taken (never nested).
 pub(crate) fn device_mac(name: &str) -> Option<[u8; 6]> {
     let handle = registry().get_by_name_with_index(name)?.0;
+    let mac = handle.lock().mac_address();
+    Some(mac)
+}
+
+/// Metadata-only MAC accessor by stable registry index.
+///
+/// Follows the exact same lock discipline as [`device_mac`] (drops registry read
+/// lock before acquiring the per-device mutex) and never exposes a transmit-capable
+/// handle outside the `net` crate.
+pub fn device_mac_by_index(device_idx: usize) -> Option<[u8; 6]> {
+    let handle = registry().get_by_index(device_idx)?.0;
     let mac = handle.lock().mac_address();
     Some(mac)
 }

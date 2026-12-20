@@ -10796,7 +10796,7 @@ impl ResolvedSocketFd {
                 let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
                 lsm::hook_net_send(ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
                 let caller_pid = netlink_sock::caller_ns_tgid();
-                let caps = crate::netlink::NetlinkCallerCaps::from_current_process();
+                let caps = crate::netlink::NetlinkCallerCaps::from_current_process_for_socket(sock);
                 crate::netlink::handle_netlink_send_with_caps(sock, data, caller_pid, caps)
             }
             ResolvedSocketFd::Packet {
@@ -10974,13 +10974,8 @@ fn resolve_ifname_in_ns(ns_id: u64, name: &str) -> Result<u32, SyscallError> {
         return Ok(net::IFINDEX_LO);
     }
     if name == "eth0" {
-        let has_eth0 = if ns_id == 0 {
-            true
-        } else {
-            crate::net_namespace::lookup_net_ns(ns_id)
-                .and_then(|ns| ns.net_config())
-                .is_some()
-        };
+        let has_eth0 =
+            crate::net_namespace::lookup_net_ns(ns_id).is_some_and(|ns| ns.has_physical_eth0());
         return if has_eth0 {
             Ok(net::IFINDEX_ETH0)
         } else {
@@ -11013,12 +11008,20 @@ fn resolve_ifindex_primary_ip_in_ns(
         return Ok(net::Ipv4Addr::LOCALHOST);
     }
     if ifindex == net::IFINDEX_ETH0 {
-        let cfg = if ns_id == 0 {
-            Some(net::network_config())
-        } else {
-            crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
+        let Some(ns) = crate::net_namespace::lookup_net_ns(ns_id) else {
+            return Err(SyscallError::ENODEV);
         };
-        return cfg.map(|c| c.our_ip).ok_or(SyscallError::ENODEV);
+        if !ns.has_physical_eth0() {
+            return Err(SyscallError::ENODEV);
+        }
+        let ip = if ns_id == 0 {
+            net::network_config().our_ip
+        } else {
+            ns.net_config()
+                .map(|c| c.our_ip)
+                .unwrap_or(net::Ipv4Addr::UNSPECIFIED)
+        };
+        return Ok(ip);
     }
     if net::veth::is_veth_ifindex(ifindex) {
         let v =

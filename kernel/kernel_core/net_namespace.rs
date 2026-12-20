@@ -105,16 +105,24 @@ static DEVICE_OWNERSHIP: [DeviceOwnershipSlot; net::MAX_NET_DEVICES] =
 /// Never held across `net::quiesce_device_tx()` or per-device mutexes.
 static DEVICE_OWNERSHIP_LOCK: Mutex<()> = Mutex::new(());
 
+/// Compile-time guard: `NetNamespace::physical_devices` stores one bit per
+/// physical registry slot without any heap allocation.
+const _: () = assert!(net::MAX_NET_DEVICES <= 64);
+
 /// Transition registered slot `device_idx` to `new_owner_ns_id` under
 /// `DEVICE_OWNERSHIP_LOCK`, bumping the seqlock generation odd -> even -> odd.
 #[inline]
 fn transition_device_owner_locked(device_idx: usize, new_owner_ns_id: u64) {
     if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
-        // Odd -> even: mark transition in progress.
-        slot.generation.fetch_add(1, Ordering::AcqRel);
+        let cur_gen = slot.generation.load(Ordering::Relaxed);
+        // Odd -> even: mark transition in progress (single writer holds DEVICE_OWNERSHIP_LOCK).
+        slot.generation
+            .store(cur_gen.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         slot.owner_ns_id.store(new_owner_ns_id, Ordering::Release);
         // Even -> odd: publish new committed ownership + bumped generation.
-        slot.generation.fetch_add(1, Ordering::Release);
+        slot.generation
+            .store(cur_gen.wrapping_add(2), Ordering::Release);
     }
 }
 
@@ -412,7 +420,14 @@ pub struct NetNamespace {
     /// Reference count of processes using this namespace
     refcount: AtomicU32,
 
-    /// Network devices assigned to this namespace (by device index)
+    /// Fixed bitmask of owned physical registry slots (`0..net::MAX_NET_DEVICES`).
+    /// Mutated strictly under `DEVICE_OWNERSHIP_LOCK` with zero heap allocation
+    /// so `sys_move_net_device`, `add_device`, `remove_device`, and `Drop`
+    /// never perform an infallible `BTreeSet` allocation on physical NIC slots.
+    physical_devices: AtomicU64,
+
+    /// Synthetic/extended device indices (`>= net::MAX_NET_DEVICES`) assigned to
+    /// this namespace (used by test harnesses with synthetic indices such as 100).
     devices: RwLock<BTreeSet<u32>>,
 
     /// Loopback interface is always present (127.0.0.1)
@@ -513,6 +528,7 @@ impl NetNamespace {
             owner_user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
             level: 0,
             refcount: AtomicU32::new(1),
+            physical_devices: AtomicU64::new(0),
             devices: RwLock::new(BTreeSet::new()),
             has_loopback: true,
             // Bounded per-ns cache (256 entries), entry
@@ -618,6 +634,7 @@ impl NetNamespace {
             owner_user_ns,
             level: parent.level.saturating_add(1),
             refcount: AtomicU32::new(1),
+            physical_devices: AtomicU64::new(0),
             devices: RwLock::new(BTreeSet::new()), // Empty - only loopback
             has_loopback: true,
             arp_cache,
@@ -729,37 +746,36 @@ impl NetNamespace {
         let mut quiesce_idx: Option<usize> = None;
         {
             let _guard = DEVICE_OWNERSHIP_LOCK.lock();
-            if (device_idx as usize) < net::MAX_NET_DEVICES {
-                let current_owner = DEVICE_OWNERSHIP[device_idx as usize]
-                    .owner_ns_id
-                    .load(Ordering::Acquire);
+            let idx = device_idx as usize;
+            if idx < net::MAX_NET_DEVICES {
+                let bit = 1u64 << idx;
+                let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
                 if self.is_root() {
                     if current_owner == 0
-                        && ((device_idx as usize) < net::device_count()
-                            || self.devices.read().contains(&device_idx))
+                        && (idx < net::device_count()
+                            || (self.physical_devices.load(Ordering::Acquire) & bit) != 0)
                     {
                         return Err(NetNsError::DeviceExists);
                     }
                     if current_owner != 0 {
                         return Err(NetNsError::DeviceExists);
                     }
-                    self.devices.write().insert(device_idx);
-                    transition_device_owner_locked(device_idx as usize, 0);
-                    quiesce_idx = Some(device_idx as usize);
+                    self.physical_devices.fetch_or(bit, Ordering::AcqRel);
+                    transition_device_owner_locked(idx, 0);
+                    quiesce_idx = Some(idx);
                 } else {
-                    if current_owner == self.id.raw() || current_owner != 0 {
+                    if current_owner == self.id.raw()
+                        || current_owner != 0
+                        || (self.physical_devices.load(Ordering::Acquire) & bit) != 0
+                    {
                         return Err(NetNsError::DeviceExists);
                     }
-                    {
-                        let mut devices = self.devices.write();
-                        if devices.contains(&device_idx) {
-                            return Err(NetNsError::DeviceExists);
-                        }
-                        devices.insert(device_idx);
-                    }
-                    ROOT_NET_NAMESPACE.devices.write().remove(&device_idx);
-                    transition_device_owner_locked(device_idx as usize, self.id.raw());
-                    quiesce_idx = Some(device_idx as usize);
+                    self.physical_devices.fetch_or(bit, Ordering::AcqRel);
+                    ROOT_NET_NAMESPACE
+                        .physical_devices
+                        .fetch_and(!bit, Ordering::AcqRel);
+                    transition_device_owner_locked(idx, self.id.raw());
+                    quiesce_idx = Some(idx);
                 }
             } else {
                 let mut devices = self.devices.write();
@@ -779,23 +795,30 @@ impl NetNamespace {
     ///
     /// For child namespaces owning a physical index `< net::MAX_NET_DEVICES`,
     /// re-homes ownership back to the root namespace (ns 0), bumps the
-    /// ownership generation, and drains any in-flight TX via `quiesce_device_tx`
-    /// so no device is orphaned and no stale TX remains active.
+    /// ownership generation, and drains/flushes any in-flight TX/RX via
+    /// `quiesce_device_tx` so no device is orphaned and no stale TX/RX remains.
     pub fn remove_device(&self, device_idx: u32) -> Result<(), NetNsError> {
         let mut quiesce_idx: Option<usize> = None;
         {
             let _guard = DEVICE_OWNERSHIP_LOCK.lock();
-            let removed = self.devices.write().remove(&device_idx);
-            if !removed {
-                return Err(NetNsError::DeviceNotFound);
-            }
-            if !self.is_root() && (device_idx as usize) < net::MAX_NET_DEVICES {
-                let current_owner = DEVICE_OWNERSHIP[device_idx as usize]
-                    .owner_ns_id
-                    .load(Ordering::Acquire);
-                if current_owner == self.id.raw() {
-                    transition_device_owner_locked(device_idx as usize, 0);
-                    quiesce_idx = Some(device_idx as usize);
+            let idx = device_idx as usize;
+            if idx < net::MAX_NET_DEVICES {
+                let bit = 1u64 << idx;
+                let prev = self.physical_devices.fetch_and(!bit, Ordering::AcqRel);
+                if (prev & bit) == 0 {
+                    return Err(NetNsError::DeviceNotFound);
+                }
+                if !self.is_root() {
+                    let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
+                    if current_owner == self.id.raw() {
+                        transition_device_owner_locked(idx, 0);
+                        quiesce_idx = Some(idx);
+                    }
+                }
+            } else {
+                let removed = self.devices.write().remove(&device_idx);
+                if !removed {
+                    return Err(NetNsError::DeviceNotFound);
                 }
             }
         }
@@ -807,40 +830,121 @@ impl NetNamespace {
 
     /// Check if device is in this namespace.
     pub fn has_device(&self, device_idx: u32) -> bool {
-        if self.is_root() && (device_idx as usize) < net::MAX_NET_DEVICES {
-            let owner_is_root =
-                device_ownership_snapshot(device_idx).is_some_and(|(owner, _)| owner == 0);
-            if (device_idx as usize) < net::device_count() {
-                return owner_is_root;
+        let idx = device_idx as usize;
+        if idx < net::MAX_NET_DEVICES {
+            let bit = 1u64 << idx;
+            let Some((owner, _)) = device_ownership_snapshot(device_idx) else {
+                return false;
+            };
+            if self.is_root() {
+                if owner != 0 {
+                    return false;
+                }
+                if idx < net::device_count() {
+                    return true;
+                }
+                return (self.physical_devices.load(Ordering::Acquire) & bit) != 0;
             }
-            return owner_is_root && self.devices.read().contains(&device_idx);
+            return owner == self.id.raw()
+                && (self.physical_devices.load(Ordering::Acquire) & bit) != 0;
         }
         self.devices.read().contains(&device_idx)
     }
 
-    /// Get list of devices in this namespace.
-    pub fn devices(&self) -> Vec<u32> {
-        if self.is_root() {
-            let mut set = self.devices.read().clone();
-            let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
-            for idx in 0..reg_count {
-                if device_ownership_snapshot(idx as u32).is_some_and(|(owner, _)| owner == 0) {
-                    set.insert(idx as u32);
-                } else {
-                    set.remove(&(idx as u32));
+    /// Return the lowest registered physical device registry index owned by
+    /// this namespace, or `None` if it currently owns no registered physical NIC.
+    pub fn owned_physical_device_index(&self) -> Option<u32> {
+        let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
+        let my_id = self.id.raw();
+        let mask = self.physical_devices.load(Ordering::Acquire);
+        for idx in 0..reg_count {
+            let idx_u32 = idx as u32;
+            if let Some((owner, _)) = device_ownership_snapshot(idx_u32) {
+                if owner == my_id && (self.is_root() || (mask & (1u64 << idx)) != 0) {
+                    return Some(idx_u32);
                 }
             }
-            return set.into_iter().collect();
         }
-        self.devices.read().iter().copied().collect()
+        None
+    }
+
+    /// Common ownership-based presence check for the primary physical Ethernet
+    /// interface (`eth0` / `IFINDEX_ETH0`) shared across `net_ioctl`, Netlink,
+    /// sysfs, and socket/packet-socket interface resolution.
+    ///
+    /// - When at least one physical NIC is registered (`net::device_count() > 0`),
+    ///   presence strictly tracks physical device ownership: an unconfigured
+    ///   child that received a moved NIC immediately exposes the link, and the
+    ///   prior owner (including root) stops listing it.
+    /// - When no physical NIC is registered (headless host tests), preserves
+    ///   root and explicitly configured child `eth0` visibility.
+    pub fn has_physical_eth0(&self) -> bool {
+        if net::device_count() > 0 {
+            return self.owned_physical_device_index().is_some();
+        }
+        self.is_root() || self.net_config().is_some()
+    }
+
+    /// Resolve the hardware/configured MAC address of this namespace's primary
+    /// physical Ethernet interface (`eth0`), or `[0; 6]` if absent/uninitialized.
+    pub fn physical_eth0_mac(&self) -> [u8; 6] {
+        if !self.has_physical_eth0() {
+            return [0u8; 6];
+        }
+        if self.is_root() {
+            return net::network_config().our_mac.0;
+        }
+        if let Some(cfg) = self.net_config() {
+            return cfg.our_mac.0;
+        }
+        self.owned_physical_device_index()
+            .and_then(|idx| net::device_mac_by_index(idx as usize))
+            .unwrap_or([0u8; 6])
+    }
+
+    /// Get list of devices in this namespace.
+    pub fn devices(&self) -> Vec<u32> {
+        let mut set = self.devices.read().clone();
+        let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
+        let mask = self.physical_devices.load(Ordering::Acquire);
+        let my_id = self.id.raw();
+        for idx in 0..net::MAX_NET_DEVICES {
+            let idx_u32 = idx as u32;
+            let bit_set = (mask & (1u64 << idx)) != 0;
+            let owned = device_ownership_snapshot(idx_u32).is_some_and(|(owner, _)| {
+                if self.is_root() {
+                    owner == 0 && (idx < reg_count || bit_set)
+                } else {
+                    owner == my_id && bit_set
+                }
+            });
+            if owned {
+                set.insert(idx_u32);
+            }
+        }
+        set.into_iter().collect()
     }
 
     /// Get number of devices in this namespace.
     pub fn device_count(&self) -> usize {
-        if self.is_root() {
-            return self.devices().len();
+        let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
+        let mask = self.physical_devices.load(Ordering::Acquire);
+        let my_id = self.id.raw();
+        let mut phys_count = 0usize;
+        for idx in 0..net::MAX_NET_DEVICES {
+            let bit_set = (mask & (1u64 << idx)) != 0;
+            let owned = device_ownership_snapshot(idx as u32).is_some_and(|(owner, _)| {
+                if self.is_root() {
+                    owner == 0 && (idx < reg_count || bit_set)
+                } else {
+                    owner == my_id && bit_set
+                }
+            });
+            if owned {
+                phys_count += 1;
+            }
         }
-        self.devices.read().len()
+        phys_count + self.devices.read().len()
     }
 
     /// Get this namespace's ARP cache.
@@ -1098,28 +1202,131 @@ impl NetNamespace {
         self.lo_txqlen.store(qlen, Ordering::Release);
     }
 
-    /// Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.
-    pub fn set_eth0_ipv4(&self, ip: net::Ipv4Addr) -> Result<(), net::RouteError> {
+    /// Configure (or reconfigure) `eth0` IPv4 addressing in this namespace,
+    /// routing child configurations through [`Self::set_net_config`] so traffic
+    /// stays disabled (`net_config = None`) until a fully validated addressing
+    /// identity is established.
+    ///
+    /// Used by both `SIOCSIFADDR` (`prefix_len = None`, defaults to `/24` on
+    /// initial setup) and `RTM_NEWADDR` (`prefix_len = Some(ifa_prefixlen)`).
+    pub fn configure_eth0_ipv4(
+        &self,
+        ip: net::Ipv4Addr,
+        prefix_len: Option<u8>,
+    ) -> Result<(), net::RouteError> {
+        if !self.has_physical_eth0() {
+            return Err(net::RouteError::NotFound);
+        }
         if self.level == 0 {
+            if let Some(p) = prefix_len {
+                if p == 0 || p > 32 {
+                    return Err(net::RouteError::InvalidPrefix);
+                }
+                net::set_root_ipv4(ip)?;
+                return net::set_root_prefix_len(p);
+            }
             return net::set_root_ipv4(ip);
         }
         if !is_configurable_host_ip(ip) {
             return Err(net::RouteError::InvalidAddress);
         }
-        let updated = {
-            let mut cfg_guard = self.net_config.lock();
-            let Some(ref mut cfg) = *cfg_guard else {
-                return Err(net::RouteError::NotFound);
-            };
-            cfg.our_ip = ip;
-            *cfg
-        };
-        let mut rt = self.route_table.lock();
-        match rt.as_mut() {
-            Some(table) => table.sync_connected_and_default(&updated),
-            None => *rt = Some(net::RouteTable::default_for_config(&updated)),
+
+        let existing = self.net_config();
+        let eff_prefix =
+            prefix_len.unwrap_or_else(|| existing.map(|c| c.subnet_prefix_len).unwrap_or(24));
+        if eff_prefix == 0 || eff_prefix > 32 {
+            return Err(net::RouteError::InvalidPrefix);
         }
-        Ok(())
+
+        let root_cfg = net::network_config();
+        let our_mac = existing
+            .map(|c| c.our_mac)
+            .or_else(|| {
+                self.owned_physical_device_index()
+                    .and_then(|idx| net::device_mac_by_index(idx as usize))
+                    .map(net::EthAddr)
+            })
+            .or_else(|| (net::device_count() == 0).then_some(root_cfg.our_mac))
+            .unwrap_or(net::EthAddr::ZERO);
+
+        let ip_u32 = u32::from_be_bytes(ip.octets());
+        let gateway_ip = if eff_prefix == 32 {
+            // `/32` cannot host a distinct on-subnet gateway; let `set_net_config`
+            // reject it cleanly without mutating state.
+            ip
+        } else {
+            let mask: u32 = u32::MAX << (32 - u32::from(eff_prefix));
+            let host_mask = !mask;
+            let on_subnet_valid_gw = |cand: net::Ipv4Addr| -> bool {
+                if cand == ip || !is_configurable_host_ip(cand) {
+                    return false;
+                }
+                let gw_u32 = u32::from_be_bytes(cand.octets());
+                if (gw_u32 ^ ip_u32) & mask != 0 {
+                    return false;
+                }
+                if eff_prefix <= 30 {
+                    let host = gw_u32 & host_mask;
+                    host != 0 && host != host_mask
+                } else {
+                    true
+                }
+            };
+            if let Some(prev) = existing {
+                if on_subnet_valid_gw(prev.gateway_ip) {
+                    prev.gateway_ip
+                } else if on_subnet_valid_gw(root_cfg.gateway_ip) {
+                    root_cfg.gateway_ip
+                } else if eff_prefix == 31 {
+                    net::Ipv4Addr((ip_u32 ^ 1).to_be_bytes())
+                } else {
+                    let net_base = ip_u32 & mask;
+                    let first = net_base | 1;
+                    let gw_u32 = if first != ip_u32 { first } else { net_base | 2 };
+                    net::Ipv4Addr(gw_u32.to_be_bytes())
+                }
+            } else if on_subnet_valid_gw(root_cfg.gateway_ip) {
+                root_cfg.gateway_ip
+            } else if eff_prefix == 31 {
+                net::Ipv4Addr((ip_u32 ^ 1).to_be_bytes())
+            } else {
+                let net_base = ip_u32 & mask;
+                let first = net_base | 1;
+                let gw_u32 = if first != ip_u32 { first } else { net_base | 2 };
+                net::Ipv4Addr(gw_u32.to_be_bytes())
+            }
+        };
+
+        let gateway_mac = existing
+            .map(|c| c.gateway_mac)
+            .filter(|&m| is_configurable_unicast_mac(m))
+            .or_else(|| {
+                is_configurable_unicast_mac(root_cfg.gateway_mac).then_some(root_cfg.gateway_mac)
+            })
+            .unwrap_or(net::EthAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]));
+
+        let candidate = net::NetConfigSnapshot {
+            our_ip: ip,
+            our_mac,
+            gateway_ip,
+            gateway_mac,
+            subnet_prefix_len: eff_prefix,
+        };
+        self.set_net_config(candidate).map_err(|e| match e {
+            NetConfigError::InvalidPrefix => net::RouteError::InvalidPrefix,
+            NetConfigError::GatewayOffSubnet
+            | NetConfigError::GatewayIsSelf
+            | NetConfigError::InvalidGatewayIp
+            | NetConfigError::InvalidGatewayMac => net::RouteError::InvalidGateway,
+            NetConfigError::InvalidSourceIp
+            | NetConfigError::InvalidSourceMac
+            | NetConfigError::RootImmutable => net::RouteError::InvalidAddress,
+        })
+    }
+
+    /// Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.
+    pub fn set_eth0_ipv4(&self, ip: net::Ipv4Addr) -> Result<(), net::RouteError> {
+        self.configure_eth0_ipv4(ip, None)
     }
 
     /// Update `eth0` IPv4 netmask prefix length (`SIOCSIFNETMASK`) in this namespace.
@@ -1127,23 +1334,10 @@ impl NetNamespace {
         if self.level == 0 {
             return net::set_root_prefix_len(prefix_len);
         }
-        if prefix_len == 0 || prefix_len > 32 {
-            return Err(net::RouteError::InvalidPrefix);
-        }
-        let updated = {
-            let mut cfg_guard = self.net_config.lock();
-            let Some(ref mut cfg) = *cfg_guard else {
-                return Err(net::RouteError::NotFound);
-            };
-            cfg.subnet_prefix_len = prefix_len;
-            *cfg
+        let Some(existing) = self.net_config() else {
+            return Err(net::RouteError::NotFound);
         };
-        let mut rt = self.route_table.lock();
-        match rt.as_mut() {
-            Some(table) => table.sync_connected_and_default(&updated),
-            None => *rt = Some(net::RouteTable::default_for_config(&updated)),
-        }
-        Ok(())
+        self.configure_eth0_ipv4(existing.our_ip, Some(prefix_len))
     }
 
     /// Add an IPv4 route to this namespace's routing table.
@@ -1440,24 +1634,29 @@ fn move_device_core(
 
     {
         let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+        let bit = 1u64 << idx;
         let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
         if current_owner != from.id().raw() {
             return Err(NetNsError::DeviceNotFound);
         }
-        if !from.is_root() && !from.devices.read().contains(&device_idx) {
+        if !from.is_root() && (from.physical_devices.load(Ordering::Acquire) & bit) == 0 {
             return Err(NetNsError::DeviceNotFound);
         }
-        if !to.is_root() && to.devices.read().contains(&device_idx) {
+        if !to.is_root() && (to.physical_devices.load(Ordering::Acquire) & bit) != 0 {
             return Err(NetNsError::DeviceExists);
         }
 
+        // Allocation-free bitmask swap under `DEVICE_OWNERSHIP_LOCK`: cannot
+        // allocate or panic under memory pressure.
         if !from.is_root() {
-            from.devices.write().remove(&device_idx);
+            from.physical_devices.fetch_and(!bit, Ordering::AcqRel);
         } else {
-            ROOT_NET_NAMESPACE.devices.write().remove(&device_idx);
+            ROOT_NET_NAMESPACE
+                .physical_devices
+                .fetch_and(!bit, Ordering::AcqRel);
         }
         if !to.is_root() {
-            to.devices.write().insert(device_idx);
+            to.physical_devices.fetch_or(bit, Ordering::AcqRel);
         }
         transition_device_owner_locked(idx, to.id().raw());
     }
@@ -1518,17 +1717,16 @@ impl Drop for NetNamespace {
             // locks (safe in arbitrary Drop context, no allocation).
             {
                 let _guard = DEVICE_OWNERSHIP_LOCK.lock();
-                let mut owned = self.devices.write();
-                for &dev_idx in owned.iter() {
-                    let idx = dev_idx as usize;
-                    if idx < net::MAX_NET_DEVICES
+                let owned_mask = self.physical_devices.swap(0, Ordering::AcqRel);
+                for idx in 0..net::MAX_NET_DEVICES {
+                    if (owned_mask & (1u64 << idx)) != 0
                         && DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire)
                             == self.id.raw()
                     {
                         transition_device_owner_locked(idx, 0);
                     }
                 }
-                owned.clear();
+                self.devices.write().clear();
             }
             // Remove the id -> namespace row so the
             // registry tracks live namespaces only. A stale Weak would upgrade
@@ -1790,7 +1988,7 @@ pub fn list_netns_sysfs_ifaces(
     let bridges = net::bridge::list_bridges(ns_id).map_err(|_| ())?;
     let tuntaps = net::tuntap::list_tuntap_links(ns_id).map_err(|_| ())?;
 
-    let has_eth0 = ns.net_config().is_some() || ns_id == 0;
+    let has_eth0 = ns.has_physical_eth0();
     let total = 1usize
         .saturating_add(usize::from(has_eth0))
         .saturating_add(veths.len())
@@ -1812,16 +2010,13 @@ pub fn list_netns_sysfs_ifaces(
     });
 
     if has_eth0 {
-        let cfg = ns
-            .net_config()
-            .or_else(|| (ns_id == 0).then(net::network_config));
         let flags = ns.eth0_flags();
         out.push(SysfsNetIfaceSnapshot {
             name: try_copy_string("eth0")?,
             ifindex: net::IFINDEX_ETH0,
             mtu: ns.eth0_mtu(),
             flags,
-            mac: cfg.map(|c| c.our_mac.0).unwrap_or([0u8; 6]),
+            mac: ns.physical_eth0_mac(),
             arphrd: net::packet_sock::ARPHRD_ETHER,
             up: (flags & net::IFF_UP) != 0,
         });
@@ -2300,6 +2495,48 @@ mod tests {
         assert!(caller_has_net_admin_in(&child_uns_a, true, &netns_ga));
         assert!(!caller_has_net_admin_in(&child_uns_a, true, &root));
         assert!(!caller_has_net_admin_in(&child_uns_a, true, &netns_ub));
+
+        // Initial eth0 configuration path on child namespaces validates through
+        // `set_net_config` and keeps traffic disabled (`net_config == None`) on error.
+        let cfg_child = clone_net_namespace(root.clone()).unwrap();
+        assert!(!cfg_child.has_physical_eth0());
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 10]), Some(24)),
+            Err(net::RouteError::NotFound)
+        );
+        assert!(cfg_child.net_config().is_none());
+
+        // Invalid address/prefix fails closed without populating `net_config`.
+        let valid_cfg = net::NetConfigSnapshot {
+            our_ip: net::Ipv4Addr([10, 88, 0, 10]),
+            our_mac: net::EthAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]),
+            gateway_ip: net::Ipv4Addr([10, 88, 0, 1]),
+            gateway_mac: net::EthAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02]),
+            subnet_prefix_len: 24,
+        };
+        assert_eq!(cfg_child.set_net_config(valid_cfg), Ok(()));
+        assert!(cfg_child.has_physical_eth0());
+        // Reject /32 and broadcast addresses without corrupting existing config.
+        assert!(cfg_child
+            .configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 20]), Some(32))
+            .is_err());
+        assert!(cfg_child
+            .configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 255]), Some(24))
+            .is_err());
+        assert_eq!(
+            cfg_child.net_config().unwrap().our_ip,
+            net::Ipv4Addr([10, 88, 0, 10])
+        );
+        // Valid reconfiguration succeeds and preserves concrete unicast MAC.
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 1, 25]), Some(24)),
+            Ok(())
+        );
+        let updated = cfg_child.net_config().unwrap();
+        assert_eq!(updated.our_ip, net::Ipv4Addr([10, 88, 1, 25]));
+        assert_eq!(updated.our_mac, valid_cfg.our_mac);
+        assert_eq!(updated.subnet_prefix_len, 24);
+        assert_eq!(updated.gateway_ip, net::Ipv4Addr([10, 88, 1, 1]));
     }
 
     #[test]

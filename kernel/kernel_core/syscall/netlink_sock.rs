@@ -387,7 +387,7 @@ pub(super) fn sys_netlink_sendto(
     copy_from_user(kbuf.as_mut_slice(), buf)?;
 
     let caller_pid = caller_ns_tgid();
-    let caps = NetlinkCallerCaps::from_current_process();
+    let caps = NetlinkCallerCaps::from_current_process_for_socket(&sock);
     netlink::handle_netlink_send_with_caps(&sock, kbuf.as_slice(), caller_pid, caps)
 }
 
@@ -544,7 +544,7 @@ pub(super) fn sys_netlink_sendmsg(
     }
 
     let caller_pid = caller_ns_tgid();
-    let caps = NetlinkCallerCaps::from_current_process();
+    let caps = NetlinkCallerCaps::from_current_process_for_socket(&sock);
     netlink::handle_netlink_send_with_caps(&sock, kbuf.as_slice(), caller_pid, caps)
 }
 

@@ -1537,12 +1537,16 @@ fn append_nlmsg_done(b: &mut NlMsgBuilder, seq: u32, port_id: u32) -> Result<(),
 // Target Network Namespace Resolution for IFLA_NET_NS_FD / IFLA_NET_NS_PID
 // ============================================================================
 
-/// Return the effective `eth0` network configuration for `ns`.
+/// Return the effective `eth0` network configuration for `ns` when `ns`
+/// currently owns the primary physical Ethernet link (`has_physical_eth0()`).
 ///
 /// The root network namespace stores `eth0` addressing in `net::network_config()`
 /// (leaving `NetNamespace::net_config()` as `None`), while configured child
 /// namespaces carry their own `NetConfigSnapshot`.
 fn effective_net_config(ns: &NetNamespace) -> Option<net::NetConfigSnapshot> {
+    if !ns.has_physical_eth0() {
+        return None;
+    }
     if ns.is_root() {
         Some(net::network_config())
     } else {
@@ -1661,6 +1665,24 @@ impl NetlinkCallerCaps {
     pub fn from_current_process() -> Self {
         Self {
             net_admin: crate::net_namespace::current_has_net_admin(),
+            audit_control: crate::net_namespace::current_has_audit_control(),
+            audit_write: crate::net_namespace::current_has_audit_write(),
+        }
+    }
+
+    /// Snapshot caller capabilities scoped to `sock`: `NETLINK_ROUTE` evaluates
+    /// per-namespace `CAP_NET_ADMIN` (`ns_capable(sock.net_ns->user_ns, CAP_NET_ADMIN)`)
+    /// so an authorized process in a `CLONE_NEWUSER|CLONE_NEWNET` child can
+    /// configure links/addresses on its own moved NIC, while audit/netfilter
+    /// retain root-userns authority.
+    pub fn from_current_process_for_socket(sock: &NetlinkSocketState) -> Self {
+        let net_admin = if sock.protocol == NETLINK_ROUTE {
+            crate::net_namespace::current_has_net_admin_in(&sock.net_ns)
+        } else {
+            crate::net_namespace::current_has_net_admin()
+        };
+        Self {
+            net_admin,
             audit_control: crate::net_namespace::current_has_audit_control(),
             audit_write: crate::net_namespace::current_has_audit_write(),
         }
@@ -3843,8 +3865,10 @@ fn handle_rtm_getlink(
         matched_any = true;
     }
 
-    // 2. Primary Ethernet (`eth0`, ifindex = 2) when present in this namespace (including root)
-    if let Some(cfg) = effective_net_config(ns) {
+    // 2. Primary Ethernet (`eth0`, ifindex = 2) when owned by this namespace
+    //    (visible even before an IPv4 address is configured, disappearing from
+    //    the previous owner as soon as `sys_move_net_device` moves it away).
+    if ns.has_physical_eth0() {
         if is_dump || matches_single(net::IFINDEX_ETH0, "eth0") {
             append_ifinfomsg(
                 &mut b,
@@ -3857,7 +3881,7 @@ fn handle_rtm_getlink(
                 "eth0",
                 ns.eth0_mtu(),
                 ns.eth0_txqlen(),
-                cfg.our_mac.0,
+                ns.physical_eth0_mac(),
                 [0xff; 6],
                 None,
                 None,
@@ -4115,8 +4139,13 @@ fn handle_rtm_newlink(
             let tns_id = target_ns.id().0;
 
             let (parent_mac, parent_mtu) = if parent_idx == net::IFINDEX_ETH0 {
-                let cfg = effective_net_config(&target_ns).ok_or(SyscallError::ENODEV)?;
-                (cfg.our_mac, target_ns.eth0_mtu())
+                if !target_ns.has_physical_eth0() {
+                    return Err(SyscallError::ENODEV);
+                }
+                (
+                    net::EthAddr(target_ns.physical_eth0_mac()),
+                    target_ns.eth0_mtu(),
+                )
             } else if net::veth::is_veth_ifindex(parent_idx) {
                 let v =
                     net::veth::lookup_veth_by_index(tns_id, parent_idx).map_err(map_veth_err)?;
@@ -4517,7 +4546,9 @@ fn handle_rtm_newlink(
             broadcast_vlan_link_event(ns_id, RTM_NEWLINK, &snap);
         }
     } else if target_ifindex == net::IFINDEX_ETH0 {
-        let cfg = effective_net_config(ns).ok_or(SyscallError::ENODEV)?;
+        if !ns.has_physical_eth0() {
+            return Err(SyscallError::ENODEV);
+        }
         if ns_fd.is_some() || ns_pid.is_some() {
             return Err(SyscallError::EOPNOTSUPP);
         }
@@ -4544,7 +4575,7 @@ fn handle_rtm_newlink(
             "eth0",
             ns.eth0_mtu(),
             ns.eth0_txqlen(),
-            cfg.our_mac.0,
+            ns.physical_eth0_mac(),
             None,
         );
     } else if target_ifindex == net::IFINDEX_LO {
@@ -4877,6 +4908,17 @@ fn handle_rtm_newaddr(
             }
         }
         broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
+    } else if ifindex == net::IFINDEX_ETH0 {
+        if !sock.net_ns.has_physical_eth0() {
+            return Err(SyscallError::ENODEV);
+        }
+        sock.net_ns
+            .configure_eth0_ipv4(ip, Some(prefix_len))
+            .map_err(|e| match e {
+                net::RouteError::NotFound => SyscallError::ENODEV,
+                other => map_route_err(other),
+            })?;
+        broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
     } else {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -5043,9 +5085,9 @@ fn handle_rtm_newroute(
         }
     }
 
-    // Validate output interface exists in this namespace (including root `eth0`).
+    // Validate output interface exists in this namespace (including owned `eth0`).
     if oif == net::IFINDEX_ETH0 {
-        if effective_net_config(ns).is_none() {
+        if !ns.has_physical_eth0() {
             return Err(SyscallError::ENODEV);
         }
     } else if net::veth::is_veth_ifindex(oif) {

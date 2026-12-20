@@ -5263,6 +5263,7 @@ mod tx_auth {
         if reg_count == 0 && !saw_any_device {
             return Err(TxError::LinkDown);
         }
+        let mut expected_mac: Option<[u8; 6]> = None;
         for idx in 0..reg_count {
             let idx_u32 = idx as u32;
             let Some((owner_ns_id, ownership_gen)) = crate::socket::netns_device_ownership(idx_u32)
@@ -5279,6 +5280,25 @@ mod tx_auth {
                 continue;
             };
             if reg_idx != idx {
+                continue;
+            }
+            // Bind fallback NIC selection to the namespace's configured MAC so
+            // TX can never stamp a different NIC's cached MAC (e.g. root's
+            // cached eth0 MAC) onto a secondary device like eth1.
+            let configured_mac = match expected_mac {
+                Some(mac) => mac,
+                None => {
+                    let Ok(cfg) = super::tx_net_config(net_ns_id) else {
+                        return Err(TxError::LinkDown);
+                    };
+                    if cfg.our_mac.0 == [0u8; 6] {
+                        return Err(TxError::LinkDown);
+                    }
+                    expected_mac = Some(cfg.our_mac.0);
+                    cfg.our_mac.0
+                }
+            };
+            if dev.lock().mac_address() != configured_mac {
                 continue;
             }
             if !crate::socket::netns_device_ownership_matches(idx_u32, owner_ns_id, ownership_gen) {
@@ -14217,6 +14237,15 @@ mod rx_auth {
         /// tx_packets now advance on background polls; the enq_delta test
         /// invariant is signed exactly so completions may land between
         /// snapshots.
+        pub(super) fn mac_address(&self) -> [u8; 6] {
+            self.dev.lock().mac_address()
+        }
+
+        pub(super) fn flush_rx_for_ownership_change(&self, pool: Option<&BufPool>) {
+            let mut device = self.dev.lock();
+            device.flush_rx_for_ownership_change(pool);
+        }
+
         pub(super) fn service_completions(&self) {
             let mut device = self.dev.lock();
             let _ = device.poll();
@@ -14458,6 +14487,25 @@ impl RxIngressScratch {
     }
 }
 
+/// Per-device last RX-polled ownership generation.
+///
+/// Initialized to `1` to match `DeviceOwnershipSlot::new_root()`'s initial
+/// committed generation (preserving pre-queued synthetic frames on initial
+/// root polls). Any ownership transition (`move_device`, `add_device`,
+/// `remove_device`, or `NetNamespace::Drop` re-homing) bumps the slot's
+/// generation (`1 -> 3 -> 5 ...`), causing the first RX poll under the new
+/// owner to flush/recycle any hardware completions and ready-queue frames that
+/// arrived under a prior owner (including frames that completed while an
+/// unconfigured child skipped polling).
+static LAST_RX_OWNER_GEN: [AtomicU64; crate::MAX_NET_DEVICES] =
+    [const { AtomicU64::new(1) }; crate::MAX_NET_DEVICES];
+
+/// Return the shared RX ingress `BufPool` if already initialized (never allocates).
+#[inline]
+pub(crate) fn rx_ingress_pool_if_ready() -> Option<&'static BufPool> {
+    RX_INGRESS_POOL.get()
+}
+
 /// Per-device off-stack scratch slots (`[Mutex<RxIngressScratch>; MAX_NET_DEVICES]`)
 /// so distinct NIC devices can poll concurrently on different CPUs while each
 /// individual device remains strictly non-reentrant via `try_lock()`.
@@ -14545,6 +14593,23 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 continue;
             }
         };
+        // If `eth0` was moved away from root, decline polling a secondary root
+        // NIC whose hardware MAC does not match root's cached `eth0` MAC so
+        // unicast frames are not silently mis-filtered against a stale identity.
+        if owner_ns_id == 0 {
+            if let Some(eth0_idx) = crate::device_index("eth0") {
+                let eth0_moved_out = u32::try_from(eth0_idx).ok().is_some_and(|e_idx| {
+                    crate::socket::netns_device_ownership(e_idx)
+                        .is_some_and(|(eth0_owner, _)| eth0_owner != 0)
+                });
+                if eth0_moved_out && dev_idx != eth0_idx && dev.mac_address() != cfg.our_mac.0 {
+                    RX_INGRESS_STATS
+                        .owner_unavailable_skips
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
         if owner_ns_id != 0
             && polled_child_ns_count < polled_child_ns.len()
             && !polled_child_ns[..polled_child_ns_count].contains(&owner_ns_id)
@@ -14558,6 +14623,30 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         };
         let mut scratch_guard = RxIngressScratchGuard(raw_scratch);
         let scratch = &mut *scratch_guard.0;
+        // Phase I.3 RX ownership boundary: if this device's ownership generation
+        // advanced since the last poll (via `move_device`, `add_device`,
+        // `remove_device`, or `NetNamespace::Drop` re-homing after an
+        // unconfigured child skipped polling), reap and recycle any pre-boundary
+        // completions + ready frames before delivering traffic to the new owner.
+        if LAST_RX_OWNER_GEN[dev_idx].load(Ordering::Acquire) != owner_gen {
+            dev.flush_rx_for_ownership_change(pool);
+            if let Some(pool) = pool {
+                if let rx_auth::ReplenishOutcome::Attempted { requested, posted } =
+                    dev.replenish_to_cap(pool)
+                {
+                    if posted < requested {
+                        RX_INGRESS_STATS
+                            .replenish_shortfalls
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if crate::socket::netns_device_ownership_matches(dev_idx_u32, owner_ns_id, owner_gen) {
+                LAST_RX_OWNER_GEN[dev_idx].store(owner_gen, Ordering::Release);
+            } else {
+                continue;
+            }
+        }
         // Pre-service completions even when the budget is already spent:
         // completion reaping and the replenish below must reach EVERY device
         // on EVERY poll (round-20 step 4), or a budget-exhausting flood on

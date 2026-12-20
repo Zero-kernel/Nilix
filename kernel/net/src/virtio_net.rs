@@ -1210,6 +1210,31 @@ impl NetDevice for VirtioNetDevice {
         result
     }
 
+    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) {
+        if self.teardown_complete || self.queue_fault_pending {
+            return;
+        }
+        let recycle_one = |this: &mut Self, mut buf: NetBuf| {
+            buf.reset();
+            if let Some(pool) = pool {
+                if let Err(foreign) = pool.try_free(buf) {
+                    drop(foreign);
+                }
+            } else if this.rx_recycle.len() < MAX_RX_READY_QUEUE {
+                this.rx_recycle.push(buf);
+            }
+        };
+        while let Ok(Some(buf)) = self.pop_rx_used(pool) {
+            recycle_one(self, buf);
+        }
+        while let Some(buf) = self.rx_ready.pop_front() {
+            recycle_one(self, buf);
+        }
+        if self.queue_fault_pending || self.rx_queue.is_fatal() || self.tx_queue.is_fatal() {
+            self.queue_fault_pending = true;
+        }
+    }
+
     fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize {
         if self.teardown_complete {
             self.return_quarantined_rx_buffers(pool);
