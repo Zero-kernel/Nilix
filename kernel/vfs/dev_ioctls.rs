@@ -2335,6 +2335,29 @@ fn dispatch_drm_mode_atomic(
         return Ok(0);
     }
 
+    let event_reservation = if wants_event {
+        match client_inode {
+            Some(inode) => crate::devfs::drm_card_try_reserve_event(inode)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let commit_immediate_flip_event = |reservation: crate::devfs::DrmEventReservation| {
+        let now_ns = kernel_core::time::monotonic_ns();
+        let (seq, ts_ns) = crate::devfs::drm_vblank_seq_and_ts(now_ns);
+        let mut ev = [0u8; 32];
+        put_u32(&mut ev, 0, DRM_EVENT_FLIP_COMPLETE);
+        put_u32(&mut ev, 4, 32);
+        put_u64(&mut ev, 8, user_data);
+        put_u32(&mut ev, 16, (ts_ns / 1_000_000_000) as u32);
+        put_u32(&mut ev, 20, ((ts_ns % 1_000_000_000) / 1_000) as u32);
+        put_u32(&mut ev, 24, seq);
+        put_u32(&mut ev, 28, drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID);
+        reservation.commit(ev);
+    };
+
     if disable_requested {
         crate::devfs::with_drm_modeset_serialized(owner_id, None, || {
             drivers::drm_virtio_gpu::with_drm_device(|drm| {
@@ -2350,6 +2373,9 @@ fn dispatch_drm_mode_atomic(
                 drivers::drm_virtio_gpu::DrmScanoutError::Unsupported => SyscallError::EOPNOTSUPP,
             })
         })?;
+        if let Some(reservation) = event_reservation {
+            commit_immediate_flip_event(reservation);
+        }
         return Ok(0);
     }
 
@@ -2368,11 +2394,17 @@ fn dispatch_drm_mode_atomic(
                     }
                 })
             })?;
+            if let Some(reservation) = event_reservation {
+                commit_immediate_flip_event(reservation);
+            }
             return Ok(0);
         }
     }
 
     if target_fb == 0 {
+        if let Some(reservation) = event_reservation {
+            commit_immediate_flip_event(reservation);
+        }
         return Ok(0);
     }
 
@@ -2382,15 +2414,6 @@ fn dispatch_drm_mode_atomic(
         || requested_mode.is_some()
         || target_x != cur_x
         || target_y != cur_y;
-
-    let event_reservation = if wants_event {
-        match client_inode {
-            Some(inode) => crate::devfs::drm_card_try_reserve_event(inode)?,
-            None => None,
-        }
-    } else {
-        None
-    };
 
     if needs_modeset {
         crate::devfs::with_drm_modeset_serialized(owner_id, None, || {
@@ -2415,17 +2438,7 @@ fn dispatch_drm_mode_atomic(
             })
         })?;
         if let Some(reservation) = event_reservation {
-            let now_ns = kernel_core::time::monotonic_ns();
-            let (seq, ts_ns) = crate::devfs::drm_vblank_seq_and_ts(now_ns);
-            let mut ev = [0u8; 32];
-            put_u32(&mut ev, 0, DRM_EVENT_FLIP_COMPLETE);
-            put_u32(&mut ev, 4, 32);
-            put_u64(&mut ev, 8, user_data);
-            put_u32(&mut ev, 16, (ts_ns / 1_000_000_000) as u32);
-            put_u32(&mut ev, 20, ((ts_ns % 1_000_000_000) / 1_000) as u32);
-            put_u32(&mut ev, 24, seq);
-            put_u32(&mut ev, 28, drivers::drm_virtio_gpu::DrmKmsDevice::CRTC_ID);
-            reservation.commit(ev);
+            commit_immediate_flip_event(reservation);
         }
         Ok(0)
     } else {

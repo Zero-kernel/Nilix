@@ -1181,12 +1181,16 @@ impl EpollInstance {
             .waiters_count
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
         let _guard = WaiterCountGuard(self);
+        // Snapshot the WaitQueue epoch BEFORE the Dekker `notify_seq` check so
+        // concurrent `wake_all()` from another CPU cannot be consumed by a
+        // sibling waiter before this thread parks in `wait_since`.
+        let wait_q_epoch = self.wait_q.wake_epoch();
         // Dekker pair with notify_epoll_instance: if any notification arrived
         // between begin_scan() and waiters_count += 1, return Woken at once.
         if self.notify_seq.load(Ordering::SeqCst) != scan_seq {
             return net::WaitOutcome::Woken;
         }
-        self.wait_q.wait_with_timeout(timeout_ns)
+        self.wait_q.wait_since(wait_q_epoch, timeout_ns)
     }
 }
 
@@ -1447,15 +1451,16 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
 
 /// Non-blocking IRQ-safe variant of [`notify_epoll_instance`] used by
 /// `wait_key::try_notify_wait_key`.
-pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
-    let Some(table) = EPOLL_TABLE.try_read() else {
-        return false;
-    };
+///
+/// Returns `None` when `EPOLL_TABLE` is write-locked so callers can re-arm
+/// their deferred wake flag instead of silently dropping the wakeup.
+pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
+    let table = EPOLL_TABLE.try_read()?;
     let Some(ep) = table.get(&epoll_id).cloned() else {
-        return false;
+        return Some(false);
     };
     drop(table);
-    notify_epoll_instance_ref(&ep, exclusive)
+    Some(notify_epoll_instance_ref(&ep, exclusive))
 }
 
 /// Hard bound on total nested-epoll edges inspected during a cycle/depth check,
@@ -1724,12 +1729,13 @@ pub fn epoll_ctl_add(
         return Err(e);
     }
 
+    drop(graph_guard);
+
     // Wake any blocked epoll_wait in case the newly added FD is already ready.
-    ep.bump_notify_seq();
-    if ep.wait_q.has_waiters() {
-        ep.wait_q.wake_all();
-    }
-    if NESTED_EPOLL_USED.load(Ordering::Acquire) {
+    // Use `notify_epoll_instance_ref` (which checks `ep.waiters_count`, the
+    // Dekker partner of `wait_for_events`) rather than `wait_q.has_waiters()`.
+    let _ = notify_epoll_instance_ref(ep, false);
+    if NESTED_EPOLL_USED.load(Ordering::Acquire) || wait_key::has_active_poll_or_uring_waiters() {
         wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
     }
     Ok(())
@@ -1785,11 +1791,8 @@ pub fn epoll_ctl_mod_for_target(
         watch.last_ready_bits = 0;
     }
 
-    ep.bump_notify_seq();
-    if ep.wait_q.has_waiters() {
-        ep.wait_q.wake_all();
-    }
-    if NESTED_EPOLL_USED.load(Ordering::Acquire) {
+    let _ = notify_epoll_instance_ref(ep, false);
+    if NESTED_EPOLL_USED.load(Ordering::Acquire) || wait_key::has_active_poll_or_uring_waiters() {
         wait_key::notify_wait_key(WaitKey::Epoll(ep.id));
     }
     Ok(())
@@ -2493,5 +2496,57 @@ mod tests {
                 close_epoll_instance(slot.as_ref().unwrap().id);
             }
         }
+    }
+
+    #[test]
+    fn poll_watching_epoll_woken_by_epoll_ctl_and_table_contention_returns_none() {
+        mm::publish_heap_budgets();
+        let ep = create_epoll_instance().expect("create epoll");
+        let ep_key = WaitKey::Epoll(ep.id);
+        let guard =
+            wait_key::PollWaitGuard::try_acquire(&[ep_key]).expect("acquire poll guard for epfd");
+
+        // Even with NESTED_EPOLL_USED == false (typical GLib poll(epfd) setup),
+        // epoll_ctl(ADD) and epoll_ctl(MOD) must wake PollWaitGuard watching epfd.
+        let saved_nested = NESTED_EPOLL_USED.swap(false, Ordering::SeqCst);
+        guard.prepare_scan();
+        let fd_key = WaitKey::EventFd(0x7777_0001);
+        epoll_ctl_add(
+            &ep,
+            10,
+            fd_key,
+            1,
+            EpollTarget::EventFd {
+                eventfd_id: 0x7777_0001,
+            },
+            EPOLLIN,
+            10,
+        )
+        .expect("epoll_ctl_add");
+        assert_eq!(
+            guard.wait_with_timeout(Some(1_000_000)),
+            net::WaitOutcome::Woken
+        );
+
+        guard.prepare_scan();
+        epoll_ctl_mod(&ep, 10, fd_key, false, EPOLLIN | EPOLLOUT, 11).expect("epoll_ctl_mod");
+        assert_eq!(
+            guard.wait_with_timeout(Some(1_000_000)),
+            net::WaitOutcome::Woken
+        );
+        if saved_nested {
+            NESTED_EPOLL_USED.store(true, Ordering::SeqCst);
+        }
+
+        // Write-lock contention on EPOLL_TABLE must return None (so try_notify_wait_key
+        // signals callers like evdev to retry rather than silently dropping the wakeup).
+        {
+            let _write = EPOLL_TABLE.write();
+            assert_eq!(try_notify_epoll_instance(ep.id, false), None);
+        }
+        assert!(try_notify_epoll_instance(ep.id, false).is_some());
+
+        drop(guard);
+        close_epoll_instance(ep.id);
     }
 }

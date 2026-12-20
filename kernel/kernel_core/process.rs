@@ -28573,9 +28573,26 @@ pub fn is_thread_autoreap_marked(pid: ProcessId) -> bool {
 /// on its CPU leaves it for later. The wait4/waitid loops, the exec drain and
 /// `WaitQueue::block_until_resolved` run this on every pass (process context,
 /// IRQs enabled, no lock held, as at syscall return).
+const BLOCKED_WAIT_DEFERRED_MASK: u32 = crate::scheduler_hook::DEFERRED_BIT_SOFT_PROGRESS
+    | crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES
+    | crate::scheduler_hook::DEFERRED_BIT_TIMERFDS
+    | crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS
+    | crate::scheduler_hook::DEFERRED_BIT_TCP_TIMERS
+    | crate::scheduler_hook::DEFERRED_BIT_SOFTIRQ;
+
+#[inline]
+fn blocked_wait_deferred_bits_pending() -> bool {
+    let bits = cpu_local::deferred_work_bits_raw();
+    (bits & crate::scheduler_hook::DEFERRED_BIT_NOT_READY) == 0
+        && (bits & BLOCKED_WAIT_DEFERRED_MASK) != 0
+}
+
 pub fn run_blocked_wait_drains() {
     drain_deferred_irq_terminates();
     drain_thread_autoreap();
+    if blocked_wait_deferred_bits_pending() {
+        crate::reschedule_if_needed();
+    }
 }
 
 /// C3 repair 3: work for `run_blocked_wait_drains` is flagged. A blocked
@@ -28584,6 +28601,7 @@ pub fn run_blocked_wait_drains() {
 pub fn blocked_wait_work_pending() -> bool {
     DEFERRED_IRQ_KILL_PENDING.load(Ordering::Acquire)
         || THREAD_AUTOREAP_PENDING.load(Ordering::Acquire)
+        || blocked_wait_deferred_bits_pending()
 }
 
 /// Reap exited non-leader threads. Runs from the
