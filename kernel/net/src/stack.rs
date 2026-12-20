@@ -5499,10 +5499,11 @@ mod tx_auth {
                     {
                         if owner_ns_id == net_ns_id {
                             let mac_ok = match required_src_mac {
-                                Some(src_mac) if reg_count > 1 => {
-                                    dev.lock().mac_address() == src_mac
+                                Some(src_mac) => {
+                                    let dev_mac = dev.lock().mac_address();
+                                    dev_mac == [0u8; 6] || dev_mac == src_mac
                                 }
-                                _ => true,
+                                None => true,
                             };
                             if mac_ok {
                                 return Ok(AuthorizedTxDevice {
@@ -5906,7 +5907,8 @@ fn dispatch_ipv4_out_virtual(
                 // Forwarded packets already passed firewall + NF_INET_FORWARD +
                 // NF_INET_POST_ROUTING in `route_forwarded_ipv4_step`; transmit
                 // directly on `eth0` without erroneously firing `NF_INET_LOCAL_OUT`.
-                let Ok(dev) = resolve_authorized_tx_device(ns_id) else {
+                let Ok(dev) = resolve_authorized_tx_device_for_src_mac(ns_id, Some(target.mac.0))
+                else {
                     return false;
                 };
                 let Ok(dma) = alloc_dma_buffer(DMA_PAGE_SIZE) else {
@@ -6158,7 +6160,7 @@ fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
     if cfg.our_mac == EthAddr::ZERO {
         return Err(TxError::LinkDown);
     }
-    let dev = resolve_authorized_tx_device(net_ns_id)?;
+    let dev = resolve_authorized_tx_device_for_src_mac(net_ns_id, Some(cfg.our_mac.0))?;
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(TxError::LinkDown);
     }
@@ -9786,7 +9788,10 @@ fn build_frame_and_transmit_with_gso_tos_if(
     // allocator/cache resources on a denied path.  The token is retained for
     // the complete send and is the same device object used by the final
     // transmit closure, eliminating a check/use gap.
-    let dev = resolve_authorized_tx_device(net_ns_id)?;
+    let dev = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg_pre.our_mac != EthAddr::ZERO).then_some(cfg_pre.our_mac.0),
+    )?;
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(TxError::LinkDown);
     }
@@ -12552,7 +12557,14 @@ fn transmit_ipv6_eth_frame_step(
         if !crate::socket::netns_eth0_is_up(net_ns_id) {
             return Err(TxError::LinkDown);
         }
-        let dev = resolve_authorized_tx_device(net_ns_id)?;
+        let frame_src_mac = if frame.len() >= ETH_HEADER_SIZE {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&frame.as_slice()[6..12]);
+            Some(m)
+        } else {
+            None
+        };
+        let dev = resolve_authorized_tx_device_for_src_mac(net_ns_id, frame_src_mac)?;
         let caps = dev.capabilities();
         let raw = frame.as_slice();
         let tcp_off = ETH_HEADER_SIZE + crate::ipv6::IPV6_HEADER_LEN;

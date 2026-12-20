@@ -5116,13 +5116,17 @@ impl RuntimeTest for NetNsTxIsolationTest {
         // This test's subject is the OWNERSHIP gate, so configure the
         // child: like the accept-all rule below, this makes every later
         // denial attributable to the gate.
-        if let Err(e) = child.set_net_config(net::NetConfigSnapshot {
+        let child_cfg = net::NetConfigSnapshot {
             our_ip: net::Ipv4Addr([10, 90, 0, 2]),
-            our_mac: net::EthAddr([0x02, 0x00, 0x00, 0x00, 0x90, 0x02]),
+            our_mac: net::device_index("eth0")
+                .and_then(net::device_mac_by_index)
+                .map(net::EthAddr)
+                .unwrap_or(cfg.our_mac),
             gateway_ip: net::Ipv4Addr([10, 90, 0, 1]),
             gateway_mac: net::EthAddr([0x02, 0x00, 0x00, 0x00, 0x90, 0x01]),
             subnet_prefix_len: 24,
-        }) {
+        };
+        if let Err(e) = child.set_net_config(child_cfg) {
             return TestResult::Fail(alloc::format!(
                 "leg 1: child set_net_config failed: {:?}",
                 e
@@ -5193,13 +5197,13 @@ impl RuntimeTest for NetNsTxIsolationTest {
             p[2..4].copy_from_slice(&ck.to_be_bytes());
             let ip_hdr = net::build_ipv4_header(
                 remote_ip,
-                cfg.our_ip,
+                child_cfg.our_ip,
                 net::Ipv4Proto::Icmp,
                 p.len() as u16,
                 64,
             );
             net::try_build_ethernet_frame_from_parts(
-                cfg.our_mac,
+                child_cfg.our_mac,
                 remote_mac,
                 net::ETHERTYPE_IPV4,
                 &[&ip_hdr, &p],
@@ -5215,8 +5219,8 @@ impl RuntimeTest for NetNsTxIsolationTest {
         // D3 NETNS-DATAPLANE: ARP cache is now resolved per-namespace inside process_frame
         let reply = match net::process_frame(
             &frame,
-            cfg.our_mac,
-            cfg.our_ip,
+            child_cfg.our_mac,
+            child_cfg.our_ip,
             &stats,
             cap::NamespaceId::new(cid),
             now_ms,
@@ -5289,8 +5293,8 @@ impl RuntimeTest for NetNsTxIsolationTest {
         };
         let reply2 = match net::process_frame(
             &frame2,
-            cfg.our_mac,
-            cfg.our_ip,
+            child_cfg.our_mac,
+            child_cfg.our_ip,
             &stats,
             cap::NamespaceId::new(cid),
             now_ms,
@@ -6724,7 +6728,10 @@ impl RuntimeTest for NetNsConfigIsolationTest {
         }
         let re = net::NetConfigSnapshot {
             our_ip: net::Ipv4Addr([10, 84, 0, 2]),
-            our_mac: net::EthAddr([0x02, 0x00, 0x00, 0x00, 0x84, 0x02]),
+            our_mac: net::device_index("eth0")
+                .and_then(net::device_mac_by_index)
+                .map(net::EthAddr)
+                .unwrap_or(net::EthAddr([0x02, 0x00, 0x00, 0x00, 0x84, 0x02])),
             gateway_ip: net::Ipv4Addr([10, 84, 0, 1]),
             gateway_mac: net::EthAddr([0x02, 0x00, 0x00, 0x00, 0x84, 0x01]),
             subnet_prefix_len: 24,
@@ -8879,7 +8886,10 @@ impl RuntimeTest for NetNsPendingFrameTest {
         let cid = child.id().raw();
         let cfg = net::NetConfigSnapshot {
             our_ip: Ipv4Addr([10, 88, 0, 1]),
-            our_mac: EthAddr([0x02, 0x00, 0x00, 0x00, 0x88, 0x01]),
+            our_mac: net::device_index("eth0")
+                .and_then(net::device_mac_by_index)
+                .map(EthAddr)
+                .unwrap_or(EthAddr([0x02, 0x00, 0x00, 0x00, 0x88, 0x01])),
             gateway_ip: Ipv4Addr([10, 88, 0, 254]),
             gateway_mac: EthAddr([0x02, 0x00, 0x00, 0x00, 0x88, 0xfe]),
             subnet_prefix_len: 24,
