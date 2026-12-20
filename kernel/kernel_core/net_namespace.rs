@@ -913,8 +913,22 @@ impl NetNamespace {
         if self.is_root() {
             // Keep root's active `network_config().our_mac` bound to the owned
             // primary NIC (and clear stale gateway/ARP state when the primary
-            // identity switched) so TX/RX and `RTM_NEWADDR` stay coherent.
+            // identity switched or was revoked on last-NIC loss) so TX/RX and
+            // `RTM_NEWADDR` stay coherent.
             let _ = net::rebind_root_primary_mac(hw_eth);
+            // When netns hooks are unregistered (hosted tests), ensure root's
+            // own `arp_cache` mirror is also cleanly restored if revoked.
+            let root_cfg = net::network_config();
+            let restored_gw = (!root_cfg.gateway_ip.is_unspecified()
+                && root_cfg.gateway_mac != net::EthAddr::ZERO)
+                .then_some((root_cfg.gateway_ip, root_cfg.gateway_mac));
+            let mut arp = self.arp_cache.lock();
+            if !arp.allows_identity(root_cfg.our_ip, hw_eth) {
+                let flushed =
+                    arp.clear_all_for_identity(Some(Some((root_cfg.our_ip, hw_eth))), restored_gw);
+                drop(arp);
+                drop(flushed);
+            }
             return;
         }
         let mut changed_ip: Option<net::Ipv4Addr> = None;
@@ -1980,11 +1994,16 @@ fn move_device_core(
                 if !from.is_root() {
                     from.clear_eth0_state_after_last_nic_moved_locked();
                 } else {
-                    // Discard parked root frames and neighbor entries when
-                    // root loses its last physical NIC so pre-move traffic
-                    // cannot survive a move-out / move-back cycle.
-                    let flushed = from.arp_cache.lock().clear_all();
+                    // Discard parked root frames and neighbor entries AND
+                    // revoke root's active ARP identity when root loses its
+                    // last physical NIC so an in-flight pre-move RX poll
+                    // cannot learn stale neighbors before the NIC returns.
+                    let flushed = from
+                        .arp_cache
+                        .lock()
+                        .clear_all_for_identity(Some(None), None);
                     drop(flushed);
+                    net::revoke_root_arp_identity();
                 }
             }
             if from.has_physical_eth0() {

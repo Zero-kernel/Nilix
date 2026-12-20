@@ -200,6 +200,39 @@ impl VirtQueue {
         self.size
     }
 
+    /// Reset descriptor, available, and used rings in place after the owning
+    /// VirtIO device has completed a full reset acknowledgement (VirtIO 1.2 §2.4).
+    ///
+    /// Performs zero heap allocations: reuses existing `free_list` capacity,
+    /// clears `alloc_bitmap`, zeroes the DMA ring memory, and resets
+    /// `last_used_idx` and `fatal`.
+    ///
+    /// # Safety
+    /// Caller MUST guarantee the VirtIO device has completed a full reset
+    /// acknowledgement so hardware is no longer accessing any ring memory.
+    pub unsafe fn reset_in_place(&mut self) {
+        let queue_size = self.size;
+        core::ptr::write_bytes(self.desc, 0, queue_size as usize);
+        let avail_bytes = 4 + 2 * queue_size as usize + 2;
+        core::ptr::write_bytes(self.avail as *mut u8, 0, avail_bytes);
+        let used_bytes = 4 + 8 * queue_size as usize + 2;
+        core::ptr::write_bytes(self.used as *mut u8, 0, used_bytes);
+
+        without_irq(|| {
+            let mut pool = self.desc_pool.lock();
+            pool.free_list.clear();
+            for i in (0..queue_size).rev() {
+                pool.free_list.push(i);
+            }
+            for slot in pool.alloc_bitmap.iter_mut() {
+                *slot = false;
+            }
+        });
+        self.last_used_idx.store(0, Ordering::Release);
+        self.fatal.store(false, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+
     /// Notify offset for this queue (PCI transport).
     #[inline]
     pub fn notify_offset(&self) -> u16 {

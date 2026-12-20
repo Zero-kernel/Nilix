@@ -5088,6 +5088,24 @@ fn flush_root_arp_cache_for_identity(
     }
 }
 
+fn root_arp_allows_identity(our_ip: Ipv4Addr, our_mac: EthAddr) -> bool {
+    if let Some(cache) = crate::socket::netns_arp_cache(0) {
+        cache.lock().allows_identity(our_ip, our_mac)
+    } else if !crate::socket::netns_device_hooks_registered() {
+        net_state().arp.lock().allows_identity(our_ip, our_mac)
+    } else {
+        false
+    }
+}
+
+/// Flush root namespace's live ARP cache and revoke its active `(our_ip, our_mac)`
+/// ARP identity when root loses its last physical NIC, so an in-flight RX poll
+/// carrying a pre-move `frame_cfg` cannot learn a stale dynamic neighbor before
+/// the NIC returns.
+pub fn revoke_root_arp_identity() {
+    flush_root_arp_cache_for_identity(Some(None), None);
+}
+
 /// Rebind root namespace's active `our_mac` to `hw_mac` when root's primary
 /// physical NIC changes (e.g. `eth0` moved out so a secondary NIC became
 /// primary, or a lower-index NIC moved/re-homed back to root).
@@ -5095,17 +5113,20 @@ fn flush_root_arp_cache_for_identity(
 /// Allocation-free and infallible: updates `our_mac`, clears stale gateway
 /// IP/MAC and any auto-installed default gateway route, republishes the RCU
 /// FIB, and flushes root's live ARP cache whenever the active NIC identity
-/// changed. Returns `true` if `our_mac` changed.
+/// changed or was previously revoked on last-NIC loss (even if the same MAC
+/// returned). Returns `true` if `our_mac` changed.
 pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
     if hw_mac == EthAddr::ZERO || (hw_mac.0[0] & 0x01) != 0 {
         return false;
     }
     let eth0_mac = crate::device_mac("eth0");
     let state = net_state();
-    let (changed, clear_neighbor_state, our_ip) = {
+    let (changed, clear_neighbor_state, our_ip, orig_gw) = {
         let mut cfg = state.config.lock();
+        let preserved_gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
         if cfg.our_mac == hw_mac {
-            (false, false, cfg.our_ip)
+            (false, false, cfg.our_ip, preserved_gw)
         } else {
             let was_zero = cfg.our_mac == EthAddr::ZERO;
             let moved_off_eth0 = was_zero && eth0_mac.is_some_and(|m| m != hw_mac.0);
@@ -5115,7 +5136,7 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
                 cfg.gateway_ip = Ipv4Addr::UNSPECIFIED;
                 cfg.gateway_mac = EthAddr::ZERO;
             }
-            (true, clear_neighbor, cfg.our_ip)
+            (true, clear_neighbor, cfg.our_ip, preserved_gw)
         }
     };
     if clear_neighbor_state {
@@ -5125,6 +5146,11 @@ pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
             ROOT_FIB_RCU.publish(&rt);
         }
         flush_root_arp_cache_for_identity(Some(Some((our_ip, hw_mac))), None);
+    } else if !root_arp_allows_identity(our_ip, hw_mac) {
+        // Root previously lost its last physical NIC (revoking its ARP
+        // identity) and has now reacquired a NIC with the same MAC (or
+        // completed initial binding). Restore authorization on a clean cache.
+        flush_root_arp_cache_for_identity(Some(Some((our_ip, hw_mac))), orig_gw);
     }
     changed
 }
@@ -18076,6 +18102,26 @@ mod tests {
             assert!(arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b));
             assert!(!arp.allows_identity(Ipv4Addr([10, 0, 2, 16]), mac_b));
             assert!(!arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_a));
+        }
+        // Revoking root ARP identity on last-NIC loss blocks a resumed pre-move
+        // RX poll from learning a dynamic neighbor; returning the same MAC
+        // restores authorization on a clean cache.
+        revoke_root_arp_identity();
+        {
+            let mut arp = net_state().arp.lock();
+            assert!(!arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b));
+            if arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b) {
+                let _ = arp.insert(peer_ip, peer_mac, crate::arp::ArpEntryKind::Dynamic, 210);
+            }
+            assert_eq!(arp.lookup(peer_ip, 210), None);
+        }
+        assert!(!rebind_root_primary_mac(mac_b));
+        {
+            let mut arp = net_state().arp.lock();
+            assert!(arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b));
+            arp.insert(peer_ip, peer_mac, crate::arp::ArpEntryKind::Dynamic, 220)
+                .expect("insert after same-MAC reacquisition");
+            assert_eq!(arp.lookup(peer_ip, 220), Some(peer_mac));
         }
         {
             let mut cfg = net_state().config.lock();
