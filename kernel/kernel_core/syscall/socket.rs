@@ -9399,9 +9399,15 @@ pub(super) fn sys_setsockopt(
                     let default_if = resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).unwrap_or(0);
                     match socket.leave_multicast_group(group, default_if) {
                         Ok(last) => last,
-                        Err(net::SocketError::NotFound) if default_if == net::IFINDEX_LO => socket
-                            .leave_multicast_group(group, net::IFINDEX_ETH0)
-                            .map_err(map_leave_err)?,
+                        Err(net::SocketError::NotFound) => match default_if {
+                            net::IFINDEX_LO => socket
+                                .leave_multicast_group(group, net::IFINDEX_ETH0)
+                                .map_err(map_leave_err)?,
+                            net::IFINDEX_ETH0 => socket
+                                .leave_multicast_group(group, net::IFINDEX_LO)
+                                .map_err(map_leave_err)?,
+                            _ => return Err(SyscallError::EADDRNOTAVAIL),
+                        },
                         Err(e) => return Err(map_leave_err(e)),
                     }
                 } else {
