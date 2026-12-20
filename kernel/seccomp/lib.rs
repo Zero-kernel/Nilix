@@ -596,6 +596,21 @@ mod tests {
         // O_CREAT should be denied without cpath/tmppath
         args[1] = 0o100; // O_CREAT
         assert!(!state.allows(2, &args));
+
+        // O_TMPFILE creates an unnamed inode and must require cpath or tmppath
+        // even when wpath is granted.
+        const O_TMPFILE_WRONLY: u64 = 0o20200000 | 1;
+        let wpath_only = PledgeState::new(PledgePromises::WPATH);
+        let wpath_tmppath = PledgeState::new(PledgePromises::WPATH | PledgePromises::TMPPATH);
+        let wpath_cpath = PledgeState::new(PledgePromises::WPATH | PledgePromises::CPATH);
+        args[1] = O_TMPFILE_WRONLY;
+        assert!(!wpath_only.allows(2, &args)); // SYS_OPEN
+        assert!(wpath_tmppath.allows(2, &args));
+        assert!(wpath_cpath.allows(2, &args));
+        let openat_args = [0u64, 0, O_TMPFILE_WRONLY, 0o600, 0, 0];
+        assert!(!wpath_only.allows(257, &openat_args)); // SYS_OPENAT
+        assert!(wpath_tmppath.allows(257, &openat_args));
+        assert!(wpath_cpath.allows(257, &openat_args));
     }
 
     #[test]

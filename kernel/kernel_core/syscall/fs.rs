@@ -5126,6 +5126,9 @@ const OPENAT2_O_DIRECTORY: u64 = 0o200000;
 const OPENAT2_O_NOFOLLOW: u64 = 0o400000;
 const OPENAT2_O_CLOEXEC: u64 = 0o2000000;
 const OPENAT2_O_PATH: u64 = 0o10000000;
+const OPENAT2_O_TMPFILE_BIT: u64 = 0o20000000;
+const OPENAT2_O_TMPFILE: u64 = OPENAT2_O_TMPFILE_BIT | OPENAT2_O_DIRECTORY;
+const OPENAT2_O_TMPFILE_MASK: u64 = OPENAT2_O_TMPFILE_BIT | OPENAT2_O_DIRECTORY | OPENAT2_O_CREAT;
 const OPENAT2_VALID_FLAGS: u64 = 0o3
     | OPENAT2_O_CREAT
     | 0o200 // O_EXCL
@@ -5142,7 +5145,8 @@ const OPENAT2_VALID_FLAGS: u64 = 0o3
     | 0o1000000 // O_NOATIME
     | OPENAT2_O_CLOEXEC
     | 0o4000000 // __O_SYNC
-    | OPENAT2_O_PATH;
+    | OPENAT2_O_PATH
+    | OPENAT2_O_TMPFILE_BIT;
 const OPENAT2_O_PATH_FLAGS: u64 =
     OPENAT2_O_PATH | OPENAT2_O_DIRECTORY | OPENAT2_O_NOFOLLOW | OPENAT2_O_CLOEXEC;
 const OPENAT2_RESOLVE_BENEATH: u64 = 0x08;
@@ -5159,7 +5163,14 @@ fn validate_open_how(how: &OpenHow) -> Result<(), SyscallError> {
     if (how.flags & OPENAT2_O_PATH) != 0 && (how.flags & !OPENAT2_O_PATH_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if (how.flags & OPENAT2_O_CREAT) != 0 {
+    let has_tmpfile_bit = (how.flags & OPENAT2_O_TMPFILE_BIT) != 0;
+    if has_tmpfile_bit {
+        let acc = how.flags & 0o3;
+        if (how.flags & OPENAT2_O_TMPFILE_MASK) != OPENAT2_O_TMPFILE || (acc != 0o1 && acc != 0o2) {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    if (how.flags & OPENAT2_O_CREAT) != 0 || has_tmpfile_bit {
         if (how.mode & !0o7777) != 0 {
             return Err(SyscallError::EINVAL);
         }
@@ -11692,6 +11703,56 @@ mod vfs_abi_tests {
                 flags: 0,
                 mode: 0,
                 resolve: OPENAT2_RESOLVE_BENEATH | OPENAT2_RESOLVE_IN_ROOT,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+
+        // O_TMPFILE validation in openat2.
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_TMPFILE | 0o2, // O_TMPFILE | O_RDWR
+                mode: 0o600,
+                resolve: 0,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_TMPFILE, // O_TMPFILE | O_RDONLY -> EINVAL
+                mode: 0o600,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_TMPFILE_BIT | 0o2, // missing O_DIRECTORY -> EINVAL
+                mode: 0o600,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_TMPFILE | OPENAT2_O_CREAT | 0o2, // O_CREAT forbidden -> EINVAL
+                mode: 0o600,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_TMPFILE | OPENAT2_O_PATH, // O_PATH | O_TMPFILE -> EINVAL
+                mode: 0,
+                resolve: 0,
+            }),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_open_how(&OpenHow {
+                flags: OPENAT2_O_TMPFILE | 0o2,
+                mode: 0o10000, // out-of-range mode -> EINVAL
+                resolve: 0,
             }),
             Err(SyscallError::EINVAL)
         );

@@ -2123,9 +2123,12 @@ fn check_guarded_syscall_args(promises: PledgePromises, syscall_nr: u64, args: &
             if accmode == O_ACCMODE {
                 return false;
             }
+            const O_PATH: u64 = 0o10000000;
+            const O_TMPFILE_BIT: u64 = 0o20000000;
             let wants_read = accmode == O_RDONLY || accmode == O_RDWR;
             let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
-            let wants_create = (flags & (O_CREAT | O_TRUNC)) != 0;
+            let wants_create = (flags & (O_CREAT | O_TRUNC)) != 0
+                || ((flags & O_PATH) == 0 && (flags & O_TMPFILE_BIT) != 0);
             let wants_append = (flags & O_APPEND) != 0;
 
             // Reading (O_RDONLY / O_RDWR) requires RPATH or TMPPATH.

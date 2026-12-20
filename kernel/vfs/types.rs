@@ -465,6 +465,12 @@ impl OpenFlags {
     pub const O_SYNC: u32 = 0o4010000;
     /// Path-only open (no read/write operations allowed)
     pub const O_PATH: u32 = 0o10000000;
+    /// Internal kernel flag bit for `O_TMPFILE` (Linux x86-64 `__O_TMPFILE`)
+    pub const __O_TMPFILE: u32 = 0o20000000;
+    /// Unnamed temporary regular file in target directory (`__O_TMPFILE | O_DIRECTORY`)
+    pub const O_TMPFILE: u32 = Self::__O_TMPFILE | Self::O_DIRECTORY;
+    /// Mask checked when `__O_TMPFILE` is present (rejects missing `O_DIRECTORY` or `O_CREAT`)
+    pub const O_TMPFILE_MASK: u32 = Self::__O_TMPFILE | Self::O_DIRECTORY | Self::O_CREAT;
     /// Internal kernel-only bit (Linux `FMODE_NONOTIFY` equivalent): suppresses
     /// inotify/fanotify emission on fanotify-delivered event file descriptors so
     /// a fanotify listener never enters a self-notification feedback loop.
@@ -591,6 +597,33 @@ impl OpenFlags {
     /// Check if directory is required (O_DIRECTORY)
     pub fn is_directory(&self) -> bool {
         (self.0 & Self::O_DIRECTORY) != 0
+    }
+
+    /// Check if the raw `__O_TMPFILE` bit is set.
+    #[inline]
+    pub const fn has_tmpfile_bit(self) -> bool {
+        (self.0 & Self::__O_TMPFILE) != 0
+    }
+
+    /// Check if this is a valid non-`O_PATH` `O_TMPFILE` open.
+    #[inline]
+    pub const fn is_tmpfile(self) -> bool {
+        (self.0 & Self::O_PATH) == 0 && (self.0 & Self::O_TMPFILE) == Self::O_TMPFILE
+    }
+
+    /// Validate `O_TMPFILE` flag combinations per Linux `fs/open.c::build_open_flags`.
+    ///
+    /// When `!O_PATH` and `__O_TMPFILE` is set:
+    /// - `O_DIRECTORY` must be set and `O_CREAT` must NOT be set (`O_TMPFILE_MASK`),
+    /// - access mode must be `O_WRONLY` or `O_RDWR` (rejects `O_RDONLY` and mode `3`).
+    pub fn validate_tmpfile(self) -> Result<(), FsError> {
+        if self.is_path() || !self.has_tmpfile_bit() {
+            return Ok(());
+        }
+        if (self.0 & Self::O_TMPFILE_MASK) != Self::O_TMPFILE || !self.is_writable() {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
     }
 }
 
