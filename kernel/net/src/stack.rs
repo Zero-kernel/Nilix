@@ -15324,7 +15324,11 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 owner_ns,
                 now_ms,
             ) {
-                ProcessResult::Reply(reply) => Some(reply),
+                ProcessResult::Reply(reply) => Some(if enforce_primary_identity {
+                    reply.with_tx_device_pin((dev_idx_u32, owner_gen))
+                } else {
+                    reply
+                }),
                 _ => None,
             }
         };
@@ -15556,6 +15560,11 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         }
                     }
                     if let ProcessResult::Reply(reply) = result {
+                        let reply = if enforce_primary_identity {
+                            reply.with_tx_device_pin((dev_idx_u32, owner_gen))
+                        } else {
+                            reply
+                        };
                         if transmit_prepared_reply(reply, now_ms, stats).is_err() {
                             RX_INGRESS_STATS
                                 .reply_tx_failures
