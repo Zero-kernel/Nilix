@@ -30,6 +30,7 @@ pub enum FutexRequest {
         nr_wake: u32,
         nr_requeue: u32,
         uaddr2: usize,
+        uaddr2_private: bool,
         compare: Option<u32>,
     },
     /// FUTEX_WAKE_OP: apply `op` atomically to `*uaddr2`, wake up to
@@ -364,6 +365,18 @@ pub(super) fn sys_futex(
     uaddr2: usize,
     val3: u32,
 ) -> SyscallResult {
+    sys_futex_inner(uaddr, op, val, timeout_ptr, uaddr2, val3, None)
+}
+
+fn sys_futex_inner(
+    uaddr: usize,
+    op: i32,
+    val: u32,
+    timeout_ptr: usize,
+    uaddr2: usize,
+    val3: u32,
+    uaddr2_private_override: Option<bool>,
+) -> SyscallResult {
     let linux_op = op as u32;
     let request = decode_linux_futex_op(op, val, timeout_ptr, val3)?;
 
@@ -580,6 +593,7 @@ pub(super) fn sys_futex(
                 nr_wake: val,
                 nr_requeue,
                 uaddr2,
+                uaddr2_private: uaddr2_private_override.unwrap_or(is_private),
                 compare: compare.then_some(val3),
             },
             LinuxFutexOp::WakeOp { nr_wake2, op } => FutexRequest::WakeOp {
@@ -782,19 +796,17 @@ pub(super) fn sys_futex_requeue(
     }
     let f0 = decode_futex2_flags(w0.flags)?;
     let f1 = decode_futex2_flags(w1.flags)?;
-    if f0.private != f1.private {
-        return Err(SyscallError::EINVAL);
-    }
     let addr0 = validate_futex2_addr_and_val(w0.uaddr, w0.val, f0)?;
     let addr1 = validate_futex2_addr_and_val(w1.uaddr, 0, f1)?;
     let op = FUTEX_CMP_REQUEUE_OP | if f0.private { FUTEX_PRIVATE_FLAG_OP } else { 0 };
-    sys_futex(
+    sys_futex_inner(
         addr0,
         op,
         nr_wake as u32,
         nr_requeue as usize,
         addr1,
         w0.val as u32,
+        Some(f1.private),
     )
 }
 
@@ -849,9 +861,25 @@ pub(super) fn sys_futex_waitv(
         }
         let f = decode_futex2_flags(w.flags)?;
         let addr = validate_futex2_addr_and_val(w.uaddr, w.val, f)?;
+        validate_user_ptr(addr as *const u8, f.size_bytes)?;
         entries
             .try_push((addr, w.val as u32, f.private))
             .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    // MAC-mediate every futex target in `waitv`, matching the `n == 1` path.
+    if !lsm::is_permissive_noop() {
+        let lsm_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        for &(entry_addr, _, entry_private) in entries.as_slice() {
+            let entry_op = (FUTEX_WAIT_BITSET_OP
+                | clock_bit
+                | if entry_private {
+                    FUTEX_PRIVATE_FLAG_OP
+                } else {
+                    0
+                }) as u32;
+            lsm::hook_ipc_futex(&lsm_ctx, entry_addr, entry_op).map_err(lsm_error_to_syscall)?;
+        }
     }
 
     // Parse optional absolute deadline for multi-waiter waitv.
@@ -889,19 +917,18 @@ pub(super) fn sys_futex_waitv(
     };
     let slice = entries.as_slice();
     loop {
-        let timeout_ns = if let Some(dl) = host_deadline_ns {
+        // A deadline already passed becomes `Some(0)`, which times out only
+        // after `futex_waitv_with_keys` validates and compares every futex word
+        // (preserving Linux `EAGAIN`/`EFAULT` precedence over `ETIMEDOUT` and
+        // matching the `n == 1` fast path).
+        let timeout_ns = host_deadline_ns.map(|dl| {
             let now = if is_realtime {
                 crate::time::realtime_ns()
             } else {
                 crate::time::monotonic_ns()
             };
-            if now >= dl {
-                return Err(SyscallError::ETIMEDOUT);
-            }
-            Some(dl - now)
-        } else {
-            None
-        };
+            dl.saturating_sub(now)
+        });
 
         match futex_fn(
             slice[0].0,
@@ -1186,5 +1213,52 @@ mod futex_abi_tests {
         assert!(op(0, 0, 2, 0).compare(u32::MAX));
         assert!(op(0, 0, 0, 0xfff).compare(u32::MAX));
         assert!(!op(0, 0, 4, 0).compare(0x8000_0000));
+
+        // Linux 6.7 futex2 flags, value/address validation, and clockid rules.
+        assert_eq!(
+            decode_futex2_flags(FUTEX2_SIZE_U32),
+            Ok(Futex2Flags {
+                size_bytes: 4,
+                private: false
+            })
+        );
+        assert_eq!(
+            decode_futex2_flags(FUTEX2_SIZE_U32 | FUTEX2_PRIVATE),
+            Ok(Futex2Flags {
+                size_bytes: 4,
+                private: true
+            })
+        );
+        for bad_flags in [0x00, 0x01, 0x03, 0x04, 0x08, 0x100] {
+            assert_eq!(decode_futex2_flags(bad_flags), Err(SyscallError::EINVAL));
+        }
+        let priv_f = decode_futex2_flags(FUTEX2_SIZE_U32 | FUTEX2_PRIVATE).unwrap();
+        assert_eq!(
+            validate_futex2_addr_and_val(0x1000, u32::MAX as u64, priv_f),
+            Ok(0x1000)
+        );
+        assert_eq!(
+            validate_futex2_addr_and_val(0, 0, priv_f),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_futex2_addr_and_val(0x1002, 0, priv_f),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_futex2_addr_and_val(0x1000, (u32::MAX as u64) + 1, priv_f),
+            Err(SyscallError::EINVAL)
+        );
+        // NULL timeout ignores clockid; non-NULL accepts only REALTIME(0) / MONOTONIC(1).
+        assert_eq!(validate_futex2_clockid(core::ptr::null(), 99), Ok(0));
+        assert_eq!(
+            validate_futex2_clockid(0x1000 as *const u8, 0),
+            Ok(FUTEX_CLOCK_REALTIME_OP)
+        );
+        assert_eq!(validate_futex2_clockid(0x1000 as *const u8, 1), Ok(0));
+        assert_eq!(
+            validate_futex2_clockid(0x1000 as *const u8, 7),
+            Err(SyscallError::EINVAL)
+        );
     }
 }

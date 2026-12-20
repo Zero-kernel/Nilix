@@ -1162,6 +1162,9 @@ fn tier1_futex_requeue_v2_fast(
     {
         return None;
     }
+    if validate_user_ptr(uaddr1 as *const u8, core::mem::size_of::<u32>()).is_err() {
+        return Some(Err(SyscallError::EFAULT));
+    }
     let mut value_bytes = [0u8; 4];
     if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr0 as *const u8)
         .is_err()

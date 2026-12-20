@@ -1004,23 +1004,26 @@ fn futex_callback(
     use kernel_core::usercopy::{fault_in_user_page, UserAddr, MMAP_MIN_ADDR, USER_SPACE_TOP};
     use process::current_pid;
 
-    // Validate alignment (u32 must be 4-byte aligned)
-    if uaddr & 0x3 != 0 {
-        return Err(SyscallError::EINVAL);
-    }
+    let validate_futex_uaddr = |addr: usize| -> Result<(), SyscallError> {
+        if addr & 0x3 != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        if addr < MMAP_MIN_ADDR
+            || addr
+                .checked_add(core::mem::size_of::<u32>())
+                .is_none_or(|end| end > USER_SPACE_TOP)
+        {
+            return Err(SyscallError::EFAULT);
+        }
+        Ok(())
+    };
 
-    // + Issue #90 follow-up (P0): Validate user-space address range
+    // Validate alignment (u32 must be 4-byte aligned) and user-space bounds
     // [MMAP_MIN_ADDR, USER_SPACE_TOP] (inclusive of the final 4-byte word at
     // USER_SPACE_TOP - 4), non-boot CR3, and PRESENT | USER_ACCESSIBLE mapping
     // via hardware SMAP + exception-table probe instead of acquiring exclusive
     // `AS_PT_LOCKS[shard]` (`with_current_manager`) on every futex call.
-    if uaddr < MMAP_MIN_ADDR
-        || uaddr
-            .checked_add(core::mem::size_of::<u32>())
-            .is_none_or(|end| end > USER_SPACE_TOP)
-    {
-        return Err(SyscallError::EFAULT);
-    }
+    validate_futex_uaddr(uaddr)?;
     fault_in_user_page(UserAddr::new(uaddr), false).map_err(|()| SyscallError::EFAULT)?;
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1079,9 +1082,12 @@ fn futex_callback(
             nr_wake,
             nr_requeue,
             uaddr2,
+            uaddr2_private,
             compare,
         } => {
-            let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
+            validate_futex_uaddr(uaddr2)?;
+            let (space2, key_addr2) =
+                resolve_futex_key(&mm_arc, &private_space, uaddr2, uaddr2_private)?;
             futex_requeue_with_keys(
                 &space,
                 key_addr,
@@ -1099,6 +1105,7 @@ fn futex_callback(
             uaddr2,
             op,
         } => {
+            validate_futex_uaddr(uaddr2)?;
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             futex_wake_op_with_keys(
                 (space.id(), key_addr),
@@ -1129,6 +1136,7 @@ fn futex_callback(
             timeout_ns,
             uaddr2,
         } => {
+            validate_futex_uaddr(uaddr2)?;
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             match pi_caller.as_ref() {
                 Some(caller) => futex_wait_requeue_pi_with_keys(
@@ -1143,6 +1151,7 @@ fn futex_callback(
             uaddr2,
             expected,
         } => {
+            validate_futex_uaddr(uaddr2)?;
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             match pi_caller.as_ref() {
                 Some(caller) => futex_cmp_requeue_pi_with_keys(
@@ -1164,6 +1173,9 @@ fn futex_callback(
             len,
             timeout_ns,
         } => {
+            if len == 0 || len > 128 {
+                return Err(SyscallError::EINVAL);
+            }
             // lint-repr-c-copy: allow (caller-owned live slice of (usize, u32, bool) for synchronous futex_op)
             let slice = unsafe { core::slice::from_raw_parts(entries, len) };
             let mut resolved: mm::AdmittedVec<(futex::FutexSpace, usize, usize, u32)> =
@@ -1171,7 +1183,12 @@ fn futex_callback(
             resolved
                 .try_reserve(len)
                 .map_err(|_| SyscallError::ENOMEM)?;
-            for &(entry_uaddr, expected, entry_private) in slice {
+            for (idx, &(entry_uaddr, expected, entry_private)) in slice.iter().enumerate() {
+                if idx > 0 || entry_uaddr != uaddr {
+                    validate_futex_uaddr(entry_uaddr)?;
+                    fault_in_user_page(UserAddr::new(entry_uaddr), false)
+                        .map_err(|()| SyscallError::EFAULT)?;
+                }
                 let (es, ek) =
                     resolve_futex_key(&mm_arc, &private_space, entry_uaddr, entry_private)?;
                 resolved
