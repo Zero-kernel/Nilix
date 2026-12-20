@@ -6504,7 +6504,45 @@ fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
     }
     let dst_mac = match resolve_dst_mac_inner(ip_hdr.dst, &cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => mac,
-        ResolvedDst::OnLinkMiss(_) => return Err(TxError::NeighborUnresolved),
+        ResolvedDst::OnLinkMiss(arp_target) => {
+            // Trigger a rate-limited, device-pinned ARP probe for the missing
+            // on-link peer or gateway so forwarded traffic on a moved NIC
+            // without a static gateway MAC resolves instead of staying
+            // blackholed.
+            if let Some(cache) = crate::socket::netns_arp_cache(net_ns_id) {
+                let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+                let stats = &RX_INGRESS_NET_STATS;
+                let probe = {
+                    let mut guard = cache.lock();
+                    if dev.ownership_still_valid() && guard.allows_identity(cfg.our_ip, cfg.our_mac)
+                    {
+                        match guard.admit_probe(arp_target, now_ms) {
+                            crate::arp::ProbeAdmission::Admitted => Some(ProbeIntent {
+                                our_mac: cfg.our_mac,
+                                our_ip: cfg.our_ip,
+                                target_ip: arp_target,
+                                net_ns_id,
+                                tx_device_pin: Some(dev.device_pin()),
+                            }),
+                            crate::arp::ProbeAdmission::DuplicateSuppressed => {
+                                stats.arp_stats.inc_probe_duplicate_suppressed();
+                                None
+                            }
+                            crate::arp::ProbeAdmission::RateLimited => {
+                                stats.arp_stats.inc_probe_rate_limited();
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(intent) = probe {
+                    emit_arp_probe(intent);
+                }
+            }
+            return Err(TxError::NeighborUnresolved);
+        }
     };
     let frame =
         try_build_ethernet_frame_from_parts(dst_mac, cfg.our_mac, ETHERTYPE_IPV4, &[ip_pkt])

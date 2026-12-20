@@ -9399,15 +9399,9 @@ pub(super) fn sys_setsockopt(
                     let default_if = resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).unwrap_or(0);
                     match socket.leave_multicast_group(group, default_if) {
                         Ok(last) => last,
-                        Err(net::SocketError::NotFound)
-                            if default_if == net::IFINDEX_LO
-                                && !crate::net_namespace::lookup_net_ns(ns_id)
-                                    .is_some_and(|ns| ns.has_physical_eth0()) =>
-                        {
-                            socket
-                                .leave_multicast_group(group, net::IFINDEX_ETH0)
-                                .map_err(map_leave_err)?
-                        }
+                        Err(net::SocketError::NotFound) if default_if == net::IFINDEX_LO => socket
+                            .leave_multicast_group(group, net::IFINDEX_ETH0)
+                            .map_err(map_leave_err)?,
                         Err(e) => return Err(map_leave_err(e)),
                     }
                 } else {
