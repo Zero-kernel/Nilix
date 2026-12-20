@@ -1451,15 +1451,43 @@ fn xdp_execute_redirect(
     frame: &[u8],
     now_ms: u64,
 ) -> bool {
+    xdp_execute_redirect_pinned(
+        target, net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xdp_execute_redirect_pinned(
+    target: crate::socket::XdpRedirectTarget,
+    net_ns_id: NamespaceId,
+    rx_ifindex: u32,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    frame: &[u8],
+    now_ms: u64,
+    ingress_pin: Option<(u32, u64)>,
+) -> bool {
     let Some(_guard) = try_enter_xdp_depth() else {
         // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
         XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
         return false;
     };
 
+    if let Some((pin_idx, pin_gen)) = ingress_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id.0, pin_gen)
+            || !crate::socket::netns_device_tx_gate_open(pin_idx)
+        {
+            // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+            XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+
     match target {
         crate::socket::XdpRedirectTarget::Dev(dst_ifindex) => {
-            if xdp_transmit_eth_frame(net_ns_id.0, dst_ifindex, frame, now_ms).is_ok() {
+            if xdp_transmit_eth_frame_pinned(net_ns_id.0, dst_ifindex, frame, now_ms, ingress_pin)
+                .is_ok()
+            {
                 // lint-fetch-add: allow (monotonic XDP devmap redirect telemetry counter)
                 XDP_REDIRECT_STATS.dev_ok.fetch_add(1, Ordering::Relaxed);
                 true
@@ -1486,6 +1514,7 @@ fn xdp_execute_redirect(
                 our_mac,
                 our_ip,
                 now_ms,
+                ingress_pin,
                 frame: wire_frame,
             };
             if enqueue_loopback_item(target_cpu, item) {
@@ -1555,7 +1584,7 @@ fn handle_xdp_eth_verdict_pinned(
             true
         }
         crate::socket::XDP_REDIRECT => {
-            let _ = xdp_execute_redirect(
+            let _ = xdp_execute_redirect_pinned(
                 verdict.redirect,
                 net_ns_id,
                 rx_ifindex,
@@ -1563,6 +1592,7 @@ fn handle_xdp_eth_verdict_pinned(
                 our_ip,
                 frame,
                 now_ms,
+                ingress_pin,
             );
             true
         }
@@ -6173,6 +6203,18 @@ fn dispatch_ipv4_out_virtual(
             if cfg.our_mac.0 == [0u8; 6] {
                 return false;
             }
+            // Acquire the authorized physical TX token and re-verify `cfg`
+            // BEFORE neighbor/ARP resolution (matching `forward_ipv4_out_eth0`)
+            // so a concurrent primary-NIC promotion cannot pair an old LAN's
+            // neighbor MAC with a newly promoted NIC sharing the same MAC.
+            let Ok(dev) = resolve_authorized_tx_device_for_src_mac(ns_id, Some(target.mac.0))
+            else {
+                return false;
+            };
+            if tx_net_config(ns_id).ok() != Some(cfg) {
+                return false;
+            }
+            let dev_pin = dev.device_pin();
             let dst_mac = parse_ipv4(ip_pkt.as_slice())
                 .ok()
                 .map(|(hdr, _, _)| {
@@ -6199,11 +6241,7 @@ fn dispatch_ipv4_out_virtual(
             let tx_ok = if is_forwarded {
                 // Forwarded packets already passed firewall + NF_INET_FORWARD +
                 // NF_INET_POST_ROUTING in `route_forwarded_ipv4_step`; transmit
-                // directly on `eth0` without erroneously firing `NF_INET_LOCAL_OUT`.
-                let Ok(dev) = resolve_authorized_tx_device_for_src_mac(ns_id, Some(target.mac.0))
-                else {
-                    return false;
-                };
+                // directly on `eth0` using the pinned token acquired above.
                 let Ok(dma) = alloc_dma_buffer(DMA_PAGE_SIZE) else {
                     return false;
                 };
@@ -6216,7 +6254,10 @@ fn dispatch_ipv4_out_virtual(
                 data.copy_from_slice(frame.as_slice());
                 dev.transmit(buf).is_ok()
             } else {
-                let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+                drop(dev);
+                let mut reply = PreparedReply::new(frame)
+                    .with_deferred_outbound()
+                    .with_tx_device_pin(dev_pin);
                 reply.set_out_ifindex(out_ifindex);
                 if let Some(g) = nft_checked_gen {
                     reply.mark_nft_checked(g);
@@ -7483,6 +7524,7 @@ enum LoopbackBacklogItem {
         our_mac: EthAddr,
         our_ip: Ipv4Addr,
         now_ms: u64,
+        ingress_pin: Option<(u32, u64)>,
         frame: WirePacket,
     },
 }
@@ -8295,8 +8337,18 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
             our_mac,
             our_ip,
             now_ms,
+            ingress_pin,
             frame,
         } => {
+            if let Some((pin_idx, pin_gen)) = ingress_pin {
+                if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id.0, pin_gen)
+                    || !crate::socket::netns_device_tx_gate_open(pin_idx)
+                {
+                    // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                    XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
             let parent_ifindex = crate::vlan::lookup_vlan_by_index(net_ns_id.0, rx_ifindex)
                 .map(|v| v.parent_ifindex)
                 .unwrap_or(rx_ifindex);
@@ -8309,8 +8361,12 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 now_ms,
                 false,
                 parent_ifindex,
-                None,
+                ingress_pin,
             ) {
+                let reply = match ingress_pin {
+                    Some(pin) => reply.with_tx_device_pin(pin),
+                    None => reply,
+                };
                 let tx_ok = if parent_ifindex == crate::route::IFINDEX_ETH0 {
                     transmit_prepared_reply(reply, now_ms, stats).is_ok()
                 } else if let Ok(reply_copy) =
@@ -8323,11 +8379,12 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                         stats,
                         false,
                         move || {
-                            xdp_transmit_eth_frame(
+                            xdp_transmit_eth_frame_pinned(
                                 net_ns_id.0,
                                 rx_ifindex,
                                 reply_copy.as_slice(),
                                 now_ms,
+                                ingress_pin,
                             )
                         },
                     )
@@ -18275,6 +18332,45 @@ mod tests {
             100,
         ));
         assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) >= before_drops + 3);
+
+        // 4. Stale physical ingress_pin fails closed for both DEVMAP and CPUMAP
+        //    redirects, and a queued CPUMAP frame with a stale pin is dropped on
+        //    softirq drain before reaching process_frame_inner / ARP.
+        let drops_before_stale = xdp_redirect_stats().drops.load(Ordering::Relaxed);
+        assert!(!xdp_execute_redirect_pinned(
+            crate::socket::XdpRedirectTarget::Dev(crate::route::IFINDEX_ETH0),
+            NamespaceId::new(0),
+            crate::route::IFINDEX_ETH0,
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+            Some((0, 999)),
+        ));
+        assert!(!xdp_execute_redirect_pinned(
+            crate::socket::XdpRedirectTarget::Cpu(target_cpu),
+            NamespaceId::new(0),
+            crate::route::IFINDEX_ETH0,
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+            Some((0, 999)),
+        ));
+        assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) >= drops_before_stale + 2);
+        let drops_before_drain = xdp_redirect_stats().drops.load(Ordering::Relaxed);
+        let stale_item = LoopbackBacklogItem::XdpRedirectFrame {
+            net_ns_id: NamespaceId::new(0),
+            rx_ifindex: crate::route::IFINDEX_ETH0,
+            our_mac: mac,
+            our_ip: Ipv4Addr([10, 0, 2, 15]),
+            now_ms: 100,
+            ingress_pin: Some((0, 999)),
+            frame: WirePacket::try_copy_from_slice(&frame).expect("wire frame"),
+        };
+        assert!(enqueue_loopback_item(target_cpu, stale_item));
+        let _ = drain_softnet_cpu(target_cpu, 8);
+        assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) > drops_before_drain);
     }
 
     #[test]
