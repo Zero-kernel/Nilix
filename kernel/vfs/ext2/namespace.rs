@@ -25,7 +25,14 @@ pub(super) const RENAME_OVERWRITE: u8 = 22;
 /// entry pointing to an existing non-directory inode, increments its
 /// `links_count`, and updates parent/child timestamps.
 pub(super) const HARD_LINK: u8 = 23;
+/// Single-transaction journaled directory rename onto an absent destination:
+/// removes `old_name` from `old_parent`, inserts `new_name` in `new_parent`
+/// (same or different directory), and when moving across directories updates
+/// the moved directory's `..` entry and both parents' `links_count` in one
+/// reversible JBD2 metadata transaction.
+pub(super) const RENAME_DIR: u8 = 25;
 const RENAME_OVERWRITE_EXTRA_LEN: usize = 14;
+const RENAME_DIR_EXTRA_LEN: usize = 29;
 const CHILD_OFFSET: usize = ZERO_INTENT_FILE_RENAME_END;
 const HEAD_OFFSET: usize = CHILD_OFFSET + size_of::<Ext2InodeRaw>();
 const PREDECESSOR_OFFSET: usize = HEAD_OFFSET + 4;
@@ -41,7 +48,14 @@ const _: () = assert!(INTENT_END <= 1024);
 pub(super) const fn is_kind(kind: u8) -> bool {
     matches!(
         kind,
-        UNLINK | INODE_FREE | ORPHAN_ALLOC | PUBLISH | UNLINK_FREE | RENAME_OVERWRITE | HARD_LINK
+        UNLINK
+            | INODE_FREE
+            | ORPHAN_ALLOC
+            | PUBLISH
+            | UNLINK_FREE
+            | RENAME_OVERWRITE
+            | HARD_LINK
+            | RENAME_DIR
     )
 }
 
@@ -52,6 +66,19 @@ struct RenameOverwriteExtra {
     dest_dir_off: u32,
     old_dest_ft: u8,
     new_dest_ft: u8,
+}
+
+#[derive(Clone, Copy)]
+struct RenameDirExtra {
+    new_parent_ino: u32,
+    dest_dir_block: u32,
+    dest_dir_off: u32,
+    dest_rec_len: u16,
+    dest_prev_off: u32,
+    dest_prev_len: u16,
+    dest_file_type: u8,
+    dotdot_block: u32,
+    dotdot_off: u32,
 }
 
 fn encode_rename_overwrite_tail(ro: RenameOverwriteExtra) -> [u8; 128] {
@@ -92,12 +119,97 @@ fn decode_rename_overwrite(extra: &NamespaceExtra) -> Result<RenameOverwriteExtr
     })
 }
 
-pub(super) fn extra_dir_home(intent: &JournalCommitIntent) -> Option<u32> {
-    if intent.kind != RENAME_OVERWRITE {
-        return None;
+fn encode_rename_dir_tail(rd: RenameDirExtra) -> [u8; 128] {
+    let mut tail = [0u8; 128];
+    tail[0..4].copy_from_slice(&rd.new_parent_ino.to_le_bytes());
+    tail[4..8].copy_from_slice(&rd.dest_dir_block.to_le_bytes());
+    tail[8..12].copy_from_slice(&rd.dest_dir_off.to_le_bytes());
+    tail[12..14].copy_from_slice(&rd.dest_rec_len.to_le_bytes());
+    tail[14..18].copy_from_slice(&rd.dest_prev_off.to_le_bytes());
+    tail[18..20].copy_from_slice(&rd.dest_prev_len.to_le_bytes());
+    tail[20] = rd.dest_file_type;
+    tail[21..25].copy_from_slice(&rd.dotdot_block.to_le_bytes());
+    tail[25..29].copy_from_slice(&rd.dotdot_off.to_le_bytes());
+    tail
+}
+
+fn decode_rename_dir(extra: &NamespaceExtra) -> Result<RenameDirExtra, FsError> {
+    if extra.old_tail[RENAME_DIR_EXTRA_LEN..]
+        .iter()
+        .any(|&b| b != 0)
+    {
+        return Err(FsError::Invalid);
     }
-    let block = u32::from_le_bytes(intent.namespace.old_tail[4..8].try_into().ok()?);
-    (block != 0).then_some(block)
+    Ok(RenameDirExtra {
+        new_parent_ino: u32::from_le_bytes(
+            extra.old_tail[0..4]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+        dest_dir_block: u32::from_le_bytes(
+            extra.old_tail[4..8]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+        dest_dir_off: u32::from_le_bytes(
+            extra.old_tail[8..12]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+        dest_rec_len: u16::from_le_bytes(
+            extra.old_tail[12..14]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+        dest_prev_off: u32::from_le_bytes(
+            extra.old_tail[14..18]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+        dest_prev_len: u16::from_le_bytes(
+            extra.old_tail[18..20]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+        dest_file_type: extra.old_tail[20],
+        dotdot_block: u32::from_le_bytes(
+            extra.old_tail[21..25]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+        dotdot_off: u32::from_le_bytes(
+            extra.old_tail[25..29]
+                .try_into()
+                .map_err(|_| FsError::Invalid)?,
+        ),
+    })
+}
+
+pub(super) fn is_extra_dir_home(intent: &JournalCommitIntent, home: u32) -> bool {
+    if home == 0 {
+        return false;
+    }
+    match intent.kind {
+        RENAME_OVERWRITE => {
+            intent.namespace.old_tail[4..8]
+                .try_into()
+                .ok()
+                .map(u32::from_le_bytes)
+                == Some(home)
+        }
+        RENAME_DIR => {
+            let dest = intent.namespace.old_tail[4..8]
+                .try_into()
+                .ok()
+                .map(u32::from_le_bytes);
+            let dotdot = intent.namespace.old_tail[21..25]
+                .try_into()
+                .ok()
+                .map(u32::from_le_bytes);
+            dest == Some(home) || dotdot == Some(home)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +246,8 @@ pub(super) struct NamespacePlan {
     old_used_dirs: u16,
     old_super_free: u32,
     homes: [u32; JOURNAL_MAX_METADATA_BLOCKS],
+    rename_new_name_len: u8,
+    rename_new_name: [u8; 255],
 }
 
 fn inode_from(bytes: &[u8], offset: usize) -> Result<Ext2InodeRaw, FsError> {
@@ -213,6 +327,29 @@ impl NamespacePlan {
             old_used_dirs: 0,
             old_super_free: 0,
             homes: [0; JOURNAL_MAX_METADATA_BLOCKS],
+            rename_new_name_len: 0,
+            rename_new_name: [0; 255],
+        }
+    }
+
+    fn new_rename_dir(
+        intent: JournalCommitIntent,
+        new_child: Ext2InodeRaw,
+        new_parent: Ext2InodeRaw,
+        new_name: &str,
+    ) -> Self {
+        let mut buf = [0u8; 255];
+        buf[..new_name.len()].copy_from_slice(new_name.as_bytes());
+        Self {
+            intent,
+            new_child,
+            new_parent,
+            old_group_free: 0,
+            old_used_dirs: 0,
+            old_super_free: 0,
+            homes: [0; JOURNAL_MAX_METADATA_BLOCKS],
+            rename_new_name_len: new_name.len() as u8,
+            rename_new_name: buf,
         }
     }
 
@@ -269,18 +406,34 @@ impl NamespacePlan {
             add(fs.group_desc_write_target(group)?.block)?;
         }
         add(fs.superblock_home_target().0)?;
-        add(fs.inode_write_target(i.new_ino)?.block)?;
-        if i.parent_ino != 0 {
+        if i.kind == RENAME_DIR {
+            let rd = decode_rename_dir(&i.namespace)?;
             add(fs.inode_write_target(i.parent_ino)?.block)?;
-        }
-        if i.physical != 0 {
+            if rd.new_parent_ino != i.parent_ino {
+                add(fs.inode_write_target(rd.new_parent_ino)?.block)?;
+            }
             add(i.physical)?;
-        }
-        if let Some(extra_dir) = extra_dir_home(i) {
-            add(extra_dir)?;
-        }
-        if i.namespace.predecessor != 0 {
-            add(fs.inode_write_target(i.namespace.predecessor)?.block)?;
+            add(rd.dest_dir_block)?;
+            if rd.dotdot_block != 0 {
+                add(rd.dotdot_block)?;
+            }
+        } else {
+            add(fs.inode_write_target(i.new_ino)?.block)?;
+            if i.parent_ino != 0 {
+                add(fs.inode_write_target(i.parent_ino)?.block)?;
+            }
+            if i.physical != 0 {
+                add(i.physical)?;
+            }
+            if i.kind == RENAME_OVERWRITE {
+                let ro = decode_rename_overwrite(&i.namespace)?;
+                if ro.dest_dir_block != 0 {
+                    add(ro.dest_dir_block)?;
+                }
+            }
+            if i.namespace.predecessor != 0 {
+                add(fs.inode_write_target(i.namespace.predecessor)?.block)?;
+            }
         }
         self.intent.metadata_count = u8::try_from(count).map_err(|_| FsError::Invalid)?;
         Ok(())
@@ -325,6 +478,187 @@ impl NamespacePlan {
         }
         drop(sb);
         let tail_len = fs.namespace_tail_len()?;
+        let zero = Ext2InodeRaw::default();
+        if i.kind == RENAME_DIR {
+            let rd = decode_rename_dir(x)?;
+            let same_dir = rd.new_parent_ino == i.parent_ino;
+            let sb = fs.superblock.read();
+            let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+            if i.parent_ino == 0
+                || i.physical == 0
+                || x.predecessor != 0
+                || i.rename_old_name_len == 0
+                || rd.new_parent_ino == 0
+                || rd.new_parent_ino > sb.inodes_count
+                || rd.new_parent_ino == sb.journal_inum
+                || (has_resize && rd.new_parent_ino == 7)
+                || rd.new_parent_ino == i.new_ino
+                || rd.dest_dir_block == 0
+            {
+                return Err(FsError::Invalid);
+            }
+            drop(sb);
+            if fs.is_structural_metadata_block(i.physical)?
+                || fs.is_structural_metadata_block(rd.dest_dir_block)?
+            {
+                return Err(FsError::Invalid);
+            }
+            let old_name = &i.rename_old_name[..usize::from(i.rename_old_name_len)];
+            if old_name == b"."
+                || old_name == b".."
+                || old_name.iter().any(|b| *b == 0 || *b == b'/')
+            {
+                return Err(FsError::Invalid);
+            }
+            let expected_dir_ft = fs.disk_dirent_type(EXT2_FT_DIR);
+            if rd.dest_file_type != expected_dir_ft
+                || (x.file_type != expected_dir_ft && x.file_type != 0)
+            {
+                return Err(FsError::Invalid);
+            }
+            fs.check_directory_shape(&i.old_inode)?;
+            if i.old_inode.flags
+                & (EXT2_IMMUTABLE_FL
+                    | EXT2_APPEND_FL
+                    | EXT2_INDEX_FL
+                    | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL)
+                != 0
+                || i.old_inode.links_count < if same_dir { 2 } else { 3 }
+            {
+                return Err(FsError::Invalid);
+            }
+            let mut expected_old_parent = i.old_inode;
+            if !same_dir {
+                expected_old_parent.links_count = expected_old_parent
+                    .links_count
+                    .checked_sub(1)
+                    .ok_or(FsError::Invalid)?;
+            }
+            expected_old_parent.mtime = self.new_parent.mtime;
+            expected_old_parent.ctime = expected_old_parent.mtime;
+            if Ext2Fs::inode_bytes(&expected_old_parent) != Ext2Fs::inode_bytes(&self.new_parent) {
+                return Err(FsError::Invalid);
+            }
+            if same_dir {
+                if rd.dotdot_block != 0
+                    || rd.dotdot_off != 0
+                    || Ext2Fs::inode_bytes(&x.old_child) != Ext2Fs::inode_bytes(&zero)
+                    || Ext2Fs::inode_bytes(&self.new_child) != Ext2Fs::inode_bytes(&zero)
+                {
+                    return Err(FsError::Invalid);
+                }
+            } else {
+                if rd.dotdot_block == 0
+                    || rd.dotdot_block == i.physical
+                    || rd.dotdot_block == rd.dest_dir_block
+                    || rd.dotdot_off % 4 != 0
+                    || (rd.dotdot_off as usize)
+                        .checked_add(12)
+                        .is_none_or(|e| e > fs.block_size as usize)
+                    || fs.is_structural_metadata_block(rd.dotdot_block)?
+                {
+                    return Err(FsError::Invalid);
+                }
+                fs.check_directory_shape(&x.old_child)?;
+                if x.old_child.flags
+                    & (EXT2_IMMUTABLE_FL | EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL)
+                    != 0
+                    || x.old_child.links_count < 2
+                    || x.old_child.links_count >= 32000
+                {
+                    return Err(FsError::Invalid);
+                }
+                let mut expected_new_parent = x.old_child;
+                expected_new_parent.links_count = expected_new_parent
+                    .links_count
+                    .checked_add(1)
+                    .ok_or(FsError::NoSpace)?;
+                expected_new_parent.mtime = self.new_parent.mtime;
+                expected_new_parent.ctime = expected_new_parent.mtime;
+                if Ext2Fs::inode_bytes(&expected_new_parent) != Ext2Fs::inode_bytes(&self.new_child)
+                {
+                    return Err(FsError::Invalid);
+                }
+            }
+            // Validate source removal slot geometry.
+            let off = i.rename_dir_off as usize;
+            let len = usize::from(i.rename_rec_len);
+            if off % 4 != 0
+                || len % 4 != 0
+                || len < 8 + old_name.len()
+                || off
+                    .checked_add(len)
+                    .is_none_or(|end| end > fs.block_size as usize)
+            {
+                return Err(FsError::Invalid);
+            }
+            if x.previous_offset == NO_PREVIOUS {
+                if x.previous_length != 0 {
+                    return Err(FsError::Invalid);
+                }
+            } else {
+                let previous = x.previous_offset as usize;
+                let previous_len = usize::from(x.previous_length);
+                if previous % 4 != 0
+                    || previous_len < 8
+                    || previous_len % 4 != 0
+                    || previous >= off
+                    || previous.checked_add(previous_len) != Some(off)
+                {
+                    return Err(FsError::Invalid);
+                }
+            }
+            // Validate destination insertion slot geometry.
+            let d_off = rd.dest_dir_off as usize;
+            let d_len = usize::from(rd.dest_rec_len);
+            if d_off % 4 != 0
+                || d_len % 4 != 0
+                || d_len < 12
+                || d_off
+                    .checked_add(d_len)
+                    .is_none_or(|end| end > fs.block_size as usize)
+            {
+                return Err(FsError::Invalid);
+            }
+            if rd.dest_prev_off == NO_PREVIOUS {
+                if rd.dest_prev_len != 0 {
+                    return Err(FsError::Invalid);
+                }
+            } else {
+                let d_prev = rd.dest_prev_off as usize;
+                let d_prev_len = usize::from(rd.dest_prev_len);
+                if d_prev % 4 != 0
+                    || d_prev_len < 8
+                    || d_prev_len % 4 != 0
+                    || d_prev >= d_off
+                    || d_prev.checked_add(d_prev_len) != d_off.checked_add(d_len)
+                {
+                    return Err(FsError::Invalid);
+                }
+            }
+            if rd.dest_dir_block == i.physical {
+                if !same_dir
+                    || rd.dest_dir_off == i.rename_dir_off
+                    || rd.dest_dir_off == x.previous_offset
+                    || rd.dest_prev_off == i.rename_dir_off
+                    || (rd.dest_prev_off != NO_PREVIOUS && rd.dest_prev_off == x.previous_offset)
+                {
+                    return Err(FsError::Invalid);
+                }
+            }
+            if self.rename_new_name_len > 0 {
+                let new_name = &self.rename_new_name[..usize::from(self.rename_new_name_len)];
+                if d_len < 8 + new_name.len()
+                    || new_name == b"."
+                    || new_name == b".."
+                    || new_name.iter().any(|b| *b == 0 || *b == b'/')
+                    || (same_dir && new_name == old_name)
+                {
+                    return Err(FsError::Invalid);
+                }
+            }
+            return Ok(());
+        }
         if i.kind == RENAME_OVERWRITE {
             let ro = decode_rename_overwrite(x)?;
             let sb = fs.superblock.read();
@@ -348,15 +682,21 @@ impl NamespacePlan {
             if fs.is_structural_metadata_block(ro.dest_dir_block)? {
                 return Err(FsError::Invalid);
             }
+            let dest_is_dir = (x.old_child.mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
             let expected_dest_ft = fs.disk_dirent_type(match x.old_child.mode & EXT2_S_IFMT {
                 EXT2_S_IFREG => EXT2_FT_REG_FILE,
                 EXT2_S_IFLNK => EXT2_FT_SYMLINK,
                 EXT2_S_IFSOCK => EXT2_FT_SOCK,
+                EXT2_S_IFDIR => EXT2_FT_DIR,
                 _ => return Err(FsError::Invalid),
             });
-            let valid_src_ft = ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_REG_FILE)
-                || ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_SYMLINK)
-                || ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_SOCK);
+            let valid_src_ft = if dest_is_dir {
+                ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_DIR)
+            } else {
+                ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_REG_FILE)
+                    || ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_SYMLINK)
+                    || ro.new_dest_ft == fs.disk_dirent_type(EXT2_FT_SOCK)
+            };
             if !valid_src_ft || (ro.old_dest_ft != expected_dest_ft && ro.old_dest_ft != 0) {
                 return Err(FsError::Invalid);
             }
@@ -366,7 +706,6 @@ impl NamespacePlan {
         {
             return Err(FsError::Invalid);
         }
-        let zero = Ext2InodeRaw::default();
         if matches!(i.kind, ORPHAN_ALLOC | INODE_FREE) {
             if i.parent_ino != 0
                 || i.physical != 0
@@ -496,7 +835,7 @@ impl NamespacePlan {
                 if (i.kind == RENAME_OVERWRITE
                     && !matches!(
                         x.old_child.mode & EXT2_S_IFMT,
-                        EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK
+                        EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK | EXT2_S_IFDIR
                     ))
                     || child.links_count == 0
                     || child.dtime != 0
@@ -588,15 +927,23 @@ impl NamespacePlan {
     ) -> Result<(), FsError> {
         let i = &self.intent;
         let x = i.namespace;
-        let removing = matches!(i.kind, UNLINK | UNLINK_FREE | RENAME_OVERWRITE);
+        let removing = matches!(i.kind, UNLINK | UNLINK_FREE | RENAME_OVERWRITE | RENAME_DIR);
         let ro_dest = if i.kind == RENAME_OVERWRITE {
             Some(decode_rename_overwrite(&x)?)
+        } else {
+            None
+        };
+        let rd_extra = if i.kind == RENAME_DIR {
+            Some(decode_rename_dir(&x)?)
         } else {
             None
         };
         let directory_home =
             (removing || matches!(i.kind, PUBLISH | HARD_LINK)) && home == i.physical;
         let dest_dir_home = ro_dest.is_some_and(|ro| home == ro.dest_dir_block);
+        let rd_dest_home = rd_extra.is_some_and(|rd| home == rd.dest_dir_block);
+        let rd_dotdot_home =
+            rd_extra.is_some_and(|rd| rd.dotdot_block != 0 && home == rd.dotdot_block);
         if directory_home {
             validate_dir_edit(self, bytes, !forward)?;
         }
@@ -605,30 +952,53 @@ impl NamespacePlan {
                 validate_rename_overwrite_dest(self, ro, bytes, !forward)?;
             }
         }
-        let target = fs.inode_write_target(i.new_ino)?;
-        if home == target.block {
-            change(
-                bytes,
-                target.start,
-                Ext2Fs::inode_bytes(&x.old_child),
-                Ext2Fs::inode_bytes(&self.new_child),
-                forward,
-            )?;
+        if let Some(rd) = rd_extra {
+            if rd_dest_home {
+                validate_rename_dir_dest(self, rd, bytes, !forward)?;
+            }
+            if rd_dotdot_home {
+                validate_rename_dir_dotdot(self, rd, bytes, !forward)?;
+            }
         }
-        if matches!(i.kind, INODE_FREE | ORPHAN_ALLOC | UNLINK_FREE) && home == target.block {
-            let tail_len = fs.namespace_tail_len()?;
-            let new_tail = if i.kind == ORPHAN_ALLOC {
-                fs.new_inode_tail()?
-            } else {
-                [0; 128]
-            };
-            change(
-                bytes,
-                target.start + size_of::<Ext2InodeRaw>(),
-                &x.old_tail[..tail_len],
-                &new_tail[..tail_len],
-                forward,
-            )?;
+        if let Some(rd) = rd_extra {
+            if rd.new_parent_ino != i.parent_ino {
+                let target = fs.inode_write_target(rd.new_parent_ino)?;
+                if home == target.block {
+                    change(
+                        bytes,
+                        target.start,
+                        Ext2Fs::inode_bytes(&x.old_child),
+                        Ext2Fs::inode_bytes(&self.new_child),
+                        forward,
+                    )?;
+                }
+            }
+        } else {
+            let target = fs.inode_write_target(i.new_ino)?;
+            if home == target.block {
+                change(
+                    bytes,
+                    target.start,
+                    Ext2Fs::inode_bytes(&x.old_child),
+                    Ext2Fs::inode_bytes(&self.new_child),
+                    forward,
+                )?;
+            }
+            if matches!(i.kind, INODE_FREE | ORPHAN_ALLOC | UNLINK_FREE) && home == target.block {
+                let tail_len = fs.namespace_tail_len()?;
+                let new_tail = if i.kind == ORPHAN_ALLOC {
+                    fs.new_inode_tail()?
+                } else {
+                    [0; 128]
+                };
+                change(
+                    bytes,
+                    target.start + size_of::<Ext2InodeRaw>(),
+                    &x.old_tail[..tail_len],
+                    &new_tail[..tail_len],
+                    forward,
+                )?;
+            }
         }
         if i.parent_ino != 0 {
             let target = fs.inode_write_target(i.parent_ino)?;
@@ -764,12 +1134,69 @@ impl NamespacePlan {
                 )?;
             }
         }
+        if let Some(rd) = rd_extra {
+            if rd_dest_home {
+                let off = rd.dest_dir_off as usize;
+                let (name_len, name_buf) = if forward {
+                    (usize::from(self.rename_new_name_len), self.rename_new_name)
+                } else {
+                    let nl = usize::from(*bytes.get(off + 6).ok_or(FsError::Invalid)?);
+                    if nl == 0 || 8 + nl > usize::from(rd.dest_rec_len) {
+                        return Err(FsError::Invalid);
+                    }
+                    let mut buf = [0u8; 255];
+                    buf[..nl]
+                        .copy_from_slice(bytes.get(off + 8..off + 8 + nl).ok_or(FsError::Invalid)?);
+                    (nl, buf)
+                };
+                let len = 8 + name_len;
+                let mut present = [0u8; 263];
+                present[..4].copy_from_slice(&i.new_ino.to_le_bytes());
+                present[4..6].copy_from_slice(&rd.dest_rec_len.to_le_bytes());
+                present[6] = name_len as u8;
+                present[7] = rd.dest_file_type;
+                present[8..len].copy_from_slice(&name_buf[..name_len]);
+                let mut empty = [0u8; 263];
+                if rd.dest_prev_off == NO_PREVIOUS {
+                    empty[4..6].copy_from_slice(&rd.dest_rec_len.to_le_bytes());
+                }
+                change(bytes, off, &empty[..len], &present[..len], forward)?;
+                if rd.dest_prev_off != NO_PREVIOUS {
+                    let next = u16::try_from(rd.dest_dir_off - rd.dest_prev_off)
+                        .map_err(|_| FsError::Invalid)?;
+                    change(
+                        bytes,
+                        rd.dest_prev_off as usize + 4,
+                        &rd.dest_prev_len.to_le_bytes(),
+                        &next.to_le_bytes(),
+                        forward,
+                    )?;
+                }
+            }
+            if rd_dotdot_home {
+                change(
+                    bytes,
+                    rd.dotdot_off as usize,
+                    &i.parent_ino.to_le_bytes(),
+                    &rd.new_parent_ino.to_le_bytes(),
+                    forward,
+                )?;
+            }
+        }
         if directory_home {
             validate_dir_edit(self, bytes, forward)?;
         }
         if let Some(ro) = ro_dest {
             if dest_dir_home {
                 validate_rename_overwrite_dest(self, ro, bytes, forward)?;
+            }
+        }
+        if let Some(rd) = rd_extra {
+            if rd_dest_home {
+                validate_rename_dir_dest(self, rd, bytes, forward)?;
+            }
+            if rd_dotdot_home {
+                validate_rename_dir_dotdot(self, rd, bytes, forward)?;
             }
         }
         Ok(())
@@ -889,7 +1316,7 @@ fn validate_dir_edit(plan: &NamespacePlan, bytes: &[u8], post: bool) -> Result<(
             {
                 return Err(FsError::Invalid);
             }
-            if matches!(i.kind, UNLINK | UNLINK_FREE | RENAME_OVERWRITE)
+            if matches!(i.kind, UNLINK | UNLINK_FREE | RENAME_OVERWRITE | RENAME_DIR)
                 && (previous != x.previous_offset || previous_length != x.previous_length)
             {
                 return Err(FsError::Invalid);
@@ -961,6 +1388,119 @@ fn validate_rename_overwrite_dest(
                 || name == b".."
                 || name == old_name
             {
+                return Err(FsError::Invalid);
+            }
+            matched = true;
+        }
+        offset = end;
+    }
+    if !matched {
+        return Err(FsError::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_rename_dir_dest(
+    plan: &NamespacePlan,
+    rd: RenameDirExtra,
+    bytes: &[u8],
+    post: bool,
+) -> Result<(), FsError> {
+    let i = &plan.intent;
+    let same_dir = rd.new_parent_ino == i.parent_ino;
+    let old_name = &i.rename_old_name[..usize::from(i.rename_old_name_len)];
+    let mut offset = 0usize;
+    let mut previous = NO_PREVIOUS;
+    let mut previous_length = 0u16;
+    let mut matched = false;
+    while offset < bytes.len() {
+        let head = bytes.get(offset..offset + 8).ok_or(FsError::Invalid)?;
+        let ino = u32::from_le_bytes(head[..4].try_into().map_err(|_| FsError::Invalid)?);
+        let length = u16::from_le_bytes(head[4..6].try_into().map_err(|_| FsError::Invalid)?);
+        let name_end = offset
+            .checked_add(8 + usize::from(head[6]))
+            .ok_or(FsError::Invalid)?;
+        let end = offset
+            .checked_add(usize::from(length))
+            .ok_or(FsError::Invalid)?;
+        if length < 8 || length % 4 != 0 || end > bytes.len() || name_end > end {
+            return Err(FsError::Invalid);
+        }
+        if post && offset == rd.dest_dir_off as usize {
+            let name = &bytes[offset + 8..name_end];
+            if ino != i.new_ino
+                || length != rd.dest_rec_len
+                || head[6] == 0
+                || head[7] != rd.dest_file_type
+                || name == b"."
+                || name == b".."
+                || name.iter().any(|b| *b == 0 || *b == b'/')
+                || (same_dir && name == old_name)
+            {
+                return Err(FsError::Invalid);
+            }
+            if rd.dest_prev_off != NO_PREVIOUS {
+                let expected_prev_len = u16::try_from(rd.dest_dir_off - rd.dest_prev_off)
+                    .map_err(|_| FsError::Invalid)?;
+                if previous != rd.dest_prev_off || previous_length != expected_prev_len {
+                    return Err(FsError::Invalid);
+                }
+            }
+            matched = true;
+        } else if !post && rd.dest_prev_off == NO_PREVIOUS && offset == rd.dest_dir_off as usize {
+            if ino != 0 || head[6] != 0 || length != rd.dest_rec_len {
+                return Err(FsError::Invalid);
+            }
+            matched = true;
+        } else if !post && offset == rd.dest_prev_off as usize {
+            let minimum = (8 + usize::from(head[6]) + 3) & !3;
+            if length != rd.dest_prev_len
+                || offset + minimum > rd.dest_dir_off as usize
+                || end != rd.dest_dir_off as usize + usize::from(rd.dest_rec_len)
+            {
+                return Err(FsError::Invalid);
+            }
+            matched = true;
+        }
+        previous = offset as u32;
+        previous_length = length;
+        offset = end;
+    }
+    if !matched {
+        return Err(FsError::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_rename_dir_dotdot(
+    plan: &NamespacePlan,
+    rd: RenameDirExtra,
+    bytes: &[u8],
+    post: bool,
+) -> Result<(), FsError> {
+    let i = &plan.intent;
+    let expected_ino = if post {
+        rd.new_parent_ino
+    } else {
+        i.parent_ino
+    };
+    let mut offset = 0usize;
+    let mut matched = false;
+    while offset < bytes.len() {
+        let head = bytes.get(offset..offset + 8).ok_or(FsError::Invalid)?;
+        let ino = u32::from_le_bytes(head[..4].try_into().map_err(|_| FsError::Invalid)?);
+        let length = u16::from_le_bytes(head[4..6].try_into().map_err(|_| FsError::Invalid)?);
+        let name_end = offset
+            .checked_add(8 + usize::from(head[6]))
+            .ok_or(FsError::Invalid)?;
+        let end = offset
+            .checked_add(usize::from(length))
+            .ok_or(FsError::Invalid)?;
+        if length < 8 || length % 4 != 0 || end > bytes.len() || name_end > end {
+            return Err(FsError::Invalid);
+        }
+        if offset == rd.dotdot_off as usize {
+            if head[6] != 2 || &bytes[offset + 8..name_end] != b".." || ino != expected_ino {
                 return Err(FsError::Invalid);
             }
             matched = true;
@@ -1055,11 +1595,23 @@ impl Ext2Fs {
                 target.start,
             )
         };
-        let child = inode_image(intent.new_ino)?;
-        let parent = if intent.parent_ino == 0 {
-            Ext2InodeRaw::default()
+        let (child, parent) = if intent.kind == RENAME_DIR {
+            let rd = decode_rename_dir(&intent.namespace)?;
+            let parent = inode_image(intent.parent_ino)?;
+            let child = if rd.new_parent_ino != intent.parent_ino {
+                inode_image(rd.new_parent_ino)?
+            } else {
+                Ext2InodeRaw::default()
+            };
+            (child, parent)
         } else {
-            inode_image(intent.parent_ino)?
+            let child = inode_image(intent.new_ino)?;
+            let parent = if intent.parent_ino == 0 {
+                Ext2InodeRaw::default()
+            } else {
+                inode_image(intent.parent_ino)?
+            };
+            (child, parent)
         };
         let mut plan = NamespacePlan::new(*intent, child, parent);
         plan.validate(self)?;
@@ -1859,10 +2411,18 @@ impl Ext2Fs {
         if src_type == EXT2_S_IFDIR && dest_type != EXT2_S_IFDIR {
             return Err(FsError::NotDir);
         }
-        if !matches!(src_type, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
-            || !matches!(dest_type, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+        let dir_overwrite = src_type == EXT2_S_IFDIR && dest_type == EXT2_S_IFDIR;
+        if !dir_overwrite
+            && (!matches!(src_type, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
+                || !matches!(dest_type, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK))
         {
             return Err(FsError::NotSupported);
+        }
+        if dir_overwrite {
+            if dest_raw.links_count != 2 || parent_raw.links_count < 3 {
+                return Err(FsError::Invalid);
+            }
+            self.require_empty_directory(dest_ino, parent.ino, &dest_raw, &mut scratch)?;
         }
         self.check_reclaim_layout(&dest_raw)?;
         self.namespace_tail_len()?;
@@ -1906,10 +2466,14 @@ impl Ext2Fs {
         let old_head = self.superblock.read().last_orphan;
         let now = TimeSpec::now().sec as u32;
         let mut next_dest = *dest_raw;
-        next_dest.links_count = next_dest
-            .links_count
-            .checked_sub(1)
-            .ok_or(FsError::Invalid)?;
+        next_dest.links_count = if dir_overwrite {
+            0
+        } else {
+            next_dest
+                .links_count
+                .checked_sub(1)
+                .ok_or(FsError::Invalid)?
+        };
         next_dest.dtime = if next_dest.links_count == 0 {
             old_head
         } else {
@@ -1918,6 +2482,12 @@ impl Ext2Fs {
         next_dest.ctime = now;
 
         let mut next_parent = *parent_raw;
+        if dir_overwrite {
+            next_parent.links_count = next_parent
+                .links_count
+                .checked_sub(1)
+                .ok_or(FsError::Invalid)?;
+        }
         next_parent.mtime = now;
         next_parent.ctime = now;
 
@@ -1927,6 +2497,7 @@ impl Ext2Fs {
             EXT2_S_IFREG => EXT2_FT_REG_FILE,
             EXT2_S_IFLNK => EXT2_FT_SYMLINK,
             EXT2_S_IFSOCK => EXT2_FT_SOCK,
+            EXT2_S_IFDIR => EXT2_FT_DIR,
             _ => return Err(FsError::NotSupported),
         });
         let ro_extra = RenameOverwriteExtra {
@@ -1997,6 +2568,517 @@ impl Ext2Fs {
             Ok(()) => Ok(()),
             Err(failure) => Err(failure.error),
         }
+    }
+
+    /// Verify that `ancestor_ino` is neither `start_ino` nor an ancestor of
+    /// `start_ino` by walking `..` up to `EXT2_ROOT_INO`. Callers MUST hold
+    /// `fs.orphan_lock` (and no conflicting inode locks) so directory `..`
+    /// pointers cannot race concurrently.
+    fn check_not_descendant(
+        &self,
+        fs: &Arc<Ext2Fs>,
+        start_ino: u32,
+        ancestor_ino: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        let max_steps = self.superblock.read().inodes_count.min(4096) as usize;
+        let mut cur_ino = start_ino;
+        for _ in 0..=max_steps {
+            if cur_ino == ancestor_ino {
+                return Err(FsError::Invalid);
+            }
+            if cur_ino == EXT2_ROOT_INO {
+                return Ok(());
+            }
+            let cur_inode = fs.load_inode(cur_ino)?;
+            let cur_raw = *cur_inode.raw.read();
+            if cur_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR || cur_raw.links_count == 0 {
+                return Err(FsError::Invalid);
+            }
+            let dotdot = self.find_namespace_entry(&cur_raw, "..", scratch)?;
+            if dotdot.inode == 0 || dotdot.inode == cur_ino {
+                return Err(FsError::Invalid);
+            }
+            cur_ino = dotdot.inode;
+        }
+        Err(FsError::Invalid)
+    }
+
+    /// Single-transaction journaled directory rename onto an absent destination
+    /// (`same_dir` with long target name / dirty slack, or cross-directory move
+    /// updating `..` and both parents' `links_count`).
+    pub(super) fn rename_dir_namespace(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        source_ino: u32,
+    ) -> Result<(), FsError> {
+        valid_name(old_name)?;
+        valid_name(new_name)?;
+        self.ensure_io_healthy()?;
+        if self.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let old_parent = old_parent
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .ok_or(FsError::Invalid)?;
+        let new_parent = new_parent
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .ok_or(FsError::Invalid)?;
+        if old_parent.fs_id != self.fs_id || new_parent.fs_id != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        let same_dir = old_parent.ino == new_parent.ino;
+        if same_dir && old_name == new_name {
+            return Err(FsError::Invalid);
+        }
+        let sb_snap = *self.superblock.read();
+        let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+        if source_ino == old_parent.ino
+            || source_ino == new_parent.ino
+            || source_ino < sb_snap.first_ino
+            || source_ino > sb_snap.inodes_count
+            || source_ino == sb_snap.journal_inum
+            || old_parent.ino == sb_snap.journal_inum
+            || new_parent.ino == sb_snap.journal_inum
+            || (has_resize && (source_ino == 7 || old_parent.ino == 7 || new_parent.ino == 7))
+        {
+            return Err(FsError::PermDenied);
+        }
+        let fs = old_parent.fs.upgrade().ok_or(FsError::Invalid)?;
+        let src_inode = fs.load_inode(source_ino)?;
+
+        let _orphan = fs.orphan_lock.lock();
+        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        if !same_dir {
+            self.check_not_descendant(&fs, new_parent.ino, source_ino, &mut scratch)?;
+        }
+
+        if same_dir {
+            let _parent_write = old_parent.write_lock.lock();
+            let mut parent_raw = old_parent.raw.write();
+            let _src_write = src_inode.write_lock.lock();
+            let src_raw = src_inode.raw.read();
+            let _meta = self.meta_lock.lock();
+            self.ensure_io_healthy()?;
+            if parent_raw.links_count == 0 || src_raw.links_count < 2 || src_raw.dtime != 0 {
+                return Err(FsError::NotFound);
+            }
+            if src_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
+                return Err(FsError::NotDir);
+            }
+            self.check_directory_shape(&parent_raw)?;
+            self.check_directory_shape(&src_raw)?;
+            if (parent_raw.flags | src_raw.flags) & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0 {
+                return Err(FsError::PermDenied);
+            }
+            if parent_raw.flags & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+                return Err(FsError::NotSupported);
+            }
+            self.namespace_tail_len()?;
+
+            let old_slot = self.find_namespace_entry(&parent_raw, old_name, &mut scratch)?;
+            if old_slot.inode != source_ino {
+                return Err(FsError::Again);
+            }
+
+            let mut journal = self.journal.lock();
+            let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
+            let exclude = Some((old_slot.home, old_slot.offset, old_slot.previous));
+            let dest_slot =
+                match self.insertion_slot_excluding(&parent_raw, new_name, exclude, &mut scratch) {
+                    Ok(slot) => slot,
+                    Err(FsError::NoSpace) => {
+                        self.grow_directory(old_parent, &mut parent_raw, journal, &mut scratch)?;
+                        self.insertion_slot_excluding(&parent_raw, new_name, exclude, &mut scratch)?
+                    }
+                    Err(err) => return Err(err),
+                };
+
+            let old_head = self.superblock.read().last_orphan;
+            let now = TimeSpec::now().sec as u32;
+            let mut next_parent = *parent_raw;
+            next_parent.mtime = now;
+            next_parent.ctime = now;
+
+            let mut old_name_buf = [0u8; 255];
+            old_name_buf[..old_name.len()].copy_from_slice(old_name.as_bytes());
+            let rd = RenameDirExtra {
+                new_parent_ino: old_parent.ino,
+                dest_dir_block: dest_slot.home,
+                dest_dir_off: dest_slot.offset,
+                dest_rec_len: dest_slot.length,
+                dest_prev_off: dest_slot.previous,
+                dest_prev_len: dest_slot.previous_length,
+                dest_file_type: self.disk_dirent_type(EXT2_FT_DIR),
+                dotdot_block: 0,
+                dotdot_off: 0,
+            };
+            let intent = JournalCommitIntent {
+                kind: RENAME_DIR,
+                metadata_count: 0,
+                inode_number: old_parent.ino,
+                file_block: u32::MAX,
+                physical: old_slot.home,
+                preimage_hashes: [[0; 32]; JOURNAL_MAX_METADATA_BLOCKS],
+                old_inode: *parent_raw,
+                new_ino: source_ino,
+                parent_ino: old_parent.ino,
+                rename_dir_off: old_slot.offset,
+                rename_rec_len: old_slot.length,
+                rename_old_name_len: old_name.len() as u8,
+                rename_old_name: old_name_buf,
+                tree_level: 0,
+                batch_first_logical: 0,
+                namespace: NamespaceExtra {
+                    old_child: Ext2InodeRaw::default(),
+                    old_head,
+                    predecessor: 0,
+                    previous_offset: old_slot.previous,
+                    previous_length: old_slot.previous_length,
+                    file_type: old_slot.file_type,
+                    old_tail: encode_rename_dir_tail(rd),
+                },
+            };
+            let mut plan = NamespacePlan::new_rename_dir(
+                intent,
+                Ext2InodeRaw::default(),
+                next_parent,
+                new_name,
+            );
+            plan.prepare(self, journal, &mut scratch)?;
+            let result = self.commit_metadata_transaction(
+                journal,
+                JournalMetadataPlan::Namespace(&plan),
+                &mut scratch,
+            );
+            if let Err(failure) = result {
+                if failure.poison {
+                    self.io_faulted.store(true, Ordering::Release);
+                }
+                if !failure.committed {
+                    return Err(failure.error);
+                }
+            }
+            *parent_raw = next_parent;
+            drop(src_raw);
+            return match result {
+                Ok(()) => Ok(()),
+                Err(failure) => Err(failure.error),
+            };
+        }
+
+        // Cross-directory directory move: acquire all three distinct inode locks
+        // in strictly ascending inode-number order to prevent AB-BA deadlocks.
+        let mut order: [(&Ext2Inode, u8); 3] = [(old_parent, 0), (new_parent, 1), (&src_inode, 2)];
+        if order[0].0.ino > order[1].0.ino {
+            order.swap(0, 1);
+        }
+        if order[1].0.ino > order[2].0.ino {
+            order.swap(1, 2);
+        }
+        if order[0].0.ino > order[1].0.ino {
+            order.swap(0, 1);
+        }
+        let _w0 = order[0].0.write_lock.lock();
+        let _w1 = order[1].0.write_lock.lock();
+        let _w2 = order[2].0.write_lock.lock();
+        let (mut old_parent_raw, mut new_parent_raw, src_raw) =
+            match (order[0].1, order[1].1, order[2].1) {
+                (0, 1, 2) => {
+                    let a = old_parent.raw.write();
+                    let b = new_parent.raw.write();
+                    let c = src_inode.raw.read();
+                    (a, b, c)
+                }
+                (0, 2, 1) => {
+                    let a = old_parent.raw.write();
+                    let c = src_inode.raw.read();
+                    let b = new_parent.raw.write();
+                    (a, b, c)
+                }
+                (1, 0, 2) => {
+                    let b = new_parent.raw.write();
+                    let a = old_parent.raw.write();
+                    let c = src_inode.raw.read();
+                    (a, b, c)
+                }
+                (1, 2, 0) => {
+                    let b = new_parent.raw.write();
+                    let c = src_inode.raw.read();
+                    let a = old_parent.raw.write();
+                    (a, b, c)
+                }
+                (2, 0, 1) => {
+                    let c = src_inode.raw.read();
+                    let a = old_parent.raw.write();
+                    let b = new_parent.raw.write();
+                    (a, b, c)
+                }
+                _ => {
+                    let c = src_inode.raw.read();
+                    let b = new_parent.raw.write();
+                    let a = old_parent.raw.write();
+                    (a, b, c)
+                }
+            };
+        let _meta = self.meta_lock.lock();
+        self.ensure_io_healthy()?;
+        if old_parent_raw.links_count == 0
+            || new_parent_raw.links_count == 0
+            || src_raw.links_count < 2
+            || src_raw.dtime != 0
+        {
+            return Err(FsError::NotFound);
+        }
+        if src_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
+            return Err(FsError::NotDir);
+        }
+        if old_parent_raw.links_count < 3 {
+            return Err(FsError::Invalid);
+        }
+        if new_parent_raw.links_count < 2 {
+            return Err(FsError::Invalid);
+        }
+        if new_parent_raw.links_count >= 32000 {
+            return Err(FsError::NoSpace);
+        }
+        self.check_directory_shape(&old_parent_raw)?;
+        self.check_directory_shape(&new_parent_raw)?;
+        self.check_directory_shape(&src_raw)?;
+        if (old_parent_raw.flags | src_raw.flags) & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0
+            || new_parent_raw.flags & EXT2_IMMUTABLE_FL != 0
+        {
+            return Err(FsError::PermDenied);
+        }
+        if (old_parent_raw.flags | new_parent_raw.flags | src_raw.flags)
+            & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL)
+            != 0
+        {
+            return Err(FsError::NotSupported);
+        }
+        self.namespace_tail_len()?;
+
+        let old_slot = self.find_namespace_entry(&old_parent_raw, old_name, &mut scratch)?;
+        if old_slot.inode != source_ino {
+            return Err(FsError::Again);
+        }
+        let dotdot_slot = self.find_namespace_entry(&src_raw, "..", &mut scratch)?;
+        if dotdot_slot.inode != old_parent.ino {
+            return Err(FsError::Invalid);
+        }
+
+        let mut journal = self.journal.lock();
+        let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
+        let dest_slot = match self.insertion_slot(&new_parent_raw, new_name, &mut scratch) {
+            Ok(slot) => slot,
+            Err(FsError::NoSpace) => {
+                self.grow_directory(new_parent, &mut new_parent_raw, journal, &mut scratch)?;
+                self.insertion_slot(&new_parent_raw, new_name, &mut scratch)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let old_head = self.superblock.read().last_orphan;
+        let now = TimeSpec::now().sec as u32;
+        let mut next_old_parent = *old_parent_raw;
+        next_old_parent.links_count = next_old_parent
+            .links_count
+            .checked_sub(1)
+            .ok_or(FsError::Invalid)?;
+        next_old_parent.mtime = now;
+        next_old_parent.ctime = now;
+
+        let mut next_new_parent = *new_parent_raw;
+        next_new_parent.links_count = next_new_parent
+            .links_count
+            .checked_add(1)
+            .ok_or(FsError::NoSpace)?;
+        next_new_parent.mtime = now;
+        next_new_parent.ctime = now;
+
+        let mut old_name_buf = [0u8; 255];
+        old_name_buf[..old_name.len()].copy_from_slice(old_name.as_bytes());
+        let rd = RenameDirExtra {
+            new_parent_ino: new_parent.ino,
+            dest_dir_block: dest_slot.home,
+            dest_dir_off: dest_slot.offset,
+            dest_rec_len: dest_slot.length,
+            dest_prev_off: dest_slot.previous,
+            dest_prev_len: dest_slot.previous_length,
+            dest_file_type: self.disk_dirent_type(EXT2_FT_DIR),
+            dotdot_block: dotdot_slot.home,
+            dotdot_off: dotdot_slot.offset,
+        };
+        let intent = JournalCommitIntent {
+            kind: RENAME_DIR,
+            metadata_count: 0,
+            inode_number: old_parent.ino,
+            file_block: u32::MAX,
+            physical: old_slot.home,
+            preimage_hashes: [[0; 32]; JOURNAL_MAX_METADATA_BLOCKS],
+            old_inode: *old_parent_raw,
+            new_ino: source_ino,
+            parent_ino: old_parent.ino,
+            rename_dir_off: old_slot.offset,
+            rename_rec_len: old_slot.length,
+            rename_old_name_len: old_name.len() as u8,
+            rename_old_name: old_name_buf,
+            tree_level: 0,
+            batch_first_logical: 0,
+            namespace: NamespaceExtra {
+                old_child: *new_parent_raw,
+                old_head,
+                predecessor: 0,
+                previous_offset: old_slot.previous,
+                previous_length: old_slot.previous_length,
+                file_type: old_slot.file_type,
+                old_tail: encode_rename_dir_tail(rd),
+            },
+        };
+        let mut plan =
+            NamespacePlan::new_rename_dir(intent, next_new_parent, next_old_parent, new_name);
+        plan.prepare(self, journal, &mut scratch)?;
+        let result = self.commit_metadata_transaction(
+            journal,
+            JournalMetadataPlan::Namespace(&plan),
+            &mut scratch,
+        );
+        if let Err(failure) = result {
+            if failure.poison {
+                self.io_faulted.store(true, Ordering::Release);
+            }
+            if !failure.committed {
+                return Err(failure.error);
+            }
+        }
+        *old_parent_raw = next_old_parent;
+        *new_parent_raw = next_new_parent;
+        drop(src_raw);
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) => Err(failure.error),
+        }
+    }
+
+    /// Cross-directory POSIX directory overwrite of an existing empty directory:
+    /// pre-validates ancestry, emptiness, permissions, and invariants upfront so
+    /// a rejected rename never unlinks `dest`, then removes empty `dest` via
+    /// journaled `unlink_namespace` and moves `src` via `rename_dir_namespace`.
+    pub(super) fn rename_dir_overwrite_cross_namespace(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        source_ino: u32,
+        dest_ino: u32,
+    ) -> Result<(), FsError> {
+        valid_name(old_name)?;
+        valid_name(new_name)?;
+        self.ensure_io_healthy()?;
+        if self.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let old_p = old_parent
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .ok_or(FsError::Invalid)?;
+        let new_p = new_parent
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .ok_or(FsError::Invalid)?;
+        if old_p.fs_id != self.fs_id || new_p.fs_id != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        if old_p.ino == new_p.ino || source_ino == dest_ino {
+            return Err(FsError::Invalid);
+        }
+        let sb_snap = *self.superblock.read();
+        let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+        if source_ino < sb_snap.first_ino
+            || dest_ino < sb_snap.first_ino
+            || source_ino == old_p.ino
+            || source_ino == new_p.ino
+            || dest_ino == old_p.ino
+            || dest_ino == new_p.ino
+            || source_ino == sb_snap.journal_inum
+            || dest_ino == sb_snap.journal_inum
+            || old_p.ino == sb_snap.journal_inum
+            || new_p.ino == sb_snap.journal_inum
+            || (has_resize
+                && (source_ino == 7 || dest_ino == 7 || old_p.ino == 7 || new_p.ino == 7))
+        {
+            return Err(FsError::PermDenied);
+        }
+        let fs = old_p.fs.upgrade().ok_or(FsError::Invalid)?;
+        let src_inode = fs.load_inode(source_ino)?;
+        let dest_inode = fs.load_inode(dest_ino)?;
+
+        {
+            let _orphan = fs.orphan_lock.lock();
+            let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+            self.check_not_descendant(&fs, new_p.ino, source_ino, &mut scratch)?;
+            let old_p_raw = *old_p.raw.read();
+            let new_p_raw = *new_p.raw.read();
+            let src_raw = *src_inode.raw.read();
+            let dest_raw = *dest_inode.raw.read();
+            if old_p_raw.links_count == 0
+                || new_p_raw.links_count == 0
+                || src_raw.links_count < 2
+                || src_raw.dtime != 0
+                || dest_raw.links_count == 0
+                || dest_raw.dtime != 0
+            {
+                return Err(FsError::NotFound);
+            }
+            if src_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
+                return Err(FsError::NotDir);
+            }
+            if dest_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
+                return Err(FsError::NotDir);
+            }
+            if old_p_raw.links_count < 3 || new_p_raw.links_count < 3 || dest_raw.links_count != 2 {
+                return Err(FsError::Invalid);
+            }
+            if (old_p_raw.flags | new_p_raw.flags | src_raw.flags | dest_raw.flags)
+                & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
+                != 0
+            {
+                return Err(FsError::PermDenied);
+            }
+            if (old_p_raw.flags | new_p_raw.flags | src_raw.flags)
+                & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL)
+                != 0
+            {
+                return Err(FsError::NotSupported);
+            }
+            self.check_directory_shape(&old_p_raw)?;
+            self.check_directory_shape(&new_p_raw)?;
+            self.check_directory_shape(&src_raw)?;
+            self.check_reclaim_layout(&dest_raw)?;
+            self.namespace_tail_len()?;
+            self.require_empty_directory(dest_ino, new_p.ino, &dest_raw, &mut scratch)?;
+            let old_slot = self.find_namespace_entry(&old_p_raw, old_name, &mut scratch)?;
+            if old_slot.inode != source_ino {
+                return Err(FsError::Again);
+            }
+            let dest_slot = self.find_namespace_entry(&new_p_raw, new_name, &mut scratch)?;
+            if dest_slot.inode != dest_ino {
+                return Err(FsError::Again);
+            }
+            let dotdot = self.find_namespace_entry(&src_raw, "..", &mut scratch)?;
+            if dotdot.inode != old_p.ino {
+                return Err(FsError::Invalid);
+            }
+        }
+
+        self.unlink_namespace(new_parent, new_name, dest_ino as u64, Some(true))?;
+        self.rename_dir_namespace(old_parent, old_name, new_parent, new_name, source_ino)
     }
 
     /// Single-transaction journaled hard-link creation (`link(2)` / `linkat(2)`):
@@ -2301,6 +3383,16 @@ impl Ext2Fs {
         name: &str,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<DirectorySlot, FsError> {
+        self.insertion_slot_excluding(parent, name, None, scratch)
+    }
+
+    fn insertion_slot_excluding(
+        &self,
+        parent: &Ext2InodeRaw,
+        name: &str,
+        exclude: Option<(u32, u32, u32)>,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<DirectorySlot, FsError> {
         let needed = (8 + name.len() + 3) & !3;
         let mut selected = None;
         self.walk_namespace_directory(parent, scratch, |slot, bytes, block| {
@@ -2309,6 +3401,13 @@ impl Ext2Fs {
             }
             if selected.is_some() {
                 return Ok(());
+            }
+            if let Some((ex_home, ex_off, ex_prev)) = exclude {
+                if slot.home == ex_home
+                    && (slot.offset == ex_off || (ex_prev != NO_PREVIOUS && slot.offset == ex_prev))
+                {
+                    return Ok(());
+                }
             }
             let minimum = (8 + bytes.len() + 3) & !3;
             let candidate =
@@ -2691,6 +3790,262 @@ impl Ext2Fs {
         intent: &JournalCommitIntent,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
+        if intent.kind == RENAME_DIR {
+            let rd = decode_rename_dir(&intent.namespace)?;
+            let same_dir = rd.new_parent_ino == intent.parent_ino;
+            let src_target = self.inode_write_target(intent.new_ino)?;
+            self.read_virtual_block(journal, overlay, pre, src_target.block, scratch)?;
+            let src_raw = inode_from(scratch.block(), src_target.start)?;
+            if (src_raw.mode & EXT2_S_IFMT) != EXT2_S_IFDIR
+                || src_raw.links_count < 2
+                || src_raw.dtime != 0
+                || src_raw.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0
+            {
+                return Err(FsError::Invalid);
+            }
+            self.check_directory_shape(&src_raw)?;
+
+            // Read `new_name` from the post-image of `dest_dir_block`.
+            self.read_virtual_block(journal, overlay, post, rd.dest_dir_block, scratch)?;
+            let d_off = rd.dest_dir_off as usize;
+            let d_bytes = scratch.block();
+            let d_head = d_bytes.get(d_off..d_off + 8).ok_or(FsError::Invalid)?;
+            let d_ino = u32::from_le_bytes(d_head[..4].try_into().map_err(|_| FsError::Invalid)?);
+            let d_name_len = usize::from(d_head[6]);
+            if d_ino != intent.new_ino
+                || d_name_len == 0
+                || 8 + d_name_len > usize::from(rd.dest_rec_len)
+            {
+                return Err(FsError::Invalid);
+            }
+            let mut new_name_buf = [0u8; 255];
+            new_name_buf[..d_name_len].copy_from_slice(
+                d_bytes
+                    .get(d_off + 8..d_off + 8 + d_name_len)
+                    .ok_or(FsError::Invalid)?,
+            );
+            let new_name = &new_name_buf[..d_name_len];
+            let old_name = &intent.rename_old_name[..usize::from(intent.rename_old_name_len)];
+            if new_name == b"."
+                || new_name == b".."
+                || new_name.iter().any(|b| *b == 0 || *b == b'/')
+                || (same_dir && new_name == old_name)
+            {
+                return Err(FsError::Invalid);
+            }
+
+            // Verify `old_name` disappears from `old_parent`.
+            let old_parent = &intent.old_inode;
+            let old_count = old_parent.size_lo / self.block_size;
+            if old_parent.size_lo == 0
+                || old_parent.size_lo % self.block_size != 0
+                || old_count as usize > MAX_OWNERSHIP_REFERENCES
+                || old_parent.flags & EXT2_INDEX_FL != 0
+            {
+                return Err(FsError::Invalid);
+            }
+            for (images, expected) in [(pre, 1usize), (post, 0usize)] {
+                let mut found = 0usize;
+                for logical in 0..old_count {
+                    let physical = self
+                        .map_tree_block(old_parent, logical, overlay, images, scratch)?
+                        .ok_or(FsError::Invalid)?;
+                    self.read_virtual_block(journal, overlay, images, physical, scratch)?;
+                    let bytes = scratch.block();
+                    let mut off = 0usize;
+                    while off < bytes.len() {
+                        let head = bytes.get(off..off + 8).ok_or(FsError::Invalid)?;
+                        let ino =
+                            u32::from_le_bytes(head[..4].try_into().map_err(|_| FsError::Invalid)?);
+                        let len = usize::from(u16::from_le_bytes(
+                            head[4..6].try_into().map_err(|_| FsError::Invalid)?,
+                        ));
+                        let end = off.checked_add(len).ok_or(FsError::Invalid)?;
+                        let name_end = off
+                            .checked_add(8 + usize::from(head[6]))
+                            .ok_or(FsError::Invalid)?;
+                        if len < 8 || len % 4 != 0 || end > bytes.len() || name_end > end {
+                            return Err(FsError::Invalid);
+                        }
+                        if ino != 0 && &bytes[off + 8..name_end] == old_name {
+                            if ino != intent.new_ino
+                                || physical != intent.physical
+                                || off != intent.rename_dir_off as usize
+                            {
+                                return Err(FsError::Invalid);
+                            }
+                            found += 1;
+                        }
+                        off = end;
+                    }
+                }
+                if found != expected {
+                    return Err(FsError::Invalid);
+                }
+            }
+
+            // Verify `new_name` was absent in `new_parent` on `pre` and appears once on `post`.
+            let new_parent = if same_dir {
+                &intent.old_inode
+            } else {
+                &intent.namespace.old_child
+            };
+            let new_count = new_parent.size_lo / self.block_size;
+            if new_parent.size_lo == 0
+                || new_parent.size_lo % self.block_size != 0
+                || new_count as usize > MAX_OWNERSHIP_REFERENCES
+                || new_parent.flags & EXT2_INDEX_FL != 0
+            {
+                return Err(FsError::Invalid);
+            }
+            for (images, expected) in [(pre, 0usize), (post, 1usize)] {
+                let mut found = 0usize;
+                for logical in 0..new_count {
+                    let physical = self
+                        .map_tree_block(new_parent, logical, overlay, images, scratch)?
+                        .ok_or(FsError::Invalid)?;
+                    self.read_virtual_block(journal, overlay, images, physical, scratch)?;
+                    let bytes = scratch.block();
+                    let mut off = 0usize;
+                    while off < bytes.len() {
+                        let head = bytes.get(off..off + 8).ok_or(FsError::Invalid)?;
+                        let ino =
+                            u32::from_le_bytes(head[..4].try_into().map_err(|_| FsError::Invalid)?);
+                        let len = usize::from(u16::from_le_bytes(
+                            head[4..6].try_into().map_err(|_| FsError::Invalid)?,
+                        ));
+                        let end = off.checked_add(len).ok_or(FsError::Invalid)?;
+                        let name_end = off
+                            .checked_add(8 + usize::from(head[6]))
+                            .ok_or(FsError::Invalid)?;
+                        if len < 8 || len % 4 != 0 || end > bytes.len() || name_end > end {
+                            return Err(FsError::Invalid);
+                        }
+                        if ino != 0 && &bytes[off + 8..name_end] == new_name {
+                            if ino != intent.new_ino
+                                || physical != rd.dest_dir_block
+                                || off != rd.dest_dir_off as usize
+                            {
+                                return Err(FsError::Invalid);
+                            }
+                            found += 1;
+                        }
+                        off = end;
+                    }
+                }
+                if found != expected {
+                    return Err(FsError::Invalid);
+                }
+            }
+
+            // For cross-directory moves, verify `dotdot_block` is mapped by `src_raw`,
+            // `..` flips from `old_parent` to `new_parent`, and no cycle is created.
+            if !same_dir {
+                let src_blocks = src_raw.size_lo / self.block_size;
+                if src_raw.size_lo == 0
+                    || src_raw.size_lo % self.block_size != 0
+                    || src_blocks as usize > MAX_OWNERSHIP_REFERENCES
+                {
+                    return Err(FsError::Invalid);
+                }
+                let mut owns_dotdot = false;
+                for logical in 0..src_blocks {
+                    if self.map_tree_block(&src_raw, logical, overlay, pre, scratch)?
+                        == Some(rd.dotdot_block)
+                    {
+                        owns_dotdot = true;
+                        break;
+                    }
+                }
+                if !owns_dotdot {
+                    return Err(FsError::Invalid);
+                }
+                for (images, expected_parent) in
+                    [(pre, intent.parent_ino), (post, rd.new_parent_ino)]
+                {
+                    self.read_virtual_block(journal, overlay, images, rd.dotdot_block, scratch)?;
+                    let bytes = scratch.block();
+                    let off = rd.dotdot_off as usize;
+                    let head = bytes.get(off..off + 8).ok_or(FsError::Invalid)?;
+                    let ino =
+                        u32::from_le_bytes(head[..4].try_into().map_err(|_| FsError::Invalid)?);
+                    if head[6] != 2
+                        || bytes.get(off + 8..off + 10) != Some(b"..".as_slice())
+                        || ino != expected_parent
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                }
+                // Walk `..` from `new_parent` on `pre` to prove `new_parent` is not
+                // a descendant of `src_ino`.
+                let max_steps = self.superblock.read().inodes_count.min(4096) as usize;
+                let mut cur_ino = rd.new_parent_ino;
+                let mut reached_root = false;
+                for _ in 0..=max_steps {
+                    if cur_ino == intent.new_ino {
+                        return Err(FsError::Invalid);
+                    }
+                    if cur_ino == EXT2_ROOT_INO {
+                        reached_root = true;
+                        break;
+                    }
+                    let cur_target = self.inode_write_target(cur_ino)?;
+                    self.read_virtual_block(journal, overlay, pre, cur_target.block, scratch)?;
+                    let cur_raw = inode_from(scratch.block(), cur_target.start)?;
+                    if (cur_raw.mode & EXT2_S_IFMT) != EXT2_S_IFDIR || cur_raw.links_count == 0 {
+                        return Err(FsError::Invalid);
+                    }
+                    let cur_blocks = cur_raw.size_lo / self.block_size;
+                    if cur_raw.size_lo == 0
+                        || cur_raw.size_lo % self.block_size != 0
+                        || cur_blocks as usize > MAX_OWNERSHIP_REFERENCES
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                    let mut next_parent = 0u32;
+                    for logical in 0..cur_blocks {
+                        let physical = self
+                            .map_tree_block(&cur_raw, logical, overlay, pre, scratch)?
+                            .ok_or(FsError::Invalid)?;
+                        self.read_virtual_block(journal, overlay, pre, physical, scratch)?;
+                        let bytes = scratch.block();
+                        let mut off = 0usize;
+                        while off < bytes.len() {
+                            let head = bytes.get(off..off + 8).ok_or(FsError::Invalid)?;
+                            let ino = u32::from_le_bytes(
+                                head[..4].try_into().map_err(|_| FsError::Invalid)?,
+                            );
+                            let len = usize::from(u16::from_le_bytes(
+                                head[4..6].try_into().map_err(|_| FsError::Invalid)?,
+                            ));
+                            let end = off.checked_add(len).ok_or(FsError::Invalid)?;
+                            let name_end = off
+                                .checked_add(8 + usize::from(head[6]))
+                                .ok_or(FsError::Invalid)?;
+                            if len < 8 || len % 4 != 0 || end > bytes.len() || name_end > end {
+                                return Err(FsError::Invalid);
+                            }
+                            if ino != 0 && &bytes[off + 8..name_end] == b".." {
+                                next_parent = ino;
+                                break;
+                            }
+                            off = end;
+                        }
+                        if next_parent != 0 {
+                            break;
+                        }
+                    }
+                    if next_parent == 0 || next_parent == cur_ino {
+                        return Err(FsError::Invalid);
+                    }
+                    cur_ino = next_parent;
+                }
+                if !reached_root {
+                    return Err(FsError::Invalid);
+                }
+            }
+            return Ok(());
+        }
         let removing = matches!(intent.kind, UNLINK | UNLINK_FREE | RENAME_OVERWRITE);
         let inserting = matches!(intent.kind, PUBLISH | HARD_LINK);
         if !removing && !inserting {
@@ -2701,13 +4056,19 @@ impl Ext2Fs {
             let src_target = self.inode_write_target(ro.src_ino)?;
             self.read_virtual_block(journal, overlay, pre, src_target.block, scratch)?;
             let src_raw = inode_from(scratch.block(), src_target.start)?;
+            let dest_is_dir = (intent.namespace.old_child.mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+            let src_is_dir = (src_raw.mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+            if src_is_dir != dest_is_dir {
+                return Err(FsError::Invalid);
+            }
             let expected_src_ft = self.disk_dirent_type(match src_raw.mode & EXT2_S_IFMT {
                 EXT2_S_IFREG => EXT2_FT_REG_FILE,
                 EXT2_S_IFLNK => EXT2_FT_SYMLINK,
                 EXT2_S_IFSOCK => EXT2_FT_SOCK,
+                EXT2_S_IFDIR => EXT2_FT_DIR,
                 _ => return Err(FsError::Invalid),
             });
-            if src_raw.links_count == 0
+            if src_raw.links_count < if src_is_dir { 2 } else { 1 }
                 || src_raw.dtime != 0
                 || src_raw.flags & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL) != 0
                 || ro.new_dest_ft != expected_src_ft
