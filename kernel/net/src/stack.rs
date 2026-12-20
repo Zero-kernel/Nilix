@@ -5589,19 +5589,20 @@ mod tx_auth {
             ) {
                 return Err((TxError::FirewallDenied, buf));
             }
+            if !super::flush_rx_boundary_under_device_lock(
+                &mut **device,
+                self.device_index as usize,
+                self.owner_ns_id,
+                self.ownership_gen,
+                super::rx_ingress_pool_if_ready(),
+            ) {
+                return Err((TxError::LinkDown, buf));
+            }
             device.transmit(buf)
         }
 
         pub(super) fn transmit(self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
-            let mut device = self.dev.lock();
-            if !crate::socket::netns_device_ownership_matches(
-                self.device_index,
-                self.owner_ns_id,
-                self.ownership_gen,
-            ) {
-                return Err((TxError::FirewallDenied, buf));
-            }
-            device.transmit(buf)
+            self.transmit_ref(buf)
         }
     }
 

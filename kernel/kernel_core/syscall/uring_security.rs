@@ -16057,6 +16057,19 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     })?;
                     drop(displaced);
                 }
+                BpfAttachTarget::Xdp { net_ns_id, ifindex }
+                    if net::vlan::is_vlan_ifindex(ifindex) =>
+                {
+                    let net_ns = crate::net_namespace::lookup_net_ns(net_ns_id)
+                        .ok_or(SyscallError::ENODEV)?;
+                    let displaced = net_ns.with_eth0_config_lock(|| {
+                        if net::vlan::lookup_vlan_by_index(net_ns_id, ifindex).is_err() {
+                            return Err(SyscallError::ENODEV);
+                        }
+                        attach_bpf_entry_returning_displaced(target, prog, None, attach_flags)
+                    })?;
+                    drop(displaced);
+                }
                 _ => attach_bpf_entry(target, prog, None, attach_flags)?,
             }
             Ok(0)
@@ -16186,6 +16199,24 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         .ok_or(SyscallError::ENODEV)?;
                     let displaced = net_ns.with_eth0_config_lock(|| {
                         if !net_ns.has_physical_eth0() {
+                            return Err(SyscallError::ENODEV);
+                        }
+                        attach_bpf_entry_returning_displaced(
+                            target,
+                            Arc::clone(&prog),
+                            Some(link_id),
+                            link_flags,
+                        )
+                    })?;
+                    drop(displaced);
+                }
+                BpfAttachTarget::Xdp { net_ns_id, ifindex }
+                    if net::vlan::is_vlan_ifindex(ifindex) =>
+                {
+                    let net_ns = crate::net_namespace::lookup_net_ns(net_ns_id)
+                        .ok_or(SyscallError::ENODEV)?;
+                    let displaced = net_ns.with_eth0_config_lock(|| {
+                        if net::vlan::lookup_vlan_by_index(net_ns_id, ifindex).is_err() {
                             return Err(SyscallError::ENODEV);
                         }
                         attach_bpf_entry_returning_displaced(
