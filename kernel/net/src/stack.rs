@@ -5300,6 +5300,9 @@ fn resolve_dst_mac_inner(
     match crate::socket::netns_arp_cache(net_ns_id) {
         Some(cache) => {
             let mut cache = cache.lock();
+            if !cache.allows_identity(cfg.our_ip, cfg.our_mac) {
+                return Err(TxError::FirewallDenied);
+            }
 
             // Seed the static gateway mapping ONLY when a concrete gateway IP
             // and MAC pair were explicitly configured for this link. Address-only
@@ -5332,6 +5335,9 @@ fn resolve_dst_mac_inner(
             // cache-free arm below.
             let state = net_state();
             let mut cache = state.arp.lock();
+            if !cache.allows_identity(cfg.our_ip, cfg.our_mac) {
+                return Err(TxError::FirewallDenied);
+            }
 
             if has_static_gateway {
                 let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
@@ -15160,6 +15166,23 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         break;
                     }
                 };
+                // If a concurrent `move_device` promoted a different physical
+                // NIC to primary in this child namespace between `is_secondary_child_nic`
+                // and `tx_net_config`, recycle this frame rather than answering
+                // with another NIC's MAC on the wrong LAN.
+                let dev_hw_mac = dev.mac_address();
+                if owner_ns_id != 0 && dev_hw_mac != [0u8; 6] && dev_hw_mac != frame_cfg.our_mac.0 {
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    dev_done += 1;
+                    continue;
+                }
                 dev_done += 1;
                 // Re-check XDP, capture sockets, netfilter, BPF, and NAT state on
                 // every frame so a mid-poll attach/enable immediately flushes any
