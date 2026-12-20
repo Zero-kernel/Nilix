@@ -2839,14 +2839,25 @@ impl Ext2Fs {
                 match self.insertion_slot_excluding(&parent_raw, new_name, exclude, &mut scratch) {
                     Ok(slot) => slot,
                     Err(FsError::NoSpace) => {
-                        // Preflight journal capacity for the post-growth same-dir
-                        // `RENAME_DIR` transaction (superblock + parent inode +
-                        // old_dir_block + newly allocated dest_dir_block = 4
-                        // metadata blocks, plus descriptor and commit) so we never
-                        // grow the directory if the subsequent move cannot fit.
+                        // Preflight journal capacity for both `grow_directory`
+                        // (5 metadata blocks when growing a non-extent directory
+                        // into an indirect block, 4 for direct growth) and the
+                        // post-growth same-dir `RENAME_DIR` transaction
+                        // (superblock + parent inode + old_dir_block + newly
+                        // allocated dest_dir_block = 4 metadata blocks), plus
+                        // descriptor and commit, so we never allocate an indirect
+                        // block or grow the parent if the move cannot fit.
+                        let next_logical = parent_raw.size_lo / self.block_size;
+                        let needed_meta: u32 = if (parent_raw.flags & EXT4_EXTENTS_FL) == 0
+                            && next_logical >= EXT2_NDIR_BLOCKS as u32
+                        {
+                            5
+                        } else {
+                            4
+                        };
                         if journal
                             .first
-                            .checked_add(4 + 2)
+                            .checked_add(needed_meta + 2)
                             .is_none_or(|end| end > journal.max_len)
                         {
                             return Err(FsError::NotSupported);
