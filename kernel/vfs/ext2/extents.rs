@@ -1238,12 +1238,15 @@ impl ExtentTxBuilder {
         // Preflight the staged metadata block count (+ descriptor + commit) against
         // journal capacity before invoking the transactional writer so a too-small
         // journal fails cleanly with `NotSupported` without poisoning `io_faulted`.
-        let needed = u32::try_from(self.count)
-            .ok()
-            .and_then(|count| count.checked_add(2))
-            .and_then(|blocks| journal.first.checked_add(blocks));
-        if needed.is_none_or(|end| end > journal.max_len) {
-            return Err(FsError::NotSupported);
+        // Skip under `-o nojournal`, which bypasses the redo ring entirely.
+        if !fs.nojournal {
+            let needed = u32::try_from(self.count)
+                .ok()
+                .and_then(|count| count.checked_add(2))
+                .and_then(|blocks| journal.first.checked_add(blocks));
+            if needed.is_none_or(|end| end > journal.max_len) {
+                return Err(FsError::NotSupported);
+            }
         }
 
         let used_bytes = self.count * self.block_size;
