@@ -8281,17 +8281,23 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if !entry.is_prot_none() && entry.is_shared() && entry.is_file() {
                     if let Some(fr) = mm.file_regions.get(&base) {
                         if let Some(ref sp) = fr.shared_pages {
-                            match sp.try_mark_writable() {
-                                Ok(true) => {
-                                    if writable_upgrade_guard.upgraded.try_reserve(1).is_err() {
-                                        sp.rollback_writable();
-                                        return Err(SyscallError::ENOMEM);
+                            if !writable_upgrade_guard
+                                .upgraded
+                                .last()
+                                .is_some_and(|u| Arc::ptr_eq(u, sp))
+                            {
+                                match sp.try_mark_writable() {
+                                    Ok(true) => {
+                                        if writable_upgrade_guard.upgraded.try_reserve(1).is_err() {
+                                            sp.rollback_writable();
+                                            return Err(SyscallError::ENOMEM);
+                                        }
+                                        writable_upgrade_guard.upgraded.push(Arc::clone(sp));
                                     }
-                                    writable_upgrade_guard.upgraded.push(Arc::clone(sp));
-                                }
-                                Ok(false) => {}
-                                Err(err) => {
-                                    return Err(err);
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        return Err(err);
+                                    }
                                 }
                             }
                         }
@@ -9930,22 +9936,51 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 }
                 if entry.is_shared() && entry.is_file() {
                     if (prot & PROT_WRITE) != 0 {
-                        if let Some(fr) = mm.file_regions.get(&region_base) {
-                            if !fr.has_writable_peer_lease() {
-                                if let (Some(ref sp), Some(ref peer)) =
-                                    (fr.shared_pages.as_ref(), fr.peer_state.as_ref())
-                                {
-                                    if sp.is_writable() {
-                                        path_c_leases
-                                            .try_reserve(1)
-                                            .map_err(|_| SyscallError::ENOMEM)?;
-                                        let (fp_start, fp_end) = fr.file_page_range();
-                                        let lease = peer
-                                            .register_writable(mm_peer_id, sp, fp_start, fp_end)?;
-                                        path_c_leases.push((region_base, lease));
+                        let Some(fr) = mm.file_regions.get(&region_base) else {
+                            return Err(SyscallError::EACCES);
+                        };
+                        if !fr.backing.is_writable() {
+                            return Err(SyscallError::EACCES);
+                        }
+                        if let Some(ref sp) = fr.shared_pages {
+                            // Re-acquire a guarded provisional writable claim for any
+                            // live `SharedFilePages` that a `CLONE_VM` sibling promoted
+                            // to `PROT_READ` after Phase 0 (or whose claim is still
+                            // provisional), enforcing `F_SEAL_WRITE` and ensuring
+                            // `writable_upgrade_guard` rolls it back on any error.
+                            if !writable_upgrade_guard
+                                .upgraded
+                                .last()
+                                .is_some_and(|u| Arc::ptr_eq(u, sp))
+                            {
+                                match sp.try_mark_writable() {
+                                    Ok(true) => {
+                                        if writable_upgrade_guard.upgraded.try_reserve(1).is_err() {
+                                            sp.rollback_writable();
+                                            return Err(SyscallError::ENOMEM);
+                                        }
+                                        writable_upgrade_guard.upgraded.push(Arc::clone(sp));
                                     }
+                                    Ok(false) => {}
+                                    Err(err) => return Err(err),
                                 }
                             }
+                            if !fr.has_writable_peer_lease() {
+                                if let Some(ref peer) = fr.peer_state {
+                                    path_c_leases
+                                        .try_reserve(1)
+                                        .map_err(|_| SyscallError::ENOMEM)?;
+                                    let (fp_start, fp_end) = fr.file_page_range();
+                                    let lease =
+                                        peer.register_writable(mm_peer_id, sp, fp_start, fp_end)?;
+                                    path_c_leases.push((region_base, lease));
+                                }
+                            }
+                        } else if fr.backing.mmio_phys_range().is_none() {
+                            // Fail closed if a concurrent sibling materialized a
+                            // demand-paged RO shared file without pinned `SharedFilePages`
+                            // so Path C never installs WRITABLE PTEs on untracked pages.
+                            return Err(SyscallError::EBUSY);
                         }
                     } else if let Some(fr) = mm.file_regions.get(&region_base) {
                         if fr.has_writable_peer_lease() {
