@@ -1086,6 +1086,10 @@ fn futex_callback(
             compare,
         } => {
             validate_futex_uaddr(uaddr2)?;
+            if !uaddr2_private {
+                fault_in_user_page(UserAddr::new(uaddr2), false)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
             let (space2, key_addr2) =
                 resolve_futex_key(&mm_arc, &private_space, uaddr2, uaddr2_private)?;
             futex_requeue_with_keys(
@@ -1106,6 +1110,10 @@ fn futex_callback(
             op,
         } => {
             validate_futex_uaddr(uaddr2)?;
+            if !private {
+                fault_in_user_page(UserAddr::new(uaddr2), false)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             futex_wake_op_with_keys(
                 (space.id(), key_addr),
@@ -1137,6 +1145,10 @@ fn futex_callback(
             uaddr2,
         } => {
             validate_futex_uaddr(uaddr2)?;
+            if !private {
+                fault_in_user_page(UserAddr::new(uaddr2), false)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             match pi_caller.as_ref() {
                 Some(caller) => futex_wait_requeue_pi_with_keys(
@@ -1152,6 +1164,10 @@ fn futex_callback(
             expected,
         } => {
             validate_futex_uaddr(uaddr2)?;
+            if !private {
+                fault_in_user_page(UserAddr::new(uaddr2), false)
+                    .map_err(|()| SyscallError::EFAULT)?;
+            }
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             match pi_caller.as_ref() {
                 Some(caller) => futex_cmp_requeue_pi_with_keys(
@@ -1186,8 +1202,10 @@ fn futex_callback(
             for (idx, &(entry_uaddr, expected, entry_private)) in slice.iter().enumerate() {
                 if idx > 0 || entry_uaddr != uaddr {
                     validate_futex_uaddr(entry_uaddr)?;
-                    fault_in_user_page(UserAddr::new(entry_uaddr), false)
-                        .map_err(|()| SyscallError::EFAULT)?;
+                    if !entry_private {
+                        fault_in_user_page(UserAddr::new(entry_uaddr), false)
+                            .map_err(|()| SyscallError::EFAULT)?;
+                    }
                 }
                 let (es, ek) =
                     resolve_futex_key(&mm_arc, &private_space, entry_uaddr, entry_private)?;

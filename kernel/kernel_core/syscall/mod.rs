@@ -1147,6 +1147,7 @@ fn tier1_futex_requeue_v2_fast(
     let uaddr0 = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
     let fl0 = u32::from_ne_bytes(raw[16..20].try_into().unwrap());
     let r0 = u32::from_ne_bytes(raw[20..24].try_into().unwrap());
+    let val1 = u64::from_ne_bytes(raw[24..32].try_into().unwrap());
     let uaddr1 = u64::from_ne_bytes(raw[32..40].try_into().unwrap()) as usize;
     let fl1 = u32::from_ne_bytes(raw[40..44].try_into().unwrap());
     let r1 = u32::from_ne_bytes(raw[44..48].try_into().unwrap());
@@ -1155,6 +1156,7 @@ fn tier1_futex_requeue_v2_fast(
         || fl0 != fl1
         || (fl0 != (2 | 128) && fl0 != 2)
         || val0 > u32::MAX as u64
+        || val1 > u32::MAX as u64
         || uaddr0 == 0
         || (uaddr0 & 3) != 0
         || uaddr1 == 0
@@ -1164,6 +1166,23 @@ fn tier1_futex_requeue_v2_fast(
     }
     if validate_user_ptr(uaddr1 as *const u8, core::mem::size_of::<u32>()).is_err() {
         return Some(Err(SyscallError::EFAULT));
+    }
+    // Non-private (shared) destination requires a readable user page before
+    // source comparison, matching Linux `get_futex_key`. Fall back to the
+    // slow path on fault so demand-paged mappings can be faulted in or
+    // unmapped pages report EFAULT.
+    if (fl1 & 128) == 0 {
+        let mut dest_probe = [0u8; 4];
+        if crate::usercopy::copy_from_user_safe_on_cpu(
+            cpu,
+            pid,
+            &mut dest_probe,
+            uaddr1 as *const u8,
+        )
+        .is_err()
+        {
+            return None;
+        }
     }
     let mut value_bytes = [0u8; 4];
     if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut value_bytes, uaddr0 as *const u8)

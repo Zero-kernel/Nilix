@@ -797,7 +797,7 @@ pub(super) fn sys_futex_requeue(
     let f0 = decode_futex2_flags(w0.flags)?;
     let f1 = decode_futex2_flags(w1.flags)?;
     let addr0 = validate_futex2_addr_and_val(w0.uaddr, w0.val, f0)?;
-    let addr1 = validate_futex2_addr_and_val(w1.uaddr, 0, f1)?;
+    let addr1 = validate_futex2_addr_and_val(w1.uaddr, w1.val, f1)?;
     let op = FUTEX_CMP_REQUEUE_OP | if f0.private { FUTEX_PRIVATE_FLAG_OP } else { 0 };
     sys_futex_inner(
         addr0,
