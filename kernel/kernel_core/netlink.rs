@@ -809,7 +809,7 @@ pub fn broadcast_vlan_link_event(ns_id: u64, msg_type: u16, snap: &net::vlan::Vl
 
 /// Broadcast `RTM_DELLINK` (`RTNLGRP_LINK`) and `ACTION=remove` uevents for every
 /// cascade-deleted VLAN ifindex in `drained`.
-fn broadcast_drained_vlans(ns_id: u64, drained: &net::vlan::DrainedVlans) {
+pub(crate) fn broadcast_drained_vlans(ns_id: u64, drained: &net::vlan::DrainedVlans) {
     for &vidx in drained.as_slice() {
         broadcast_rtnl_link(
             ns_id,
@@ -4139,31 +4139,6 @@ fn handle_rtm_newlink(
             check_lsm_device_move(0, ns_id, target_ns.id().0)?;
             let tns_id = target_ns.id().0;
 
-            let (parent_mac, parent_mtu) = if parent_idx == net::IFINDEX_ETH0 {
-                if !target_ns.has_physical_eth0() {
-                    return Err(SyscallError::ENODEV);
-                }
-                (
-                    net::EthAddr(target_ns.physical_eth0_mac()),
-                    target_ns.eth0_mtu(),
-                )
-            } else if net::veth::is_veth_ifindex(parent_idx) {
-                let v =
-                    net::veth::lookup_veth_by_index(tns_id, parent_idx).map_err(map_veth_err)?;
-                (v.mac, v.mtu)
-            } else if net::tuntap::is_tuntap_ifindex(parent_idx) {
-                let t = net::tuntap::lookup_tuntap_by_index(tns_id, parent_idx)
-                    .map_err(map_tuntap_err)?;
-                if t.mode != net::tuntap::TunTapMode::Tap {
-                    return Err(SyscallError::EINVAL);
-                }
-                (t.mac, t.mtu)
-            } else if net::bridge::is_bridge_ifindex(parent_idx) {
-                return Err(SyscallError::EINVAL);
-            } else {
-                return Err(SyscallError::ENODEV);
-            };
-
             let auto_vlan = if ifname.is_none() {
                 let mut s = AdmittedString::new(HeapClass::SocketPayload);
                 s.try_reserve(16).map_err(|_| SyscallError::ENOMEM)?;
@@ -4174,9 +4149,39 @@ fn handle_rtm_newlink(
             };
             let vname = ifname.unwrap_or_else(|| auto_vlan.as_ref().map_or("vlan", |s| s.as_str()));
 
-            let vlan_idx =
+            let vlan_idx = if parent_idx == net::IFINDEX_ETH0 {
+                // Serialize `eth0` presence check + VLAN creation under
+                // `eth0_config_lock` so a concurrent `move_device` moving the
+                // last NIC out cannot leave a newly created orphan VLAN behind.
+                target_ns.with_eth0_config_lock(|| {
+                    if !target_ns.has_physical_eth0() {
+                        return Err(SyscallError::ENODEV);
+                    }
+                    let parent_mac = net::EthAddr(target_ns.physical_eth0_mac());
+                    let parent_mtu = target_ns.eth0_mtu();
+                    net::vlan::create_vlan(tns_id, vname, parent_idx, vid, parent_mac, parent_mtu)
+                        .map_err(map_vlan_err)
+                })?
+            } else {
+                let (parent_mac, parent_mtu) = if net::veth::is_veth_ifindex(parent_idx) {
+                    let v = net::veth::lookup_veth_by_index(tns_id, parent_idx)
+                        .map_err(map_veth_err)?;
+                    (v.mac, v.mtu)
+                } else if net::tuntap::is_tuntap_ifindex(parent_idx) {
+                    let t = net::tuntap::lookup_tuntap_by_index(tns_id, parent_idx)
+                        .map_err(map_tuntap_err)?;
+                    if t.mode != net::tuntap::TunTapMode::Tap {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    (t.mac, t.mtu)
+                } else if net::bridge::is_bridge_ifindex(parent_idx) {
+                    return Err(SyscallError::EINVAL);
+                } else {
+                    return Err(SyscallError::ENODEV);
+                };
                 net::vlan::create_vlan(tns_id, vname, parent_idx, vid, parent_mac, parent_mtu)
-                    .map_err(map_vlan_err)?;
+                    .map_err(map_vlan_err)?
+            };
             let apply_res: Result<(), SyscallError> = (|| {
                 if let Some(m) = mtu {
                     net::vlan::set_vlan_mtu(tns_id, vlan_idx, m).map_err(map_vlan_err)?;
@@ -5122,7 +5127,13 @@ fn handle_rtm_newroute(
                 0
             },
     };
-    ns.add_v4_route(entry).map_err(map_route_err)?;
+    ns.add_v4_route(entry).map_err(|e| {
+        if oif == net::IFINDEX_ETH0 && e == net::RouteError::NotFound {
+            SyscallError::ENODEV
+        } else {
+            map_route_err(e)
+        }
+    })?;
     broadcast_rtnl_route(ns_id, RTM_NEWROUTE, &entry);
 
     if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {

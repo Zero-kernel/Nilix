@@ -390,6 +390,21 @@ impl RouteTable {
         }
     }
 
+    /// Allocation-free removal of only the auto-installed default IPv4 gateway
+    /// on `IFINDEX_ETH0` (used during MAC rebinding when a child namespace's
+    /// primary physical NIC changes without altering its subnet).
+    pub fn clear_auto_default_gateway_v4(&mut self) {
+        if let Some(prev_gw) = self.auto_default_gw_v4.take() {
+            self.v4.retain(|r| {
+                !(r.ifindex == IFINDEX_ETH0
+                    && r.prefix_len == 0
+                    && r.dst == Ipv4Addr::UNSPECIFIED
+                    && r.gateway == Some(prev_gw)
+                    && r.metric == 100)
+            });
+        }
+    }
+
     /// Return a fallible heap-accounted snapshot of all IPv4 routes.
     pub fn try_list_v4(&self) -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteError> {
         let mut out = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);

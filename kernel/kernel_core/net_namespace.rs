@@ -877,30 +877,56 @@ impl NetNamespace {
         Ok(())
     }
 
+    /// Run `f` while holding this namespace's `eth0` control-plane lock
+    /// (serializing `IFINDEX_ETH0` VLAN creation against physical NIC move-out
+    /// teardown so concurrent adds cannot leave orphaned VLANs).
+    #[inline]
+    pub fn with_eth0_config_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _cfg_guard = self.eth0_config_lock.lock();
+        f()
+    }
+
     /// Rebind this child namespace's `net_config.our_mac` to the currently owned
     /// primary physical NIC when its hardware MAC changed (e.g. a different NIC
     /// became primary after moving devices in or out), clearing any stale static
-    /// gateway and flushing the ARP cache. Caller MUST hold `self.eth0_config_lock`.
+    /// gateway and flushing the ARP cache.
+    ///
+    /// Allocation-free and infallible: leaves the unchanged subnet's routes
+    /// intact (removing only a stale auto-installed default gateway) so a full
+    /// routing table can never leave the remaining NIC stuck on an old MAC.
+    /// Caller MUST hold `self.eth0_config_lock`.
     fn rebind_primary_physical_mac_if_changed_locked(&self) {
         if self.is_root() {
             return;
         }
-        if let (Some(prev), Some(primary_idx)) =
-            (self.net_config(), self.owned_physical_device_index())
+        let Some(primary_idx) = self.owned_physical_device_index() else {
+            return;
+        };
+        let Some(hw_mac) = net::device_mac_by_index(primary_idx as usize) else {
+            return;
+        };
+        let hw_eth = net::EthAddr(hw_mac);
+        if !is_configurable_unicast_mac(hw_eth) {
+            return;
+        }
+        let mut changed = false;
         {
-            if let Some(hw_mac) = net::device_mac_by_index(primary_idx as usize) {
-                let hw_eth = net::EthAddr(hw_mac);
-                if prev.our_mac != hw_eth && is_configurable_unicast_mac(hw_eth) {
-                    let rebound = net::NetConfigSnapshot {
-                        our_ip: prev.our_ip,
-                        our_mac: hw_eth,
-                        gateway_ip: net::Ipv4Addr::UNSPECIFIED,
-                        gateway_mac: net::EthAddr::ZERO,
-                        subnet_prefix_len: prev.subnet_prefix_len,
-                    };
-                    let _ = self.apply_validated_net_config_locked(rebound, true, false);
+            let mut cfg_guard = self.net_config.lock();
+            if let Some(ref mut cfg) = *cfg_guard {
+                if cfg.our_mac != hw_eth {
+                    cfg.our_mac = hw_eth;
+                    cfg.gateway_ip = net::Ipv4Addr::UNSPECIFIED;
+                    cfg.gateway_mac = net::EthAddr::ZERO;
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            if let Some(table) = self.route_table.lock().as_mut() {
+                table.clear_auto_default_gateway_v4();
+            }
+            let flushed = self.arp_cache.lock().clear_all();
+            drop(flushed);
         }
     }
 
@@ -1504,7 +1530,23 @@ impl NetNamespace {
     }
 
     /// Add an IPv4 route to this namespace's routing table.
+    ///
+    /// Routes targeting `IFINDEX_ETH0` are serialized under `eth0_config_lock`
+    /// with a physical-link presence recheck so a concurrent `move_device` that
+    /// removes the last NIC cannot race a route insertion into leaving an orphan.
     pub fn add_v4_route(&self, entry: net::Ipv4RouteEntry) -> Result<(), net::RouteError> {
+        if entry.ifindex == net::IFINDEX_ETH0 {
+            let _cfg_guard = self.eth0_config_lock.lock();
+            if !self.has_physical_eth0() {
+                return Err(net::RouteError::NotFound);
+            }
+            if self.level == 0 {
+                return net::root_add_v4_route(entry);
+            }
+            let mut rt = self.route_table.lock();
+            let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
+            return table.add_v4(entry);
+        }
         if self.level == 0 {
             return net::root_add_v4_route(entry);
         }
@@ -1857,13 +1899,31 @@ fn move_device_core(
     //   its stale `eth0` config, routes, and ARP cache.
     // - If `to` is a child that already carried an older `net_config`, rebind
     //   to its current primary physical NIC's MAC and reset neighbor state.
-    if !from.is_root() {
+    let mut cascade_vlans: Option<net::vlan::DrainedVlans> = None;
+    {
         let _cfg_guard = from.eth0_config_lock.lock();
         if from.has_physical_eth0() {
-            from.rebind_primary_physical_mac_if_changed_locked();
+            if !from.is_root() {
+                from.rebind_primary_physical_mac_if_changed_locked();
+            }
         } else {
-            from.clear_eth0_state_after_last_nic_moved_locked();
+            // Last physical NIC left `from`: cascade-delete all `IFINDEX_ETH0`
+            // VLAN sub-interfaces under `eth0_config_lock` (serialized with
+            // VLAN creation) and purge their routes before clearing child state.
+            let drained = net::vlan::delete_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
+            for &vidx in drained.as_slice() {
+                from.remove_routes_for_ifindex(vidx);
+            }
+            if !drained.is_empty() {
+                cascade_vlans = Some(drained);
+            }
+            if !from.is_root() {
+                from.clear_eth0_state_after_last_nic_moved_locked();
+            }
         }
+    }
+    if let Some(ref drained) = cascade_vlans {
+        crate::netlink::broadcast_drained_vlans(from.id.0, drained);
     }
     if !to.is_root() {
         let _cfg_guard = to.eth0_config_lock.lock();

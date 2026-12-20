@@ -920,27 +920,6 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     if vid > u16::MAX as u32 {
                         return Err(SyscallError::EINVAL);
                     }
-                    let (parent_idx, parent_mac, parent_mtu) = if dev1 == "eth0" {
-                        if !ns.has_physical_eth0() {
-                            return Err(SyscallError::ENODEV);
-                        }
-                        (
-                            IFINDEX_ETH0,
-                            net::EthAddr(ns.physical_eth0_mac()),
-                            ns.eth0_mtu(),
-                        )
-                    } else if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, dev1) {
-                        (v.ifindex, v.mac, v.mtu)
-                    } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, dev1) {
-                        if t.mode != net::tuntap::TunTapMode::Tap {
-                            return Err(SyscallError::EINVAL);
-                        }
-                        (t.ifindex, t.mac, t.mtu)
-                    } else if net::bridge::bridge_name_exists_in_ns(ns_id, dev1) {
-                        return Err(SyscallError::EINVAL);
-                    } else {
-                        return Err(SyscallError::ENODEV);
-                    };
                     let mut digits = [0u8; 5];
                     let mut dlen = 0usize;
                     let mut n = vid;
@@ -970,17 +949,48 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     pos += dlen;
                     let vlan_name =
                         core::str::from_utf8(&name_buf[..pos]).map_err(|_| SyscallError::EINVAL)?;
-                    let created_idx = net::vlan::create_vlan(
-                        ns_id, vlan_name, parent_idx, vid as u16, parent_mac, parent_mtu,
-                    )
-                    .map_err(|e| match e {
+                    let map_vlan = |e: net::vlan::VlanError| match e {
                         net::vlan::VlanError::InvalidArg | net::vlan::VlanError::InvalidVlanId => {
                             SyscallError::EINVAL
                         }
                         net::vlan::VlanError::AlreadyExists => SyscallError::EEXIST,
                         net::vlan::VlanError::NotFound => SyscallError::ENODEV,
                         net::vlan::VlanError::NoMemory => SyscallError::ENOMEM,
-                    })?;
+                    };
+                    let created_idx = if dev1 == "eth0" {
+                        ns.with_eth0_config_lock(|| {
+                            if !ns.has_physical_eth0() {
+                                return Err(SyscallError::ENODEV);
+                            }
+                            net::vlan::create_vlan(
+                                ns_id,
+                                vlan_name,
+                                IFINDEX_ETH0,
+                                vid as u16,
+                                net::EthAddr(ns.physical_eth0_mac()),
+                                ns.eth0_mtu(),
+                            )
+                            .map_err(map_vlan)
+                        })?
+                    } else {
+                        let (parent_idx, parent_mac, parent_mtu) =
+                            if let Ok(v) = net::veth::lookup_veth_by_name(ns_id, dev1) {
+                                (v.ifindex, v.mac, v.mtu)
+                            } else if let Ok(t) = net::tuntap::lookup_tuntap_by_name(ns_id, dev1) {
+                                if t.mode != net::tuntap::TunTapMode::Tap {
+                                    return Err(SyscallError::EINVAL);
+                                }
+                                (t.ifindex, t.mac, t.mtu)
+                            } else if net::bridge::bridge_name_exists_in_ns(ns_id, dev1) {
+                                return Err(SyscallError::EINVAL);
+                            } else {
+                                return Err(SyscallError::ENODEV);
+                            };
+                        net::vlan::create_vlan(
+                            ns_id, vlan_name, parent_idx, vid as u16, parent_mac, parent_mtu,
+                        )
+                        .map_err(map_vlan)?
+                    };
                     if let Ok(snap) = net::vlan::lookup_vlan_by_index(ns_id, created_idx) {
                         crate::netlink::broadcast_vlan_link_event(ns_id, 16, &snap);
                     }
@@ -1062,7 +1072,13 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             require_net_admin_in(&ns)?;
             let rt = read_rtentry(arg)?;
             let (entry, _gw) = parse_rtentry_to_route(&rt, &ns)?;
-            ns.add_v4_route(entry).map(|_| 0).map_err(map_route_err)
+            ns.add_v4_route(entry).map(|_| 0).map_err(|e| {
+                if entry.ifindex == IFINDEX_ETH0 && e == RouteError::NotFound {
+                    SyscallError::ENODEV
+                } else {
+                    map_route_err(e)
+                }
+            })
         }
         SIOCDELRT => {
             require_net_admin_in(&ns)?;
