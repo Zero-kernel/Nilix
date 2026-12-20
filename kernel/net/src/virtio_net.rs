@@ -1341,9 +1341,12 @@ impl NetDevice for VirtioNetDevice {
             }
         };
         if !reinit_ok {
-            self.dma_activated = false;
-            self.teardown_complete = true;
-            self.link = LinkStatus::DOWN;
+            // Reinitialization failed after reset: keep queue submissions
+            // blocked in a retryable ownership-reset state (do NOT mark
+            // `teardown_complete` or report drained) so a subsequent flush
+            // retry can reset and re-arm the queues cleanly.
+            self.ownership_reset_pending = true;
+            return false;
         }
         self.ownership_reset_pending = false;
         true

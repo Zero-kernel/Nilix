@@ -14836,21 +14836,7 @@ mod rx_auth {
         /// everywhere in the kernel.
         pub(super) fn replenish_to_cap(&self, pool: &BufPool) -> ReplenishOutcome {
             let mut device = self.dev.lock();
-            if !device.supports_rx_replenishment() {
-                return ReplenishOutcome::Unsupported;
-            }
-            let owned = device.rx_owned_rx_buffers();
-            let repost = device.rx_recycle_pending();
-            let cap = super::effective_rx_device_cap(crate::rx_replenishing_device_count());
-            let requested = repost + cap.saturating_sub(owned);
-            if requested == 0 {
-                return ReplenishOutcome::Attempted {
-                    requested: 0,
-                    posted: 0,
-                };
-            }
-            let posted = device.replenish_rx(pool, requested);
-            ReplenishOutcome::Attempted { requested, posted }
+            super::replenish_device_to_cap_locked(&mut **device, pool)
         }
     }
 
@@ -15078,14 +15064,37 @@ pub(crate) fn rx_ingress_pool_if_ready() -> Option<&'static BufPool> {
     RX_INGRESS_POOL.get()
 }
 
+/// Restock a single device's RX ring up to the fair per-device cap while the
+/// caller already holds the per-device mutex.
+fn replenish_device_to_cap_locked(
+    device: &mut dyn crate::NetDevice,
+    pool: &BufPool,
+) -> rx_auth::ReplenishOutcome {
+    if !device.supports_rx_replenishment() {
+        return rx_auth::ReplenishOutcome::Unsupported;
+    }
+    let owned = device.rx_owned_rx_buffers();
+    let repost = device.rx_recycle_pending();
+    let cap = effective_rx_device_cap(crate::rx_replenishing_device_count());
+    let requested = repost + cap.saturating_sub(owned);
+    if requested == 0 {
+        return rx_auth::ReplenishOutcome::Attempted {
+            requested: 0,
+            posted: 0,
+        };
+    }
+    let posted = device.replenish_rx(pool, requested);
+    rx_auth::ReplenishOutcome::Attempted { requested, posted }
+}
+
 /// Generation-checked RX ownership-boundary flush running strictly under the
 /// per-device mutex `device`.
 ///
-/// Shared between `quiesce_device_tx` (ordinary moves/adds/removes) and
-/// `rx_ingress_poll_locked` (fallback for `NetNamespace::Drop` teardown or
-/// incomplete drains) so each ownership transition drains **at most once** and
-/// never discards fresh frames that arrive for the new owner after the move
-/// returns.
+/// Shared between `quiesce_device_tx`, `AuthorizedTxDevice::transmit_ref`, and
+/// `rx_ingress_poll_locked` so each ownership transition drains **at most once**,
+/// immediately restocks RX buffers under the device lock when `pool` is ready
+/// (so the first new-owner TX reply is never dropped on an empty RX ring), and
+/// never discards fresh frames that arrive for the new owner after the move.
 pub(crate) fn flush_rx_boundary_under_device_lock(
     device: &mut dyn crate::NetDevice,
     device_idx: usize,
@@ -15109,6 +15118,17 @@ pub(crate) fn flush_rx_boundary_under_device_lock(
     if drained
         && crate::socket::netns_device_ownership_matches(idx_u32, expected_ns_id, expected_gen)
     {
+        if let Some(pool) = pool {
+            if let rx_auth::ReplenishOutcome::Attempted { requested, posted } =
+                replenish_device_to_cap_locked(device, pool)
+            {
+                if posted < requested {
+                    RX_INGRESS_STATS
+                        .replenish_shortfalls
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         slot.store(expected_gen, Ordering::Release);
         true
     } else {
@@ -15240,20 +15260,8 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         // `quiesce_device_tx`, so they skip this branch without discarding the
         // new owner's first arriving packets.
         if LAST_RX_OWNER_GEN[dev_idx].load(Ordering::Acquire) != owner_gen {
-            let drained = dev.flush_rx_boundary_if_needed(owner_ns_id, owner_gen, pool);
-            if !drained {
+            if !dev.flush_rx_boundary_if_needed(owner_ns_id, owner_gen, pool) {
                 continue;
-            }
-            if let Some(pool) = pool {
-                if let rx_auth::ReplenishOutcome::Attempted { requested, posted } =
-                    dev.replenish_to_cap(pool)
-                {
-                    if posted < requested {
-                        RX_INGRESS_STATS
-                            .replenish_shortfalls
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
             }
         }
         // Pre-service completions even when the budget is already spent:
