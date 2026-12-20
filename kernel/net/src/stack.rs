@@ -4616,6 +4616,11 @@ pub fn set_root_eth0_flags(requested: u16) -> u16 {
     normalized
 }
 
+/// Serialize hosted unit tests that temporarily mutate `root_eth0_mtu` so
+/// parallel `cargo test --lib` runs never observe each other's temporary MTU.
+#[cfg(test)]
+pub(crate) static TEST_ETH0_MTU_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 /// Get root namespace `eth0` MTU.
 pub fn root_eth0_mtu() -> u32 {
     net_state().eth0_mtu.load(Ordering::Acquire)
@@ -5798,7 +5803,18 @@ fn resolve_virtual_egress_meta(
         Some((mtu, ip, mac))
     } else if crate::vlan::is_vlan_ifindex(ifindex) {
         let v = crate::vlan::resolve_vlan_tx(ns_id, ifindex)?;
-        Some((v.mtu, v.src_ip, v.mac))
+        let effective_mtu = if v.parent_ifindex == crate::route::IFINDEX_ETH0 {
+            v.mtu.min(crate::socket::netns_eth0_mtu(ns_id))
+        } else if crate::veth::is_veth_ifindex(v.parent_ifindex) {
+            crate::veth::resolve_veth_tx_peer(ns_id, v.parent_ifindex)
+                .map_or(v.mtu, |peer| v.mtu.min(peer.mtu))
+        } else if crate::tuntap::is_tuntap_ifindex(v.parent_ifindex) {
+            crate::tuntap::resolve_tuntap_tx(ns_id, v.parent_ifindex)
+                .map_or(v.mtu, |(_, parent_mtu, _, _)| v.mtu.min(parent_mtu))
+        } else {
+            v.mtu
+        };
+        Some((effective_mtu, v.src_ip, v.mac))
     } else {
         None
     }
@@ -18127,5 +18143,38 @@ mod tests {
         )
         .expect("sw gso at clamped MTU 1200");
         assert_eq!(sw_ip_lens, alloc::vec![1200, 180]);
+
+        // Verify a physical VLAN on IFINDEX_ETH0 created at MTU 1500 has its
+        // egress / TCP path MTU capped when the namespace's eth0 MTU is lowered
+        // to 1200.
+        let _mtu_guard = TEST_ETH0_MTU_LOCK.lock();
+        struct RestoreMtu(u32);
+        impl Drop for RestoreMtu {
+            fn drop(&mut self) {
+                let _ = set_root_eth0_mtu(self.0);
+            }
+        }
+        let _restore_mtu = RestoreMtu(root_eth0_mtu());
+        set_root_eth0_mtu(1500).expect("ensure root eth0 MTU is 1500");
+        let vlan_if = crate::vlan::create_vlan(
+            0,
+            "eth0.1200",
+            crate::route::IFINDEX_ETH0,
+            1200,
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            1500,
+        )
+        .expect("create eth0 vlan");
+        let _ = crate::vlan::set_vlan_flags(0, vlan_if, crate::route::IFF_UP, crate::route::IFF_UP);
+        assert_eq!(
+            resolve_virtual_egress_meta(0, vlan_if).map(|(m, _, _)| m),
+            Some(1500)
+        );
+        set_root_eth0_mtu(1200).expect("lower root eth0 MTU to 1200");
+        assert_eq!(
+            resolve_virtual_egress_meta(0, vlan_if).map(|(m, _, _)| m),
+            Some(1200)
+        );
+        let _ = crate::vlan::delete_vlan(0, vlan_if);
     }
 }

@@ -25561,6 +25561,7 @@ mod tests {
                 let _ = crate::stack::set_root_eth0_mtu(self.0);
             }
         }
+        let _mtu_guard = crate::stack::TEST_ETH0_MTU_LOCK.lock();
         let _restore_mtu = RestoreMtu(crate::stack::root_eth0_mtu());
         crate::stack::set_root_eth0_mtu(1200).expect("lower root eth0 MTU to 1200");
 
