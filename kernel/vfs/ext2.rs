@@ -28178,6 +28178,23 @@ mod ext2_fastpath_tests {
             let _child_in_nonempty = fs
                 .create(&nonempty_in_a, "blocker", FileMode::regular(0o644), &ctx)
                 .unwrap();
+            let nonempty_subdir_in_a = fs
+                .create(
+                    &parent_a,
+                    "nonempty_subdir_target",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .unwrap();
+            let _nested_dir_blocker = fs
+                .create(
+                    &nonempty_subdir_in_a,
+                    "sub_blocker",
+                    FileMode::directory(0o755),
+                    &ctx,
+                )
+                .unwrap();
+            assert_eq!(nonempty_subdir_in_a.stat().unwrap().nlink, 3);
             let reg_in_a = fs
                 .create(&parent_a, "plain.txt", FileMode::regular(0o644), &ctx)
                 .unwrap();
@@ -28204,6 +28221,34 @@ mod ext2_fastpath_tests {
                     false,
                     pkg_ino,
                     Some(nonempty_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotEmpty)
+            );
+            // A target directory containing a subdirectory has nlink == 3 and
+            // must return NotEmpty (not Invalid) for both same-dir and cross-dir.
+            assert_eq!(
+                fs.rename(
+                    &parent_a,
+                    "moved_pkg_into_a",
+                    &parent_a,
+                    "nonempty_subdir_target",
+                    false,
+                    pkg_ino,
+                    Some(nonempty_subdir_in_a.ino()),
+                    &ctx,
+                ),
+                Err(FsError::NotEmpty)
+            );
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "parent_b",
+                    &parent_a,
+                    "nonempty_subdir_target",
+                    false,
+                    parent_b.ino(),
+                    Some(nonempty_subdir_in_a.ino()),
                     &ctx,
                 ),
                 Err(FsError::NotEmpty)
@@ -28440,6 +28485,8 @@ mod ext2_fastpath_tests {
                 empty_sub_in_a,
                 nonempty_in_a,
                 _child_in_nonempty,
+                nonempty_subdir_in_a,
+                _nested_dir_blocker,
                 reg_in_a,
                 parent_a,
                 parent_b,
@@ -28465,6 +28512,56 @@ mod ext2_fastpath_tests {
             let mut buf = [0u8; 18];
             assert_eq!(fcli.read_at(0, &mut buf), Ok(18));
             assert_eq!(&buf, b"console.log(2.1);\n");
+        }
+
+        // Same-directory directory overwrite must reject a corrupted source directory
+        // with links_count == 1 BEFORE committing RENAME_OVERWRITE (so recovery cannot
+        // later fail with Invalid).
+        {
+            let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+            let fs = Ext2Fs::mount(dev.clone()).unwrap();
+            let root = fs.root_inode();
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let bad_src = fs
+                .create(&root, "bad_src_dir", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let good_dst = fs
+                .create(&root, "good_empty_dir", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            let bad_src_ino = bad_src.ino() as u32;
+            let good_dst_ino = good_dst.ino();
+            let target = fs.inode_write_target(bad_src_ino).unwrap();
+            drop((bad_src, good_dst, root));
+            FileSystem::shutdown_sync(&*fs).unwrap();
+            drop(fs);
+
+            let mut corrupt = dev.durable_snapshot();
+            let off = (target.block as usize) * 4096 + target.start;
+            // Corrupt bad_src_dir.links_count (offset 26) from 2 -> 1.
+            corrupt[off + 26..off + 28].copy_from_slice(&1u16.to_le_bytes());
+
+            let dev_bad = Arc::try_new(CoalescingCrashDevice::new(corrupt)).unwrap();
+            let fs_bad = Ext2Fs::mount(dev_bad).expect("mount with link mismatch clears verified");
+            assert!(!fs_bad.namespace_links_verified.load(Ordering::Acquire));
+            let r = fs_bad.root_inode();
+            assert_eq!(
+                fs_bad.rename(
+                    &r,
+                    "bad_src_dir",
+                    &r,
+                    "good_empty_dir",
+                    false,
+                    bad_src_ino as u64,
+                    Some(good_dst_ino),
+                    &ctx,
+                ),
+                Err(FsError::Invalid)
+            );
+            assert_eq!(
+                fs_bad.lookup(&r, "good_empty_dir").unwrap().ino(),
+                good_dst_ino
+            );
         }
     }
 

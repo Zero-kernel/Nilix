@@ -2525,7 +2525,12 @@ impl Ext2Fs {
         };
         let _meta = self.meta_lock.lock();
         self.ensure_io_healthy()?;
-        if parent_raw.links_count == 0 || src_raw.links_count == 0 || dest_raw.links_count == 0 {
+        if parent_raw.links_count == 0
+            || src_raw.links_count == 0
+            || src_raw.dtime != 0
+            || dest_raw.links_count == 0
+            || dest_raw.dtime != 0
+        {
             return Err(FsError::NotFound);
         }
         self.check_directory_shape(&parent_raw)?;
@@ -2554,10 +2559,11 @@ impl Ext2Fs {
             return Err(FsError::NotSupported);
         }
         if dir_overwrite {
-            if dest_raw.links_count != 2 || parent_raw.links_count < 3 {
+            self.require_empty_directory(dest_ino, parent.ino, &dest_raw, &mut scratch)?;
+            if src_raw.links_count < 2 || dest_raw.links_count != 2 || parent_raw.links_count < 3 {
                 return Err(FsError::Invalid);
             }
-            self.require_empty_directory(dest_ino, parent.ino, &dest_raw, &mut scratch)?;
+            self.check_directory_shape(&src_raw)?;
         }
         self.check_reclaim_layout(&dest_raw)?;
         self.namespace_tail_len()?;
@@ -3202,7 +3208,7 @@ impl Ext2Fs {
         self.ensure_io_healthy()?;
         if old_p_raw.links_count == 0
             || new_p_raw.links_count == 0
-            || src_raw.links_count < 2
+            || src_raw.links_count == 0
             || src_raw.dtime != 0
             || dest_raw.links_count == 0
             || dest_raw.dtime != 0
@@ -3212,9 +3218,6 @@ impl Ext2Fs {
         if src_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR || dest_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR
         {
             return Err(FsError::NotDir);
-        }
-        if old_p_raw.links_count < 3 || new_p_raw.links_count < 3 || dest_raw.links_count != 2 {
-            return Err(FsError::Invalid);
         }
         if (old_p_raw.flags | new_p_raw.flags | src_raw.flags | dest_raw.flags)
             & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
@@ -3230,10 +3233,17 @@ impl Ext2Fs {
         }
         self.check_directory_shape(&old_p_raw)?;
         self.check_directory_shape(&new_p_raw)?;
-        self.check_directory_shape(&src_raw)?;
         self.check_reclaim_layout(&dest_raw)?;
         self.namespace_tail_len()?;
         self.require_empty_directory(dest_ino, new_p.ino, &dest_raw, &mut scratch)?;
+        if src_raw.links_count < 2
+            || old_p_raw.links_count < 3
+            || new_p_raw.links_count < 3
+            || dest_raw.links_count != 2
+        {
+            return Err(FsError::Invalid);
+        }
+        self.check_directory_shape(&src_raw)?;
 
         let old_slot = self.find_namespace_entry(&old_p_raw, old_name, &mut scratch)?;
         if old_slot.inode != source_ino {
