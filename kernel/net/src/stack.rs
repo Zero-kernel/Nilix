@@ -9869,6 +9869,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
                 return Err(TxError::InvalidBuffer);
             }
             return park_on_link_miss(
+                dev,
                 proto,
                 eth_src,
                 dst_ip,
@@ -10211,6 +10212,7 @@ fn prepared_reply_error(error: PreparedReplyTxError) -> TxError {
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn park_on_link_miss(
+    dev_auth: tx_auth::AuthorizedTxDevice,
     proto: Ipv4Proto,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
@@ -10224,10 +10226,14 @@ fn park_on_link_miss(
     ttl: u8,
     dscp_ecn: u8,
 ) -> Result<(), TxError> {
-    // (1) Ownership pre-gate — retain the authorization token through
-    // `park_or_resolve_late` so `park_pending` re-verifies the device
-    // ownership generation under the cache mutex before parking.
-    let dev_auth = resolve_authorized_tx_device(net_ns_id)?;
+    // (1) Retain the caller's original authorization token from
+    // `build_frame_and_transmit_opts` (never re-resolve a fresh NIC) so a
+    // mid-send `move_device` that moved NIC 0 out and rebound the namespace to
+    // NIC 1 rejects this stale-MAC frame under the cache lock instead of
+    // parking or delivering it on the new NIC.
+    if !dev_auth.ownership_still_valid() {
+        return Err(TxError::FirewallDenied);
+    }
 
     // The namespace died between resolution and here (sliver): fail closed
     // with tx_net_config's unknown/destroyed convention.
@@ -10272,6 +10278,10 @@ fn park_on_link_miss(
         }
         {
             let guard = cache.lock();
+            if !dev_auth.ownership_still_valid() {
+                drop(guard);
+                return Err(TxError::FirewallDenied);
+            }
             if let Some(mac) = guard.lookup(arp_target, now_ms) {
                 drop(guard);
                 if !reply.patch_dst_mac(mac) {
@@ -14900,19 +14910,21 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
             }
         }
         // Each child namespace exposes one active physical `eth0` identity
-        // bound to its lowest-index owned physical NIC. When a child owns
-        // additional secondary physical NICs, keep their RX rings serviced
-        // and recycled without delivering frames into protocol handlers (which
-        // would transmit ARP/ICMP replies out the primary NIC on another LAN).
-        let is_secondary_child_nic = owner_ns_id != 0
-            && (0..dev_idx).any(|earlier| {
-                u32::try_from(earlier)
-                    .ok()
-                    .and_then(crate::socket::netns_device_ownership)
-                    .is_some_and(|(o, _)| o == owner_ns_id)
-            });
+        // bound to its lowest-index owned physical NIC. Re-evaluate after each
+        // dequeue so a concurrent `move_device` moving an earlier NIC out
+        // immediately promotes this NIC to primary without discarding its first
+        // arriving packets, while secondary NICs still have their RX rings
+        // serviced and recycled without cross-LAN protocol delivery.
+        let is_secondary_child_nic = || -> bool {
+            owner_ns_id != 0
+                && (0..dev_idx).any(|earlier| {
+                    u32::try_from(earlier)
+                        .ok()
+                        .and_then(crate::socket::netns_device_ownership)
+                        .is_some_and(|(o, _)| o == owner_ns_id)
+                })
+        };
         if owner_ns_id != 0
-            && !is_secondary_child_nic
             && polled_child_ns_count < polled_child_ns.len()
             && !polled_child_ns[..polled_child_ns_count].contains(&owner_ns_id)
         {
@@ -15036,7 +15048,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     ownership_revoked = true;
                     break;
                 }
-                if is_secondary_child_nic {
+                if is_secondary_child_nic() {
                     match pool {
                         Some(pool) => {
                             if let Err(foreign) = pool.try_free(buf) {
