@@ -348,6 +348,8 @@ pub struct VirtioNetDevice {
     link: LinkStatus,
     /// Operating mode (polling/interrupt)
     operating_mode: OperatingMode,
+    /// PCI MSI-X vector programmed for `QUEUE_RX` (restored across device reset).
+    rx_msix_vector: Option<u16>,
     /// Inflight TX buffers (indexed by descriptor head)
     tx_inflight: Vec<Option<NetBuf>>,
     /// Driver-tracked TX chain links (device can't tamper)
@@ -375,6 +377,11 @@ pub struct VirtioNetDevice {
     /// deferred until a process-context receive/replenish call can block and
     /// release DMA owners safely.
     queue_fault_pending: bool,
+    /// Set when an ownership-boundary reset did not receive hardware
+    /// acknowledgement within the bounded spin window. Blocks all queue
+    /// submissions and completions until a subsequent flush observes reset
+    /// acknowledgement and reinitializes the queues.
+    ownership_reset_pending: bool,
 }
 
 /// Network device statistics.
@@ -571,6 +578,7 @@ impl VirtioNetDevice {
             caps,
             link: LinkStatus::UP_UNKNOWN,
             operating_mode: OperatingMode::Polling,
+            rx_msix_vector: None,
             tx_inflight,
             tx_chain_next,
             rx_inflight,
@@ -581,6 +589,7 @@ impl VirtioNetDevice {
             dma_activated: false,
             teardown_complete: false,
             queue_fault_pending: false,
+            ownership_reset_pending: false,
         })
     }
 
@@ -1010,6 +1019,7 @@ impl NetDevice for VirtioNetDevice {
             .configure_pci_msix_queue_vector(QUEUE_RX, vector)
         {
             self.operating_mode = OperatingMode::Interrupt;
+            self.rx_msix_vector = Some(vector);
             true
         } else {
             false
@@ -1062,7 +1072,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn transmit(&mut self, mut buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
-        if self.teardown_complete || self.tx_queue.is_fatal() {
+        if self.teardown_complete || self.ownership_reset_pending || self.tx_queue.is_fatal() {
             return Err((TxError::LinkDown, buf));
         }
         // Validate buffer
@@ -1153,7 +1163,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn reclaim_tx(&mut self) -> usize {
-        if self.teardown_complete || self.queue_fault_pending {
+        if self.teardown_complete || self.queue_fault_pending || self.ownership_reset_pending {
             return 0;
         }
         let mut reclaimed = 0;
@@ -1181,7 +1191,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn tx_queue_space(&self) -> usize {
-        if self.queue_fault_pending || self.teardown_complete {
+        if self.queue_fault_pending || self.teardown_complete || self.ownership_reset_pending {
             return 0;
         }
         // Each TX needs 2 descriptors
@@ -1189,7 +1199,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn receive(&mut self) -> Result<Option<NetBuf>, RxError> {
-        if self.teardown_complete {
+        if self.teardown_complete || self.ownership_reset_pending {
             return Err(RxError::LinkDown);
         }
         if self.queue_fault_pending || self.rx_queue.is_fatal() || self.tx_queue.is_fatal() {
@@ -1210,9 +1220,149 @@ impl NetDevice for VirtioNetDevice {
         result
     }
 
+    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) -> bool {
+        if self.teardown_complete || self.queue_fault_pending {
+            return true;
+        }
+        let recycle_one = |this: &mut Self, mut buf: NetBuf| {
+            buf.reset();
+            if let Some(pool) = pool {
+                if let Err(foreign) = pool.try_free(buf) {
+                    drop(foreign);
+                }
+            } else if this.rx_recycle.len() < MAX_RX_READY_QUEUE {
+                this.rx_recycle.push(buf);
+            }
+        };
+        if !self.dma_activated {
+            while let Some(buf) = self.rx_ready.pop_front() {
+                recycle_one(self, buf);
+            }
+            if let Some(pool) = pool {
+                for mut buf in self.rx_recycle.drain(..) {
+                    buf.reset();
+                    if let Err(foreign) = pool.try_free(buf) {
+                        drop(foreign);
+                    }
+                }
+            }
+            return true;
+        }
+
+        // VirtIO 1.2 §2.4 / §3.1.1: quiesce the device with a full reset so
+        // hardware cannot DMA into any previously posted RX descriptor or
+        // publish a late completion after this ownership boundary.
+        let reset_ok = unsafe {
+            self.transport.queue_ready(QUEUE_RX, false);
+            self.transport.queue_ready(QUEUE_TX, false);
+            self.transport
+                .reset_and_await_ack(PUBLICATION_RESET_ACK_SPINS)
+        };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if !reset_ok {
+            // RF186-4: never release in-flight DMA buffers or advance the
+            // ownership boundary without hardware reset acknowledgement, and
+            // block all new TX/RX queue submissions until a retry succeeds.
+            self.ownership_reset_pending = true;
+            return false;
+        }
+
+        // Hardware DMA is provably stopped: retire every outstanding TX and RX
+        // descriptor, ready frame, and queued recycle buffer cleanly.
+        for slot in &mut self.tx_chain_next {
+            *slot = None;
+        }
+        for slot in &mut self.tx_inflight {
+            drop(slot.take());
+        }
+        for slot in &mut self.rx_chain_next {
+            *slot = None;
+        }
+        for idx in 0..self.rx_inflight.len() {
+            if let Some(inflight) = self.rx_inflight[idx].take() {
+                recycle_one(self, inflight.buf);
+            }
+        }
+        while let Some(buf) = self.rx_ready.pop_front() {
+            recycle_one(self, buf);
+        }
+        if let Some(pool) = pool {
+            for mut buf in self.rx_recycle.drain(..) {
+                buf.reset();
+                if let Err(foreign) = pool.try_free(buf) {
+                    drop(foreign);
+                }
+            }
+        }
+
+        // Re-zero rings in place and re-arm the device with its previously
+        // negotiated features and MSI-X vector; no RX descriptors are posted
+        // until the new owner's `replenish_rx` populates fresh buffers.
+        let reinit_ok = unsafe {
+            self.rx_queue.reset_in_place();
+            self.tx_queue.reset_in_place();
+
+            self.transport.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
+            self.transport
+                .set_status(self.transport.status() | VIRTIO_STATUS_DRIVER);
+            let _ = self.transport.device_features();
+            self.transport.write_driver_features(self.features);
+            self.transport
+                .set_status(self.transport.status() | VIRTIO_STATUS_FEATURES_OK);
+            if (self.transport.status() & VIRTIO_STATUS_FEATURES_OK) == 0 {
+                false
+            } else {
+                self.transport.setup_queue(
+                    QUEUE_RX,
+                    self.rx_queue.size(),
+                    self.rx_queue.desc_table_phys(),
+                    self.rx_queue.avail_ring_phys(),
+                    self.rx_queue.used_ring_phys(),
+                );
+                let msix_ok = match self.rx_msix_vector {
+                    Some(vec) => self
+                        .transport
+                        .configure_pci_msix_queue_vector(QUEUE_RX, vec),
+                    None => true,
+                };
+                if !msix_ok {
+                    false
+                } else {
+                    self.transport.queue_ready(QUEUE_RX, true);
+
+                    self.transport.setup_queue(
+                        QUEUE_TX,
+                        self.tx_queue.size(),
+                        self.tx_queue.desc_table_phys(),
+                        self.tx_queue.avail_ring_phys(),
+                        self.tx_queue.used_ring_phys(),
+                    );
+                    self.transport.queue_ready(QUEUE_TX, true);
+
+                    self.transport
+                        .set_status(self.transport.status() | VIRTIO_STATUS_DRIVER_OK);
+                    (self.transport.status() & VIRTIO_STATUS_DRIVER_OK) != 0
+                }
+            }
+        };
+        if !reinit_ok {
+            // Reinitialization failed after reset: keep queue submissions
+            // blocked in a retryable ownership-reset state (do NOT mark
+            // `teardown_complete` or report drained) so a subsequent flush
+            // retry can reset and re-arm the queues cleanly.
+            self.ownership_reset_pending = true;
+            return false;
+        }
+        self.ownership_reset_pending = false;
+        true
+    }
+
     fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize {
         if self.teardown_complete {
             self.return_quarantined_rx_buffers(pool);
+            return 0;
+        }
+        if self.ownership_reset_pending {
             return 0;
         }
         if self.queue_fault_pending || self.rx_queue.is_fatal() || self.tx_queue.is_fatal() {
@@ -1331,7 +1481,7 @@ impl NetDevice for VirtioNetDevice {
     }
 
     fn poll(&mut self) -> bool {
-        if self.teardown_complete || self.queue_fault_pending {
+        if self.teardown_complete || self.queue_fault_pending || self.ownership_reset_pending {
             return false;
         }
         let tx_done = self.reclaim_tx();

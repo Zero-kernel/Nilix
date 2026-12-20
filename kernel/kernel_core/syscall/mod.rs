@@ -287,6 +287,7 @@ pub use socket::{
 };
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
+pub(crate) use uring_security::{detach_xdp_for_ifindex, drain_xdp_for_netns};
 pub use uring_security::{
     has_active_landlock_fs_domains, perf_on_pmu_overflow_sample, perf_on_timer_tick_sample,
     register_bpf_net_hooks, register_pmu_hw_callbacks, LandlockDomain, LandlockFsEvaluator,

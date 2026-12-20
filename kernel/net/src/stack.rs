@@ -254,6 +254,11 @@ pub struct PreparedReply {
     is_firewall_reject: bool,
     out_ifindex: u32,
     nft_gen: Option<u64>,
+    /// Original `(device_index, ownership_gen)` pinned when a frame is parked
+    /// on an ARP miss (`park_on_link_miss`), verified again in
+    /// `transmit_prepared_reply` so a pre-move deferred frame can never egress
+    /// even if the NIC moved out and later returned with a newer generation.
+    tx_device_pin: Option<(u32, u64)>,
 }
 
 /// Firewall semantics for the final prepared-frame policy recheck.
@@ -309,7 +314,22 @@ impl PreparedReply {
             is_firewall_reject: false,
             out_ifindex: crate::route::IFINDEX_ETH0,
             nft_gen: None,
+            tx_device_pin: None,
         }
+    }
+
+    /// Pin this deferred frame to the `(device_index, ownership_gen)` token
+    /// verified when it was queued so a move-out/move-back cycle cannot
+    /// transmit a pre-move parked datagram under a newer ownership generation.
+    #[inline]
+    fn with_tx_device_pin(mut self, pin: (u32, u64)) -> Self {
+        self.tx_device_pin = Some(pin);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn tx_device_pin(&self) -> Option<(u32, u64)> {
+        self.tx_device_pin
     }
 
     fn with_firewall_reject(mut self) -> Self {
@@ -1272,6 +1292,16 @@ fn xdp_transmit_eth_frame(
     frame: &[u8],
     now_ms: u64,
 ) -> Result<(), TxError> {
+    xdp_transmit_eth_frame_pinned(net_ns_id, dst_ifindex, frame, now_ms, None)
+}
+
+fn xdp_transmit_eth_frame_pinned(
+    net_ns_id: u64,
+    dst_ifindex: u32,
+    frame: &[u8],
+    now_ms: u64,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if frame.len() < ETH_HEADER_SIZE {
         return Err(TxError::InvalidBuffer);
     }
@@ -1299,7 +1329,17 @@ fn xdp_transmit_eth_frame(
     let tx_frame = tagged_buf.as_deref().unwrap_or(frame);
 
     let res = if target_ifindex == crate::route::IFINDEX_ETH0 {
+        if let Some((pin_idx, pin_gen)) = tx_device_pin {
+            if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+                return Err(TxError::FirewallDenied);
+            }
+        }
         let dev = resolve_authorized_tx_device(net_ns_id)?;
+        if let Some((pin_idx, pin_gen)) = tx_device_pin {
+            if !dev.matches_pin(pin_idx, pin_gen) {
+                return Err(TxError::FirewallDenied);
+            }
+        }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
         let data = buf
@@ -1411,15 +1451,43 @@ fn xdp_execute_redirect(
     frame: &[u8],
     now_ms: u64,
 ) -> bool {
+    xdp_execute_redirect_pinned(
+        target, net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn xdp_execute_redirect_pinned(
+    target: crate::socket::XdpRedirectTarget,
+    net_ns_id: NamespaceId,
+    rx_ifindex: u32,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    frame: &[u8],
+    now_ms: u64,
+    ingress_pin: Option<(u32, u64)>,
+) -> bool {
     let Some(_guard) = try_enter_xdp_depth() else {
         // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
         XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
         return false;
     };
 
+    if let Some((pin_idx, pin_gen)) = ingress_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id.0, pin_gen)
+            || !crate::socket::netns_device_tx_gate_open(pin_idx)
+        {
+            // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+            XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+
     match target {
         crate::socket::XdpRedirectTarget::Dev(dst_ifindex) => {
-            if xdp_transmit_eth_frame(net_ns_id.0, dst_ifindex, frame, now_ms).is_ok() {
+            if xdp_transmit_eth_frame_pinned(net_ns_id.0, dst_ifindex, frame, now_ms, ingress_pin)
+                .is_ok()
+            {
                 // lint-fetch-add: allow (monotonic XDP devmap redirect telemetry counter)
                 XDP_REDIRECT_STATS.dev_ok.fetch_add(1, Ordering::Relaxed);
                 true
@@ -1446,6 +1514,7 @@ fn xdp_execute_redirect(
                 our_mac,
                 our_ip,
                 now_ms,
+                ingress_pin,
                 frame: wire_frame,
             };
             if enqueue_loopback_item(target_cpu, item) {
@@ -1479,6 +1548,22 @@ fn handle_xdp_eth_verdict(
     now_ms: u64,
     verdict: crate::socket::XdpVerdict,
 ) -> bool {
+    handle_xdp_eth_verdict_pinned(
+        net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, verdict, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_xdp_eth_verdict_pinned(
+    net_ns_id: NamespaceId,
+    rx_ifindex: u32,
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    frame: &[u8],
+    now_ms: u64,
+    verdict: crate::socket::XdpVerdict,
+    ingress_pin: Option<(u32, u64)>,
+) -> bool {
     match verdict.action {
         crate::socket::XDP_DROP | crate::socket::XDP_ABORTED => true,
         crate::socket::XDP_TX => {
@@ -1487,7 +1572,9 @@ fn handle_xdp_eth_verdict(
                 XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            if xdp_transmit_eth_frame(net_ns_id.0, rx_ifindex, frame, now_ms).is_ok() {
+            if xdp_transmit_eth_frame_pinned(net_ns_id.0, rx_ifindex, frame, now_ms, ingress_pin)
+                .is_ok()
+            {
                 // lint-fetch-add: allow (monotonic XDP_TX telemetry counter)
                 XDP_REDIRECT_STATS.tx_ok.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -1497,7 +1584,7 @@ fn handle_xdp_eth_verdict(
             true
         }
         crate::socket::XDP_REDIRECT => {
-            let _ = xdp_execute_redirect(
+            let _ = xdp_execute_redirect_pinned(
                 verdict.redirect,
                 net_ns_id,
                 rx_ifindex,
@@ -1505,6 +1592,7 @@ fn handle_xdp_eth_verdict(
                 our_ip,
                 frame,
                 now_ms,
+                ingress_pin,
             );
             true
         }
@@ -1534,6 +1622,30 @@ pub fn process_frame(
         now_ms,
         true,
         crate::route::IFINDEX_ETH0,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_frame_for_ingress(
+    frame: &[u8],
+    our_mac: EthAddr,
+    our_ip: Ipv4Addr,
+    stats: &NetStats,
+    net_ns_id: NamespaceId,
+    now_ms: u64,
+    ingress_pin: Option<(u32, u64)>,
+) -> ProcessResult {
+    process_frame_inner(
+        frame,
+        our_mac,
+        our_ip,
+        stats,
+        net_ns_id,
+        now_ms,
+        true,
+        crate::route::IFINDEX_ETH0,
+        ingress_pin,
     )
 }
 
@@ -1547,6 +1659,7 @@ fn process_frame_inner(
     now_ms: u64,
     allow_xdp: bool,
     parent_ifindex: u32,
+    ingress_pin: Option<(u32, u64)>,
 ) -> ProcessResult {
     stats.inc_rx_packets();
 
@@ -1575,8 +1688,15 @@ fn process_frame_inner(
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
                 let verdict = hooks.run_xdp_verdict(net_ns_id.0, rx_ifindex, frame);
-                if handle_xdp_eth_verdict(
-                    net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, verdict,
+                if handle_xdp_eth_verdict_pinned(
+                    net_ns_id,
+                    rx_ifindex,
+                    our_mac,
+                    our_ip,
+                    frame,
+                    now_ms,
+                    verdict,
+                    ingress_pin,
                 ) {
                     return ProcessResult::Handled;
                 }
@@ -1781,6 +1901,25 @@ fn process_frame_inner(
                 }
             };
             let mut arp_cache_guard = arp_cache.lock();
+            if !arp_cache_guard.allows_identity(our_ip, our_mac) {
+                return ProcessResult::Dropped(DropReason::NetNsUnavailable);
+            }
+            // Validate physical ingress device ownership generation AND primary-NIC
+            // status strictly under `arp_cache_guard` so a paused RX poll from a
+            // moved-out or demoted NIC (even sharing the same MAC on another LAN)
+            // cannot insert stale peer mappings into the new primary LAN's cache.
+            if let Some((pin_idx, pin_gen)) = ingress_pin {
+                if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id.0, pin_gen) {
+                    return ProcessResult::Dropped(DropReason::NetNsUnavailable);
+                }
+                let still_primary = !(0..pin_idx).any(|earlier| {
+                    crate::socket::netns_device_ownership(earlier)
+                        .is_some_and(|(o, _)| o == net_ns_id.0)
+                });
+                if !still_primary {
+                    return ProcessResult::Dropped(DropReason::NetNsUnavailable);
+                }
+            }
 
             // Process ARP packet
             match process_arp(
@@ -4522,7 +4661,7 @@ impl Default for NetConfig {
 /// child namespace stores and what `tx_net_config` returns for every
 /// namespace. `Copy` by design: dataplane consumers hold an inert
 /// by-value snapshot, never a reference into namespace state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetConfigSnapshot {
     pub our_ip: Ipv4Addr,
     pub our_mac: EthAddr,
@@ -4545,6 +4684,7 @@ struct NetState {
     eth0_flags: AtomicU16,
     eth0_mtu: AtomicU32,
     lo_mtu: AtomicU32,
+    primary_device_idx: AtomicU32,
 }
 
 static NET_STATE: Once<NetState> = Once::new();
@@ -4573,6 +4713,7 @@ fn net_state() -> &'static NetState {
             eth0_flags: AtomicU16::new(IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST),
             eth0_mtu: AtomicU32::new(DEFAULT_ETH_MTU),
             lo_mtu: AtomicU32::new(DEFAULT_LO_MTU),
+            primary_device_idx: AtomicU32::new(u32::MAX),
         }
     })
 }
@@ -4598,9 +4739,34 @@ pub fn set_root_eth0_flags(requested: u16) -> u16 {
     normalized
 }
 
+/// Serialize hosted unit tests that temporarily mutate `root_eth0_mtu` so
+/// parallel `cargo test --lib` runs never observe each other's temporary MTU.
+#[cfg(test)]
+pub(crate) static TEST_ETH0_MTU_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 /// Get root namespace `eth0` MTU.
 pub fn root_eth0_mtu() -> u32 {
     net_state().eth0_mtu.load(Ordering::Acquire)
+}
+
+/// Clamp a requested TCPv4 GSO MSS to the maximum payload that fits within
+/// `eth0_mtu` after subtracting the IPv4 header and the full TCP header
+/// (including any TCP options). Returns `None` if the headers alone exceed
+/// `eth0_mtu`.
+#[inline]
+fn clamp_tcp_gso_mss_for_mtu(
+    eth0_mtu: usize,
+    tcp_hdr_len: usize,
+    requested_mss: u16,
+) -> Option<u16> {
+    let mtu_mss = eth0_mtu
+        .saturating_sub(IPV4_HEADER_MIN_LEN.saturating_add(tcp_hdr_len))
+        .min(usize::from(u16::MAX)) as u16;
+    if mtu_mss == 0 {
+        None
+    } else {
+        Some(requested_mss.min(mtu_mss))
+    }
 }
 
 /// Set root namespace `eth0` MTU (`MIN_ETH_MTU..=MAX_ETH_MTU`).
@@ -4610,6 +4776,49 @@ pub fn set_root_eth0_mtu(mtu: u32) -> Result<(), RouteError> {
     }
     net_state().eth0_mtu.store(mtu, Ordering::Release);
     Ok(())
+}
+
+/// Compute the effective IPv4 path MTU for outbound TCP traffic to `dst_ip` in
+/// namespace `net_ns_id`, or `None` when traffic stays on loopback
+/// (`127.0.0.0/8`, a local virtual IP, or `NextHop::Local`).
+pub(crate) fn ipv4_tcp_path_mtu(net_ns_id: u64, dst_ip: Ipv4Addr) -> Option<usize> {
+    if dst_ip.is_loopback() || is_local_virtual_ip(net_ns_id, dst_ip) {
+        return None;
+    }
+    let eth0_cfg = tx_net_config(net_ns_id).ok();
+    let eth0_ip_opt = eth0_cfg.map(|c| c.our_ip);
+    if let Some(
+        crate::route::RouteLookupV4::OnLink { ifindex }
+        | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+    ) = route_lookup_v4_for_ns(net_ns_id, dst_ip, eth0_ip_opt)
+    {
+        if crate::is_virtual_ifindex(ifindex) {
+            return resolve_virtual_egress_meta(net_ns_id, ifindex).map(|(mtu, _, _)| mtu as usize);
+        }
+    }
+    if let Some(cfg) = eth0_cfg {
+        if next_hop(dst_ip, &cfg) == NextHop::Local {
+            return None;
+        }
+    }
+    Some(crate::socket::netns_eth0_mtu(net_ns_id) as usize)
+}
+
+/// Compute the maximum IPv4 TCP payload length that fits within the egress
+/// interface MTU for `dst_ip` in `net_ns_id`, deducting the IPv4 header and
+/// the full TCP header length (including any TCP options such as timestamps).
+/// Returns `None` for loopback / local-delivery destinations.
+pub(crate) fn ipv4_tcp_payload_cap(
+    net_ns_id: u64,
+    dst_ip: Ipv4Addr,
+    tcp_hdr_len: usize,
+) -> Option<usize> {
+    let path_mtu = ipv4_tcp_path_mtu(net_ns_id, dst_ip)?;
+    Some(
+        path_mtu
+            .saturating_sub(IPV4_HEADER_MIN_LEN.saturating_add(tcp_hdr_len))
+            .max(1),
+    )
 }
 
 /// Get root namespace `lo` MTU.
@@ -4626,8 +4835,11 @@ pub fn set_root_lo_mtu(mtu: u32) -> Result<(), RouteError> {
     Ok(())
 }
 
-/// Update root namespace `eth0` IPv4 address (`SIOCSIFADDR`) and sync connected route.
-pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
+/// Validate that `ip` is a legal host IPv4 address under `prefix_len`.
+fn validate_root_ipv4_for_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), RouteError> {
+    if prefix_len == 0 || prefix_len > 32 {
+        return Err(RouteError::InvalidPrefix);
+    }
     if ip.is_unspecified()
         || ip.is_multicast()
         || ip.is_broadcast()
@@ -4636,29 +4848,126 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
     {
         return Err(RouteError::InvalidAddress);
     }
+    if prefix_len <= 30 {
+        let mask: u32 = u32::MAX << (32 - u32::from(prefix_len));
+        let host = u32::from_be_bytes(ip.octets()) & !mask;
+        if host == 0 || host == !mask {
+            return Err(RouteError::InvalidAddress);
+        }
+    }
+    Ok(())
+}
+
+/// Validate whether an existing `(gateway_ip, gateway_mac)` pair remains a
+/// distinct, valid host address inside the new `(ip, prefix_len)` subnet.
+/// If the address or prefix moved off-subnet (or collides with `gateway_ip`),
+/// returns `(Ipv4Addr::UNSPECIFIED, EthAddr::ZERO)` so off-subnet gateways are
+/// neither re-installed into the routing table nor authorized in the ARP cache.
+fn preserve_on_subnet_gateway(
+    ip: Ipv4Addr,
+    prefix_len: u8,
+    gateway_ip: Ipv4Addr,
+    gateway_mac: EthAddr,
+) -> (Ipv4Addr, EthAddr) {
+    if gateway_ip.is_unspecified()
+        || gateway_ip == ip
+        || validate_root_ipv4_for_prefix(gateway_ip, prefix_len).is_err()
+    {
+        return (Ipv4Addr::UNSPECIFIED, EthAddr::ZERO);
+    }
+    let same_subnet = if prefix_len == 32 {
+        false
+    } else {
+        let mask: u32 = u32::MAX << (32 - u32::from(prefix_len));
+        (u32::from_be_bytes(ip.octets()) & mask) == (u32::from_be_bytes(gateway_ip.octets()) & mask)
+    };
+    if same_subnet {
+        (gateway_ip, gateway_mac)
+    } else {
+        (Ipv4Addr::UNSPECIFIED, EthAddr::ZERO)
+    }
+}
+
+/// Atomically validate and update root namespace `eth0` IPv4 address and subnet
+/// prefix length together (`RTM_NEWADDR`), reserving route-table capacity before
+/// publishing the new configuration so `TableFull` leaves root state unchanged.
+pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), RouteError> {
+    validate_root_ipv4_for_prefix(ip, prefix_len)?;
     let state = net_state();
     let snap = {
-        let mut cfg = state.config.lock();
-        if cfg.subnet_prefix_len <= 30 {
-            let mask: u32 = u32::MAX << (32 - u32::from(cfg.subnet_prefix_len));
-            let host = u32::from_be_bytes(ip.octets()) & !mask;
-            if host == 0 || host == !mask {
-                return Err(RouteError::InvalidAddress);
-            }
-        }
-        cfg.our_ip = ip;
+        let cfg = state.config.lock();
+        let (gateway_ip, gateway_mac) =
+            preserve_on_subnet_gateway(ip, prefix_len, cfg.gateway_ip, cfg.gateway_mac);
         NetConfigSnapshot {
-            our_ip: cfg.our_ip,
+            our_ip: ip,
             our_mac: cfg.our_mac,
-            gateway_ip: cfg.gateway_ip,
-            gateway_mac: cfg.gateway_mac,
+            gateway_ip,
+            gateway_mac,
+            subnet_prefix_len: prefix_len,
+        }
+    };
+    {
+        let mut rt = state.routes.lock();
+        rt.try_sync_connected_and_default(&snap)?;
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    let (changed, our_mac, gw) = {
+        let mut cfg = state.config.lock();
+        let changed = cfg.our_ip != ip
+            || cfg.subnet_prefix_len != prefix_len
+            || cfg.gateway_ip != snap.gateway_ip
+            || cfg.gateway_mac != snap.gateway_mac;
+        cfg.our_ip = ip;
+        cfg.subnet_prefix_len = prefix_len;
+        cfg.gateway_ip = snap.gateway_ip;
+        cfg.gateway_mac = snap.gateway_mac;
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        (changed, cfg.our_mac, gw)
+    };
+    if changed {
+        let active_identity = (our_mac != EthAddr::ZERO).then_some(Some((ip, our_mac)));
+        flush_root_arp_cache_for_identity(active_identity, gw);
+    }
+    Ok(())
+}
+
+/// Update root namespace `eth0` IPv4 address (`SIOCSIFADDR`) and sync connected route.
+pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
+    let state = net_state();
+    let snap = {
+        let cfg = state.config.lock();
+        validate_root_ipv4_for_prefix(ip, cfg.subnet_prefix_len)?;
+        let (gateway_ip, gateway_mac) =
+            preserve_on_subnet_gateway(ip, cfg.subnet_prefix_len, cfg.gateway_ip, cfg.gateway_mac);
+        NetConfigSnapshot {
+            our_ip: ip,
+            our_mac: cfg.our_mac,
+            gateway_ip,
+            gateway_mac,
             subnet_prefix_len: cfg.subnet_prefix_len,
         }
     };
     {
         let mut rt = state.routes.lock();
-        rt.sync_connected_and_default(&snap);
+        rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
+    }
+    let (changed, our_mac, gw) = {
+        let mut cfg = state.config.lock();
+        let changed = cfg.our_ip != ip
+            || cfg.gateway_ip != snap.gateway_ip
+            || cfg.gateway_mac != snap.gateway_mac;
+        cfg.our_ip = ip;
+        cfg.gateway_ip = snap.gateway_ip;
+        cfg.gateway_mac = snap.gateway_mac;
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        (changed, cfg.our_mac, gw)
+    };
+    if changed {
+        let active_identity = (our_mac != EthAddr::ZERO).then_some(Some((ip, our_mac)));
+        flush_root_arp_cache_for_identity(active_identity, gw);
     }
     Ok(())
 }
@@ -4670,20 +4979,38 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
     }
     let state = net_state();
     let snap = {
-        let mut cfg = state.config.lock();
-        cfg.subnet_prefix_len = prefix_len;
+        let cfg = state.config.lock();
+        validate_root_ipv4_for_prefix(cfg.our_ip, prefix_len)?;
+        let (gateway_ip, gateway_mac) =
+            preserve_on_subnet_gateway(cfg.our_ip, prefix_len, cfg.gateway_ip, cfg.gateway_mac);
         NetConfigSnapshot {
             our_ip: cfg.our_ip,
             our_mac: cfg.our_mac,
-            gateway_ip: cfg.gateway_ip,
-            gateway_mac: cfg.gateway_mac,
-            subnet_prefix_len: cfg.subnet_prefix_len,
+            gateway_ip,
+            gateway_mac,
+            subnet_prefix_len: prefix_len,
         }
     };
     {
         let mut rt = state.routes.lock();
-        rt.sync_connected_and_default(&snap);
+        rt.try_sync_connected_and_default(&snap)?;
         ROOT_FIB_RCU.publish(&rt);
+    }
+    let (changed, our_ip, our_mac, gw) = {
+        let mut cfg = state.config.lock();
+        let changed = cfg.subnet_prefix_len != prefix_len
+            || cfg.gateway_ip != snap.gateway_ip
+            || cfg.gateway_mac != snap.gateway_mac;
+        cfg.subnet_prefix_len = prefix_len;
+        cfg.gateway_ip = snap.gateway_ip;
+        cfg.gateway_mac = snap.gateway_mac;
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        (changed, cfg.our_ip, cfg.our_mac, gw)
+    };
+    if changed {
+        let active_identity = (our_mac != EthAddr::ZERO).then_some(Some((our_ip, our_mac)));
+        flush_root_arp_cache_for_identity(active_identity, gw);
     }
     Ok(())
 }
@@ -4722,13 +5049,41 @@ pub fn root_remove_routes_for_ifindex(ifindex: u32) {
 }
 
 /// Look up an IPv4 destination in the root namespace routing table (lockless RCU fast path).
+///
+/// When `netns_device_hooks` are registered and root no longer owns any physical
+/// NIC (`netns_net_config(0)` is `None`), excludes root's `eth0` IP and
+/// `IFINDEX_ETH0` routes so traffic to the moved IP can route over virtual links
+/// (such as `veth`) instead of looping back locally.
 pub fn root_lookup_v4_route(dst: Ipv4Addr) -> Option<RouteLookupV4> {
+    if crate::socket::netns_device_hooks_registered()
+        && crate::socket::netns_net_config(0).is_none()
+    {
+        return Some(root_lookup_v4_route_excluding_eth0(dst));
+    }
     let state = net_state();
     let our_ip = state.config.lock().our_ip;
     if let Some(hit) = ROOT_FIB_RCU.try_lookup_v4(dst, Some(our_ip)) {
         return Some(hit);
     }
     Some(state.routes.lock().lookup_v4(dst, Some(our_ip)))
+}
+
+/// Look up an IPv4 destination in the root namespace routing table while
+/// excluding `IFINDEX_ETH0` routes and root's `eth0` local IP.
+pub fn root_lookup_v4_route_excluding_eth0(dst: Ipv4Addr) -> RouteLookupV4 {
+    net_state()
+        .routes
+        .lock()
+        .lookup_v4_excluding_ifindex(dst, None, IFINDEX_ETH0)
+}
+
+/// Snapshot all IPv4 routes in the root namespace routing table excluding
+/// `IFINDEX_ETH0` (used when root currently owns no physical NIC).
+pub fn root_list_v4_routes_excluding_eth0() -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteError> {
+    net_state()
+        .routes
+        .lock()
+        .try_list_v4_excluding_ifindex(IFINDEX_ETH0)
 }
 
 /// Delete an IPv4 route from the root namespace routing table optionally scoped to `ifindex`.
@@ -4740,6 +5095,22 @@ pub fn root_del_v4_route_scoped(
 ) -> Result<(), RouteError> {
     let mut rt = net_state().routes.lock();
     let res = rt.del_v4_scoped(dst, prefix_len, gateway, ifindex);
+    if res.is_ok() {
+        ROOT_FIB_RCU.publish(&rt);
+    }
+    res
+}
+
+/// Delete an IPv4 route from the root routing table while excluding hidden
+/// `IFINDEX_ETH0` entries (used when root currently owns no physical NIC).
+pub fn root_del_v4_route_scoped_excluding_eth0(
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    gateway: Option<Ipv4Addr>,
+    ifindex: Option<u32>,
+) -> Result<(), RouteError> {
+    let mut rt = net_state().routes.lock();
+    let res = rt.del_v4_scoped_excluding_eth0(dst, prefix_len, gateway, ifindex);
     if res.is_ok() {
         ROOT_FIB_RCU.publish(&rt);
     }
@@ -4818,6 +5189,146 @@ pub fn network_config() -> NetConfigSnapshot {
         gateway_mac: cfg.gateway_mac,
         subnet_prefix_len: cfg.subnet_prefix_len,
     }
+}
+
+/// Restore a previously captured root [`NetConfigSnapshot`] (including its
+/// static gateway IP/MAC, connected/default routes, and root ARP static
+/// gateway seed). Used by runtime test fixtures that temporarily move `eth0`
+/// away from root on multi-NIC setups where promoting a secondary NIC clears
+/// root's static gateway.
+pub fn restore_root_network_config(snapshot: NetConfigSnapshot) {
+    let state = net_state();
+    {
+        let mut cfg = state.config.lock();
+        cfg.our_ip = snapshot.our_ip;
+        cfg.our_mac = snapshot.our_mac;
+        cfg.gateway_ip = snapshot.gateway_ip;
+        cfg.gateway_mac = snapshot.gateway_mac;
+        cfg.subnet_prefix_len = snapshot.subnet_prefix_len;
+    }
+    let gw = (!snapshot.gateway_ip.is_unspecified() && snapshot.gateway_mac != EthAddr::ZERO)
+        .then_some((snapshot.gateway_ip, snapshot.gateway_mac));
+    flush_root_arp_cache_for_identity(None, gw);
+    {
+        let mut rt = state.routes.lock();
+        let _ = rt.try_sync_connected_and_default(&snapshot);
+        ROOT_FIB_RCU.publish(&rt);
+    }
+}
+
+/// Flush root namespace's live ARP cache (discarding stale neighbor entries
+/// and parked frames carrying a withdrawn IP/MAC) and publish the authorized
+/// active `(our_ip, our_mac)` identity and static gateway policy atomically
+/// under the cache lock.
+fn flush_root_arp_cache_for_identity(
+    active_identity: Option<Option<(Ipv4Addr, EthAddr)>>,
+    gw: Option<(Ipv4Addr, EthAddr)>,
+) {
+    if let Some(cache) = crate::socket::netns_arp_cache(0) {
+        let flushed = cache.lock().clear_all_for_identity(active_identity, gw);
+        drop(flushed);
+    } else if !crate::socket::netns_device_hooks_registered() {
+        let flushed = net_state()
+            .arp
+            .lock()
+            .clear_all_for_identity(active_identity, gw);
+        drop(flushed);
+    }
+}
+
+fn root_arp_allows_identity(our_ip: Ipv4Addr, our_mac: EthAddr) -> bool {
+    if let Some(cache) = crate::socket::netns_arp_cache(0) {
+        cache.lock().allows_identity(our_ip, our_mac)
+    } else if !crate::socket::netns_device_hooks_registered() {
+        net_state().arp.lock().allows_identity(our_ip, our_mac)
+    } else {
+        false
+    }
+}
+
+/// Flush root namespace's live ARP cache and revoke its active `(our_ip, our_mac)`
+/// ARP identity when root loses its last physical NIC, so an in-flight RX poll
+/// carrying a pre-move `frame_cfg` cannot learn a stale dynamic neighbor before
+/// the NIC returns.
+pub fn revoke_root_arp_identity() {
+    flush_root_arp_cache_for_identity(Some(None), None);
+}
+
+/// Rebind root namespace's active `our_mac` to `hw_mac` when root's primary
+/// physical NIC changes (e.g. `eth0` moved out so a secondary NIC became
+/// primary, or a lower-index NIC moved/re-homed back to root).
+///
+/// Allocation-free and infallible: updates `our_mac`, clears stale gateway
+/// IP/MAC and any auto-installed default gateway route, republishes the RCU
+/// FIB, and flushes root's live ARP cache whenever the active NIC identity
+/// changed or was previously revoked on last-NIC loss (even if the same MAC
+/// returned). Returns `true` if `our_mac` changed.
+pub fn rebind_root_primary_mac(hw_mac: EthAddr) -> bool {
+    rebind_root_primary_inner(None, hw_mac)
+}
+
+/// Rebind root namespace's active primary physical device `(primary_idx, hw_mac)`.
+///
+/// Tracks `primary_idx` alongside `hw_mac` so switching between two distinct
+/// physical NICs on different LANs that happen to share the same MAC still
+/// clears stale link-specific gateway and ARP neighbor state.
+pub fn rebind_root_primary_device(primary_idx: u32, hw_mac: EthAddr) -> bool {
+    rebind_root_primary_inner(Some(primary_idx), hw_mac)
+}
+
+fn rebind_root_primary_inner(primary_idx: Option<u32>, hw_mac: EthAddr) -> bool {
+    if hw_mac == EthAddr::ZERO || (hw_mac.0[0] & 0x01) != 0 {
+        return false;
+    }
+    let eth0_mac = crate::device_mac("eth0");
+    let state = net_state();
+    let index_switched = match primary_idx {
+        Some(idx) => {
+            let prev = state.primary_device_idx.swap(idx, Ordering::AcqRel);
+            if prev == u32::MAX {
+                crate::device_index("eth0").map_or(idx != 0, |e0| e0 != idx as usize)
+            } else {
+                prev != idx
+            }
+        }
+        None => false,
+    };
+    let (changed, clear_neighbor_state, our_ip, orig_gw) = {
+        let mut cfg = state.config.lock();
+        let preserved_gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        let mac_changed = cfg.our_mac != hw_mac;
+        let was_zero = cfg.our_mac == EthAddr::ZERO;
+        let moved_off_eth0 = was_zero && eth0_mac.is_some_and(|m| m != hw_mac.0);
+        if mac_changed {
+            cfg.our_mac = hw_mac;
+        }
+        let clear_neighbor = index_switched || (mac_changed && (!was_zero || moved_off_eth0));
+        if clear_neighbor {
+            cfg.gateway_ip = Ipv4Addr::UNSPECIFIED;
+            cfg.gateway_mac = EthAddr::ZERO;
+        }
+        (
+            mac_changed || index_switched,
+            clear_neighbor,
+            cfg.our_ip,
+            preserved_gw,
+        )
+    };
+    if clear_neighbor_state {
+        {
+            let mut rt = state.routes.lock();
+            rt.clear_auto_default_gateway_v4();
+            ROOT_FIB_RCU.publish(&rt);
+        }
+        flush_root_arp_cache_for_identity(Some(Some((our_ip, hw_mac))), None);
+    } else if !root_arp_allows_identity(our_ip, hw_mac) {
+        // Root previously lost its last physical NIC (revoking its ARP
+        // identity) and has now reacquired the same NIC. Restore authorization
+        // on a clean cache.
+        flush_root_arp_cache_for_identity(Some(Some((our_ip, hw_mac))), orig_gw);
+    }
+    changed
 }
 
 /// D3 NETNS-CONFIG: Resolve the network configuration the TX path must use
@@ -4956,6 +5467,7 @@ struct ProbeIntent {
     our_ip: Ipv4Addr,
     target_ip: Ipv4Addr,
     net_ns_id: u64,
+    tx_device_pin: Option<(u32, u64)>,
 }
 
 /// D3 PENDING-FRAME v2: the resolver's routing outcome. An on-link miss is
@@ -4967,9 +5479,9 @@ enum ResolvedDst {
     /// A deliverable L2 destination (neighbor entry, or the configured
     /// gateway for off-link routes).
     Mac(EthAddr),
-    /// On-link destination with no neighbor entry in a LIVE per-ns cache —
-    /// park-and-probe territory.
-    OnLinkMiss,
+    /// On-link destination or custom next-hop gateway IP with no neighbor entry
+    /// in a LIVE per-ns cache — park-and-probe territory for the carried IP.
+    OnLinkMiss(Ipv4Addr),
 }
 
 /// Resolve the L2 destination for `dst_ip` in namespace `net_ns_id`.
@@ -5031,7 +5543,7 @@ pub fn resolve_dst_mac(
 ) -> Result<EthAddr, TxError> {
     match resolve_dst_mac_inner(dst_ip, cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => Ok(mac),
-        ResolvedDst::OnLinkMiss => Err(TxError::NeighborUnresolved),
+        ResolvedDst::OnLinkMiss(_) => Err(TxError::NeighborUnresolved),
     }
 }
 
@@ -5076,6 +5588,11 @@ fn resolve_dst_mac_inner(
         }
     }
 
+    let has_static_gateway = !cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO;
+    if hop == NextHop::Gateway && custom_gw.is_none() && !has_static_gateway {
+        return Err(TxError::Unreachable);
+    }
+
     // Use actual kernel time for ARP cache TTL checks.
     // Previously hardcoded to 0, causing dynamic entries to never expire.
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
@@ -5085,12 +5602,20 @@ fn resolve_dst_mac_inner(
     match crate::socket::netns_arp_cache(net_ns_id) {
         Some(cache) => {
             let mut cache = cache.lock();
+            if !cache.allows_identity(cfg.our_ip, cfg.our_mac) {
+                return Err(TxError::FirewallDenied);
+            }
 
-            // Ensure gateway is always in cache. D3 NETNS-CONFIG:
-            // authoritative seed — the caller's config snapshot outranks
-            // the cache, healing a stale post-reconfiguration gateway
-            // entry (see ArpCache::seed_static_gateway).
-            let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            // Seed the static gateway mapping ONLY when a concrete gateway IP
+            // and MAC pair were explicitly configured for this link. Address-only
+            // configs (`gateway_ip = 0.0.0.0`, `gateway_mac = 00:..:00`) leave
+            // ARP unseeded so on-link peers and dynamically added gateways
+            // resolve through real ARP instead of a fabricated MAC.
+            if has_static_gateway {
+                let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            } else {
+                cache.clear_static_gateways();
+            }
 
             if needs_arp {
                 if let Some(mac) = cache.lookup(arp_target, now_ms) {
@@ -5099,7 +5624,7 @@ fn resolve_dst_mac_inner(
                 // v2: no fallback, no metering, no probe claims — the TX
                 // path parks post-gate; the pub seam maps this to
                 // NeighborUnresolved.
-                return Ok(ResolvedDst::OnLinkMiss);
+                return Ok(ResolvedDst::OnLinkMiss(arp_target));
             }
         }
         None if net_ns_id == 0 && !crate::socket::netns_device_hooks_registered() => {
@@ -5112,12 +5637,15 @@ fn resolve_dst_mac_inner(
             // cache-free arm below.
             let state = net_state();
             let mut cache = state.arp.lock();
+            if !cache.allows_identity(cfg.our_ip, cfg.our_mac) {
+                return Err(TxError::FirewallDenied);
+            }
 
-            // Ensure gateway is always in cache. D3 NETNS-CONFIG:
-            // authoritative seed — the caller's config snapshot outranks
-            // the cache, healing a stale post-reconfiguration gateway
-            // entry (see ArpCache::seed_static_gateway).
-            let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            if has_static_gateway {
+                let _ = cache.seed_static_gateway(cfg.gateway_ip, cfg.gateway_mac, now_ms);
+            } else {
+                cache.clear_static_gateways();
+            }
 
             if needs_arp {
                 if let Some(mac) = cache.lookup(arp_target, now_ms) {
@@ -5176,6 +5704,9 @@ mod tx_auth {
     /// physical-TX site must route through this type.
     pub(super) struct AuthorizedTxDevice {
         dev: NetDeviceHandle,
+        device_index: u32,
+        owner_ns_id: u64,
+        ownership_gen: u64,
     }
 
     impl AuthorizedTxDevice {
@@ -5189,56 +5720,202 @@ mod tx_auth {
         /// dropping the token's Arc clone never runs a device destructor — re-audit
         /// destructor timing if hot-unregister is ever added.
         ///
-        /// revocation contract (safe-scope): authority is granted at MINT
-        /// time; a later `remove_device`/`move_device` is NOT synchronous with an
-        /// already-minted token (in-flight window = this one enqueue). No concurrent
-        /// production mutator exists today: `move_device` is CAP-gated and unwired
-        /// to any syscall, and the only runtime add/remove_device callers are the
-        /// single-threaded boot-time runtime tests. A sink re-check here (to honor
-        /// in-kernel reassignment landing after mint) is deferred to Phase I.3
-        /// (NETNS-DATAPLANE-CONFIG) and requires an ownership-generation / token-
-        /// pinning design: a naive re-check would upgrade a `NET_NS_BY_ID` Weak
-        /// whose last-ref drop could run `NetNamespace::Drop` teardown under the
-        /// per-socket `operation` spinlock the TCP reply sinks hold — so the safe
-        /// closure is: check at mint, carry the verified handle, no namespace lock
-        /// at the sink.
+        /// Phase I.3 revocation contract: the token captures `(device_index,
+        /// owner_ns_id, ownership_gen)` at mint time and performs a lock-free
+        /// non-blocking atomic re-check inside `self.dev.lock()` right before
+        /// `device.transmit(buf)` (never acquires namespace locks or upgrades
+        /// `Weak<NetNamespace>` refs). Paired with `quiesce_device_tx()` after
+        /// `move_device` bumps the seqlock generation, no frame from a prior
+        /// owner can be enqueued after `move_device` returns.
         pub(super) fn capabilities(&self) -> crate::DeviceCaps {
             self.dev.lock().capabilities()
         }
 
+        /// Return `(device_index, ownership_gen)` for pinning deferred frames
+        /// across ARP resolution.
+        #[inline]
+        pub(super) fn device_pin(&self) -> (u32, u64) {
+            (self.device_index, self.ownership_gen)
+        }
+
+        /// Check whether this token resolves the exact `(device_index,
+        /// ownership_gen)` captured when a deferred frame was queued.
+        #[inline]
+        pub(super) fn matches_pin(&self, device_index: u32, ownership_gen: u64) -> bool {
+            self.device_index == device_index && self.ownership_gen == ownership_gen
+        }
+
+        /// Lock-free seqlock verification that this token's `(device_index,
+        /// owner_ns_id, ownership_gen)` still matches current physical device
+        /// ownership and is not gated behind a primary-NIC rebind (safe to
+        /// call while holding an ARP cache mutex).
+        #[inline]
+        pub(super) fn ownership_still_valid(&self) -> bool {
+            crate::socket::netns_device_ownership_matches(
+                self.device_index,
+                self.owner_ns_id,
+                self.ownership_gen,
+            ) && crate::socket::netns_device_tx_gate_open(self.device_index)
+        }
+
         pub(super) fn transmit_ref(&self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
             let mut device = self.dev.lock();
+            if !crate::socket::netns_device_ownership_matches(
+                self.device_index,
+                self.owner_ns_id,
+                self.ownership_gen,
+            ) || !crate::socket::netns_device_tx_gate_open(self.device_index)
+            {
+                return Err((TxError::FirewallDenied, buf));
+            }
+            if !super::flush_rx_boundary_under_device_lock(
+                &mut **device,
+                self.device_index as usize,
+                self.owner_ns_id,
+                self.ownership_gen,
+                super::rx_ingress_pool_if_ready(),
+            ) {
+                return Err((TxError::LinkDown, buf));
+            }
             device.transmit(buf)
         }
 
         pub(super) fn transmit(self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
-            let mut device = self.dev.lock();
-            device.transmit(buf)
+            self.transmit_ref(buf)
         }
     }
 
     /// Resolve the egress device for `net_ns_id`, fail-closed, minting a token only
-    /// when the namespace owns the device.
+    /// when the namespace stably owns the device.
+    ///
+    /// Fast-paths `"eth0"` when owned by `net_ns_id`, and falls back to scanning
+    /// registered devices `0..MAX_NET_DEVICES` so namespaces owning a secondary
+    /// physical device (e.g. `eth1` moved via `sys_move_net_device`) can also
+    /// transmit through their owned NIC without widening the `tx_auth` boundary.
     pub(super) fn resolve_authorized_tx_device(
         net_ns_id: u64,
     ) -> Result<AuthorizedTxDevice, TxError> {
-        let (dev, index) = match crate::get_device_with_index("eth0") {
-            Some(pair) => pair,
-            None => return Err(TxError::LinkDown),
-        };
-        // Checked narrowing: a theoretical > u32::MAX index must deny, never alias
-        // another device's index (fail-closed).
-        let index = match u32::try_from(index) {
-            Ok(index) => index,
-            Err(_) => return Err(TxError::FirewallDenied),
-        };
-        if !crate::socket::netns_owns_device(net_ns_id, index) {
-            return Err(TxError::FirewallDenied);
+        resolve_authorized_tx_device_for_src_mac(net_ns_id, None)
+    }
+
+    /// Resolve the egress device for `net_ns_id` optionally pinned to a
+    /// pre-captured Ethernet source MAC (`required_src_mac`).
+    ///
+    /// When `required_src_mac` is supplied (e.g. for stack-generated frames,
+    /// ARP probes, and drained pending-frame batches):
+    /// - Multi-NIC environments require the selected physical device's hardware
+    ///   MAC to match `required_src_mac` even on the `"eth0"` fast path so a
+    ///   frame built for one NIC/LAN can never egress out a different NIC.
+    /// - Single-NIC environments preserve synthetic test MAC configurations
+    ///   (`net_ns_tx_isolation`) while still checking `live_cfg.our_mac` in
+    ///   `transmit_prepared_reply`.
+    pub(super) fn resolve_authorized_tx_device_for_src_mac(
+        net_ns_id: u64,
+        required_src_mac: Option<[u8; 6]>,
+    ) -> Result<AuthorizedTxDevice, TxError> {
+        let mut saw_any_device = false;
+        let reg_count = crate::device_count().min(crate::MAX_NET_DEVICES);
+        if let Some((dev, index)) = crate::get_device_with_index("eth0") {
+            saw_any_device = true;
+            if let Ok(index) = u32::try_from(index) {
+                if crate::socket::netns_owns_device(net_ns_id, index) {
+                    if let Some((owner_ns_id, ownership_gen)) =
+                        crate::socket::netns_device_ownership(index)
+                    {
+                        if owner_ns_id == net_ns_id {
+                            if !crate::socket::netns_device_tx_gate_open(index) {
+                                return Err(TxError::FirewallDenied);
+                            }
+                            let mac_ok = match required_src_mac {
+                                Some(src_mac) => {
+                                    let dev_mac = dev.lock().mac_address();
+                                    dev_mac == [0u8; 6] || dev_mac == src_mac
+                                }
+                                None => true,
+                            };
+                            if mac_ok
+                                && crate::socket::netns_device_ownership_matches(
+                                    index,
+                                    owner_ns_id,
+                                    ownership_gen,
+                                )
+                                && crate::socket::netns_device_tx_gate_open(index)
+                            {
+                                return Ok(AuthorizedTxDevice {
+                                    dev,
+                                    device_index: index,
+                                    owner_ns_id,
+                                    ownership_gen,
+                                });
+                            }
+                            return Err(TxError::FirewallDenied);
+                        }
+                    }
+                }
+            }
         }
-        Ok(AuthorizedTxDevice { dev })
+
+        if reg_count == 0 && !saw_any_device {
+            return Err(TxError::LinkDown);
+        }
+        let mut expected_mac: Option<[u8; 6]> = required_src_mac;
+        for idx in 0..reg_count {
+            let idx_u32 = idx as u32;
+            let Some((owner_ns_id, ownership_gen)) = crate::socket::netns_device_ownership(idx_u32)
+            else {
+                continue;
+            };
+            if owner_ns_id != net_ns_id {
+                continue;
+            }
+            if !crate::socket::netns_owns_device(net_ns_id, idx_u32) {
+                continue;
+            }
+            if !crate::socket::netns_device_tx_gate_open(idx_u32) {
+                return Err(TxError::FirewallDenied);
+            }
+            let Some((dev, reg_idx)) = crate::get_device_by_index_for_tx(idx) else {
+                continue;
+            };
+            if reg_idx != idx {
+                continue;
+            }
+            // Bind fallback NIC selection to the frame's source MAC (when
+            // supplied) or the namespace's configured MAC so TX can never
+            // stamp one NIC's MAC onto a different physical device.
+            let configured_mac = match expected_mac {
+                Some(mac) => mac,
+                None => {
+                    let Ok(cfg) = super::tx_net_config(net_ns_id) else {
+                        return Err(TxError::LinkDown);
+                    };
+                    if cfg.our_mac.0 == [0u8; 6] {
+                        return Err(TxError::LinkDown);
+                    }
+                    expected_mac = Some(cfg.our_mac.0);
+                    cfg.our_mac.0
+                }
+            };
+            if dev.lock().mac_address() != configured_mac {
+                return Err(TxError::FirewallDenied);
+            }
+            if !crate::socket::netns_device_ownership_matches(idx_u32, owner_ns_id, ownership_gen)
+                || !crate::socket::netns_device_tx_gate_open(idx_u32)
+            {
+                return Err(TxError::FirewallDenied);
+            }
+            return Ok(AuthorizedTxDevice {
+                dev,
+                device_index: idx_u32,
+                owner_ns_id,
+                ownership_gen,
+            });
+        }
+
+        Err(TxError::FirewallDenied)
     }
 }
-use tx_auth::resolve_authorized_tx_device;
+use tx_auth::{resolve_authorized_tx_device, resolve_authorized_tx_device_for_src_mac};
 
 /// Select the IPv4 source address for an outbound packet from a socket.
 ///
@@ -5348,7 +6025,18 @@ fn resolve_virtual_egress_meta(
         Some((mtu, ip, mac))
     } else if crate::vlan::is_vlan_ifindex(ifindex) {
         let v = crate::vlan::resolve_vlan_tx(ns_id, ifindex)?;
-        Some((v.mtu, v.src_ip, v.mac))
+        let effective_mtu = if v.parent_ifindex == crate::route::IFINDEX_ETH0 {
+            v.mtu.min(crate::socket::netns_eth0_mtu(ns_id))
+        } else if crate::veth::is_veth_ifindex(v.parent_ifindex) {
+            crate::veth::resolve_veth_tx_peer(ns_id, v.parent_ifindex)
+                .map_or(v.mtu, |peer| v.mtu.min(peer.mtu))
+        } else if crate::tuntap::is_tuntap_ifindex(v.parent_ifindex) {
+            crate::tuntap::resolve_tuntap_tx(ns_id, v.parent_ifindex)
+                .map_or(v.mtu, |(_, parent_mtu, _, _)| v.mtu.min(parent_mtu))
+        } else {
+            v.mtu
+        };
+        Some((effective_mtu, v.src_ip, v.mac))
     } else {
         None
     }
@@ -5530,11 +6218,7 @@ fn dispatch_ipv4_out_virtual(
             if !crate::socket::netns_eth0_is_up(ns_id) {
                 return false;
             }
-            let eth0_mtu = if ns_id == 0 {
-                root_eth0_mtu()
-            } else {
-                DEFAULT_ETH_MTU
-            };
+            let eth0_mtu = crate::socket::netns_eth0_mtu(ns_id);
             if ip_pkt.len() > eth0_mtu as usize {
                 return false;
             }
@@ -5544,6 +6228,18 @@ fn dispatch_ipv4_out_virtual(
             if cfg.our_mac.0 == [0u8; 6] {
                 return false;
             }
+            // Acquire the authorized physical TX token and re-verify `cfg`
+            // BEFORE neighbor/ARP resolution (matching `forward_ipv4_out_eth0`)
+            // so a concurrent primary-NIC promotion cannot pair an old LAN's
+            // neighbor MAC with a newly promoted NIC sharing the same MAC.
+            let Ok(dev) = resolve_authorized_tx_device_for_src_mac(ns_id, Some(target.mac.0))
+            else {
+                return false;
+            };
+            if tx_net_config(ns_id).ok() != Some(cfg) {
+                return false;
+            }
+            let dev_pin = dev.device_pin();
             let dst_mac = parse_ipv4(ip_pkt.as_slice())
                 .ok()
                 .map(|(hdr, _, _)| {
@@ -5570,10 +6266,7 @@ fn dispatch_ipv4_out_virtual(
             let tx_ok = if is_forwarded {
                 // Forwarded packets already passed firewall + NF_INET_FORWARD +
                 // NF_INET_POST_ROUTING in `route_forwarded_ipv4_step`; transmit
-                // directly on `eth0` without erroneously firing `NF_INET_LOCAL_OUT`.
-                let Ok(dev) = resolve_authorized_tx_device(ns_id) else {
-                    return false;
-                };
+                // directly on `eth0` using the pinned token acquired above.
                 let Ok(dma) = alloc_dma_buffer(DMA_PAGE_SIZE) else {
                     return false;
                 };
@@ -5586,7 +6279,10 @@ fn dispatch_ipv4_out_virtual(
                 data.copy_from_slice(frame.as_slice());
                 dev.transmit(buf).is_ok()
             } else {
-                let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+                drop(dev);
+                let mut reply = PreparedReply::new(frame)
+                    .with_deferred_outbound()
+                    .with_tx_device_pin(dev_pin);
                 reply.set_out_ifindex(out_ifindex);
                 if let Some(g) = nft_checked_gen {
                     reply.mark_nft_checked(g);
@@ -5815,7 +6511,8 @@ struct VethHop {
 
 /// Forward an already-built IPv4 packet out `eth0` in `net_ns_id`.
 fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
-    if ip_pkt.is_empty() || ip_pkt.len() > DEFAULT_MTU {
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+    if ip_pkt.is_empty() || ip_pkt.len() > eth0_mtu {
         return Err(TxError::InvalidBuffer);
     }
     let (ip_hdr, _, _) = parse_ipv4(ip_pkt).map_err(|_| TxError::InvalidBuffer)?;
@@ -5823,13 +6520,54 @@ fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
     if cfg.our_mac == EthAddr::ZERO {
         return Err(TxError::LinkDown);
     }
-    let dev = resolve_authorized_tx_device(net_ns_id)?;
+    let dev = resolve_authorized_tx_device_for_src_mac(net_ns_id, Some(cfg.our_mac.0))?;
+    if tx_net_config(net_ns_id)? != cfg {
+        return Err(TxError::FirewallDenied);
+    }
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(TxError::LinkDown);
     }
     let dst_mac = match resolve_dst_mac_inner(ip_hdr.dst, &cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => mac,
-        ResolvedDst::OnLinkMiss => return Err(TxError::NeighborUnresolved),
+        ResolvedDst::OnLinkMiss(arp_target) => {
+            // Trigger a rate-limited, device-pinned ARP probe for the missing
+            // on-link peer or gateway so forwarded traffic on a moved NIC
+            // without a static gateway MAC resolves instead of staying
+            // blackholed.
+            if let Some(cache) = crate::socket::netns_arp_cache(net_ns_id) {
+                let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+                let stats = &RX_INGRESS_NET_STATS;
+                let probe = {
+                    let mut guard = cache.lock();
+                    if dev.ownership_still_valid() && guard.allows_identity(cfg.our_ip, cfg.our_mac)
+                    {
+                        match guard.admit_probe(arp_target, now_ms) {
+                            crate::arp::ProbeAdmission::Admitted => Some(ProbeIntent {
+                                our_mac: cfg.our_mac,
+                                our_ip: cfg.our_ip,
+                                target_ip: arp_target,
+                                net_ns_id,
+                                tx_device_pin: Some(dev.device_pin()),
+                            }),
+                            crate::arp::ProbeAdmission::DuplicateSuppressed => {
+                                stats.arp_stats.inc_probe_duplicate_suppressed();
+                                None
+                            }
+                            crate::arp::ProbeAdmission::RateLimited => {
+                                stats.arp_stats.inc_probe_rate_limited();
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(intent) = probe {
+                    emit_arp_probe(intent);
+                }
+            }
+            return Err(TxError::NeighborUnresolved);
+        }
     };
     let frame =
         try_build_ethernet_frame_from_parts(dst_mac, cfg.our_mac, ETHERTYPE_IPV4, &[ip_pkt])
@@ -6849,6 +7587,7 @@ enum LoopbackBacklogItem {
         our_mac: EthAddr,
         our_ip: Ipv4Addr,
         now_ms: u64,
+        ingress_pin: Option<(u32, u64)>,
         frame: WirePacket,
     },
 }
@@ -7661,8 +8400,18 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
             our_mac,
             our_ip,
             now_ms,
+            ingress_pin,
             frame,
         } => {
+            if let Some((pin_idx, pin_gen)) = ingress_pin {
+                if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id.0, pin_gen)
+                    || !crate::socket::netns_device_tx_gate_open(pin_idx)
+                {
+                    // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                    XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
             let parent_ifindex = crate::vlan::lookup_vlan_by_index(net_ns_id.0, rx_ifindex)
                 .map(|v| v.parent_ifindex)
                 .unwrap_or(rx_ifindex);
@@ -7675,7 +8424,12 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 now_ms,
                 false,
                 parent_ifindex,
+                ingress_pin,
             ) {
+                let reply = match ingress_pin {
+                    Some(pin) => reply.with_tx_device_pin(pin),
+                    None => reply,
+                };
                 let tx_ok = if parent_ifindex == crate::route::IFINDEX_ETH0 {
                     transmit_prepared_reply(reply, now_ms, stats).is_ok()
                 } else if let Ok(reply_copy) =
@@ -7688,11 +8442,12 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                         stats,
                         false,
                         move || {
-                            xdp_transmit_eth_frame(
+                            xdp_transmit_eth_frame_pinned(
                                 net_ns_id.0,
                                 rx_ifindex,
                                 reply_copy.as_slice(),
                                 now_ms,
+                                ingress_pin,
                             )
                         },
                     )
@@ -9260,6 +10015,35 @@ fn build_frame_and_transmit_with_gso_tos_if(
     gso_mss: Option<u16>,
     out_ifindex_override: Option<u32>,
 ) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if_pinned(
+        proto,
+        src_ip_hint,
+        dst_ip,
+        payload,
+        net_ns_id,
+        tcp_binding,
+        ttl,
+        dscp_ecn,
+        gso_mss,
+        out_ifindex_override,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_and_transmit_with_gso_tos_if_pinned(
+    proto: Ipv4Proto,
+    src_ip_hint: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    payload: &[u8],
+    net_ns_id: u64,
+    tcp_binding: Option<TcpReplyBinding>,
+    ttl: u8,
+    dscp_ecn: u8,
+    gso_mss: Option<u16>,
+    out_ifindex_override: Option<u32>,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
         return Err(TxError::InvalidBuffer);
     }
@@ -9271,57 +10055,79 @@ fn build_frame_and_transmit_with_gso_tos_if(
     let transport =
         validate_transport_payload(proto, payload).map_err(|_| TxError::InvalidBuffer)?;
 
+    // Physically pinned segments (e.g., queued in the TCP pacing qdisc on a
+    // specific physical NIC and ownership generation) must fail closed before
+    // route dispatch if their pinned device/generation moved, and must never
+    // fall back to virtual-interface or loopback delivery.
+    if let Some((pin_idx, pin_gen)) = tx_device_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+            return Err(TxError::FirewallDenied);
+        }
+    }
+
     // Honor explicit IP_PKTINFO `ipi_ifindex` egress override before default route selection.
-    let forced_eth0 = match out_ifindex_override.filter(|&i| i != 0) {
-        Some(ifidx) if dst_ip.is_loopback() => {
-            if ifidx != crate::route::IFINDEX_LO {
-                return Err(TxError::Unreachable);
-            }
-            false
+    // Separate an explicit `IFINDEX_ETH0` override (which restricts the source
+    // IP to `cfg_pre.our_ip`) from a physical `tx_device_pin` (e.g., paced TCP
+    // segments whose socket is legitimately bound to a local virtual interface
+    // address routed over `eth0`).
+    let explicit_eth0_override = if tx_device_pin.is_some() {
+        if dst_ip.is_loopback() {
+            return Err(TxError::FirewallDenied);
         }
-        Some(ifidx) if ifidx == crate::route::IFINDEX_LO => {
-            if !netns_has_live_loopback(net_ns_id) {
-                return Err(TxError::LinkDown);
+        out_ifindex_override == Some(crate::route::IFINDEX_ETH0)
+    } else {
+        match out_ifindex_override.filter(|&i| i != 0) {
+            Some(ifidx) if dst_ip.is_loopback() => {
+                if ifidx != crate::route::IFINDEX_LO {
+                    return Err(TxError::Unreachable);
+                }
+                false
             }
-            let local_eth0 = tx_net_config(net_ns_id)
-                .ok()
-                .is_some_and(|cfg| cfg.our_ip == dst_ip);
-            if !is_local_virtual_ip(net_ns_id, dst_ip) && !local_eth0 {
-                return Err(TxError::Unreachable);
+            Some(ifidx) if ifidx == crate::route::IFINDEX_LO => {
+                if !netns_has_live_loopback(net_ns_id) {
+                    return Err(TxError::LinkDown);
+                }
+                let local_eth0 = tx_net_config(net_ns_id)
+                    .ok()
+                    .is_some_and(|cfg| cfg.our_ip == dst_ip);
+                if !is_local_virtual_ip(net_ns_id, dst_ip) && !local_eth0 {
+                    return Err(TxError::Unreachable);
+                }
+                let effective_src = src_ip_hint
+                    .filter(|ip| !ip.is_unspecified())
+                    .unwrap_or(dst_ip);
+                return transmit_loopback(
+                    proto,
+                    effective_src,
+                    dst_ip,
+                    payload,
+                    transport,
+                    net_ns_id,
+                    tcp_binding,
+                    ttl,
+                    dscp_ecn,
+                );
             }
-            let effective_src = src_ip_hint
-                .filter(|ip| !ip.is_unspecified())
-                .unwrap_or(dst_ip);
-            return transmit_loopback(
-                proto,
-                effective_src,
-                dst_ip,
-                payload,
-                transport,
-                net_ns_id,
-                tcp_binding,
-                ttl,
-                dscp_ecn,
-            );
+            Some(ifidx) if ifidx == crate::route::IFINDEX_ETH0 => true,
+            Some(ifidx) if crate::is_virtual_ifindex(ifidx) => {
+                return transmit_veth(
+                    proto,
+                    src_ip_hint,
+                    dst_ip,
+                    payload,
+                    transport,
+                    net_ns_id,
+                    ifidx,
+                    tcp_binding,
+                    ttl,
+                    dscp_ecn,
+                );
+            }
+            Some(_) => return Err(TxError::Unreachable),
+            None => false,
         }
-        Some(ifidx) if ifidx == crate::route::IFINDEX_ETH0 => true,
-        Some(ifidx) if crate::is_virtual_ifindex(ifidx) => {
-            return transmit_veth(
-                proto,
-                src_ip_hint,
-                dst_ip,
-                payload,
-                transport,
-                net_ns_id,
-                ifidx,
-                tcp_binding,
-                ttl,
-                dscp_ecn,
-            );
-        }
-        Some(_) => return Err(TxError::Unreachable),
-        None => false,
     };
+    let force_physical_egress = explicit_eth0_override || tx_device_pin.is_some();
 
     // Per-namespace loopback (`lo`) delivery for 127.0.0.0/8.
     // Every live namespace owns its own loopback interface even without `eth0`
@@ -9347,8 +10153,8 @@ fn build_frame_and_transmit_with_gso_tos_if(
     }
 
     // Self-addressed traffic to any local virtual interface IP loops back within the same namespace
-    // unless caller explicitly pinned egress to `eth0`.
-    if !forced_eth0 && is_local_virtual_ip(net_ns_id, dst_ip) {
+    // unless caller explicitly pinned egress to `eth0` or a physical device token.
+    if !force_physical_egress && is_local_virtual_ip(net_ns_id, dst_ip) {
         if !netns_has_live_loopback(net_ns_id) {
             return Err(TxError::LinkDown);
         }
@@ -9370,9 +10176,10 @@ fn build_frame_and_transmit_with_gso_tos_if(
 
     // Check per-namespace routing table for a virtual egress route (`veth`, `bridge`,
     // or `tuntap`) BEFORE requiring `eth0` config, so child namespaces without `eth0`
-    // can communicate (skipped when caller explicitly requested `eth0`).
+    // can communicate (skipped when caller explicitly requested `eth0` or pinned a
+    // physical device token).
     let eth0_ip_opt = tx_net_config(net_ns_id).ok().map(|c| c.our_ip);
-    if !forced_eth0 {
+    if !force_physical_egress {
         if let Some(
             crate::route::RouteLookupV4::OnLink { ifindex }
             | crate::route::RouteLookupV4::Gateway { ifindex, .. },
@@ -9414,6 +10221,9 @@ fn build_frame_and_transmit_with_gso_tos_if(
     // checksum-zeroed coalesced GSO super-segment to loopback; fall back to
     // individual checksummed MSS segments instead.
     if next_hop(dst_ip, &cfg_pre) == NextHop::Local {
+        if tx_device_pin.is_some() {
+            return Err(TxError::FirewallDenied);
+        }
         if gso_mss.is_some() {
             return Err(TxError::InvalidBuffer);
         }
@@ -9435,11 +10245,24 @@ fn build_frame_and_transmit_with_gso_tos_if(
 
     // External Ethernet MTU limit (relaxed up to single-page GSO super-frame leaving
     // DEFAULT_HEADROOM bytes so `NetBuf::new(dma, frame.len(), DEFAULT_HEADROOM, 0)` fits).
-    let max_eth_l4 = if gso_mss.is_some() {
+    // For TCP GSO, clamp `gso_mss` to the namespace `eth0` MTU minus IPv4 and full TCP
+    // header (including options) so neither hardware TSO nor software GSO emits an
+    // oversized wire frame.
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+    let effective_gso_mss = match gso_mss {
+        Some(mss) if proto == Ipv4Proto::Tcp => {
+            let tcp_hdr_len = usize::from((payload[12] >> 4) & 0x0f) * 4;
+            let clamped = clamp_tcp_gso_mss_for_mtu(eth0_mtu, tcp_hdr_len, mss)
+                .ok_or(TxError::InvalidBuffer)?;
+            Some(clamped)
+        }
+        other => other,
+    };
+    let max_eth_l4 = if effective_gso_mss.is_some() {
         DMA_PAGE_SIZE
             .saturating_sub(crate::DEFAULT_HEADROOM + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN)
     } else {
-        DEFAULT_MTU
+        eth0_mtu.saturating_sub(IPV4_HEADER_MIN_LEN)
     };
     if payload.len() > max_eth_l4 {
         return Err(TxError::InvalidBuffer);
@@ -9451,14 +10274,34 @@ fn build_frame_and_transmit_with_gso_tos_if(
     // allocator/cache resources on a denied path.  The token is retained for
     // the complete send and is the same device object used by the final
     // transmit closure, eliminating a check/use gap.
-    let dev = resolve_authorized_tx_device(net_ns_id)?;
+    if let Some((pin_idx, pin_gen)) = tx_device_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+            return Err(TxError::FirewallDenied);
+        }
+    }
+    let dev = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg_pre.our_mac != EthAddr::ZERO).then_some(cfg_pre.our_mac.0),
+    )?;
+    if let Some((pin_idx, pin_gen)) = tx_device_pin {
+        if !dev.matches_pin(pin_idx, pin_gen) {
+            return Err(TxError::FirewallDenied);
+        }
+    }
+    // Re-verify the addressing/gateway snapshot after minting `dev` (whose TX
+    // rebind gate was observed open with Acquire ordering) so a send that
+    // snapshotted `cfg_pre` before a primary-NIC switch cannot pair the old
+    // LAN's gateway MAC with the newly promoted NIC.
+    if tx_net_config(net_ns_id)? != cfg_pre {
+        return Err(TxError::FirewallDenied);
+    }
     if !crate::socket::netns_eth0_is_up(net_ns_id) {
         return Err(TxError::LinkDown);
     }
 
     let eth_src = match src_ip_hint.filter(|ip| !ip.is_unspecified()) {
         Some(s) => {
-            if s.is_loopback() || (forced_eth0 && s != cfg_pre.our_ip) {
+            if s.is_loopback() || (explicit_eth0_override && s != cfg_pre.our_ip) {
                 return Err(TxError::Unreachable);
             }
             if s != cfg_pre.our_ip && !is_local_virtual_ip(net_ns_id, s) {
@@ -9563,7 +10406,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
     // the resolved HIT path.
     let dst_mac = match resolve_dst_mac_inner(dst_ip, &cfg, net_ns_id)? {
         ResolvedDst::Mac(mac) => mac,
-        ResolvedDst::OnLinkMiss => {
+        ResolvedDst::OnLinkMiss(arp_target) => {
             if gso_mss.is_some() {
                 // Never park a checksum-zeroed coalesced GSO super-segment across
                 // ARP resolution because `transmit_prepared_reply` transmits parked
@@ -9573,9 +10416,11 @@ fn build_frame_and_transmit_with_gso_tos_if(
                 return Err(TxError::InvalidBuffer);
             }
             return park_on_link_miss(
+                dev,
                 proto,
                 eth_src,
                 dst_ip,
+                arp_target,
                 payload,
                 transport,
                 net_ns_id,
@@ -9642,7 +10487,7 @@ fn build_frame_and_transmit_with_gso_tos_if(
                 return Err(TxError::FirewallDenied);
             }
         }
-        transmit_eth0_with_offload(&dev, net_ns_id, buf, proto, gso_mss)
+        transmit_eth0_with_offload(&dev, net_ns_id, buf, proto, effective_gso_mss)
     };
 
     #[cfg(feature = "conntrack")]
@@ -9768,6 +10613,41 @@ fn preflight_prepared_reply(reply: &PreparedReply, now_ms: u64) -> Result<u64, T
     if reply.is_empty() || reply.len() > DMA_PAGE_SIZE {
         return Err(TxError::InvalidBuffer);
     }
+    // Recheck the live namespace `eth0` MTU for prepared IPv4/IPv6 frames
+    // (accounting for Ethernet and any 802.1Q VLAN tag) so frames parked
+    // before an MTU decrease are rejected prior to queue submission.
+    if reply.frame.len() >= ETH_HEADER_SIZE {
+        let ethertype = u16::from_be_bytes([reply.frame[12], reply.frame[13]]);
+        let ip_payload_len = if ethertype == ETHERTYPE_IPV4 || ethertype == ETHERTYPE_IPV6 {
+            Some(reply.frame.len() - ETH_HEADER_SIZE)
+        } else if ethertype == crate::ethernet::ETHERTYPE_VLAN
+            && reply.frame.len() >= ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN
+        {
+            let inner = u16::from_be_bytes([reply.frame[16], reply.frame[17]]);
+            if inner == ETHERTYPE_IPV4 || inner == ETHERTYPE_IPV6 {
+                Some(reply.frame.len() - (ETH_HEADER_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ip_len) = ip_payload_len {
+            let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+            if ip_len > eth0_mtu {
+                return Err(TxError::InvalidBuffer);
+            }
+            if reply.out_ifindex != 0 && crate::vlan::is_vlan_ifindex(reply.out_ifindex) {
+                if let Some((vlan_mtu, _, _)) =
+                    resolve_virtual_egress_meta(net_ns_id, reply.out_ifindex)
+                {
+                    if ip_len > vlan_mtu as usize {
+                        return Err(TxError::InvalidBuffer);
+                    }
+                }
+            }
+        }
+    }
     match egress_firewall_allows_prepared(
         reply,
         net_ns_id,
@@ -9804,12 +10684,55 @@ pub fn transmit_prepared_reply(
     // Retryable(FirewallDenied, reply)): it hands the admitted owner back so
     // the caller decides to drop; callers must treat FirewallDenied as a
     // terminal policy verdict, not a transient queue state.
-    let dev = match resolve_authorized_tx_device(net_ns_id) {
+    let frame_src_mac = if reply.frame.len() >= ETH_HEADER_SIZE {
+        let mut m = [0u8; 6];
+        m.copy_from_slice(&reply.frame[6..12]);
+        Some(m)
+    } else {
+        None
+    };
+    if let Some((pin_idx, pin_gen)) = reply.tx_device_pin {
+        if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
+            return Err(PreparedReplyTxError::Retryable(
+                TxError::FirewallDenied,
+                reply,
+            ));
+        }
+    }
+    let dev = match resolve_authorized_tx_device_for_src_mac(net_ns_id, frame_src_mac) {
         Ok(dev) => dev,
         Err(error) => {
             return Err(PreparedReplyTxError::Retryable(error, reply));
         }
     };
+    if let Some((pin_idx, pin_gen)) = reply.tx_device_pin {
+        if !dev.matches_pin(pin_idx, pin_gen) {
+            return Err(PreparedReplyTxError::Retryable(
+                TxError::FirewallDenied,
+                reply,
+            ));
+        }
+    }
+    if !crate::socket::netns_eth0_is_up(net_ns_id) {
+        return Err(PreparedReplyTxError::Retryable(TxError::LinkDown, reply));
+    }
+    // Reject frames whose stamped Ethernet source MAC no longer matches the
+    // namespace's active primary NIC (e.g. a batch popped from `drain_pending`
+    // right before `move_device` promoted a different NIC on another LAN).
+    if let Some(src_mac) = frame_src_mac {
+        let live_cfg = match tx_net_config(net_ns_id) {
+            Ok(cfg) if cfg.our_mac.0 != [0u8; 6] => cfg,
+            _ => {
+                return Err(PreparedReplyTxError::Retryable(TxError::LinkDown, reply));
+            }
+        };
+        if src_mac != live_cfg.our_mac.0 {
+            return Err(PreparedReplyTxError::Retryable(
+                TxError::FirewallDenied,
+                reply,
+            ));
+        }
+    }
     transmit_prepared_reply_with_queue(reply, now_ms, net_ns_id, stats, move |buf| {
         dev.transmit(buf)
     })
@@ -9914,9 +10837,11 @@ fn prepared_reply_error(error: PreparedReplyTxError) -> TxError {
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn park_on_link_miss(
+    dev_auth: tx_auth::AuthorizedTxDevice,
     proto: Ipv4Proto,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
+    arp_target: Ipv4Addr,
     payload: &[u8],
     transport: ValidatedTransport,
     net_ns_id: u64,
@@ -9926,8 +10851,14 @@ fn park_on_link_miss(
     ttl: u8,
     dscp_ecn: u8,
 ) -> Result<(), TxError> {
-    // (1) Ownership pre-gate — mint and drop.
-    drop(resolve_authorized_tx_device(net_ns_id)?);
+    // (1) Retain the caller's original authorization token from
+    // `build_frame_and_transmit_opts` (never re-resolve a fresh NIC) so a
+    // mid-send `move_device` that moved NIC 0 out and rebound the namespace to
+    // NIC 1 rejects this stale-MAC frame under the cache lock instead of
+    // parking or delivering it on the new NIC.
+    if !dev_auth.ownership_still_valid() {
+        return Err(TxError::FirewallDenied);
+    }
 
     // The namespace died between resolution and here (sliver): fail closed
     // with tx_net_config's unknown/destroyed convention.
@@ -9953,7 +10884,9 @@ fn park_on_link_miss(
     )
     .map_err(|_| TxError::NoMemory)?;
 
-    let mut reply = PreparedReply::new(frame).with_deferred_outbound();
+    let mut reply = PreparedReply::new(frame)
+        .with_deferred_outbound()
+        .with_tx_device_pin(dev_auth.device_pin());
     reply.mark_nft_checked(nft_gen_before);
     reply.authorize(net_ns_id, now_ms);
     if proto == Ipv4Proto::Udp {
@@ -9972,7 +10905,12 @@ fn park_on_link_miss(
         }
         {
             let guard = cache.lock();
-            if let Some(mac) = guard.lookup(dst_ip, now_ms) {
+            if !dev_auth.ownership_still_valid() || !guard.allows_identity(cfg.our_ip, cfg.our_mac)
+            {
+                drop(guard);
+                return Err(TxError::FirewallDenied);
+            }
+            if let Some(mac) = guard.lookup(arp_target, now_ms) {
                 drop(guard);
                 if !reply.patch_dst_mac(mac) {
                     return Err(TxError::InvalidBuffer);
@@ -10005,19 +10943,22 @@ fn park_on_link_miss(
     }
 
     // (4) Park or late-hit; probe admission strictly post-gate.
-    park_or_resolve_late(&cache, reply, dst_ip, net_ns_id, cfg, now_ms)
+    park_or_resolve_late(&cache, &dev_auth, reply, arp_target, net_ns_id, cfg, now_ms)
 }
 
 /// D3 PENDING-FRAME v2: under ONE cache-lock hold, either the neighbor was
 /// learned since resolution (LATE HIT — patch and deliver synchronously
 /// through the ownership-gated prepared path; no pending counters, no
 /// probe claims) or the frame parks and probe admission runs. Admission is
-/// post-gate BY CONSTRUCTION (every caller passed the ownership pre-gate);
-/// denial counters keep their v1 TX-path semantics on the dataplane
+/// post-gate BY CONSTRUCTION (every caller passed the ownership pre-gate and
+/// re-verifies the device ownership generation under the cache lock before
+/// parking so a concurrent `move_device` cannot leave an unpolled parked frame
+/// behind); denial counters keep their v1 TX-path semantics on the dataplane
 /// ledger. The displaced frame of a full queue drops strictly AFTER the
 /// lock (its drop releases heap admissions).
 fn park_or_resolve_late(
     cache: &alloc::sync::Arc<Mutex<crate::arp::ArpCache>>,
+    dev_auth: &tx_auth::AuthorizedTxDevice,
     mut reply: PreparedReply,
     target_ip: Ipv4Addr,
     net_ns_id: u64,
@@ -10026,6 +10967,10 @@ fn park_or_resolve_late(
 ) -> Result<(), TxError> {
     let stats = &RX_INGRESS_NET_STATS;
     let mut guard = cache.lock();
+    if !dev_auth.ownership_still_valid() || !guard.allows_identity(cfg.our_ip, cfg.our_mac) {
+        drop(guard);
+        return Err(TxError::FirewallDenied);
+    }
     if let Some(mac) = guard.lookup(target_ip, now_ms) {
         drop(guard);
         if !reply.patch_dst_mac(mac) {
@@ -10040,6 +10985,7 @@ fn park_or_resolve_late(
             our_ip: cfg.our_ip,
             target_ip,
             net_ns_id,
+            tx_device_pin: Some(dev_auth.device_pin()),
         }),
         crate::arp::ProbeAdmission::DuplicateSuppressed => {
             stats.arp_stats.inc_probe_duplicate_suppressed();
@@ -10142,6 +11088,7 @@ fn drain_parked_snapshot(
             our_ip: probe.our_ip,
             target_ip: probe.target_ip,
             net_ns_id,
+            tx_device_pin: probe.tx_device_pin,
         });
     }
     accepted as usize
@@ -10191,6 +11138,9 @@ fn emit_arp_probe(intent: ProbeIntent) {
         return;
     }
     let mut probe = PreparedReply::new(frame).with_stat(PreparedReplyStat::ArpProbe);
+    if let Some(pin) = intent.tx_device_pin {
+        probe = probe.with_tx_device_pin(pin);
+    }
     probe.authorize(intent.net_ns_id, now_ms);
     match transmit_prepared_reply(probe, now_ms, stats) {
         Ok(()) => {}
@@ -10613,11 +11563,48 @@ pub fn transmit_tcp_batch_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
+    transmit_tcp_batch_opts_pinned(src_ip, dst_ip, segments, mss, net_ns_id, ttl, None)
+}
+
+fn transmit_tcp_segment_opts_pinned(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segment: &[u8],
+    net_ns_id: u64,
+    ttl: u8,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if_pinned(
+        Ipv4Proto::Tcp,
+        src_ip,
+        dst_ip,
+        segment,
+        net_ns_id,
+        None,
+        ttl,
+        0,
+        None,
+        None,
+        tx_device_pin,
+    )
+}
+
+fn transmit_tcp_batch_opts_pinned(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segments: &[WirePacket],
+    mss: u16,
+    net_ns_id: u64,
+    ttl: u8,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if segments.is_empty() {
         return Ok(());
     }
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+    let effective_mss = clamp_tcp_gso_mss_for_mtu(eth0_mtu, TCP_HEADER_MIN_LEN, mss).unwrap_or(0);
     let can_gso_route = segments.len() >= 2
-        && mss >= 64
+        && effective_mss >= 64
         && !dst_ip.is_loopback()
         && !is_local_virtual_ip(net_ns_id, dst_ip)
         && tx_net_config(net_ns_id)
@@ -10636,7 +11623,14 @@ pub fn transmit_tcp_batch_opts(
         );
     if !can_gso_route {
         for seg in segments {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, seg, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                seg,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
         }
         return Ok(());
     }
@@ -10647,7 +11641,14 @@ pub fn transmit_tcp_batch_opts(
     while idx < segments.len() {
         let first = segments[idx].as_slice();
         let Ok(h0) = parse_tcp_header(first) else {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                first,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
             idx += 1;
             continue;
         };
@@ -10658,7 +11659,14 @@ pub fn transmit_tcp_batch_opts(
             && first_payload_len > 0
             && (h0.flags & (TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_FIN)) == 0;
         if !coalesceable_first || idx + 1 >= segments.len() {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                first,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
             idx += 1;
             continue;
         }
@@ -10696,7 +11704,14 @@ pub fn transmit_tcp_batch_opts(
         }
 
         if end == idx + 1 {
-            let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first, net_ns_id, ttl);
+            let _ = transmit_tcp_segment_opts_pinned(
+                src_ip,
+                dst_ip,
+                first,
+                net_ns_id,
+                ttl,
+                tx_device_pin,
+            );
             idx += 1;
             continue;
         }
@@ -10704,7 +11719,14 @@ pub fn transmit_tcp_batch_opts(
         // Build one admitted GSO super-segment containing `segments[idx..end]`.
         let Ok(mut super_seg) = WirePacket::try_zeroed(combined_l4_len) else {
             for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, seg, net_ns_id, ttl);
+                let _ = transmit_tcp_segment_opts_pinned(
+                    src_ip,
+                    dst_ip,
+                    seg,
+                    net_ns_id,
+                    ttl,
+                    tx_device_pin,
+                );
             }
             idx = end;
             continue;
@@ -10722,7 +11744,7 @@ pub fn transmit_tcp_batch_opts(
                 off += p.len();
             }
         }
-        if let Err(TxError::InvalidBuffer) = build_frame_and_transmit_with_gso(
+        if let Err(TxError::InvalidBuffer) = build_frame_and_transmit_with_gso_tos_if_pinned(
             Ipv4Proto::Tcp,
             src_ip,
             dst_ip,
@@ -10730,12 +11752,22 @@ pub fn transmit_tcp_batch_opts(
             net_ns_id,
             None,
             ttl,
-            Some(mss),
+            0,
+            Some(effective_mss),
+            None,
+            tx_device_pin,
         ) {
             // Fall back to transmitting the individual MSS segments if the coalesced
             // frame cannot fit in the outgoing buffer or link MTU.
             for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, seg, net_ns_id, ttl);
+                let _ = transmit_tcp_segment_opts_pinned(
+                    src_ip,
+                    dst_ip,
+                    seg,
+                    net_ns_id,
+                    ttl,
+                    tx_device_pin,
+                );
             }
         }
         idx = end;
@@ -10745,33 +11777,52 @@ pub fn transmit_tcp_batch_opts(
 
 /// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
 /// whose EDT (`edt_ns <= now_ns`) has matured, batching contiguous same-destination
-/// ready segments through `transmit_tcp_batch_opts` so hardware TSO4/software GSO
-/// remains active for ready bursts while honoring per-segment EDT for later segments.
+/// ready segments through `transmit_tcp_batch_opts_pinned` so hardware TSO4/software GSO
+/// remains active for ready bursts while honoring per-segment EDT and device-pin
+/// ownership boundaries.
 pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
-    let mut batch_key: Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)> = None;
+    type BatchKey = (Option<Ipv4Addr>, Ipv4Addr, u64, u8, Option<(u32, u64)>);
+    let mut batch_key: Option<BatchKey> = None;
     let mut batch_segs: mm::AdmittedVec<WirePacket> =
         mm::AdmittedVec::new(mm::HeapClass::SocketObject);
-    let flush_batch = |key: &mut Option<(Option<Ipv4Addr>, Ipv4Addr, u64, u8)>,
-                       segs: &mut mm::AdmittedVec<WirePacket>| {
-        if let Some((src_ip, dst_ip, net_ns_id, ttl)) = key.take() {
+    let flush_batch = |key: &mut Option<BatchKey>, segs: &mut mm::AdmittedVec<WirePacket>| {
+        if let Some((src_ip, dst_ip, net_ns_id, ttl, tx_device_pin)) = key.take() {
             if segs.len() >= 2 {
-                let _ = transmit_tcp_batch_opts(
+                let batch_mss = (crate::socket::netns_eth0_mtu(net_ns_id) as usize)
+                    .saturating_sub(IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN)
+                    .min(usize::from(crate::tcp::TCP_ETHERNET_MSS))
+                    as u16;
+                let _ = transmit_tcp_batch_opts_pinned(
                     src_ip,
                     dst_ip,
                     segs.as_slice(),
-                    crate::tcp::TCP_ETHERNET_MSS,
+                    batch_mss,
                     net_ns_id,
                     ttl,
+                    tx_device_pin,
                 );
             } else if let Some(first) = segs.as_slice().first() {
-                let _ = transmit_tcp_segment_opts(src_ip, dst_ip, first.as_slice(), net_ns_id, ttl);
+                let _ = transmit_tcp_segment_opts_pinned(
+                    src_ip,
+                    dst_ip,
+                    first.as_slice(),
+                    net_ns_id,
+                    ttl,
+                    tx_device_pin,
+                );
             }
             segs.clear();
         }
     };
     crate::qdisc::fq_drain_ready_tcp_v4_scoped(now_ns, budget, |ev| match ev {
         Some(pkt) => {
-            let key = (pkt.src_ip, pkt.dst_ip, pkt.net_ns_id, pkt.ttl);
+            let key = (
+                pkt.src_ip,
+                pkt.dst_ip,
+                pkt.net_ns_id,
+                pkt.ttl,
+                pkt.tx_device_pin,
+            );
             if batch_key != Some(key) {
                 flush_batch(&mut batch_key, &mut batch_segs);
                 batch_key = Some(key);
@@ -10782,12 +11833,13 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
             }
             // Memory pressure on scratch batch: flush accumulated segments then send directly.
             flush_batch(&mut batch_key, &mut batch_segs);
-            let _ = transmit_tcp_segment_opts(
+            let _ = transmit_tcp_segment_opts_pinned(
                 pkt.src_ip,
                 pkt.dst_ip,
                 pkt.segment.as_slice(),
                 pkt.net_ns_id,
                 pkt.ttl,
+                pkt.tx_device_pin,
             );
         }
         None => {
@@ -10833,11 +11885,14 @@ pub fn transmit_tcp_batch_paced_opts(
     if is_local_or_virtual {
         return transmit_tcp_batch_opts(src_ip, dst_ip, segments.as_slice(), mss, net_ns_id, ttl);
     }
-    let effective_src = src_ip.unwrap_or_else(|| {
-        tx_net_config(net_ns_id)
-            .map(|c| c.our_ip)
-            .unwrap_or(Ipv4Addr::UNSPECIFIED)
-    });
+    let cfg = tx_net_config(net_ns_id)?;
+    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+    )?;
+    let tx_device_pin = Some(dev_auth.device_pin());
+    drop(dev_auth);
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
     let seg_count = segments.len();
     for seg in segments {
         let (src_port, dst_port) = if seg.len() >= 4 {
@@ -10856,6 +11911,7 @@ pub fn transmit_tcp_batch_paced_opts(
             dst_ip,
             net_ns_id,
             ttl,
+            tx_device_pin,
             segment: seg,
         };
         if let Err((err, rejected)) =
@@ -10870,12 +11926,13 @@ pub fn transmit_tcp_batch_paced_opts(
                     | crate::qdisc::FqEnqueueError::GlobalLimit
                     | crate::qdisc::FqEnqueueError::NoMemory
             ) {
-                let _ = transmit_tcp_segment_opts(
+                let _ = transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
                     rejected.segment.as_slice(),
                     rejected.net_ns_id,
                     rejected.ttl,
+                    rejected.tx_device_pin,
                 );
             }
         }
@@ -10899,9 +11956,33 @@ pub fn transmit_tcp_paced_opts(
     net_ns_id: u64,
     ttl: u8,
 ) -> Result<(), TxError> {
-    if pacing_rate_bps == 0 || dst_ip.is_loopback() || is_local_virtual_ip(net_ns_id, dst_ip) {
+    let is_local_or_virtual = pacing_rate_bps == 0
+        || dst_ip.is_loopback()
+        || is_local_virtual_ip(net_ns_id, dst_ip)
+        || tx_net_config(net_ns_id)
+            .ok()
+            .is_some_and(|cfg| next_hop(dst_ip, &cfg) == NextHop::Local)
+        || matches!(
+            route_lookup_v4_for_ns(
+                net_ns_id,
+                dst_ip,
+                tx_net_config(net_ns_id).ok().map(|c| c.our_ip),
+            ),
+            Some(
+                crate::route::RouteLookupV4::OnLink { ifindex }
+                    | crate::route::RouteLookupV4::Gateway { ifindex, .. },
+            ) if crate::is_virtual_ifindex(ifindex)
+        );
+    if is_local_or_virtual {
         return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
     }
+    let cfg = tx_net_config(net_ns_id)?;
+    let dev_auth = resolve_authorized_tx_device_for_src_mac(
+        net_ns_id,
+        (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+    )?;
+    let tx_device_pin = Some(dev_auth.device_pin());
+    drop(dev_auth);
     let (src_port, dst_port) = if segment.len() >= 4 {
         let s = segment.as_slice();
         (
@@ -10911,11 +11992,7 @@ pub fn transmit_tcp_paced_opts(
     } else {
         (0, 0)
     };
-    let effective_src = src_ip.unwrap_or_else(|| {
-        tx_net_config(net_ns_id)
-            .map(|c| c.our_ip)
-            .unwrap_or(Ipv4Addr::UNSPECIFIED)
-    });
+    let effective_src = src_ip.unwrap_or(cfg.our_ip);
     let flow_hash =
         crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
     let item = crate::qdisc::FqTxTcpSegment {
@@ -10923,6 +12000,7 @@ pub fn transmit_tcp_paced_opts(
         dst_ip,
         net_ns_id,
         ttl,
+        tx_device_pin,
         segment,
     };
     match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns) {
@@ -10940,12 +12018,13 @@ pub fn transmit_tcp_paced_opts(
                     | crate::qdisc::FqEnqueueError::GlobalLimit
                     | crate::qdisc::FqEnqueueError::NoMemory
             ) {
-                transmit_tcp_segment_opts(
+                transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
                     rejected.segment.as_slice(),
                     rejected.net_ns_id,
                     rejected.ttl,
+                    rejected.tx_device_pin,
                 )
             } else {
                 Err(TxError::QueueFull)
@@ -11259,11 +12338,7 @@ pub fn transmit_udp_datagram_gso_tos_opts_if(
             out_ifindex,
         );
     }
-    let eth0_mtu = if net_ns_id == 0 {
-        root_eth0_mtu() as usize
-    } else {
-        DEFAULT_MTU
-    };
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
     if IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + usize::from(gso_size) > eth0_mtu {
         return Err(TxError::InvalidBuffer);
     }
@@ -11532,11 +12607,7 @@ pub fn transmit_udp_multicast_tos_opts_if(
         && !resolved_src.is_loopback()
         && crate::socket::netns_eth0_is_up(net_ns_id)
     {
-        let eth0_mtu = if net_ns_id == 0 {
-            root_eth0_mtu()
-        } else {
-            DEFAULT_ETH_MTU
-        };
+        let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id);
         if datagram.len().saturating_add(IPV4_HEADER_MIN_LEN) > eth0_mtu as usize {
             wire_mtu_exceeded = true;
         } else if let Ok(cfg) = tx_net_config(net_ns_id) {
@@ -12168,11 +13239,19 @@ fn transmit_ipv6_eth_frame_step(
         if !crate::socket::netns_eth0_is_up(net_ns_id) {
             return Err(TxError::LinkDown);
         }
-        let dev = resolve_authorized_tx_device(net_ns_id)?;
+        let frame_src_mac = if frame.len() >= ETH_HEADER_SIZE {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&frame.as_slice()[6..12]);
+            Some(m)
+        } else {
+            None
+        };
+        let dev = resolve_authorized_tx_device_for_src_mac(net_ns_id, frame_src_mac)?;
         let caps = dev.capabilities();
         let raw = frame.as_slice();
         let tcp_off = ETH_HEADER_SIZE + crate::ipv6::IPV6_HEADER_LEN;
-        let is_oversized_tcp6 = raw.len() > ETH_HEADER_SIZE + DEFAULT_MTU
+        let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+        let is_oversized_tcp6 = raw.len() > ETH_HEADER_SIZE + eth0_mtu
             && raw.len() > tcp_off + TCP_HEADER_MIN_LEN
             && u16::from_be_bytes([raw[12], raw[13]]) == ETHERTYPE_IPV6
             && raw[ETH_HEADER_SIZE + 6] == crate::tcp::TCP_PROTO;
@@ -12180,9 +13259,9 @@ fn transmit_ipv6_eth_frame_step(
             let tcp_hdr_len = usize::from((raw[tcp_off + 12] >> 4) & 0x0f) * 4;
             if tcp_hdr_len >= TCP_HEADER_MIN_LEN
                 && raw.len() > tcp_off + tcp_hdr_len
-                && DEFAULT_MTU > crate::ipv6::IPV6_HEADER_LEN + tcp_hdr_len
+                && eth0_mtu > crate::ipv6::IPV6_HEADER_LEN + tcp_hdr_len
             {
-                let mss = (DEFAULT_MTU - crate::ipv6::IPV6_HEADER_LEN - tcp_hdr_len) as u16;
+                let mss = (eth0_mtu - crate::ipv6::IPV6_HEADER_LEN - tcp_hdr_len) as u16;
                 if caps.tso6
                     && caps.tx_checksum
                     && raw.len() <= DMA_PAGE_SIZE - crate::DEFAULT_HEADROOM
@@ -12260,6 +13339,11 @@ fn transmit_ipv6_eth_frame_step(
                     None => Ok(()),
                 };
             }
+        }
+        let (_, _, l3_payload) =
+            crate::ethernet::parse_ethernet_vlan(raw).map_err(|_| TxError::InvalidBuffer)?;
+        if l3_payload.len() > eth0_mtu {
+            return Err(TxError::InvalidBuffer);
         }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
@@ -12716,11 +13800,7 @@ pub fn transmit_ipv6_multicast_udp_gso(
     let payload = &udp_pkt[crate::udp::UDP_HEADER_LEN..];
     let mss = usize::from(gso_size);
     let link_mtu = if ifindex == crate::route::IFINDEX_ETH0 {
-        if net_ns_id == 0 {
-            root_eth0_mtu() as usize
-        } else {
-            DEFAULT_MTU
-        }
+        crate::socket::netns_eth0_mtu(net_ns_id) as usize
     } else {
         usize::from(u16::MAX)
     };
@@ -13882,6 +14962,19 @@ pub const RX_DEVICE_OUTSTANDING_CAP: usize = 128;
 const _: () = assert!(RX_DEVICE_OUTSTANDING_CAP >= 1);
 const _: () = assert!(RX_BUF_POOL_SIZE >= RX_DEVICE_OUTSTANDING_CAP);
 
+/// Compute the per-device RX buffer cap from the shared pool so every
+/// registered RX-replenishment-capable device (up to `MAX_NET_DEVICES`) is
+/// guaranteed a fair share of `RX_BUF_POOL_SIZE` from initial stocking:
+/// - 1..=2 devices: `RX_DEVICE_OUTSTANDING_CAP` (128 each)
+/// - 3..=8 devices: `RX_BUF_POOL_SIZE / rx_replenishing_devices` (85 for 3,
+///   64 for 4, ..., 32 for 8), preventing the first two NICs from pinning all
+///   256 pool buffers and starving a third NIC moved into a child namespace.
+#[inline]
+fn effective_rx_device_cap(rx_replenishing_devices: usize) -> usize {
+    let share = RX_BUF_POOL_SIZE / rx_replenishing_devices.max(1);
+    RX_DEVICE_OUTSTANDING_CAP.min(share.max(1))
+}
+
 /// Minimum spacing between throttled background polls when no MSI/NAPI
 /// reschedule hint is pending. Kept at 1 ms so fallback polling never adds
 /// 10 ms stalls per RTT while IRQ-driven RX bypasses this interval immediately.
@@ -14116,14 +15209,13 @@ fn ensure_rx_ingress_pool() -> Option<&'static BufPool> {
 /// fail-closed `NetNsUnavailable`). Re-resolving the registry per frame would
 /// buy no isolation and add lock churn (Efficiency).
 ///
-/// v1 ATTRIBUTION CONTRACT: every registered device is attributed to the ROOT
-/// namespace (ns 0). No inverse device→owner mapping exists in the tree —
-/// `net_ns_owns_device(0, _)` admits root for every device and
-/// `sys_move_net_device` is hard-gated ENOSYS — so root is the only owner any
-/// device can have today. ARMING `move_device` MUST introduce an inverse
-/// ownership lookup (+ generation, so a mid-poll move cannot attribute a frame
-/// to a stale owner) and rework `resolve_rx_devices` to carry per-device
-/// attribution; this comment is the tripwire.
+/// Phase I.3 ATTRIBUTION CONTRACT: each registered device carries an inverse
+/// atomic `(owner_ns_id, ownership_generation)` slot in `net_namespace`.
+/// `rx_ingress_poll_locked` resolves each device's owning namespace and
+/// generation per device, re-verifies ownership generation after every
+/// `receive_one()` and before GRO flush so a mid-poll `move_device` can never
+/// attribute a frame to a stale owner, and captures per-frame addressing for
+/// non-root namespaces (whose `set_net_config` may mutate concurrently).
 mod rx_auth {
     use crate::device::RxError;
     use crate::{BufPool, NetBuf, NetDeviceHandle, MAX_NET_DEVICES};
@@ -14142,14 +15234,24 @@ mod rx_auth {
         pub(super) fn registry_index(&self) -> usize {
             self.registry_index
         }
-        /// Pop at most one received frame. Takes ONLY the per-device spin
-        /// Mutex, released before the caller touches the frame — never call
-        /// back into the stack (process_frame / transmit paths) while this
-        /// guard is live: root `network_config()` re-enters the device
-        /// registry (lazy MAC autodetect) and reply TX takes the egress
-        /// device's own mutex.
-        pub(super) fn receive_one(&self) -> Result<Option<NetBuf>, RxError> {
+        /// Pop at most one received frame IFF `self.registry_index` is still
+        /// stably owned by `(expected_ns_id, expected_gen)` under the per-device
+        /// mutex. Re-checking inside `self.dev.lock()` closes the race where a
+        /// paused pre-move poll resumes after `move_device` + drain complete and
+        /// pops/discards the new owner's first arriving packet.
+        pub(super) fn receive_one_if_owned(
+            &self,
+            expected_ns_id: u64,
+            expected_gen: u64,
+        ) -> Result<Option<NetBuf>, RxError> {
             let mut device = self.dev.lock();
+            let Ok(idx_u32) = u32::try_from(self.registry_index) else {
+                return Err(RxError::LinkDown);
+            };
+            if !crate::socket::netns_device_ownership_matches(idx_u32, expected_ns_id, expected_gen)
+            {
+                return Err(RxError::LinkDown);
+            }
             device.receive()
         }
 
@@ -14161,6 +15263,26 @@ mod rx_auth {
         /// tx_packets now advance on background polls; the enq_delta test
         /// invariant is signed exactly so completions may land between
         /// snapshots.
+        pub(super) fn mac_address(&self) -> [u8; 6] {
+            self.dev.lock().mac_address()
+        }
+
+        pub(super) fn flush_rx_boundary_if_needed(
+            &self,
+            expected_ns_id: u64,
+            expected_gen: u64,
+            pool: Option<&BufPool>,
+        ) -> bool {
+            let mut device = self.dev.lock();
+            super::flush_rx_boundary_under_device_lock(
+                &mut **device,
+                self.registry_index,
+                expected_ns_id,
+                expected_gen,
+                pool,
+            )
+        }
+
         pub(super) fn service_completions(&self) {
             let mut device = self.dev.lock();
             let _ = device.poll();
@@ -14180,20 +15302,7 @@ mod rx_auth {
         /// everywhere in the kernel.
         pub(super) fn replenish_to_cap(&self, pool: &BufPool) -> ReplenishOutcome {
             let mut device = self.dev.lock();
-            if !device.supports_rx_replenishment() {
-                return ReplenishOutcome::Unsupported;
-            }
-            let owned = device.rx_owned_rx_buffers();
-            let repost = device.rx_recycle_pending();
-            let requested = repost + super::RX_DEVICE_OUTSTANDING_CAP.saturating_sub(owned);
-            if requested == 0 {
-                return ReplenishOutcome::Attempted {
-                    requested: 0,
-                    posted: 0,
-                };
-            }
-            let posted = device.replenish_rx(pool, requested);
-            ReplenishOutcome::Attempted { requested, posted }
+            super::replenish_device_to_cap_locked(&mut **device, pool)
         }
     }
 
@@ -14402,6 +15511,97 @@ impl RxIngressScratch {
     }
 }
 
+/// Per-device last RX-polled ownership generation.
+///
+/// Initialized to `1` to match `DeviceOwnershipSlot::new_root()`'s initial
+/// committed generation (preserving pre-queued synthetic frames on initial
+/// root polls). Any ownership transition (`move_device`, `add_device`,
+/// `remove_device`, or `NetNamespace::Drop` re-homing) bumps the slot's
+/// generation (`1 -> 3 -> 5 ...`), causing the first RX poll under the new
+/// owner to flush/recycle any hardware completions and ready-queue frames that
+/// arrived under a prior owner (including frames that completed while an
+/// unconfigured child skipped polling).
+static LAST_RX_OWNER_GEN: [AtomicU64; crate::MAX_NET_DEVICES] =
+    [const { AtomicU64::new(1) }; crate::MAX_NET_DEVICES];
+
+/// Return the shared RX ingress `BufPool` if already initialized (never allocates).
+#[inline]
+pub(crate) fn rx_ingress_pool_if_ready() -> Option<&'static BufPool> {
+    RX_INGRESS_POOL.get()
+}
+
+/// Restock a single device's RX ring up to the fair per-device cap while the
+/// caller already holds the per-device mutex.
+fn replenish_device_to_cap_locked(
+    device: &mut dyn crate::NetDevice,
+    pool: &BufPool,
+) -> rx_auth::ReplenishOutcome {
+    if !device.supports_rx_replenishment() {
+        return rx_auth::ReplenishOutcome::Unsupported;
+    }
+    let owned = device.rx_owned_rx_buffers();
+    let repost = device.rx_recycle_pending();
+    let cap = effective_rx_device_cap(crate::rx_replenishing_device_count());
+    let requested = repost + cap.saturating_sub(owned);
+    if requested == 0 {
+        return rx_auth::ReplenishOutcome::Attempted {
+            requested: 0,
+            posted: 0,
+        };
+    }
+    let posted = device.replenish_rx(pool, requested);
+    rx_auth::ReplenishOutcome::Attempted { requested, posted }
+}
+
+/// Generation-checked RX ownership-boundary flush running strictly under the
+/// per-device mutex `device`.
+///
+/// Shared between `quiesce_device_tx`, `AuthorizedTxDevice::transmit_ref`, and
+/// `rx_ingress_poll_locked` so each ownership transition drains **at most once**,
+/// immediately restocks RX buffers under the device lock when `pool` is ready
+/// (so the first new-owner TX reply is never dropped on an empty RX ring), and
+/// never discards fresh frames that arrive for the new owner after the move.
+pub(crate) fn flush_rx_boundary_under_device_lock(
+    device: &mut dyn crate::NetDevice,
+    device_idx: usize,
+    expected_ns_id: u64,
+    expected_gen: u64,
+    pool: Option<&BufPool>,
+) -> bool {
+    let Some(slot) = LAST_RX_OWNER_GEN.get(device_idx) else {
+        return false;
+    };
+    if slot.load(Ordering::Acquire) == expected_gen {
+        return true;
+    }
+    let Ok(idx_u32) = u32::try_from(device_idx) else {
+        return false;
+    };
+    if !crate::socket::netns_device_ownership_matches(idx_u32, expected_ns_id, expected_gen) {
+        return false;
+    }
+    let drained = device.flush_rx_for_ownership_change(pool);
+    if drained
+        && crate::socket::netns_device_ownership_matches(idx_u32, expected_ns_id, expected_gen)
+    {
+        if let Some(pool) = pool {
+            if let rx_auth::ReplenishOutcome::Attempted { requested, posted } =
+                replenish_device_to_cap_locked(device, pool)
+            {
+                if posted < requested {
+                    RX_INGRESS_STATS
+                        .replenish_shortfalls
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        slot.store(expected_gen, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 /// Per-device off-stack scratch slots (`[Mutex<RxIngressScratch>; MAX_NET_DEVICES]`)
 /// so distinct NIC devices can poll concurrently on different CPUs while each
 /// individual device remains strictly non-reentrant via `try_lock()`.
@@ -14441,40 +15641,95 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     // when eth0 MAC autodetect hasn't run yet.
     let pool = ensure_rx_ingress_pool();
 
-    let cfg = match tx_net_config(0) {
-        Ok(cfg) => cfg,
-        Err(_) => {
+    let (devices, device_count) = rx_auth::resolve_rx_devices(filter);
+    if device_count == 0 {
+        let root_ready = tx_net_config(0).is_ok_and(|cfg| cfg.our_mac.0 != [0u8; 6]);
+        if !root_ready {
             RX_INGRESS_STATS
                 .owner_unavailable_skips
                 .fetch_add(1, Ordering::Relaxed);
-            return 0;
         }
-    };
-    // Zero-MAC = root autodetect still pending. Processing would filter
-    // against (and stamp replies with) an all-zero MAC — skip fail-closed;
-    // queued frames are retried once autodetect fills the MAC.
-    if cfg.our_mac.0 == [0u8; 6] {
-        RX_INGRESS_STATS
-            .owner_unavailable_skips
-            .fetch_add(1, Ordering::Relaxed);
         return 0;
     }
-    let (devices, device_count) = rx_auth::resolve_rx_devices(filter);
+
     let stats = &RX_INGRESS_NET_STATS;
     let mut remaining = budget;
     let mut processed = 0usize;
+    let mut polled_child_ns: [u64; crate::MAX_NET_DEVICES] = [0; crate::MAX_NET_DEVICES];
+    let mut polled_child_ns_count = 0usize;
 
     for (index, slot) in devices.iter().enumerate().take(device_count) {
         let Some(dev) = slot.as_ref() else {
             continue;
         };
         let dev_idx = dev.registry_index();
+        let Ok(dev_idx_u32) = u32::try_from(dev_idx) else {
+            RX_INGRESS_STATS
+                .owner_unavailable_skips
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let Some((owner_ns_id, owner_gen)) = crate::socket::netns_device_ownership(dev_idx_u32)
+        else {
+            RX_INGRESS_STATS
+                .owner_unavailable_skips
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        // Acquire owner addressing BEFORE taking per-device scratch or device
+        // locks (root's `network_config()` re-enters the device registry for
+        // lazy MAC autodetect). Even when a newly moved NIC's owner has no
+        // address yet (`cfg = None`), keep driver completion servicing,
+        // bounded RX discard/recycling (with ownership checked under the
+        // device lock), and RX ring replenishment active so previous-owner TX
+        // DMA buffers are reclaimed and pre-configuration RX frames cannot sit
+        // in the ring until address assignment.
+        let cfg = match tx_net_config(owner_ns_id) {
+            Ok(cfg) if cfg.our_mac.0 != [0u8; 6] => Some(cfg),
+            _ => None,
+        };
+        // Each namespace (root on unfiltered production polls, and every child
+        // namespace) exposes one active physical `eth0` identity bound to its
+        // lowest-index owned physical NIC. Re-evaluate after each dequeue so a
+        // concurrent `move_device` moving an earlier NIC in or out immediately
+        // updates which NIC delivers protocol traffic, while secondary or
+        // mid-rebind NICs keep their RX rings serviced and recycled without
+        // cross-LAN protocol replies.
+        let enforce_primary_identity = owner_ns_id != 0 || filter.is_none();
+        let is_secondary_nic = || -> bool {
+            enforce_primary_identity
+                && (0..dev_idx).any(|earlier| {
+                    u32::try_from(earlier)
+                        .ok()
+                        .and_then(crate::socket::netns_device_ownership)
+                        .is_some_and(|(o, _)| o == owner_ns_id)
+                })
+        };
+        if owner_ns_id != 0
+            && polled_child_ns_count < polled_child_ns.len()
+            && !polled_child_ns[..polled_child_ns_count].contains(&owner_ns_id)
+        {
+            polled_child_ns[polled_child_ns_count] = owner_ns_id;
+            polled_child_ns_count += 1;
+        }
         let Some(raw_scratch) = RX_INGRESS_SCRATCH.get(dev_idx).and_then(|m| m.try_lock()) else {
             // Another CPU is already polling this device; skip without spinning.
             continue;
         };
         let mut scratch_guard = RxIngressScratchGuard(raw_scratch);
         let scratch = &mut *scratch_guard.0;
+        // Phase I.3 RX ownership boundary: if this device's ownership generation
+        // has not yet been drained (e.g. after `NetNamespace::Drop` re-homing or
+        // an incomplete prior drain), run the shared generation-checked flush
+        // under the device mutex before delivering traffic to the new owner.
+        // Ordinary moves already drained and advanced `LAST_RX_OWNER_GEN` inside
+        // `quiesce_device_tx`, so they skip this branch without discarding the
+        // new owner's first arriving packets.
+        if LAST_RX_OWNER_GEN[dev_idx].load(Ordering::Acquire) != owner_gen {
+            if !dev.flush_rx_boundary_if_needed(owner_ns_id, owner_gen, pool) {
+                continue;
+            }
+        }
         // Pre-service completions even when the budget is already spent:
         // completion reaping and the replenish below must reach EVERY device
         // on EVERY poll (round-20 step 4), or a budget-exhausting flood on
@@ -14489,21 +15744,29 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         scratch.reset();
         let gro = &mut scratch.gro;
         let pending_replies = &mut scratch.pending_replies;
+        let owner_ns = NamespaceId::new(owner_ns_id);
+        let ingress_pin = enforce_primary_identity.then_some((dev_idx_u32, owner_gen));
         let process_gro_frame = |frame: &[u8], seg_count: usize| -> Option<PreparedReply> {
+            let gro_cfg = cfg?;
             // Preserve accurate wire packet accounting when GRO coalesces
             // multiple segments into one super-frame (`process_frame` counts 1).
             for _ in 1..seg_count {
                 stats.inc_rx_packets();
             }
-            match process_frame(
+            match process_frame_for_ingress(
                 frame,
-                cfg.our_mac,
-                cfg.our_ip,
+                gro_cfg.our_mac,
+                gro_cfg.our_ip,
                 stats,
-                NamespaceId::new(0),
+                owner_ns,
                 now_ms,
+                ingress_pin,
             ) {
-                ProcessResult::Reply(reply) => Some(reply),
+                ProcessResult::Reply(reply) => Some(if let Some(pin) = ingress_pin {
+                    reply.with_tx_device_pin(pin)
+                } else {
+                    reply
+                }),
                 _ => None,
             }
         };
@@ -14516,38 +15779,139 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 }
             }
         };
-        let our_ll_v6 = Ipv6Addr::from_eui64(cfg.our_mac);
+        let our_ll_v6 = cfg.and_then(|c| Ipv6Addr::from_eui64(c.our_mac));
+        let mut ownership_revoked = false;
         let mut drain_dev = |pass_budget: usize| -> usize {
             let mut dev_done = 0usize;
             while dev_done < pass_budget {
-                let buf = match dev.receive_one() {
+                if !crate::socket::netns_device_ownership_matches(
+                    dev_idx_u32,
+                    owner_ns_id,
+                    owner_gen,
+                ) {
+                    ownership_revoked = true;
+                    break;
+                }
+                let buf = match dev.receive_one_if_owned(owner_ns_id, owner_gen) {
                     Ok(Some(buf)) => buf,
                     // Err(NoPacket) is the "empty" convention for drivers that
                     // signal it as an error; neither is a device fault.
                     Ok(None) | Err(RxError::NoPacket) => break,
+                    Err(RxError::LinkDown)
+                        if !crate::socket::netns_device_ownership_matches(
+                            dev_idx_u32,
+                            owner_ns_id,
+                            owner_gen,
+                        ) =>
+                    {
+                        ownership_revoked = true;
+                        break;
+                    }
                     Err(_) => {
                         RX_INGRESS_STATS.rx_errors.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
                 };
+                // Re-verify ownership generation AFTER dequeuing so a mid-poll
+                // `move_device` never attributes a freshly popped frame to a
+                // stale owner.
+                if !crate::socket::netns_device_ownership_matches(
+                    dev_idx_u32,
+                    owner_ns_id,
+                    owner_gen,
+                ) {
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    ownership_revoked = true;
+                    break;
+                }
+                if is_secondary_nic() || !crate::socket::netns_eth0_is_up(owner_ns_id) {
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    dev_done += 1;
+                    continue;
+                }
+                // Re-capture addressing per frame for BOTH root and child
+                // namespaces so a mid-poll primary-NIC rebind or address update
+                // immediately applies to arriving frames rather than filtering
+                // them against a stale cached MAC. Unconfigured owners still
+                // discard and recycle frames within budget so RX rings drain
+                // cleanly without delivering pre-config traffic.
+                let frame_cfg = match tx_net_config(owner_ns_id) {
+                    Ok(c) if c.our_mac.0 != [0u8; 6] => c,
+                    _ => {
+                        match pool {
+                            Some(pool) => {
+                                if let Err(foreign) = pool.try_free(buf) {
+                                    drop(foreign);
+                                }
+                            }
+                            None => drop(buf),
+                        }
+                        RX_INGRESS_STATS
+                            .owner_unavailable_skips
+                            .fetch_add(1, Ordering::Relaxed);
+                        dev_done += 1;
+                        continue;
+                    }
+                };
+                // If a concurrent `move_device` promoted or returned a different
+                // physical NIC before/during rebinding (for either root or a
+                // child namespace), recycle this frame rather than answering
+                // with another NIC's MAC on the wrong LAN.
+                let dev_hw_mac = dev.mac_address();
+                if enforce_primary_identity
+                    && dev_hw_mac != [0u8; 6]
+                    && dev_hw_mac != frame_cfg.our_mac.0
+                {
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    dev_done += 1;
+                    continue;
+                }
                 dev_done += 1;
                 // Re-check XDP, capture sockets, netfilter, BPF, and NAT state on
                 // every frame so a mid-poll attach/enable immediately flushes any
                 // held GRO flows and switches to exact per-wire-frame delivery.
+                // Also bypass GRO whenever `frame_cfg` diverged from the `(our_mac,
+                // our_ip)` captured by the GRO closure so promoted-NIC frames are
+                // delivered with the refreshed identity.
                 let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
-                let gro_allowed = !xdp_active
+                let gro_allowed = owner_ns_id == 0
+                    && cfg.is_some_and(|c| {
+                        frame_cfg.our_mac == c.our_mac && frame_cfg.our_ip == c.our_ip
+                    })
+                    && !xdp_active
                     && !crate::packet_sock::has_active_capture_sockets()
                     && !nft_has_active_hooks()
                     && !crate::socket::has_active_socket_bpf_or_cgroup_hooks();
-                let ipv4_gro_allowed = gro_allowed && !crate::nat::has_nat_or_forward(0);
+                let ipv4_gro_allowed = gro_allowed && !crate::nat::has_nat_or_forward(owner_ns_id);
                 let data = buf.data();
                 let gro_eligible = gro_allowed
                     && data.len() >= ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN
-                    && data[0..6] == cfg.our_mac.0
+                    && data[0..6] == frame_cfg.our_mac.0
                     && ((ipv4_gro_allowed
                         && u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV4
                         && data[ETH_HEADER_SIZE + 9] == crate::tcp::TCP_PROTO
-                        && data[ETH_HEADER_SIZE + 16..ETH_HEADER_SIZE + 20] == cfg.our_ip.0)
+                        && data[ETH_HEADER_SIZE + 16..ETH_HEADER_SIZE + 20] == frame_cfg.our_ip.0)
                         || (u16::from_be_bytes([data[12], data[13]]) == ETHERTYPE_IPV6
                             && data.len()
                                 >= ETH_HEADER_SIZE
@@ -14607,13 +15971,14 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                             }
                         }
                     });
-                    let result = process_frame(
+                    let result = process_frame_for_ingress(
                         data,
-                        cfg.our_mac,
-                        cfg.our_ip,
+                        frame_cfg.our_mac,
+                        frame_cfg.our_ip,
                         stats,
-                        NamespaceId::new(0),
+                        owner_ns,
                         now_ms,
+                        ingress_pin,
                     );
                     // Release RX DMA buffer BEFORE reply TX allocates its own.
                     match pool {
@@ -14634,6 +15999,11 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         }
                     }
                     if let ProcessResult::Reply(reply) = result {
+                        let reply = if enforce_primary_identity {
+                            reply.with_tx_device_pin((dev_idx_u32, owner_gen))
+                        } else {
+                            reply
+                        };
                         if transmit_prepared_reply(reply, now_ms, stats).is_err() {
                             RX_INGRESS_STATS
                                 .reply_tx_failures
@@ -14642,7 +16012,15 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     }
                 }
             }
-            gro.flush_all(deliver_frame);
+            if !ownership_revoked
+                && crate::socket::netns_device_ownership_matches(
+                    dev_idx_u32,
+                    owner_ns_id,
+                    owner_gen,
+                )
+            {
+                gro.flush_all(deliver_frame);
+            }
             dev_done
         };
         let mut napi_rescheduled = false;
@@ -14679,6 +16057,9 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
     }
     let pending_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(now_ms);
     drain_parked_ready(0, pending_now_ms);
+    for &child_ns_id in &polled_child_ns[..polled_child_ns_count] {
+        drain_parked_ready(child_ns_id, pending_now_ms);
+    }
     // Drain any paced TCP segments whose EDT has matured inside the `sch_fq` qdisc
     // using the same monotonic nanosecond clock domain as `tcp_send`.
     if crate::qdisc::fq_tx_next_wakeup_ns().is_some() {
@@ -15396,8 +16777,61 @@ mod tests {
         // Root namespace: admitted by the unregistered-hook arm; a token mints.
         let token = resolve_authorized_tx_device(0)
             .expect("root ns must be admitted by the unregistered-hook arm");
+        let pin = token.device_pin();
         // Dropping an unconsumed token is safe (authorized-but-unsent).
         drop(token);
+
+        // Verify a physical pacing pin does not apply the eth0-only source IP
+        // restriction reserved for explicit `IP_PKTINFO` `IFINDEX_ETH0` overrides:
+        // a TCP socket bound to a local veth address with a physical route to
+        // its peer must pass the source check when pinned, while an explicit
+        // `IFINDEX_ETH0` override still rejects that non-eth0 source as Unreachable.
+        let (veth_a, _veth_b) =
+            crate::veth::create_veth_pair(0, "vethpin0", 0, "vethpin1").expect("create veth pair");
+        let veth_src = Ipv4Addr([10, 241, 0, 1]);
+        crate::veth::add_veth_ipv4(0, veth_a, veth_src, 24).expect("set veth ipv4");
+        let mut tcp_ack = [0u8; TCP_HEADER_MIN_LEN];
+        tcp_ack[0..2].copy_from_slice(&41234u16.to_be_bytes());
+        tcp_ack[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp_ack[12] = 5u8 << 4;
+        tcp_ack[13] = crate::tcp::TCP_FLAG_ACK;
+        let pinned_res = build_frame_and_transmit_with_gso_tos_if_pinned(
+            Ipv4Proto::Tcp,
+            Some(veth_src),
+            Ipv4Addr([10, 0, 2, 2]),
+            &tcp_ack,
+            0,
+            None,
+            64,
+            0,
+            None,
+            None,
+            Some(pin),
+        );
+        assert_ne!(
+            pinned_res,
+            Err(TxError::Unreachable),
+            "pinned paced TCP segment with local veth source IP must not fail eth0-only source check"
+        );
+        let explicit_res = build_frame_and_transmit_with_gso_tos_if_pinned(
+            Ipv4Proto::Tcp,
+            Some(veth_src),
+            Ipv4Addr([10, 0, 2, 2]),
+            &tcp_ack,
+            0,
+            None,
+            64,
+            0,
+            None,
+            Some(crate::route::IFINDEX_ETH0),
+            None,
+        );
+        assert_eq!(
+            explicit_res,
+            Err(TxError::Unreachable),
+            "explicit IP_PKTINFO IFINDEX_ETH0 override must still reject non-eth0 source IP"
+        );
+        let _ = crate::veth::delete_veth_link(0, veth_a);
     }
 
     #[test]
@@ -16963,6 +18397,45 @@ mod tests {
             100,
         ));
         assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) >= before_drops + 3);
+
+        // 4. Stale physical ingress_pin fails closed for both DEVMAP and CPUMAP
+        //    redirects, and a queued CPUMAP frame with a stale pin is dropped on
+        //    softirq drain before reaching process_frame_inner / ARP.
+        let drops_before_stale = xdp_redirect_stats().drops.load(Ordering::Relaxed);
+        assert!(!xdp_execute_redirect_pinned(
+            crate::socket::XdpRedirectTarget::Dev(crate::route::IFINDEX_ETH0),
+            NamespaceId::new(0),
+            crate::route::IFINDEX_ETH0,
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+            Some((0, 999)),
+        ));
+        assert!(!xdp_execute_redirect_pinned(
+            crate::socket::XdpRedirectTarget::Cpu(target_cpu),
+            NamespaceId::new(0),
+            crate::route::IFINDEX_ETH0,
+            mac,
+            Ipv4Addr([10, 0, 2, 15]),
+            &frame,
+            100,
+            Some((0, 999)),
+        ));
+        assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) >= drops_before_stale + 2);
+        let drops_before_drain = xdp_redirect_stats().drops.load(Ordering::Relaxed);
+        let stale_item = LoopbackBacklogItem::XdpRedirectFrame {
+            net_ns_id: NamespaceId::new(0),
+            rx_ifindex: crate::route::IFINDEX_ETH0,
+            our_mac: mac,
+            our_ip: Ipv4Addr([10, 0, 2, 15]),
+            now_ms: 100,
+            ingress_pin: Some((0, 999)),
+            frame: WirePacket::try_copy_from_slice(&frame).expect("wire frame"),
+        };
+        assert!(enqueue_loopback_item(target_cpu, stale_item));
+        let _ = drain_softnet_cpu(target_cpu, 8);
+        assert!(xdp_redirect_stats().drops.load(Ordering::Relaxed) > drops_before_drain);
     }
 
     #[test]
@@ -16972,6 +18445,15 @@ mod tests {
         assert!(RX_DEVICE_OUTSTANDING_CAP >= RX_INGRESS_POLL_BUDGET);
         assert!(RX_BUF_POOL_SIZE >= RX_DEVICE_OUTSTANDING_CAP * 2);
         assert!(RX_INGRESS_MIN_INTERVAL_MS <= 2);
+        assert_eq!(effective_rx_device_cap(1), RX_DEVICE_OUTSTANDING_CAP);
+        assert_eq!(effective_rx_device_cap(2), RX_DEVICE_OUTSTANDING_CAP);
+        assert_eq!(effective_rx_device_cap(3), RX_BUF_POOL_SIZE / 3);
+        assert!(effective_rx_device_cap(3) * 3 <= RX_BUF_POOL_SIZE);
+        assert!(effective_rx_device_cap(crate::MAX_NET_DEVICES) >= 32);
+        assert!(
+            effective_rx_device_cap(crate::MAX_NET_DEVICES) * crate::MAX_NET_DEVICES
+                <= RX_BUF_POOL_SIZE
+        );
 
         mark_rx_napi_resched_pending();
         assert!(rx_napi_resched_pending());
@@ -17144,5 +18626,274 @@ mod tests {
             Err(crate::bridge::BridgeError::TableFull)
         );
         let _ = crate::bridge::bridge_drain_ns(ns);
+
+        // Verify `rebind_root_primary_mac` rejects zero/multicast MACs, updates
+        // root `our_mac`, clears stale gateway state on switch, and restore the
+        // original root config so sibling tests see unchanged global state.
+        let orig_cfg = {
+            let cfg = net_state().config.lock();
+            NetConfigSnapshot {
+                our_ip: cfg.our_ip,
+                our_mac: cfg.our_mac,
+                gateway_ip: cfg.gateway_ip,
+                gateway_mac: cfg.gateway_mac,
+                subnet_prefix_len: cfg.subnet_prefix_len,
+            }
+        };
+        assert!(!rebind_root_primary_mac(EthAddr::ZERO));
+        assert!(!rebind_root_primary_mac(EthAddr([
+            0x01, 0x00, 0x5e, 0x00, 0x00, 0x01
+        ])));
+        let mac_a = EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]);
+        let mac_b = EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x02]);
+        assert!(rebind_root_primary_mac(mac_a));
+        assert_eq!(network_config().our_mac, mac_a);
+        assert!(!rebind_root_primary_mac(mac_a));
+        assert!(rebind_root_primary_mac(mac_b));
+        let rebound = network_config();
+        assert_eq!(rebound.our_mac, mac_b);
+        assert_eq!(rebound.gateway_ip, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(rebound.gateway_mac, EthAddr::ZERO);
+        // Simulate an in-flight pre-move send trying to seed the old static
+        // gateway after `rebind_root_primary_mac` cleared the gateway: the
+        // cache's gateway policy must reject the stale seed atomically under
+        // the cache lock so parked frames cannot see the old gateway MAC.
+        let stale_gw = Ipv4Addr([10, 0, 2, 2]);
+        let stale_gw_mac = EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+        {
+            let mut arp = net_state().arp.lock();
+            arp.seed_static_gateway(stale_gw, stale_gw_mac, 100)
+                .expect("stale seed is safely ignored");
+            assert!(!arp.has_static_entry(stale_gw));
+        }
+        assert_eq!(
+            resolve_dst_mac(stale_gw, &rebound, 0),
+            Err(TxError::NeighborUnresolved)
+        );
+        // Changing root IPv4 address via `set_root_ipv4_and_prefix` flushes
+        // dynamic entries and any parked frames carrying the withdrawn IP.
+        let peer_ip = Ipv4Addr([10, 0, 2, 99]);
+        let peer_mac = EthAddr([0x02, 0x99, 0x00, 0x00, 0x00, 0x01]);
+        {
+            let mut arp = net_state().arp.lock();
+            arp.insert(peer_ip, peer_mac, crate::arp::ArpEntryKind::Dynamic, 100)
+                .expect("insert dynamic peer");
+            assert_eq!(arp.lookup(peer_ip, 100), Some(peer_mac));
+        }
+        assert_eq!(
+            set_root_ipv4_and_prefix(Ipv4Addr([10, 0, 2, 16]), 24),
+            Ok(())
+        );
+        assert_eq!(net_state().arp.lock().lookup(peer_ip, 100), None);
+        // Moving root `eth0` onto a different subnet clears an off-subnet
+        // static gateway instead of recreating a broken default route or
+        // re-authorizing the old gateway MAC in the ARP cache.
+        {
+            let mut cfg = net_state().config.lock();
+            cfg.gateway_ip = stale_gw;
+            cfg.gateway_mac = stale_gw_mac;
+        }
+        assert_eq!(
+            set_root_ipv4_and_prefix(Ipv4Addr([192, 0, 2, 10]), 24),
+            Ok(())
+        );
+        let moved_subnet = network_config();
+        assert_eq!(moved_subnet.our_ip, Ipv4Addr([192, 0, 2, 10]));
+        assert_eq!(moved_subnet.gateway_ip, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(moved_subnet.gateway_mac, EthAddr::ZERO);
+        assert!(
+            !root_list_v4_routes()
+                .expect("root routes")
+                .as_slice()
+                .iter()
+                .any(|r| r.prefix_len == 0 && r.gateway == Some(stale_gw)),
+            "off-subnet gateway must not be recreated as default route"
+        );
+        {
+            let mut arp = net_state().arp.lock();
+            let _ = arp.seed_static_gateway(stale_gw, stale_gw_mac, 200);
+            assert!(!arp.has_static_entry(stale_gw));
+            assert!(arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b));
+            assert!(!arp.allows_identity(Ipv4Addr([10, 0, 2, 16]), mac_b));
+            assert!(!arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_a));
+        }
+        // Revoking root ARP identity on last-NIC loss blocks a resumed pre-move
+        // RX poll from learning a dynamic neighbor; returning the same MAC
+        // restores authorization on a clean cache.
+        revoke_root_arp_identity();
+        {
+            let mut arp = net_state().arp.lock();
+            assert!(!arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b));
+            if arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b) {
+                let _ = arp.insert(peer_ip, peer_mac, crate::arp::ArpEntryKind::Dynamic, 210);
+            }
+            assert_eq!(arp.lookup(peer_ip, 210), None);
+        }
+        assert!(!rebind_root_primary_mac(mac_b));
+        {
+            let mut arp = net_state().arp.lock();
+            assert!(arp.allows_identity(Ipv4Addr([192, 0, 2, 10]), mac_b));
+            arp.insert(peer_ip, peer_mac, crate::arp::ArpEntryKind::Dynamic, 220)
+                .expect("insert after same-MAC reacquisition");
+            assert_eq!(arp.lookup(peer_ip, 220), Some(peer_mac));
+        }
+        // Switching to a different primary device index with the SAME MAC must
+        // still flush cached neighbors from the previous LAN and clear gateway.
+        assert!(!rebind_root_primary_device(0, mac_b));
+        assert_eq!(net_state().arp.lock().lookup(peer_ip, 220), Some(peer_mac));
+        assert!(rebind_root_primary_device(1, mac_b));
+        assert_eq!(net_state().arp.lock().lookup(peer_ip, 220), None);
+        net_state()
+            .primary_device_idx
+            .store(u32::MAX, Ordering::Release);
+        {
+            let mut cfg = net_state().config.lock();
+            cfg.our_ip = orig_cfg.our_ip;
+            cfg.our_mac = orig_cfg.our_mac;
+            cfg.gateway_ip = orig_cfg.gateway_ip;
+            cfg.gateway_mac = orig_cfg.gateway_mac;
+            cfg.subnet_prefix_len = orig_cfg.subnet_prefix_len;
+        }
+        let orig_gw = (!orig_cfg.gateway_ip.is_unspecified()
+            && orig_cfg.gateway_mac != EthAddr::ZERO)
+            .then_some((orig_cfg.gateway_ip, orig_cfg.gateway_mac));
+        let orig_id_policy = (orig_cfg.our_mac != EthAddr::ZERO)
+            .then_some(Some((orig_cfg.our_ip, orig_cfg.our_mac)));
+        flush_root_arp_cache_for_identity(orig_id_policy, orig_gw);
+        {
+            let mut rt = net_state().routes.lock();
+            let _ = rt.try_sync_connected_and_default(&orig_cfg);
+            ROOT_FIB_RCU.publish(&rt);
+        }
+
+        // Verify TCP GSO MSS clamping respects a lowered namespace `eth0` MTU
+        // (both plain 20B and timestamped 32B TCP headers) so software GSO and
+        // hardware TSO never emit wire frames exceeding the link MTU.
+        assert_eq!(
+            clamp_tcp_gso_mss_for_mtu(1200, TCP_HEADER_MIN_LEN, crate::tcp::TCP_ETHERNET_MSS),
+            Some(1160)
+        );
+        assert_eq!(
+            clamp_tcp_gso_mss_for_mtu(
+                1200,
+                TCP_HEADER_MIN_LEN + crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN,
+                crate::tcp::TCP_ETHERNET_MSS
+            ),
+            Some(1148)
+        );
+        let clamped_mss =
+            clamp_tcp_gso_mss_for_mtu(1200, TCP_HEADER_MIN_LEN, crate::tcp::TCP_ETHERNET_MSS)
+                .unwrap();
+        let local_ip = Ipv4Addr([10, 0, 2, 15]);
+        let remote_ip = Ipv4Addr([10, 0, 2, 2]);
+        let ip_hdr = build_ipv4_header(local_ip, remote_ip, Ipv4Proto::Tcp, (20 + 1300) as u16, 64);
+        let mut tcp_super = alloc::vec![0u8; TCP_HEADER_MIN_LEN + 1300];
+        tcp_super[0..2].copy_from_slice(&41005u16.to_be_bytes());
+        tcp_super[2..4].copy_from_slice(&80u16.to_be_bytes());
+        tcp_super[4..8].copy_from_slice(&1000u32.to_be_bytes());
+        tcp_super[12] = 5u8 << 4;
+        tcp_super[13] = crate::tcp::TCP_FLAG_ACK | crate::tcp::TCP_FLAG_PSH;
+        let mut frame = crate::build_ethernet_frame(
+            EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]),
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            ETHERTYPE_IPV4,
+            &[&ip_hdr[..], &tcp_super[..]].concat(),
+        );
+        let mut sw_ip_lens = alloc::vec::Vec::new();
+        dispatch_eth0_tx_offload(
+            crate::DeviceCaps::default(),
+            &mut frame,
+            Ipv4Proto::Tcp,
+            Some(clamped_mss),
+            |seg, _| {
+                sw_ip_lens.push(seg.len() - ETH_HEADER_SIZE);
+                Ok(())
+            },
+        )
+        .expect("sw gso at clamped MTU 1200");
+        assert_eq!(sw_ip_lens, alloc::vec![1200, 180]);
+
+        // Verify a physical VLAN on IFINDEX_ETH0 created at MTU 1500 has its
+        // egress / TCP path MTU capped when the namespace's eth0 MTU is lowered
+        // to 1200.
+        let _mtu_guard = TEST_ETH0_MTU_LOCK.lock();
+        struct RestoreMtu(u32);
+        impl Drop for RestoreMtu {
+            fn drop(&mut self) {
+                let _ = set_root_eth0_mtu(self.0);
+            }
+        }
+        let _restore_mtu = RestoreMtu(root_eth0_mtu());
+        set_root_eth0_mtu(1500).expect("ensure root eth0 MTU is 1500");
+        let vlan_if = crate::vlan::create_vlan(
+            0,
+            "eth0.1200",
+            crate::route::IFINDEX_ETH0,
+            1200,
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            1500,
+        )
+        .expect("create eth0 vlan");
+        let _ = crate::vlan::set_vlan_flags(0, vlan_if, crate::route::IFF_UP, crate::route::IFF_UP);
+        assert_eq!(
+            resolve_virtual_egress_meta(0, vlan_if).map(|(m, _, _)| m),
+            Some(1500)
+        );
+        set_root_eth0_mtu(1200).expect("lower root eth0 MTU to 1200");
+        assert_eq!(
+            resolve_virtual_egress_meta(0, vlan_if).map(|(m, _, _)| m),
+            Some(1200)
+        );
+        // Verify prepared IPv4 frames (untagged and 802.1Q VLAN-tagged) parked
+        // at MTU 1500 are rejected by `preflight_prepared_reply` once `eth0`
+        // MTU is lowered to 1200.
+        let udp_1300_ip = {
+            let mut pkt = alloc::vec![0u8; IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + 1300];
+            let hdr = build_ipv4_header(
+                local_ip,
+                remote_ip,
+                Ipv4Proto::Udp,
+                (crate::udp::UDP_HEADER_LEN + 1300) as u16,
+                64,
+            );
+            pkt[..IPV4_HEADER_MIN_LEN].copy_from_slice(&hdr);
+            let udp_len = (crate::udp::UDP_HEADER_LEN + 1300) as u16;
+            pkt[IPV4_HEADER_MIN_LEN..IPV4_HEADER_MIN_LEN + 2]
+                .copy_from_slice(&40000u16.to_be_bytes());
+            pkt[IPV4_HEADER_MIN_LEN + 2..IPV4_HEADER_MIN_LEN + 4]
+                .copy_from_slice(&53u16.to_be_bytes());
+            pkt[IPV4_HEADER_MIN_LEN + 4..IPV4_HEADER_MIN_LEN + 6]
+                .copy_from_slice(&udp_len.to_be_bytes());
+            pkt
+        };
+        let plain_eth = crate::build_ethernet_frame(
+            EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]),
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            ETHERTYPE_IPV4,
+            &udp_1300_ip,
+        );
+        let mut plain_reply = PreparedReply::new(
+            WirePacket::try_copy_from_slice(&plain_eth).expect("plain prepared frame"),
+        );
+        plain_reply.tx_context = Some(0);
+        assert_eq!(
+            preflight_prepared_reply(&plain_reply, 0),
+            Err(TxError::InvalidBuffer)
+        );
+        let vlan_eth = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+            EthAddr([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]),
+            EthAddr([0x02, 0xaa, 0x00, 0x00, 0x00, 0x01]),
+            crate::ethernet::VlanTag::new(1200),
+            ETHERTYPE_IPV4,
+            &[&udp_1300_ip],
+        )
+        .expect("vlan prepared frame");
+        let mut vlan_reply = PreparedReply::new(vlan_eth);
+        vlan_reply.tx_context = Some(0);
+        assert_eq!(
+            preflight_prepared_reply(&vlan_reply, 0),
+            Err(TxError::InvalidBuffer)
+        );
+        let _ = crate::vlan::delete_vlan(0, vlan_if);
     }
 }

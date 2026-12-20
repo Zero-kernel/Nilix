@@ -152,6 +152,13 @@ pub enum RouteLookupV6 {
 pub struct RouteTable {
     v4: Vec<Ipv4RouteEntry>,
     v6: Vec<Ipv6RouteEntry>,
+    /// Auto-installed connected IPv4 subnet route on `IFINDEX_ETH0` (if any),
+    /// tracked explicitly so `sync_connected_and_default` replaces only the
+    /// previous address-derived route and never deletes user-added metric-0
+    /// routes on `eth0`.
+    auto_connected_v4: Option<(Ipv4Addr, u8)>,
+    /// Auto-installed default IPv4 gateway on `IFINDEX_ETH0` (if any).
+    auto_default_gw_v4: Option<Ipv4Addr>,
 }
 
 impl RouteTable {
@@ -161,6 +168,8 @@ impl RouteTable {
         let mut t = Self {
             v4: Vec::new(),
             v6: Vec::new(),
+            auto_connected_v4: None,
+            auto_default_gw_v4: None,
         };
         let _ = t.add_v4(Ipv4RouteEntry {
             dst: Ipv4Addr([127, 0, 0, 0]),
@@ -191,37 +200,131 @@ impl RouteTable {
 
     /// Synchronize the connected `eth0` subnet route, default IPv4 gateway route,
     /// and link-local `fe80::/64` IPv6 route with `cfg`.
-    /// Preserves any user-added custom routes while replacing the auto-connected
-    /// / default gateway entries on `IFINDEX_ETH0`.
+    /// Preserves any user-added custom routes (including explicit metric-0 routes
+    /// on `IFINDEX_ETH0`) by replacing only routes that this method itself
+    /// inserted from the previous address configuration.
     pub fn sync_connected_and_default(&mut self, cfg: &NetConfigSnapshot) {
+        let _ = self.try_sync_connected_and_default(cfg);
+    }
+
+    /// Fallible version of [`Self::sync_connected_and_default`] that verifies
+    /// table capacity and reserves backing storage BEFORE mutating any route,
+    /// returning `Err(RouteError::TableFull)` with the table unchanged if the
+    /// required connected/default routes cannot fit.
+    pub fn try_sync_connected_and_default(
+        &mut self,
+        cfg: &NetConfigSnapshot,
+    ) -> Result<(), RouteError> {
         if cfg.subnet_prefix_len == 0 || cfg.subnet_prefix_len > 32 {
-            return;
+            return Err(RouteError::InvalidPrefix);
         }
-        // Remove previous connected eth0 route (metric 0, no gateway) and default route (0/0 on eth0).
-        self.v4.retain(|r| {
-            !(r.ifindex == IFINDEX_ETH0
-                && ((r.gateway.is_none() && r.metric == 0)
-                    || (r.prefix_len == 0 && r.dst == Ipv4Addr::UNSPECIFIED)))
-        });
+
+        let is_prev_auto_connected = |r: &Ipv4RouteEntry| {
+            self.auto_connected_v4
+                .is_some_and(|(prev_net, prev_prefix)| {
+                    r.ifindex == IFINDEX_ETH0
+                        && r.gateway.is_none()
+                        && r.metric == 0
+                        && r.dst == prev_net
+                        && r.prefix_len == prev_prefix
+                })
+        };
+        let is_prev_auto_default = |r: &Ipv4RouteEntry| {
+            self.auto_default_gw_v4.is_some_and(|prev_gw| {
+                r.ifindex == IFINDEX_ETH0
+                    && r.prefix_len == 0
+                    && r.dst == Ipv4Addr::UNSPECIFIED
+                    && r.gateway == Some(prev_gw)
+                    && r.metric == 100
+            })
+        };
 
         let subnet = mask_v4_prefix(cfg.our_ip, cfg.subnet_prefix_len);
-        let _ = self.add_v4(Ipv4RouteEntry {
+        let connected = Ipv4RouteEntry {
             dst: subnet,
             prefix_len: cfg.subnet_prefix_len,
             gateway: None,
             ifindex: IFINDEX_ETH0,
             metric: 0,
             flags: RTF_UP,
+        };
+        let default_rt = (!cfg.gateway_ip.is_unspecified()).then_some(Ipv4RouteEntry {
+            dst: Ipv4Addr::UNSPECIFIED,
+            prefix_len: 0,
+            gateway: Some(cfg.gateway_ip),
+            ifindex: IFINDEX_ETH0,
+            metric: 100,
+            flags: RTF_UP | RTF_GATEWAY,
         });
-        if !cfg.gateway_ip.is_unspecified() {
-            let _ = self.add_v4(Ipv4RouteEntry {
-                dst: Ipv4Addr::UNSPECIFIED,
-                prefix_len: 0,
-                gateway: Some(cfg.gateway_ip),
-                ifindex: IFINDEX_ETH0,
-                metric: 100,
-                flags: RTF_UP | RTF_GATEWAY,
+
+        let mut removed = 0usize;
+        let mut connected_already_present = false;
+        let mut default_already_present = false;
+        for r in &self.v4 {
+            if is_prev_auto_connected(r) || is_prev_auto_default(r) {
+                removed += 1;
+                continue;
+            }
+            if r.dst == connected.dst
+                && r.prefix_len == connected.prefix_len
+                && r.gateway == connected.gateway
+                && r.metric == connected.metric
+                && r.ifindex == connected.ifindex
+            {
+                connected_already_present = true;
+            }
+            if let Some(ref def) = default_rt {
+                if r.dst == def.dst
+                    && r.prefix_len == def.prefix_len
+                    && r.gateway == def.gateway
+                    && r.metric == def.metric
+                    && r.ifindex == def.ifindex
+                {
+                    default_already_present = true;
+                }
+            }
+        }
+
+        let needed = usize::from(!connected_already_present)
+            + usize::from(default_rt.is_some() && !default_already_present);
+        let after_remove = self.v4.len().saturating_sub(removed);
+        if after_remove.saturating_add(needed) > MAX_ROUTES_V4 {
+            return Err(RouteError::TableFull);
+        }
+        if needed > 0 {
+            self.v4
+                .try_reserve(needed)
+                .map_err(|_| RouteError::TableFull)?;
+        }
+
+        // Capacity is guaranteed from here on: remove only previously auto-installed
+        // routes, then insert and mark ONLY routes actually inserted by this call.
+        if let Some((prev_net, prev_prefix)) = self.auto_connected_v4.take() {
+            self.v4.retain(|r| {
+                !(r.ifindex == IFINDEX_ETH0
+                    && r.gateway.is_none()
+                    && r.metric == 0
+                    && r.dst == prev_net
+                    && r.prefix_len == prev_prefix)
             });
+        }
+        if let Some(prev_gw) = self.auto_default_gw_v4.take() {
+            self.v4.retain(|r| {
+                !(r.ifindex == IFINDEX_ETH0
+                    && r.prefix_len == 0
+                    && r.dst == Ipv4Addr::UNSPECIFIED
+                    && r.gateway == Some(prev_gw)
+                    && r.metric == 100)
+            });
+        }
+
+        if !connected_already_present && self.add_v4(connected).is_ok() {
+            self.auto_connected_v4 = Some((subnet, cfg.subnet_prefix_len));
+        }
+        if let Some(def) = default_rt {
+            if !default_already_present && self.add_v4(def).is_ok() {
+                self.auto_default_gw_v4 = Some(cfg.gateway_ip);
+            }
         }
 
         // Ensure IPv6 link-local `fe80::/64` route on eth0 is present.
@@ -238,6 +341,7 @@ impl RouteTable {
                 flags: RTF_UP,
             });
         }
+        Ok(())
     }
 
     /// Add an IPv4 route with strict validation and duplicate/capacity checks.
@@ -280,6 +384,25 @@ impl RouteTable {
     pub fn remove_routes_for_ifindex(&mut self, ifindex: u32) {
         self.v4.retain(|r| r.ifindex != ifindex);
         self.v6.retain(|r| r.ifindex != ifindex);
+        if ifindex == IFINDEX_ETH0 {
+            self.auto_connected_v4 = None;
+            self.auto_default_gw_v4 = None;
+        }
+    }
+
+    /// Allocation-free removal of only the auto-installed default IPv4 gateway
+    /// on `IFINDEX_ETH0` (used during MAC rebinding when a child namespace's
+    /// primary physical NIC changes without altering its subnet).
+    pub fn clear_auto_default_gateway_v4(&mut self) {
+        if let Some(prev_gw) = self.auto_default_gw_v4.take() {
+            self.v4.retain(|r| {
+                !(r.ifindex == IFINDEX_ETH0
+                    && r.prefix_len == 0
+                    && r.dst == Ipv4Addr::UNSPECIFIED
+                    && r.gateway == Some(prev_gw)
+                    && r.metric == 100)
+            });
+        }
     }
 
     /// Return a fallible heap-accounted snapshot of all IPv4 routes.
@@ -289,6 +412,26 @@ impl RouteTable {
             .map_err(|_| RouteError::TableFull)?;
         for &entry in &self.v4 {
             out.try_push(entry).map_err(|_| RouteError::TableFull)?;
+        }
+        Ok(out)
+    }
+
+    /// Return a fallible heap-accounted snapshot of IPv4 routes excluding `excluded_ifindex`.
+    pub fn try_list_v4_excluding_ifindex(
+        &self,
+        excluded_ifindex: u32,
+    ) -> Result<mm::AdmittedVec<Ipv4RouteEntry>, RouteError> {
+        let count = self
+            .v4
+            .iter()
+            .filter(|r| r.ifindex != excluded_ifindex)
+            .count();
+        let mut out = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
+        out.try_reserve(count).map_err(|_| RouteError::TableFull)?;
+        for &entry in &self.v4 {
+            if entry.ifindex != excluded_ifindex {
+                out.try_push(entry).map_err(|_| RouteError::TableFull)?;
+            }
         }
         Ok(out)
     }
@@ -311,19 +454,64 @@ impl RouteTable {
         gateway: Option<Ipv4Addr>,
         ifindex: Option<u32>,
     ) -> Result<(), RouteError> {
+        self.del_v4_scoped_inner(dst, prefix_len, gateway, ifindex, false)
+    }
+
+    /// Delete an IPv4 route optionally restricted to `ifindex`, excluding
+    /// retained `IFINDEX_ETH0` routes while no physical NIC is owned by this
+    /// namespace (matching `lookup_v4_excluding_eth0` and
+    /// `try_list_v4_excluding_eth0`).
+    pub fn del_v4_scoped_excluding_eth0(
+        &mut self,
+        dst: Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<Ipv4Addr>,
+        ifindex: Option<u32>,
+    ) -> Result<(), RouteError> {
+        self.del_v4_scoped_inner(dst, prefix_len, gateway, ifindex, true)
+    }
+
+    fn del_v4_scoped_inner(
+        &mut self,
+        dst: Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<Ipv4Addr>,
+        ifindex: Option<u32>,
+        exclude_eth0: bool,
+    ) -> Result<(), RouteError> {
         if prefix_len > 32 {
             return Err(RouteError::InvalidPrefix);
         }
+        if exclude_eth0 && ifindex == Some(IFINDEX_ETH0) {
+            return Err(RouteError::NotFound);
+        }
         let masked = mask_v4_prefix(dst, prefix_len);
         let pos = self.v4.iter().position(|r| {
-            r.dst == masked
+            (!exclude_eth0 || r.ifindex != IFINDEX_ETH0)
+                && r.dst == masked
                 && r.prefix_len == prefix_len
                 && gateway.map_or(true, |g| r.gateway == Some(g))
                 && ifindex.map_or(true, |idx| r.ifindex == idx)
         });
         match pos {
             Some(idx) => {
-                self.v4.remove(idx);
+                let removed = self.v4.remove(idx);
+                if removed.ifindex == IFINDEX_ETH0 {
+                    if self.auto_connected_v4 == Some((removed.dst, removed.prefix_len))
+                        && removed.gateway.is_none()
+                        && removed.metric == 0
+                    {
+                        self.auto_connected_v4 = None;
+                    }
+                    if removed.prefix_len == 0
+                        && removed.dst == Ipv4Addr::UNSPECIFIED
+                        && removed.metric == 100
+                        && self.auto_default_gw_v4.is_some()
+                        && removed.gateway == self.auto_default_gw_v4
+                    {
+                        self.auto_default_gw_v4 = None;
+                    }
+                }
                 Ok(())
             }
             None => Err(RouteError::NotFound),
@@ -332,6 +520,25 @@ impl RouteTable {
 
     /// Longest-prefix-match IPv4 route lookup with lowest-metric tie-breaking.
     pub fn lookup_v4(&self, dst: Ipv4Addr, our_ip: Option<Ipv4Addr>) -> RouteLookupV4 {
+        self.lookup_v4_filtered(dst, our_ip, None)
+    }
+
+    /// Longest-prefix-match IPv4 route lookup excluding any route on `excluded_ifindex`.
+    pub fn lookup_v4_excluding_ifindex(
+        &self,
+        dst: Ipv4Addr,
+        our_ip: Option<Ipv4Addr>,
+        excluded_ifindex: u32,
+    ) -> RouteLookupV4 {
+        self.lookup_v4_filtered(dst, our_ip, Some(excluded_ifindex))
+    }
+
+    fn lookup_v4_filtered(
+        &self,
+        dst: Ipv4Addr,
+        our_ip: Option<Ipv4Addr>,
+        excluded_ifindex: Option<u32>,
+    ) -> RouteLookupV4 {
         if dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() {
             return RouteLookupV4::Unreachable;
         }
@@ -341,7 +548,10 @@ impl RouteTable {
 
         let mut best: Option<&Ipv4RouteEntry> = None;
         for route in &self.v4 {
-            if (route.flags & RTF_UP) == 0 || !route.matches(dst) {
+            if (route.flags & RTF_UP) == 0
+                || excluded_ifindex == Some(route.ifindex)
+                || !route.matches(dst)
+            {
                 continue;
             }
             let replace = match best {

@@ -2480,7 +2480,7 @@ fn sys_writev_with_flags(
                 off += iov.iov_len;
             }
             let caller_pid = netlink_sock::caller_ns_tgid();
-            let caps = crate::netlink::NetlinkCallerCaps::from_current_process();
+            let caps = crate::netlink::NetlinkCallerCaps::from_current_process_for_socket(&sock);
             return crate::netlink::handle_netlink_send_with_caps(
                 &sock,
                 kbuf.as_slice(),

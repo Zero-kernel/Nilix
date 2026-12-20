@@ -252,7 +252,7 @@ fn verify_ifindex_in_ns(ns: &crate::net_namespace::NetNamespace, ifindex: u32) -
         return true;
     }
     if ifindex == net::IFINDEX_ETH0 {
-        return ns.net_config().is_some() || ns.id().0 == 0;
+        return ns.has_physical_eth0();
     }
     if net::veth::is_veth_ifindex(ifindex) {
         return net::veth::lookup_veth_by_index(ns_id, ifindex).is_ok();
@@ -281,11 +281,7 @@ fn interface_mac_in_ns(ns: &crate::net_namespace::NetNamespace, ifindex: u32) ->
             .unwrap_or(net::EthAddr::ZERO);
     }
     if ifindex == net::IFINDEX_ETH0 {
-        return ns
-            .net_config()
-            .or_else(|| (ns_id == 0).then(net::network_config))
-            .map(|c| c.our_mac)
-            .unwrap_or(net::EthAddr::ZERO);
+        return net::EthAddr(ns.physical_eth0_mac());
     }
     net::EthAddr::ZERO
 }
@@ -441,11 +437,14 @@ pub(super) fn sys_packet_bind(
                 && !ip.is_loopback()
                 && !net::stack::is_local_virtual_ip(ns_id, ip)
             {
-                let eth0_ip = sock
-                    .net_ns
-                    .net_config()
-                    .or_else(|| (ns_id == 0).then(net::network_config))
-                    .map(|c| c.our_ip);
+                let eth0_ip = if sock.net_ns.has_physical_eth0() {
+                    sock.net_ns
+                        .net_config()
+                        .or_else(|| (ns_id == 0).then(net::network_config))
+                        .map(|c| c.our_ip)
+                } else {
+                    None
+                };
                 if eth0_ip != Some(ip) {
                     return Err(SyscallError::EADDRNOTAVAIL);
                 }

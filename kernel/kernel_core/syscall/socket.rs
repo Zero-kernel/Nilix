@@ -1402,6 +1402,23 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
         crate::net_namespace::net_ns_owns_device(ns_id, device_index)
     }
 
+    fn device_ownership(&self, device_index: u32) -> Option<(u64, u64)> {
+        crate::net_namespace::device_ownership_snapshot(device_index)
+    }
+
+    fn device_ownership_matches(
+        &self,
+        device_index: u32,
+        expected_ns_id: u64,
+        expected_gen: u64,
+    ) -> bool {
+        crate::net_namespace::device_ownership_matches(device_index, expected_ns_id, expected_gen)
+    }
+
+    fn device_tx_gate_open(&self, device_index: u32) -> bool {
+        crate::net_namespace::device_tx_gate_open(device_index)
+    }
+
     /// Hand the net crate namespace `ns_id`'s ARP cache.
     ///
     /// Unknown/destroyed namespace => `None` (fail-closed at the net-side
@@ -1442,7 +1459,9 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
     /// as `ns_arp_cache` above.
     fn ns_net_config(&self, ns_id: u64) -> Option<net::NetConfigSnapshot> {
         if ns_id == 0 {
-            return Some(net::network_config());
+            return crate::net_namespace::ROOT_NET_NAMESPACE
+                .has_physical_eth0()
+                .then(net::network_config);
         }
         crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
     }
@@ -1454,6 +1473,9 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
         our_ip: Option<net::Ipv4Addr>,
     ) -> Option<net::RouteLookupV4> {
         if ns_id == 0 {
+            if !crate::net_namespace::ROOT_NET_NAMESPACE.has_physical_eth0() {
+                return Some(net::root_lookup_v4_route_excluding_eth0(dst));
+            }
             return net::root_lookup_v4_route(dst);
         }
         crate::net_namespace::lookup_net_ns(ns_id).map(|ns| ns.lookup_v4_route(dst, our_ip))
@@ -1461,11 +1483,20 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
 
     fn ns_eth0_is_up(&self, ns_id: u64) -> bool {
         if ns_id == 0 {
-            return (net::root_eth0_flags() & net::IFF_UP) != 0;
+            return crate::net_namespace::ROOT_NET_NAMESPACE.eth0_is_up();
         }
         crate::net_namespace::lookup_net_ns(ns_id)
             .map(|ns| ns.eth0_is_up())
             .unwrap_or(false)
+    }
+
+    fn ns_eth0_mtu(&self, ns_id: u64) -> u32 {
+        if ns_id == 0 {
+            return net::root_eth0_mtu();
+        }
+        crate::net_namespace::lookup_net_ns(ns_id)
+            .map(|ns| ns.eth0_mtu())
+            .unwrap_or(net::DEFAULT_ETH_MTU)
     }
 }
 
@@ -5192,11 +5223,12 @@ pub(super) fn send_tcp_payload(
                 // timer will re-send on failure.
                 let pacing_rate_bps = socket.tcp_pacing_rate_bps();
                 let now_ns = crate::time::monotonic_ns();
+                let gso_mss = socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16;
                 let _ = net::transmit_tcp_batch_paced_opts(
                     local_ip,
                     remote_ip,
                     segments,
-                    net::TCP_ETHERNET_MSS,
+                    gso_mss,
                     pacing_rate_bps,
                     now_ns,
                     socket.net_ns_id.0,
@@ -9336,16 +9368,19 @@ pub(super) fn sys_setsockopt(
             } else {
                 0
             };
-            // Canonicalize to a live existing interface in `ns_id` so bogus ifindexes
-            // cannot exhaust the namespace multicast table and `ip_mreq`/`ip_mreqn`
-            // share the same canonical refcount key.
-            let ifindex = if raw_ifindex > 0 {
-                let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
-                raw_ifindex
-            } else {
-                resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
-            };
             if optname == IP_ADD_MEMBERSHIP {
+                // Canonicalize to a live existing interface in `ns_id` on join
+                // so bogus ifindexes cannot exhaust the namespace multicast
+                // table and `ip_mreq`/`ip_mreqn` share one canonical refcount key.
+                let ifindex = if raw_ifindex > 0 {
+                    let primary_ip = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    if raw_ifindex == net::IFINDEX_ETH0 && primary_ip.is_unspecified() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    raw_ifindex
+                } else {
+                    resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).ok_or(SyscallError::ENODEV)?
+                };
                 let first_join =
                     socket
                         .join_multicast_group(group, ifindex)
@@ -9359,14 +9394,42 @@ pub(super) fn sys_setsockopt(
                     net::transmit_igmp_v2(ns_id, group, false);
                 }
             } else {
-                let last_leave =
+                // Preserve default-interface selection on `0.0.0.0` drops first
+                // (matching Linux `ip_mc_leave_group` when both `lo` and `eth0`
+                // hold memberships), falling back to wildcard `0` if the
+                // originally joined link has disappeared; explicit `imr_ifindex`
+                // drops always match the socket's stored membership directly.
+                let map_leave_err = |e: net::SocketError| match e {
+                    net::SocketError::InvalidState => SyscallError::EINVAL,
+                    net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
+                    other => socket_error_to_syscall(other),
+                };
+                let last_leave = if raw_ifindex > 0 {
+                    socket
+                        .leave_multicast_group(group, raw_ifindex)
+                        .map_err(map_leave_err)?
+                } else if imr_if_ip.is_unspecified() {
+                    let default_if = resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip).unwrap_or(0);
+                    match socket.leave_multicast_group(group, default_if) {
+                        Ok(last) => last,
+                        Err(net::SocketError::NotFound) => match default_if {
+                            net::IFINDEX_LO => socket
+                                .leave_multicast_group(group, net::IFINDEX_ETH0)
+                                .map_err(map_leave_err)?,
+                            net::IFINDEX_ETH0 => socket
+                                .leave_multicast_group(group, net::IFINDEX_LO)
+                                .map_err(map_leave_err)?,
+                            _ => return Err(SyscallError::EADDRNOTAVAIL),
+                        },
+                        Err(e) => return Err(map_leave_err(e)),
+                    }
+                } else {
+                    let ifindex = resolve_local_ip_ifindex_in_ns(ns_id, imr_if_ip)
+                        .ok_or(SyscallError::ENODEV)?;
                     socket
                         .leave_multicast_group(group, ifindex)
-                        .map_err(|e| match e {
-                            net::SocketError::InvalidState => SyscallError::EINVAL,
-                            net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
-                            other => socket_error_to_syscall(other),
-                        })?;
+                        .map_err(map_leave_err)?
+                };
                 if last_leave {
                     net::transmit_igmp_v2(ns_id, group, true);
                 }
@@ -9499,13 +9562,16 @@ pub(super) fn sys_setsockopt(
             let group = net::Ipv6Addr(g_bytes);
             let raw_ifindex = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
             let ns_id = socket.net_ns_id.0;
-            let ifindex = if raw_ifindex > 0 {
-                let _ = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
-                raw_ifindex
-            } else {
-                0
-            };
             if optname == IPV6_ADD_MEMBERSHIP {
+                let ifindex = if raw_ifindex > 0 {
+                    let primary_ip = resolve_ifindex_primary_ip_in_ns(ns_id, raw_ifindex)?;
+                    if raw_ifindex == net::IFINDEX_ETH0 && primary_ip.is_unspecified() {
+                        return Err(SyscallError::EADDRNOTAVAIL);
+                    }
+                    raw_ifindex
+                } else {
+                    0
+                };
                 let (first_join, eff_if) = socket
                     .join_ipv6_multicast_group(group, ifindex)
                     .map_err(|e| match e {
@@ -9518,8 +9584,10 @@ pub(super) fn sys_setsockopt(
                     net::transmit_mld_report(ns_id, eff_if, group, false);
                 }
             } else {
+                // Match stored membership even if `raw_ifindex` disappeared
+                // (e.g. physical NIC moved out or virtual link deleted).
                 let (last_leave, eff_if) = socket
-                    .leave_ipv6_multicast_group(group, ifindex)
+                    .leave_ipv6_multicast_group(group, raw_ifindex)
                     .map_err(|e| match e {
                         net::SocketError::InvalidState => SyscallError::EINVAL,
                         net::SocketError::NotFound => SyscallError::EADDRNOTAVAIL,
@@ -10796,7 +10864,7 @@ impl ResolvedSocketFd {
                 let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
                 lsm::hook_net_send(ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
                 let caller_pid = netlink_sock::caller_ns_tgid();
-                let caps = crate::netlink::NetlinkCallerCaps::from_current_process();
+                let caps = crate::netlink::NetlinkCallerCaps::from_current_process_for_socket(sock);
                 crate::netlink::handle_netlink_send_with_caps(sock, data, caller_pid, caps)
             }
             ResolvedSocketFd::Packet {
@@ -10974,13 +11042,8 @@ fn resolve_ifname_in_ns(ns_id: u64, name: &str) -> Result<u32, SyscallError> {
         return Ok(net::IFINDEX_LO);
     }
     if name == "eth0" {
-        let has_eth0 = if ns_id == 0 {
-            true
-        } else {
-            crate::net_namespace::lookup_net_ns(ns_id)
-                .and_then(|ns| ns.net_config())
-                .is_some()
-        };
+        let has_eth0 =
+            crate::net_namespace::lookup_net_ns(ns_id).is_some_and(|ns| ns.has_physical_eth0());
         return if has_eth0 {
             Ok(net::IFINDEX_ETH0)
         } else {
@@ -11013,12 +11076,20 @@ fn resolve_ifindex_primary_ip_in_ns(
         return Ok(net::Ipv4Addr::LOCALHOST);
     }
     if ifindex == net::IFINDEX_ETH0 {
-        let cfg = if ns_id == 0 {
-            Some(net::network_config())
-        } else {
-            crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
+        let Some(ns) = crate::net_namespace::lookup_net_ns(ns_id) else {
+            return Err(SyscallError::ENODEV);
         };
-        return cfg.map(|c| c.our_ip).ok_or(SyscallError::ENODEV);
+        if !ns.has_physical_eth0() {
+            return Err(SyscallError::ENODEV);
+        }
+        let ip = if ns_id == 0 {
+            net::network_config().our_ip
+        } else {
+            ns.net_config()
+                .map(|c| c.our_ip)
+                .unwrap_or(net::Ipv4Addr::UNSPECIFIED)
+        };
+        return Ok(ip);
     }
     if net::veth::is_veth_ifindex(ifindex) {
         let v =
@@ -11059,9 +11130,12 @@ fn resolve_ifindex_primary_ip_in_ns(
 /// IP in `ns_id`) to its canonical interface index within `ns_id`.
 fn resolve_local_ip_ifindex_in_ns(ns_id: u64, ip: net::Ipv4Addr) -> Option<u32> {
     let eth0_cfg = if ns_id == 0 {
-        Some(net::network_config())
+        crate::net_namespace::ROOT_NET_NAMESPACE
+            .has_physical_eth0()
+            .then(net::network_config)
     } else {
-        crate::net_namespace::lookup_net_ns(ns_id).and_then(|ns| ns.net_config())
+        crate::net_namespace::lookup_net_ns(ns_id)
+            .and_then(|ns| ns.has_physical_eth0().then(|| ns.net_config()).flatten())
     };
     if ip.is_unspecified() {
         return Some(if eth0_cfg.is_some() {

@@ -244,29 +244,31 @@ pub use stack::{
     deliver_loopback_v6_chain_on_if_verbatim, drain_net_rx_softirq, drain_paced_tx_queue,
     drain_parked_ready, handle_timer_tick, has_local_net_rx_backlog_pending,
     mark_rx_napi_resched_pending, net_rx_softirq_stats, network_config, next_hop,
-    prepare_arp_probe, process_frame, quiesce_rx_ingress_background,
-    register_net_rx_softirq_cpu_hook, register_net_rx_softirq_hook, resolve_dst_mac,
-    resolve_ipv4_udp_egress_src, resolve_ipv6_link_local_for_if, root_add_v4_route,
-    root_add_v6_route, root_del_v4_route, root_del_v4_route_scoped, root_del_v6_route,
-    root_eth0_flags, root_eth0_mtu, root_list_v4_routes, root_list_v6_routes, root_lo_mtu,
-    root_lookup_v4_route, root_lookup_v6_route, root_remove_routes_for_ifindex, rps_cpu_mask,
-    rps_select_cpu, rps_select_cpu_with_mask, rps_set_cpu_mask, rps_xps_stats, rx_ingress_counters,
-    rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered, rx_ingress_poll_throttled,
-    rx_ingress_pool_stats, rx_napi_resched_pending, select_source_ip, set_root_eth0_flags,
-    set_root_eth0_mtu, set_root_ipv4, set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2,
-    transmit_ipv6_multicast_udp, transmit_ipv6_multicast_udp_gso, transmit_mld_report,
-    transmit_mld_v1, transmit_prepared_reply, transmit_tcp_batch_opts,
-    transmit_tcp_batch_paced_opts, transmit_tcp_connect, transmit_tcp_connect_opts,
-    transmit_tcp_paced_opts, transmit_tcp_segment, transmit_tcp_segment_opts,
-    transmit_udp_datagram, transmit_udp_datagram_gso_opts, transmit_udp_datagram_gso_tos_opts,
-    transmit_udp_datagram_gso_tos_opts_if, transmit_udp_datagram_opts,
-    transmit_udp_datagram_tos_opts, transmit_udp_datagram_tos_opts_if, transmit_udp_multicast_opts,
-    transmit_udp_multicast_tos_opts, transmit_udp_multicast_tos_opts_if, tx_net_config,
-    xps_cpu_queue, xps_select_tx_queue, xps_set_cpu_queue, DropReason, NetConfigSnapshot,
-    NetRxSoftirqStats, NetStats, NextHop, PreparedReply, PreparedReplyTxError, ProcessResult,
-    RpsXpsStats, RxIngressCounters, RxIngressQuiesceGuard, RxPoolStats, MAX_TX_QUEUES,
-    NET_RX_BACKLOG_CAPACITY, NET_RX_SOFTIRQ_BUDGET, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP,
-    RX_INGRESS_POLL_BUDGET,
+    prepare_arp_probe, process_frame, quiesce_rx_ingress_background, rebind_root_primary_device,
+    rebind_root_primary_mac, register_net_rx_softirq_cpu_hook, register_net_rx_softirq_hook,
+    resolve_dst_mac, resolve_ipv4_udp_egress_src, resolve_ipv6_link_local_for_if,
+    restore_root_network_config, revoke_root_arp_identity, root_add_v4_route, root_add_v6_route,
+    root_del_v4_route, root_del_v4_route_scoped, root_del_v4_route_scoped_excluding_eth0,
+    root_del_v6_route, root_eth0_flags, root_eth0_mtu, root_list_v4_routes,
+    root_list_v4_routes_excluding_eth0, root_list_v6_routes, root_lo_mtu, root_lookup_v4_route,
+    root_lookup_v4_route_excluding_eth0, root_lookup_v6_route, root_remove_routes_for_ifindex,
+    rps_cpu_mask, rps_select_cpu, rps_select_cpu_with_mask, rps_set_cpu_mask, rps_xps_stats,
+    rx_ingress_counters, rx_ingress_net_stats, rx_ingress_poll, rx_ingress_poll_filtered,
+    rx_ingress_poll_throttled, rx_ingress_pool_stats, rx_napi_resched_pending, select_source_ip,
+    set_root_eth0_flags, set_root_eth0_mtu, set_root_ipv4, set_root_ipv4_and_prefix,
+    set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2, transmit_ipv6_multicast_udp,
+    transmit_ipv6_multicast_udp_gso, transmit_mld_report, transmit_mld_v1, transmit_prepared_reply,
+    transmit_tcp_batch_opts, transmit_tcp_batch_paced_opts, transmit_tcp_connect,
+    transmit_tcp_connect_opts, transmit_tcp_paced_opts, transmit_tcp_segment,
+    transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_gso_opts,
+    transmit_udp_datagram_gso_tos_opts, transmit_udp_datagram_gso_tos_opts_if,
+    transmit_udp_datagram_opts, transmit_udp_datagram_tos_opts, transmit_udp_datagram_tos_opts_if,
+    transmit_udp_multicast_opts, transmit_udp_multicast_tos_opts,
+    transmit_udp_multicast_tos_opts_if, tx_net_config, xps_cpu_queue, xps_select_tx_queue,
+    xps_set_cpu_queue, DropReason, NetConfigSnapshot, NetRxSoftirqStats, NetStats, NextHop,
+    PreparedReply, PreparedReplyTxError, ProcessResult, RpsXpsStats, RxIngressCounters,
+    RxIngressQuiesceGuard, RxPoolStats, MAX_TX_QUEUES, NET_RX_BACKLOG_CAPACITY,
+    NET_RX_SOFTIRQ_BUDGET, RX_BUF_POOL_SIZE, RX_DEVICE_OUTSTANDING_CAP, RX_INGRESS_POLL_BUDGET,
 };
 pub use tcp::{
     build_tcp_segment, build_tcp_segment_with_options, calc_wscale, compute_tcp_checksum,
@@ -353,6 +355,10 @@ struct NetDeviceRegistry {
     next_index: AtomicUsize,
     /// Lock-free mirror of `devices.len()` (safe to query with IRQs masked).
     fast_count: AtomicUsize,
+    /// Lock-free count of registered devices whose `supports_rx_replenishment()`
+    /// returned `true`, used by the shared RX pool to reserve a fair per-device
+    /// buffer share so 3+ VirtIO NICs never starve later devices.
+    rx_replenish_count: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,6 +373,7 @@ impl NetDeviceRegistry {
             devices: RwLock::new(Vec::new()),
             next_index: AtomicUsize::new(0),
             fast_count: AtomicUsize::new(0),
+            rx_replenish_count: AtomicUsize::new(0),
         }
     }
 
@@ -383,8 +390,10 @@ impl NetDeviceRegistry {
         mut fail_allocation: impl FnMut(RegistryAllocationPoint) -> bool,
     ) -> Result<usize, NetError> {
         let mut name = String::new();
+        let supports_rx_replenish;
         {
             let guard = device.lock();
+            supports_rx_replenish = guard.supports_rx_replenishment();
             if fail_allocation(RegistryAllocationPoint::DeviceName) {
                 return Err(NetError::NoMemory);
             }
@@ -416,6 +425,11 @@ impl NetDeviceRegistry {
             device,
         });
         self.fast_count.store(devices.len(), Ordering::Release);
+        if supports_rx_replenish {
+            let cur = self.rx_replenish_count.load(Ordering::Relaxed);
+            self.rx_replenish_count
+                .store(cur.saturating_add(1), Ordering::Release);
+        }
 
         Ok(index)
     }
@@ -429,6 +443,16 @@ impl NetDeviceRegistry {
         devices
             .iter()
             .find(|d| d.name == name)
+            .map(|d| (d.device.clone(), d.index))
+    }
+
+    /// Resolve a device by its stable registry index in ONE read-lock critical
+    /// section for `tx_auth::resolve_authorized_tx_device` multi-NIC fallback.
+    fn get_by_index(&self, index: usize) -> Option<(NetDeviceHandle, usize)> {
+        let devices = self.devices.read();
+        devices
+            .iter()
+            .find(|d| d.index == index)
             .map(|d| (d.device.clone(), d.index))
     }
 
@@ -458,6 +482,35 @@ impl NetDeviceRegistry {
         let devices = self.devices.read();
         devices.iter().map(|d| d.name.clone()).collect()
     }
+
+    /// Wait for any in-flight `NetDevice::transmit` call holding `device_idx`'s
+    /// per-device mutex to finish and flush any pre-move completed/ready RX
+    /// frames once for the newly published ownership generation, without ever
+    /// exposing `NetDeviceHandle` outside the `net` crate.
+    fn quiesce_device_lock(&self, device_idx: usize) {
+        let handle = {
+            let devices = self.devices.read();
+            devices
+                .iter()
+                .find(|d| d.index == device_idx)
+                .map(|d| d.device.clone())
+        };
+        if let Some(handle) = handle {
+            let owner_snap = u32::try_from(device_idx)
+                .ok()
+                .and_then(crate::socket::netns_device_ownership);
+            let mut device = handle.lock();
+            if let Some((owner_ns_id, owner_gen)) = owner_snap {
+                let _ = crate::stack::flush_rx_boundary_under_device_lock(
+                    &mut **device,
+                    device_idx,
+                    owner_ns_id,
+                    owner_gen,
+                    crate::stack::rx_ingress_pool_if_ready(),
+                );
+            }
+        }
+    }
 }
 
 static NET_REGISTRY: Once<NetDeviceRegistry> = Once::new();
@@ -486,6 +539,15 @@ pub(crate) fn get_device_with_index(name: &str) -> Option<(NetDeviceHandle, usiz
     registry().get_by_name_with_index(name)
 }
 
+/// Resolve (handle, stable index) by index for the SOLE sanctioned consumer —
+/// `stack::tx_auth::resolve_authorized_tx_device` (multi-NIC fallback when a
+/// namespace owns a non-`eth0` physical device). Contract-pinned identically to
+/// [`get_device_with_index`]: adding any other non-test caller re-opens the
+/// ungated-TX bypass.
+pub(crate) fn get_device_by_index_for_tx(index: usize) -> Option<(NetDeviceHandle, usize)> {
+    registry().get_by_index(index)
+}
+
 /// RX-INGRESS: snapshot ALL registered device handles for the
 /// SOLE sanctioned consumer — `stack::rx_auth::resolve_rx_devices`. Contract-pinned
 /// exactly like `get_device_with_index` above: a device handle may egress the
@@ -497,12 +559,28 @@ pub(crate) fn rx_device_handles() -> ([Option<NetDeviceHandle>; MAX_NET_DEVICES]
     registry().snapshot_handles()
 }
 
+/// Lock-free count of registered devices that support shared RX pool replenishment.
+pub(crate) fn rx_replenishing_device_count() -> usize {
+    registry().rx_replenish_count.load(Ordering::Acquire)
+}
+
 /// metadata-only MAC accessor. Returns the device MAC
 /// WITHOUT handing out a transmit-capable handle (transmit authority and metadata
 /// reads are now distinct capabilities). The registry read-lock is released before
 /// the per-device Mutex is taken (never nested).
 pub(crate) fn device_mac(name: &str) -> Option<[u8; 6]> {
     let handle = registry().get_by_name_with_index(name)?.0;
+    let mac = handle.lock().mac_address();
+    Some(mac)
+}
+
+/// Metadata-only MAC accessor by stable registry index.
+///
+/// Follows the exact same lock discipline as [`device_mac`] (drops registry read
+/// lock before acquiring the per-device mutex) and never exposes a transmit-capable
+/// handle outside the `net` crate.
+pub fn device_mac_by_index(device_idx: usize) -> Option<[u8; 6]> {
+    let handle = registry().get_by_index(device_idx)?.0;
     let mac = handle.lock().mac_address();
     Some(mac)
 }
@@ -517,6 +595,21 @@ pub fn device_index(name: &str) -> Option<usize> {
     registry()
         .get_by_name_with_index(name)
         .map(|(_, index)| index)
+}
+
+/// Synchronize with any in-flight driver `transmit()` call on `device_idx`.
+///
+/// Called by `net_namespace::move_device` AFTER atomically publishing the new
+/// `(owner_ns_id, generation)` and releasing `DEVICE_OWNERSHIP_LOCK`:
+/// - Any TX that passed the sink ownership check before the move finishes while
+///   holding the per-device mutex, and this barrier waits for it to exit.
+/// - Any TX minted before the move that has not yet taken the per-device mutex
+///   will acquire it after the generation bump and fail closed with
+///   `TxError::FirewallDenied`.
+///
+/// Never exposes a raw `NetDeviceHandle` outside the `net` crate.
+pub fn quiesce_device_tx(device_idx: usize) {
+    registry().quiesce_device_lock(device_idx);
 }
 
 /// One coherent TX-side stats snapshot of a registered device (numbers only,

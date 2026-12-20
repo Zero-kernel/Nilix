@@ -73,7 +73,7 @@ use crate::tcp::{
     CongestionAction, PendingHandshakeCommit, SackBlock, TcpConnKey, TcpControlBlock, TcpHeader,
     TcpOptionKind, TcpOptions, TcpSegment, TcpState, TCP_DEFAULT_WINDOW, TCP_ETHERNET_MSS,
     TCP_FIN_TIMEOUT_MS, TCP_FIN_WAIT_2_TIMEOUT_MS, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH,
-    TCP_FLAG_RST, TCP_FLAG_SYN, TCP_LOOPBACK_MSS, TCP_MAX_ACCEPT_BACKLOG,
+    TCP_FLAG_RST, TCP_FLAG_SYN, TCP_HEADER_MIN_LEN, TCP_LOOPBACK_MSS, TCP_MAX_ACCEPT_BACKLOG,
     TCP_MAX_ACTIVE_CONNECTIONS, TCP_MAX_FIN_RETRIES, TCP_MAX_RECV_BUFFER_BYTES, TCP_MAX_RETRIES,
     TCP_MAX_RTO_MS, TCP_MAX_SEND_BUFFER_BYTES, TCP_MAX_SEND_SIZE, TCP_MAX_SYN_BACKLOG,
     TCP_MAX_WINDOW_SCALE, TCP_PROTO, TCP_SYN_TIMEOUT_MS, TCP_TIME_WAIT_MS,
@@ -673,6 +673,44 @@ pub trait NetNsDeviceHooks: Send + Sync {
     fn ns_eth0_is_up(&self, _ns_id: u64) -> bool {
         true
     }
+
+    /// Return the configured `eth0` MTU for namespace `ns_id`.
+    fn ns_eth0_mtu(&self, _ns_id: u64) -> u32 {
+        crate::route::DEFAULT_ETH_MTU
+    }
+
+    /// Lock-free atomic `(owner_ns_id, ownership_generation)` snapshot for
+    /// registered device `device_index`, or `None` if out of range.
+    ///
+    /// Must NOT acquire namespace locks or upgrade `Weak<NetNamespace>` refs
+    /// so it is safe to call from TX/RX paths under per-device or per-socket
+    /// spinlocks.
+    fn device_ownership(&self, device_index: u32) -> Option<(u64, u64)> {
+        if (device_index as usize) < crate::MAX_NET_DEVICES && self.ns_owns_device(0, device_index)
+        {
+            Some((0, 1))
+        } else {
+            None
+        }
+    }
+
+    /// Lock-free non-blocking sink re-check: returns `true` iff `device_index`
+    /// is stably owned by `expected_ns_id` at `expected_gen` with no
+    /// ownership transition in progress.
+    fn device_ownership_matches(
+        &self,
+        device_index: u32,
+        expected_ns_id: u64,
+        expected_gen: u64,
+    ) -> bool {
+        self.device_ownership(device_index) == Some((expected_ns_id, expected_gen))
+    }
+
+    /// Lock-free check: returns `true` iff `device_index` is not currently
+    /// gated behind an in-flight primary-NIC / neighbor-state rebind.
+    fn device_tx_gate_open(&self, _device_index: u32) -> bool {
+        true
+    }
 }
 
 static NETNS_DEVICE_HOOKS: spin::Once<&'static dyn NetNsDeviceHooks> = spin::Once::new();
@@ -702,6 +740,50 @@ pub fn netns_owns_device(ns_id: u64, device_index: u32) -> bool {
     }
 }
 
+/// Lock-free atomic `(owner_ns_id, ownership_generation)` snapshot for device
+/// `device_index`.
+///
+/// Fail-closed contract:
+/// - Hook registered   => exact inverse ownership table snapshot from `kernel_core`.
+/// - Hook unregistered => root (ns 0, generation 1) for valid indices `< MAX_NET_DEVICES`
+///   (early boot / host tests without hooks).
+#[inline]
+pub fn netns_device_ownership(device_index: u32) -> Option<(u64, u64)> {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.device_ownership(device_index),
+        None => ((device_index as usize) < crate::MAX_NET_DEVICES).then_some((0, 1)),
+    }
+}
+
+/// Lock-free non-blocking sink re-check verifying that `device_index` is still
+/// stably owned by `expected_ns_id` at `expected_gen` (no concurrent move in
+/// progress or completed).
+#[inline]
+pub fn netns_device_ownership_matches(
+    device_index: u32,
+    expected_ns_id: u64,
+    expected_gen: u64,
+) -> bool {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.device_ownership_matches(device_index, expected_ns_id, expected_gen),
+        None => {
+            expected_ns_id == 0
+                && expected_gen == 1
+                && (device_index as usize) < crate::MAX_NET_DEVICES
+        }
+    }
+}
+
+/// Lock-free check verifying that `device_index` is not currently gated behind
+/// an in-flight primary-NIC / neighbor-state rebind transition.
+#[inline]
+pub fn netns_device_tx_gate_open(device_index: u32) -> bool {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.device_tx_gate_open(device_index),
+        None => (device_index as usize) < crate::MAX_NET_DEVICES,
+    }
+}
+
 /// Look up an IPv4 route in namespace `ns_id`'s per-namespace routing table.
 #[inline]
 pub fn netns_route_lookup_v4(
@@ -718,6 +800,15 @@ pub fn netns_eth0_is_up(ns_id: u64) -> bool {
     match netns_device_hooks() {
         Some(hooks) => hooks.ns_eth0_is_up(ns_id),
         None => (crate::stack::root_eth0_flags() & crate::route::IFF_UP) != 0,
+    }
+}
+
+/// Query the configured `eth0` MTU for namespace `ns_id`.
+#[inline]
+pub fn netns_eth0_mtu(ns_id: u64) -> u32 {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.ns_eth0_mtu(ns_id),
+        None => crate::stack::root_eth0_mtu(),
     }
 }
 
@@ -10505,8 +10596,16 @@ impl SocketTable {
             {
                 Some((c16, clen, peer_mss)) => {
                     // RFC 7413 §4.1.3: bound SYN payload by the peer's cached MSS
-                    // (defaulting to IPv4 minimum 536 when absent) minus max TCP options.
-                    let max_tfo_syn_data = usize::from(peer_mss).saturating_sub(40);
+                    // (defaulting to IPv4 minimum 536 when absent) minus max TCP options,
+                    // and also cap by the egress interface MTU minus IPv4 + max TCP header.
+                    let mut max_tfo_syn_data = usize::from(peer_mss).saturating_sub(40);
+                    if let Some(mtu_cap) = crate::stack::ipv4_tcp_payload_cap(
+                        sock.net_ns_id.0,
+                        dst_ip,
+                        TCP_HEADER_MIN_LEN + 40,
+                    ) {
+                        max_tfo_syn_data = max_tfo_syn_data.min(mtu_cap);
+                    }
                     if !initial_data.is_empty() && max_tfo_syn_data > 0 {
                         let candidate = initial_data
                             .len()
@@ -11127,6 +11226,10 @@ impl SocketTable {
         ctx.cap = Some(cap_id);
         hook_net_send(current, &ctx, payload.len())?;
 
+        // Query egress link MTU before taking `sock.tcp` so physical/virtual
+        // IPv4 TCP segments respect the namespace's current MTU.
+        let path_mtu = crate::stack::ipv4_tcp_path_mtu(sock.net_ns_id.0, remote_ip);
+
         // Build segment under TCP lock
         let mut guard = sock.tcp.lock();
         let tcp_state = guard.as_mut().ok_or(SocketError::InvalidState)?;
@@ -11202,13 +11305,26 @@ impl SocketTable {
         // Advertise our scaled receive window
         let advertised_wnd = Self::current_adv_window(&tcp_state.control);
 
-        // TCP segmentation: split payload into MSS-sized chunks
+        // TCP segmentation: split payload into MSS-sized chunks capped by the
+        // egress interface MTU minus IPv4 and TCP headers (including options).
         let base_mss = if is_loopback {
             TCP_LOOPBACK_MSS as usize
         } else {
             TCP_ETHERNET_MSS as usize
         };
-        let mss = tcp_state.control.effective_data_mss(base_mss);
+        let mut mss = tcp_state.control.effective_data_mss(base_mss);
+        if let Some(mtu) = path_mtu {
+            let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                + if tcp_state.control.ts_enabled {
+                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                } else {
+                    0
+                };
+            let mtu_payload_cap = mtu
+                .saturating_sub(crate::ipv4::IPV4_HEADER_MIN_LEN + tcp_hdr_len)
+                .max(1);
+            mss = mss.min(mtu_payload_cap);
+        }
         // Start with Vec::new() instead of Vec::with_capacity so
         // the segments list itself has no infallible reservation. Each slot is
         // reserved fallibly inside the loop via try_reserve(1) before push.
@@ -15575,7 +15691,14 @@ impl SocketTable {
                     .raw_mss
                     .unwrap_or(peer_snd_mss)
                     .min(TCP_ETHERNET_MSS);
-                let effective_wire_seg = usize::from(wire_mss).saturating_sub(ts_opt_len);
+                let mut effective_wire_seg = usize::from(wire_mss).saturating_sub(ts_opt_len);
+                if let Some(mtu_cap) = crate::stack::ipv4_tcp_payload_cap(
+                    sock.net_ns_id.0,
+                    src_ip,
+                    TCP_HEADER_MIN_LEN + ts_opt_len,
+                ) {
+                    effective_wire_seg = effective_wire_seg.min(mtu_cap);
+                }
 
                 // RFC 7413 §4.2.2: if the server did not acknowledge all TFO SYN data,
                 // start the 3rd handshake ACK at `header.ack_num` (first unacknowledged
@@ -15889,7 +16012,8 @@ impl SocketTable {
                     // TCB -> conntrack -> device is the one-way egress lock
                     // order. Keeping this TCB guard across the bounded queue
                     // call makes retransmission metadata publication atomic.
-                    let (_retransmit_queued, limited_transmit) = self.apply_ack_and_cc(
+                    let (_retransmit_queued, limited_transmit) = self.apply_ack_and_cc_in_ns(
+                        sock.net_ns_id.0,
                         &mut tcp_state.control,
                         header.ack_num,
                         advertised_wnd,
@@ -18461,8 +18585,46 @@ impl SocketTable {
     /// A tuple of:
     /// - `bool`: retransmission was accepted by the egress queue
     /// - `bool`: True if RFC 3042 Limited Transmit was signaled (caller should wake sender)
+    #[cfg(test)]
     fn apply_ack_and_cc<F>(
         &self,
+        tcb: &mut TcpControlBlock,
+        ack_num: u32,
+        advertised_wnd: u16,
+        local_ip: Ipv4Addr,
+        remote_ip: Ipv4Addr,
+        local_port: u16,
+        remote_port: u16,
+        now_ms: u64,
+        sack_blocks: &[SackBlock],
+        has_payload: bool,
+        peer_raw_window: u16,
+        queue: F,
+    ) -> (bool, bool)
+    where
+        F: FnOnce(&WirePacket) -> bool,
+    {
+        self.apply_ack_and_cc_in_ns(
+            0,
+            tcb,
+            ack_num,
+            advertised_wnd,
+            local_ip,
+            remote_ip,
+            local_port,
+            remote_port,
+            now_ms,
+            sack_blocks,
+            has_payload,
+            peer_raw_window,
+            queue,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_ack_and_cc_in_ns<F>(
+        &self,
+        net_ns_id: u64,
         tcb: &mut TcpControlBlock,
         ack_num: u32,
         advertised_wnd: u16,
@@ -18583,7 +18745,18 @@ impl SocketTable {
 
         if let Some(idx) = retransmit_idx {
             let rcv_nxt = tcb.rcv_nxt;
-            let max_seg_len = tcb.effective_wire_data_mss();
+            let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                + if tcb.ts_enabled {
+                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                } else {
+                    0
+                };
+            let mut max_seg_len = tcb.effective_wire_data_mss();
+            if let Some(mtu_cap) =
+                crate::stack::ipv4_tcp_payload_cap(net_ns_id, remote_ip, tcp_hdr_len)
+            {
+                max_seg_len = max_seg_len.min(mtu_cap);
+            }
             let ts_opt = tcb.ts_enabled.then(|| TcpOptionKind::Timestamps {
                 ts_val: tcb.current_ts_val(now_ms),
                 ts_ecr: tcb.ts_recent,
@@ -19347,7 +19520,22 @@ impl SocketTable {
                                         ts_val: tcp_state.control.current_ts_val(current_time_ms),
                                         ts_ecr: tcp_state.control.ts_recent,
                                     });
-                            let max_seg_len = tcp_state.control.effective_wire_data_mss();
+                            let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                                + if tcp_state.control.ts_enabled {
+                                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                                } else {
+                                    0
+                                };
+                            let mut max_seg_len = tcp_state.control.effective_wire_data_mss();
+                            if !zero_window {
+                                if let Some(mtu_cap) = crate::stack::ipv4_tcp_payload_cap(
+                                    sock.net_ns_id.0,
+                                    remote_ip,
+                                    tcp_hdr_len,
+                                ) {
+                                    max_seg_len = max_seg_len.min(mtu_cap);
+                                }
+                            }
                             let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                 None
                             } else {
@@ -19960,7 +20148,22 @@ impl SocketTable {
                                         ts_ecr: tcp_state.control.ts_recent,
                                     }
                                 });
-                                let max_seg_len = tcp_state.control.effective_wire_data_mss();
+                                let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                                    + if tcp_state.control.ts_enabled {
+                                        crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                                    } else {
+                                        0
+                                    };
+                                let mut max_seg_len = tcp_state.control.effective_wire_data_mss();
+                                if !zero_window {
+                                    if let Some(mtu_cap) = crate::stack::ipv4_tcp_payload_cap(
+                                        sock.net_ns_id.0,
+                                        remote_ip,
+                                        tcp_hdr_len,
+                                    ) {
+                                        max_seg_len = max_seg_len.min(mtu_cap);
+                                    }
+                                }
                                 let prepared = if data_retransmit.ensure_capacity_for(1).is_err() {
                                     None
                                 } else {
@@ -21994,11 +22197,7 @@ impl SocketTable {
         if gso_size > 0 && payload.len() > usize::from(gso_size) {
             let mss = usize::from(gso_size);
             let link_mtu = if send_on_wire && out_ifindex == crate::route::IFINDEX_ETH0 {
-                if sock.net_ns_id.0 == 0 {
-                    crate::stack::root_eth0_mtu() as usize
-                } else {
-                    crate::DEFAULT_MTU
-                }
+                netns_eth0_mtu(sock.net_ns_id.0) as usize
             } else {
                 usize::from(u16::MAX)
             };
@@ -25368,6 +25567,160 @@ mod tests {
             .tcp_send(&published, &ctx, CapId::INVALID, &bulk[sent..])
             .expect_err("full cwnd must return WouldBlock, not Timeout");
         assert!(matches!(err, SocketError::WouldBlock));
+
+        // Verify physical IPv4 TCP segmentation and retransmission honor a
+        // lowered namespace `eth0` MTU (1200) including TCP timestamp options,
+        // while loopback stays uncapped.
+        struct RestoreMtu(u32);
+        impl Drop for RestoreMtu {
+            fn drop(&mut self) {
+                let _ = crate::stack::set_root_eth0_mtu(self.0);
+            }
+        }
+        let _mtu_guard = crate::stack::TEST_ETH0_MTU_LOCK.lock();
+        let _restore_mtu = RestoreMtu(crate::stack::root_eth0_mtu());
+        crate::stack::set_root_eth0_mtu(1200).expect("lower root eth0 MTU to 1200");
+
+        let local_ip = Ipv4Addr([10, 0, 2, 15]);
+        let remote_ip = Ipv4Addr([10, 0, 2, 2]);
+        let payload_1300 = alloc::vec![0x5au8; 1300];
+        for (port, ts_enabled, expected_hdr, expected_first_pay, expected_second_pay) in [
+            (41001u16, false, TCP_HEADER_MIN_LEN, 1160usize, 140usize),
+            (
+                41002u16,
+                true,
+                TCP_HEADER_MIN_LEN + crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN,
+                1148usize,
+                152usize,
+            ),
+        ] {
+            let sock = SocketState::try_new_arc(
+                port as u64,
+                SocketDomain::Inet4,
+                SocketType::Stream,
+                SocketProtocol::Tcp,
+                SocketLabel {
+                    creator: ctx,
+                    secmark: 0,
+                },
+                namespace,
+            )
+            .expect("mtu tcp sock");
+            let mut tcb = TcpControlBlock::new_client(local_ip, port, remote_ip, 80, 1000);
+            tcb.state = TcpState::Established;
+            tcb.snd_una = 1001;
+            tcb.snd_nxt = 1001;
+            tcb.rcv_nxt = 2001;
+            tcb.snd_wnd = 65535;
+            tcb.snd_mss = TCP_ETHERNET_MSS;
+            tcb.cwnd = 14600;
+            tcb.ts_enabled = ts_enabled;
+            sock.bind_local(local_ip, port);
+            sock.set_remote(remote_ip, 80);
+            sock.attach_tcp(tcb).expect("attach mtu tcb");
+            let (sent_n, segs_n) = table
+                .tcp_send(&sock, &ctx, CapId::INVALID, &payload_1300)
+                .expect("tcp_send at MTU 1200");
+            assert_eq!(sent_n, 1300);
+            assert_eq!(segs_n.len(), 2);
+            assert_eq!(segs_n[0].len(), expected_hdr + expected_first_pay);
+            assert_eq!(segs_n[1].len(), expected_hdr + expected_second_pay);
+            for seg in segs_n.as_slice() {
+                assert!(seg.len() + crate::ipv4::IPV4_HEADER_MIN_LEN <= 1200);
+            }
+
+            // Retransmission of an already-queued 1460B segment after MTU drops to 1200.
+            let mut rtcb = TcpControlBlock::new_client(local_ip, port + 10, remote_ip, 80, 7000);
+            rtcb.state = TcpState::Established;
+            rtcb.snd_una = 7001;
+            rtcb.snd_nxt = 7001 + 1460;
+            rtcb.rcv_nxt = 8001;
+            rtcb.snd_wnd = 65535;
+            rtcb.snd_mss = TCP_ETHERNET_MSS;
+            rtcb.cwnd = 14600;
+            rtcb.dup_ack_count = 2;
+            rtcb.ts_enabled = ts_enabled;
+            let data = AdmittedVec::try_copy_from_slice(
+                HeapClass::SocketPayload,
+                &alloc::vec![0x77u8; 1460],
+            )
+            .expect("admit 1460B seg");
+            rtcb.send_buffer.ensure_capacity_for(1).expect("cap");
+            rtcb.send_buffer
+                .push_reserved(TcpSegment {
+                    seq: 7001,
+                    data,
+                    sent_at: 10,
+                    retrans_count: 0,
+                    sacked: false,
+                    lost: false,
+                    retransmit_pending: true,
+                    retransmit_in_flight: false,
+                    retransmit_requires_rto: false,
+                    tx_reject_count: 0,
+                    retry_not_before_ms: 0,
+                })
+                .expect("push seg");
+            rtcb.send_buffer_bytes = 1460;
+            let mut observed_len = None;
+            let (queued, _) = table.apply_ack_and_cc_in_ns(
+                0,
+                &mut rtcb,
+                7001,
+                65535,
+                local_ip,
+                remote_ip,
+                port + 10,
+                80,
+                20,
+                &[],
+                false,
+                65535,
+                |pkt| {
+                    observed_len = Some(pkt.len());
+                    true
+                },
+            );
+            assert!(queued);
+            assert_eq!(observed_len, Some(expected_hdr + expected_first_pay));
+        }
+
+        // Loopback TCP must remain uncapped by eth0 MTU = 1200.
+        let lo_sock = SocketState::try_new_arc(
+            41003,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            namespace,
+        )
+        .expect("lo tcp sock");
+        let mut lo_tcb = TcpControlBlock::new_client(
+            Ipv4Addr::LOCALHOST,
+            41003,
+            Ipv4Addr::LOCALHOST,
+            8080,
+            5000,
+        );
+        lo_tcb.state = TcpState::Established;
+        lo_tcb.snd_una = 5001;
+        lo_tcb.snd_nxt = 5001;
+        lo_tcb.rcv_nxt = 6001;
+        lo_tcb.snd_wnd = 65535;
+        lo_tcb.snd_mss = TCP_ETHERNET_MSS;
+        lo_tcb.cwnd = 14600;
+        lo_sock.bind_local(Ipv4Addr::LOCALHOST, 41003);
+        lo_sock.set_remote(Ipv4Addr::LOCALHOST, 8080);
+        lo_sock.attach_tcp(lo_tcb).expect("attach lo tcb");
+        let (sent_lo, segs_lo) = table
+            .tcp_send(&lo_sock, &ctx, CapId::INVALID, &payload_1300)
+            .expect("loopback tcp_send unaffected by eth0 MTU");
+        assert_eq!(sent_lo, 1300);
+        assert_eq!(segs_lo.len(), 1);
+        assert_eq!(segs_lo[0].len(), TCP_HEADER_MIN_LEN + 1300);
     }
 
     #[test]

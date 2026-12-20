@@ -715,6 +715,75 @@ impl NetDevice for E1000Device {
         Ok(self.rx_ready.pop_front())
     }
 
+    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) -> bool {
+        let recycle_one = |this: &mut Self, mut buf: NetBuf| {
+            buf.reset();
+            if let Some(pool) = pool {
+                if let Err(foreign) = pool.try_free(buf) {
+                    drop(foreign);
+                }
+            } else if this.rx_recycle.len() < RX_RING_SIZE {
+                this.rx_recycle.push_back(buf);
+            }
+        };
+        if !self.activated {
+            while let Some(buf) = self.rx_ready.pop_front() {
+                recycle_one(self, buf);
+            }
+            if let Some(pool) = pool {
+                while let Some(mut buf) = self.rx_recycle.pop_front() {
+                    buf.reset();
+                    if let Err(foreign) = pool.try_free(buf) {
+                        drop(foreign);
+                    }
+                }
+            }
+            return true;
+        }
+
+        // Intel 82540EM SDM §14.4: disable receiver DMA and flush posted PCI
+        // writes before retiring every posted RX descriptor so no pre-move
+        // frame can complete after this ownership boundary.
+        self.write_reg(REG_RCTL, 0);
+        let _ = self.read_reg(REG_STATUS);
+        fence(Ordering::SeqCst);
+
+        while let Some(buf) = self.rx_ready.pop_front() {
+            recycle_one(self, buf);
+        }
+        for idx in 0..RX_RING_SIZE {
+            // SAFETY: `idx < RX_RING_SIZE` and RX DMA is stopped (`RCTL.EN == 0`).
+            unsafe {
+                write_volatile(self.rx_desc_ptr(idx), E1000RxDesc::default());
+            }
+            if let Some(buf) = self.rx_buffers[idx].take() {
+                recycle_one(self, buf);
+            }
+        }
+        if let Some(pool) = pool {
+            while let Some(mut buf) = self.rx_recycle.pop_front() {
+                buf.reset();
+                if let Err(foreign) = pool.try_free(buf) {
+                    drop(foreign);
+                }
+            }
+        }
+        self.rx_clean = 0;
+        self.rx_tail = 0;
+        self.rx_posted_count = 0;
+        self.rx_dropping_jumbo = false;
+
+        // Reset hardware RX ring head/tail to empty (`RDH == RDT == 0`) and
+        // re-enable receiver; hardware cannot DMA frames until the new owner's
+        // `replenish_rx` posts fresh descriptors.
+        self.write_reg(REG_RDH, 0);
+        self.write_reg(REG_RDT, 0);
+        fence(Ordering::SeqCst);
+        self.write_reg(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC);
+        let _ = self.read_reg(REG_STATUS);
+        true
+    }
+
     fn replenish_rx(&mut self, pool: &BufPool, count: usize) -> usize {
         if !self.activated {
             return 0;

@@ -186,6 +186,7 @@ pub const NLM_F_ACK: u16 = 0x0004;
 pub const NLM_F_ROOT: u16 = 0x0100;
 pub const NLM_F_MATCH: u16 = 0x0200;
 pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
+pub const NLM_F_REPLACE: u16 = 0x0100;
 pub const NLM_F_EXCL: u16 = 0x0200;
 pub const NLM_F_CREATE: u16 = 0x0400;
 
@@ -808,7 +809,7 @@ pub fn broadcast_vlan_link_event(ns_id: u64, msg_type: u16, snap: &net::vlan::Vl
 
 /// Broadcast `RTM_DELLINK` (`RTNLGRP_LINK`) and `ACTION=remove` uevents for every
 /// cascade-deleted VLAN ifindex in `drained`.
-fn broadcast_drained_vlans(ns_id: u64, drained: &net::vlan::DrainedVlans) {
+pub(crate) fn broadcast_drained_vlans(ns_id: u64, drained: &net::vlan::DrainedVlans) {
     for &vidx in drained.as_slice() {
         broadcast_rtnl_link(
             ns_id,
@@ -1537,12 +1538,16 @@ fn append_nlmsg_done(b: &mut NlMsgBuilder, seq: u32, port_id: u32) -> Result<(),
 // Target Network Namespace Resolution for IFLA_NET_NS_FD / IFLA_NET_NS_PID
 // ============================================================================
 
-/// Return the effective `eth0` network configuration for `ns`.
+/// Return the effective `eth0` network configuration for `ns` when `ns`
+/// currently owns the primary physical Ethernet link (`has_physical_eth0()`).
 ///
 /// The root network namespace stores `eth0` addressing in `net::network_config()`
 /// (leaving `NetNamespace::net_config()` as `None`), while configured child
 /// namespaces carry their own `NetConfigSnapshot`.
 fn effective_net_config(ns: &NetNamespace) -> Option<net::NetConfigSnapshot> {
+    if !ns.has_physical_eth0() {
+        return None;
+    }
     if ns.is_root() {
         Some(net::network_config())
     } else {
@@ -1661,6 +1666,24 @@ impl NetlinkCallerCaps {
     pub fn from_current_process() -> Self {
         Self {
             net_admin: crate::net_namespace::current_has_net_admin(),
+            audit_control: crate::net_namespace::current_has_audit_control(),
+            audit_write: crate::net_namespace::current_has_audit_write(),
+        }
+    }
+
+    /// Snapshot caller capabilities scoped to `sock`: `NETLINK_ROUTE` evaluates
+    /// per-namespace `CAP_NET_ADMIN` (`ns_capable(sock.net_ns->user_ns, CAP_NET_ADMIN)`)
+    /// so an authorized process in a `CLONE_NEWUSER|CLONE_NEWNET` child can
+    /// configure links/addresses on its own moved NIC, while audit/netfilter
+    /// retain root-userns authority.
+    pub fn from_current_process_for_socket(sock: &NetlinkSocketState) -> Self {
+        let net_admin = if sock.protocol == NETLINK_ROUTE {
+            crate::net_namespace::current_has_net_admin_in(&sock.net_ns)
+        } else {
+            crate::net_namespace::current_has_net_admin()
+        };
+        Self {
+            net_admin,
             audit_control: crate::net_namespace::current_has_audit_control(),
             audit_write: crate::net_namespace::current_has_audit_write(),
         }
@@ -3843,8 +3866,10 @@ fn handle_rtm_getlink(
         matched_any = true;
     }
 
-    // 2. Primary Ethernet (`eth0`, ifindex = 2) when present in this namespace (including root)
-    if let Some(cfg) = effective_net_config(ns) {
+    // 2. Primary Ethernet (`eth0`, ifindex = 2) when owned by this namespace
+    //    (visible even before an IPv4 address is configured, disappearing from
+    //    the previous owner as soon as `sys_move_net_device` moves it away).
+    if ns.has_physical_eth0() {
         if is_dump || matches_single(net::IFINDEX_ETH0, "eth0") {
             append_ifinfomsg(
                 &mut b,
@@ -3857,7 +3882,7 @@ fn handle_rtm_getlink(
                 "eth0",
                 ns.eth0_mtu(),
                 ns.eth0_txqlen(),
-                cfg.our_mac.0,
+                ns.physical_eth0_mac(),
                 [0xff; 6],
                 None,
                 None,
@@ -4114,26 +4139,6 @@ fn handle_rtm_newlink(
             check_lsm_device_move(0, ns_id, target_ns.id().0)?;
             let tns_id = target_ns.id().0;
 
-            let (parent_mac, parent_mtu) = if parent_idx == net::IFINDEX_ETH0 {
-                let cfg = effective_net_config(&target_ns).ok_or(SyscallError::ENODEV)?;
-                (cfg.our_mac, target_ns.eth0_mtu())
-            } else if net::veth::is_veth_ifindex(parent_idx) {
-                let v =
-                    net::veth::lookup_veth_by_index(tns_id, parent_idx).map_err(map_veth_err)?;
-                (v.mac, v.mtu)
-            } else if net::tuntap::is_tuntap_ifindex(parent_idx) {
-                let t = net::tuntap::lookup_tuntap_by_index(tns_id, parent_idx)
-                    .map_err(map_tuntap_err)?;
-                if t.mode != net::tuntap::TunTapMode::Tap {
-                    return Err(SyscallError::EINVAL);
-                }
-                (t.mac, t.mtu)
-            } else if net::bridge::is_bridge_ifindex(parent_idx) {
-                return Err(SyscallError::EINVAL);
-            } else {
-                return Err(SyscallError::ENODEV);
-            };
-
             let auto_vlan = if ifname.is_none() {
                 let mut s = AdmittedString::new(HeapClass::SocketPayload);
                 s.try_reserve(16).map_err(|_| SyscallError::ENOMEM)?;
@@ -4144,9 +4149,42 @@ fn handle_rtm_newlink(
             };
             let vname = ifname.unwrap_or_else(|| auto_vlan.as_ref().map_or("vlan", |s| s.as_str()));
 
-            let vlan_idx =
+            let vlan_idx = if parent_idx == net::IFINDEX_ETH0 {
+                // Serialize `eth0` presence check + VLAN creation under
+                // `eth0_config_lock` so a concurrent `move_device` moving the
+                // last NIC out cannot leave a newly created orphan VLAN behind.
+                target_ns.with_eth0_config_lock(|| {
+                    if !target_ns.has_physical_eth0() {
+                        return Err(SyscallError::ENODEV);
+                    }
+                    if !target_ns.is_root() && target_ns.net_config().is_none() {
+                        return Err(SyscallError::ENETDOWN);
+                    }
+                    let parent_mac = net::EthAddr(target_ns.physical_eth0_mac());
+                    let parent_mtu = target_ns.eth0_mtu();
+                    net::vlan::create_vlan(tns_id, vname, parent_idx, vid, parent_mac, parent_mtu)
+                        .map_err(map_vlan_err)
+                })?
+            } else {
+                let (parent_mac, parent_mtu) = if net::veth::is_veth_ifindex(parent_idx) {
+                    let v = net::veth::lookup_veth_by_index(tns_id, parent_idx)
+                        .map_err(map_veth_err)?;
+                    (v.mac, v.mtu)
+                } else if net::tuntap::is_tuntap_ifindex(parent_idx) {
+                    let t = net::tuntap::lookup_tuntap_by_index(tns_id, parent_idx)
+                        .map_err(map_tuntap_err)?;
+                    if t.mode != net::tuntap::TunTapMode::Tap {
+                        return Err(SyscallError::EINVAL);
+                    }
+                    (t.mac, t.mtu)
+                } else if net::bridge::is_bridge_ifindex(parent_idx) {
+                    return Err(SyscallError::EINVAL);
+                } else {
+                    return Err(SyscallError::ENODEV);
+                };
                 net::vlan::create_vlan(tns_id, vname, parent_idx, vid, parent_mac, parent_mtu)
-                    .map_err(map_vlan_err)?;
+                    .map_err(map_vlan_err)?
+            };
             let apply_res: Result<(), SyscallError> = (|| {
                 if let Some(m) = mtu {
                     net::vlan::set_vlan_mtu(tns_id, vlan_idx, m).map_err(map_vlan_err)?;
@@ -4517,7 +4555,9 @@ fn handle_rtm_newlink(
             broadcast_vlan_link_event(ns_id, RTM_NEWLINK, &snap);
         }
     } else if target_ifindex == net::IFINDEX_ETH0 {
-        let cfg = effective_net_config(ns).ok_or(SyscallError::ENODEV)?;
+        if !ns.has_physical_eth0() {
+            return Err(SyscallError::ENODEV);
+        }
         if ns_fd.is_some() || ns_pid.is_some() {
             return Err(SyscallError::EOPNOTSUPP);
         }
@@ -4544,7 +4584,7 @@ fn handle_rtm_newlink(
             "eth0",
             ns.eth0_mtu(),
             ns.eth0_txqlen(),
-            cfg.our_mac.0,
+            ns.physical_eth0_mac(),
             None,
         );
     } else if target_ifindex == net::IFINDEX_LO {
@@ -4873,10 +4913,33 @@ fn handle_rtm_newaddr(
                 } else {
                     let _ = net::tuntap::del_tuntap_ipv4(ns_id, ifindex, ip, prefix_len);
                 }
-                return Err(map_route_err(e));
+                return Err(
+                    if net::vlan::is_vlan_ifindex(ifindex) && e == net::RouteError::NotFound {
+                        SyscallError::ENODEV
+                    } else {
+                        map_route_err(e)
+                    },
+                );
             }
         }
         broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
+    } else if ifindex == net::IFINDEX_ETH0 {
+        let flags = crate::net_namespace::Eth0AddrFlags {
+            excl: (hdr.nlmsg_flags & NLM_F_EXCL) != 0,
+            replace: (hdr.nlmsg_flags & NLM_F_REPLACE) != 0,
+        };
+        let changed = sock
+            .net_ns
+            .configure_eth0_ipv4_checked(ip, Some(prefix_len), flags)
+            .map_err(|e| match e {
+                crate::net_namespace::Eth0AddrError::NoDevice => SyscallError::ENODEV,
+                crate::net_namespace::Eth0AddrError::Exists => SyscallError::EEXIST,
+                crate::net_namespace::Eth0AddrError::NotSupported => SyscallError::EOPNOTSUPP,
+                crate::net_namespace::Eth0AddrError::Route(re) => map_route_err(re),
+            })?;
+        if changed {
+            broadcast_rtnl_addr(ns_id, RTM_NEWADDR, ifindex, ip, prefix_len);
+        }
     } else {
         return Err(SyscallError::EOPNOTSUPP);
     }
@@ -5043,9 +5106,9 @@ fn handle_rtm_newroute(
         }
     }
 
-    // Validate output interface exists in this namespace (including root `eth0`).
+    // Validate output interface exists in this namespace (including owned `eth0`).
     if oif == net::IFINDEX_ETH0 {
-        if effective_net_config(ns).is_none() {
+        if !ns.has_physical_eth0() {
             return Err(SyscallError::ENODEV);
         }
     } else if net::veth::is_veth_ifindex(oif) {
@@ -5073,7 +5136,15 @@ fn handle_rtm_newroute(
                 0
             },
     };
-    ns.add_v4_route(entry).map_err(map_route_err)?;
+    ns.add_v4_route(entry).map_err(|e| {
+        if (oif == net::IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(oif))
+            && e == net::RouteError::NotFound
+        {
+            SyscallError::ENODEV
+        } else {
+            map_route_err(e)
+        }
+    })?;
     broadcast_rtnl_route(ns_id, RTM_NEWROUTE, &entry);
 
     if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {

@@ -70,6 +70,186 @@ pub const MAX_NET_NS_COUNT: u32 = 4096;
 static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);
 
 // ============================================================================
+// Inverse Device Ownership Table + Seqlock Generation (Phase I.3)
+// ============================================================================
+
+/// Per-device atomic ownership slot indexed by physical registry index
+/// (`0..net::MAX_NET_DEVICES`).
+///
+/// Uses a seqlock on `generation` so TX mint, TX sink re-check (under the
+/// per-device spinlock), and RX per-frame attribution can read a tear-free
+/// `(owner_ns_id, generation)` without taking any namespace lock or upgrading
+/// `Weak<NetNamespace>` refs:
+/// - Odd `generation` (starts at `1`): stable committed ownership in `owner_ns_id`.
+/// - Even `generation`: ownership transition in progress (TX sink / RX fail closed).
+struct DeviceOwnershipSlot {
+    owner_ns_id: AtomicU64,
+    generation: AtomicU64,
+    /// Non-zero while an ownership transition affecting this device (move,
+    /// promotion to primary, demotion from primary, or Drop re-homing) has not
+    /// yet finished rebinding the owning namespace's primary device, MAC,
+    /// gateway, and ARP cache. While non-zero, TX mint and TX sink checks fail
+    /// closed without acquiring any namespace lock.
+    tx_rebind_inflight: AtomicU32,
+}
+
+impl DeviceOwnershipSlot {
+    const fn new_root() -> Self {
+        Self {
+            owner_ns_id: AtomicU64::new(0),
+            generation: AtomicU64::new(1),
+            tx_rebind_inflight: AtomicU32::new(0),
+        }
+    }
+}
+
+static DEVICE_OWNERSHIP: [DeviceOwnershipSlot; net::MAX_NET_DEVICES] =
+    [const { DeviceOwnershipSlot::new_root() }; net::MAX_NET_DEVICES];
+
+/// Leaf mutex serializing all device ownership mutations (`move_device`,
+/// `add_device`, `remove_device`, `NetNamespace::Drop` re-homing).
+/// Lock order: `DEVICE_OWNERSHIP_LOCK` -> `ns.devices` (leaf RwLock).
+/// Never held across `net::quiesce_device_tx()` or per-device mutexes.
+static DEVICE_OWNERSHIP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Compile-time guard: `NetNamespace::physical_devices` stores one bit per
+/// physical registry slot without any heap allocation.
+const _: () = assert!(net::MAX_NET_DEVICES <= 64);
+
+/// Close the lock-free TX rebind gate for `device_idx` until its owning
+/// namespace finishes primary-NIC / neighbor-state rebinding.
+#[inline]
+fn tx_gate_close_device(device_idx: usize) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        let _ = slot
+            .tx_rebind_inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            });
+    }
+}
+
+/// Release one TX rebind gate hold on `device_idx` after rebinding completes.
+#[inline]
+fn tx_gate_open_device(device_idx: usize) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        let _ = slot
+            .tx_rebind_inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+}
+
+/// Release one TX rebind gate hold for every device slot set in `mask`.
+#[inline]
+fn tx_gate_open_mask(mask: u64) {
+    for idx in 0..net::MAX_NET_DEVICES {
+        if (mask & (1u64 << idx)) != 0 {
+            tx_gate_open_device(idx);
+        }
+    }
+}
+
+/// Lock-free check: returns `true` iff `device_idx` is not currently blocked
+/// on a primary-NIC / neighbor-state rebind transition.
+#[inline]
+pub fn device_tx_gate_open(device_idx: u32) -> bool {
+    DEVICE_OWNERSHIP
+        .get(device_idx as usize)
+        .is_some_and(|slot| slot.tx_rebind_inflight.load(Ordering::Acquire) == 0)
+}
+
+/// Bump `device_idx`'s seqlock generation (`odd -> even -> odd`) under
+/// `DEVICE_OWNERSHIP_LOCK` without changing its owner, revoking any in-flight
+/// or pinned TX tokens when a device is promoted to or demoted from primary.
+#[inline]
+fn bump_device_generation_locked(device_idx: usize) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        let cur_gen = slot.generation.load(Ordering::Relaxed);
+        slot.generation
+            .store(cur_gen.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot.generation
+            .store(cur_gen.wrapping_add(2), Ordering::Release);
+    }
+}
+
+/// Lowest registered physical slot owned by `ns_id` in `0..check_count` under
+/// `DEVICE_OWNERSHIP_LOCK`.
+#[inline]
+fn primary_device_for_ns_locked(ns_id: u64, check_count: usize) -> Option<usize> {
+    (0..check_count)
+        .find(|&slot| DEVICE_OWNERSHIP[slot].owner_ns_id.load(Ordering::Acquire) == ns_id)
+}
+
+/// Lowest registered physical slot owned by `ns_id` in `0..check_count`
+/// excluding `exclude_idx`, under `DEVICE_OWNERSHIP_LOCK`.
+#[inline]
+fn primary_device_for_ns_excluding_locked(
+    ns_id: u64,
+    exclude_idx: usize,
+    check_count: usize,
+) -> Option<usize> {
+    (0..check_count).find(|&slot| {
+        slot != exclude_idx && DEVICE_OWNERSHIP[slot].owner_ns_id.load(Ordering::Acquire) == ns_id
+    })
+}
+
+/// Transition registered slot `device_idx` to `new_owner_ns_id` under
+/// `DEVICE_OWNERSHIP_LOCK`, bumping the seqlock generation odd -> even -> odd.
+#[inline]
+fn transition_device_owner_locked(device_idx: usize, new_owner_ns_id: u64) {
+    if let Some(slot) = DEVICE_OWNERSHIP.get(device_idx) {
+        let cur_gen = slot.generation.load(Ordering::Relaxed);
+        // Odd -> even: mark transition in progress (single writer holds DEVICE_OWNERSHIP_LOCK).
+        slot.generation
+            .store(cur_gen.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot.owner_ns_id.store(new_owner_ns_id, Ordering::Release);
+        // Even -> odd: publish new committed ownership + bumped generation.
+        slot.generation
+            .store(cur_gen.wrapping_add(2), Ordering::Release);
+    }
+}
+
+/// Lock-free atomic `(owner_ns_id, ownership_generation)` snapshot for
+/// physical device `device_idx`, or `None` if `device_idx >= MAX_NET_DEVICES`.
+pub fn device_ownership_snapshot(device_idx: u32) -> Option<(u64, u64)> {
+    let slot = DEVICE_OWNERSHIP.get(device_idx as usize)?;
+    loop {
+        let g1 = slot.generation.load(Ordering::Acquire);
+        if (g1 & 1) == 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let owner = slot.owner_ns_id.load(Ordering::Acquire);
+        let g2 = slot.generation.load(Ordering::Acquire);
+        if g1 == g2 {
+            return Some((owner, g1));
+        }
+    }
+}
+
+/// Lock-free non-blocking ownership re-check for TX/RX sinks.
+///
+/// Returns `true` iff `device_idx` is stably owned by `expected_ns_id` at
+/// `expected_gen` (no transition in progress, no stale generation).
+#[inline]
+pub fn device_ownership_matches(device_idx: u32, expected_ns_id: u64, expected_gen: u64) -> bool {
+    let Some(slot) = DEVICE_OWNERSHIP.get(device_idx as usize) else {
+        return false;
+    };
+    let g1 = slot.generation.load(Ordering::Acquire);
+    if g1 != expected_gen || (g1 & 1) == 0 {
+        return false;
+    }
+    let owner = slot.owner_ns_id.load(Ordering::Acquire);
+    let g2 = slot.generation.load(Ordering::Acquire);
+    g1 == g2 && owner == expected_ns_id
+}
+
+// ============================================================================
 // Error Types
 // ============================================================================
 
@@ -142,6 +322,39 @@ pub enum NetConfigError {
     GatewayOffSubnet,
     /// Gateway equals the source address.
     GatewayIsSelf,
+}
+
+/// Netlink / ioctl address-update flags for [`NetNamespace::configure_eth0_ipv4_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eth0AddrFlags {
+    pub excl: bool,
+    pub replace: bool,
+}
+
+impl Eth0AddrFlags {
+    pub const REPLACE: Self = Self {
+        excl: false,
+        replace: true,
+    };
+}
+
+/// Errors returned by [`NetNamespace::configure_eth0_ipv4_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eth0AddrError {
+    /// Namespace does not currently own a physical `eth0` link.
+    NoDevice,
+    /// `NLM_F_EXCL` rejected an already-configured address.
+    Exists,
+    /// Multi-address addition without `NLM_F_REPLACE` is unsupported on `eth0`.
+    NotSupported,
+    /// Address, prefix, or routing-table capacity validation failed.
+    Route(net::RouteError),
+}
+
+enum Eth0ApplyError {
+    NoDevice,
+    Config(NetConfigError),
+    Route(net::RouteError),
 }
 
 /// D3 NETNS-CONFIG: a MAC a namespace may be CONFIGURED with — a concrete
@@ -317,13 +530,24 @@ pub struct NetNamespace {
     /// Parent namespace (None for root)
     parent: Option<Arc<NetNamespace>>,
 
+    /// Owning user namespace (Linux `struct net::user_ns`) used for per-ns
+    /// `CAP_NET_ADMIN` authorization (`ns_capable(net->user_ns, CAP_NET_ADMIN)`).
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+
     /// Nesting level (0 = root)
     level: u8,
 
     /// Reference count of processes using this namespace
     refcount: AtomicU32,
 
-    /// Network devices assigned to this namespace (by device index)
+    /// Fixed bitmask of owned physical registry slots (`0..net::MAX_NET_DEVICES`).
+    /// Mutated strictly under `DEVICE_OWNERSHIP_LOCK` with zero heap allocation
+    /// so `sys_move_net_device`, `add_device`, `remove_device`, and `Drop`
+    /// never perform an infallible `BTreeSet` allocation on physical NIC slots.
+    physical_devices: AtomicU64,
+
+    /// Synthetic/extended device indices (`>= net::MAX_NET_DEVICES`) assigned to
+    /// this namespace (used by test harnesses with synthetic indices such as 100).
     devices: RwLock<BTreeSet<u32>>,
 
     /// Loopback interface is always present (127.0.0.1)
@@ -362,6 +586,14 @@ pub struct NetNamespace {
     /// fallback (Codex round-9). Mutation is child-only via
     /// [`Self::set_net_config`]; nothing mutates the global config.
     ///
+    /// Serializes `eth0` configuration updates (`set_net_config`,
+    /// `configure_eth0_ipv4_checked`, `set_eth0_prefix_len`) against concurrent
+    /// `RTM_NEWADDR`/`SIOCSIFADDR` calls and post-move NIC rebinding/cleanup.
+    /// Lock order: strictly above `net_config`, `route_table`, `arp_cache`,
+    /// and `net::device_mac_by_index`; never nested across two namespaces and
+    /// never acquired while holding `DEVICE_OWNERSHIP_LOCK` or `NET_NS_BY_ID`.
+    eth0_config_lock: Mutex<()>,
+
     /// Tiny inline `Copy` value behind a leaf mutex — no heap, no
     /// `config_budget` interaction.
     net_config: Mutex<Option<net::NetConfigSnapshot>>,
@@ -386,6 +618,11 @@ pub struct NetNamespace {
 
     /// Per-namespace `lo` txqueuelen (`SIOCGIFTXQLEN`/`SIOCSIFTXQLEN`, default 1000).
     lo_txqlen: AtomicU32,
+
+    /// Most recently bound primary physical device index (`u32::MAX` = none).
+    /// Tracked alongside `our_mac` so switching between two NICs on separate
+    /// LANs that share a MAC still invalidates link-specific ARP and gateway state.
+    bound_primary_device: AtomicU32,
 
     /// exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
@@ -421,8 +658,10 @@ impl NetNamespace {
         Self {
             id: NamespaceId::new(0),
             parent: None,
+            owner_user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
             level: 0,
             refcount: AtomicU32::new(1),
+            physical_devices: AtomicU64::new(0),
             devices: RwLock::new(BTreeSet::new()),
             has_loopback: true,
             // Bounded per-ns cache (256 entries), entry
@@ -433,6 +672,7 @@ impl NetNamespace {
                 Arc::clone(&config_budget),
             ))),
             config_budget,
+            eth0_config_lock: Mutex::new(()),
             // D3 NETNS-CONFIG: root NEVER stores a config here — the
             // ns_net_config hook delegates ns 0 to the net crate's global
             // config (single authority, see the field doc).
@@ -445,11 +685,12 @@ impl NetNamespace {
             lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
+            bound_primary_device: AtomicU32::new(u32::MAX),
             _arc_heap_charge: None,
         }
     }
 
-    /// Create a new child namespace.
+    /// Create a new child namespace inheriting its parent's owning user namespace.
     ///
     /// Child namespaces start with only a loopback interface.
     /// Physical devices must be explicitly moved into child namespaces.
@@ -459,6 +700,15 @@ impl NetNamespace {
     /// Uses `NsCountGuard` to own the global namespace count until a concrete
     /// `NetNamespace` exists; ownership then transfers to `NetNamespace::drop`.
     pub fn new_child(parent: Arc<NetNamespace>) -> Result<Arc<Self>, NetNsError> {
+        let owner_user_ns = Arc::clone(&parent.owner_user_ns);
+        Self::new_child_in_user_ns(parent, owner_user_ns)
+    }
+
+    /// Create a new child network namespace owned by `owner_user_ns`.
+    pub fn new_child_in_user_ns(
+        parent: Arc<NetNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    ) -> Result<Arc<Self>, NetNsError> {
         if parent.level >= MAX_NET_NS_LEVEL {
             return Err(NetNsError::MaxDepthExceeded);
         }
@@ -516,12 +766,15 @@ impl NetNamespace {
         let child = Self {
             id: NamespaceId::new(id),
             parent: Some(parent.clone()),
+            owner_user_ns,
             level: parent.level.saturating_add(1),
             refcount: AtomicU32::new(1),
+            physical_devices: AtomicU64::new(0),
             devices: RwLock::new(BTreeSet::new()), // Empty - only loopback
             has_loopback: true,
             arp_cache,
             config_budget,
+            eth0_config_lock: Mutex::new(()),
             // D3 NETNS-CONFIG: children are born UNCONFIGURED — TX fails
             // closed (LinkDown) until set_net_config gives this namespace
             // its own identity. No inherited addressing: inheriting the
@@ -536,6 +789,7 @@ impl NetNamespace {
             lo_mtu: AtomicU32::new(net::DEFAULT_LO_MTU),
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
+            bound_primary_device: AtomicU32::new(u32::MAX),
             _arc_heap_charge: Some(namespace_charge),
         };
 
@@ -588,6 +842,12 @@ impl NetNamespace {
         self.parent.is_none()
     }
 
+    /// Return the owning user namespace for per-namespace capability checks.
+    #[inline]
+    pub fn owner_user_ns(&self) -> &Arc<crate::user_namespace::UserNamespace> {
+        &self.owner_user_ns
+    }
+
     /// Get current reference count.
     #[inline]
     pub fn ref_count(&self) -> u32 {
@@ -616,39 +876,421 @@ impl NetNamespace {
 
     /// Add a device to this namespace.
     ///
-    /// Note: Device must be removed from its current namespace first.
+    /// For physical registry indices `< net::MAX_NET_DEVICES`, updates the
+    /// inverse atomic ownership table under `DEVICE_OWNERSHIP_LOCK` (refusing
+    /// to steal a device owned by another non-root namespace).
     pub fn add_device(&self, device_idx: u32) -> Result<(), NetNsError> {
-        let mut devices = self.devices.write();
-        if devices.contains(&device_idx) {
-            return Err(NetNsError::DeviceExists);
+        let mut quiesce_mask: u64 = 0;
+        let mut closed_from_mask: u64 = 0;
+        let mut closed_to_mask: u64 = 0;
+        {
+            let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+            let idx = device_idx as usize;
+            if idx < net::MAX_NET_DEVICES {
+                let bit = 1u64 << idx;
+                let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
+                let check_count = net::device_count().min(net::MAX_NET_DEVICES);
+                if self.is_root() {
+                    if current_owner == 0
+                        && (idx < net::device_count()
+                            || (self.physical_devices.load(Ordering::Acquire) & bit) != 0)
+                    {
+                        return Err(NetNsError::DeviceExists);
+                    }
+                    if current_owner != 0 {
+                        return Err(NetNsError::DeviceExists);
+                    }
+                    tx_gate_close_device(idx);
+                    closed_to_mask |= bit;
+                    quiesce_mask |= bit;
+                    self.physical_devices.fetch_or(bit, Ordering::AcqRel);
+                    transition_device_owner_locked(idx, 0);
+                } else {
+                    if current_owner == self.id.raw()
+                        || current_owner != 0
+                        || (self.physical_devices.load(Ordering::Acquire) & bit) != 0
+                    {
+                        return Err(NetNsError::DeviceExists);
+                    }
+                    let root_primary_before = primary_device_for_ns_locked(0, check_count);
+                    let root_primary_after =
+                        primary_device_for_ns_excluding_locked(0, idx, check_count);
+                    let self_primary_before =
+                        primary_device_for_ns_locked(self.id.raw(), check_count);
+                    let self_primary_after = Some(match self_primary_before {
+                        Some(p) => p.min(idx),
+                        None => idx,
+                    });
+                    tx_gate_close_device(idx);
+                    closed_to_mask |= bit;
+                    quiesce_mask |= bit;
+                    if root_primary_after != root_primary_before {
+                        if let Some(promoted) = root_primary_after {
+                            tx_gate_close_device(promoted);
+                            bump_device_generation_locked(promoted);
+                            closed_from_mask |= 1u64 << promoted;
+                            quiesce_mask |= 1u64 << promoted;
+                        }
+                    }
+                    if self_primary_after != self_primary_before {
+                        if let Some(demoted) = self_primary_before {
+                            if demoted != idx {
+                                tx_gate_close_device(demoted);
+                                bump_device_generation_locked(demoted);
+                                closed_to_mask |= 1u64 << demoted;
+                                quiesce_mask |= 1u64 << demoted;
+                            }
+                        }
+                    }
+                    self.physical_devices.fetch_or(bit, Ordering::AcqRel);
+                    ROOT_NET_NAMESPACE
+                        .physical_devices
+                        .fetch_and(!bit, Ordering::AcqRel);
+                    transition_device_owner_locked(idx, self.id.raw());
+                }
+            } else {
+                let mut devices = self.devices.write();
+                if devices.contains(&device_idx) {
+                    return Err(NetNsError::DeviceExists);
+                }
+                devices.insert(device_idx);
+            }
         }
-        devices.insert(device_idx);
+        if quiesce_mask != 0 {
+            for slot in 0..net::MAX_NET_DEVICES {
+                if (quiesce_mask & (1u64 << slot)) != 0 {
+                    net::quiesce_device_tx(slot);
+                }
+            }
+        }
+        if closed_from_mask != 0 {
+            let _cfg_guard = ROOT_NET_NAMESPACE.eth0_config_lock.lock();
+            if ROOT_NET_NAMESPACE.has_physical_eth0() {
+                ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();
+            }
+            tx_gate_open_mask(closed_from_mask);
+        }
+        if closed_to_mask != 0 {
+            let _cfg_guard = self.eth0_config_lock.lock();
+            if self.has_physical_eth0() {
+                self.rebind_primary_physical_mac_if_changed_locked();
+            }
+            tx_gate_open_mask(closed_to_mask);
+        }
         Ok(())
     }
 
     /// Remove a device from this namespace.
+    ///
+    /// For child namespaces owning a physical index `< net::MAX_NET_DEVICES`,
+    /// re-homes ownership back to the root namespace (ns 0), bumps the
+    /// ownership generation, and drains/flushes any in-flight TX/RX via
+    /// `quiesce_device_tx` so no device is orphaned and no stale TX/RX remains.
     pub fn remove_device(&self, device_idx: u32) -> Result<(), NetNsError> {
-        let mut devices = self.devices.write();
-        if devices.remove(&device_idx) {
-            Ok(())
-        } else {
-            Err(NetNsError::DeviceNotFound)
+        let mut quiesce_mask: u64 = 0;
+        let mut closed_self_mask: u64 = 0;
+        let mut closed_root_mask: u64 = 0;
+        {
+            let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+            let idx = device_idx as usize;
+            if idx < net::MAX_NET_DEVICES {
+                let bit = 1u64 << idx;
+                let prev = self.physical_devices.fetch_and(!bit, Ordering::AcqRel);
+                if (prev & bit) == 0 {
+                    return Err(NetNsError::DeviceNotFound);
+                }
+                if !self.is_root() {
+                    let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
+                    if current_owner == self.id.raw() {
+                        let check_count = net::device_count().min(net::MAX_NET_DEVICES);
+                        let self_primary_before =
+                            primary_device_for_ns_locked(self.id.raw(), check_count);
+                        let self_primary_after =
+                            primary_device_for_ns_excluding_locked(self.id.raw(), idx, check_count);
+                        let root_primary_before = primary_device_for_ns_locked(0, check_count);
+                        let root_primary_after = Some(match root_primary_before {
+                            Some(p) => p.min(idx),
+                            None => idx,
+                        });
+                        tx_gate_close_device(idx);
+                        closed_root_mask |= bit;
+                        quiesce_mask |= bit;
+                        if self_primary_after != self_primary_before {
+                            if let Some(promoted) = self_primary_after {
+                                tx_gate_close_device(promoted);
+                                bump_device_generation_locked(promoted);
+                                closed_self_mask |= 1u64 << promoted;
+                                quiesce_mask |= 1u64 << promoted;
+                            }
+                        }
+                        if root_primary_after != root_primary_before {
+                            if let Some(demoted) = root_primary_before {
+                                if demoted != idx {
+                                    tx_gate_close_device(demoted);
+                                    bump_device_generation_locked(demoted);
+                                    closed_root_mask |= 1u64 << demoted;
+                                    quiesce_mask |= 1u64 << demoted;
+                                }
+                            }
+                        }
+                        transition_device_owner_locked(idx, 0);
+                    }
+                }
+            } else {
+                let removed = self.devices.write().remove(&device_idx);
+                if !removed {
+                    return Err(NetNsError::DeviceNotFound);
+                }
+            }
         }
+        if quiesce_mask != 0 {
+            for slot in 0..net::MAX_NET_DEVICES {
+                if (quiesce_mask & (1u64 << slot)) != 0 {
+                    net::quiesce_device_tx(slot);
+                }
+            }
+            {
+                let _cfg_guard = self.eth0_config_lock.lock();
+                if self.has_physical_eth0() {
+                    self.rebind_primary_physical_mac_if_changed_locked();
+                }
+                tx_gate_open_mask(closed_self_mask);
+            }
+            {
+                let _cfg_guard = ROOT_NET_NAMESPACE.eth0_config_lock.lock();
+                if ROOT_NET_NAMESPACE.has_physical_eth0() {
+                    ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();
+                }
+                tx_gate_open_mask(closed_root_mask);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `f` while holding this namespace's `eth0` control-plane lock
+    /// (serializing `IFINDEX_ETH0` VLAN creation against physical NIC move-out
+    /// teardown so concurrent adds cannot leave orphaned VLANs).
+    #[inline]
+    pub fn with_eth0_config_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _cfg_guard = self.eth0_config_lock.lock();
+        f()
+    }
+
+    /// Rebind this namespace's primary physical MAC identity (surviving
+    /// `IFINDEX_ETH0` VLAN sub-interfaces for both root and children, plus a
+    /// child's `net_config.our_mac`) to the currently owned primary physical
+    /// NIC when its hardware MAC changed (e.g. a different NIC became primary
+    /// after moving devices in or out), clearing any stale static gateway and
+    /// flushing the child ARP cache.
+    ///
+    /// Allocation-free and infallible: leaves the unchanged subnet's routes
+    /// intact (removing only a stale auto-installed default gateway) so a full
+    /// routing table can never leave the remaining NIC stuck on an old MAC.
+    /// Caller MUST hold `self.eth0_config_lock`.
+    fn rebind_primary_physical_mac_if_changed_locked(&self) {
+        let Some(primary_idx) = self.owned_physical_device_index() else {
+            return;
+        };
+        let Some(hw_mac) = net::device_mac_by_index(primary_idx as usize) else {
+            return;
+        };
+        let hw_eth = net::EthAddr(hw_mac);
+        if !is_configurable_unicast_mac(hw_eth) {
+            return;
+        }
+        // Always refresh inherited MACs on surviving `IFINDEX_ETH0` VLANs,
+        // including on root and on children whose VLAN was created before
+        // `net_config` had an IP address.
+        let _ = net::vlan::update_vlans_mac_for_parent(self.id.0, net::IFINDEX_ETH0, hw_eth);
+        let prev_idx = self
+            .bound_primary_device
+            .swap(primary_idx, Ordering::AcqRel);
+        let index_switched = prev_idx != u32::MAX && prev_idx != primary_idx;
+        if self.is_root() {
+            // Keep root's active `network_config().our_mac` bound to the owned
+            // primary NIC (and clear stale gateway/ARP state when the primary
+            // device index or MAC switched, or was revoked on last-NIC loss)
+            // so TX/RX and `RTM_NEWADDR` stay coherent.
+            let switched = net::rebind_root_primary_device(primary_idx, hw_eth);
+            // When netns hooks are unregistered (hosted tests), ensure root's
+            // own `arp_cache` mirror is also cleanly flushed/restored.
+            let root_cfg = net::network_config();
+            let restored_gw = (!switched
+                && !root_cfg.gateway_ip.is_unspecified()
+                && root_cfg.gateway_mac != net::EthAddr::ZERO)
+                .then_some((root_cfg.gateway_ip, root_cfg.gateway_mac));
+            let mut arp = self.arp_cache.lock();
+            if switched || !arp.allows_identity(root_cfg.our_ip, hw_eth) {
+                let flushed =
+                    arp.clear_all_for_identity(Some(Some((root_cfg.our_ip, hw_eth))), restored_gw);
+                drop(arp);
+                drop(flushed);
+            }
+            return;
+        }
+        let mut changed_ip: Option<net::Ipv4Addr> = None;
+        {
+            let mut cfg_guard = self.net_config.lock();
+            if let Some(ref mut cfg) = *cfg_guard {
+                if cfg.our_mac != hw_eth || index_switched {
+                    cfg.our_mac = hw_eth;
+                    cfg.gateway_ip = net::Ipv4Addr::UNSPECIFIED;
+                    cfg.gateway_mac = net::EthAddr::ZERO;
+                    changed_ip = Some(cfg.our_ip);
+                }
+            }
+        }
+        if let Some(our_ip) = changed_ip {
+            if let Some(table) = self.route_table.lock().as_mut() {
+                table.clear_auto_default_gateway_v4();
+            }
+            let flushed = self
+                .arp_cache
+                .lock()
+                .clear_all_for_identity(Some(Some((our_ip, hw_eth))), None);
+            drop(flushed);
+        }
+    }
+
+    /// Clear a child namespace's `eth0` configuration, routes, and ARP cache
+    /// when its last physical NIC is moved out via `move_device`. Caller MUST
+    /// hold `self.eth0_config_lock`.
+    fn clear_eth0_state_after_last_nic_moved_locked(&self) {
+        if self.is_root() {
+            return;
+        }
+        self.bound_primary_device.store(u32::MAX, Ordering::Release);
+        {
+            *self.net_config.lock() = None;
+        }
+        self.remove_routes_for_ifindex(net::IFINDEX_ETH0);
+        let flushed = self
+            .arp_cache
+            .lock()
+            .clear_all_for_identity(Some(None), None);
+        drop(flushed);
     }
 
     /// Check if device is in this namespace.
     pub fn has_device(&self, device_idx: u32) -> bool {
+        let idx = device_idx as usize;
+        if idx < net::MAX_NET_DEVICES {
+            let bit = 1u64 << idx;
+            let Some((owner, _)) = device_ownership_snapshot(device_idx) else {
+                return false;
+            };
+            if self.is_root() {
+                if owner != 0 {
+                    return false;
+                }
+                if idx < net::device_count() {
+                    return true;
+                }
+                return (self.physical_devices.load(Ordering::Acquire) & bit) != 0;
+            }
+            return owner == self.id.raw()
+                && (self.physical_devices.load(Ordering::Acquire) & bit) != 0;
+        }
         self.devices.read().contains(&device_idx)
+    }
+
+    /// Return the lowest registered physical device registry index owned by
+    /// this namespace, or `None` if it currently owns no registered physical NIC.
+    pub fn owned_physical_device_index(&self) -> Option<u32> {
+        let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
+        let my_id = self.id.raw();
+        let mask = self.physical_devices.load(Ordering::Acquire);
+        for idx in 0..reg_count {
+            let idx_u32 = idx as u32;
+            if let Some((owner, _)) = device_ownership_snapshot(idx_u32) {
+                if owner == my_id && (self.is_root() || (mask & (1u64 << idx)) != 0) {
+                    return Some(idx_u32);
+                }
+            }
+        }
+        None
+    }
+
+    /// Common ownership-based presence check for the primary physical Ethernet
+    /// interface (`eth0` / `IFINDEX_ETH0`) shared across `net_ioctl`, Netlink,
+    /// sysfs, and socket/packet-socket interface resolution.
+    ///
+    /// - When at least one physical NIC is registered (`net::device_count() > 0`),
+    ///   presence strictly tracks physical device ownership: an unconfigured
+    ///   child that received a moved NIC immediately exposes the link, and the
+    ///   prior owner (including root) stops listing it.
+    /// - When no physical NIC is registered (headless host tests), preserves
+    ///   root and explicitly configured child `eth0` visibility.
+    pub fn has_physical_eth0(&self) -> bool {
+        if net::device_count() > 0 {
+            return self.owned_physical_device_index().is_some();
+        }
+        self.is_root() || self.net_config().is_some()
+    }
+
+    /// Resolve the hardware/configured MAC address of this namespace's primary
+    /// physical Ethernet interface (`eth0`), or `[0; 6]` if absent/uninitialized.
+    pub fn physical_eth0_mac(&self) -> [u8; 6] {
+        if !self.has_physical_eth0() {
+            return [0u8; 6];
+        }
+        if let Some(hw_mac) = self
+            .owned_physical_device_index()
+            .and_then(|idx| net::device_mac_by_index(idx as usize))
+        {
+            if hw_mac != [0u8; 6] {
+                return hw_mac;
+            }
+        }
+        if self.is_root() {
+            return net::network_config().our_mac.0;
+        }
+        self.net_config().map(|c| c.our_mac.0).unwrap_or([0u8; 6])
     }
 
     /// Get list of devices in this namespace.
     pub fn devices(&self) -> Vec<u32> {
-        self.devices.read().iter().copied().collect()
+        let mut set = self.devices.read().clone();
+        let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
+        let mask = self.physical_devices.load(Ordering::Acquire);
+        let my_id = self.id.raw();
+        for idx in 0..net::MAX_NET_DEVICES {
+            let idx_u32 = idx as u32;
+            let bit_set = (mask & (1u64 << idx)) != 0;
+            let owned = device_ownership_snapshot(idx_u32).is_some_and(|(owner, _)| {
+                if self.is_root() {
+                    owner == 0 && (idx < reg_count || bit_set)
+                } else {
+                    owner == my_id && bit_set
+                }
+            });
+            if owned {
+                set.insert(idx_u32);
+            }
+        }
+        set.into_iter().collect()
     }
 
     /// Get number of devices in this namespace.
     pub fn device_count(&self) -> usize {
-        self.devices.read().len()
+        let reg_count = net::device_count().min(net::MAX_NET_DEVICES);
+        let mask = self.physical_devices.load(Ordering::Acquire);
+        let my_id = self.id.raw();
+        let mut phys_count = 0usize;
+        for idx in 0..net::MAX_NET_DEVICES {
+            let bit_set = (mask & (1u64 << idx)) != 0;
+            let owned = device_ownership_snapshot(idx as u32).is_some_and(|(owner, _)| {
+                if self.is_root() {
+                    owner == 0 && (idx < reg_count || bit_set)
+                } else {
+                    owner == my_id && bit_set
+                }
+            });
+            if owned {
+                phys_count += 1;
+            }
+        }
+        phys_count + self.devices.read().len()
     }
 
     /// Get this namespace's ARP cache.
@@ -733,80 +1375,121 @@ impl NetNamespace {
     /// Takes the config mutex, releases it, THEN takes the ARP-cache mutex
     /// — strictly sequential leaf locks, never nested.
     pub fn set_net_config(&self, cfg: net::NetConfigSnapshot) -> Result<(), NetConfigError> {
+        let _cfg_guard = self.eth0_config_lock.lock();
+        self.apply_validated_net_config_locked(cfg, false, false)
+            .map_err(|e| match e {
+                Eth0ApplyError::Config(ce) => ce,
+                // `set_net_config` preserves its historical signature; route table
+                // overflow on direct internal calls should not happen on fresh
+                // children, and falls back to `InvalidSourceIp` if ever hit.
+                Eth0ApplyError::Route(_) | Eth0ApplyError::NoDevice => {
+                    NetConfigError::InvalidSourceIp
+                }
+            })
+    }
+
+    /// Internal validated configuration committer shared by [`Self::set_net_config`]
+    /// (strict static gateway required) and [`Self::configure_eth0_ipv4_checked`]
+    /// (which permits an explicitly unset gateway `(0.0.0.0, 00:..:00)` so
+    /// address-only configuration never seeds a fabricated static gateway MAC
+    /// into ARP).
+    ///
+    /// Caller MUST hold `self.eth0_config_lock`. Reserves and installs connected
+    /// route capacity BEFORE publishing `net_config` so `RouteError::TableFull`
+    /// leaves existing addressing and routes completely unchanged.
+    fn apply_validated_net_config_locked(
+        &self,
+        cfg: net::NetConfigSnapshot,
+        allow_unset_gateway: bool,
+        require_physical_eth0: bool,
+    ) -> Result<(), Eth0ApplyError> {
         if self.level == 0 {
-            return Err(NetConfigError::RootImmutable);
+            return Err(Eth0ApplyError::Config(NetConfigError::RootImmutable));
         }
         if cfg.subnet_prefix_len == 0 || cfg.subnet_prefix_len > 32 {
-            return Err(NetConfigError::InvalidPrefix);
+            return Err(Eth0ApplyError::Config(NetConfigError::InvalidPrefix));
         }
         if !is_configurable_unicast_mac(cfg.our_mac) {
-            return Err(NetConfigError::InvalidSourceMac);
+            return Err(Eth0ApplyError::Config(NetConfigError::InvalidSourceMac));
         }
-        if !is_configurable_unicast_mac(cfg.gateway_mac) {
-            return Err(NetConfigError::InvalidGatewayMac);
-        }
-        // Round-11: prefix-independent validity only — the exact
-        // subnet-relative check below owns broadcast/network rejection
-        // (the wire path's prefix-blind .255 heuristic would wrongly
-        // block RFC 3021 /31 endpoints and mid-subnet .255 hosts).
         if !is_configurable_host_ip(cfg.our_ip) {
-            return Err(NetConfigError::InvalidSourceIp);
+            return Err(Eth0ApplyError::Config(NetConfigError::InvalidSourceIp));
         }
-        if !is_configurable_host_ip(cfg.gateway_ip) {
-            return Err(NetConfigError::InvalidGatewayIp);
-        }
-        if cfg.gateway_ip == cfg.our_ip {
-            return Err(NetConfigError::GatewayIsSelf);
-        }
-        // On-link check. Prefix is 1..=32 here, so the shift is 0..=31 —
-        // never the undefined 32-bit shift.
         let mask: u32 = u32::MAX << (32 - u32::from(cfg.subnet_prefix_len));
         let our = u32::from_be_bytes(cfg.our_ip.octets());
-        let gw = u32::from_be_bytes(cfg.gateway_ip.octets());
-        if (our ^ gw) & mask != 0 {
-            return Err(NetConfigError::GatewayOffSubnet);
-        }
-        // D3 round-10 FIX: prefix-relative validation — `is_valid_source`
-        // has no prefix, so it cannot see subnet-specific special
-        // addresses (e.g. 10.83.0.63/26 is a directed broadcast and
-        // 10.83.0.0/26 a network address, both generically "valid"). For
-        // ordinary subnets (/1../30) the all-zeros host part is the
-        // network address and the all-ones host part the directed
-        // broadcast — neither is a host. /31 (RFC 3021 point-to-point:
-        // both values ARE hosts) and /32 are deliberately exempt.
         if cfg.subnet_prefix_len <= 30 {
             let host_mask = !mask;
             let our_host = our & host_mask;
             if our_host == 0 || our_host == host_mask {
-                return Err(NetConfigError::InvalidSourceIp);
-            }
-            let gw_host = gw & host_mask;
-            if gw_host == 0 || gw_host == host_mask {
-                return Err(NetConfigError::InvalidGatewayIp);
+                return Err(Eth0ApplyError::Config(NetConfigError::InvalidSourceIp));
             }
         }
 
+        let gateway_unset = allow_unset_gateway
+            && cfg.gateway_ip.is_unspecified()
+            && cfg.gateway_mac == net::EthAddr::ZERO;
+        if !gateway_unset {
+            if !is_configurable_unicast_mac(cfg.gateway_mac) {
+                return Err(Eth0ApplyError::Config(NetConfigError::InvalidGatewayMac));
+            }
+            if !is_configurable_host_ip(cfg.gateway_ip) {
+                return Err(Eth0ApplyError::Config(NetConfigError::InvalidGatewayIp));
+            }
+            if cfg.gateway_ip == cfg.our_ip {
+                return Err(Eth0ApplyError::Config(NetConfigError::GatewayIsSelf));
+            }
+            let gw = u32::from_be_bytes(cfg.gateway_ip.octets());
+            if (our ^ gw) & mask != 0 {
+                return Err(Eth0ApplyError::Config(NetConfigError::GatewayOffSubnet));
+            }
+            if cfg.subnet_prefix_len <= 30 {
+                let host_mask = !mask;
+                let gw_host = gw & host_mask;
+                if gw_host == 0 || gw_host == host_mask {
+                    return Err(Eth0ApplyError::Config(NetConfigError::InvalidGatewayIp));
+                }
+            }
+        }
+
+        if require_physical_eth0 && !self.has_physical_eth0() {
+            return Err(Eth0ApplyError::NoDevice);
+        }
+
+        // Sync routes FIRST (fallible capacity reservation) so a full routing
+        // table never publishes an address without its connected subnet route.
+        {
+            let mut rt = self.route_table.lock();
+            if let Some(table) = rt.as_mut() {
+                table
+                    .try_sync_connected_and_default(&cfg)
+                    .map_err(Eth0ApplyError::Route)?;
+            } else {
+                let mut table = net::RouteTable::new_loopback_only();
+                table
+                    .try_sync_connected_and_default(&cfg)
+                    .map_err(Eth0ApplyError::Route)?;
+                *rt = Some(table);
+            }
+        }
         {
             *self.net_config.lock() = Some(cfg);
         }
-        {
-            let mut rt = self.route_table.lock();
-            match rt.as_mut() {
-                Some(table) => table.sync_connected_and_default(&cfg),
-                None => *rt = Some(net::RouteTable::default_for_config(&cfg)),
-            }
+        if let Some(primary_idx) = self.owned_physical_device_index() {
+            self.bound_primary_device
+                .store(primary_idx, Ordering::Release);
         }
         // Reconfiguration flush (config mutex already released; see the
-        // lock-context doc). Capacity and its budget charge are retained.
-        // A bounded in-flight send from the OLD configuration generation
-        // may re-seed the old gateway mapping after this flush — that is
-        // self-healing, not persistent: every send re-asserts its own
-        // snapshot's gateway via ArpCache::seed_static_gateway (round-10).
-        // D3 PENDING-FRAME v2: parked frames embed the old identity — the
-        // flush RETURNS them and their heap-releasing drop runs strictly
-        // after the cache mutex (the guard is a temporary that ends with
-        // the statement).
-        let flushed = self.arp_cache.lock().clear_all();
+        // lock-context doc). Capacity and its budget charge are retained, and
+        // the cache records the authorized active source MAC and static gateway
+        // pair atomically.
+        let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != net::EthAddr::ZERO)
+            .then_some((cfg.gateway_ip, cfg.gateway_mac));
+        let active_identity =
+            (cfg.our_mac != net::EthAddr::ZERO).then_some(Some((cfg.our_ip, cfg.our_mac)));
+        let flushed = self
+            .arp_cache
+            .lock()
+            .clear_all_for_identity(active_identity, gw);
         drop(flushed);
         Ok(())
     }
@@ -838,10 +1521,13 @@ impl NetNamespace {
         }
     }
 
-    /// Check whether `eth0` is administratively UP in this namespace.
+    /// Check whether `eth0` is physically present, configured (for children),
+    /// and administratively UP in this namespace.
     #[inline]
     pub fn eth0_is_up(&self) -> bool {
-        (self.eth0_flags() & net::IFF_UP) != 0
+        self.has_physical_eth0()
+            && (self.is_root() || self.net_config().is_some())
+            && (self.eth0_flags() & net::IFF_UP) != 0
     }
 
     /// Get `eth0` MTU for this namespace.
@@ -906,56 +1592,212 @@ impl NetNamespace {
         self.lo_txqlen.store(qlen, Ordering::Release);
     }
 
+    /// Configure (or reconfigure) `eth0` IPv4 addressing under `self.eth0_config_lock`,
+    /// atomically serializing presence checks, `NLM_F_EXCL`/`NLM_F_REPLACE`
+    /// policy, MAC binding, route-table capacity reservation, and config commit
+    /// against concurrent `RTM_NEWADDR`/`SIOCSIFADDR` calls and `move_device`
+    /// cleanup/rebind.
+    ///
+    /// Returns `Ok(true)` when configuration changed, or `Ok(false)` for an
+    /// idempotent duplicate without `replace` (leaving ARP/pending frames intact).
+    pub fn configure_eth0_ipv4_checked(
+        &self,
+        ip: net::Ipv4Addr,
+        prefix_len: Option<u8>,
+        flags: Eth0AddrFlags,
+    ) -> Result<bool, Eth0AddrError> {
+        let _cfg_guard = self.eth0_config_lock.lock();
+        self.configure_eth0_ipv4_locked(ip, prefix_len, flags)
+    }
+
+    fn configure_eth0_ipv4_locked(
+        &self,
+        ip: net::Ipv4Addr,
+        prefix_len: Option<u8>,
+        flags: Eth0AddrFlags,
+    ) -> Result<bool, Eth0AddrError> {
+        if !self.has_physical_eth0() {
+            return Err(Eth0AddrError::NoDevice);
+        }
+
+        let current_addr = if self.level == 0 {
+            let root_cfg = net::network_config();
+            Some((root_cfg.our_ip, root_cfg.subnet_prefix_len))
+        } else {
+            self.net_config().map(|c| (c.our_ip, c.subnet_prefix_len))
+        };
+        let eff_prefix = prefix_len.unwrap_or_else(|| current_addr.map(|(_, p)| p).unwrap_or(24));
+        if eff_prefix == 0 || eff_prefix > 32 {
+            return Err(Eth0AddrError::Route(net::RouteError::InvalidPrefix));
+        }
+
+        if let Some((cur_ip, cur_prefix)) = current_addr {
+            if cur_ip == ip && cur_prefix == eff_prefix {
+                if flags.excl {
+                    return Err(Eth0AddrError::Exists);
+                }
+                if !flags.replace {
+                    return Ok(false);
+                }
+            } else if !flags.replace {
+                return Err(if flags.excl {
+                    Eth0AddrError::Exists
+                } else {
+                    Eth0AddrError::NotSupported
+                });
+            }
+        }
+
+        if self.level == 0 {
+            let res = match prefix_len {
+                Some(p) => net::set_root_ipv4_and_prefix(ip, p),
+                None => net::set_root_ipv4(ip),
+            };
+            res.map_err(Eth0AddrError::Route)?;
+            return Ok(true);
+        }
+
+        if !is_configurable_host_ip(ip) {
+            return Err(Eth0AddrError::Route(net::RouteError::InvalidAddress));
+        }
+
+        let existing = self.net_config();
+
+        // Always bind to the currently owned physical NIC's MAC first so moving
+        // `eth0` out and `eth1` into the same child updates `our_mac` cleanly;
+        // preserve configured MAC fallback for headless setups (`device_count == 0`).
+        let our_mac = self
+            .owned_physical_device_index()
+            .and_then(|idx| net::device_mac_by_index(idx as usize))
+            .map(net::EthAddr)
+            .or_else(|| existing.map(|c| c.our_mac))
+            .or_else(|| (net::device_count() == 0).then(|| net::network_config().our_mac))
+            .unwrap_or(net::EthAddr::ZERO);
+
+        // Preserve a previously configured static `(gateway_ip, gateway_mac)`
+        // ONLY when the same physical link MAC is still bound and that gateway
+        // remains a valid distinct on-subnet host. Never fabricate a gateway IP
+        // or copy root's gateway MAC onto another link/subnet.
+        let (gateway_ip, gateway_mac) = match existing {
+            Some(prev)
+                if prev.our_mac == our_mac
+                    && !prev.gateway_ip.is_unspecified()
+                    && is_configurable_unicast_mac(prev.gateway_mac)
+                    && is_configurable_host_ip(prev.gateway_ip)
+                    && prev.gateway_ip != ip =>
+            {
+                let mask: u32 = u32::MAX << (32 - u32::from(eff_prefix));
+                let ip_u32 = u32::from_be_bytes(ip.octets());
+                let gw_u32 = u32::from_be_bytes(prev.gateway_ip.octets());
+                let on_subnet = (gw_u32 ^ ip_u32) & mask == 0;
+                let host_ok = if eff_prefix <= 30 {
+                    let host = gw_u32 & !mask;
+                    host != 0 && host != !mask
+                } else {
+                    true
+                };
+                if on_subnet && host_ok {
+                    (prev.gateway_ip, prev.gateway_mac)
+                } else {
+                    (net::Ipv4Addr::UNSPECIFIED, net::EthAddr::ZERO)
+                }
+            }
+            _ => (net::Ipv4Addr::UNSPECIFIED, net::EthAddr::ZERO),
+        };
+
+        let candidate = net::NetConfigSnapshot {
+            our_ip: ip,
+            our_mac,
+            gateway_ip,
+            gateway_mac,
+            subnet_prefix_len: eff_prefix,
+        };
+        self.apply_validated_net_config_locked(candidate, true, true)
+            .map_err(|e| match e {
+                Eth0ApplyError::NoDevice => Eth0AddrError::NoDevice,
+                Eth0ApplyError::Route(re) => Eth0AddrError::Route(re),
+                Eth0ApplyError::Config(ce) => Eth0AddrError::Route(match ce {
+                    NetConfigError::InvalidPrefix => net::RouteError::InvalidPrefix,
+                    NetConfigError::GatewayOffSubnet
+                    | NetConfigError::GatewayIsSelf
+                    | NetConfigError::InvalidGatewayIp
+                    | NetConfigError::InvalidGatewayMac => net::RouteError::InvalidGateway,
+                    NetConfigError::InvalidSourceIp
+                    | NetConfigError::InvalidSourceMac
+                    | NetConfigError::RootImmutable => net::RouteError::InvalidAddress,
+                }),
+            })?;
+        Ok(true)
+    }
+
+    /// Configure (or reconfigure) `eth0` IPv4 addressing with replace semantics
+    /// (used by `SIOCSIFADDR` and unit tests).
+    pub fn configure_eth0_ipv4(
+        &self,
+        ip: net::Ipv4Addr,
+        prefix_len: Option<u8>,
+    ) -> Result<(), net::RouteError> {
+        self.configure_eth0_ipv4_checked(ip, prefix_len, Eth0AddrFlags::REPLACE)
+            .map(|_| ())
+            .map_err(|e| match e {
+                Eth0AddrError::NoDevice => net::RouteError::NotFound,
+                Eth0AddrError::Exists => net::RouteError::Exists,
+                Eth0AddrError::NotSupported => net::RouteError::InvalidAddress,
+                Eth0AddrError::Route(re) => re,
+            })
+    }
+
     /// Update `eth0` IPv4 address (`SIOCSIFADDR`) in this namespace.
     pub fn set_eth0_ipv4(&self, ip: net::Ipv4Addr) -> Result<(), net::RouteError> {
-        if self.level == 0 {
-            return net::set_root_ipv4(ip);
-        }
-        if !is_configurable_host_ip(ip) {
-            return Err(net::RouteError::InvalidAddress);
-        }
-        let updated = {
-            let mut cfg_guard = self.net_config.lock();
-            let Some(ref mut cfg) = *cfg_guard else {
-                return Err(net::RouteError::NotFound);
-            };
-            cfg.our_ip = ip;
-            *cfg
-        };
-        let mut rt = self.route_table.lock();
-        match rt.as_mut() {
-            Some(table) => table.sync_connected_and_default(&updated),
-            None => *rt = Some(net::RouteTable::default_for_config(&updated)),
-        }
-        Ok(())
+        self.configure_eth0_ipv4(ip, None)
     }
 
     /// Update `eth0` IPv4 netmask prefix length (`SIOCSIFNETMASK`) in this namespace.
     pub fn set_eth0_prefix_len(&self, prefix_len: u8) -> Result<(), net::RouteError> {
+        let _cfg_guard = self.eth0_config_lock.lock();
+        if !self.has_physical_eth0() {
+            return Err(net::RouteError::NotFound);
+        }
         if self.level == 0 {
             return net::set_root_prefix_len(prefix_len);
         }
-        if prefix_len == 0 || prefix_len > 32 {
-            return Err(net::RouteError::InvalidPrefix);
-        }
-        let updated = {
-            let mut cfg_guard = self.net_config.lock();
-            let Some(ref mut cfg) = *cfg_guard else {
-                return Err(net::RouteError::NotFound);
-            };
-            cfg.subnet_prefix_len = prefix_len;
-            *cfg
+        let Some(existing) = self.net_config() else {
+            return Err(net::RouteError::NotFound);
         };
-        let mut rt = self.route_table.lock();
-        match rt.as_mut() {
-            Some(table) => table.sync_connected_and_default(&updated),
-            None => *rt = Some(net::RouteTable::default_for_config(&updated)),
-        }
-        Ok(())
+        self.configure_eth0_ipv4_locked(existing.our_ip, Some(prefix_len), Eth0AddrFlags::REPLACE)
+            .map(|_| ())
+            .map_err(|e| match e {
+                Eth0AddrError::NoDevice => net::RouteError::NotFound,
+                Eth0AddrError::Exists => net::RouteError::Exists,
+                Eth0AddrError::NotSupported => net::RouteError::InvalidAddress,
+                Eth0AddrError::Route(re) => re,
+            })
     }
 
     /// Add an IPv4 route to this namespace's routing table.
+    ///
+    /// Routes targeting `IFINDEX_ETH0` or a VLAN sub-interface are serialized
+    /// under `eth0_config_lock` with a live interface presence recheck so a
+    /// concurrent `move_device` that removes the last NIC (and purges
+    /// `IFINDEX_ETH0` VLANs and their routes) cannot race a route insertion
+    /// into leaving an orphan route.
     pub fn add_v4_route(&self, entry: net::Ipv4RouteEntry) -> Result<(), net::RouteError> {
+        if entry.ifindex == net::IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(entry.ifindex) {
+            let _cfg_guard = self.eth0_config_lock.lock();
+            if entry.ifindex == net::IFINDEX_ETH0 {
+                if !self.has_physical_eth0() {
+                    return Err(net::RouteError::NotFound);
+                }
+            } else if !net::vlan::vlan_exists_in_ns(self.id.0, entry.ifindex) {
+                return Err(net::RouteError::NotFound);
+            }
+            if self.level == 0 {
+                return net::root_add_v4_route(entry);
+            }
+            let mut rt = self.route_table.lock();
+            let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
+            return table.add_v4(entry);
+        }
         if self.level == 0 {
             return net::root_add_v4_route(entry);
         }
@@ -975,6 +1817,11 @@ impl NetNamespace {
     }
 
     /// Delete an IPv4 route optionally restricted to `ifindex`.
+    ///
+    /// When this namespace currently owns no physical NIC (`!has_physical_eth0()`),
+    /// excludes retained `IFINDEX_ETH0` routes so deleting an overlapping virtual
+    /// route (e.g. `veth`) without `RTA_OIF` removes the visible route and leaves
+    /// hidden root `eth0` routes intact across re-homing.
     pub fn del_v4_route_scoped(
         &self,
         dst: net::Ipv4Addr,
@@ -982,14 +1829,24 @@ impl NetNamespace {
         gateway: Option<net::Ipv4Addr>,
         ifindex: Option<u32>,
     ) -> Result<(), net::RouteError> {
+        let exclude_eth0 = !self.has_physical_eth0();
         if self.level == 0 {
+            if exclude_eth0 {
+                return net::root_del_v4_route_scoped_excluding_eth0(
+                    dst, prefix_len, gateway, ifindex,
+                );
+            }
             return net::root_del_v4_route_scoped(dst, prefix_len, gateway, ifindex);
         }
         let mut rt = self.route_table.lock();
         let Some(table) = rt.as_mut() else {
             return Err(net::RouteError::NotFound);
         };
-        table.del_v4_scoped(dst, prefix_len, gateway, ifindex)
+        if exclude_eth0 {
+            table.del_v4_scoped_excluding_eth0(dst, prefix_len, gateway, ifindex)
+        } else {
+            table.del_v4_scoped(dst, prefix_len, gateway, ifindex)
+        }
     }
 
     /// Remove all IPv4 and IPv6 routes referencing `ifindex` in this namespace.
@@ -1005,6 +1862,11 @@ impl NetNamespace {
     }
 
     /// Longest-prefix-match IPv4 route lookup in this namespace.
+    ///
+    /// When this namespace currently owns no physical NIC (`!has_physical_eth0()`),
+    /// excludes `IFINDEX_ETH0` routes and `eth0`'s IP from local matching so
+    /// virtual routes (e.g. `veth`) to the old IP resolve normally instead of
+    /// looping back locally.
     pub fn lookup_v4_route(
         &self,
         dst: net::Ipv4Addr,
@@ -1013,14 +1875,19 @@ impl NetNamespace {
         if net::stack::is_local_virtual_ip(self.id.0, dst) {
             return net::RouteLookupV4::Local;
         }
+        let has_eth0 = self.has_physical_eth0();
         if self.level == 0 {
+            if !has_eth0 {
+                return net::root_lookup_v4_route_excluding_eth0(dst);
+            }
             return net::root_lookup_v4_route(dst).unwrap_or(net::RouteLookupV4::Unreachable);
         }
         let rt = self.route_table.lock();
         match rt.as_ref() {
-            Some(table) => table.lookup_v4(dst, our_ip),
+            Some(table) if has_eth0 => table.lookup_v4(dst, our_ip),
+            Some(table) => table.lookup_v4_excluding_ifindex(dst, None, net::IFINDEX_ETH0),
             None => {
-                if dst.is_loopback() || our_ip == Some(dst) {
+                if dst.is_loopback() || (has_eth0 && our_ip == Some(dst)) {
                     net::RouteLookupV4::Local
                 } else {
                     net::RouteLookupV4::Unreachable
@@ -1030,13 +1897,22 @@ impl NetNamespace {
     }
 
     /// List all IPv4 routes in this namespace (fallible, heap-accounted).
+    ///
+    /// Excludes `IFINDEX_ETH0` routes while no physical NIC is owned by this
+    /// namespace so `RTM_GETROUTE` and `/proc/net/route` agree with `RTM_GETLINK`.
     pub fn list_v4_routes(&self) -> Result<mm::AdmittedVec<net::Ipv4RouteEntry>, net::RouteError> {
+        let has_eth0 = self.has_physical_eth0();
         if self.level == 0 {
-            return net::root_list_v4_routes();
+            return if has_eth0 {
+                net::root_list_v4_routes()
+            } else {
+                net::root_list_v4_routes_excluding_eth0()
+            };
         }
         let rt = self.route_table.lock();
         match rt.as_ref() {
-            Some(table) => table.try_list_v4(),
+            Some(table) if has_eth0 => table.try_list_v4(),
+            Some(table) => table.try_list_v4_excluding_ifindex(net::IFINDEX_ETH0),
             None => {
                 let mut out = mm::AdmittedVec::new(mm::HeapClass::NetnsConfig);
                 out.try_push(net::Ipv4RouteEntry {
@@ -1082,6 +1958,14 @@ pub fn clone_net_namespace(parent: Arc<NetNamespace>) -> Result<Arc<NetNamespace
     NetNamespace::new_child(parent)
 }
 
+/// Create a new child network namespace owned by `owner_user_ns`.
+pub fn clone_net_namespace_in_user_ns(
+    parent: Arc<NetNamespace>,
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+) -> Result<Arc<NetNamespace>, NetNsError> {
+    NetNamespace::new_child_in_user_ns(parent, owner_user_ns)
+}
+
 /// Print namespace information for debugging.
 pub fn print_net_namespace_info(ns: &Arc<NetNamespace>) {
     kprintln!(
@@ -1125,6 +2009,22 @@ pub fn root_net_namespace() -> Arc<NetNamespace> {
 /// released (scoped block below) before `ns` drops, so `NetNamespace::Drop`'s
 /// NET_NS_BY_ID.write() cannot self-deadlock.
 pub fn net_ns_owns_device(ns_id: u64, device_idx: u32) -> bool {
+    if (device_idx as usize) < net::MAX_NET_DEVICES {
+        let Some((owner, _)) = device_ownership_snapshot(device_idx) else {
+            return false;
+        };
+        if owner != ns_id {
+            return false;
+        }
+        if ns_id == 0 {
+            return true;
+        }
+        let ns = {
+            let map = NET_NS_BY_ID.read();
+            map.get(&ns_id).and_then(|weak| weak.upgrade())
+        };
+        return ns.is_some_and(|ns| ns.has_device(device_idx));
+    }
     if ns_id == 0 {
         return true;
     }
@@ -1158,56 +2058,254 @@ pub fn lookup_net_ns(ns_id: u64) -> Option<Arc<NetNamespace>> {
     map.get(&ns_id).and_then(|weak| weak.upgrade())
 }
 
-/// Move a device from one namespace to another.
+/// Pure per-namespace `CAP_NET_ADMIN` predicate (`ns_capable(target->user_ns, CAP_NET_ADMIN)`).
+///
+/// A caller in `caller_user_ns` holding effective `CAP_NET_ADMIN` (or
+/// `CAP_SYS_ADMIN` / root-userns `CapRights::ADMIN`) has network-admin
+/// authority over `target` iff `caller_user_ns` is the same as or an ancestor
+/// of `target.owner_user_ns()`. A process inside a child or sibling user
+/// namespace is always denied over parent/root/sibling network namespaces.
+#[inline]
+pub fn caller_has_net_admin_in(
+    caller_user_ns: &crate::user_namespace::UserNamespace,
+    has_effective_net_admin: bool,
+    target: &NetNamespace,
+) -> bool {
+    has_effective_net_admin && caller_user_ns.is_same_or_ancestor_of(target.owner_user_ns())
+}
+
+/// Returns `true` iff the current process holds `CAP_NET_ADMIN` in `target`'s
+/// owning user namespace (`ns_capable(target->user_ns, CAP_NET_ADMIN)`).
+pub fn current_has_net_admin_in(target: &NetNamespace) -> bool {
+    let Some(pid) = crate::process::current_pid() else {
+        return false;
+    };
+    let Some(proc_arc) = crate::process::get_process(pid) else {
+        return false;
+    };
+    let (caller_user_ns, creds_arc, has_root_cap_admin) = {
+        let proc = proc_arc.lock();
+        (
+            Arc::clone(&proc.user_ns),
+            proc.shared_credentials(),
+            proc.user_ns.is_root() && proc.has_cap_rights(cap::CapRights::ADMIN),
+        )
+    };
+    let has_effective_net_admin = if has_root_cap_admin {
+        true
+    } else {
+        let auth = creds_arc.begin_authorization();
+        let creds = auth.read();
+        creds.has_cap(crate::process::CAP_NET_ADMIN) || creds.has_cap(crate::process::CAP_SYS_ADMIN)
+    };
+    caller_has_net_admin_in(&caller_user_ns, has_effective_net_admin, target)
+}
+
+/// Outer serialization lock for physical device moves (`move_device_core`).
+///
+/// Serializes overlapping moves from before the `DEVICE_OWNERSHIP_LOCK` swap
+/// through `net::quiesce_device_tx` and both source/destination
+/// `eth0_config_lock` cleanup/rebind blocks so a concurrent reverse move
+/// (`B -> A`) cannot restore a NIC into `A` before `A`'s last-NIC VLAN/route/
+/// config/ARP teardown has run. Never acquired in `Drop`.
+static MOVE_DEVICE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Internal device-move core shared by [`move_device`] and unit tests.
+///
+/// Validates registration bounds (`device_idx < registered_count.min(MAX_NET_DEVICES)`),
+/// serializes overlapping moves under `MOVE_DEVICE_LOCK`, atomically moves
+/// `device_idx` from `from` to `to` under `DEVICE_OWNERSHIP_LOCK` while
+/// bumping the seqlock generation (`odd -> even -> odd`), runs
+/// `net::quiesce_device_tx()` outside `DEVICE_OWNERSHIP_LOCK`, and completes
+/// source/destination configuration cleanup and MAC rebinding before releasing
+/// `MOVE_DEVICE_LOCK`.
+fn move_device_core(
+    device_idx: u32,
+    from: &Arc<NetNamespace>,
+    to: &Arc<NetNamespace>,
+    registered_count: usize,
+) -> Result<(), NetNsError> {
+    if from.id() == to.id() {
+        return Err(NetNsError::InvalidState);
+    }
+    let idx = device_idx as usize;
+    if idx >= net::MAX_NET_DEVICES || idx >= registered_count {
+        return Err(NetNsError::DeviceNotFound);
+    }
+
+    let mut cascade_vlans: Option<net::vlan::DrainedVlans> = None;
+    {
+        let _move_guard = MOVE_DEVICE_LOCK.lock();
+        let mut closed_from_mask: u64 = 0;
+        let mut closed_to_mask: u64 = 0;
+        let mut quiesce_mask: u64 = 0;
+        let from_lost_last_nic = {
+            let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+            let bit = 1u64 << idx;
+            let from_id = from.id().raw();
+            let to_id = to.id().raw();
+            let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
+            if current_owner != from_id {
+                return Err(NetNsError::DeviceNotFound);
+            }
+            if !from.is_root() && (from.physical_devices.load(Ordering::Acquire) & bit) == 0 {
+                return Err(NetNsError::DeviceNotFound);
+            }
+            if !to.is_root() && (to.physical_devices.load(Ordering::Acquire) & bit) != 0 {
+                return Err(NetNsError::DeviceExists);
+            }
+
+            let check_count = registered_count.min(net::MAX_NET_DEVICES);
+            let from_primary_before = primary_device_for_ns_locked(from_id, check_count);
+            let from_primary_after =
+                primary_device_for_ns_excluding_locked(from_id, idx, check_count);
+            let to_primary_before = primary_device_for_ns_locked(to_id, check_count);
+            let to_primary_after = Some(match to_primary_before {
+                Some(p) => p.min(idx),
+                None => idx,
+            });
+
+            // Close TX rebind gates and bump generations on promoted/demoted
+            // primaries BEFORE publishing the ownership swap so there is zero
+            // window where a concurrent TX can resolve a newly promoted NIC
+            // against pre-rebind gateway/ARP state (even when two NICs share
+            // the same MAC on different LANs).
+            tx_gate_close_device(idx);
+            closed_to_mask |= bit;
+            quiesce_mask |= bit;
+            if from_primary_after != from_primary_before {
+                if let Some(promoted) = from_primary_after {
+                    tx_gate_close_device(promoted);
+                    bump_device_generation_locked(promoted);
+                    closed_from_mask |= 1u64 << promoted;
+                    quiesce_mask |= 1u64 << promoted;
+                }
+            }
+            if to_primary_after != to_primary_before {
+                if let Some(demoted) = to_primary_before {
+                    if demoted != idx {
+                        tx_gate_close_device(demoted);
+                        bump_device_generation_locked(demoted);
+                        closed_to_mask |= 1u64 << demoted;
+                        quiesce_mask |= 1u64 << demoted;
+                    }
+                }
+            }
+
+            // Allocation-free bitmask swap under `DEVICE_OWNERSHIP_LOCK`: cannot
+            // allocate or panic under memory pressure.
+            if !from.is_root() {
+                from.physical_devices.fetch_and(!bit, Ordering::AcqRel);
+            } else {
+                ROOT_NET_NAMESPACE
+                    .physical_devices
+                    .fetch_and(!bit, Ordering::AcqRel);
+            }
+            if !to.is_root() {
+                to.physical_devices.fetch_or(bit, Ordering::AcqRel);
+            }
+            transition_device_owner_locked(idx, to_id);
+            from_primary_after.is_none()
+        };
+
+        // Strong TX drain + one-shot RX ownership-boundary barrier outside
+        // `DEVICE_OWNERSHIP_LOCK` (still serialized by `MOVE_DEVICE_LOCK`):
+        // waits for any single in-flight `NetDevice::transmit()` on the moved
+        // NIC and any promoted/demoted primary NIC whose generation was bumped,
+        // while any pre-move token arriving afterwards fails closed with
+        // `TxError::FirewallDenied`.
+        for slot in 0..net::MAX_NET_DEVICES {
+            if (quiesce_mask & (1u64 << slot)) != 0 {
+                net::quiesce_device_tx(slot);
+            }
+        }
+
+        // Keep source and destination namespaces' primary physical MAC and
+        // neighbor/config state coherent after ownership changes:
+        // - If `from` lost its last physical NIC, cascade-delete `IFINDEX_ETH0`
+        //   VLANs and purge their routes (and clear child config/routes/ARP).
+        // - If `from` still owns another physical NIC (or root regained one via
+        //   concurrent child Drop), rebind to its current primary NIC's MAC.
+        // - Rebind `to` to its current primary physical NIC's MAC.
+        let mut detached_eth0_xdp = None;
+        {
+            let _cfg_guard = from.eth0_config_lock.lock();
+            if from_lost_last_nic || !from.has_physical_eth0() {
+                detached_eth0_xdp = Some(crate::syscall::detach_xdp_for_ifindex(
+                    from.id.0,
+                    net::IFINDEX_ETH0,
+                ));
+                let drained = net::vlan::delete_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
+                for &vidx in drained.as_slice() {
+                    from.remove_routes_for_ifindex(vidx);
+                }
+                if !drained.is_empty() {
+                    cascade_vlans = Some(drained);
+                }
+                if !from.is_root() {
+                    from.clear_eth0_state_after_last_nic_moved_locked();
+                } else {
+                    // Discard parked root frames and neighbor entries AND
+                    // revoke root's active ARP identity when root loses its
+                    // last physical NIC so an in-flight pre-move RX poll
+                    // cannot learn stale neighbors before the NIC returns.
+                    let flushed = from
+                        .arp_cache
+                        .lock()
+                        .clear_all_for_identity(Some(None), None);
+                    drop(flushed);
+                    net::revoke_root_arp_identity();
+                }
+            }
+            if from.has_physical_eth0() {
+                from.rebind_primary_physical_mac_if_changed_locked();
+            }
+            tx_gate_open_mask(closed_from_mask);
+        }
+        // Drop any detached XDP program strictly outside `from.eth0_config_lock`.
+        drop(detached_eth0_xdp);
+        if let Some(ref drained) = cascade_vlans {
+            for &vidx in drained.as_slice() {
+                drop(crate::syscall::detach_xdp_for_ifindex(from.id.0, vidx));
+            }
+        }
+        {
+            let _cfg_guard = to.eth0_config_lock.lock();
+            if to.has_physical_eth0() {
+                to.rebind_primary_physical_mac_if_changed_locked();
+            }
+            tx_gate_open_mask(closed_to_mask);
+        }
+    }
+    if let Some(ref drained) = cascade_vlans {
+        crate::netlink::broadcast_drained_vlans(from.id.0, drained);
+    }
+    Ok(())
+}
+
+/// Move a registered network device from `from` to `to`.
 ///
 /// # Security
 ///
-/// This operation requires CAP_NET_ADMIN in both the source and
-/// destination namespaces.
+/// Enforces per-namespace `CAP_NET_ADMIN` in **both** `from` and `to`
+/// (`current_has_net_admin_in(from) && current_has_net_admin_in(to)`).
 ///
-/// # R75-3 FIX
+/// # Phase I.3 TX/RX Revocation Contract
 ///
-/// Added permission check: requires CAP_ADMIN (CAP_NET_ADMIN equivalent)
-/// or root (euid == 0) to move devices between namespaces. Without this
-/// check, unprivileged processes could hijack network devices from the
-/// host namespace or inject devices into other namespaces.
-///
-/// # D1-ISO-NETNS-DATAPLANE: TX revocation contract
-///
-/// TX authorization linearizes at the ownership CHECK (`net_ns_owns_device`
-/// inside the net crate's `resolve_authorized_tx_device`), not at device
-/// enqueue. A transmit that passed the check before `move_device` returns may
-/// still hit the driver queue afterwards; the window is bounded by one
-/// in-flight `build_frame_and_transmit` / `transmit_prepared_reply` call (no
-/// handle caching across calls). Strong drain-before-return semantics would
-/// require a per-device ownership generation synchronized with driver
-/// enqueue — deliberately NOT implemented; do not claim drain semantics here.
+/// Updates the inverse atomic `DEVICE_OWNERSHIP` seqlock (bumping generation
+/// `odd -> even -> odd`) and then synchronizes with the per-device mutex via
+/// `net::quiesce_device_tx()`, guaranteeing that no frame from `from` can be
+/// enqueued onto the driver after `move_device` returns and no subsequent RX
+/// poll attributes frames to `from`.
 pub fn move_device(
     device_idx: u32,
     from: &Arc<NetNamespace>,
     to: &Arc<NetNamespace>,
 ) -> Result<(), NetNsError> {
-    // Security check - require CAP_NET_ADMIN (mapped to ADMIN) or root
-    let has_cap_admin = crate::process::current_has_cap_rights(cap::CapRights::ADMIN);
-    // Host-global gates must check host-mapped identity.
-    // Fail-closed: if we can't determine host identity, assume non-root.
-    let is_root = crate::current_is_host_root();
-    if !is_root && !has_cap_admin {
+    if !current_has_net_admin_in(from) || !current_has_net_admin_in(to) {
         return Err(NetNsError::PermissionDenied);
     }
-
-    // Remove from source namespace
-    from.remove_device(device_idx)?;
-
-    // Add to destination namespace
-    match to.add_device(device_idx) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // Rollback: put device back in source
-            let _ = from.add_device(device_idx);
-            Err(e)
-        }
-    }
+    move_device_core(device_idx, from, to, net::device_count())
 }
 
 // ============================================================================
@@ -1226,6 +2324,67 @@ impl Drop for NetNamespace {
         // immortal — a static Arc — so this fires for children only.)
         self.config_budget.close();
         if self.level > 0 {
+            // Phase I.3 (Blocker 5): re-home every physical device owned by
+            // this dying child namespace back to the root namespace (ns 0)
+            // before removing its registry row so no device is ever orphaned.
+            // Uses only the leaf `DEVICE_OWNERSHIP_LOCK` -> `self.devices`
+            // locks inside the ownership transition block (no allocation).
+            let mut rehomed_mask: u64 = 0;
+            let mut extra_gate_mask: u64 = 0;
+            {
+                let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+                let owned_mask = self.physical_devices.swap(0, Ordering::AcqRel);
+                let check_count = net::device_count().min(net::MAX_NET_DEVICES);
+                let root_primary_before = primary_device_for_ns_locked(0, check_count);
+                for idx in 0..net::MAX_NET_DEVICES {
+                    let bit = 1u64 << idx;
+                    if (owned_mask & bit) != 0
+                        && DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire)
+                            == self.id.raw()
+                    {
+                        tx_gate_close_device(idx);
+                        rehomed_mask |= bit;
+                    }
+                }
+                if rehomed_mask != 0 {
+                    let lowest_rehomed = rehomed_mask.trailing_zeros() as usize;
+                    if let Some(old_p) = root_primary_before {
+                        if lowest_rehomed < old_p && (rehomed_mask & (1u64 << old_p)) == 0 {
+                            tx_gate_close_device(old_p);
+                            bump_device_generation_locked(old_p);
+                            extra_gate_mask |= 1u64 << old_p;
+                        }
+                    }
+                    for idx in 0..net::MAX_NET_DEVICES {
+                        if (rehomed_mask & (1u64 << idx)) != 0 {
+                            transition_device_owner_locked(idx, 0);
+                        }
+                    }
+                }
+                self.devices.write().clear();
+            }
+            // After releasing the leaf `DEVICE_OWNERSHIP_LOCK`:
+            // 1. Run the shared generation-checked TX/RX ownership boundary
+            //    drain for each re-homed device and any displaced root primary
+            //    so old child RX completions are recycled immediately and any
+            //    in-flight TX on the displaced primary is drained before
+            //    rebind.
+            // 2. Refresh root's primary physical device/MAC (`network_config`
+            //    and surviving root `IFINDEX_ETH0` VLAN sub-interfaces) and
+            //    only then re-open the TX rebind gates.
+            let all_mask = rehomed_mask | extra_gate_mask;
+            if all_mask != 0 {
+                for idx in 0..net::MAX_NET_DEVICES {
+                    if (all_mask & (1u64 << idx)) != 0 {
+                        net::quiesce_device_tx(idx);
+                    }
+                }
+                let _cfg_guard = ROOT_NET_NAMESPACE.eth0_config_lock.lock();
+                if ROOT_NET_NAMESPACE.has_physical_eth0() {
+                    ROOT_NET_NAMESPACE.rebind_primary_physical_mac_if_changed_locked();
+                }
+                tx_gate_open_mask(all_mask);
+            }
             // Remove the id -> namespace row so the
             // registry tracks live namespaces only. A stale Weak would upgrade
             // to None anyway (fail-closed at the gate), but removing keeps the
@@ -1243,6 +2402,7 @@ impl Drop for NetNamespace {
             let _ = net::bridge::bridge_drain_ns(self.id.0);
             net::tuntap::tuntap_drain_ns(self.id.0);
             net::vlan::vlan_drain_ns(self.id.0);
+            crate::syscall::drain_xdp_for_netns(self.id.0);
             net::packet_sock::packet_sock_drain_ns(self.id.0);
             net::veth::veth_drain_ns_each(self.id.0, |peer_ns_id, peer_ifindex| {
                 if peer_ns_id == 0 {
@@ -1486,7 +2646,7 @@ pub fn list_netns_sysfs_ifaces(
     let bridges = net::bridge::list_bridges(ns_id).map_err(|_| ())?;
     let tuntaps = net::tuntap::list_tuntap_links(ns_id).map_err(|_| ())?;
 
-    let has_eth0 = ns.net_config().is_some() || ns_id == 0;
+    let has_eth0 = ns.has_physical_eth0();
     let total = 1usize
         .saturating_add(usize::from(has_eth0))
         .saturating_add(veths.len())
@@ -1508,16 +2668,13 @@ pub fn list_netns_sysfs_ifaces(
     });
 
     if has_eth0 {
-        let cfg = ns
-            .net_config()
-            .or_else(|| (ns_id == 0).then(net::network_config));
         let flags = ns.eth0_flags();
         out.push(SysfsNetIfaceSnapshot {
             name: try_copy_string("eth0")?,
             ifindex: net::IFINDEX_ETH0,
             mtu: ns.eth0_mtu(),
             flags,
-            mac: cfg.map(|c| c.our_mac.0).unwrap_or([0u8; 6]),
+            mac: ns.physical_eth0_mac(),
             arphrd: net::packet_sock::ARPHRD_ETHER,
             up: (flags & net::IFF_UP) != 0,
         });
@@ -1612,6 +2769,7 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
     use core::fmt::Write;
     let ns = current_or_root_net_ns();
     let ifaces = list_netns_sysfs_ifaces(&ns)?;
+    let vlans = net::vlan::list_vlans_in_ns(ns.id().0).map_err(|_| ())?;
     let routes = ns.list_v4_routes().map_err(|_| ())?;
     let mut out = mm::AdmittedString::new(mm::HeapClass::Procfs);
     out.try_push_str(
@@ -1623,7 +2781,15 @@ pub fn format_current_net_route() -> Result<mm::AdmittedString, ()> {
             .iter()
             .find(|i| i.ifindex == r.ifindex)
             .map(|i| i.name.as_str())
-            .unwrap_or("lo");
+            .or_else(|| {
+                vlans
+                    .iter()
+                    .find(|v| v.ifindex == r.ifindex)
+                    .map(|v| v.name_str())
+            });
+        let Some(ifname) = ifname else {
+            continue;
+        };
         let dst_le = u32::from_le_bytes(r.dst.0);
         let gw_le = r.gateway.map(|g| u32::from_le_bytes(g.0)).unwrap_or(0);
         let mask_host = if r.prefix_len == 0 {
@@ -1659,17 +2825,14 @@ pub fn lookup_netns_sysfs_iface(
             up: true,
         }));
     }
-    if name == "eth0" && (ns.net_config().is_some() || ns_id == 0) {
-        let cfg = ns
-            .net_config()
-            .or_else(|| (ns_id == 0).then(net::network_config));
+    if name == "eth0" && ns.has_physical_eth0() {
         let flags = ns.eth0_flags();
         return Ok(Some(SysfsNetIfaceSnapshot {
             name: try_copy_string("eth0")?,
             ifindex: net::IFINDEX_ETH0,
             mtu: ns.eth0_mtu(),
             flags,
-            mac: cfg.map(|c| c.our_mac.0).unwrap_or([0u8; 6]),
+            mac: ns.physical_eth0_mac(),
             arphrd: net::packet_sock::ARPHRD_ETHER,
             up: (flags & net::IFF_UP) != 0,
         }));
@@ -1884,26 +3047,274 @@ mod tests {
 
     #[test]
     fn test_device_management() {
-        let ns = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let root = ROOT_NET_NAMESPACE.clone();
+        let ns = clone_net_namespace(root.clone()).unwrap();
 
         // Add device
         assert!(ns.add_device(1).is_ok());
         assert!(ns.has_device(1));
         assert_eq!(ns.device_count(), 1);
+        assert!(net_ns_owns_device(ns.id().raw(), 1));
+        assert!(!net_ns_owns_device(0, 1));
 
         // Duplicate add fails
         assert!(matches!(ns.add_device(1), Err(NetNsError::DeviceExists)));
 
-        // Remove device
+        // Remove device re-homes back to root
         assert!(ns.remove_device(1).is_ok());
         assert!(!ns.has_device(1));
         assert_eq!(ns.device_count(), 0);
+        assert!(!net_ns_owns_device(ns.id().raw(), 1));
+        assert!(net_ns_owns_device(0, 1));
 
         // Remove non-existent fails
         assert!(matches!(
             ns.remove_device(1),
             Err(NetNsError::DeviceNotFound)
         ));
+
+        // Phase I.3: move_device_core ownership exclusivity, seqlock generation
+        // monotonicity, revocation, and Drop re-homing back to root.
+        let child_a = clone_net_namespace(root.clone()).unwrap();
+        let child_b = clone_net_namespace(root.clone()).unwrap();
+        let a_id = child_a.id().raw();
+        let b_id = child_b.id().raw();
+
+        let (owner0, gen0) = device_ownership_snapshot(0).expect("slot 0 snapshot");
+        let (slot1_owner_before, slot1_gen_before) =
+            device_ownership_snapshot(1).expect("slot 1 snapshot");
+        assert_eq!(owner0, 0);
+        assert_eq!(slot1_owner_before, 0);
+        assert_eq!(gen0 & 1, 1);
+        assert!(device_ownership_matches(0, 0, gen0));
+        assert!(device_tx_gate_open(0));
+        assert!(device_tx_gate_open(1));
+
+        // Verify the lock-free TX rebind gate blocks TX while held and re-opens cleanly.
+        tx_gate_close_device(1);
+        assert!(!device_tx_gate_open(1));
+        tx_gate_open_device(1);
+        assert!(device_tx_gate_open(1));
+
+        // Unregistered / out-of-range device index rejected with DeviceNotFound.
+        assert_eq!(
+            move_device_core(2, &root, &child_a, 2),
+            Err(NetNsError::DeviceNotFound)
+        );
+        // Same-namespace move rejected with InvalidState.
+        assert_eq!(
+            move_device_core(0, &root, &root, 2),
+            Err(NetNsError::InvalidState)
+        );
+
+        // Move device 0: root -> child_a (promotes slot 1 as root's primary NIC,
+        // bumping slot 1's generation while gating TX through rebind).
+        assert_eq!(move_device_core(0, &root, &child_a, 2), Ok(()));
+        assert!(!net_ns_owns_device(0, 0));
+        assert!(net_ns_owns_device(a_id, 0));
+        let (owner1, gen1) = device_ownership_snapshot(0).expect("slot 0 after move to a");
+        let (slot1_owner_after, slot1_gen_after) =
+            device_ownership_snapshot(1).expect("slot 1 after root promotion");
+        assert_eq!(owner1, a_id);
+        assert_eq!(gen1, gen0 + 2);
+        assert_eq!(slot1_owner_after, 0);
+        assert_eq!(slot1_gen_after, slot1_gen_before + 2);
+        assert!(!device_ownership_matches(0, 0, gen0));
+        assert!(device_ownership_matches(0, a_id, gen1));
+        assert!(!device_ownership_matches(1, 0, slot1_gen_before));
+        assert!(device_ownership_matches(1, 0, slot1_gen_after));
+        assert!(device_tx_gate_open(0));
+        assert!(device_tx_gate_open(1));
+
+        // Root no longer owns device 0; moving from root again fails DeviceNotFound.
+        assert_eq!(
+            move_device_core(0, &root, &child_b, 2),
+            Err(NetNsError::DeviceNotFound)
+        );
+
+        // Move device 0: child_a -> child_b.
+        assert_eq!(move_device_core(0, &child_a, &child_b, 2), Ok(()));
+        assert!(!net_ns_owns_device(a_id, 0));
+        assert!(net_ns_owns_device(b_id, 0));
+        let (owner2, gen2) = device_ownership_snapshot(0).expect("slot 0 after move to b");
+        assert_eq!(owner2, b_id);
+        assert_eq!(gen2, gen1 + 2);
+        assert!(!device_ownership_matches(0, a_id, gen1));
+        assert!(device_ownership_matches(0, b_id, gen2));
+
+        // Drop child_b: device 0 must re-home automatically to root with bumped gen.
+        drop(child_b);
+        assert!(!net_ns_owns_device(b_id, 0));
+        assert!(net_ns_owns_device(0, 0));
+        let (owner3, gen3) = device_ownership_snapshot(0).expect("slot 0 after drop b");
+        assert_eq!(owner3, 0);
+        assert_eq!(gen3, gen2 + 2);
+        assert!(!device_ownership_matches(0, b_id, gen2));
+        assert!(device_ownership_matches(0, 0, gen3));
+
+        // Phase I.3 (Blocker 3): per-namespace CAP_NET_ADMIN matrix.
+        let root_uns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let child_uns_a =
+            crate::user_namespace::UserNamespace::new_child(root_uns.clone()).expect("child uns a");
+        let child_uns_b =
+            crate::user_namespace::UserNamespace::new_child(root_uns.clone()).expect("child uns b");
+        let grand_uns_a = crate::user_namespace::UserNamespace::new_child(child_uns_a.clone())
+            .expect("grand uns a");
+        let netns_ua =
+            clone_net_namespace_in_user_ns(root.clone(), child_uns_a.clone()).expect("netns_ua");
+        let netns_ub =
+            clone_net_namespace_in_user_ns(root.clone(), child_uns_b.clone()).expect("netns_ub");
+        let netns_ga = clone_net_namespace_in_user_ns(netns_ua.clone(), grand_uns_a.clone())
+            .expect("netns_ga");
+
+        // Root userns admin manages root and all descendant netns.
+        assert!(caller_has_net_admin_in(&root_uns, true, &root));
+        assert!(caller_has_net_admin_in(&root_uns, true, &netns_ua));
+        assert!(caller_has_net_admin_in(&root_uns, true, &netns_ga));
+        // Unprivileged caller denied everywhere.
+        assert!(!caller_has_net_admin_in(&root_uns, false, &root));
+        assert!(!caller_has_net_admin_in(&child_uns_a, false, &netns_ua));
+        // Child userns A admin manages own + grandchild netns, NEVER root or sibling B.
+        assert!(caller_has_net_admin_in(&child_uns_a, true, &netns_ua));
+        assert!(caller_has_net_admin_in(&child_uns_a, true, &netns_ga));
+        assert!(!caller_has_net_admin_in(&child_uns_a, true, &root));
+        assert!(!caller_has_net_admin_in(&child_uns_a, true, &netns_ub));
+
+        // Initial eth0 configuration path on child namespaces validates through
+        // `apply_validated_net_config` and keeps traffic disabled (`net_config == None`) on error.
+        let cfg_child = clone_net_namespace(root.clone()).unwrap();
+        assert!(!cfg_child.has_physical_eth0());
+        assert!(lookup_netns_sysfs_iface(&cfg_child, "eth0")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 10]), Some(24)),
+            Err(net::RouteError::NotFound)
+        );
+        assert!(cfg_child.net_config().is_none());
+
+        // Child without a physical NIC reports `eth0_is_up() == false` even
+        // though child `eth0_flags` default to UP|RUNNING, and rejects routes
+        // targeting a deleted/absent VLAN ifindex with `NotFound`.
+        assert!(!cfg_child.has_physical_eth0());
+        assert!(!cfg_child.eth0_is_up());
+        let deleted_vlan_route = net::Ipv4RouteEntry {
+            dst: net::Ipv4Addr([10, 200, 50, 0]),
+            prefix_len: 24,
+            gateway: None,
+            ifindex: net::vlan::VLAN_IFINDEX_MIN + 777,
+            metric: 0,
+            flags: net::RTF_UP,
+        };
+        assert_eq!(
+            cfg_child.add_v4_route(deleted_vlan_route),
+            Err(net::RouteError::NotFound)
+        );
+
+        // Strict `set_net_config` preserves concrete gateway requirement.
+        let valid_cfg = net::NetConfigSnapshot {
+            our_ip: net::Ipv4Addr([10, 88, 0, 10]),
+            our_mac: net::EthAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]),
+            gateway_ip: net::Ipv4Addr([10, 88, 0, 1]),
+            gateway_mac: net::EthAddr([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02]),
+            subnet_prefix_len: 24,
+        };
+        assert_eq!(cfg_child.set_net_config(valid_cfg), Ok(()));
+        assert!(cfg_child.has_physical_eth0());
+        assert_eq!(
+            lookup_netns_sysfs_iface(&cfg_child, "eth0")
+                .unwrap()
+                .expect("eth0 sysfs lookup")
+                .mac,
+            valid_cfg.our_mac.0
+        );
+        // Reject directed broadcast without corrupting existing config.
+        assert!(cfg_child
+            .configure_eth0_ipv4(net::Ipv4Addr([10, 88, 0, 255]), Some(24))
+            .is_err());
+        assert_eq!(
+            cfg_child.net_config().unwrap().our_ip,
+            net::Ipv4Addr([10, 88, 0, 10])
+        );
+        // Explicit user-added metric-0 route on IFINDEX_ETH0 is preserved even
+        // when its subnet matches a subsequent address assignment and that
+        // address is later replaced by a different subnet.
+        let explicit_route = net::Ipv4RouteEntry {
+            dst: net::Ipv4Addr([192, 0, 2, 0]),
+            prefix_len: 24,
+            gateway: None,
+            ifindex: net::IFINDEX_ETH0,
+            metric: 0,
+            flags: net::RTF_UP,
+        };
+        assert_eq!(cfg_child.add_v4_route(explicit_route), Ok(()));
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4(net::Ipv4Addr([192, 0, 2, 10]), Some(24)),
+            Ok(())
+        );
+        // Exclusive duplicate and non-replace distinct add must both fail
+        // without altering the live address.
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4_checked(
+                net::Ipv4Addr([192, 0, 2, 10]),
+                Some(24),
+                Eth0AddrFlags {
+                    excl: true,
+                    replace: false,
+                },
+            ),
+            Err(Eth0AddrError::Exists)
+        );
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4_checked(
+                net::Ipv4Addr([10, 88, 1, 25]),
+                Some(24),
+                Eth0AddrFlags {
+                    excl: true,
+                    replace: false,
+                },
+            ),
+            Err(Eth0AddrError::Exists)
+        );
+        // Moving to a different subnet leaves gateway unset (0.0.0.0 / 00:..:00)
+        // rather than fabricating a gateway IP or copying root's gateway MAC,
+        // and preserves the previously explicit 192.0.2.0/24 route.
+        assert_eq!(
+            cfg_child.configure_eth0_ipv4(net::Ipv4Addr([10, 88, 1, 25]), Some(24)),
+            Ok(())
+        );
+        let child_routes = cfg_child.list_v4_routes().expect("list child routes");
+        assert!(
+            child_routes
+                .as_slice()
+                .iter()
+                .any(|r| r.dst == net::Ipv4Addr([192, 0, 2, 0])
+                    && r.prefix_len == 24
+                    && r.ifindex == net::IFINDEX_ETH0),
+            "explicit metric-0 eth0 route must be preserved across address updates"
+        );
+        let updated = cfg_child.net_config().unwrap();
+        assert_eq!(updated.our_ip, net::Ipv4Addr([10, 88, 1, 25]));
+        assert_eq!(updated.our_mac, valid_cfg.our_mac);
+        assert_eq!(updated.subnet_prefix_len, 24);
+        assert_eq!(updated.gateway_ip, net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(updated.gateway_mac, net::EthAddr::ZERO);
+
+        // Root joint IP + prefix validation rejects directed broadcasts under
+        // the requested prefix and accepts valid mid-subnet hosts.
+        let orig_root = net::network_config();
+        assert_eq!(
+            net::set_root_ipv4_and_prefix(net::Ipv4Addr([10, 0, 2, 127]), 25),
+            Err(net::RouteError::InvalidAddress)
+        );
+        assert_eq!(
+            net::set_root_ipv4_and_prefix(net::Ipv4Addr([10, 0, 3, 0]), 23),
+            Ok(())
+        );
+        assert_eq!(
+            net::set_root_ipv4_and_prefix(orig_root.our_ip, orig_root.subnet_prefix_len),
+            Ok(())
+        );
     }
 
     #[test]

@@ -368,6 +368,7 @@ pub(crate) struct PendingProbe {
     pub(crate) target_ip: Ipv4Addr,
     pub(crate) our_mac: EthAddr,
     pub(crate) our_ip: Ipv4Addr,
+    pub(crate) tx_device_pin: Option<(u32, u64)>,
 }
 
 /// D3 PENDING-FRAME v2: bounded batch of admitted re-probe intents.
@@ -435,6 +436,34 @@ pub(crate) struct PendingDrain {
     pub(crate) probes: PendingProbeBatch,
 }
 
+/// Authorized active `(our_ip, our_mac)` identity policy enforced under
+/// `ArpCache`'s mutex.
+///
+/// Updated atomically alongside `StaticGatewayPolicy` on address updates,
+/// reconfigurations, and primary-NIC rebinds (`clear_all_for_identity`) so a
+/// paused pre-change send or in-flight ARP reply carrying an older IP or MAC
+/// cannot park frames, poison neighbor entries, or take a late hit after the
+/// flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveIdentityPolicy {
+    Unset,
+    Explicit(Option<(Ipv4Addr, EthAddr)>),
+}
+
+/// Authorized static gateway seed policy enforced under `ArpCache`'s mutex.
+///
+/// Before any reconfiguration flush (`Unset`), `seed_static_gateway` accepts
+/// the snapshot's gateway pair (boot default / unit tests). Once a
+/// reconfiguration or primary-NIC rebind calls `clear_all_for_gateway(gw)`,
+/// stale pre-reconfiguration sends attempting to re-seed an obsolete gateway
+/// pair are rejected atomically under the cache lock so they can never poison
+/// freshly parked frames waiting for `drain_pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticGatewayPolicy {
+    Unset,
+    Explicit(Option<(Ipv4Addr, EthAddr)>),
+}
+
 /// ARP cache with anti-spoofing protection
 ///
 /// # Security Features
@@ -476,6 +505,14 @@ pub struct ArpCache {
     /// global [`ARP_PROBE_RATE_LIMITER`] backstops the AGGREGATE behind it,
     /// mirroring the established RX/TX dual-limiter pattern.
     probe_rate_limiter: TokenBucket,
+    /// Authorized `(our_ip, our_mac)` identity policy updated atomically on
+    /// address changes, reconfigurations, and primary-NIC rebinds
+    /// (`clear_all_for_identity`).
+    active_identity_policy: ActiveIdentityPolicy,
+    /// Authorized static gateway policy updated atomically on reconfiguration
+    /// flushes (`clear_all_for_gateway`) so stale pre-rebind sends cannot
+    /// re-seed an obsolete gateway mapping into the live cache.
+    gw_policy: StaticGatewayPolicy,
     /// Optional charge for an enclosing retained Arc allocation. Per-netns
     /// caches attach this before `Arc::try_new`; global boot caches leave it
     /// empty because they predate runtime heap-admission publication.
@@ -511,6 +548,8 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
+            active_identity_policy: ActiveIdentityPolicy::Unset,
+            gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
     }
@@ -548,6 +587,8 @@ impl ArpCache {
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
+            active_identity_policy: ActiveIdentityPolicy::Unset,
+            gw_policy: StaticGatewayPolicy::Unset,
             _arc_heap_charge: None,
         }
     }
@@ -900,9 +941,15 @@ impl ArpCache {
         let mut seen: [Option<Ipv4Addr>; PENDING_FRAME_SLOTS] = [None; PENDING_FRAME_SLOTS];
         let mut seen_len = 0usize;
         for slot in 0..PENDING_FRAME_SLOTS {
-            let Some((target_ip, our_mac, our_ip)) = self.parked[slot]
-                .as_ref()
-                .map(|frame| (frame.target_ip, frame.our_mac, frame.our_ip))
+            let Some((target_ip, our_mac, our_ip, tx_device_pin)) =
+                self.parked[slot].as_ref().map(|frame| {
+                    (
+                        frame.target_ip,
+                        frame.our_mac,
+                        frame.our_ip,
+                        frame.reply.tx_device_pin(),
+                    )
+                })
             else {
                 continue;
             };
@@ -918,6 +965,7 @@ impl ArpCache {
                     target_ip,
                     our_mac,
                     our_ip,
+                    tx_device_pin,
                 });
             }
         }
@@ -1074,6 +1122,48 @@ impl ArpCache {
         flushed
     }
 
+    /// Reconfiguration flush that also publishes the authorized static gateway
+    /// pair (`Some((gw_ip, gw_mac))` or `None` when no static gateway is
+    /// configured) atomically under this cache's mutex so in-flight sends from
+    /// an earlier configuration cannot re-seed an obsolete static gateway.
+    pub fn clear_all_for_gateway(&mut self, gw: Option<(Ipv4Addr, EthAddr)>) -> PendingFrameBatch {
+        self.gw_policy = StaticGatewayPolicy::Explicit(gw);
+        self.clear_all()
+    }
+
+    /// Reconfiguration / primary-NIC rebind flush that publishes BOTH the
+    /// authorized active `(our_ip, our_mac)` identity (`Some(Some((ip, mac)))`
+    /// to pin a concrete identity, `Some(None)` to reject all stale sends/ARP
+    /// replies after the last NIC left, or `None` to leave the identity policy
+    /// unset when no NIC is registered) and the authorized static gateway pair
+    /// atomically under this cache lock.
+    pub fn clear_all_for_identity(
+        &mut self,
+        active_identity: Option<Option<(Ipv4Addr, EthAddr)>>,
+        gw: Option<(Ipv4Addr, EthAddr)>,
+    ) -> PendingFrameBatch {
+        self.active_identity_policy = match active_identity {
+            Some(id_opt) => ActiveIdentityPolicy::Explicit(id_opt),
+            None => ActiveIdentityPolicy::Unset,
+        };
+        self.gw_policy = StaticGatewayPolicy::Explicit(gw);
+        self.clear_all()
+    }
+
+    /// Check whether `(our_ip, our_mac)` still matches this cache's published
+    /// active identity policy (call while holding this cache's mutex before
+    /// parking/delivering a late-hit frame or processing an ARP packet).
+    #[inline]
+    pub fn allows_identity(&self, our_ip: Ipv4Addr, our_mac: EthAddr) -> bool {
+        match self.active_identity_policy {
+            ActiveIdentityPolicy::Unset => true,
+            ActiveIdentityPolicy::Explicit(Some((expected_ip, expected_mac))) => {
+                expected_ip == our_ip && expected_mac == our_mac
+            }
+            ActiveIdentityPolicy::Explicit(None) => false,
+        }
+    }
+
     /// D3 NETNS-CONFIG: authoritatively (re)seed the static gateway mapping
     /// from the sending namespace's OWN configuration snapshot.
     ///
@@ -1097,6 +1187,11 @@ impl ArpCache {
         mac: EthAddr,
         now_ms: u64,
     ) -> Result<(), ArpError> {
+        if let StaticGatewayPolicy::Explicit(allowed) = self.gw_policy {
+            if allowed != Some((ip, mac)) {
+                return Ok(());
+            }
+        }
         if let Some(pos) = self.entries.iter().position(|e| e.ip == ip) {
             let existing = &self.entries[pos];
             if existing.kind == ArpEntryKind::Static && existing.mac == mac {
@@ -1107,6 +1202,17 @@ impl ArpCache {
             let _ = self.entries.remove(pos);
         }
         self.insert(ip, mac, ArpEntryKind::Static, now_ms)
+    }
+
+    /// Remove all static gateway seed entries from this cache.
+    ///
+    /// Called before lookup when the namespace's current configuration has no
+    /// static gateway (`gateway_ip == 0.0.0.0` or `gateway_mac == 00:..:00`),
+    /// so a bounded in-flight send from a previous configuration generation
+    /// that re-seeded the old static gateway after `clear_all()` cannot leave
+    /// a permanent stale mapping behind.
+    pub fn clear_static_gateways(&mut self) {
+        self.entries.retain(|e| e.kind != ArpEntryKind::Static);
     }
 
     /// Check if a static entry exists for the given IP.

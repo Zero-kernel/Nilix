@@ -1590,17 +1590,21 @@ fn sys_clone_with_extra(
         };
 
         let new_net_ns = if flags & CLONE_NEWNET != 0 {
+            let owner_user_ns = new_user_ns
+                .as_ref()
+                .unwrap_or(&p_user_ns_for_children)
+                .clone();
             Some(
-                crate::net_namespace::clone_net_namespace(p_net_ns_for_children.clone()).map_err(
-                    |e| match e {
-                        crate::net_namespace::NetNsError::MaxDepthExceeded
-                        | crate::net_namespace::NetNsError::MaxNamespaces
-                        | crate::net_namespace::NetNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    },
-                )?,
+                crate::net_namespace::clone_net_namespace_in_user_ns(
+                    p_net_ns_for_children.clone(),
+                    owner_user_ns,
+                )
+                .map_err(|e| match e {
+                    crate::net_namespace::NetNsError::MaxDepthExceeded
+                    | crate::net_namespace::NetNsError::MaxNamespaces
+                    | crate::net_namespace::NetNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -2206,7 +2210,14 @@ fn sys_clone_with_extra(
 
     // Handle CLONE_NEWNET - create new network namespace
     let new_net_ns = if flags & CLONE_NEWNET != 0 {
-        match crate::net_namespace::clone_net_namespace(parent_net_ns_for_children.clone()) {
+        let owner_user_ns = new_user_ns
+            .as_ref()
+            .unwrap_or(&parent_user_ns_for_children)
+            .clone();
+        match crate::net_namespace::clone_net_namespace_in_user_ns(
+            parent_net_ns_for_children.clone(),
+            owner_user_ns,
+        ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect

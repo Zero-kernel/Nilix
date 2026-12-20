@@ -340,6 +340,40 @@ pub trait NetDevice: Send {
     /// - `Err(RxError)` - An error occurred
     fn receive(&mut self) -> Result<Option<NetBuf>, RxError>;
 
+    /// Flush and recycle all completed RX buffers (both pending hardware
+    /// completions and driver-internal ready queues) at a network-namespace
+    /// ownership boundary so frames received under a previous owner are never
+    /// delivered to the next owner.
+    ///
+    /// Returns `true` iff the completion queue and internal ready queue were
+    /// completely drained (or the device is permanently torn down/quarantined).
+    /// Callers must NOT mark the ownership generation drained if this returns
+    /// `false`.
+    ///
+    /// DMA-ring drivers (`VirtioNetDevice`, `E1000Device`) override this to
+    /// reap pending completions (continuing past consumed recoverable errors
+    /// within the ring bound) and return/recycle every buffer without leaking
+    /// `BufPool` descriptors.
+    fn flush_rx_for_ownership_change(&mut self, pool: Option<&BufPool>) -> bool {
+        let _ = self.poll();
+        const MAX_FLUSH_STEPS: usize = 4096;
+        for _ in 0..MAX_FLUSH_STEPS {
+            match self.receive() {
+                Ok(Some(buf)) => {
+                    if let Some(pool) = pool {
+                        if let Err(foreign) = pool.try_free(buf) {
+                            drop(foreign);
+                        }
+                    }
+                }
+                Ok(None) | Err(RxError::NoPacket) | Err(RxError::LinkDown) => return true,
+                Err(RxError::InvalidPacket) => continue,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
     /// Replenish the RX queue with buffers from the pool.
     ///
     /// Pre-posts up to `count` buffers for receiving packets.
