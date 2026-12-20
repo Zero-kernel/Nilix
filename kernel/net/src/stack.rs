@@ -14966,34 +14966,31 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         };
         // Acquire owner addressing BEFORE taking per-device scratch or device
         // locks (root's `network_config()` re-enters the device registry for
-        // lazy MAC autodetect). Fail-closed on unconfigured / zero-MAC owners:
-        // nothing is dequeued and nothing is stocked on the skip path.
+        // lazy MAC autodetect). Even when a newly moved NIC's owner has no
+        // address yet (`cfg = None`), keep driver completion servicing,
+        // bounded RX discard/recycling (with ownership checked under the
+        // device lock), and RX ring replenishment active so previous-owner TX
+        // DMA buffers are reclaimed and pre-configuration RX frames cannot sit
+        // in the ring until address assignment.
         let cfg = match tx_net_config(owner_ns_id) {
-            Ok(cfg) if cfg.our_mac.0 != [0u8; 6] => cfg,
-            _ => {
-                RX_INGRESS_STATS
-                    .owner_unavailable_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
+            Ok(cfg) if cfg.our_mac.0 != [0u8; 6] => Some(cfg),
+            _ => None,
         };
-        // If `eth0` was moved away from root, decline polling a secondary root
-        // NIC whose hardware MAC does not match root's cached `eth0` MAC so
-        // unicast frames are not silently mis-filtered against a stale identity.
-        if owner_ns_id == 0 {
-            if let Some(eth0_idx) = crate::device_index("eth0") {
-                let eth0_moved_out = u32::try_from(eth0_idx).ok().is_some_and(|e_idx| {
-                    crate::socket::netns_device_ownership(e_idx)
-                        .is_some_and(|(eth0_owner, _)| eth0_owner != 0)
-                });
-                if eth0_moved_out && dev_idx != eth0_idx && dev.mac_address() != cfg.our_mac.0 {
-                    RX_INGRESS_STATS
-                        .owner_unavailable_skips
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
+        // If `eth0` was moved away from root, recycle frames on any mismatched
+        // secondary root NIC without delivering them into protocol handlers.
+        let root_mismatched_secondary = |frame_mac: [u8; 6]| -> bool {
+            if owner_ns_id != 0 {
+                return false;
             }
-        }
+            let Some(eth0_idx) = crate::device_index("eth0") else {
+                return false;
+            };
+            let eth0_moved_out = u32::try_from(eth0_idx).ok().is_some_and(|e_idx| {
+                crate::socket::netns_device_ownership(e_idx)
+                    .is_some_and(|(eth0_owner, _)| eth0_owner != 0)
+            });
+            eth0_moved_out && dev_idx != eth0_idx && dev.mac_address() != frame_mac
+        };
         // Each child namespace exposes one active physical `eth0` identity
         // bound to its lowest-index owned physical NIC. Re-evaluate after each
         // dequeue so a concurrent `move_device` moving an earlier NIC out
@@ -15062,12 +15059,20 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
         let pending_replies = &mut scratch.pending_replies;
         let owner_ns = NamespaceId::new(owner_ns_id);
         let process_gro_frame = |frame: &[u8], seg_count: usize| -> Option<PreparedReply> {
+            let gro_cfg = cfg?;
             // Preserve accurate wire packet accounting when GRO coalesces
             // multiple segments into one super-frame (`process_frame` counts 1).
             for _ in 1..seg_count {
                 stats.inc_rx_packets();
             }
-            match process_frame(frame, cfg.our_mac, cfg.our_ip, stats, owner_ns, now_ms) {
+            match process_frame(
+                frame,
+                gro_cfg.our_mac,
+                gro_cfg.our_ip,
+                stats,
+                owner_ns,
+                now_ms,
+            ) {
                 ProcessResult::Reply(reply) => Some(reply),
                 _ => None,
             }
@@ -15081,7 +15086,7 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 }
             }
         };
-        let our_ll_v6 = Ipv6Addr::from_eui64(cfg.our_mac);
+        let our_ll_v6 = cfg.and_then(|c| Ipv6Addr::from_eui64(c.our_mac));
         let mut ownership_revoked = false;
         let mut drain_dev = |pass_budget: usize| -> usize {
             let mut dev_done = 0usize;
@@ -15148,7 +15153,9 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 // Re-capture addressing per frame for BOTH root and child
                 // namespaces so a mid-poll primary-NIC rebind or address update
                 // immediately applies to arriving frames rather than filtering
-                // them against a stale cached MAC.
+                // them against a stale cached MAC. Unconfigured owners still
+                // discard and recycle frames within budget so RX rings drain
+                // cleanly without delivering pre-config traffic.
                 let frame_cfg = match tx_net_config(owner_ns_id) {
                     Ok(c) if c.our_mac.0 != [0u8; 6] => c,
                     _ => {
@@ -15163,15 +15170,18 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                         RX_INGRESS_STATS
                             .owner_unavailable_skips
                             .fetch_add(1, Ordering::Relaxed);
-                        break;
+                        dev_done += 1;
+                        continue;
                     }
                 };
                 // If a concurrent `move_device` promoted a different physical
-                // NIC to primary in this child namespace between `is_secondary_child_nic`
-                // and `tx_net_config`, recycle this frame rather than answering
-                // with another NIC's MAC on the wrong LAN.
+                // NIC to primary (in a child or on root after `eth0` moved out),
+                // recycle this frame rather than answering with another NIC's
+                // MAC on the wrong LAN.
                 let dev_hw_mac = dev.mac_address();
-                if owner_ns_id != 0 && dev_hw_mac != [0u8; 6] && dev_hw_mac != frame_cfg.our_mac.0 {
+                if (owner_ns_id != 0 && dev_hw_mac != [0u8; 6] && dev_hw_mac != frame_cfg.our_mac.0)
+                    || root_mismatched_secondary(frame_cfg.our_mac.0)
+                {
                     match pool {
                         Some(pool) => {
                             if let Err(foreign) = pool.try_free(buf) {
@@ -15192,8 +15202,9 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 // delivered with the refreshed identity.
                 let xdp_active = crate::socket::bpf_net_hooks().is_some_and(|h| h.has_active_xdp());
                 let gro_allowed = owner_ns_id == 0
-                    && frame_cfg.our_mac == cfg.our_mac
-                    && frame_cfg.our_ip == cfg.our_ip
+                    && cfg.is_some_and(|c| {
+                        frame_cfg.our_mac == c.our_mac && frame_cfg.our_ip == c.our_ip
+                    })
                     && !xdp_active
                     && !crate::packet_sock::has_active_capture_sockets()
                     && !nft_has_active_hooks()
