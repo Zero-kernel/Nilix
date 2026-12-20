@@ -2159,6 +2159,10 @@ pub struct RamFsInode {
     /// A removed directory may remain alive through an open file
     /// description, but it is no longer a valid topology parent.
     detached: AtomicBool,
+    /// `true` for an unnamed `O_TMPFILE` regular file (opened without `O_EXCL`)
+    /// until it is materialized via `link()`, preventing resurrection of normal
+    /// unlinked files (`nlink == 0`) while allowing `linkat` of `O_TMPFILE`.
+    tmpfile_linkable: AtomicBool,
     parent: RwLock<Option<ParentState>>,
     self_weak: spin::Once<Weak<RamFsInode>>,
     retirement: Option<Arc<Retirement<RamFsInode>>>,
@@ -2371,6 +2375,7 @@ impl RamFsInode {
                 }),
             },
             detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(false),
             parent: RwLock::new(None),
             self_weak: spin::Once::new(),
             retirement: Some(retirement.clone()),
@@ -2427,6 +2432,59 @@ impl RamFsInode {
                 state: RwLock::new(FileState::new(charge)),
             },
             detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(false),
+            parent: RwLock::new(None),
+            self_weak: spin::Once::new(),
+            retirement: None,
+            allocation_owner: None,
+            memfd_seals: None,
+            mount_quota: committed_quota,
+        })
+        .map_err(|_| FsError::NoSpace)?;
+        inode.self_weak.call_once(|| Arc::downgrade(&inode));
+        if inode.mount_quota.is_some() && register_tmpfs_file_for_swap(Arc::downgrade(&inode)) {
+            inode.swap_registered.store(true, Ordering::Release);
+        }
+        Ok(inode)
+    }
+
+    fn new_tmpfile_with_quota(
+        fs_id: u64,
+        ino: u64,
+        perm: u16,
+        uid: u32,
+        gid: u32,
+        linkable: bool,
+        mount_quota: Option<&Arc<TmpfsQuota>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let inode_quota = InodeQuotaGuard::try_new(mount_quota)?;
+        let mode = FileMode::regular(perm);
+        let arc_bytes = heap_no_space(arc_charge_bytes::<Self>())?;
+        let reservation = heap_no_space(try_reserve_heap(HeapClass::RamFs, arc_bytes))?;
+        let charge = heap_no_space(reservation.commit())?;
+        let cache_id = alloc_ramfs_cache_id()?;
+        let committed_quota = inode_quota.commit();
+        let mut meta = Meta::new(mode, uid, gid);
+        meta.nlink = 0;
+        let inode = Arc::try_new(Self {
+            fs_id,
+            ino,
+            cache_id,
+            has_cached_pages: AtomicBool::new(false),
+            writable_shared_maps: AtomicUsize::new(0),
+            write_count: core::sync::atomic::AtomicI32::new(0),
+            meta: RwLock::new(meta),
+            dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
+            cached_write_ms: AtomicU64::new(u64::MAX),
+            swapped_pages: AtomicUsize::new(0),
+            swap_write_seq: AtomicU64::new(0),
+            swap_registered: AtomicBool::new(false),
+            kind: NodeKind::File {
+                state: RwLock::new(FileState::new(charge)),
+            },
+            detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(linkable),
             parent: RwLock::new(None),
             self_weak: spin::Once::new(),
             retirement: None,
@@ -2723,6 +2781,7 @@ impl RamFsInode {
                 state: RwLock::new(FileState::new(charge)),
             },
             detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(false),
             parent: RwLock::new(None),
             self_weak: spin::Once::new(),
             retirement: None,
@@ -2773,6 +2832,7 @@ impl RamFsInode {
                 _heap_charge: charge,
             },
             detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(false),
             parent: RwLock::new(None),
             self_weak: spin::Once::new(),
             retirement: None,
@@ -2818,6 +2878,7 @@ impl RamFsInode {
                 _heap_charge: charge,
             },
             detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(false),
             parent: RwLock::new(None),
             self_weak: spin::Once::new(),
             retirement: None,
@@ -2876,6 +2937,7 @@ impl RamFsInode {
                 _heap_charge: charge,
             },
             detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(false),
             parent: RwLock::new(None),
             self_weak: spin::Once::new(),
             retirement: None,
@@ -2942,6 +3004,7 @@ impl RamFsInode {
                 }),
             },
             detached: AtomicBool::new(false),
+            tmpfile_linkable: AtomicBool::new(false),
             parent: RwLock::new(None),
             self_weak: spin::Once::new(),
             retirement: None,
@@ -5128,10 +5191,60 @@ impl FileSystem for RamFs {
             .ok_or(FsError::Invalid)?;
         let _topology_guard = RAMFS_TOPOLOGY_LOCK.lock();
         parent.ensure_attached_dir()?;
+        let was_unlinked = target.meta.read().nlink == 0;
+        if was_unlinked && !target.tmpfile_linkable.load(Ordering::Acquire) {
+            return Err(FsError::NotFound);
+        }
         parent.add_child(name, target_arc)?;
         target.inc_nlink();
+        if was_unlinked {
+            target.tmpfile_linkable.store(false, Ordering::Release);
+        }
         target.meta.write().ctime = TimeSpec::now();
         Ok(())
+    }
+
+    fn supports_tmpfile(&self) -> bool {
+        true
+    }
+
+    fn create_tmpfile(
+        &self,
+        parent: &Arc<dyn Inode>,
+        mode: FileMode,
+        linkable: bool,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        context.defer(&self.retirement)?;
+        let parent = self.downcast_inode(parent)?;
+        if !parent.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        parent.ensure_attached_dir()?;
+
+        let uid = context.uid;
+        let parent_meta = parent.meta.read();
+        let gid = if parent_meta.mode.perm & 0o2000 != 0 {
+            parent_meta.gid
+        } else {
+            context.gid
+        };
+        drop(parent_meta);
+
+        let ino = self.alloc_ino()?;
+        let new_inode = RamFsInode::new_tmpfile_with_quota(
+            self.fs_id,
+            ino,
+            mode.perm,
+            uid,
+            gid,
+            linkable,
+            self.mount_quota.as_ref(),
+        )?;
+
+        let _topology_guard = RAMFS_TOPOLOGY_LOCK.lock();
+        parent.ensure_attached_dir()?;
+        Ok(new_inode as Arc<dyn Inode>)
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

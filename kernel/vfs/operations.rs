@@ -6213,6 +6213,7 @@ impl Vfs {
             return Err(FsError::Invalid);
         }
         flags.validate_access_mode()?;
+        flags.validate_tmpfile()?;
         if resolve.beneath() && name.starts_with('/') {
             return Err(FsError::CrossDev);
         }
@@ -6304,6 +6305,264 @@ impl Vfs {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn open_tmpfile_authorized_with_stat<P, H>(
+        &self,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        flags: OpenFlags,
+        mode: u16,
+        resolve: ResolveFlags,
+        prepare: P,
+        context: OperationContext,
+        mut authorize: H,
+    ) -> Result<(FileDescriptor, Option<(u64, u64, u32)>), FsError>
+    where
+        P: FnOnce() -> Result<PreparedFileHandle, FsError>,
+        H: FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
+    {
+        let prepared = prepare()?.try_reserve_extra()?;
+        let final_link = if flags.is_nofollow() {
+            FinalLink::Reject
+        } else {
+            FinalLink::Follow
+        };
+        let table = self.resolve_namespace_table(&context)?;
+
+        // Pass 1: resolve target directory under a releasable shared view lock.
+        let (dir, dir_stat, pass1_touched_blocking) = {
+            let mut locks = path::ViewLock::new_releasable(&table);
+            context.revalidate()?;
+            let base = match base_handle {
+                Some(h) => Some(h.resolved_path(locks.view())?),
+                None => None,
+            };
+            let resolved = path::resolve_at_locks(
+                &context,
+                &mut locks,
+                base.as_ref(),
+                name,
+                resolve,
+                final_link,
+                false,
+            )?
+            .found()?;
+            resolved.mount.clear_expire_mark();
+            let dir_stat = locks
+                .with_released_if(resolved.mount.fs.is_userspace_blocking(), || {
+                    resolved.inode.stat()
+                })?;
+            if !dir_stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if resolved.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            if !resolved.mount.fs.supports_tmpfile() {
+                return Err(FsError::OpNotSupp);
+            }
+            if !context.permits(&dir_stat, false, true, true) {
+                return Err(FsError::PermDenied);
+            }
+            let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                | Self::landlock_open_access(flags, false);
+            Self::landlock_check_path(&context, locks.view(), &resolved, None, required)?;
+            let touched_blocking = locks.touched_blocking();
+            (resolved, dir_stat, touched_blocking)
+        };
+
+        let create_mode = context.creation_mode(FileMode::regular(mode & 0o7777));
+        lsm::hook_file_create(
+            &context.subject,
+            dir_stat.ino,
+            hash_path(name),
+            create_mode.to_raw(),
+        )
+        .map_err(|_| FsError::PermDenied)?;
+
+        // Pass 2: revalidate directory, acquire writer gate, and create unnamed inode.
+        let landlock_allow_truncate;
+        let linkable = !flags.is_exclusive();
+        let (tmp_resolved, parent_dir_inode, writer_guard) = if dir.mount.fs.is_userspace_blocking()
+        {
+            let (cur_dir, view_epoch, writer_guard) = {
+                let mut locks = path::ViewLock::new_releasable(&table);
+                context.revalidate()?;
+                let base = match base_handle {
+                    Some(h) => Some(h.resolved_path(locks.view())?),
+                    None => None,
+                };
+                let cur_dir = path::resolve_at_locks(
+                    &context,
+                    &mut locks,
+                    base.as_ref(),
+                    name,
+                    resolve,
+                    final_link,
+                    false,
+                )?
+                .found()?;
+                if !cur_dir.same(&dir) {
+                    return Err(FsError::Again);
+                }
+                if cur_dir.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                let cur_stat = locks
+                    .with_released_if(cur_dir.mount.fs.is_userspace_blocking(), || {
+                        cur_dir.inode.stat()
+                    })?;
+                if !cur_stat.mode.is_dir() {
+                    return Err(FsError::NotDir);
+                }
+                if !context.permits(&cur_stat, false, true, true) {
+                    return Err(FsError::PermDenied);
+                }
+                let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                    | Self::landlock_open_access(flags, false);
+                Self::landlock_check_path(&context, locks.view(), &cur_dir, None, required)?;
+                landlock_allow_truncate = Self::landlock_check_path(
+                    &context,
+                    locks.view(),
+                    &cur_dir,
+                    None,
+                    kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+                )
+                .is_ok();
+                let guard = Some(crate::path::MountWriterGuard::try_acquire(&cur_dir.mount)?);
+                let epoch = locks.view().epoch;
+                (cur_dir, epoch, guard)
+            };
+            let unlocked = topology::unlocked_for_userspace_fs();
+            let mutation = unlocked.context(&context);
+            let tmp_inode = cur_dir.mount.fs.create_tmpfile(
+                &cur_dir.inode,
+                create_mode,
+                linkable,
+                &mutation,
+            )?;
+            topology::notify_unlocked_mutation();
+            (
+                ResolvedPath {
+                    mount: cur_dir.mount,
+                    inode: tmp_inode,
+                    epoch: view_epoch,
+                },
+                cur_dir.inode,
+                writer_guard,
+            )
+        } else {
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let cur_dir = if pass1_touched_blocking {
+                view.canonical_same_mount(&dir)?
+            } else {
+                let base = match base_handle {
+                    Some(h) => Some(h.resolved_path(&view)?),
+                    None => None,
+                };
+                path::resolve_at(
+                    &context,
+                    &view,
+                    base.as_ref(),
+                    name,
+                    resolve,
+                    final_link,
+                    false,
+                )?
+                .found()?
+            };
+            if !cur_dir.same(&dir) {
+                return Err(FsError::Again);
+            }
+            if cur_dir.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let cur_stat = cur_dir.inode.stat()?;
+            if !cur_stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if !context.permits(&cur_stat, false, true, true) {
+                return Err(FsError::PermDenied);
+            }
+            let required = kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_REG
+                | Self::landlock_open_access(flags, false);
+            Self::landlock_check_path(&context, &view, &cur_dir, None, required)?;
+            landlock_allow_truncate = Self::landlock_check_path(
+                &context,
+                &view,
+                &cur_dir,
+                None,
+                kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE,
+            )
+            .is_ok();
+            let writer_guard = Some(crate::path::MountWriterGuard::try_acquire(&cur_dir.mount)?);
+            let tmp_inode = cur_dir.mount.fs.create_tmpfile(
+                &cur_dir.inode,
+                create_mode,
+                linkable,
+                &mutation,
+            )?;
+            crate::cache::on_inode_created(&cur_dir.mount.fs, tmp_inode.ino(), false);
+            (
+                ResolvedPath {
+                    mount: cur_dir.mount,
+                    inode: tmp_inode,
+                    epoch: view.epoch,
+                },
+                cur_dir.inode,
+                writer_guard,
+            )
+        };
+
+        // Run LSM open hook outside topology/fs locks; newly created inode mode
+        // bits (e.g. 0000/0444) do not restrict the creator's O_TMPFILE open.
+        let tmp_stat = tmp_resolved.inode.stat()?;
+        authorize(&context, &tmp_resolved, &tmp_stat)?;
+
+        let notify_info = if kernel_core::fs_notify::has_active_watches() {
+            Some((
+                tmp_resolved.inode.fs_id(),
+                tmp_resolved.mount.id,
+                tmp_resolved.inode.ino(),
+                crate::traits::make_fanotify_object(&tmp_resolved.mount, &tmp_resolved.inode),
+            ))
+        } else {
+            None
+        };
+
+        // Strip O_TRUNC and O_EXCL from the opened fd flags so `finish_open`
+        // does not run a redundant DAC truncate check on a newly created 0-byte
+        // inode and `F_GETFL` reports `O_TMPFILE` + access/status flags only.
+        let fd_flags = OpenFlags::new(flags.0 & !(OpenFlags::O_TRUNC | OpenFlags::O_EXCL));
+        let prepared = prepared
+            .with_writer_guard(writer_guard)
+            .with_landlock_allow_truncate(landlock_allow_truncate)
+            .try_with_parent_dir(Some(parent_dir_inode))?
+            .bind_mount_only_owned(tmp_resolved.mount);
+        let fd = tmp_resolved.inode.open(fd_flags, prepared)?;
+
+        if let Some((fs_id, mount_id, ino, obj)) = notify_info {
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                mount_id,
+                ino,
+                None,
+                kernel_core::fs_notify::IN_OPEN,
+                0,
+                None,
+                obj,
+            );
+        }
+
+        Ok((
+            fd,
+            Some((tmp_stat.dev, tmp_stat.ino, tmp_stat.mode.to_raw())),
+        ))
+    }
+
     fn open_authorized<P, H>(
         &self,
         name: &str,
@@ -6372,16 +6631,29 @@ impl Vfs {
     {
         let flags = OpenFlags::new(flags.0 & !OpenFlags::FMODE_NONOTIFY);
         flags.validate_access_mode()?;
+        flags.validate_tmpfile()?;
         if resolve.bits() & !0x3f != 0 || (resolve.beneath() && resolve.in_root()) {
             return Err(FsError::Invalid);
         }
         // Linux 5.12 `openat2(RESOLVE_CACHED)` requires `-EAGAIN` whenever
-        // `O_CREAT` or `O_TRUNC` is requested, even if the target is warm in
-        // dcache/icache, so file contents are never modified on a cached open.
+        // `O_CREAT`, `O_TRUNC`, or `O_TMPFILE` is requested, even if the target
+        // is warm in dcache/icache, so file contents are never modified on a cached open.
         if (resolve.bits() & ResolveFlags::RESOLVE_CACHED) != 0
-            && (flags.is_create() || flags.is_truncate())
+            && (flags.is_create() || flags.is_truncate() || flags.is_tmpfile())
         {
             return Err(FsError::Again);
+        }
+        if flags.is_tmpfile() {
+            return self.open_tmpfile_authorized_with_stat(
+                base_handle,
+                name,
+                flags,
+                mode,
+                resolve,
+                prepare,
+                context,
+                authorize,
+            );
         }
         let prepared = prepare()?;
         let final_link = if (flags.is_create() && flags.is_exclusive())
@@ -20797,6 +21069,271 @@ mod tests {
         assert_eq!(
             open2(999, "/oa2/reg", 3, ResolveFlags::RESOLVE_BENEATH).err(),
             Some(FsError::Invalid)
+        );
+    }
+
+    #[test]
+    fn o_tmpfile_validation_creation_linkat_and_excl_semantics() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
+
+        let vfs = fixture();
+        let tmp_fs =
+            crate::RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, Some(64 * 1024), Some(8))
+                .expect("tmpfs");
+        vfs.create_trusted("/tmp", FileMode::directory(0o1777))
+            .expect("mkdir /tmp");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/tmp", tmp_fs)
+            .expect("mount /tmp");
+        vfs.create_trusted("/proc", FileMode::directory(0o555))
+            .expect("mkdir /proc");
+        vfs.mount_in_namespace(
+            &ROOT_MNT_NAMESPACE,
+            "/proc",
+            crate::procfs::ProcFs::try_new().expect("procfs"),
+        )
+        .expect("mount /proc");
+        vfs.create_trusted("/dev", FileMode::directory(0o755))
+            .expect("mkdir /dev");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/dev", crate::devfs::DevFs::new())
+            .expect("mount /dev");
+        vfs.create_trusted("/tmp/existing_file", FileMode::regular(0o644))
+            .expect("create /tmp/existing_file");
+        vfs.symlink_trusted("/tmp/dir_sym", "/tmp")
+            .expect("symlink /tmp/dir_sym");
+
+        let name = kernel_core::process::ProcessNameSnapshot::from_parts("tmpfile-test", "");
+        let proc_arc = kernel_core::process::Process::try_new_pcb(0, 1, name, 120).unwrap();
+        let pid = {
+            let mut table = kernel_core::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).unwrap();
+            }
+            let slot = table.len();
+            table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
+            {
+                let mut pcb = proc_arc.lock();
+                pcb.pid = slot;
+                pcb.tgid = slot;
+                pcb.state = kernel_core::process::ProcessState::Running;
+                let root_dir = vfs
+                    .lookup_using(
+                        "/",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &context_at(&vfs, "/", "/", 0),
+                    )
+                    .unwrap()
+                    .directory_handle()
+                    .unwrap();
+                let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
+                    root: Some(Arc::clone(&root_dir)),
+                    cwd: Some(root_dir),
+                    chrooted: false,
+                    generation: 1,
+                });
+            }
+            slot
+        };
+        kernel_core::process::set_current_pid(Some(pid));
+        struct ProcCleanup(usize);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(None);
+                let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = ProcCleanup(pid);
+
+        let open_tmp = |path: &str, flags: u32, mode: u16, resolve: u64| {
+            let ctx = OperationContext::current_using(None).expect("current ctx");
+            vfs.open_at_with_resolve_using(
+                -100,
+                path,
+                OpenFlags(flags),
+                mode,
+                ResolveFlags::from_bits(resolve),
+                PreparedFileHandle::try_new,
+                ctx,
+            )
+        };
+
+        // 1. Flag validation: O_TMPFILE|O_RDONLY, missing O_DIRECTORY, O_CREAT, mode 3 -> EINVAL.
+        assert_eq!(
+            open_tmp("/tmp", OpenFlags::O_TMPFILE | OpenFlags::O_RDONLY, 0o644, 0).err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            open_tmp("/tmp", OpenFlags::__O_TMPFILE | OpenFlags::O_RDWR, 0o644, 0).err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            open_tmp(
+                "/tmp",
+                OpenFlags::O_TMPFILE | OpenFlags::O_RDWR | OpenFlags::O_CREAT,
+                0o644,
+                0
+            )
+            .err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            open_tmp("/tmp", OpenFlags::O_TMPFILE | 3, 0o644, 0).err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            open_tmp(
+                "/tmp",
+                OpenFlags::O_TMPFILE | OpenFlags::O_RDWR,
+                0o644,
+                ResolveFlags::RESOLVE_CACHED
+            )
+            .err(),
+            Some(FsError::Again)
+        );
+
+        // 2. Target & filesystem errors: regular file -> ENOTDIR, symlink+O_NOFOLLOW -> ELOOP,
+        //    unsupported fs (/proc, /dev) -> EOPNOTSUPP, unwritable tmpfs dir -> EACCES,
+        //    O_PATH | O_TMPFILE via open/openat ignores __O_TMPFILE -> O_PATH | O_DIRECTORY.
+        assert_eq!(
+            open_tmp(
+                "/tmp/existing_file",
+                OpenFlags::O_TMPFILE | OpenFlags::O_RDWR,
+                0o644,
+                0
+            )
+            .err(),
+            Some(FsError::NotDir)
+        );
+        assert_eq!(
+            open_tmp(
+                "/tmp/dir_sym",
+                OpenFlags::O_TMPFILE | OpenFlags::O_RDWR | OpenFlags::O_NOFOLLOW,
+                0o644,
+                0
+            )
+            .err(),
+            Some(FsError::SymlinkLoop)
+        );
+        assert_eq!(
+            open_tmp("/proc", OpenFlags::O_TMPFILE | OpenFlags::O_RDWR, 0o644, 0).err(),
+            Some(FsError::OpNotSupp)
+        );
+        assert_eq!(
+            open_tmp("/dev", OpenFlags::O_TMPFILE | OpenFlags::O_RDWR, 0o644, 0).err(),
+            Some(FsError::OpNotSupp)
+        );
+        vfs.create_trusted("/tmp/ro_dir", FileMode::directory(0o555))
+            .expect("mkdir /tmp/ro_dir");
+        let ro_ctx = context_at(&vfs, "/", "/", 1000);
+        assert_eq!(
+            vfs.open_at_with_resolve_using(
+                -100,
+                "/tmp/ro_dir",
+                OpenFlags(OpenFlags::O_TMPFILE | OpenFlags::O_RDWR),
+                0o644,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ro_ctx,
+            )
+            .err(),
+            Some(FsError::PermDenied)
+        );
+        let opath_tmp = open_tmp("/tmp", OpenFlags::O_PATH | OpenFlags::O_TMPFILE, 0, 0)
+            .expect("O_PATH | O_TMPFILE opens dir");
+        let opath_fl = opath_tmp.status_flags().expect("F_GETFL opath");
+        assert_eq!(opath_fl & OpenFlags::__O_TMPFILE, 0);
+        assert_eq!(
+            opath_fl & (OpenFlags::O_PATH | OpenFlags::O_DIRECTORY),
+            OpenFlags::O_PATH | OpenFlags::O_DIRECTORY
+        );
+
+        // 3. Create unnamed tmpfile (including mode 0000 + O_TRUNC) -> regular file, nlink == 0,
+        //    F_GETFL reports O_TMPFILE | O_RDWR without O_TRUNC/O_EXCL, readable/writable.
+        let tmp_fd_obj = open_tmp(
+            "/tmp",
+            OpenFlags::O_TMPFILE | OpenFlags::O_RDWR | OpenFlags::O_TRUNC,
+            0o000,
+            0,
+        )
+        .expect("create O_TMPFILE mode 0000");
+        let st = tmp_fd_obj.stat().expect("fstat tmpfile");
+        assert_eq!(st.mode & 0o170000, 0o100000); // S_IFREG
+        assert_eq!(st.nlink, 0);
+        let fl = tmp_fd_obj.status_flags().expect("F_GETFL");
+        assert_eq!(fl & OpenFlags::O_TMPFILE, OpenFlags::O_TMPFILE);
+        assert_eq!(fl & OpenFlags::O_ACCMODE, OpenFlags::O_RDWR);
+        assert_eq!(fl & (OpenFlags::O_TRUNC | OpenFlags::O_EXCL), 0);
+
+        let fh = tmp_fd_obj
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        assert_eq!(fh.inode().write_at(0, b"secret-data").expect("write"), 11);
+
+        // 4. Materialize via linkat(fd, "", AT_FDCWD, "/tmp/linked", AT_EMPTY_PATH):
+        //    EEXIST must keep tmpfile linkable; successful link bumps nlink 0 -> 1.
+        let fd_num = proc_arc
+            .lock()
+            .allocate_fd_with_cloexec(tmp_fd_obj, false)
+            .expect("allocate tmp fd");
+        assert_eq!(
+            vfs.link_at(fd_num, "", -100, "/tmp/existing_file", false, true)
+                .err(),
+            Some(FsError::Exists)
+        );
+        vfs.link_at(fd_num, "", -100, "/tmp/linked", false, true)
+            .expect("linkat AT_EMPTY_PATH");
+        let linked = vfs
+            .lookup_using(
+                "/tmp/linked",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .expect("lookup /tmp/linked");
+        let linked_st = linked.inode.stat().expect("stat linked");
+        assert_eq!(linked_st.nlink, 1);
+        let mut buf = [0u8; 11];
+        assert_eq!(linked.inode.read_at(0, &mut buf).expect("read"), 11);
+        assert_eq!(&buf, b"secret-data");
+
+        // Unlinking back to nlink == 0 must NOT allow resurrection via linkat.
+        vfs.unlink_at(-100, "/tmp/linked", Some(false))
+            .expect("unlink /tmp/linked");
+        assert_eq!(
+            vfs.link_at(fd_num, "", -100, "/tmp/resurrected", false, true)
+                .err(),
+            Some(FsError::NotFound)
+        );
+
+        // 5. O_TMPFILE | O_EXCL cannot be linked via either AT_EMPTY_PATH or /proc/self/fd/N.
+        let excl_obj = open_tmp(
+            "/tmp",
+            OpenFlags::O_TMPFILE | OpenFlags::O_RDWR | OpenFlags::O_EXCL,
+            0o600,
+            0,
+        )
+        .expect("create O_TMPFILE|O_EXCL");
+        let excl_fl = excl_obj.status_flags().expect("F_GETFL excl");
+        assert_eq!(excl_fl & OpenFlags::O_EXCL, 0);
+        let excl_fd = proc_arc
+            .lock()
+            .allocate_fd_with_cloexec(excl_obj, false)
+            .expect("allocate excl fd");
+        assert_eq!(
+            vfs.link_at(excl_fd, "", -100, "/tmp/excl_link1", false, true)
+                .err(),
+            Some(FsError::NotFound)
+        );
+        let proc_fd_path = alloc::format!("/proc/self/fd/{}", excl_fd);
+        assert_eq!(
+            vfs.link_at(-100, &proc_fd_path, -100, "/tmp/excl_link2", true, false)
+                .err(),
+            Some(FsError::NotFound)
         );
     }
 }

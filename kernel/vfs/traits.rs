@@ -185,6 +185,31 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Whether this filesystem implements [`FileSystem::create_tmpfile`] (`O_TMPFILE`).
+    ///
+    /// Checked before directory write-permission / LSM hooks in `open(O_TMPFILE)`
+    /// so unsupported filesystems (e.g. `procfs`, `devfs`, `ext2`) return
+    /// `EOPNOTSUPP` matching Linux `fs/namei.c::do_tmpfile()`.
+    fn supports_tmpfile(&self) -> bool {
+        false
+    }
+
+    /// Create an unnamed temporary regular file (`O_TMPFILE`) in `parent`'s filesystem.
+    ///
+    /// Returns an inode with `nlink == 0` that is not inserted into `parent`.
+    /// When `linkable` is `true` (no `O_EXCL`), the inode may later be linked into
+    /// a directory on the same mount via `FileSystem::link`.
+    fn create_tmpfile(
+        &self,
+        parent: &Arc<dyn Inode>,
+        mode: FileMode,
+        linkable: bool,
+        context: &MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        let _ = (parent, mode, linkable, context);
+        Err(FsError::OpNotSupp)
+    }
+
     /// Create a character or block device node (`mknod`/`mknodat`) with explicit Linux `rdev`.
     fn mknod_device(
         &self,
@@ -4182,7 +4207,7 @@ impl FileOps for FileHandle {
         let report_mask = if flags.is_path() {
             path_flags
         } else {
-            path_flags | OpenFlags::O_ACCMODE | FILE_STATUS_MUTABLE
+            path_flags | OpenFlags::__O_TMPFILE | OpenFlags::O_ACCMODE | FILE_STATUS_MUTABLE
         };
         Ok(flags.0 & report_mask)
     }
