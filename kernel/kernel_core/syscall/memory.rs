@@ -9910,8 +9910,15 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // If targeting PROT_NONE, Path B already demoted every live real
             // VMA; if a CLONE_VM sibling materialized a non-PROT_NONE VMA in
             // the gap, fail with EBUSY rather than stripping RWX bits without
-            // uncharging cgroup memory.
+            // uncharging cgroup memory. Symmetrically, when granting real
+            // permissions, Path A already promoted every PROT_NONE VMA; if a
+            // CLONE_VM sibling split or demoted a VMA back to PROT_NONE in the
+            // gap, fail with EBUSY rather than returning success with an
+            // unmaterialized PROT_NONE reservation still present.
             if is_target_prot_none && !entry.is_prot_none() {
+                return Err(SyscallError::EBUSY);
+            }
+            if !is_target_prot_none && entry.is_prot_none() {
                 return Err(SyscallError::EBUSY);
             }
             // Re-validate W^X / PR_SET_MDWE and backing `allows_exec` under
