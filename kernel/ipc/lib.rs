@@ -977,7 +977,11 @@ fn resolve_futex_key(
         }
     };
     match resolved {
-        None => Ok((private_space.clone(), uaddr)),
+        // Non-private futex on a private/anonymous VMA remains keyed in the
+        // process's `mm` space, but carries `FUTEX_KEY_MMSHARED_BIT` (matching
+        // Linux `FUT_OFF_MMSHARED`) so it is distinct from a `FUTEX_PRIVATE`
+        // queue at the same 4-byte-aligned user address.
+        None => Ok((private_space.clone(), uaddr | futex::FUTEX_KEY_MMSHARED_BIT)),
         Some(Err(e)) => Err(e),
         Some(Ok(SharedResolved::Anon {
             space_id,
@@ -1295,7 +1299,15 @@ fn futex_wake_callback(tgid: process::ProcessId, uaddr: usize, max_wake: usize) 
         Some(leader) => futex::FutexSpace::id_of_mm(&leader.lock().mm),
         None => return 0,
     };
-    futex_wake(space, uaddr, max_wake)
+    // Linux `mm_release` issues a non-private `FUTEX_WAKE` on `clear_child_tid`,
+    // which lands on `(mm, uaddr | FUTEX_KEY_MMSHARED_BIT)` for private VMAs.
+    // Wake that key first, then fall back to private `(mm, uaddr)` for any
+    // remaining budget so both `FUTEX_WAIT` and `FUTEX_WAIT_PRIVATE` joiners wake.
+    let mut woken = futex_wake(space, uaddr | futex::FUTEX_KEY_MMSHARED_BIT, max_wake);
+    if woken < max_wake {
+        woken += futex_wake(space, uaddr, max_wake - woken);
+    }
+    woken
 }
 
 /// 初始化IPC子系统

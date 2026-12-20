@@ -77,6 +77,13 @@ use crate::sync::{PrepareWait, WaitOutcome, WaitQueue};
 /// FUTEX_WAIT/FUTEX_WAKE match every bit of a bitset waiter.
 pub const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
+/// Tag bit set on mm-backed key addresses for non-private futex operations
+/// targeting a private/anonymous VMA (matching Linux `FUT_OFF_MMSHARED`).
+/// Because user futex words are 4-byte aligned (`uaddr & 3 == 0`), bit 0
+/// never collides with a `FUTEX_PRIVATE` key while keeping the bucket in the
+/// process's `mm` space and leaving `user_uaddr` untouched for memory access.
+pub(crate) const FUTEX_KEY_MMSHARED_BIT: usize = 1;
+
 // Linux robust-futex ABI bits.  The low 30 bits carry the owner TID; bit 30
 // is FUTEX_OWNER_DIED and bit 31 is FUTEX_WAITERS.  Keep these constants local
 // to the futex implementation so user-provided list data can never be treated
@@ -2480,7 +2487,11 @@ fn walk_dying_robust_list(
                     release_robust_futex(shared_space, byte_offset);
                 }
             }
-            None => {}
+            None => {
+                // Also wake any non-private robust futex waiters on a private
+                // VMA, whose mm-backed key carries `FUTEX_KEY_MMSHARED_BIT`.
+                release_robust_futex(space, uaddr | FUTEX_KEY_MMSHARED_BIT);
+            }
         }
     }
 

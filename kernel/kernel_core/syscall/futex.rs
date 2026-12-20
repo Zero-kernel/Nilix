@@ -459,7 +459,16 @@ fn sys_futex_inner(
 
     // CMP_REQUEUE's fast mismatch path; the IPC side repeats the comparison
     // under the bucket lock that serializes it with queueing waiters.
-    if compares_word && current_value != val3 {
+    // Skip the early mismatch return whenever the destination key is
+    // non-private so IPC probes `uaddr2` readability before comparing `*uaddr`,
+    // matching Linux's `EFAULT`-over-`EAGAIN` precedence during key resolution.
+    let src_private = (op & FUTEX_PRIVATE_FLAG_OP) != 0;
+    let uaddr2_is_private = match request {
+        LinuxFutexOp::Requeue { .. } => uaddr2_private_override.unwrap_or(src_private),
+        LinuxFutexOp::CmpRequeuePi { .. } => src_private,
+        _ => true,
+    };
+    if compares_word && uaddr2_is_private && current_value != val3 {
         return Err(SyscallError::EAGAIN);
     }
 
