@@ -4649,6 +4649,36 @@ fn validate_root_ipv4_for_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rou
     Ok(())
 }
 
+/// Validate whether an existing `(gateway_ip, gateway_mac)` pair remains a
+/// distinct, valid host address inside the new `(ip, prefix_len)` subnet.
+/// If the address or prefix moved off-subnet (or collides with `gateway_ip`),
+/// returns `(Ipv4Addr::UNSPECIFIED, EthAddr::ZERO)` so off-subnet gateways are
+/// neither re-installed into the routing table nor authorized in the ARP cache.
+fn preserve_on_subnet_gateway(
+    ip: Ipv4Addr,
+    prefix_len: u8,
+    gateway_ip: Ipv4Addr,
+    gateway_mac: EthAddr,
+) -> (Ipv4Addr, EthAddr) {
+    if gateway_ip.is_unspecified()
+        || gateway_ip == ip
+        || validate_root_ipv4_for_prefix(gateway_ip, prefix_len).is_err()
+    {
+        return (Ipv4Addr::UNSPECIFIED, EthAddr::ZERO);
+    }
+    let same_subnet = if prefix_len == 32 {
+        false
+    } else {
+        let mask: u32 = u32::MAX << (32 - u32::from(prefix_len));
+        (u32::from_be_bytes(ip.octets()) & mask) == (u32::from_be_bytes(gateway_ip.octets()) & mask)
+    };
+    if same_subnet {
+        (gateway_ip, gateway_mac)
+    } else {
+        (Ipv4Addr::UNSPECIFIED, EthAddr::ZERO)
+    }
+}
+
 /// Atomically validate and update root namespace `eth0` IPv4 address and subnet
 /// prefix length together (`RTM_NEWADDR`), reserving route-table capacity before
 /// publishing the new configuration so `TableFull` leaves root state unchanged.
@@ -4657,11 +4687,13 @@ pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rout
     let state = net_state();
     let snap = {
         let cfg = state.config.lock();
+        let (gateway_ip, gateway_mac) =
+            preserve_on_subnet_gateway(ip, prefix_len, cfg.gateway_ip, cfg.gateway_mac);
         NetConfigSnapshot {
             our_ip: ip,
             our_mac: cfg.our_mac,
-            gateway_ip: cfg.gateway_ip,
-            gateway_mac: cfg.gateway_mac,
+            gateway_ip,
+            gateway_mac,
             subnet_prefix_len: prefix_len,
         }
     };
@@ -4672,9 +4704,14 @@ pub fn set_root_ipv4_and_prefix(ip: Ipv4Addr, prefix_len: u8) -> Result<(), Rout
     }
     let (changed, gw) = {
         let mut cfg = state.config.lock();
-        let changed = cfg.our_ip != ip || cfg.subnet_prefix_len != prefix_len;
+        let changed = cfg.our_ip != ip
+            || cfg.subnet_prefix_len != prefix_len
+            || cfg.gateway_ip != snap.gateway_ip
+            || cfg.gateway_mac != snap.gateway_mac;
         cfg.our_ip = ip;
         cfg.subnet_prefix_len = prefix_len;
+        cfg.gateway_ip = snap.gateway_ip;
+        cfg.gateway_mac = snap.gateway_mac;
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
         (changed, gw)
@@ -4691,11 +4728,13 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
     let snap = {
         let cfg = state.config.lock();
         validate_root_ipv4_for_prefix(ip, cfg.subnet_prefix_len)?;
+        let (gateway_ip, gateway_mac) =
+            preserve_on_subnet_gateway(ip, cfg.subnet_prefix_len, cfg.gateway_ip, cfg.gateway_mac);
         NetConfigSnapshot {
             our_ip: ip,
             our_mac: cfg.our_mac,
-            gateway_ip: cfg.gateway_ip,
-            gateway_mac: cfg.gateway_mac,
+            gateway_ip,
+            gateway_mac,
             subnet_prefix_len: cfg.subnet_prefix_len,
         }
     };
@@ -4706,8 +4745,12 @@ pub fn set_root_ipv4(ip: Ipv4Addr) -> Result<(), RouteError> {
     }
     let (changed, gw) = {
         let mut cfg = state.config.lock();
-        let changed = cfg.our_ip != ip;
+        let changed = cfg.our_ip != ip
+            || cfg.gateway_ip != snap.gateway_ip
+            || cfg.gateway_mac != snap.gateway_mac;
         cfg.our_ip = ip;
+        cfg.gateway_ip = snap.gateway_ip;
+        cfg.gateway_mac = snap.gateway_mac;
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
         (changed, gw)
@@ -4727,11 +4770,13 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
     let snap = {
         let cfg = state.config.lock();
         validate_root_ipv4_for_prefix(cfg.our_ip, prefix_len)?;
+        let (gateway_ip, gateway_mac) =
+            preserve_on_subnet_gateway(cfg.our_ip, prefix_len, cfg.gateway_ip, cfg.gateway_mac);
         NetConfigSnapshot {
             our_ip: cfg.our_ip,
             our_mac: cfg.our_mac,
-            gateway_ip: cfg.gateway_ip,
-            gateway_mac: cfg.gateway_mac,
+            gateway_ip,
+            gateway_mac,
             subnet_prefix_len: prefix_len,
         }
     };
@@ -4742,8 +4787,12 @@ pub fn set_root_prefix_len(prefix_len: u8) -> Result<(), RouteError> {
     }
     let (changed, gw) = {
         let mut cfg = state.config.lock();
-        let changed = cfg.subnet_prefix_len != prefix_len;
+        let changed = cfg.subnet_prefix_len != prefix_len
+            || cfg.gateway_ip != snap.gateway_ip
+            || cfg.gateway_mac != snap.gateway_mac;
         cfg.subnet_prefix_len = prefix_len;
+        cfg.gateway_ip = snap.gateway_ip;
+        cfg.gateway_mac = snap.gateway_mac;
         let gw = (!cfg.gateway_ip.is_unspecified() && cfg.gateway_mac != EthAddr::ZERO)
             .then_some((cfg.gateway_ip, cfg.gateway_mac));
         (changed, gw)
@@ -5359,6 +5408,18 @@ mod tx_auth {
         /// owner can be enqueued after `move_device` returns.
         pub(super) fn capabilities(&self) -> crate::DeviceCaps {
             self.dev.lock().capabilities()
+        }
+
+        /// Lock-free seqlock verification that this token's `(device_index,
+        /// owner_ns_id, ownership_gen)` still matches current physical device
+        /// ownership (safe to call while holding an ARP cache mutex).
+        #[inline]
+        pub(super) fn ownership_still_valid(&self) -> bool {
+            crate::socket::netns_device_ownership_matches(
+                self.device_index,
+                self.owner_ns_id,
+                self.ownership_gen,
+            )
         }
 
         pub(super) fn transmit_ref(&self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
@@ -10163,8 +10224,10 @@ fn park_on_link_miss(
     ttl: u8,
     dscp_ecn: u8,
 ) -> Result<(), TxError> {
-    // (1) Ownership pre-gate — mint and drop.
-    drop(resolve_authorized_tx_device(net_ns_id)?);
+    // (1) Ownership pre-gate — retain the authorization token through
+    // `park_or_resolve_late` so `park_pending` re-verifies the device
+    // ownership generation under the cache mutex before parking.
+    let dev_auth = resolve_authorized_tx_device(net_ns_id)?;
 
     // The namespace died between resolution and here (sliver): fail closed
     // with tx_net_config's unknown/destroyed convention.
@@ -10242,19 +10305,22 @@ fn park_on_link_miss(
     }
 
     // (4) Park or late-hit; probe admission strictly post-gate.
-    park_or_resolve_late(&cache, reply, arp_target, net_ns_id, cfg, now_ms)
+    park_or_resolve_late(&cache, &dev_auth, reply, arp_target, net_ns_id, cfg, now_ms)
 }
 
 /// D3 PENDING-FRAME v2: under ONE cache-lock hold, either the neighbor was
 /// learned since resolution (LATE HIT — patch and deliver synchronously
 /// through the ownership-gated prepared path; no pending counters, no
 /// probe claims) or the frame parks and probe admission runs. Admission is
-/// post-gate BY CONSTRUCTION (every caller passed the ownership pre-gate);
-/// denial counters keep their v1 TX-path semantics on the dataplane
+/// post-gate BY CONSTRUCTION (every caller passed the ownership pre-gate and
+/// re-verifies the device ownership generation under the cache lock before
+/// parking so a concurrent `move_device` cannot leave an unpolled parked frame
+/// behind); denial counters keep their v1 TX-path semantics on the dataplane
 /// ledger. The displaced frame of a full queue drops strictly AFTER the
 /// lock (its drop releases heap admissions).
 fn park_or_resolve_late(
     cache: &alloc::sync::Arc<Mutex<crate::arp::ArpCache>>,
+    dev_auth: &tx_auth::AuthorizedTxDevice,
     mut reply: PreparedReply,
     target_ip: Ipv4Addr,
     net_ns_id: u64,
@@ -10263,6 +10329,10 @@ fn park_or_resolve_late(
 ) -> Result<(), TxError> {
     let stats = &RX_INGRESS_NET_STATS;
     let mut guard = cache.lock();
+    if !dev_auth.ownership_still_valid() {
+        drop(guard);
+        return Err(TxError::FirewallDenied);
+    }
     if let Some(mac) = guard.lookup(target_ip, now_ms) {
         drop(guard);
         if !reply.patch_dst_mac(mac) {
@@ -14829,7 +14899,20 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                 }
             }
         }
+        // Each child namespace exposes one active physical `eth0` identity
+        // bound to its lowest-index owned physical NIC. When a child owns
+        // additional secondary physical NICs, keep their RX rings serviced
+        // and recycled without delivering frames into protocol handlers (which
+        // would transmit ARP/ICMP replies out the primary NIC on another LAN).
+        let is_secondary_child_nic = owner_ns_id != 0
+            && (0..dev_idx).any(|earlier| {
+                u32::try_from(earlier)
+                    .ok()
+                    .and_then(crate::socket::netns_device_ownership)
+                    .is_some_and(|(o, _)| o == owner_ns_id)
+            });
         if owner_ns_id != 0
+            && !is_secondary_child_nic
             && polled_child_ns_count < polled_child_ns.len()
             && !polled_child_ns[..polled_child_ns_count].contains(&owner_ns_id)
         {
@@ -14952,6 +15035,18 @@ fn rx_ingress_poll_locked(now_ms: u64, budget: usize, filter: Option<&[&str]>) -
                     }
                     ownership_revoked = true;
                     break;
+                }
+                if is_secondary_child_nic {
+                    match pool {
+                        Some(pool) => {
+                            if let Err(foreign) = pool.try_free(buf) {
+                                drop(foreign);
+                            }
+                        }
+                        None => drop(buf),
+                    }
+                    dev_done += 1;
+                    continue;
                 }
                 // For child namespaces (`owner_ns_id != 0`), re-capture
                 // addressing per frame (since `set_net_config` can mutate
@@ -17663,6 +17758,35 @@ mod tests {
             Ok(())
         );
         assert_eq!(net_state().arp.lock().lookup(peer_ip, 100), None);
+        // Moving root `eth0` onto a different subnet clears an off-subnet
+        // static gateway instead of recreating a broken default route or
+        // re-authorizing the old gateway MAC in the ARP cache.
+        {
+            let mut cfg = net_state().config.lock();
+            cfg.gateway_ip = stale_gw;
+            cfg.gateway_mac = stale_gw_mac;
+        }
+        assert_eq!(
+            set_root_ipv4_and_prefix(Ipv4Addr([192, 0, 2, 10]), 24),
+            Ok(())
+        );
+        let moved_subnet = network_config();
+        assert_eq!(moved_subnet.our_ip, Ipv4Addr([192, 0, 2, 10]));
+        assert_eq!(moved_subnet.gateway_ip, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(moved_subnet.gateway_mac, EthAddr::ZERO);
+        assert!(
+            !root_list_v4_routes()
+                .expect("root routes")
+                .as_slice()
+                .iter()
+                .any(|r| r.prefix_len == 0 && r.gateway == Some(stale_gw)),
+            "off-subnet gateway must not be recreated as default route"
+        );
+        {
+            let mut arp = net_state().arp.lock();
+            let _ = arp.seed_static_gateway(stale_gw, stale_gw_mac, 200);
+            assert!(!arp.has_static_entry(stale_gw));
+        }
         {
             let mut cfg = net_state().config.lock();
             cfg.our_ip = orig_cfg.our_ip;
