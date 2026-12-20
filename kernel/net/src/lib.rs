@@ -354,6 +354,10 @@ struct NetDeviceRegistry {
     next_index: AtomicUsize,
     /// Lock-free mirror of `devices.len()` (safe to query with IRQs masked).
     fast_count: AtomicUsize,
+    /// Lock-free count of registered devices whose `supports_rx_replenishment()`
+    /// returned `true`, used by the shared RX pool to reserve a fair per-device
+    /// buffer share so 3+ VirtIO NICs never starve later devices.
+    rx_replenish_count: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +372,7 @@ impl NetDeviceRegistry {
             devices: RwLock::new(Vec::new()),
             next_index: AtomicUsize::new(0),
             fast_count: AtomicUsize::new(0),
+            rx_replenish_count: AtomicUsize::new(0),
         }
     }
 
@@ -384,8 +389,10 @@ impl NetDeviceRegistry {
         mut fail_allocation: impl FnMut(RegistryAllocationPoint) -> bool,
     ) -> Result<usize, NetError> {
         let mut name = String::new();
+        let supports_rx_replenish;
         {
             let guard = device.lock();
+            supports_rx_replenish = guard.supports_rx_replenishment();
             if fail_allocation(RegistryAllocationPoint::DeviceName) {
                 return Err(NetError::NoMemory);
             }
@@ -417,6 +424,11 @@ impl NetDeviceRegistry {
             device,
         });
         self.fast_count.store(devices.len(), Ordering::Release);
+        if supports_rx_replenish {
+            let cur = self.rx_replenish_count.load(Ordering::Relaxed);
+            self.rx_replenish_count
+                .store(cur.saturating_add(1), Ordering::Release);
+        }
 
         Ok(index)
     }
@@ -544,6 +556,11 @@ pub(crate) fn get_device_by_index_for_tx(index: usize) -> Option<(NetDeviceHandl
 /// security regression (grep gate: exactly one non-test caller).
 pub(crate) fn rx_device_handles() -> ([Option<NetDeviceHandle>; MAX_NET_DEVICES], usize) {
     registry().snapshot_handles()
+}
+
+/// Lock-free count of registered devices that support shared RX pool replenishment.
+pub(crate) fn rx_replenishing_device_count() -> usize {
+    registry().rx_replenish_count.load(Ordering::Acquire)
 }
 
 /// metadata-only MAC accessor. Returns the device MAC

@@ -14274,6 +14274,19 @@ pub const RX_DEVICE_OUTSTANDING_CAP: usize = 128;
 const _: () = assert!(RX_DEVICE_OUTSTANDING_CAP >= 1);
 const _: () = assert!(RX_BUF_POOL_SIZE >= RX_DEVICE_OUTSTANDING_CAP);
 
+/// Compute the per-device RX buffer cap from the shared pool so every
+/// registered RX-replenishment-capable device (up to `MAX_NET_DEVICES`) is
+/// guaranteed a fair share of `RX_BUF_POOL_SIZE` from initial stocking:
+/// - 1..=2 devices: `RX_DEVICE_OUTSTANDING_CAP` (128 each)
+/// - 3..=8 devices: `RX_BUF_POOL_SIZE / rx_replenishing_devices` (85 for 3,
+///   64 for 4, ..., 32 for 8), preventing the first two NICs from pinning all
+///   256 pool buffers and starving a third NIC moved into a child namespace.
+#[inline]
+fn effective_rx_device_cap(rx_replenishing_devices: usize) -> usize {
+    let share = RX_BUF_POOL_SIZE / rx_replenishing_devices.max(1);
+    RX_DEVICE_OUTSTANDING_CAP.min(share.max(1))
+}
+
 /// Minimum spacing between throttled background polls when no MSI/NAPI
 /// reschedule hint is pending. Kept at 1 ms so fallback polling never adds
 /// 10 ms stalls per RTT while IRQ-driven RX bypasses this interval immediately.
@@ -14606,7 +14619,8 @@ mod rx_auth {
             }
             let owned = device.rx_owned_rx_buffers();
             let repost = device.rx_recycle_pending();
-            let requested = repost + super::RX_DEVICE_OUTSTANDING_CAP.saturating_sub(owned);
+            let cap = super::effective_rx_device_cap(crate::rx_replenishing_device_count());
+            let requested = repost + cap.saturating_sub(owned);
             if requested == 0 {
                 return ReplenishOutcome::Attempted {
                     requested: 0,
@@ -17631,6 +17645,15 @@ mod tests {
         assert!(RX_DEVICE_OUTSTANDING_CAP >= RX_INGRESS_POLL_BUDGET);
         assert!(RX_BUF_POOL_SIZE >= RX_DEVICE_OUTSTANDING_CAP * 2);
         assert!(RX_INGRESS_MIN_INTERVAL_MS <= 2);
+        assert_eq!(effective_rx_device_cap(1), RX_DEVICE_OUTSTANDING_CAP);
+        assert_eq!(effective_rx_device_cap(2), RX_DEVICE_OUTSTANDING_CAP);
+        assert_eq!(effective_rx_device_cap(3), RX_BUF_POOL_SIZE / 3);
+        assert!(effective_rx_device_cap(3) * 3 <= RX_BUF_POOL_SIZE);
+        assert!(effective_rx_device_cap(crate::MAX_NET_DEVICES) >= 32);
+        assert!(
+            effective_rx_device_cap(crate::MAX_NET_DEVICES) * crate::MAX_NET_DEVICES
+                <= RX_BUF_POOL_SIZE
+        );
 
         mark_rx_napi_resched_pending();
         assert!(rx_napi_resched_pending());
