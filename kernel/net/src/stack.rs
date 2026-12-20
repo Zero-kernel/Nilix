@@ -5872,11 +5872,7 @@ fn dispatch_ipv4_out_virtual(
             if !crate::socket::netns_eth0_is_up(ns_id) {
                 return false;
             }
-            let eth0_mtu = if ns_id == 0 {
-                root_eth0_mtu()
-            } else {
-                DEFAULT_ETH_MTU
-            };
+            let eth0_mtu = crate::socket::netns_eth0_mtu(ns_id);
             if ip_pkt.len() > eth0_mtu as usize {
                 return false;
             }
@@ -6158,7 +6154,8 @@ struct VethHop {
 
 /// Forward an already-built IPv4 packet out `eth0` in `net_ns_id`.
 fn forward_ipv4_out_eth0(net_ns_id: u64, ip_pkt: &[u8]) -> Result<(), TxError> {
-    if ip_pkt.is_empty() || ip_pkt.len() > DEFAULT_MTU {
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+    if ip_pkt.is_empty() || ip_pkt.len() > eth0_mtu {
         return Err(TxError::InvalidBuffer);
     }
     let (ip_hdr, _, _) = parse_ipv4(ip_pkt).map_err(|_| TxError::InvalidBuffer)?;
@@ -9778,11 +9775,12 @@ fn build_frame_and_transmit_with_gso_tos_if(
 
     // External Ethernet MTU limit (relaxed up to single-page GSO super-frame leaving
     // DEFAULT_HEADROOM bytes so `NetBuf::new(dma, frame.len(), DEFAULT_HEADROOM, 0)` fits).
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
     let max_eth_l4 = if gso_mss.is_some() {
         DMA_PAGE_SIZE
             .saturating_sub(crate::DEFAULT_HEADROOM + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN)
     } else {
-        DEFAULT_MTU
+        eth0_mtu.saturating_sub(IPV4_HEADER_MIN_LEN)
     };
     if payload.len() > max_eth_l4 {
         return Err(TxError::InvalidBuffer);
@@ -11654,11 +11652,7 @@ pub fn transmit_udp_datagram_gso_tos_opts_if(
             out_ifindex,
         );
     }
-    let eth0_mtu = if net_ns_id == 0 {
-        root_eth0_mtu() as usize
-    } else {
-        DEFAULT_MTU
-    };
+    let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
     if IPV4_HEADER_MIN_LEN + crate::udp::UDP_HEADER_LEN + usize::from(gso_size) > eth0_mtu {
         return Err(TxError::InvalidBuffer);
     }
@@ -11927,11 +11921,7 @@ pub fn transmit_udp_multicast_tos_opts_if(
         && !resolved_src.is_loopback()
         && crate::socket::netns_eth0_is_up(net_ns_id)
     {
-        let eth0_mtu = if net_ns_id == 0 {
-            root_eth0_mtu()
-        } else {
-            DEFAULT_ETH_MTU
-        };
+        let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id);
         if datagram.len().saturating_add(IPV4_HEADER_MIN_LEN) > eth0_mtu as usize {
             wire_mtu_exceeded = true;
         } else if let Ok(cfg) = tx_net_config(net_ns_id) {
@@ -12574,7 +12564,8 @@ fn transmit_ipv6_eth_frame_step(
         let caps = dev.capabilities();
         let raw = frame.as_slice();
         let tcp_off = ETH_HEADER_SIZE + crate::ipv6::IPV6_HEADER_LEN;
-        let is_oversized_tcp6 = raw.len() > ETH_HEADER_SIZE + DEFAULT_MTU
+        let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
+        let is_oversized_tcp6 = raw.len() > ETH_HEADER_SIZE + eth0_mtu
             && raw.len() > tcp_off + TCP_HEADER_MIN_LEN
             && u16::from_be_bytes([raw[12], raw[13]]) == ETHERTYPE_IPV6
             && raw[ETH_HEADER_SIZE + 6] == crate::tcp::TCP_PROTO;
@@ -12582,9 +12573,9 @@ fn transmit_ipv6_eth_frame_step(
             let tcp_hdr_len = usize::from((raw[tcp_off + 12] >> 4) & 0x0f) * 4;
             if tcp_hdr_len >= TCP_HEADER_MIN_LEN
                 && raw.len() > tcp_off + tcp_hdr_len
-                && DEFAULT_MTU > crate::ipv6::IPV6_HEADER_LEN + tcp_hdr_len
+                && eth0_mtu > crate::ipv6::IPV6_HEADER_LEN + tcp_hdr_len
             {
-                let mss = (DEFAULT_MTU - crate::ipv6::IPV6_HEADER_LEN - tcp_hdr_len) as u16;
+                let mss = (eth0_mtu - crate::ipv6::IPV6_HEADER_LEN - tcp_hdr_len) as u16;
                 if caps.tso6
                     && caps.tx_checksum
                     && raw.len() <= DMA_PAGE_SIZE - crate::DEFAULT_HEADROOM
@@ -12662,6 +12653,9 @@ fn transmit_ipv6_eth_frame_step(
                     None => Ok(()),
                 };
             }
+        }
+        if raw.len() > ETH_HEADER_SIZE + eth0_mtu {
+            return Err(TxError::InvalidBuffer);
         }
         let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
         let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
@@ -13118,11 +13112,7 @@ pub fn transmit_ipv6_multicast_udp_gso(
     let payload = &udp_pkt[crate::udp::UDP_HEADER_LEN..];
     let mss = usize::from(gso_size);
     let link_mtu = if ifindex == crate::route::IFINDEX_ETH0 {
-        if net_ns_id == 0 {
-            root_eth0_mtu() as usize
-        } else {
-            DEFAULT_MTU
-        }
+        crate::socket::netns_eth0_mtu(net_ns_id) as usize
     } else {
         usize::from(u16::MAX)
     };

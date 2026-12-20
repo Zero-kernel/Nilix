@@ -1868,13 +1868,24 @@ pub fn current_has_net_admin_in(target: &NetNamespace) -> bool {
     caller_has_net_admin_in(&caller_user_ns, has_effective_net_admin, target)
 }
 
+/// Outer serialization lock for physical device moves (`move_device_core`).
+///
+/// Serializes overlapping moves from before the `DEVICE_OWNERSHIP_LOCK` swap
+/// through `net::quiesce_device_tx` and both source/destination
+/// `eth0_config_lock` cleanup/rebind blocks so a concurrent reverse move
+/// (`B -> A`) cannot restore a NIC into `A` before `A`'s last-NIC VLAN/route/
+/// config/ARP teardown has run. Never acquired in `Drop`.
+static MOVE_DEVICE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Internal device-move core shared by [`move_device`] and unit tests.
 ///
 /// Validates registration bounds (`device_idx < registered_count.min(MAX_NET_DEVICES)`),
-/// atomically moves `device_idx` from `from` to `to` under `DEVICE_OWNERSHIP_LOCK`
-/// while bumping the seqlock generation (`odd -> even -> odd`), and then runs
-/// `net::quiesce_device_tx()` outside the lock so no in-flight TX from `from`
-/// can remain active when this function returns.
+/// serializes overlapping moves under `MOVE_DEVICE_LOCK`, atomically moves
+/// `device_idx` from `from` to `to` under `DEVICE_OWNERSHIP_LOCK` while
+/// bumping the seqlock generation (`odd -> even -> odd`), runs
+/// `net::quiesce_device_tx()` outside `DEVICE_OWNERSHIP_LOCK`, and completes
+/// source/destination configuration cleanup and MAC rebinding before releasing
+/// `MOVE_DEVICE_LOCK`.
 fn move_device_core(
     device_idx: u32,
     from: &Arc<NetNamespace>,
@@ -1889,79 +1900,83 @@ fn move_device_core(
         return Err(NetNsError::DeviceNotFound);
     }
 
-    {
-        let _guard = DEVICE_OWNERSHIP_LOCK.lock();
-        let bit = 1u64 << idx;
-        let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
-        if current_owner != from.id().raw() {
-            return Err(NetNsError::DeviceNotFound);
-        }
-        if !from.is_root() && (from.physical_devices.load(Ordering::Acquire) & bit) == 0 {
-            return Err(NetNsError::DeviceNotFound);
-        }
-        if !to.is_root() && (to.physical_devices.load(Ordering::Acquire) & bit) != 0 {
-            return Err(NetNsError::DeviceExists);
-        }
-
-        // Allocation-free bitmask swap under `DEVICE_OWNERSHIP_LOCK`: cannot
-        // allocate or panic under memory pressure.
-        if !from.is_root() {
-            from.physical_devices.fetch_and(!bit, Ordering::AcqRel);
-        } else {
-            ROOT_NET_NAMESPACE
-                .physical_devices
-                .fetch_and(!bit, Ordering::AcqRel);
-        }
-        if !to.is_root() {
-            to.physical_devices.fetch_or(bit, Ordering::AcqRel);
-        }
-        transition_device_owner_locked(idx, to.id().raw());
-    }
-
-    // Strong TX drain + one-shot RX ownership-boundary barrier outside
-    // `DEVICE_OWNERSHIP_LOCK`: waits for any single in-flight `NetDevice::transmit()`
-    // that passed the sink check before the generation bump, while any pre-move
-    // token arriving afterwards fails closed with `TxError::FirewallDenied`.
-    net::quiesce_device_tx(idx);
-
-    // Keep source and destination child namespaces' primary physical MAC and
-    // neighbor/config state coherent after ownership changes:
-    // - If `from` is a child that still owns another physical NIC whose MAC
-    //   differs from `from.net_config.our_mac`, rebind to the new primary NIC
-    //   and reset neighbor state; if `from` lost its last physical NIC, clear
-    //   its stale `eth0` config, routes, and ARP cache.
-    // - If `to` is a child that already carried an older `net_config`, rebind
-    //   to its current primary physical NIC's MAC and reset neighbor state.
     let mut cascade_vlans: Option<net::vlan::DrainedVlans> = None;
     {
-        let _cfg_guard = from.eth0_config_lock.lock();
-        if from.has_physical_eth0() {
-            from.rebind_primary_physical_mac_if_changed_locked();
-        } else {
-            // Last physical NIC left `from`: cascade-delete all `IFINDEX_ETH0`
-            // VLAN sub-interfaces under `eth0_config_lock` (serialized with
-            // VLAN creation and VLAN route insertion) and purge their routes
-            // before clearing child state.
-            let drained = net::vlan::delete_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
-            for &vidx in drained.as_slice() {
-                from.remove_routes_for_ifindex(vidx);
+        let _move_guard = MOVE_DEVICE_LOCK.lock();
+        let from_lost_last_nic = {
+            let _guard = DEVICE_OWNERSHIP_LOCK.lock();
+            let bit = 1u64 << idx;
+            let current_owner = DEVICE_OWNERSHIP[idx].owner_ns_id.load(Ordering::Acquire);
+            if current_owner != from.id().raw() {
+                return Err(NetNsError::DeviceNotFound);
             }
-            if !drained.is_empty() {
-                cascade_vlans = Some(drained);
+            if !from.is_root() && (from.physical_devices.load(Ordering::Acquire) & bit) == 0 {
+                return Err(NetNsError::DeviceNotFound);
             }
+            if !to.is_root() && (to.physical_devices.load(Ordering::Acquire) & bit) != 0 {
+                return Err(NetNsError::DeviceExists);
+            }
+
+            // Allocation-free bitmask swap under `DEVICE_OWNERSHIP_LOCK`: cannot
+            // allocate or panic under memory pressure.
             if !from.is_root() {
-                from.clear_eth0_state_after_last_nic_moved_locked();
+                from.physical_devices.fetch_and(!bit, Ordering::AcqRel);
+            } else {
+                ROOT_NET_NAMESPACE
+                    .physical_devices
+                    .fetch_and(!bit, Ordering::AcqRel);
+            }
+            if !to.is_root() {
+                to.physical_devices.fetch_or(bit, Ordering::AcqRel);
+            }
+            transition_device_owner_locked(idx, to.id().raw());
+            let from_id = from.id().raw();
+            let check_count = registered_count.min(net::MAX_NET_DEVICES);
+            (0..check_count)
+                .all(|slot| DEVICE_OWNERSHIP[slot].owner_ns_id.load(Ordering::Acquire) != from_id)
+        };
+
+        // Strong TX drain + one-shot RX ownership-boundary barrier outside
+        // `DEVICE_OWNERSHIP_LOCK` (still serialized by `MOVE_DEVICE_LOCK`):
+        // waits for any single in-flight `NetDevice::transmit()` that passed
+        // the sink check before the generation bump, while any pre-move token
+        // arriving afterwards fails closed with `TxError::FirewallDenied`.
+        net::quiesce_device_tx(idx);
+
+        // Keep source and destination namespaces' primary physical MAC and
+        // neighbor/config state coherent after ownership changes:
+        // - If `from` lost its last physical NIC, cascade-delete `IFINDEX_ETH0`
+        //   VLANs and purge their routes (and clear child config/routes/ARP).
+        // - If `from` still owns another physical NIC (or root regained one via
+        //   concurrent child Drop), rebind to its current primary NIC's MAC.
+        // - Rebind `to` to its current primary physical NIC's MAC.
+        {
+            let _cfg_guard = from.eth0_config_lock.lock();
+            if from_lost_last_nic || !from.has_physical_eth0() {
+                let drained = net::vlan::delete_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
+                for &vidx in drained.as_slice() {
+                    from.remove_routes_for_ifindex(vidx);
+                }
+                if !drained.is_empty() {
+                    cascade_vlans = Some(drained);
+                }
+                if !from.is_root() {
+                    from.clear_eth0_state_after_last_nic_moved_locked();
+                }
+            }
+            if from.has_physical_eth0() {
+                from.rebind_primary_physical_mac_if_changed_locked();
+            }
+        }
+        {
+            let _cfg_guard = to.eth0_config_lock.lock();
+            if to.has_physical_eth0() {
+                to.rebind_primary_physical_mac_if_changed_locked();
             }
         }
     }
     if let Some(ref drained) = cascade_vlans {
         crate::netlink::broadcast_drained_vlans(from.id.0, drained);
-    }
-    {
-        let _cfg_guard = to.eth0_config_lock.lock();
-        if to.has_physical_eth0() {
-            to.rebind_primary_physical_mac_if_changed_locked();
-        }
     }
     Ok(())
 }

@@ -674,6 +674,11 @@ pub trait NetNsDeviceHooks: Send + Sync {
         true
     }
 
+    /// Return the configured `eth0` MTU for namespace `ns_id`.
+    fn ns_eth0_mtu(&self, _ns_id: u64) -> u32 {
+        crate::route::DEFAULT_ETH_MTU
+    }
+
     /// Lock-free atomic `(owner_ns_id, ownership_generation)` snapshot for
     /// registered device `device_index`, or `None` if out of range.
     ///
@@ -779,6 +784,15 @@ pub fn netns_eth0_is_up(ns_id: u64) -> bool {
     match netns_device_hooks() {
         Some(hooks) => hooks.ns_eth0_is_up(ns_id),
         None => (crate::stack::root_eth0_flags() & crate::route::IFF_UP) != 0,
+    }
+}
+
+/// Query the configured `eth0` MTU for namespace `ns_id`.
+#[inline]
+pub fn netns_eth0_mtu(ns_id: u64) -> u32 {
+    match netns_device_hooks() {
+        Some(hooks) => hooks.ns_eth0_mtu(ns_id),
+        None => crate::stack::root_eth0_mtu(),
     }
 }
 

@@ -1472,6 +1472,15 @@ impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
             .map(|ns| ns.eth0_is_up())
             .unwrap_or(false)
     }
+
+    fn ns_eth0_mtu(&self, ns_id: u64) -> u32 {
+        if ns_id == 0 {
+            return net::root_eth0_mtu();
+        }
+        crate::net_namespace::lookup_net_ns(ns_id)
+            .map(|ns| ns.eth0_mtu())
+            .unwrap_or(net::DEFAULT_ETH_MTU)
+    }
 }
 
 /// Static instance of KernelNetNsDeviceHooks for registration.
