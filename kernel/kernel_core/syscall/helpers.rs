@@ -2360,7 +2360,7 @@ pub struct VfsExtendedCallbacks {
     pub unlink_if_ino_at: fn(i32, &str, u64) -> Result<(), SyscallError>,
     pub resolve_socket_at: fn(i32, &str) -> Result<VfsStat, SyscallError>,
     pub unlink_at: fn(i32, &str, Option<bool>) -> Result<(), SyscallError>,
-    pub rename_at: fn(i32, &str, i32, &str, bool) -> Result<(), SyscallError>,
+    pub rename_at: fn(i32, &str, i32, &str, u32) -> Result<(), SyscallError>,
     pub symlink_at: fn(&str, i32, &str) -> Result<(), SyscallError>,
     pub readlink_at: fn(i32, &str) -> Result<alloc::string::String, SyscallError>,
     pub readlink_at_into:

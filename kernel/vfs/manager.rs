@@ -1413,8 +1413,8 @@ pub fn register_syscall_callbacks() {
                 VFS.unlink_at(dirfd, path, must_dir)
                     .map_err(fs_error_to_syscall)
             },
-            rename_at: |olddirfd, old, newdirfd, new, noreplace| {
-                VFS.rename_at(olddirfd, old, newdirfd, new, noreplace)
+            rename_at: |olddirfd, old, newdirfd, new, flags| {
+                VFS.rename_at_flags(olddirfd, old, newdirfd, new, flags)
                     .map_err(fs_error_to_syscall)
             },
             symlink_at: |target, newdirfd, linkpath| {

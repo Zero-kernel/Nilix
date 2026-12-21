@@ -4176,6 +4176,36 @@ impl Inode for OverlayInode {
         backing.read_at(offset, buf)
     }
 
+    fn direct_io_align(&self) -> Option<usize> {
+        if self.file_type != FileType::Regular {
+            return None;
+        }
+        self.data_backing().ok()?.direct_io_align()
+    }
+
+    fn read_direct_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let backing = self.data_backing()?;
+        backing.read_direct_at(offset, buf)
+    }
+
+    fn write_direct_at(&self, offset: u64, data: &[u8], sync: bool) -> Result<usize, FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.write_direct_at(offset, data, sync)
+    }
+
+    fn append_write_direct(&self, data: &[u8], sync: bool) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_direct(data, sync)
+    }
+
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if self.file_type == FileType::Directory {
             return Err(FsError::IsDir);

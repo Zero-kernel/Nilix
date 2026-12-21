@@ -683,6 +683,116 @@ impl Vfs {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn notify_exec_handles_exchanged(
+        &self,
+        parent_a: &ResolvedPath,
+        name_a: &str,
+        name_a_exec: &crate::path::ExecEntryName,
+        inode_a: &Arc<dyn Inode>,
+        parent_b: &ResolvedPath,
+        name_b: &str,
+        name_b_exec: &crate::path::ExecEntryName,
+        inode_b: &Arc<dyn Inode>,
+    ) {
+        let mut handles = self.exec_handles.write();
+        handles.retain(|w| {
+            let Some(handle) = w.upgrade() else {
+                return false;
+            };
+            handle.apply_rename_exchange(
+                parent_a,
+                name_a,
+                name_a_exec,
+                inode_a,
+                parent_b,
+                name_b,
+                name_b_exec,
+                inode_b,
+            );
+            true
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_rename_exchange_notify(
+        fs_id: u64,
+        src_ino: u64,
+        src_is_dir: bool,
+        old_mount_id: u64,
+        old_parent_ino: u64,
+        old_name: &str,
+        dest_ino: u64,
+        dest_is_dir: bool,
+        new_mount_id: u64,
+        new_parent_ino: u64,
+        new_name: &str,
+        src_obj: Option<Arc<dyn core::any::Any + Send + Sync>>,
+        dest_obj: Option<Arc<dyn core::any::Any + Send + Sync>>,
+    ) {
+        for (ino, is_dir, from_mnt, from_dir, from_name, to_mnt, to_dir, to_name, obj) in [
+            (
+                src_ino,
+                src_is_dir,
+                old_mount_id,
+                old_parent_ino,
+                old_name,
+                new_mount_id,
+                new_parent_ino,
+                new_name,
+                src_obj,
+            ),
+            (
+                dest_ino,
+                dest_is_dir,
+                new_mount_id,
+                new_parent_ino,
+                new_name,
+                old_mount_id,
+                old_parent_ino,
+                old_name,
+                dest_obj,
+            ),
+        ] {
+            let cookie = (ino as u32).wrapping_mul(2654435761) | 1;
+            let dir_bit = if is_dir {
+                kernel_core::fs_notify::IN_ISDIR
+            } else {
+                0
+            };
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                from_mnt,
+                ino,
+                Some(from_dir),
+                kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                cookie,
+                Some(from_name),
+                obj.clone(),
+            );
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                to_mnt,
+                ino,
+                Some(to_dir),
+                kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                cookie,
+                Some(to_name),
+                obj.clone(),
+            );
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                to_mnt,
+                ino,
+                None,
+                kernel_core::fs_notify::IN_MOVE_SELF,
+                0,
+                None,
+                obj,
+            );
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn exec_path_test_context(
         &self,
@@ -11529,7 +11639,373 @@ impl Vfs {
         new: &str,
         noreplace: bool,
     ) -> Result<(), FsError> {
+        self.rename_at_flags(olddirfd, old, newdirfd, new, if noreplace { 1 } else { 0 })
+    }
+
+    pub fn rename_at_flags(
+        &self,
+        olddirfd: i32,
+        old: &str,
+        newdirfd: i32,
+        new: &str,
+        flags: u32,
+    ) -> Result<(), FsError> {
+        const RENAME_NOREPLACE: u32 = 1 << 0;
+        const RENAME_EXCHANGE: u32 = 1 << 1;
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 {
+            return Err(FsError::Invalid);
+        }
+        let noreplace = (flags & RENAME_NOREPLACE) != 0;
+        let exchange = (flags & RENAME_EXCHANGE) != 0;
+        if noreplace && exchange {
+            return Err(FsError::Invalid);
+        }
         let context = OperationContext::current()?;
+        if exchange {
+            return self.rename_at_exchange_using(olddirfd, old, newdirfd, new, context);
+        }
+        self.rename_at_replace_using(olddirfd, old, newdirfd, new, noreplace, context)
+    }
+
+    fn rename_at_exchange_using(
+        &self,
+        olddirfd: i32,
+        old: &str,
+        newdirfd: i32,
+        new: &str,
+        context: OperationContext,
+    ) -> Result<(), FsError> {
+        let old_base = Self::dirfd_base_handle(&context, olddirfd, old, false)?;
+        let new_base = Self::dirfd_base_handle(&context, newdirfd, new, false)?;
+        let plan_locks = |locks: &mut path::ViewLock<'_>| {
+            let ob = match old_base.as_ref() {
+                Some(h) => Some(h.resolved_path(locks.view())?),
+                None => None,
+            };
+            let nb = match new_base.as_ref() {
+                Some(h) => Some(h.resolved_path(locks.view())?),
+                None => None,
+            };
+            let (old_parent, old_name, old_trailing) =
+                path::resolve_parent_at_locks(&context, locks, ob.as_ref(), old)?;
+            let (new_parent, new_name, new_trailing) =
+                path::resolve_parent_at_locks(&context, locks, nb.as_ref(), new)?;
+            if old_parent.mount.id != new_parent.mount.id
+                || !Arc::ptr_eq(&old_parent.mount.state, &new_parent.mount.state)
+            {
+                return Err(FsError::CrossDev);
+            }
+            let blocking = old_parent.mount.fs.is_userspace_blocking();
+            let source = locks.with_released_if(blocking, || {
+                old_parent.mount.fs.lookup(&old_parent.inode, &old_name)
+            })?;
+            let dest = locks.with_released_if(blocking, || {
+                old_parent.mount.fs.lookup(&new_parent.inode, &new_name)
+            })?;
+            let source_stat = locks.with_released_if(blocking, || source.stat())?;
+            let dest_stat = locks.with_released_if(blocking, || dest.stat())?;
+            if old_trailing && !source_stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            if new_trailing && !dest_stat.mode.is_dir() {
+                return Err(FsError::NotDir);
+            }
+            let old_stat = locks.with_released_if(blocking, || old_parent.inode.stat())?;
+            let new_stat = locks.with_released_if(blocking, || new_parent.inode.stat())?;
+            if !context.permits(&old_stat, false, true, true)
+                || !context.permits(&new_stat, false, true, true)
+            {
+                return Err(FsError::PermDenied);
+            }
+            Self::sticky(&context, &old_stat, &source_stat)?;
+            Self::sticky(&context, &new_stat, &dest_stat)?;
+            let old_req = Self::landlock_remove_bit(source_stat.mode.is_dir())
+                | Self::landlock_make_bit(dest_stat.mode.file_type);
+            let new_req = Self::landlock_remove_bit(dest_stat.mode.is_dir())
+                | Self::landlock_make_bit(source_stat.mode.file_type);
+            Self::landlock_check_path(&context, locks.view(), &old_parent, None, old_req)?;
+            Self::landlock_check_path(&context, locks.view(), &new_parent, None, new_req)?;
+            Self::landlock_check_reparent(
+                &context,
+                locks.view(),
+                &old_parent,
+                &new_parent,
+                source_stat.mode.is_dir(),
+            )?;
+            Self::landlock_check_reparent(
+                &context,
+                locks.view(),
+                &new_parent,
+                &old_parent,
+                dest_stat.mode.is_dir(),
+            )?;
+            Ok((
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source,
+                dest,
+                locks.touched_blocking(),
+            ))
+        };
+        let mut force_preflight = false;
+        loop {
+            let preflight = if !force_preflight
+                && lsm::is_permissive_noop()
+                && !crate::fuse::has_active_fuse_mounts()
+            {
+                None
+            } else {
+                let (old_parent, old_name, new_parent, new_name, source, dest, touched_blocking) =
+                    self.observe_locks(&context, plan_locks)?;
+                if !lsm::is_permissive_noop() {
+                    lsm::hook_file_rename(
+                        &context.subject,
+                        old_parent.inode.ino(),
+                        hash_path(&old_name),
+                        new_parent.inode.ino(),
+                        hash_path(&new_name),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
+                    lsm::hook_file_rename(
+                        &context.subject,
+                        new_parent.inode.ino(),
+                        hash_path(&new_name),
+                        old_parent.inode.ino(),
+                        hash_path(&old_name),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
+                }
+                if old_parent.mount.fs.is_userspace_blocking() {
+                    if self.covered_in_any_namespace(&source)
+                        || self.covered_in_any_namespace(&dest)
+                    {
+                        return Err(FsError::Busy);
+                    }
+                    old_parent.mount.clear_expire_mark();
+                    if old_parent.mount.is_readonly() || new_parent.mount.is_readonly() {
+                        return Err(FsError::ReadOnly);
+                    }
+                    let prepared_exec_new = crate::path::ExecEntryName::try_new(&new_name)?;
+                    let prepared_exec_old = crate::path::ExecEntryName::try_new(&old_name)?;
+                    let unlocked = topology::unlocked_for_userspace_fs();
+                    let mutation = unlocked.context(&context);
+                    old_parent.mount.fs.rename_exchange(
+                        &old_parent.inode,
+                        &old_name,
+                        &new_parent.inode,
+                        &new_name,
+                        source.ino(),
+                        dest.ino(),
+                        &mutation,
+                    )?;
+                    topology::notify_unlocked_mutation();
+                    let same_inode_noop =
+                        dest.fs_id() == source.fs_id() && dest.ino() == source.ino();
+                    if !same_inode_noop {
+                        self.notify_exec_handles_exchanged(
+                            &old_parent,
+                            &old_name,
+                            &prepared_exec_old,
+                            &source,
+                            &new_parent,
+                            &new_name,
+                            &prepared_exec_new,
+                            &dest,
+                        );
+                        Self::emit_rename_exchange_notify(
+                            source.fs_id(),
+                            source.ino(),
+                            source.is_dir(),
+                            old_parent.mount.id,
+                            old_parent.inode.ino(),
+                            &old_name,
+                            dest.ino(),
+                            dest.is_dir(),
+                            new_parent.mount.id,
+                            new_parent.inode.ino(),
+                            &new_name,
+                            crate::traits::make_fanotify_object(&new_parent.mount, &source),
+                            crate::traits::make_fanotify_object(&old_parent.mount, &dest),
+                        );
+                    }
+                    return Ok(());
+                }
+                Some((
+                    old_parent,
+                    old_name,
+                    new_parent,
+                    new_name,
+                    source,
+                    dest,
+                    touched_blocking,
+                ))
+            };
+            let table = self.ensure_namespace_table(context.mount_namespace())?;
+            let topology = topology::write_targeted();
+            let mutation = topology.context(&context);
+            let view = table.view.read();
+            context.revalidate()?;
+            let (
+                current_old,
+                current_old_name,
+                current_new,
+                current_new_name,
+                current_source,
+                current_dest,
+            ) = match preflight {
+                Some((old_parent, old_name, new_parent, new_name, source, dest, true)) => {
+                    let current_old = view.canonical_same_mount(&old_parent)?;
+                    let current_new = view.canonical_same_mount(&new_parent)?;
+                    let current_source =
+                        current_old.mount.fs.lookup(&current_old.inode, &old_name)?;
+                    let current_dest =
+                        current_old.mount.fs.lookup(&current_new.inode, &new_name)?;
+                    if current_source.ino() != source.ino() || current_dest.ino() != dest.ino() {
+                        return Err(FsError::Again);
+                    }
+                    (
+                        current_old,
+                        old_name,
+                        current_new,
+                        new_name,
+                        current_source,
+                        current_dest,
+                    )
+                }
+                preflight => {
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let (
+                        current_old,
+                        current_old_name,
+                        current_new,
+                        current_new_name,
+                        current_source,
+                        current_dest,
+                        _,
+                    ) = match plan_locks(&mut borrowed) {
+                        Ok(v) => v,
+                        Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                            drop(borrowed);
+                            drop(view);
+                            drop(mutation);
+                            drop(topology);
+                            force_preflight = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some((old_parent, old_name, new_parent, new_name, source, dest, _)) =
+                        preflight
+                    {
+                        if !current_old.same(&old_parent)
+                            || current_old_name != old_name
+                            || !current_new.same(&new_parent)
+                            || current_new_name != new_name
+                            || current_source.ino() != source.ino()
+                            || current_dest.ino() != dest.ino()
+                        {
+                            return Err(FsError::Again);
+                        }
+                    }
+                    (
+                        current_old,
+                        current_old_name,
+                        current_new,
+                        current_new_name,
+                        current_source,
+                        current_dest,
+                    )
+                }
+            };
+            if self.covered_in_any_namespace(&current_source)
+                || self.covered_in_any_namespace(&current_dest)
+            {
+                return Err(FsError::Busy);
+            }
+            current_old.mount.clear_expire_mark();
+            if current_old.mount.is_readonly() || current_new.mount.is_readonly() {
+                return Err(FsError::ReadOnly);
+            }
+            let prepared_exec_new = crate::path::ExecEntryName::try_new(&current_new_name)?;
+            let prepared_exec_old = crate::path::ExecEntryName::try_new(&current_old_name)?;
+            let src_is_dir = current_source.is_dir();
+            let dest_is_dir = current_dest.is_dir();
+            crate::cache::invalidate_for_rename_exchange(
+                &current_old.mount.fs,
+                current_old.inode.ino(),
+                &current_old_name,
+                current_new.inode.ino(),
+                &current_new_name,
+                src_is_dir.then(|| current_source.ino()),
+                dest_is_dir.then(|| current_dest.ino()),
+            );
+            current_old.mount.fs.rename_exchange(
+                &current_old.inode,
+                &current_old_name,
+                &current_new.inode,
+                &current_new_name,
+                current_source.ino(),
+                current_dest.ino(),
+                &mutation,
+            )?;
+            let same_inode_noop = current_dest.fs_id() == current_source.fs_id()
+                && current_dest.ino() == current_source.ino();
+            let fs_id = current_source.fs_id();
+            let old_mount_id = current_old.mount.id;
+            let new_mount_id = current_new.mount.id;
+            let src_ino = current_source.ino();
+            let dest_ino = current_dest.ino();
+            let old_parent_ino = current_old.inode.ino();
+            let new_parent_ino = current_new.inode.ino();
+            let src_obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
+            let dest_obj = crate::traits::make_fanotify_object(&current_old.mount, &current_dest);
+            if !same_inode_noop {
+                self.notify_exec_handles_exchanged(
+                    &current_old,
+                    &current_old_name,
+                    &prepared_exec_old,
+                    &current_source,
+                    &current_new,
+                    &current_new_name,
+                    &prepared_exec_new,
+                    &current_dest,
+                );
+            }
+            drop(view);
+            drop(mutation);
+            drop(topology);
+            if !same_inode_noop {
+                Self::emit_rename_exchange_notify(
+                    fs_id,
+                    src_ino,
+                    src_is_dir,
+                    old_mount_id,
+                    old_parent_ino,
+                    current_old_name.as_str(),
+                    dest_ino,
+                    dest_is_dir,
+                    new_mount_id,
+                    new_parent_ino,
+                    current_new_name.as_str(),
+                    src_obj,
+                    dest_obj,
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    fn rename_at_replace_using(
+        &self,
+        olddirfd: i32,
+        old: &str,
+        newdirfd: i32,
+        new: &str,
+        noreplace: bool,
+        context: OperationContext,
+    ) -> Result<(), FsError> {
         let old_base = Self::dirfd_base_handle(&context, olddirfd, old, false)?;
         let new_base = Self::dirfd_base_handle(&context, newdirfd, new, false)?;
         let plan_locks = |locks: &mut path::ViewLock<'_>| {
@@ -21629,5 +22105,139 @@ mod tests {
         assert!(vfs
             .access_authorized("/tmp/grp_read", 4, ctx_grp, |_, _, _| Ok(()))
             .is_ok());
+    }
+
+    #[test]
+    fn rename_at_exchange_swaps_files_dirs_and_rejects_cycles() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = Vfs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", RamFs::try_new().unwrap())
+            .expect("mount root");
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        // Create /a ("A"), /b ("B"), /d1/f1 ("D1"), /d2/sub
+        let f_a = vfs
+            .create_using("/a", FileMode::regular(0o644), root_ctx())
+            .expect("create /a");
+        f_a.write_at(0, b"A").unwrap();
+        let f_b = vfs
+            .create_using("/b", FileMode::regular(0o644), root_ctx())
+            .expect("create /b");
+        f_b.write_at(0, b"B").unwrap();
+        vfs.create_using("/d1", FileMode::directory(0o755), root_ctx())
+            .expect("mkdir /d1");
+        let f_d1 = vfs
+            .create_using("/d1/f1", FileMode::regular(0o644), root_ctx())
+            .expect("create /d1/f1");
+        f_d1.write_at(0, b"D1").unwrap();
+        vfs.create_using("/d2", FileMode::directory(0o755), root_ctx())
+            .expect("mkdir /d2");
+        vfs.create_using("/d2/sub", FileMode::directory(0o755), root_ctx())
+            .expect("mkdir /d2/sub");
+
+        // 1) Same-directory file <-> file exchange (verifies live ExecFileHandle
+        // tracking on BOTH entries swaps cleanly without marking /b "(deleted)").
+        let root_path = vfs
+            .lookup_using("/", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap();
+        let a_path = vfs
+            .lookup_using("/a", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap();
+        let b_path = vfs
+            .lookup_using("/b", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap();
+        let exec_a = crate::path::ExecFileHandle::try_new(
+            a_path,
+            Some((
+                root_path.clone(),
+                crate::path::ExecEntryName::try_new("a").unwrap(),
+            )),
+        )
+        .unwrap();
+        let exec_b = crate::path::ExecFileHandle::try_new(
+            b_path,
+            Some((root_path, crate::path::ExecEntryName::try_new("b").unwrap())),
+        )
+        .unwrap();
+        vfs.register_exec_handle(&exec_a).unwrap();
+        vfs.register_exec_handle(&exec_b).unwrap();
+        vfs.rename_at_exchange_using(-100, "/a", -100, "/b", root_ctx())
+            .expect("exchange /a <-> /b");
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&exec_a, "/a", &root_ctx())
+                .unwrap(),
+            "/b"
+        );
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&exec_b, "/b", &root_ctx())
+                .unwrap(),
+            "/a"
+        );
+        let mut buf = [0u8; 4];
+        let a_now = vfs
+            .lookup_using("/a", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap()
+            .inode;
+        let b_now = vfs
+            .lookup_using("/b", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap()
+            .inode;
+        assert_eq!(a_now.read_at(0, &mut buf).unwrap(), 1);
+        assert_eq!(&buf[..1], b"B");
+        assert_eq!(b_now.read_at(0, &mut buf).unwrap(), 1);
+        assert_eq!(&buf[..1], b"A");
+
+        // 2) Cross-directory file <-> directory exchange updates parent nlink and `..`.
+        let d1_nlink_before = vfs.stat_using("/d1", true, root_ctx()).unwrap().nlink;
+        let d2_nlink_before = vfs.stat_using("/d2", true, root_ctx()).unwrap().nlink;
+        vfs.rename_at_exchange_using(-100, "/d1/f1", -100, "/d2/sub", root_ctx())
+            .expect("exchange /d1/f1 <-> /d2/sub");
+        assert!(vfs
+            .stat_using("/d1/f1", true, root_ctx())
+            .unwrap()
+            .mode
+            .is_dir());
+        assert!(vfs
+            .stat_using("/d2/sub", true, root_ctx())
+            .unwrap()
+            .mode
+            .is_file());
+        assert_eq!(
+            vfs.stat_using("/d1", true, root_ctx()).unwrap().nlink,
+            d1_nlink_before + 1
+        );
+        assert_eq!(
+            vfs.stat_using("/d2", true, root_ctx()).unwrap().nlink,
+            d2_nlink_before - 1
+        );
+        // `..` inside the relocated directory /d1/f1 now resolves to /d1.
+        let parent_of_moved = vfs
+            .lookup_using(
+                "/d1/f1/..",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap()
+            .inode;
+        let d1_ino = vfs.stat_using("/d1", true, root_ctx()).unwrap().ino;
+        assert_eq!(parent_of_moved.ino(), d1_ino);
+
+        // 3) Reject missing entry (ENOENT) and ancestor <-> descendant cycles (EINVAL).
+        assert_eq!(
+            vfs.rename_at_exchange_using(-100, "/a", -100, "/missing", root_ctx()),
+            Err(FsError::NotFound)
+        );
+        assert_eq!(
+            vfs.rename_at_exchange_using(-100, "/d1", -100, "/d1/f1", root_ctx()),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            vfs.rename_at_exchange_using(-100, "/d1/f1", -100, "/d1", root_ctx()),
+            Err(FsError::Invalid)
+        );
     }
 }

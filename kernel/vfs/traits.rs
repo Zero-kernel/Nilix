@@ -276,6 +276,33 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Atomically exchange two existing directory entries (`renameat2(..., RENAME_EXCHANGE)`).
+    ///
+    /// Both `(old_parent, old_name)` and `(new_parent, new_name)` MUST exist and match
+    /// `expected_a_ino` / `expected_b_ino` under the filesystem's rename lock.
+    #[allow(clippy::too_many_arguments)]
+    fn rename_exchange(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        expected_a_ino: u64,
+        expected_b_ino: u64,
+        context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        let _ = (
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+            expected_a_ino,
+            expected_b_ino,
+            context,
+        );
+        Err(FsError::Invalid)
+    }
+
     /// Create a symbolic link
     ///
     /// # Arguments
@@ -4742,6 +4769,9 @@ impl FileOps for FileHandle {
         if !cur_flags.is_readable() {
             return Some(Err(SyscallError::EBADF));
         }
+        if cur_flags.is_direct() {
+            return None;
+        }
         if !self.seekable {
             return Some(Err(SyscallError::ESPIPE));
         }
@@ -6264,11 +6294,15 @@ mod durability_tests {
             "pwrite must clear S_ISUID"
         );
 
-        // P2-13: O_DIRECT open must bail out of try_write_fast and try_pwrite_fast.
+        // P2-13 & Issue #393: O_DIRECT open must bail out of all fast paths
+        // (try_read_fast_uninit, try_pread_fast_uninit, try_write_fast, try_pwrite_fast)
+        // and enforce 512-byte offset/length alignment on RamFs regular files.
+        let fs_for_append = Arc::clone(&fs);
         let dprep = PreparedFileHandle::try_new()
             .expect("dprep")
             .bind_filesystem(fs);
         let dfd = inode
+            .clone()
             .open(
                 OpenFlags::new(OpenFlags::O_RDWR | OpenFlags::O_DIRECT),
                 dprep,
@@ -6278,7 +6312,40 @@ mod durability_tests {
             .as_any()
             .downcast_ref::<FileHandle>()
             .expect("FileHandle");
+        let mut uninit_buf = [core::mem::MaybeUninit::<u8>::uninit(); 16];
+        assert!(dfh.try_read_fast_uninit(&mut uninit_buf).is_none());
+        assert!(dfh.try_pread_fast_uninit(0, &mut uninit_buf).is_none());
         assert!(dfh.try_write_fast(b"a").is_none());
         assert!(dfh.try_pwrite_fast(0, b"a", false).is_none());
+        assert_eq!(dfh.direct_io_align(), Some(512));
+        let mut small = [0u8; 10];
+        assert_eq!(dfh.read(&mut small), Err(FsError::Invalid));
+        assert_eq!(dfh.write(b"unaligned"), Err(FsError::Invalid));
+        assert_eq!(dfh.pwrite(1, &[0u8; 512]), Err(FsError::Invalid));
+        let mut aligned = [0u8; 512];
+        assert!(dfh.write(&aligned).is_ok());
+        assert_eq!(dfh.seek(0, crate::types::SeekWhence::Set), Ok(0));
+        assert_eq!(dfh.read(&mut aligned), Ok(512));
+
+        // O_DIRECT | O_APPEND must enforce EOF alignment atomically under the inode lock.
+        assert_eq!(fh.pwrite(512, b"tail"), Ok(4)); // file size is now 516 (unaligned)
+        let adprep = PreparedFileHandle::try_new()
+            .expect("adprep")
+            .bind_filesystem(fs_for_append);
+        let adfd = inode
+            .open(
+                OpenFlags::new(OpenFlags::O_WRONLY | OpenFlags::O_APPEND | OpenFlags::O_DIRECT),
+                adprep,
+            )
+            .expect("open O_APPEND|O_DIRECT");
+        let adfh = adfd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+        assert_eq!(adfh.write(&aligned), Err(FsError::Invalid));
+        assert_eq!(adfh.pwrite(0, &aligned), Err(FsError::Invalid));
+        // Pad file size to 1024 (aligned): O_DIRECT | O_APPEND now succeeds.
+        assert_eq!(fh.pwrite(516, &[0u8; 508]), Ok(508));
+        assert_eq!(adfh.write(&aligned), Ok(512));
     }
 }

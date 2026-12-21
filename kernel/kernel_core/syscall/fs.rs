@@ -838,6 +838,8 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
         return Err(SyscallError::EINVAL);
     }
 
+    // Preserve unclamped count so O_DIRECT rejects unaligned sizes > MAX_RW_SIZE.
+    let orig_count = count;
     // Linux/POSIX short-read semantics: clamp count to MAX_RW_SIZE instead of E2BIG.
     let count = match count {
         0 => return Ok(0),
@@ -852,7 +854,7 @@ pub(super) fn sys_pread64(fd: i32, buf: *mut u8, count: usize, offset: i64) -> S
         if let Some(align) = direct.direct_io_align() {
             if !(buf as usize).is_multiple_of(align)
                 || !(offset as u64).is_multiple_of(align as u64)
-                || !count.is_multiple_of(align)
+                || !orig_count.is_multiple_of(align)
             {
                 return Err(SyscallError::EINVAL);
             }
@@ -958,6 +960,8 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
         return Err(SyscallError::EINVAL);
     }
 
+    // Preserve unclamped count so O_DIRECT rejects unaligned sizes > MAX_RW_SIZE.
+    let orig_count = count;
     // Linux/POSIX short-write semantics: clamp count to MAX_RW_SIZE instead of E2BIG.
     let count = match count {
         0 => return Ok(0),
@@ -970,7 +974,7 @@ pub(super) fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, offset: i64) -
 
     if let PositionedFd::Direct(ref direct) = target {
         if let Some(align) = direct.direct_io_align() {
-            if !(buf as usize).is_multiple_of(align) || !count.is_multiple_of(align) {
+            if !(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align) {
                 return Err(SyscallError::EINVAL);
             }
         }
@@ -1730,6 +1734,8 @@ fn sys_read_inner(
         coverage::trace_pc(1000); // sys_read entry
     }
 
+    // Preserve unclamped count so O_DIRECT rejects unaligned sizes > MAX_RW_SIZE.
+    let orig_count = count;
     // Clamp oversized read counts BEFORE descriptor classification so sockets
     // retain short-I/O classification instead of falling through to `Other`.
     let count = count.min(MAX_RW_SIZE);
@@ -1750,8 +1756,9 @@ fn sys_read_inner(
                     coverage::trace_pc(1003);
                 }
                 if let Some(align) = direct.direct_io_align() {
-                    if count > 0
-                        && (!(buf as usize).is_multiple_of(align) || !count.is_multiple_of(align))
+                    if orig_count > 0
+                        && (!(buf as usize).is_multiple_of(align)
+                            || !orig_count.is_multiple_of(align))
                     {
                         return Err(SyscallError::EINVAL);
                     }
@@ -1980,6 +1987,16 @@ fn sys_read_inner(
         coverage::trace_pc(1003); // sys_read fd callback path
     }
 
+    if let Some(ref direct) = direct_rw {
+        if let Some(align) = direct.direct_io_align() {
+            if orig_count > 0
+                && (!(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align))
+            {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+    }
+
     const POSIX_READ_CHUNK_TRIGGER: usize = 64 * 1024;
     const POSIX_READ_CHUNK_BYTES: usize = 32 * 1024;
     let effective_count = if count > POSIX_READ_CHUNK_TRIGGER {
@@ -2058,6 +2075,8 @@ fn sys_write_inner(
         coverage::trace_pc(1010); // sys_write entry
     }
 
+    // Preserve unclamped count so O_DIRECT rejects unaligned sizes > MAX_RW_SIZE.
+    let orig_count = count;
     // Clamp oversized write counts BEFORE descriptor classification so sockets
     // retain short-I/O classification instead of falling through to `Other`.
     let count = count.min(MAX_RW_SIZE);
@@ -2077,8 +2096,9 @@ fn sys_write_inner(
                     coverage::trace_pc(1013);
                 }
                 if let Some(align) = direct.direct_io_align() {
-                    if count > 0
-                        && (!(buf as usize).is_multiple_of(align) || !count.is_multiple_of(align))
+                    if orig_count > 0
+                        && (!(buf as usize).is_multiple_of(align)
+                            || !orig_count.is_multiple_of(align))
                     {
                         return Err(SyscallError::EINVAL);
                     }
@@ -2179,6 +2199,16 @@ fn sys_write_inner(
         }
         RwFdLookup::Other { .. } => (None, None),
     };
+
+    if let Some(ref direct) = direct_rw {
+        if let Some(align) = direct.direct_io_align() {
+            if orig_count > 0
+                && (!(buf as usize).is_multiple_of(align) || !orig_count.is_multiple_of(align))
+            {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+    }
 
     // For large standard userspace writes (> 64 KiB, e.g. GNU coreutils
     // 256 KiB IO_BUFSIZE or >512 KiB compiler/linker writes), stream in 32 KiB
@@ -4590,6 +4620,13 @@ pub(super) fn sys_getcwd(buf: *mut u8, size: usize) -> SyscallResult {
     if buf.is_null() {
         return Err(SyscallError::EFAULT);
     }
+    if size > 0 {
+        // Validate the base pointer (rejecting < MMAP_MIN_ADDR and kernel
+        // addresses before ERANGE) without failing valid buffers whose `size`
+        // exceeds the distance to `USER_SPACE_TOP`; `copy_to_user` validates
+        // the actual `[buf, buf + count)` range.
+        validate_user_ptr_mut(buf, 1)?;
+    }
     let mut cwd = (crate::fs_context::callbacks()?.getcwd)()?;
     let count = cwd.len().checked_add(1).ok_or(SyscallError::ERANGE)?;
     if size < count {
@@ -4805,13 +4842,14 @@ pub(super) fn sys_renameat(
     let ext = get_vfs_extended_callbacks()?;
     with_user_path_str(oldp, |old_str| {
         with_user_path_str(newp, |new_str| {
-            (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, false)?;
+            (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, 0)?;
             Ok(0)
         })
     })
 }
 
-/// sys_renameat2(316). RENAME_NOREPLACE + general dirfd; EXCHANGE/WHITEOUT/unknown-bit => EINVAL.
+/// sys_renameat2(316). RENAME_NOREPLACE + RENAME_EXCHANGE + general dirfd;
+/// WHITEOUT, NOREPLACE|EXCHANGE, or unknown bits => EINVAL.
 pub(super) fn sys_renameat2(
     olddirfd: i32,
     oldp: *const u8,
@@ -4822,17 +4860,19 @@ pub(super) fn sys_renameat2(
     if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
         return Err(SyscallError::EINVAL); // unknown flag bit
     }
-    if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
-        return Err(SyscallError::EINVAL); // unimplemented (also rejects NOREPLACE|EXCHANGE)
+    if flags & RENAME_WHITEOUT != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & RENAME_NOREPLACE) != 0 && (flags & RENAME_EXCHANGE) != 0 {
+        return Err(SyscallError::EINVAL);
     }
     if oldp.is_null() || newp.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let noreplace = flags & RENAME_NOREPLACE != 0;
     let ext = get_vfs_extended_callbacks()?;
     with_user_path_str(oldp, |old_str| {
         with_user_path_str(newp, |new_str| {
-            (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, noreplace)?;
+            (ext.rename_at)(olddirfd, old_str, newdirfd, new_str, flags)?;
             Ok(0)
         })
     })
@@ -11355,6 +11395,11 @@ pub(super) fn sys_getcwd_fast(buf: *mut u8, size: usize) -> Option<SyscallResult
     if buf.is_null() {
         return Some(Err(SyscallError::EFAULT));
     }
+    if size > 0 {
+        if let Err(err) = validate_user_ptr_mut(buf, 1) {
+            return Some(Err(err));
+        }
+    }
     let cb = get_vfs_fast_abs_callbacks()?;
     let mut stack = [0u8; 256];
     let n = match (cb.fast_getcwd_into)(&mut stack[..255]) {
@@ -11755,6 +11800,52 @@ mod vfs_abi_tests {
                 resolve: 0,
             }),
             Err(SyscallError::EINVAL)
+        );
+    }
+
+    #[test]
+    fn getcwd_rejects_bad_user_pointers_before_range_and_renameat2_validates_exchange_flags() {
+        // Bad/unmapped-low/kernel pointers with non-zero size must fail with EFAULT
+        // before path length ERANGE checks (matching Linux access_ok ordering).
+        assert_eq!(
+            sys_getcwd(core::ptr::null_mut(), 10),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            sys_getcwd(0x1usize as *mut u8, 10),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            sys_getcwd(0xffff_8000_0000_1000usize as *mut u8, 10),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            sys_getcwd_fast(0x1usize as *mut u8, 10),
+            Some(Err(SyscallError::EFAULT))
+        );
+        assert_eq!(
+            sys_getcwd_fast(0xffff_8000_0000_1000usize as *mut u8, 10),
+            Some(Err(SyscallError::EFAULT))
+        );
+
+        // renameat2 rejects NOREPLACE|EXCHANGE, WHITEOUT, and unknown bits with EINVAL,
+        // and rejects NULL paths with EFAULT for valid RENAME_EXCHANGE.
+        let p = 0x10000usize as *const u8;
+        assert_eq!(
+            sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_NOREPLACE | RENAME_EXCHANGE),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_WHITEOUT),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, 1 << 31),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            sys_renameat2(AT_FDCWD, core::ptr::null(), AT_FDCWD, p, RENAME_EXCHANGE),
+            Err(SyscallError::EFAULT)
         );
     }
 }
