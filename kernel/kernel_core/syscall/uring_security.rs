@@ -14244,6 +14244,19 @@ impl BpfRingBufBacking {
 }
 
 const BPF_HASH_EMPTY: u32 = u32::MAX;
+const BPF_BATCH_HINT_SLOTS: usize = 16;
+
+/// Fast SplitMix32 finalizer for O(1) `seq -> slot` indexing in hash-family maps.
+#[inline]
+fn bpf_hash_seq(seq: u32) -> usize {
+    let mut x = seq;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x as usize
+}
 
 /// Forward distance from `a` to `b` in the non-zero `1..=u32::MAX` sequence ring
 /// (where `u32::MAX` wraps directly to `1`, skipping `0`). Never overflows `u32`.
@@ -14307,19 +14320,22 @@ impl BpfMapEntry {
     }
 }
 
-/// Backing storage for `BpfMapState` entries with an O(1) open-addressing hash index
-/// (for hash-family maps), an intrusive O(1) doubly-linked LRU list, and a separate
-/// intrusive O(1) `seq`-ordered iteration list so both `BPF_MAP_GET_NEXT_KEY` and
-/// `BPF_MAP_LOOKUP_BATCH` remain stable across `swap_remove` deletions and LRU promotions.
+/// Backing storage for `BpfMapState` entries with O(1) open-addressing `key -> pos`
+/// and `seq -> pos` indices (for hash-family maps), an intrusive O(1) doubly-linked
+/// LRU list, and a separate intrusive O(1) `seq`-ordered iteration list so both
+/// `BPF_MAP_GET_NEXT_KEY` and interleaved `BPF_MAP_LOOKUP_BATCH` walks remain O(1)
+/// and stable across `swap_remove` deletions, rollover, and LRU promotions.
 pub struct BpfMapEntries {
     pub items: mm::AdmittedVec<BpfMapEntry>,
     pub hash_index: mm::AdmittedVec<u32>,
+    pub seq_index: mm::AdmittedVec<u32>,
     pub lru_head: u32,
     pub lru_tail: u32,
     pub iter_head: u32,
     pub iter_tail: u32,
     pub next_seq: u32,
-    pub batch_hint_pos: u32,
+    pub batch_hints: [u32; BPF_BATCH_HINT_SLOTS],
+    pub batch_hint_cursor: usize,
 }
 
 impl BpfMapEntries {
@@ -14327,12 +14343,14 @@ impl BpfMapEntries {
         Self {
             items: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             hash_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            seq_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             lru_head: BPF_HASH_EMPTY,
             lru_tail: BPF_HASH_EMPTY,
             iter_head: BPF_HASH_EMPTY,
             iter_tail: BPF_HASH_EMPTY,
             next_seq: 1,
-            batch_hint_pos: BPF_HASH_EMPTY,
+            batch_hints: [BPF_HASH_EMPTY; BPF_BATCH_HINT_SLOTS],
+            batch_hint_cursor: 0,
         }
     }
 
@@ -14340,13 +14358,28 @@ impl BpfMapEntries {
         Self {
             items,
             hash_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            seq_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             lru_head: BPF_HASH_EMPTY,
             lru_tail: BPF_HASH_EMPTY,
             iter_head: BPF_HASH_EMPTY,
             iter_tail: BPF_HASH_EMPTY,
             next_seq: 1,
-            batch_hint_pos: BPF_HASH_EMPTY,
+            batch_hints: [BPF_HASH_EMPTY; BPF_BATCH_HINT_SLOTS],
+            batch_hint_cursor: 0,
         }
+    }
+
+    #[inline]
+    fn record_batch_hint(&mut self, next_pos: u32) {
+        if next_pos == BPF_HASH_EMPTY {
+            return;
+        }
+        if self.batch_hints.contains(&next_pos) {
+            return;
+        }
+        let slot = self.batch_hint_cursor % BPF_BATCH_HINT_SLOTS;
+        self.batch_hints[slot] = next_pos;
+        self.batch_hint_cursor = (slot + 1) % BPF_BATCH_HINT_SLOTS;
     }
 
     /// Allocate the next logical sequence number in the non-zero `1..=u32::MAX` ring.
@@ -14368,7 +14401,8 @@ impl BpfMapEntries {
                     cur = entry.iter_next;
                 }
                 self.next_seq = seq;
-                self.batch_hint_pos = BPF_HASH_EMPTY;
+                self.batch_hints.fill(BPF_HASH_EMPTY);
+                self.rebuild_seq_index();
             }
         }
         let s = self.next_seq;
@@ -14516,6 +14550,120 @@ impl BpfMapEntries {
         }
     }
 
+    fn find_seq_pos(&self, seq: u32) -> Option<usize> {
+        let m = self.seq_index.len();
+        if m == 0 || seq == 0 {
+            return None;
+        }
+        let mask = m - 1;
+        let mut slot = bpf_hash_seq(seq) & mask;
+        let mut steps = 0usize;
+        while steps < m {
+            let idx = self.seq_index.as_slice()[slot];
+            if idx == BPF_HASH_EMPTY {
+                return None;
+            }
+            let pos = idx as usize;
+            if self.items.as_slice()[pos].seq == seq {
+                return Some(pos);
+            }
+            slot = (slot + 1) & mask;
+            steps += 1;
+        }
+        None
+    }
+
+    fn seq_insert_pos(&mut self, pos: usize) {
+        let m = self.seq_index.len();
+        if m == 0 {
+            return;
+        }
+        let seq = self.items.as_slice()[pos].seq;
+        if seq == 0 {
+            return;
+        }
+        let mask = m - 1;
+        let mut slot = bpf_hash_seq(seq) & mask;
+        let mut steps = 0usize;
+        while steps < m {
+            if self.seq_index.as_slice()[slot] == BPF_HASH_EMPTY {
+                self.seq_index.as_mut_slice()[slot] = pos as u32;
+                return;
+            }
+            slot = (slot + 1) & mask;
+            steps += 1;
+        }
+    }
+
+    fn rebuild_seq_index(&mut self) {
+        self.seq_index.as_mut_slice().fill(BPF_HASH_EMPTY);
+        for pos in 0..self.items.len() {
+            self.seq_insert_pos(pos);
+        }
+    }
+
+    fn seq_remove_pos(&mut self, seq: u32, target_pos: usize) {
+        let m = self.seq_index.len();
+        if m == 0 || seq == 0 {
+            return;
+        }
+        let mask = m - 1;
+        let mut hole = bpf_hash_seq(seq) & mask;
+        let mut steps = 0usize;
+        while steps < m {
+            let idx = self.seq_index.as_slice()[hole];
+            if idx == BPF_HASH_EMPTY {
+                return;
+            }
+            if idx == target_pos as u32 {
+                break;
+            }
+            hole = (hole + 1) & mask;
+            steps += 1;
+        }
+        if steps >= m {
+            return;
+        }
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let entry_idx = self.seq_index.as_slice()[cur];
+            if entry_idx == BPF_HASH_EMPTY {
+                self.seq_index.as_mut_slice()[hole] = BPF_HASH_EMPTY;
+                break;
+            }
+            let ideal = bpf_hash_seq(self.items.as_slice()[entry_idx as usize].seq) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            let dist_cur = cur.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_cur {
+                self.seq_index.as_mut_slice()[hole] = entry_idx;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    fn seq_update_pos(&mut self, seq: u32, old_pos: usize, new_pos: usize) {
+        let m = self.seq_index.len();
+        if m == 0 || seq == 0 {
+            return;
+        }
+        let mask = m - 1;
+        let mut slot = bpf_hash_seq(seq) & mask;
+        let mut steps = 0usize;
+        while steps < m {
+            let idx = self.seq_index.as_slice()[slot];
+            if idx == BPF_HASH_EMPTY {
+                return;
+            }
+            if idx == old_pos as u32 {
+                self.seq_index.as_mut_slice()[slot] = new_pos as u32;
+                return;
+            }
+            slot = (slot + 1) & mask;
+            steps += 1;
+        }
+    }
+
     fn lru_push_tail(&mut self, pos: usize) {
         let pos_u32 = pos as u32;
         let old_tail = self.lru_tail;
@@ -14648,16 +14796,19 @@ impl BpfMapEntries {
     }
 
     /// Find the first entry in `iter` order strictly newer than `cursor` in the
-    /// `1..=u32::MAX` sequence ring (O(1) amortized via `batch_hint_pos`), preserving
-    /// cursor ordering across `u32::MAX -> 1` rollover, `swap_remove`, and LRU promotions.
+    /// `1..=u32::MAX` sequence ring. Uses O(1) `seq_index` lookup whenever `cursor`
+    /// is still live (supporting arbitrarily many interleaved readers with zero prefix
+    /// scans) and falls back to `BPF_BATCH_HINT_SLOTS` independent validated hints when
+    /// `cursor` was deleted before scanning from `iter_head`.
     fn next_hash_batch_pos(&mut self, cursor: u32) -> Result<Option<usize>, SyscallError> {
         if self.iter_head == BPF_HASH_EMPTY {
-            self.batch_hint_pos = BPF_HASH_EMPTY;
+            self.batch_hints.fill(BPF_HASH_EMPTY);
             return Ok(None);
         }
         if cursor == 0 {
             let head = self.iter_head as usize;
-            self.batch_hint_pos = self.items.as_slice()[head].iter_next;
+            let next = self.items.as_slice()[head].iter_next;
+            self.record_batch_hint(next);
             return Ok(Some(head));
         }
         let cursor_age = bpf_seq_ring_dist(cursor, self.next_seq);
@@ -14665,36 +14816,57 @@ impl BpfMapEntries {
         if cursor_age == 0 || cursor_age >= 0x8000_0000 {
             return Err(SyscallError::EAGAIN);
         }
-        let slice = self.items.as_slice();
         if self.iter_tail != BPF_HASH_EMPTY
-            && bpf_seq_ring_dist(slice[self.iter_tail as usize].seq, self.next_seq) >= cursor_age
+            && bpf_seq_ring_dist(
+                self.items.as_slice()[self.iter_tail as usize].seq,
+                self.next_seq,
+            ) >= cursor_age
         {
-            self.batch_hint_pos = BPF_HASH_EMPTY;
             return Ok(None);
         }
-        if self.batch_hint_pos != BPF_HASH_EMPTY && (self.batch_hint_pos as usize) < slice.len() {
-            let hint = self.batch_hint_pos as usize;
-            let entry = &slice[hint];
-            if bpf_seq_ring_dist(entry.seq, self.next_seq) < cursor_age
-                && (entry.iter_prev == BPF_HASH_EMPTY
-                    || bpf_seq_ring_dist(slice[entry.iter_prev as usize].seq, self.next_seq)
-                        >= cursor_age)
-            {
-                self.batch_hint_pos = entry.iter_next;
-                return Ok(Some(hint));
+        // Fast path 1 (O(1)): `cursor` is still live -> jump directly to its `iter_next`.
+        if let Some(cur_pos) = self.find_seq_pos(cursor) {
+            let next = self.items.as_slice()[cur_pos].iter_next;
+            if next == BPF_HASH_EMPTY {
+                return Ok(None);
+            }
+            let next_idx = next as usize;
+            let after_next = self.items.as_slice()[next_idx].iter_next;
+            self.record_batch_hint(after_next);
+            return Ok(Some(next_idx));
+        }
+        // Fast path 2 (O(1)): `cursor` was deleted -> check independent active-cursor hints.
+        let len = self.items.len();
+        for i in 0..BPF_BATCH_HINT_SLOTS {
+            let h = self.batch_hints[i];
+            if h != BPF_HASH_EMPTY && (h as usize) < len {
+                let hint = h as usize;
+                let slice = self.items.as_slice();
+                let entry = &slice[hint];
+                if bpf_seq_ring_dist(entry.seq, self.next_seq) < cursor_age
+                    && (entry.iter_prev == BPF_HASH_EMPTY
+                        || bpf_seq_ring_dist(slice[entry.iter_prev as usize].seq, self.next_seq)
+                            >= cursor_age)
+                {
+                    let next = entry.iter_next;
+                    self.batch_hints[i] = next;
+                    return Ok(Some(hint));
+                }
             }
         }
         let mut cur = self.iter_head;
         while cur != BPF_HASH_EMPTY {
             let idx = cur as usize;
-            let entry = &slice[idx];
-            if bpf_seq_ring_dist(entry.seq, self.next_seq) < cursor_age {
-                self.batch_hint_pos = entry.iter_next;
+            let (seq, next) = {
+                let entry = &self.items.as_slice()[idx];
+                (entry.seq, entry.iter_next)
+            };
+            if bpf_seq_ring_dist(seq, self.next_seq) < cursor_age {
+                self.record_batch_hint(next);
                 return Ok(Some(idx));
             }
-            cur = entry.iter_next;
+            cur = next;
         }
-        self.batch_hint_pos = BPF_HASH_EMPTY;
         Ok(None)
     }
 
@@ -14707,23 +14879,40 @@ impl BpfMapEntries {
         Option<BpfMapEntry>,
         Option<mm::RetiredAdmittedVecCapacity<BpfMapEntry>>,
         mm::AdmittedVec<u32>,
+        mm::AdmittedVec<u32>,
     ) {
         let last = self.items.len() - 1;
-        let pos_hash = bpf_hash_key(self.items.as_slice()[pos].key.as_slice());
+        let (pos_hash, pos_seq, pos_next) = {
+            let entry = &self.items.as_slice()[pos];
+            (
+                bpf_hash_key(entry.key.as_slice()),
+                entry.seq,
+                entry.iter_next,
+            )
+        };
         self.hash_remove_pos(pos_hash, pos);
-        if self.batch_hint_pos == pos as u32 {
-            self.batch_hint_pos = self.items.as_slice()[pos].iter_next;
+        self.seq_remove_pos(pos_seq, pos);
+        for h in &mut self.batch_hints {
+            if *h == pos as u32 {
+                *h = pos_next;
+            }
         }
         self.iter_unlink(pos);
         if is_lru {
             self.lru_unlink(pos);
         }
         if pos != last {
-            let last_hash = bpf_hash_key(self.items.as_slice()[last].key.as_slice());
+            let (last_hash, last_seq) = {
+                let entry = &self.items.as_slice()[last];
+                (bpf_hash_key(entry.key.as_slice()), entry.seq)
+            };
             self.hash_update_pos(last_hash, last, pos);
+            self.seq_update_pos(last_seq, last, pos);
             self.iter_relocate(last, pos);
-            if self.batch_hint_pos == last as u32 {
-                self.batch_hint_pos = pos as u32;
+            for h in &mut self.batch_hints {
+                if *h == last as u32 {
+                    *h = pos as u32;
+                }
             }
             if is_lru {
                 self.lru_relocate(last, pos);
@@ -14732,16 +14921,25 @@ impl BpfMapEntries {
         }
         let removed = self.items.remove_retaining_capacity(last);
         let retired_cap = self.items.take_empty_capacity();
-        let retired_idx = if self.items.is_empty() {
-            self.batch_hint_pos = BPF_HASH_EMPTY;
-            core::mem::replace(
-                &mut self.hash_index,
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        let (retired_idx, retired_seq_idx) = if self.items.is_empty() {
+            self.batch_hints.fill(BPF_HASH_EMPTY);
+            (
+                core::mem::replace(
+                    &mut self.hash_index,
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                ),
+                core::mem::replace(
+                    &mut self.seq_index,
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                ),
             )
         } else {
-            mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+            (
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            )
         };
-        (removed, retired_cap, retired_idx)
+        (removed, retired_cap, retired_idx, retired_seq_idx)
     }
 }
 
@@ -15062,7 +15260,7 @@ impl BpfMapState {
             return Err(SyscallError::EINVAL);
         }
         let is_lru = self.map_type == BPF_MAP_TYPE_LRU_HASH;
-        let (removed, retired_cap, retired_idx) = {
+        let (removed, retired_cap, retired_idx, retired_seq_idx) = {
             let mut entries = self.entries.lock();
             if self.frozen.load(Ordering::Acquire) {
                 return Err(SyscallError::EPERM);
@@ -15076,6 +15274,7 @@ impl BpfMapState {
         drop(removed);
         drop(retired_cap);
         drop(retired_idx);
+        drop(retired_seq_idx);
         Ok(())
     }
 
@@ -15100,7 +15299,7 @@ impl BpfMapState {
                 return Err(SyscallError::EOPNOTSUPP);
             }
             let is_lru = self.map_type == BPF_MAP_TYPE_LRU_HASH;
-            let (removed, retired_cap, retired_idx) = {
+            let (removed, retired_cap, retired_idx, retired_seq_idx) = {
                 let mut entries = self.entries.lock();
                 if self.frozen.load(Ordering::Acquire) {
                     return Err(SyscallError::EPERM);
@@ -15117,6 +15316,7 @@ impl BpfMapState {
             drop(removed);
             drop(retired_cap);
             drop(retired_idx);
+            drop(retired_seq_idx);
             return Ok(Some(0));
         }
 
@@ -15200,11 +15400,13 @@ impl BpfMapState {
         let mut val_opt = Some(val_owned);
         let mut prepared: Option<mm::PreparedAdmittedVecCapacity<BpfMapEntry>> = None;
         let mut prepared_index: Option<mm::AdmittedVec<u32>> = None;
+        let mut prepared_seq_index: Option<mm::AdmittedVec<u32>> = None;
         loop {
             let mut drop_key: Option<mm::AdmittedVec<u8>> = None;
             let mut drop_val: Option<mm::AdmittedVec<u8>> = None;
             let mut retired_cap = None;
             let mut retired_index: Option<mm::AdmittedVec<u32>> = None;
+            let mut retired_seq_index: Option<mm::AdmittedVec<u32>> = None;
             let mut need_cap = 0usize;
             let mut need_buckets = 0usize;
             let res = {
@@ -15237,12 +15439,16 @@ impl BpfMapState {
                             } else {
                                 0
                             };
-                            let old_hash =
-                                bpf_hash_key(entries.items.as_slice()[evict_pos].key.as_slice());
+                            let (old_hash, old_seq, old_next) = {
+                                let slot = &entries.items.as_slice()[evict_pos];
+                                (bpf_hash_key(slot.key.as_slice()), slot.seq, slot.iter_next)
+                            };
                             entries.hash_remove_pos(old_hash, evict_pos);
-                            if entries.batch_hint_pos == evict_pos as u32 {
-                                entries.batch_hint_pos =
-                                    entries.items.as_slice()[evict_pos].iter_next;
+                            entries.seq_remove_pos(old_seq, evict_pos);
+                            for h in &mut entries.batch_hints {
+                                if *h == evict_pos as u32 {
+                                    *h = old_next;
+                                }
                             }
                             entries.lru_move_to_tail(evict_pos);
                             entries.iter_move_to_tail(evict_pos);
@@ -15254,6 +15460,7 @@ impl BpfMapState {
                             drop_key = Some(core::mem::replace(&mut slot.key, k));
                             drop_val = Some(core::mem::replace(&mut slot.val, v));
                             entries.hash_insert_pos(evict_pos);
+                            entries.seq_insert_pos(evict_pos);
                             Some(Ok(()))
                         } else {
                             Some(Err(SyscallError::E2BIG))
@@ -15268,10 +15475,14 @@ impl BpfMapState {
                         let cap_ok = entries.items.capacity() >= required
                             || prepared.as_ref().is_some_and(|p| p.capacity() >= required);
                         let idx_ok = !is_hash
-                            || entries.hash_index.len() >= req_buckets
-                            || prepared_index
+                            || (entries.hash_index.len() >= req_buckets
+                                && entries.seq_index.len() >= req_buckets)
+                            || (prepared_index
                                 .as_ref()
-                                .is_some_and(|v| v.len() >= req_buckets);
+                                .is_some_and(|v| v.len() >= req_buckets)
+                                && prepared_seq_index
+                                    .as_ref()
+                                    .is_some_and(|v| v.len() >= req_buckets));
                         if !cap_ok || !idx_ok {
                             if !cap_ok {
                                 need_cap = required;
@@ -15294,12 +15505,20 @@ impl BpfMapState {
                             if need_cap != 0 {
                                 Some(Err(SyscallError::ENOMEM))
                             } else {
-                                if is_hash && entries.hash_index.len() < req_buckets {
+                                if is_hash
+                                    && (entries.hash_index.len() < req_buckets
+                                        || entries.seq_index.len() < req_buckets)
+                                {
                                     let new_idx = prepared_index.take().unwrap();
+                                    let new_seq_idx = prepared_seq_index.take().unwrap();
                                     let old_idx =
                                         core::mem::replace(&mut entries.hash_index, new_idx);
+                                    let old_seq_idx =
+                                        core::mem::replace(&mut entries.seq_index, new_seq_idx);
                                     entries.rebuild_hash_index();
+                                    entries.rebuild_seq_index();
                                     retired_index = Some(old_idx);
+                                    retired_seq_index = Some(old_seq_idx);
                                 }
                                 let new_pos = entries.items.len();
                                 let new_seq = if is_hash { entries.alloc_seq() } else { 0 };
@@ -15310,6 +15529,7 @@ impl BpfMapState {
                                 let _ = entries.items.push_reserved(entry);
                                 if is_hash {
                                     entries.hash_insert_pos(new_pos);
+                                    entries.seq_insert_pos(new_pos);
                                     entries.iter_push_tail(new_pos);
                                 }
                                 if is_lru {
@@ -15325,11 +15545,13 @@ impl BpfMapState {
             drop(drop_val);
             drop(retired_cap);
             drop(retired_index);
+            drop(retired_seq_index);
             if let Some(done) = res {
                 drop(key_opt);
                 drop(val_opt);
                 drop(prepared);
                 drop(prepared_index);
+                drop(prepared_seq_index);
                 return done;
             }
             if need_cap > 0 {
@@ -15345,15 +15567,25 @@ impl BpfMapState {
             }
             if need_buckets > 0 {
                 drop(prepared_index.take());
+                drop(prepared_seq_index.take());
                 let mut vec: mm::AdmittedVec<u32> =
                     mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                let mut seq_vec: mm::AdmittedVec<u32> =
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
                 vec.try_reserve(need_buckets)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                seq_vec
+                    .try_reserve(need_buckets)
                     .map_err(|_| SyscallError::ENOMEM)?;
                 for _ in 0..need_buckets {
                     vec.try_push(BPF_HASH_EMPTY)
                         .map_err(|_| SyscallError::ENOMEM)?;
+                    seq_vec
+                        .try_push(BPF_HASH_EMPTY)
+                        .map_err(|_| SyscallError::ENOMEM)?;
                 }
                 prepared_index = Some(vec);
+                prepared_seq_index = Some(seq_vec);
             }
         }
     }
@@ -15417,9 +15649,11 @@ impl BpfMapState {
         let mut val_opt = Some(full_val);
         let mut prepared: Option<mm::PreparedAdmittedVecCapacity<BpfMapEntry>> = None;
         let mut prepared_index: Option<mm::AdmittedVec<u32>> = None;
+        let mut prepared_seq_index: Option<mm::AdmittedVec<u32>> = None;
         loop {
             let mut retired_cap = None;
             let mut retired_index: Option<mm::AdmittedVec<u32>> = None;
+            let mut retired_seq_index: Option<mm::AdmittedVec<u32>> = None;
             let mut need_cap = 0usize;
             let mut need_buckets = 0usize;
             let res = {
@@ -15447,10 +15681,14 @@ impl BpfMapState {
                     let cap_ok = entries.items.capacity() >= required
                         || prepared.as_ref().is_some_and(|p| p.capacity() >= required);
                     let idx_ok = !is_hash
-                        || entries.hash_index.len() >= req_buckets
-                        || prepared_index
+                        || (entries.hash_index.len() >= req_buckets
+                            && entries.seq_index.len() >= req_buckets)
+                        || (prepared_index
                             .as_ref()
-                            .is_some_and(|v| v.len() >= req_buckets);
+                            .is_some_and(|v| v.len() >= req_buckets)
+                            && prepared_seq_index
+                                .as_ref()
+                                .is_some_and(|v| v.len() >= req_buckets));
                     if !cap_ok || !idx_ok {
                         if !cap_ok {
                             need_cap = required;
@@ -15470,11 +15708,19 @@ impl BpfMapState {
                         if need_cap != 0 {
                             Some(Err(SyscallError::ENOMEM))
                         } else {
-                            if is_hash && entries.hash_index.len() < req_buckets {
+                            if is_hash
+                                && (entries.hash_index.len() < req_buckets
+                                    || entries.seq_index.len() < req_buckets)
+                            {
                                 let new_idx = prepared_index.take().unwrap();
+                                let new_seq_idx = prepared_seq_index.take().unwrap();
                                 let old_idx = core::mem::replace(&mut entries.hash_index, new_idx);
+                                let old_seq_idx =
+                                    core::mem::replace(&mut entries.seq_index, new_seq_idx);
                                 entries.rebuild_hash_index();
+                                entries.rebuild_seq_index();
                                 retired_index = Some(old_idx);
+                                retired_seq_index = Some(old_seq_idx);
                             }
                             let new_pos = entries.items.len();
                             let new_seq = if is_hash { entries.alloc_seq() } else { 0 };
@@ -15484,6 +15730,7 @@ impl BpfMapState {
                             let _ = entries.items.push_reserved(entry);
                             if is_hash {
                                 entries.hash_insert_pos(new_pos);
+                                entries.seq_insert_pos(new_pos);
                                 entries.iter_push_tail(new_pos);
                             }
                             Some(Ok(()))
@@ -15493,11 +15740,13 @@ impl BpfMapState {
             };
             drop(retired_cap);
             drop(retired_index);
+            drop(retired_seq_index);
             if let Some(done) = res {
                 drop(key_opt);
                 drop(val_opt);
                 drop(prepared);
                 drop(prepared_index);
+                drop(prepared_seq_index);
                 return done;
             }
             if need_cap > 0 {
@@ -15513,15 +15762,25 @@ impl BpfMapState {
             }
             if need_buckets > 0 {
                 drop(prepared_index.take());
+                drop(prepared_seq_index.take());
                 let mut vec: mm::AdmittedVec<u32> =
                     mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                let mut seq_vec: mm::AdmittedVec<u32> =
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
                 vec.try_reserve(need_buckets)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                seq_vec
+                    .try_reserve(need_buckets)
                     .map_err(|_| SyscallError::ENOMEM)?;
                 for _ in 0..need_buckets {
                     vec.try_push(BPF_HASH_EMPTY)
                         .map_err(|_| SyscallError::ENOMEM)?;
+                    seq_vec
+                        .try_push(BPF_HASH_EMPTY)
+                        .map_err(|_| SyscallError::ENOMEM)?;
                 }
                 prepared_index = Some(vec);
+                prepared_seq_index = Some(seq_vec);
             }
         }
     }
@@ -15533,7 +15792,7 @@ impl BpfMapState {
             return Err(SyscallError::EINVAL);
         }
         let is_lru = self.map_type == BPF_MAP_TYPE_LRU_HASH;
-        let (removed, retired_cap, retired_idx) = {
+        let (removed, retired_cap, retired_idx, retired_seq_idx) = {
             let mut entries = self.entries.lock();
             if check_frozen && self.frozen.load(Ordering::Acquire) {
                 return Err(SyscallError::EPERM);
@@ -15546,6 +15805,7 @@ impl BpfMapState {
         drop(removed);
         drop(retired_cap);
         drop(retired_idx);
+        drop(retired_seq_idx);
         Ok(())
     }
 
@@ -19984,12 +20244,14 @@ mod uring_wave4_tests {
             entries: spin::Mutex::new(BpfMapEntries {
                 items: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 hash_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                seq_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 lru_head: BPF_HASH_EMPTY,
                 lru_tail: BPF_HASH_EMPTY,
                 iter_head: BPF_HASH_EMPTY,
                 iter_tail: BPF_HASH_EMPTY,
                 next_seq: u32::MAX - 2,
-                batch_hint_pos: BPF_HASH_EMPTY,
+                batch_hints: [BPF_HASH_EMPTY; BPF_BATCH_HINT_SLOTS],
+                batch_hint_cursor: 0,
             }),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -20043,6 +20305,38 @@ mod uring_wave4_tests {
             roll_lru
                 .batch_lookup_step(r_cur4, false, &mut bk, &mut bv)
                 .expect("roll batch end"),
+            None
+        );
+        // Verify two interleaved readers alternating `LOOKUP_BATCH(count=1)` both
+        // resolve their cursors in O(1) via `seq_index` without interfering.
+        let mut ra = 0u32;
+        let mut rb = 0u32;
+        let mut seen_a = [0u32; 3];
+        let mut seen_b = [0u32; 3];
+        for i in 0..3 {
+            ra = roll_lru
+                .batch_lookup_step(ra, false, &mut bk, &mut bv)
+                .expect("reader A step")
+                .expect("reader A item");
+            seen_a[i] = u32::from_ne_bytes(bk);
+            rb = roll_lru
+                .batch_lookup_step(rb, false, &mut bk, &mut bv)
+                .expect("reader B step")
+                .expect("reader B item");
+            seen_b[i] = u32::from_ne_bytes(bk);
+        }
+        assert_eq!(seen_a, [2, 3, 4]);
+        assert_eq!(seen_b, [2, 3, 4]);
+        assert_eq!(
+            roll_lru
+                .batch_lookup_step(ra, false, &mut bk, &mut bv)
+                .expect("reader A end"),
+            None
+        );
+        assert_eq!(
+            roll_lru
+                .batch_lookup_step(rb, false, &mut bk, &mut bv)
+                .expect("reader B end"),
             None
         );
 
