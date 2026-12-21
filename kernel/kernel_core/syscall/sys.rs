@@ -1508,20 +1508,25 @@ pub(super) fn sys_sysinfo(
 }
 
 /// `times(buf)` (Linux x86_64 syscall 100) fast `on_cpu` variant.
+///
+/// Returns monotonic clock ticks since boot scaled to `USER_HZ = 100` Hz
+/// (`AT_CLKTCK = 100`, dividing internal 1 ms kernel ticks by 10).
 pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> SyscallResult {
-    let now_ticks = crate::time::get_ticks();
+    const MS_PER_USER_TICK: u64 = 10;
+    let now_ticks = crate::time::get_ticks() / MS_PER_USER_TICK;
     if !buf_ptr.is_null() {
         let (tgid, self_u, self_s, single_member, exited_u, exited_s, cu, cs, group) =
             crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
                 let s = p.sys_ticks as u64;
                 let u = p.cpu_time.saturating_sub(s);
+                let single_member = p.thread_group.members() <= 1;
                 let (eu, es) = p.thread_group.exited_member_ticks();
                 let (cu, cs, _) = p.thread_group.children_rusage();
                 (
                     p.tgid,
                     u,
                     s,
-                    p.thread_group.members() <= 1,
+                    single_member,
                     eu,
                     es,
                     cu,
@@ -1534,13 +1539,14 @@ pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> 
                     let p = proc_arc.lock();
                     let s = p.sys_ticks as u64;
                     let u = p.cpu_time.saturating_sub(s);
+                    let single_member = p.thread_group.members() <= 1;
                     let (eu, es) = p.thread_group.exited_member_ticks();
                     let (cu, cs, _) = p.thread_group.children_rusage();
                     (
                         p.tgid,
                         u,
                         s,
-                        p.thread_group.members() <= 1,
+                        single_member,
                         eu,
                         es,
                         cu,
@@ -1559,10 +1565,10 @@ pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> 
             thread_group_user_sys_ticks_total(tgid, &group)
         };
         let tms = Tms {
-            tms_utime: total_u as i64,
-            tms_stime: total_s as i64,
-            tms_cutime: cu as i64,
-            tms_cstime: cs as i64,
+            tms_utime: (total_u / MS_PER_USER_TICK) as i64,
+            tms_stime: (total_s / MS_PER_USER_TICK) as i64,
+            tms_cutime: (cu / MS_PER_USER_TICK) as i64,
+            tms_cstime: (cs / MS_PER_USER_TICK) as i64,
         };
         let bytes = tms.to_le_bytes();
         crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf_ptr, &bytes)
@@ -1573,10 +1579,12 @@ pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> 
 
 /// `times(buf)` (Linux x86_64 syscall 100).
 ///
-/// Returns monotonic clock ticks since boot (at `AT_CLKTCK = 1000` Hz).
+/// Returns monotonic clock ticks since boot scaled to `USER_HZ = 100` Hz
+/// (`AT_CLKTCK = 100`, dividing internal 1 ms kernel ticks by 10).
 /// Linux permits `buf == NULL` to query the monotonic tick count without writing `tms`.
 pub(super) fn sys_times(buf_ptr: *mut u8) -> SyscallResult {
-    let now_ticks = crate::time::get_ticks();
+    const MS_PER_USER_TICK: u64 = 10;
+    let now_ticks = crate::time::get_ticks() / MS_PER_USER_TICK;
     if !buf_ptr.is_null() {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let (tgid, self_u, self_s, single_member, exited_u, exited_s, cu, cs, group) =
@@ -1584,13 +1592,14 @@ pub(super) fn sys_times(buf_ptr: *mut u8) -> SyscallResult {
                 let p = proc_arc.lock();
                 let s = p.sys_ticks as u64;
                 let u = p.cpu_time.saturating_sub(s);
+                let single_member = p.thread_group.members() <= 1;
                 let (eu, es) = p.thread_group.exited_member_ticks();
                 let (cu, cs, _) = p.thread_group.children_rusage();
                 (
                     p.tgid,
                     u,
                     s,
-                    p.thread_group.members() <= 1,
+                    single_member,
                     eu,
                     es,
                     cu,
@@ -1608,10 +1617,10 @@ pub(super) fn sys_times(buf_ptr: *mut u8) -> SyscallResult {
             thread_group_user_sys_ticks_total(tgid, &group)
         };
         let tms = Tms {
-            tms_utime: total_u as i64,
-            tms_stime: total_s as i64,
-            tms_cutime: cu as i64,
-            tms_cstime: cs as i64,
+            tms_utime: (total_u / MS_PER_USER_TICK) as i64,
+            tms_stime: (total_s / MS_PER_USER_TICK) as i64,
+            tms_cutime: (cu / MS_PER_USER_TICK) as i64,
+            tms_cstime: (cs / MS_PER_USER_TICK) as i64,
         };
         let bytes = tms.to_le_bytes();
         crate::usercopy::copy_to_user_safe(buf_ptr, &bytes).map_err(|_| SyscallError::EFAULT)?;

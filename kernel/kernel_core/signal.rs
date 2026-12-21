@@ -2923,7 +2923,7 @@ fn send_signal_inner_with_arc(
                     DeliveryMode::AnyUnblocked,
                 )
                 .is_some();
-            let wake_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
+            let wake_sleeping = proc.is_sleep_armed()
                 && !proc.sleep_uninterruptible.load(Ordering::Acquire)
                 && !proc.stopped
                 && !proc.ptrace_stopped;
@@ -2941,6 +2941,7 @@ fn send_signal_inner_with_arc(
                 if should_wake {
                     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
                         proc.sleep_until_tick.store(0, Ordering::Release);
+                        proc.sleep_until_ns.store(0, Ordering::Release);
                     }
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(crate::get_ticks());
@@ -2954,8 +2955,8 @@ fn send_signal_inner_with_arc(
                 // Wave 4 (Linux ptrace(2)): Ignored signals still stop a traced
                 // thread for debugger observation/substitution before disposition
                 // is applied. Retain pending and wake if unblocked.
-                let is_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
-                    && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+                let is_sleeping =
+                    proc.is_sleep_armed() && !proc.sleep_uninterruptible.load(Ordering::Acquire);
                 if (proc.blocked & signal.bit() == 0
                     || uncatchable_mask() & signal.bit() != 0
                     || proc.sigwait_mask & signal.bit() != 0)
@@ -2965,6 +2966,7 @@ fn send_signal_inner_with_arc(
                 {
                     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
                         proc.sleep_until_tick.store(0, Ordering::Release);
+                        proc.sleep_until_ns.store(0, Ordering::Release);
                     }
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(crate::get_ticks());
@@ -2988,14 +2990,15 @@ fn send_signal_inner_with_arc(
                 // MUST stop for ptrace signal-delivery-stop BEFORE applying its
                 // default Terminate/Stop disposition, allowing the debugger to
                 // observe, modify, or suppress the signal.
-                let is_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
-                    && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+                let is_sleeping =
+                    proc.is_sleep_armed() && !proc.sleep_uninterruptible.load(Ordering::Acquire);
                 if (proc.state == ProcessState::Blocked || is_sleeping)
                     && !proc.stopped
                     && !proc.ptrace_stopped
                 {
                     if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
                         proc.sleep_until_tick.store(0, Ordering::Release);
+                        proc.sleep_until_ns.store(0, Ordering::Release);
                     }
                     if proc.state == ProcessState::Blocked {
                         proc.enter_ready_at(crate::get_ticks());
@@ -3013,11 +3016,12 @@ fn send_signal_inner_with_arc(
                 // Wake a task actively awaiting this signal in `rt_sigtimedwait`.
                 if (proc.sigwait_mask & signal.bit()) != 0 && !proc.stopped && !proc.ptrace_stopped
                 {
-                    let is_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                    let is_sleeping = proc.is_sleep_armed()
                         && !proc.sleep_uninterruptible.load(Ordering::Acquire);
                     if proc.state == ProcessState::Blocked || is_sleeping {
                         if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
                             proc.sleep_until_tick.store(0, Ordering::Release);
+                            proc.sleep_until_ns.store(0, Ordering::Release);
                         }
                         if proc.state == ProcessState::Blocked {
                             proc.enter_ready_at(crate::get_ticks());

@@ -4088,15 +4088,102 @@ impl Inode for ProcStatInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let ticks = time::get_ticks();
-        let btime = time::boot_time_secs();
+        const MS_PER_USER_TICK: u64 = 10;
+        let online_mask = {
+            let mask = process::sched_online_cpu_mask();
+            if mask == 0 {
+                1u64
+            } else {
+                mask
+            }
+        };
+
+        let mut total = process::CpuTimeStats::default();
+        let mut m = online_mask;
+        while m != 0 {
+            let cpu = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let st = process::cpu_time_stats(cpu);
+            total.user_ticks = total.user_ticks.saturating_add(st.user_ticks);
+            total.nice_ticks = total.nice_ticks.saturating_add(st.nice_ticks);
+            total.system_ticks = total.system_ticks.saturating_add(st.system_ticks);
+            total.idle_ticks = total.idle_ticks.saturating_add(st.idle_ticks);
+            total.iowait_ticks = total.iowait_ticks.saturating_add(st.iowait_ticks);
+            total.irq_ticks = total.irq_ticks.saturating_add(st.irq_ticks);
+            total.softirq_ticks = total.softirq_ticks.saturating_add(st.softirq_ticks);
+        }
+
         let mut out = AdmittedString::new(HeapClass::Procfs);
         write!(
             &mut out,
-            "cpu  0 0 {} 0 0 0 0 0 0 0\n\
-             cpu0 0 0 {} 0 0 0 0 0 0 0\n\
-             intr 0\nctxt 0\nbtime {}\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n",
-            ticks, ticks, btime
+            "cpu  {} {} {} {} {} {} {} 0 0 0\n",
+            total.user_ticks / MS_PER_USER_TICK,
+            total.nice_ticks / MS_PER_USER_TICK,
+            total.system_ticks / MS_PER_USER_TICK,
+            total.idle_ticks / MS_PER_USER_TICK,
+            total.iowait_ticks / MS_PER_USER_TICK,
+            total.irq_ticks / MS_PER_USER_TICK,
+            total.softirq_ticks / MS_PER_USER_TICK,
+        )
+        .map_err(|_| FsError::NoMem)?;
+
+        let mut m = online_mask;
+        while m != 0 {
+            let cpu = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let st = process::cpu_time_stats(cpu);
+            write!(
+                &mut out,
+                "cpu{} {} {} {} {} {} {} {} 0 0 0\n",
+                cpu,
+                st.user_ticks / MS_PER_USER_TICK,
+                st.nice_ticks / MS_PER_USER_TICK,
+                st.system_ticks / MS_PER_USER_TICK,
+                st.idle_ticks / MS_PER_USER_TICK,
+                st.iowait_ticks / MS_PER_USER_TICK,
+                st.irq_ticks / MS_PER_USER_TICK,
+                st.softirq_ticks / MS_PER_USER_TICK,
+            )
+            .map_err(|_| FsError::NoMem)?;
+        }
+
+        let mut procs_running: u64 = 0;
+        let mut procs_blocked: u64 = 0;
+        {
+            let table = PROCESS_TABLE.read();
+            for slot in table.iter() {
+                let Some(proc_arc) = slot.as_ref() else {
+                    continue;
+                };
+                if let Some(p) = proc_arc.try_lock() {
+                    if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+                        continue;
+                    }
+                    if p.sleep_uninterruptible.load(Ordering::Acquire) {
+                        procs_blocked = procs_blocked.saturating_add(1);
+                    } else if matches!(p.state, ProcessState::Ready | ProcessState::Running)
+                        && !p.is_sched_stopped()
+                        && !p.is_sleep_armed()
+                    {
+                        procs_running = procs_running.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let intr = process::total_interrupts();
+        let ctxt = process::total_context_switches();
+        let btime = time::boot_time_secs();
+        let processes = process::total_processes_created().max(1);
+        write!(
+            &mut out,
+            "intr {}\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\n",
+            intr,
+            ctxt,
+            btime,
+            processes,
+            procs_running.max(1),
+            procs_blocked,
         )
         .map_err(|_| FsError::NoMem)?;
         read_from_content(out.as_str(), offset, buf)
@@ -10051,6 +10138,13 @@ fn generate_status(
             ProcessState::Stopped => ('T', "stopped"),
             _ if process.ptrace_stopped => ('t', "tracing stop"),
             _ if process.stopped => ('T', "stopped"),
+            ProcessState::Ready | ProcessState::Running if process.is_sleep_armed() => {
+                if process.sleep_uninterruptible.load(Ordering::Acquire) {
+                    ('D', "disk sleep")
+                } else {
+                    ('S', "sleeping")
+                }
+            }
             ProcessState::Ready | ProcessState::Running => ('R', "running"),
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => {
                 ('S', "sleeping")
@@ -10145,6 +10239,7 @@ fn generate_status(
 ///
 /// Now uses real process data
 fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<AdmittedString, FsError> {
+    const MS_PER_USER_TICK: u64 = 10;
     // Snapshot the exact bound process object.
     let snapshot = {
         let process = bound.lock();
@@ -10155,20 +10250,36 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ProcessState::Stopped => 'T',
             _ if process.ptrace_stopped => 't',
             _ if process.stopped => 'T',
+            ProcessState::Ready | ProcessState::Running if process.is_sleep_armed() => {
+                if process.sleep_uninterruptible.load(Ordering::Acquire) {
+                    'D'
+                } else {
+                    'S'
+                }
+            }
             ProcessState::Ready | ProcessState::Running => 'R',
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => 'S',
         };
+        let sys_ms = process.sys_ticks as u64;
+        let user_ms = process.cpu_time.saturating_sub(sys_ms);
+        let (cu_ms, cs_ms, _) = process.thread_group.children_rusage();
         (
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
                 .map_err(|_| FsError::NoMem)?,
             state_char,
-            process.cpu_time,
+            user_ms / MS_PER_USER_TICK,
+            sys_ms / MS_PER_USER_TICK,
+            cu_ms / MS_PER_USER_TICK,
+            cs_ms / MS_PER_USER_TICK,
             process.priority,
-            process.created_at,
+            process.nice,
+            process.created_at / MS_PER_USER_TICK,
+            process.last_cpu,
         )
     };
 
-    let (name, state_char, utime, priority, starttime) = snapshot;
+    let (name, state_char, utime, stime, cutime, cstime, priority, nice, starttime, processor) =
+        snapshot;
     // G8: the parent, process group and num_threads of a thread are
     // its group's.
     let group = task_group_fields(identity, bound)?;
@@ -10184,9 +10295,14 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             pgrp: group.ns_tgid,
             session: group.ns_tgid,
             utime,
+            stime,
+            cutime,
+            cstime,
             priority,
+            nice,
             num_threads: group.threads,
             starttime,
+            processor,
         },
     )
     .map_err(|_| FsError::NoMem)?;
@@ -10201,27 +10317,37 @@ struct StatLine<'a> {
     ppid: usize,
     pgrp: usize,
     session: usize,
-    /// CPU time accumulated in clock ticks (`AT_CLKTCK = 1000` Hz),
-    /// emitted as proc(5) field 14 (`utime`).
+    /// User CPU time in clock ticks (`USER_HZ = 100` Hz), field 14 (`utime`).
     utime: u64,
+    /// Kernel CPU time in clock ticks (`USER_HZ = 100` Hz), field 15 (`stime`).
+    stime: u64,
+    /// Waited-for children user CPU time (`USER_HZ = 100` Hz), field 16 (`cutime`).
+    cutime: u64,
+    /// Waited-for children kernel CPU time (`USER_HZ = 100` Hz), field 17 (`cstime`).
+    cstime: u64,
     priority: u8,
+    /// Process nice value (`-20..=19`), field 19 (`nice`).
+    nice: i32,
     num_threads: usize,
-    /// Process creation timestamp in ticks since boot (`created_at` ms at 1000 Hz)
-    /// emitted as proc(5) field 22 (`starttime`).
+    /// Process creation timestamp in ticks since boot (`USER_HZ = 100` Hz), field 22 (`starttime`).
     starttime: u64,
+    /// Last executed CPU number, field 39 (`processor`).
+    processor: u32,
 }
 
-/// Fields 23..=52 of proc(5) (vsize .. exit_code); none is tracked.
-const STAT_UNTRACKED_TAIL_FIELDS: usize = 30;
+/// Fields 23..=38 of proc(5) (vsize .. exit_signal); untracked.
+const STAT_UNTRACKED_MID_FIELDS: usize = 16;
+/// Fields 40..=52 of proc(5) (rt_priority .. exit_code); untracked.
+const STAT_UNTRACKED_TAIL_FIELDS: usize = 13;
 
 /// Write one 52-field Linux stat line. Untracked fields are 0 (tpgid -1).
 /// Fields 1-22: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt
 /// cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads
-/// itrealvalue starttime.
+/// itrealvalue starttime. Field 39: processor.
 fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Result {
     write!(
         out,
-        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} 0 0 0 {} 0 {} 0 {}",
+        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {} {} 0 {}",
         line.pid,
         line.comm,
         line.state,
@@ -10229,10 +10355,18 @@ fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Resu
         line.pgrp,
         line.session,
         line.utime,
+        line.stime,
+        line.cutime,
+        line.cstime,
         line.priority,
+        line.nice,
         line.num_threads,
         line.starttime,
     )?;
+    for _ in 0..STAT_UNTRACKED_MID_FIELDS {
+        out.write_str(" 0")?;
+    }
+    write!(out, " {}", line.processor)?;
     for _ in 0..STAT_UNTRACKED_TAIL_FIELDS {
         out.write_str(" 0")?;
     }
@@ -11188,14 +11322,23 @@ fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> &str {
 /// Format: uptime_seconds idle_seconds
 fn generate_uptime() -> Result<AdmittedString, FsError> {
     let ticks = time::get_ticks();
-    // Assuming timer runs at 1000 Hz (1 tick = 1 ms)
+    // Internal kernel ticks run at 1000 Hz (1 tick = 1 ms).
     let uptime_secs = ticks / 1000;
     let uptime_frac = (ticks % 1000) / 10; // Two decimal places
 
-    // Idle time is approximated as a portion of uptime (simplified)
-    // In a real system, this would track actual CPU idle time
-    let idle_secs = uptime_secs / 2; // Rough approximation
-    let idle_frac = uptime_frac;
+    // Sum idle milliseconds across all online CPUs (matching Linux /proc/uptime).
+    let mut online_mask = process::sched_online_cpu_mask();
+    if online_mask == 0 {
+        online_mask = 1u64;
+    }
+    let mut total_idle_ms = 0u64;
+    while online_mask != 0 {
+        let cpu = online_mask.trailing_zeros() as usize;
+        online_mask &= online_mask - 1;
+        total_idle_ms = total_idle_ms.saturating_add(process::cpu_time_stats(cpu).idle_ticks);
+    }
+    let idle_secs = total_idle_ms / 1000;
+    let idle_frac = (total_idle_ms % 1000) / 10;
 
     try_format_content(format_args!(
         "{}.{:02} {}.{:02}\n",
@@ -11448,9 +11591,14 @@ mod thread_listing_tests {
                 pgrp: 5,
                 session: 5,
                 utime: 17,
+                stime: 9,
+                cutime: 4,
+                cstime: 2,
                 priority: 120,
+                nice: -5,
                 num_threads: 3,
                 starttime: 42,
+                processor: 3,
             },
         )
         .expect("stat line");
@@ -11465,11 +11613,15 @@ mod thread_listing_tests {
         assert_eq!(fields[5], "5", "field 6: session");
         assert_eq!(fields[7], "-1", "field 8: tpgid");
         assert_eq!(fields[13], "17", "field 14: utime");
+        assert_eq!(fields[14], "9", "field 15: stime");
+        assert_eq!(fields[15], "4", "field 16: cutime");
+        assert_eq!(fields[16], "2", "field 17: cstime");
         assert_eq!(fields[17], "120", "field 18: priority");
-        assert_eq!(fields[18], "0", "field 19: nice");
+        assert_eq!(fields[18], "-5", "field 19: nice");
         assert_eq!(fields[19], "3", "field 20: num_threads");
         assert_eq!(fields[20], "0", "field 21: itrealvalue");
         assert_eq!(fields[21], "42", "field 22: starttime");
+        assert_eq!(fields[38], "3", "field 39: processor");
     }
 
     // lint-fallible-fn: INFALLIBLE-OK(hosted test helper; at most 512 bytes)
@@ -12774,5 +12926,189 @@ mod thread_listing_tests {
             .expect("parse btime");
         assert_eq!(btime, kernel_core::time::boot_time_secs());
         assert!(btime >= EPOCH - 60 && btime <= EPOCH);
+    }
+
+    #[test]
+    fn procfs_stat_multi_cpu_user_hz_and_process_counters() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Snapshot baselines before bumping per-CPU stats and simulating 2 online CPUs.
+        struct OnlineMaskRestore;
+        impl Drop for OnlineMaskRestore {
+            fn drop(&mut self) {
+                process::set_test_online_cpu_mask_override(0);
+            }
+        }
+        let _restore_mask = OnlineMaskRestore;
+        process::set_test_online_cpu_mask_override(0b11);
+
+        let before0 = process::cpu_time_stats(0);
+        let before1 = process::cpu_time_stats(1);
+        let before_intr = process::total_interrupts();
+        let before_ctxt = process::total_context_switches();
+
+        // Add exact multiples of 10 ms (1 USER_HZ jiffy = 10 ms).
+        process::note_cpu_user_ticks(0, 40, false); // +4 user
+        process::note_cpu_user_ticks(0, 20, true); // +2 nice
+        process::note_cpu_system_ticks(0, 10); // +1 system
+        process::note_cpu_idle_ticks(0, 300); // +30 idle
+        process::note_cpu_idle_ticks(1, 500); // +50 idle
+        process::note_cpu_interrupt(0);
+        process::note_cpu_interrupt(1);
+        process::note_context_switch(0);
+
+        let proc_fs = ProcFs::try_new().expect("create procfs");
+        let root = proc_fs.root_inode();
+        let stat_inode = proc_fs.lookup(&root, "stat").expect("/proc/stat");
+        let mut buf = [0u8; 4096];
+        let len = stat_inode.read_at(0, &mut buf).expect("read /proc/stat");
+        let text = core::str::from_utf8(&buf[..len]).expect("utf8 /proc/stat");
+
+        let parse_cpu = |prefix: &str| -> Vec<u64> {
+            let line = text
+                .lines()
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing line '{prefix}' in:\n{text}"));
+            line.split_whitespace()
+                .skip(1)
+                .map(|tok| tok.parse::<u64>().expect("parse cpu tick"))
+                .collect()
+        };
+
+        let agg = parse_cpu("cpu  ");
+        let c0 = parse_cpu("cpu0 ");
+        let c1 = parse_cpu("cpu1 ");
+        assert_eq!(agg.len(), 10);
+        assert_eq!(c0.len(), 10);
+        assert_eq!(c1.len(), 10);
+
+        assert_eq!(c0[0], (before0.user_ticks + 40) / 10);
+        assert_eq!(c0[1], (before0.nice_ticks + 20) / 10);
+        assert_eq!(c0[2], (before0.system_ticks + 10) / 10);
+        assert_eq!(c0[3], (before0.idle_ticks + 300) / 10);
+        assert_eq!(c1[3], (before1.idle_ticks + 500) / 10);
+        // Aggregate line reflects all online CPUs (user/nice/system/idle >= c0 + c1).
+        assert!(agg[3] >= c0[3] + c1[3]);
+
+        let parse_kv = |key: &str| -> u64 {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_else(|| panic!("missing '{key}' in /proc/stat"))
+                .trim()
+                .parse()
+                .expect("parse scalar")
+        };
+        assert!(parse_kv("intr ") >= before_intr + 2);
+        assert!(parse_kv("ctxt ") >= before_ctxt + 1);
+        assert!(parse_kv("processes ") >= 1);
+        assert!(parse_kv("procs_running ") >= 1);
+    }
+
+    #[test]
+    fn procfs_pid_status_and_stat_report_sleeping_for_armed_nanosleep_and_last_cpu() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let root_user_ns = user_namespace::ROOT_USER_NAMESPACE.clone();
+        let pid = {
+            let table = PROCESS_TABLE.read();
+            (128..384)
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("free pid slot")
+        };
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("nano-sleeper", ""),
+            120,
+        )
+        .expect("create sleeper pcb");
+        {
+            let mut g = proc_arc.lock();
+            g.state = ProcessState::Running;
+            g.user_ns = root_user_ns.clone();
+            g.user_ns_for_children = root_user_ns.clone();
+            g.cpu_time = 250; // 150 ms user + 100 ms sys => utime=15, stime=10 at USER_HZ=100
+            g.sys_ticks = 100;
+            g.nice = 5;
+            g.last_cpu = 2;
+            g.sleep_until_tick.store(999_999, Ordering::Release);
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= pid {
+                let missing = pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= pid {
+                    table.push_reserved(None).expect("push none");
+                }
+            }
+            table[pid] = Some(proc_arc.clone());
+        }
+        struct TableCleanup(usize, Option<usize>);
+        impl Drop for TableCleanup {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                PROCESS_TABLE.lock()[self.0] = None;
+            }
+        }
+        let prev_cur = process::current_pid();
+        let _cleanup = TableCleanup(pid, prev_cur);
+        process::set_current_pid(Some(pid));
+
+        let proc_fs = ProcFs::try_new().expect("create procfs");
+        let root = proc_fs.root_inode();
+        let dir = proc_fs
+            .lookup(&root, &pid.to_string())
+            .expect("/proc/<pid>");
+        let status_inode = proc_fs.lookup(&dir, "status").expect("status");
+        let stat_inode = proc_fs.lookup(&dir, "stat").expect("stat");
+
+        // 1) sleep_until_tick armed while state == Running -> S (sleeping)
+        let status_s = read_all(&status_inode);
+        assert!(
+            status_s.contains("State:\tS (sleeping)\n"),
+            "expected S (sleeping), got:\n{status_s}"
+        );
+        let stat_s = read_all(&stat_inode);
+        let fields: Vec<&str> = stat_s.trim_end().split(' ').collect();
+        assert_eq!(fields.len(), 52);
+        assert_eq!(fields[2], "S", "field 3 state while sleep_until_tick armed");
+        assert_eq!(fields[13], "15", "field 14 utime (150ms / 10)");
+        assert_eq!(fields[14], "10", "field 15 stime (100ms / 10)");
+        assert_eq!(fields[18], "5", "field 19 nice");
+        assert_eq!(fields[38], "2", "field 39 processor (last_cpu)");
+
+        // 2) sleep_until_ns armed only -> still S (sleeping)
+        {
+            let g = proc_arc.lock();
+            g.sleep_until_tick.store(0, Ordering::Release);
+            g.sleep_until_ns.store(5_000_000_000, Ordering::Release);
+        }
+        assert!(read_all(&status_inode).contains("State:\tS (sleeping)\n"));
+        assert_eq!(
+            read_all(&stat_inode).trim_end().split(' ').nth(2).unwrap(),
+            "S"
+        );
+
+        // 3) uninterruptible sleep -> D (disk sleep)
+        proc_arc
+            .lock()
+            .sleep_uninterruptible
+            .store(true, Ordering::Release);
+        assert!(read_all(&status_inode).contains("State:\tD (disk sleep)\n"));
+
+        // 4) disarmed -> R (running)
+        {
+            let g = proc_arc.lock();
+            g.sleep_uninterruptible.store(false, Ordering::Release);
+            g.sleep_until_ns.store(0, Ordering::Release);
+        }
+        assert!(read_all(&status_inode).contains("State:\tR (running)\n"));
+        assert_eq!(
+            read_all(&stat_inode).trim_end().split(' ').nth(2).unwrap(),
+            "R"
+        );
     }
 }

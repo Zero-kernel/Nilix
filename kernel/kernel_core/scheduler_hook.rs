@@ -441,6 +441,8 @@ pub fn register_resched_callback(cb: ReschedCallback) {
 /// executing in Ring 3 (`true`) or kernel Ring 0 (`false`).
 static CURRENT_TICK_USER_MODE: [AtomicBool; cpu_local::max_cpus()] =
     [const { AtomicBool::new(false) }; cpu_local::max_cpus()];
+static CURRENT_TICK_DELTA: [AtomicU64; cpu_local::max_cpus()] =
+    [const { AtomicU64::new(1) }; cpu_local::max_cpus()];
 
 /// Query whether the timer tick currently executing on this CPU interrupted
 /// Ring 3 user mode (`true`) or Ring 0 kernel mode (`false`).
@@ -452,17 +454,40 @@ pub fn current_tick_in_user_mode() -> bool {
         .is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Query elapsed millisecond ticks represented by the timer tick currently
+/// executing on this CPU (normally `1`, or `> 1` when exiting `NO_HZ_IDLE`).
+#[inline]
+pub fn current_tick_delta() -> u64 {
+    let cpu_id = cpu_local::current_cpu_id();
+    CURRENT_TICK_DELTA
+        .get(cpu_id)
+        .map_or(1, |delta| delta.load(Ordering::Relaxed).max(1))
+}
+
 /// Record whether the interrupted frame was Ring 3 user mode and invoke the
 /// scheduler tick callbacks.
 #[inline]
 pub fn on_scheduler_tick_with_mode(in_user_mode: bool) {
+    on_scheduler_tick_with_mode_and_delta(in_user_mode, 1);
+}
+
+/// Record interrupted execution mode and elapsed tick count (for `NO_HZ_IDLE`
+/// catchup accounting) and invoke the scheduler tick callbacks.
+#[inline]
+pub fn on_scheduler_tick_with_mode_and_delta(in_user_mode: bool, delta_ticks: u64) {
     let cpu_id = cpu_local::current_cpu_id();
     if let Some(flag) = CURRENT_TICK_USER_MODE.get(cpu_id) {
         flag.store(in_user_mode, Ordering::Relaxed);
     }
+    if let Some(delta) = CURRENT_TICK_DELTA.get(cpu_id) {
+        delta.store(delta_ticks.max(1), Ordering::Relaxed);
+    }
     on_scheduler_tick();
     if let Some(flag) = CURRENT_TICK_USER_MODE.get(cpu_id) {
         flag.store(false, Ordering::Relaxed);
+    }
+    if let Some(delta) = CURRENT_TICK_DELTA.get(cpu_id) {
+        delta.store(1, Ordering::Relaxed);
     }
 }
 

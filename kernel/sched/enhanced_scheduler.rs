@@ -1369,21 +1369,22 @@ fn terminal_needs_idle(state: ProcessState, teardown_done: bool, irq_kill_pendin
 }
 
 #[inline]
-fn defer_current_tick(pid: Pid, in_user_mode: bool) {
+fn defer_current_tick(pid: Pid, in_user_mode: bool, delta_ticks: u64) {
     let generation = CURRENT_GENERATION[current_cpu_id()].load(Ordering::Acquire);
     if generation == 0 {
         current_cpu().set_need_resched();
         return;
     }
+    let delta = delta_ticks.max(1);
     let cpu_id = current_cpu_id();
     let slot = unsafe { &mut *TICK_DEBT[cpu_id].0.get() };
     if slot.0 == 0 || (slot.0 == pid && slot.1 == generation) {
         slot.0 = pid;
         slot.1 = generation;
         if in_user_mode {
-            slot.2 = slot.2.saturating_add(1);
+            slot.2 = slot.2.saturating_add(delta);
         } else {
-            slot.3 = slot.3.saturating_add(1);
+            slot.3 = slot.3.saturating_add(delta);
         }
         TICK_DEBT_PENDING[cpu_id].store(true, Ordering::Release);
         current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
@@ -1432,6 +1433,8 @@ fn drain_tick_debt_before_switch() -> bool {
             *slot = (0, 0, 0, 0);
             TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
             current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
+            process::note_cpu_user_ticks(cpu_id, user_ticks, false);
+            process::note_cpu_system_ticks(cpu_id, sys_ticks);
             return true;
         }
         Some(Some(pcb)) => pcb,
@@ -1446,6 +1449,29 @@ fn drain_tick_debt_before_switch() -> bool {
         *slot = (0, 0, 0, 0);
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
+        process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
+        process::note_cpu_system_ticks(cpu_id, sys_ticks);
+        return true;
+    }
+    if proc.is_sleep_armed()
+        || proc.is_sched_stopped()
+        || !matches!(proc.state, ProcessState::Running | ProcessState::Ready)
+    {
+        *slot = (0, 0, 0, 0);
+        TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
+        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
+        // Any deferred Ring-3 user ticks definitely interrupted user execution
+        // before the task armed sleep/blocked; only deferred Ring-0 sys ticks
+        // may have fired while parked in sleep/block and are credited as idle.
+        if user_ticks > 0 {
+            let user_ns = TICK_NS.saturating_mul(user_ticks);
+            process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
+            proc.cpu_time = proc.cpu_time.saturating_add(user_ticks);
+            proc.thread_group
+                .account_cpu_itimer_tick(proc.tgid, user_ns, 0);
+            cgroup::account_cpu_time(proc.cgroup_id, user_ns);
+        }
+        process::note_cpu_idle_ticks(cpu_id, sys_ticks);
         return true;
     }
     // Consume only after identity and lifecycle validation. Nothing below may
@@ -1454,6 +1480,8 @@ fn drain_tick_debt_before_switch() -> bool {
     TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
     current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     let ns = TICK_NS.saturating_mul(ticks);
+    process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
+    process::note_cpu_system_ticks(cpu_id, sys_ticks);
     proc.cpu_time = proc.cpu_time.saturating_add(ticks);
     proc.sys_ticks = proc
         .sys_ticks
@@ -4519,6 +4547,7 @@ impl Scheduler {
     fn current_task_may_consume_tick(proc: &Process) -> bool {
         proc.on_cpu.load(Ordering::Acquire)
             && !proc.is_sched_stopped()
+            && !proc.is_sleep_armed()
             && matches!(proc.state, ProcessState::Running | ProcessState::Ready)
     }
 
@@ -4552,6 +4581,7 @@ impl Scheduler {
             // pass too. One atomic add and, once a period, one store; no
             // lock and no allocation.
             let cpu_id = current_cpu_id();
+            let tick_delta = kernel_core::current_tick_delta();
             steal_hint::hint().tick(cpu_id, LOAD_BALANCE_INTERVAL_TICKS);
 
             // Cgroup v2 cpu.max replenishment & global RT bandwidth replenishment:
@@ -4618,6 +4648,7 @@ impl Scheduler {
                 // The timer-kill handoff owns this still-on-CPU task until a
                 // replacement context is saved. Do not let quantum expiry
                 // resurrect its provisional Zombie/Blocked state.
+                process::note_cpu_idle_ticks(cpu_id, tick_delta);
                 current_cpu().set_need_resched();
                 return;
             }
@@ -4625,7 +4656,7 @@ impl Scheduler {
             let in_user_mode = kernel_core::current_tick_in_user_mode();
             let current_pcb = current_pid.and_then(|pid| process::try_get_process(pid).flatten());
             if current_pid.is_some() && current_pcb.is_none() {
-                defer_current_tick(current_pid.unwrap(), in_user_mode);
+                defer_current_tick(current_pid.unwrap(), in_user_mode, tick_delta);
                 return;
             }
             if let Some(pcb) = current_pcb {
@@ -4643,7 +4674,7 @@ impl Scheduler {
                 let mut proc = match pcb.try_lock() {
                     Some(guard) => guard,
                     None => {
-                        defer_current_tick(current_pid.unwrap(), in_user_mode);
+                        defer_current_tick(current_pid.unwrap(), in_user_mode, tick_delta);
                         return;
                     }
                 };
@@ -4655,18 +4686,24 @@ impl Scheduler {
                 // enter_ready_at(). Blocked/stopped and stale-current tasks use
                 // the same fail-closed path.
                 if !Self::current_task_may_consume_tick(&proc) {
+                    process::note_cpu_idle_ticks(cpu_id, tick_delta);
                     current_cpu().set_need_resched();
                     return;
                 }
 
                 let (debt_user, debt_sys) = take_current_tick_debt(proc.pid, proc.generation);
-                let accounted_user = debt_user.saturating_add(u64::from(in_user_mode));
-                let accounted_sys = debt_sys.saturating_add(u64::from(!in_user_mode));
+                let accounted_user =
+                    debt_user.saturating_add(if in_user_mode { tick_delta } else { 0 });
+                let accounted_sys =
+                    debt_sys.saturating_add(if !in_user_mode { tick_delta } else { 0 });
                 let accounted_ticks = accounted_user.saturating_add(accounted_sys);
                 let accounted_ns = TICK_NS.saturating_mul(accounted_ticks);
 
-                // Always account CPU time, user/sys split, CPU itimers, and hierarchical
-                // cgroup cpu.max quota (including for SCHED_FIFO tasks with unlimited time_slice).
+                // Account per-CPU user/nice/system ticks for `/proc/stat`,
+                // plus per-task CPU time, user/sys split, CPU itimers, and
+                // hierarchical cgroup cpu.max quota (including for SCHED_FIFO).
+                process::note_cpu_user_ticks(cpu_id, accounted_user, proc.nice > 0);
+                process::note_cpu_system_ticks(cpu_id, accounted_sys);
                 proc.cpu_time = proc.cpu_time.saturating_add(accounted_ticks);
                 proc.sys_ticks = proc
                     .sys_ticks
@@ -4946,6 +4983,8 @@ impl Scheduler {
                         }
                     }
                 }
+            } else {
+                process::note_cpu_idle_ticks(cpu_id, tick_delta);
             }
 
             // 最后更新调度器统计（无锁 per-CPU 计数器）
@@ -5713,6 +5752,7 @@ impl Scheduler {
             }
         }
         next.enter_running_at(now_tick);
+        next.last_cpu = local_cpu as u32;
         next.on_cpu.store(true, Ordering::Release);
         if !matches!(
             next.sched_class(),
@@ -6276,6 +6316,28 @@ pub fn run_bounded_selector_self_test() {
     }
     assert_eq!(exiting.state, ProcessState::Zombie);
     assert_eq!(exiting.time_slice, exit_slice);
+
+    // Issue #391: A task parked in `nanosleep`/`clock_nanosleep` remains in
+    // `Running` + `on_cpu = true` while halted on an otherwise-idle CPU, with
+    // `sleep_until_tick` or `sleep_until_ns` armed. It must never be billed
+    // system CPU ticks while either sleep deadline guard is armed.
+    let mut sleeper = Process::new(
+        0x178_3701,
+        1,
+        alloc::string::String::from("issue-391-sleeper"),
+        120,
+    );
+    sleeper.enter_running_at(0);
+    sleeper.on_cpu.store(true, Ordering::Release);
+    assert!(Scheduler::current_task_may_consume_tick(&sleeper));
+    sleeper.sleep_until_tick.store(100, Ordering::Release);
+    assert!(!Scheduler::current_task_may_consume_tick(&sleeper));
+    sleeper.sleep_until_tick.store(0, Ordering::Release);
+    assert!(Scheduler::current_task_may_consume_tick(&sleeper));
+    sleeper.sleep_until_ns.store(50_000_000, Ordering::Release);
+    assert!(!Scheduler::current_task_may_consume_tick(&sleeper));
+    sleeper.sleep_until_ns.store(0, Ordering::Release);
+    assert!(Scheduler::current_task_may_consume_tick(&sleeper));
 
     // Production terminal/idle eligibility never abandons a live
     // task or incomplete synchronous teardown, and never edits its on_cpu gate.
