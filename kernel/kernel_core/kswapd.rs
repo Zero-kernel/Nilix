@@ -342,10 +342,94 @@ where
     out
 }
 
+const KSWAPD_PROACTIVE_TRIM_MAX_ROUNDS: usize = 8;
+const KSWAPD_PROACTIVE_TRIM_BATCH_MAX: usize = 64;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KswapdProactiveTrimOutcome {
+    reclaimed: usize,
+    rounds_run: usize,
+    still_active: bool,
+    backoff_needed: bool,
+}
+
+/// Pure bounded proactive page-cache trim driver with watermark hysteresis:
+/// - A cycle starts when `needs_trim()` reports the 93.75% high watermark (or
+///   continues when `was_active` is already true).
+/// - Once active, each round computes remaining work against the 87.5% low
+///   target (`remaining_to_low()`), so reclaiming the first 64-page batch below
+///   93.75% does not prematurely exit before reaching 87.5%.
+/// - Runs at most `KSWAPD_PROACTIVE_TRIM_MAX_ROUNDS` batches per call so the
+///   caller always rechecks physical watermarks and stop flags between cycles.
+/// - Stall/contention only requests proactive trim's OWN backoff deadline
+///   (`backoff_needed`), never touching `kswapd`'s global physical-reclaim backoff.
+fn run_kswapd_proactive_trim_cycle<FNeeds, FRem, FStop, FTrim, FYield>(
+    was_active: bool,
+    mut needs_trim: FNeeds,
+    mut remaining_to_low: FRem,
+    mut should_stop: FStop,
+    mut trim_batch: FTrim,
+    mut yield_between_rounds: FYield,
+) -> KswapdProactiveTrimOutcome
+where
+    FNeeds: FnMut() -> bool,
+    FRem: FnMut() -> usize,
+    FStop: FnMut() -> bool,
+    FTrim: FnMut(usize) -> (usize, bool),
+    FYield: FnMut(),
+{
+    let mut out = KswapdProactiveTrimOutcome::default();
+    if !was_active && !needs_trim() {
+        return out;
+    }
+
+    let mut active = true;
+    for _ in 0..KSWAPD_PROACTIVE_TRIM_MAX_ROUNDS {
+        if should_stop() {
+            active = false;
+            break;
+        }
+        let rem = remaining_to_low();
+        if rem == 0 {
+            active = false;
+            break;
+        }
+        let trim_target = rem.clamp(1, KSWAPD_PROACTIVE_TRIM_BATCH_MAX);
+        out.rounds_run += 1;
+        let (reclaimed, contended) = trim_batch(trim_target);
+        if reclaimed > 0 {
+            out.reclaimed = out.reclaimed.saturating_add(reclaimed);
+            yield_between_rounds();
+        } else {
+            if contended {
+                out.backoff_needed = true;
+                active = remaining_to_low() > 0;
+            } else {
+                // No clean reclaimable pages remain right now: exit the active
+                // trim cycle, and back off proactive trim if occupancy is still
+                // at or above the high watermark so pinned/dirty caches do not
+                // tight-loop.
+                active = false;
+                if needs_trim() {
+                    out.backoff_needed = true;
+                }
+            }
+            break;
+        }
+    }
+    if active && remaining_to_low() == 0 {
+        active = false;
+    }
+    out.still_active = active;
+    out
+}
+
 fn kswapd_thread_fn(gen: usize) -> i32 {
     let waitq = kswapd_waitq();
     let mut backoff_required = false;
     let mut reclaim_active = false;
+    let mut proactive_trim_active = false;
+    let mut proactive_trim_backoff_until_ms: u64 = 0;
     let mut remaining_sweep_budget: usize = 0;
     let mut anon_stalled_file_fallback = false;
 
@@ -361,47 +445,6 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 KSWAPD_PAGES_RECLAIMED.fetch_add(high_freed as u64, Ordering::Relaxed);
             }
         }
-        if !backoff_required && mm::page_cache::needs_proactive_trim() {
-            let mut trim_freed = 0usize;
-            let mut trim_stalled = false;
-            for _ in 0..8 {
-                if !mm::page_cache::needs_proactive_trim()
-                    || KSWAPD_GEN.load(Ordering::Acquire) != gen
-                    || kthread_should_stop()
-                    || KSWAPD_STOP_REQUESTED.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                let trim_target = mm::page_cache::proactive_trim_target().clamp(1, 64);
-                let (aged_scanned, _) = mm::page_cache::age_active_pages(trim_target);
-                let out = mm::page_cache::reclaim_pages_budgeted_with_low(
-                    trim_target,
-                    trim_target.saturating_mul(4).clamp(64, 256),
-                    true,
-                    false,
-                );
-                mm::reclaim::record_kswapd_scan(
-                    aged_scanned.saturating_add(out.scanned) as u64,
-                    out.reclaimed as u64,
-                );
-                if out.reclaimed > 0 {
-                    trim_freed = trim_freed.saturating_add(out.reclaimed);
-                    KSWAPD_PAGES_RECLAIMED.fetch_add(out.reclaimed as u64, Ordering::Relaxed);
-                    crate::force_reschedule();
-                } else {
-                    if !out.contended && trim_freed == 0 {
-                        trim_stalled = true;
-                    }
-                    break;
-                }
-            }
-            if trim_stalled {
-                let until_ms = crate::time::current_timestamp_ms()
-                    .saturating_add(KSWAPD_BACKOFF_TIMEOUT_NS / 1_000_000);
-                KSWAPD_BACKOFF_UNTIL_MS.store(until_ms, Ordering::Release);
-                backoff_required = true;
-            }
-        }
         let mem_stats = mm::FrameAllocator::new().stats();
         let wm = mm::reclaim::ZoneWatermarks::from_total_pages(mem_stats.total_physical_pages);
         let below_low = wm.needs_kswapd(mem_stats.free_physical_pages);
@@ -409,9 +452,59 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             mem_stats.total_physical_pages > 0 && mem_stats.free_physical_pages < wm.high_pages;
         reclaim_active =
             kswapd_update_reclaim_active(reclaim_active, wake_requested, below_low, below_high);
-        if !reclaim_active {
+        if reclaim_active {
+            // Normal physical-watermark pressure reclaim (including anonymous
+            // swap and slab shrinking) has strict priority over proactive
+            // page-cache trim.
+            proactive_trim_active = false;
+        } else {
             remaining_sweep_budget = 0;
             anon_stalled_file_fallback = false;
+            if !backoff_required {
+                let now_ms = crate::time::current_timestamp_ms();
+                let trim_due = proactive_trim_backoff_until_ms == 0
+                    || now_ms >= proactive_trim_backoff_until_ms;
+                if trim_due && (proactive_trim_active || mm::page_cache::needs_proactive_trim()) {
+                    proactive_trim_backoff_until_ms = 0;
+                    let trim_out = run_kswapd_proactive_trim_cycle(
+                        proactive_trim_active,
+                        mm::page_cache::needs_proactive_trim,
+                        mm::page_cache::proactive_trim_remaining,
+                        || {
+                            KSWAPD_GEN.load(Ordering::Acquire) != gen
+                                || kthread_should_stop()
+                                || KSWAPD_STOP_REQUESTED.load(Ordering::Acquire)
+                        },
+                        |trim_target| {
+                            let (aged_scanned, _) = mm::page_cache::age_active_pages(trim_target);
+                            let out = mm::page_cache::reclaim_pages_budgeted_with_low(
+                                trim_target,
+                                trim_target.saturating_mul(4).clamp(64, 256),
+                                true,
+                                false,
+                            );
+                            mm::reclaim::record_kswapd_scan(
+                                aged_scanned.saturating_add(out.scanned) as u64,
+                                out.reclaimed as u64,
+                            );
+                            (out.reclaimed, out.contended)
+                        },
+                        crate::force_reschedule,
+                    );
+                    if trim_out.reclaimed > 0 {
+                        KSWAPD_PAGES_RECLAIMED
+                            .fetch_add(trim_out.reclaimed as u64, Ordering::Relaxed);
+                    }
+                    proactive_trim_active = trim_out.still_active;
+                    if trim_out.backoff_needed {
+                        proactive_trim_backoff_until_ms =
+                            crate::time::current_timestamp_ms().saturating_add(KSWAPD_BACKOFF_MS);
+                    }
+                    if proactive_trim_active && !trim_out.backoff_needed {
+                        continue;
+                    }
+                }
+            }
         }
 
         if let Some(mut timeout_ns) = kswapd_wait_timeout_ns(reclaim_active, backoff_required) {
@@ -922,5 +1015,110 @@ mod tests {
         KSWAPD_ANON_SWAPPED_OUT.fetch_add(3, Ordering::Relaxed);
         assert_eq!(kswapd_stats().anon_swapped_out, before + 3);
         KSWAPD_ANON_SWAPPED_OUT.fetch_sub(3, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn kswapd_proactive_trim_cycle_trims_from_high_to_low_across_rounds_and_respects_round_cap() {
+        use core::cell::Cell;
+
+        // 2048-slot cache: high = 1920 (93.75%), low = 1792 (87.5%).
+        // Starting right at 1920, round 1 reclaims 64 (leaving 1856 < 1920);
+        // the active trim cycle MUST continue round 2 to reach 1792 instead of
+        // stopping after the first batch.
+        let used = Cell::new(1920usize);
+        let high_wm = 1920usize;
+        let low_target = 1792usize;
+        let mut yields = 0usize;
+
+        let out = run_kswapd_proactive_trim_cycle(
+            false,
+            || used.get() >= high_wm,
+            || used.get().saturating_sub(low_target),
+            || false,
+            |target| {
+                let take = target.min(used.get());
+                used.set(used.get() - take);
+                (take, false)
+            },
+            || yields += 1,
+        );
+        assert_eq!(used.get(), 1792);
+        assert_eq!(out.reclaimed, 128);
+        assert_eq!(out.rounds_run, 2);
+        assert_eq!(yields, 2);
+        assert!(!out.still_active);
+        assert!(!out.backoff_needed);
+
+        // Large cache needing > 8 rounds (e.g. 640 pages above low target):
+        // first call trims 8 * 64 = 512 pages and leaves `still_active = true`
+        // so kswapd rechecks physical watermarks and finishes the remaining 128
+        // on the next call even though occupancy is now below high_wm.
+        let big_used = Cell::new(15_360usize);
+        let big_high = 15_360usize;
+        let big_low = 14_720usize; // 640 pages delta
+        let pass1 = run_kswapd_proactive_trim_cycle(
+            false,
+            || big_used.get() >= big_high,
+            || big_used.get().saturating_sub(big_low),
+            || false,
+            |target| {
+                big_used.set(big_used.get() - target);
+                (target, false)
+            },
+            || {},
+        );
+        assert_eq!(pass1.rounds_run, KSWAPD_PROACTIVE_TRIM_MAX_ROUNDS);
+        assert_eq!(pass1.reclaimed, 512);
+        assert!(pass1.still_active);
+        assert!(!pass1.backoff_needed);
+        assert!(big_used.get() < big_high);
+
+        let pass2 = run_kswapd_proactive_trim_cycle(
+            pass1.still_active,
+            || big_used.get() >= big_high,
+            || big_used.get().saturating_sub(big_low),
+            || false,
+            |target| {
+                big_used.set(big_used.get() - target);
+                (target, false)
+            },
+            || {},
+        );
+        assert_eq!(pass2.rounds_run, 2);
+        assert_eq!(pass2.reclaimed, 128);
+        assert_eq!(big_used.get(), big_low);
+        assert!(!pass2.still_active);
+        assert!(!pass2.backoff_needed);
+    }
+
+    #[test]
+    fn kswapd_proactive_trim_stall_uses_independent_backoff_without_starving_pressure_reclaim() {
+        // High cache full of pinned pages: proactive trim reclaims 0 without
+        // contention and requests ONLY its own retry backoff (`backoff_needed`),
+        // never setting the global physical-reclaim `backoff_required` flag.
+        let global_backoff_before = KSWAPD_BACKOFF_UNTIL_MS.load(Ordering::Acquire);
+        let out = run_kswapd_proactive_trim_cycle(
+            false,
+            || true,
+            || 128,
+            || false,
+            |_target| (0, false),
+            || {},
+        );
+        assert_eq!(out.reclaimed, 0);
+        assert_eq!(out.rounds_run, 1);
+        assert!(!out.still_active);
+        assert!(out.backoff_needed);
+        assert_eq!(
+            KSWAPD_BACKOFF_UNTIL_MS.load(Ordering::Acquire),
+            global_backoff_before
+        );
+
+        // Even while proactive trim is backed off, physical memory crossing
+        // below `low` immediately activates normal pressure reclaim without
+        // sleeping on proactive trim's backoff.
+        let reclaim_active = kswapd_update_reclaim_active(false, false, true, true);
+        assert!(reclaim_active);
+        assert_eq!(kswapd_wait_timeout_ns(reclaim_active, false), None);
     }
 }

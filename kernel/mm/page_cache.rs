@@ -1036,6 +1036,28 @@ impl LruList {
         self.sync_entry_lru_state(idx_usize);
     }
 
+    #[inline]
+    fn link_unevictable_back(&mut self, idx: u64, from_active: bool) {
+        let idx_usize = idx as usize;
+        let old_tail = self.unevictable_tail;
+        self.entries[idx_usize].prev = old_tail;
+        self.entries[idx_usize].next = u64::MAX;
+        self.entries[idx_usize].list = LruListKind::Unevictable;
+        self.entries[idx_usize].referenced = false;
+        self.entries[idx_usize].unevictable_from_active = from_active;
+        if old_tail != u64::MAX {
+            self.entries[old_tail as usize].next = idx;
+        } else {
+            self.unevictable_head = idx;
+        }
+        self.unevictable_tail = idx;
+        self.unevictable_count += 1;
+        if from_active {
+            self.unevictable_active_count += 1;
+        }
+        self.sync_entry_lru_state(idx_usize);
+    }
+
     /// Scan up to `max_scan` entries from `unevictable_tail`, moving any entry
     /// whose external pin was dropped (`!is_pinned_in_lru`) back to `Inactive`
     /// head for immediate reclaim. Still-pinned entries rotate to `unevictable_head`.
@@ -1085,6 +1107,69 @@ impl LruList {
             }
         }
         (scanned, rescued_matching)
+    }
+
+    /// Scan up to `scan_budget` entries from `unevictable_tail`:
+    /// - Still-pinned entries rotate to `unevictable_head`.
+    /// - Newly unpinned entries that are dirty/unreclaimable or outside
+    ///   `owner_cgroup_ids` are rescued to `Inactive` head without resetting
+    ///   the caller's `Inactive` scan cursor.
+    /// - The first newly unpinned, clean, owner-matching entry is detached
+    ///   directly as an `Inactive` reclaim candidate (`was_active = false`),
+    ///   keeping quarantine rescue O(N) even behind large dirty `Inactive` lists.
+    ///
+    /// Returns `(candidate, extra_scanned)` where `extra_scanned` excludes the
+    /// returned candidate (accounted when validated under its bucket lock).
+    fn detach_unevictable_reclaim_candidate(
+        &mut self,
+        scan_budget: usize,
+        owner_cgroup_ids: Option<&[u64]>,
+    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize) {
+        let mut scanned = 0usize;
+        while scanned < scan_budget {
+            let idx = self.unevictable_tail;
+            if idx == u64::MAX {
+                break;
+            }
+            let idx_usize = idx as usize;
+            let still_pinned = self.entries[idx_usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_pinned_in_lru);
+            let from_active = self.entries[idx_usize].unevictable_from_active;
+            if still_pinned {
+                scanned += 1;
+                self.unlink_node(idx);
+                self.link_unevictable_front(idx, from_active);
+                continue;
+            }
+            let owner_matches = owner_cgroup_ids
+                .map(|owners| {
+                    self.entries[idx_usize]
+                        .entry
+                        .as_ref()
+                        .is_some_and(|p| owners.contains(&p.owner_cgroup_id()))
+                })
+                .unwrap_or(true);
+            let unreclaimable = self.entries[idx_usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_definitely_unreclaimable_in_lru);
+            if !owner_matches || unreclaimable {
+                scanned += 1;
+                self.unlink_node(idx);
+                self.entries[idx_usize].referenced = false;
+                self.link_front(idx, false);
+                self.sync_entry_lru_state(idx_usize);
+                continue;
+            }
+            return (
+                self.detach_with_origin(idx)
+                    .map(|(page, _)| (idx, page, false)),
+                scanned,
+            );
+        }
+        (None, scanned)
     }
 
     /// Add a newly cached page to the LRU head.
@@ -1327,6 +1412,21 @@ impl LruList {
             },
             Ordering::Release,
         );
+        page.lru_index.store(idx, Ordering::Release);
+        self.entries[idx_usize].entry = Some(page);
+    }
+
+    /// Restore a node detached from `unevictable_tail` back to the tail without
+    /// disturbing relative order (used when nonblocking bucket `try_write`
+    /// contends during `SweepPhase::Unevictable`).
+    fn restore_detached_tail_to_unevictable(&mut self, idx: u64, page: Arc<PageCacheEntry>) {
+        let idx_usize = idx as usize;
+        assert!(idx_usize < self.entries.len());
+        assert!(self.entries[idx_usize].entry.is_none());
+
+        self.link_unevictable_back(idx, false);
+        page.lru_state
+            .store(LRU_STATE_UNEVICTABLE, Ordering::Release);
         page.lru_index.store(idx, Ordering::Release);
         self.entries[idx_usize].entry = Some(page);
     }
@@ -2698,20 +2798,29 @@ impl GlobalPageCache {
         self.allocated_slots.load(Ordering::Acquire) >= high_wm
     }
 
-    /// Number of pages to trim asynchronously toward the 87.5% target watermark.
+    /// Number of pages to trim asynchronously toward the 87.5% target watermark
+    /// when starting a proactive trim cycle at or above the 93.75% high watermark.
     #[inline]
     pub fn proactive_trim_target(&self) -> usize {
+        if !self.needs_proactive_trim() {
+            return 0;
+        }
+        self.proactive_trim_remaining()
+    }
+
+    /// Remaining pages above the 87.5% proactive-trim low target for an
+    /// already-active proactive trim cycle (hysteresis: started by
+    /// [`Self::needs_proactive_trim`] at 93.75%, continues until 87.5%).
+    #[inline]
+    pub fn proactive_trim_remaining(&self) -> usize {
         let cap = self.max_pages();
         if cap < PROACTIVE_TRIM_MIN_MAX_PAGES {
             return 0;
         }
-        let high_wm = cap.saturating_sub(cap / 16);
-        let used = self.allocated_slots.load(Ordering::Acquire);
-        if used < high_wm {
-            return 0;
-        }
         let low_target = cap.saturating_sub(cap / 8);
-        used.saturating_sub(low_target) as usize
+        self.allocated_slots
+            .load(Ordering::Acquire)
+            .saturating_sub(low_target) as usize
     }
 
     fn try_hold_slot(&self) -> bool {
@@ -4022,7 +4131,11 @@ impl GlobalPageCache {
                     .bucket_for((page.inode_id, page.index))
                     .try_write()
                 else {
-                    lru.restore_detached_tail_to(detached_idx, page, was_active);
+                    if persist_sweep && lru.sweep_phase == SweepPhase::Unevictable {
+                        lru.restore_detached_tail_to_unevictable(detached_idx, page);
+                    } else {
+                        lru.restore_detached_tail_to(detached_idx, page, was_active);
+                    }
                     if persist_sweep {
                         lru.sweep_remaining = lru.sweep_remaining.saturating_add(1);
                     }
@@ -4345,16 +4458,16 @@ impl GlobalPageCache {
 
             // Phase 2: Validate and remove each isolated candidate under its
             // sharded index bucket lock without holding `self.lru.lock()`.
+            // Each evicted `(removed_arc, page)` pair is dropped strictly
+            // outside its bucket lock BEFORE checking the next candidate so
+            // hierarchical cgroup uncharges are immediately visible to
+            // `query_memcg_protection` (preventing `memory.min`/`memory.low`
+            // batch overshoot).
             let mut to_recycle: [(u64, InodeId, PageIndex, u64); ISOLATE_BATCH_CAP] =
                 [(0, 0, 0, 0); ISOLATE_BATCH_CAP];
             let mut to_recycle_len = 0usize;
             let mut to_recycle_stale: [u64; ISOLATE_BATCH_CAP] = [0; ISOLATE_BATCH_CAP];
             let mut to_recycle_stale_len = 0usize;
-            let mut to_drop: [Option<(Arc<PageCacheEntry>, Arc<PageCacheEntry>)>;
-                ISOLATE_BATCH_CAP] = [const { None }; ISOLATE_BATCH_CAP];
-            let mut to_drop_len = 0usize;
-            let mut low_breaches: [u64; ISOLATE_BATCH_CAP] = [0; ISOLATE_BATCH_CAP];
-            let mut low_breaches_len = 0usize;
             let mut evicted_from_active = false;
             let mut evicted_from_inactive = false;
 
@@ -4370,6 +4483,7 @@ impl GlobalPageCache {
                     .unwrap_or(false);
                 if !still_indexed {
                     drop(bucket);
+                    drop(page);
                     to_recycle_stale[to_recycle_stale_len] = detached_idx;
                     to_recycle_stale_len += 1;
                     continue;
@@ -4395,22 +4509,25 @@ impl GlobalPageCache {
                     continue;
                 }
 
-                if prot == MemcgProtection::Low {
-                    low_breaches[low_breaches_len] = owner_cg;
-                    low_breaches_len += 1;
-                }
                 let evict_inode = page.inode_id;
                 let evict_index = page.index;
                 let evict_pfn = page.pfn();
                 let removed = bucket.remove(&(evict_inode, evict_index));
                 debug_assert!(removed.is_some());
-                if let Some(removed_arc) = removed {
+                if removed.is_some() {
                     self.index.total_len.fetch_sub(1, Ordering::AcqRel);
                     self.index.pfn_remove(evict_pfn, (evict_inode, evict_index));
-                    to_drop[to_drop_len] = Some((removed_arc, page));
-                    to_drop_len += 1;
                 }
                 drop(bucket);
+
+                // Drop both Arcs strictly outside all page-cache locks so the
+                // physical frame is freed and `uncharge_cgroup` runs before
+                // the next candidate's `memory.min`/`memory.low` check.
+                drop(removed);
+                drop(page);
+                if prot == MemcgProtection::Low && owner_cg != 0 {
+                    self.notify_memcg_low_breach(owner_cg);
+                }
 
                 to_recycle[to_recycle_len] = (detached_idx, evict_inode, evict_index, owner_cg);
                 to_recycle_len += 1;
@@ -4457,16 +4574,8 @@ impl GlobalPageCache {
                 self.sync_lru_counts(&lru);
             }
 
-            // Phase 4: Notify cgroup breaches and free physical frames strictly
-            // outside all page-cache locks.
-            for &cg_id in low_breaches.iter().take(low_breaches_len) {
-                if cg_id != 0 {
-                    self.notify_memcg_low_breach(cg_id);
-                }
-            }
-            for slot in to_drop.iter_mut().take(to_drop_len) {
-                drop(slot.take());
-            }
+            // Phase 4: Release slot reservations and update statistics after
+            // LRU nodes are recycled onto `free_head`.
             if to_recycle_len > 0 {
                 let was_zero = reclaimed == 0;
                 self.nr_pages
@@ -4703,8 +4812,11 @@ impl GlobalPageCache {
             }
 
             if active_exhausted {
-                // Before declaring exhaustion, rescue any quarantined
-                // `Unevictable` entries whose external pin was subsequently dropped.
+                // Before declaring exhaustion, scan quarantined `Unevictable`
+                // entries whose external pin was dropped, rescuing dirty or
+                // non-matching ones to `Inactive` head and directly detaching
+                // the first clean matching candidate without re-scanning
+                // existing `Inactive` pages.
                 let rem_unev = *local_unevictable_rem.get_or_insert(lru.unevictable_count);
                 let rescue_budget = lock_budget.saturating_sub(total_extra);
                 if rem_unev > 0 && lru.unevictable_count > 0 {
@@ -4717,20 +4829,26 @@ impl GlobalPageCache {
                         return (selection, total_extra, total_promoted);
                     }
                     let step_budget = rescue_budget.min(rem_unev);
-                    let (unev_scanned, rescued_matching) =
-                        lru.rescue_unpinned_from_unevictable(step_budget, 1, owner_cgroup_ids);
-                    total_extra = total_extra.saturating_add(unev_scanned);
-                    let next_rem = rem_unev.saturating_sub(unev_scanned);
+                    let (cand, unev_extra) =
+                        lru.detach_unevictable_reclaim_candidate(step_budget, owner_cgroup_ids);
+                    total_extra = total_extra.saturating_add(unev_extra);
+                    let consumed = unev_extra.saturating_add(usize::from(cand.is_some()));
+                    let next_rem = rem_unev.saturating_sub(consumed);
                     *local_unevictable_rem = Some(if lru.unevictable_count == 0 {
                         0
                     } else {
                         next_rem
                     });
-                    if rescued_matching > 0 {
-                        *local_inactive_rem = Some(lru.inactive_count);
-                        *local_owner_inactive_cursor = None;
-                        *local_prefer_active = false;
-                        continue;
+                    if let Some((idx, page, was_active)) = cand {
+                        return (
+                            CandidateSelection::Candidate {
+                                idx,
+                                page,
+                                was_active,
+                            },
+                            total_extra,
+                            total_promoted,
+                        );
                     }
                     if *local_unevictable_rem == Some(0) {
                         return (
@@ -4946,14 +5064,22 @@ impl GlobalPageCache {
                 }
                 SweepPhase::Unevictable => {
                     let step_budget = budget.min(lru.sweep_remaining);
-                    let (unev_scanned, rescued) =
-                        lru.rescue_unpinned_from_unevictable(step_budget, 1, None);
-                    total_extra = total_extra.saturating_add(unev_scanned);
-                    lru.sweep_remaining = lru.sweep_remaining.saturating_sub(unev_scanned);
-                    if rescued > 0 {
-                        lru.sweep_phase = SweepPhase::Inactive;
-                        lru.sweep_remaining = lru.inactive_count;
-                        continue;
+                    let (cand, unev_extra) =
+                        lru.detach_unevictable_reclaim_candidate(step_budget, None);
+                    total_extra = total_extra.saturating_add(unev_extra);
+                    lru.sweep_remaining = lru
+                        .sweep_remaining
+                        .saturating_sub(unev_extra.saturating_add(usize::from(cand.is_some())));
+                    if let Some((idx, page, was_active)) = cand {
+                        return (
+                            CandidateSelection::Candidate {
+                                idx,
+                                page,
+                                was_active,
+                            },
+                            total_extra,
+                            total_promoted,
+                        );
                     }
                     if lru.sweep_remaining == 0 || lru.unevictable_tail == u64::MAX {
                         lru.sweep_remaining = 0;
@@ -6343,10 +6469,18 @@ pub fn needs_proactive_trim() -> bool {
     PAGE_CACHE.needs_proactive_trim()
 }
 
-/// Number of clean pages `kswapd0` should trim toward the 87.5% target watermark.
+/// Number of clean pages `kswapd0` should trim toward the 87.5% target watermark
+/// when initiating a proactive trim cycle at or above the 93.75% high watermark.
 #[inline]
 pub fn proactive_trim_target() -> usize {
     PAGE_CACHE.proactive_trim_target()
+}
+
+/// Remaining pages above the 87.5% proactive-trim low target for an active
+/// `kswapd0` proactive trim cycle.
+#[inline]
+pub fn proactive_trim_remaining() -> usize {
+    PAGE_CACHE.proactive_trim_remaining()
 }
 
 /// Age up to `nr_to_scan` pages from the global page cache Active tail into
@@ -9056,8 +9190,223 @@ mod tests {
 
         assert!(large.needs_proactive_trim());
         assert_eq!(large.proactive_trim_target(), 128);
-        assert_eq!(large.shrink(128), 128);
+        assert_eq!(large.proactive_trim_remaining(), 128);
+        // After reclaiming one 64-page batch, occupancy drops below the 93.75%
+        // high watermark (1856 < 1920), but an active trim cycle still sees 64
+        // pages remaining above the 87.5% low target (1792).
+        assert_eq!(large.shrink(64), 64);
         assert!(!large.needs_proactive_trim());
+        assert_eq!(large.proactive_trim_target(), 0);
+        assert_eq!(large.proactive_trim_remaining(), 64);
+        assert_eq!(large.shrink(64), 64);
+        assert_eq!(large.proactive_trim_remaining(), 0);
         large.retire_inode(0x9302);
+    }
+
+    #[test]
+    fn page_cache_batched_shrink_uncharges_immediately_to_enforce_memory_min_and_low() {
+        use core::sync::atomic::AtomicU64;
+
+        // Cgroup 4121 starts with 32 pages (32 * 4096) and `memory.min = 31 * 4096`:
+        // only ONE page is above `memory.min`, so `shrink(32)` MUST evict exactly
+        // 1 page and spare the remaining 31 instead of overshooting within one batch.
+        static MIN_CG_BYTES: AtomicU64 = AtomicU64::new(0);
+        // Cgroup 4122 starts with 32 pages and `memory.low = 31 * 4096`: speculative
+        // hard-cap admission (`ignore_low_protection = false` on pass 1) MUST stop
+        // after 1 eviction without breaching `memory.low`.
+        static LOW_CG_BYTES: AtomicU64 = AtomicU64::new(0);
+        static LOW_BREACHES: AtomicUsize = AtomicUsize::new(0);
+        const MIN_LIMIT_BYTES: u64 = 31 * PAGE_CACHE_CGROUP_CHARGE_BYTES;
+        const LOW_LIMIT_BYTES: u64 = 31 * PAGE_CACHE_CGROUP_CHARGE_BYTES;
+
+        fn test_uncharge(cg: u64, bytes: u64) {
+            if cg == 4121 {
+                MIN_CG_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+            } else if cg == 4122 {
+                LOW_CG_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+
+        fn check_prot(cg: u64) -> MemcgProtection {
+            if cg == 4121 {
+                if MIN_CG_BYTES.load(Ordering::Acquire) <= MIN_LIMIT_BYTES {
+                    MemcgProtection::Min
+                } else {
+                    MemcgProtection::None
+                }
+            } else if cg == 4122 {
+                if LOW_CG_BYTES.load(Ordering::Acquire) <= LOW_LIMIT_BYTES {
+                    MemcgProtection::Low
+                } else {
+                    MemcgProtection::None
+                }
+            } else {
+                MemcgProtection::None
+            }
+        }
+
+        fn on_low_breach(cg: u64) {
+            if cg == 4122 {
+                LOW_BREACHES.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (test counter)
+            }
+        }
+
+        MIN_CG_BYTES.store(0, Ordering::Release);
+        LOW_CG_BYTES.store(0, Ordering::Release);
+        LOW_BREACHES.store(0, Ordering::Release);
+
+        // Part 1: memory.min enforcement inside a single 32-page isolate batch.
+        let cache_min = GlobalPageCache::new_with_explicit_cap(64);
+        cache_min.register_memcg_protection_hooks(check_prot, on_low_breach);
+        for i in 0..32u64 {
+            let p = find_or_create_page_in(
+                &cache_min,
+                0x9401,
+                i,
+                4121,
+                |cg, bytes| {
+                    assert_eq!(cg, 4121);
+                    MIN_CG_BYTES.fetch_add(bytes, Ordering::AcqRel);
+                    true
+                },
+                test_uncharge,
+                || Some(0xD0_0000 + i),
+            )
+            .expect("insert min-protected page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        assert_eq!(
+            MIN_CG_BYTES.load(Ordering::Acquire),
+            32 * PAGE_CACHE_CGROUP_CHARGE_BYTES
+        );
+        assert_eq!(cache_min.shrink(32), 1);
+        assert_eq!(cache_min.stats().nr_pages, 31);
+        assert_eq!(MIN_CG_BYTES.load(Ordering::Acquire), MIN_LIMIT_BYTES);
+        cache_min.retire_inode(0x9401);
+        assert_eq!(MIN_CG_BYTES.load(Ordering::Acquire), 0);
+
+        // Part 2: memory.low enforcement during speculative hard-cap admission.
+        let cache_low = GlobalPageCache::new_with_explicit_cap(32);
+        cache_low.register_memcg_protection_hooks(check_prot, on_low_breach);
+        for i in 0..32u64 {
+            let p = find_or_create_page_in(
+                &cache_low,
+                0x9402,
+                i,
+                4122,
+                |cg, bytes| {
+                    assert_eq!(cg, 4122);
+                    LOW_CG_BYTES.fetch_add(bytes, Ordering::AcqRel);
+                    true
+                },
+                test_uncharge,
+                || Some(0xD1_0000 + i),
+            )
+            .expect("insert low-protected page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        // Full 32-page cache with cgroup 4122 one page above `memory.low`:
+        // admitting one new unprotected page triggers `reserve_admission` with
+        // speculative batch size > 1; it MUST evict only the 1 unprotected page
+        // above `memory.low` and MUST NOT breach `memory.low` for the remaining 31.
+        let admitted = find_or_create_page_in(
+            &cache_low,
+            0x9403,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xD1_1000),
+        )
+        .expect("admit one page without breaching memory.low");
+        admitted.set_state(PageState::Uptodate);
+        drop(admitted);
+        assert_eq!(LOW_BREACHES.load(Ordering::Relaxed), 0);
+        assert_eq!(LOW_CG_BYTES.load(Ordering::Acquire), LOW_LIMIT_BYTES);
+        cache_low.retire_inode(0x9402);
+        cache_low.retire_inode(0x9403);
+        assert_eq!(LOW_CG_BYTES.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn page_cache_unevictable_rescue_reaches_clean_page_past_dirty_inactive_and_dirty_quarantine() {
+        // 110-slot full cache: 100 dirty Inactive pages + 10 quarantined
+        // Unevictable pages (9 dirty followed by 1 clean in tail-to-head probe
+        // order). Once all 10 quarantined pages are unpinned, hard-cap admission
+        // MUST reach and evict the clean 10th page without exhausting its 440-scan
+        // budget by re-scanning the 100 dirty Inactive pages on each dirty rescue.
+        let cache = GlobalPageCache::new_with_explicit_cap(110);
+        let mut pinned = alloc::vec::Vec::with_capacity(10);
+
+        // Insert 10 pages first and pin them, then quarantine all 10 onto Unevictable.
+        // Push order: 0..9 dirty first (so they sit at unevictable_tail in probe
+        // order after quarantine), then index 9 clean (at unevictable_head).
+        for i in 0..10u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9501,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xE0_0000 + i),
+            )
+            .expect("insert quarantined page");
+            p.set_state(PageState::Uptodate);
+            if i < 9 {
+                cache.mark_dirty(&p);
+            }
+            pinned.push(p);
+        }
+        assert_eq!(cache.shrink(1), 0);
+        assert_eq!(cache.unevictable_count(), 10);
+
+        // Fill the remaining 100 slots with dirty Inactive pages.
+        for i in 0..100u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9502,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xE1_0000 + i),
+            )
+            .expect("insert dirty inactive page");
+            p.set_state(PageState::Uptodate);
+            cache.mark_dirty(&p);
+            drop(p);
+        }
+        assert_eq!(cache.stats().nr_pages, 110);
+
+        // Unpin all 10 quarantined pages (9 dirty + 1 clean still in Unevictable).
+        pinned.clear();
+        assert_eq!(cache.unevictable_count(), 10);
+
+        // Hard-cap admission (4 * 110 = 440 scan budget) must find and evict
+        // the single clean rescued page `(0x9501, 9)` without failing.
+        let new_page = find_or_create_page_in(
+            &cache,
+            0x9503,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xE2_0000),
+        )
+        .expect(
+            "admission must reach clean quarantined page past dirty Inactive & dirty quarantine",
+        );
+        new_page.set_state(PageState::Uptodate);
+        drop(new_page);
+        assert!(cache.find_get_page(0x9501, 9).is_none());
+        assert_eq!(cache.stats().nr_pages, 110);
+
+        cache.retire_inode(0x9501);
+        cache.retire_inode(0x9502);
+        cache.retire_inode(0x9503);
+        assert_eq!(cache.stats().nr_pages, 0);
     }
 }
