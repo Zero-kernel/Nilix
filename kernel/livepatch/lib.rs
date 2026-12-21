@@ -228,6 +228,9 @@ pub trait KernelOps: Sync {
     ///   (returns `mismatch_err` otherwise, without writing).
     /// - If `expected` is `None`, the current byte must not already be `INT3`
     ///   (returns `EBUSY` otherwise, without writing).
+    /// - Once all validation checks succeed and immediately before writing
+    ///   `new_byte`, invokes `before_write()` so callers can publish `#BP`
+    ///   dispatch readiness atomically beneath the target-ownership lock.
     /// - On success, writes `new_byte` atomically and returns the previous byte.
     ///
     /// Production implementors should override this to write through a validated
@@ -242,6 +245,7 @@ pub trait KernelOps: Sync {
         expected: Option<u8>,
         new_byte: u8,
         mismatch_err: Errno,
+        before_write: &dyn Fn(),
     ) -> Result<u8, Errno> {
         unsafe { self.make_text_writable(target, 1)? };
         let current = unsafe { core::ptr::read_volatile(target as *const u8) };
@@ -253,6 +257,7 @@ pub trait KernelOps: Sync {
             unsafe { self.make_text_readonly(target, 1) };
             return Err(mismatch_err);
         }
+        before_write();
         unsafe { atomic_write_u8(target, new_byte) };
         unsafe { self.make_text_readonly(target, 1) };
         Ok(current)
@@ -667,6 +672,11 @@ struct PatchSlot {
     // Anti-rollback epoch metadata (ZLP3).
     patch_epoch: AtomicU64,
     advance_epoch: AtomicU8,
+    // Set to 1 ONLY immediately before writing INT3 under TEXT_PATCH_LOCK +
+    // KPROBE_ADMIN_LOCK (after dependencies, epoch floor, kprobe exclusivity,
+    // and original byte are verified). Prevents unclaimed/kprobe breakpoints
+    // from being hijacked by livepatch dispatch during failed or racing enables.
+    bp_armed: AtomicU8,
 
     // In-flight dispatch counter.
     //
@@ -691,6 +701,7 @@ impl PatchSlot {
             enabled_tsc: AtomicU64::new(0),
             patch_epoch: AtomicU64::new(0),
             advance_epoch: AtomicU8::new(0),
+            bp_armed: AtomicU8::new(0),
             in_flight: AtomicU32::new(0),
         }
     }
@@ -1623,6 +1634,7 @@ fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
             slot.patch_epoch.store(patch.patch_epoch, Ordering::Release);
             slot.advance_epoch
                 .store(u8::from(patch.advance_epoch), Ordering::Release);
+            slot.bp_armed.store(0, Ordering::Release);
             meta_table[slot_index] = Some(patch.meta);
             slot.state
                 .store(PatchState::Registered as u8, Ordering::Release);
@@ -1710,36 +1722,17 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
         }
     };
 
-    // Anti-rollback re-check: refuse re-enabling a patch older than the current epoch floor.
-    let slot_epoch = slot.patch_epoch.load(Ordering::Acquire);
-    if slot_epoch < MIN_PATCH_EPOCH.load(Ordering::Acquire) {
-        slot.state
-            .store(PatchState::Disabled as u8, Ordering::Release);
-        return Err(Errno::EACCES);
-    }
-
     // Dependency gate — all declared deps must be Enabled.
-    // Once `slot.state` enters `Enabling` (`is_bp_active() == true`), never
-    // roll back to `Registered`: a peer CPU hitting an existing INT3 at
-    // `target` could have observed the slot and redirected RIP, so any failed
-    // enable transitions to `Disabled` (requiring quarantine on unload).
-    let _ = prev;
-    inc_active_patch_count();
+    // `slot.bp_armed` is still 0, so no `#BP` can dispatch into this slot yet;
+    // restoring `prev` on pre-arm failure preserves `Registered` cleanly.
     if let Err(e) = check_dependencies(slot_index) {
-        slot.state
-            .store(PatchState::Disabled as u8, Ordering::Release);
-        dec_active_patch_count();
+        slot.state.store(prev as u8, Ordering::Release);
         return Err(e);
     }
 
     let res = unsafe { install_int3_detour(slot) };
     match res {
         Ok(()) => {
-            if slot.advance_epoch.load(Ordering::Acquire) != 0 {
-                let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.max(slot_epoch))
-                });
-            }
             // Record enable timestamp for rollback policy.
             slot.enabled_tsc.store(read_tsc(), Ordering::Release);
             slot.state
@@ -1759,9 +1752,15 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
         }
         Err(e) => {
             slot.enabled_tsc.store(0, Ordering::Release);
-            slot.state
-                .store(PatchState::Disabled as u8, Ordering::Release);
-            dec_active_patch_count();
+            // `install_int3_detour` only sets `bp_armed = 1` right before writing
+            // `INT3` (after every error check has passed). If it failed before
+            // arming, restoring `prev` is safe; otherwise fall back to `Disabled`.
+            let next_state = if slot.bp_armed.load(Ordering::Acquire) == 0 {
+                prev
+            } else {
+                PatchState::Disabled
+            };
+            slot.state.store(next_state as u8, Ordering::Release);
             Err(e)
         }
     }
@@ -1811,8 +1810,10 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
     let res = unsafe { restore_original_byte(slot) };
     match res {
         Ok(()) => {
-            // Clear enable timestamp since patch is no longer active.
+            // Clear enable timestamp and disarm `#BP` dispatch AFTER `sync_cores()`
+            // in `restore_original_byte` proved no CPU can observe stale `INT3`.
             slot.enabled_tsc.store(0, Ordering::Release);
+            slot.bp_armed.store(0, Ordering::Release);
             slot.state
                 .store(PatchState::Disabled as u8, Ordering::Release);
             dec_active_patch_count();
@@ -1932,6 +1933,7 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     slot.enabled_tsc.store(0, Ordering::Release);
     slot.patch_epoch.store(0, Ordering::Release);
     slot.advance_epoch.store(0, Ordering::Release);
+    slot.bp_armed.store(0, Ordering::Release);
 
     if was_never_enabled {
         slot.in_flight.store(0, Ordering::Release);
@@ -1977,26 +1979,49 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
 
 unsafe fn install_int3_detour(slot: &PatchSlot) -> Result<(), Errno> {
     let ops = ops()?;
-    // Serialize text patching to avoid concurrent page-permission conflicts.
+    // Serialize text patching AND anti-rollback epoch checks/advancement so an
+    // older-epoch enable cannot race past a newer-epoch floor advance on another target.
     let _guard = TEXT_PATCH_LOCK.lock();
+    let slot_epoch = slot.patch_epoch.load(Ordering::Acquire);
+    if slot_epoch < MIN_PATCH_EPOCH.load(Ordering::Acquire) {
+        return Err(Errno::EACCES);
+    }
+
     let target = slot.target.load(Ordering::Acquire);
 
     // Validate target is within mapped kernel.text and not blacklisted.
     validate_patch_target(target)?;
     ops.validate_target(target)?;
 
+    // Publish `#BP` dispatch readiness ONLY after `text_poke_u8` has acquired the
+    // probe lock, confirmed no kprobe/INT3 collision, and verified the original
+    // byte — immediately before the atomic `INT3` store.
+    let publish_armed = || {
+        inc_active_patch_count();
+        slot.bp_armed.store(1, Ordering::Release);
+    };
+
     // Capture original byte once; on re-enable, verify text hasn't changed unexpectedly.
     if slot.orig_valid.load(Ordering::Acquire) == 0 {
-        let orig = unsafe { ops.text_poke_u8(target, None, INT3, Errno::EBUSY)? };
+        let orig = unsafe { ops.text_poke_u8(target, None, INT3, Errno::EBUSY, &publish_armed)? };
         slot.orig_byte.store(orig, Ordering::Release);
         slot.orig_valid.store(1, Ordering::Release);
     } else {
         let orig = slot.orig_byte.load(Ordering::Acquire);
-        let _ = unsafe { ops.text_poke_u8(target, Some(orig), INT3, Errno::EBUSY)? };
+        let _ =
+            unsafe { ops.text_poke_u8(target, Some(orig), INT3, Errno::EBUSY, &publish_armed)? };
     }
 
     ops.flush_icache(target, 1);
     ops.sync_cores();
+
+    // Advance the anti-rollback floor before releasing `TEXT_PATCH_LOCK` so any
+    // concurrent older-epoch enable queued on this lock observes the new floor.
+    if slot.advance_epoch.load(Ordering::Acquire) != 0 {
+        let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.max(slot_epoch))
+        });
+    }
     Ok(())
 }
 
@@ -2037,7 +2062,8 @@ unsafe fn restore_original_byte_inner(
 
     // Verify current byte is still INT3 before restoring
     // (defends against double-disable or external text modification).
-    let _ = unsafe { ops.text_poke_u8(target, Some(INT3), orig, Errno::EINVAL)? };
+    let noop = || {};
+    let _ = unsafe { ops.text_poke_u8(target, Some(INT3), orig, Errno::EINVAL, &noop)? };
 
     ops.flush_icache(target, 1);
     if sync_cores {
@@ -2082,18 +2108,16 @@ unsafe fn atomic_write_u8(addr: usize, value: u8) {
 /// **Critical**: `kpatch_unload` never frees exec memory and never reuses its
 /// slot, because a concurrent `breakpoint_dispatch` may already have redirected
 /// RIP and the signed handler is not trusted to cooperate with reclamation.
-/// Lock-free `#BP` lookup returning the replacement handler RIP if `rip - 1`
-/// matches an active livepatch `INT3` detour.
-///
-/// Designed for paranoid IDT handlers operating on `&mut InterruptStackFrameValue`.
-pub fn breakpoint_dispatch_value(rip: u64) -> Option<u64> {
-    if !has_active_patches() || rip == 0 {
+fn dispatch_from_table(table: &[PatchSlot], rip: u64) -> Option<u64> {
+    if rip == 0 {
         return None;
     }
-    let table = patch_table_get()?;
     let hit = (rip as usize).wrapping_sub(1);
 
     for slot in table.iter() {
+        if slot.bp_armed.load(Ordering::Acquire) == 0 {
+            continue;
+        }
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
         if !st.is_bp_active() {
             continue;
@@ -2119,6 +2143,18 @@ pub fn breakpoint_dispatch_value(rip: u64) -> Option<u64> {
         return Some(handler as u64);
     }
     None
+}
+
+/// Lock-free `#BP` lookup returning the replacement handler RIP if `rip - 1`
+/// matches an active livepatch `INT3` detour.
+///
+/// Designed for paranoid IDT handlers operating on `&mut InterruptStackFrameValue`.
+pub fn breakpoint_dispatch_value(rip: u64) -> Option<u64> {
+    if !has_active_patches() || rip == 0 {
+        return None;
+    }
+    let table = patch_table_get()?;
+    dispatch_from_table(table, rip)
 }
 
 pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
@@ -2606,6 +2642,27 @@ mod tests {
         assert_eq!(validate_patch_target(0), Err(Errno::EINVAL));
         assert!(!has_active_patches());
         assert_eq!(breakpoint_dispatch_value(0), None);
+
+        // An Enabling slot with `bp_armed == 0` must never hijack an unclaimed/kprobe `#BP`.
+        let local_tbl = [PatchSlot::new()];
+        let slot = &local_tbl[0];
+        let fake_target = 0xffff_ffff_8012_3456usize;
+        let fake_handler = 0xffff_fffe_4100_0000usize;
+        slot.target.store(fake_target, Ordering::Release);
+        slot.handler.store(fake_handler, Ordering::Release);
+        slot.bp_armed.store(0, Ordering::Release);
+        slot.state
+            .store(PatchState::Enabling as u8, Ordering::Release);
+        assert_eq!(
+            dispatch_from_table(&local_tbl, (fake_target + 1) as u64),
+            None
+        );
+        // Once `bp_armed` is published right before INT3, dispatch redirects to handler.
+        slot.bp_armed.store(1, Ordering::Release);
+        assert_eq!(
+            dispatch_from_table(&local_tbl, (fake_target + 1) as u64),
+            Some(fake_handler as u64)
+        );
     }
 }
 

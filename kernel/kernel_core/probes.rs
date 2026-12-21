@@ -604,11 +604,16 @@ pub(crate) fn validate_livepatch_target(addr: u64) -> Result<(), SyscallError> {
 
 /// Atomically inspect and patch a single byte in kernel `.text` through its
 /// validated `RW+NX` direct-map alias without ever marking `.text` writable.
+///
+/// `before_write` runs under `KPROBE_ADMIN_LOCK` with local IRQs disabled after
+/// every blacklist, kprobe-exclusivity, and expected-byte check has passed,
+/// immediately before the atomic byte store.
 pub(crate) fn livepatch_text_poke_u8(
     addr: u64,
     expected: Option<u8>,
     new_byte: u8,
     mismatch_err: livepatch::Errno,
+    before_write: &dyn Fn(),
 ) -> Result<u8, livepatch::Errno> {
     if is_kprobe_blacklisted(addr) {
         return Err(livepatch::Errno::EINVAL);
@@ -632,6 +637,7 @@ pub(crate) fn livepatch_text_poke_u8(
         restore_irq(was_irq);
         return Err(mismatch_err);
     }
+    before_write();
     unsafe {
         patch_code_byte_atomic(alias_va, new_byte);
     }
@@ -2698,9 +2704,22 @@ mod tests {
             validate_livepatch_target(base + 4).err(),
             Some(SyscallError::EBUSY)
         );
+        let armed_called = core::sync::atomic::AtomicBool::new(false);
         assert_eq!(
-            livepatch_text_poke_u8(base + 4, None, INT3_OPCODE, livepatch::Errno::EBUSY),
+            livepatch_text_poke_u8(
+                base + 4,
+                None,
+                INT3_OPCODE,
+                livepatch::Errno::EBUSY,
+                &|| {
+                    armed_called.store(true, Ordering::SeqCst);
+                }
+            ),
             Err(livepatch::Errno::EBUSY)
+        );
+        assert!(
+            !armed_called.load(Ordering::SeqCst),
+            "before_write must not run when kprobe occupies target"
         );
 
         // 3. Simulate `#BP` hit at `(base + 4) + 1`: rewinds RIP, restores `0x55`, sets TF=1, IF=0.
@@ -2738,27 +2757,62 @@ mod tests {
             0x55
         );
 
-        // 5b. Livepatch alias text-poke installs `0xCC`, rejects double-poke and wrong expected byte,
-        //     and cleanly restores `0x55`.
+        // 5b. Livepatch alias text-poke installs `0xCC`, rejects double-poke and wrong expected byte
+        //     without invoking `before_write`, and cleanly restores `0x55`.
         assert!(validate_livepatch_target(base + 4).is_ok());
+        let armed_ok = core::sync::atomic::AtomicBool::new(false);
         assert_eq!(
-            livepatch_text_poke_u8(base + 4, None, INT3_OPCODE, livepatch::Errno::EBUSY),
+            livepatch_text_poke_u8(
+                base + 4,
+                None,
+                INT3_OPCODE,
+                livepatch::Errno::EBUSY,
+                &|| {
+                    armed_ok.store(true, Ordering::SeqCst);
+                }
+            ),
             Ok(0x55)
         );
+        assert!(armed_ok.load(Ordering::SeqCst));
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
             INT3_OPCODE
         );
+        let armed_fail = core::sync::atomic::AtomicBool::new(false);
         assert_eq!(
-            livepatch_text_poke_u8(base + 4, None, INT3_OPCODE, livepatch::Errno::EBUSY),
+            livepatch_text_poke_u8(
+                base + 4,
+                None,
+                INT3_OPCODE,
+                livepatch::Errno::EBUSY,
+                &|| {
+                    armed_fail.store(true, Ordering::SeqCst);
+                }
+            ),
             Err(livepatch::Errno::EBUSY)
         );
+        assert!(!armed_fail.load(Ordering::SeqCst));
         assert_eq!(
-            livepatch_text_poke_u8(base + 4, Some(0x90), 0x55, livepatch::Errno::EINVAL),
+            livepatch_text_poke_u8(
+                base + 4,
+                Some(0x90),
+                0x55,
+                livepatch::Errno::EINVAL,
+                &|| {
+                    armed_fail.store(true, Ordering::SeqCst);
+                }
+            ),
             Err(livepatch::Errno::EINVAL)
         );
+        assert!(!armed_fail.load(Ordering::SeqCst));
         assert_eq!(
-            livepatch_text_poke_u8(base + 4, Some(INT3_OPCODE), 0x55, livepatch::Errno::EINVAL),
+            livepatch_text_poke_u8(
+                base + 4,
+                Some(INT3_OPCODE),
+                0x55,
+                livepatch::Errno::EINVAL,
+                &|| {},
+            ),
             Ok(INT3_OPCODE)
         );
         assert_eq!(

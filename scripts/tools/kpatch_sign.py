@@ -40,6 +40,7 @@ PATCH_VERSION = 1
 PATCH_HEADER_LEN_V2 = 72
 PATCH_HEADER_LEN_V3 = 120
 PATCH_SIG_LEN = 64
+MAX_PATCH_BYTES = 64 * 1024
 
 PATCH_FLAG_HAS_DEPS = 1 << 0
 PATCH_FLAG_REL_TARGET = 1 << 1
@@ -249,6 +250,14 @@ def build_patch_image(
         flags |= PATCH_FLAG_ADVANCE_EPOCH
 
     patch_data_bytes = bytes(patch_data)
+    hdr_len = PATCH_HEADER_LEN_V2 if fmt == "zlp2" else PATCH_HEADER_LEN_V3 if fmt == "zlp3" else 0
+    if hdr_len == 0:
+        raise ValueError(f"unsupported format '{fmt}'")
+    total_size = hdr_len + PATCH_SIG_LEN + len(patch_data_bytes)
+    if total_size > MAX_PATCH_BYTES:
+        raise ValueError(
+            f"complete patch image size {total_size} exceeds kernel MAX_PATCH_BYTES ({MAX_PATCH_BYTES})"
+        )
     data_sha = hashlib.sha256(patch_data_bytes).digest()
 
     if fmt == "zlp2":
@@ -268,7 +277,7 @@ def build_patch_image(
             + data_sha
         )
         assert len(header) == PATCH_HEADER_LEN_V2
-    elif fmt == "zlp3":
+    else:
         header = (
             struct.pack(
                 "<4sHHIIQQII",
@@ -287,8 +296,6 @@ def build_patch_image(
             + struct.pack("<QQ", epoch, 0)
         )
         assert len(header) == PATCH_HEADER_LEN_V3
-    else:
-        raise ValueError(f"unsupported format '{fmt}'")
 
     sig_rs = sign_digest_low_s(priv_pem_path, header + patch_data_bytes)
     assert len(sig_rs) == PATCH_SIG_LEN
@@ -301,6 +308,10 @@ def verify_patch_image(
     expected_build_id: bytes | None = None,
     min_epoch: int = 0,
 ) -> dict[str, object]:
+    if len(image) > MAX_PATCH_BYTES:
+        raise ValueError(
+            f"image size {len(image)} exceeds kernel MAX_PATCH_BYTES ({MAX_PATCH_BYTES})"
+        )
     if len(image) < PATCH_HEADER_LEN_V2 + PATCH_SIG_LEN:
         raise ValueError("image too short")
     magic = image[:4]
@@ -371,16 +382,65 @@ def verify_patch_image(
 def cmd_keygen(args: argparse.Namespace) -> int:
     priv_path = Path(args.priv)
     pub_path = Path(args.pub)
-    priv_path.parent.mkdir(parents=True, exist_ok=True)
-    pub_path.parent.mkdir(parents=True, exist_ok=True)
-    run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv_path)])
-    os.chmod(priv_path, 0o600)
-    run_openssl(["pkey", "-in", str(priv_path), "-pubout", "-out", str(pub_path)])
-    pub_hex = extract_uncompressed_pubkey_hex(pub_path)
-    if args.hex:
-        hex_path = Path(args.hex)
-        hex_path.parent.mkdir(parents=True, exist_ok=True)
-        hex_path.write_text(pub_hex + "\n", encoding="utf-8")
+    hex_path = Path(args.hex) if args.hex else None
+
+    targets: list[tuple[Path, int]] = [(priv_path, 0o600), (pub_path, 0o644)]
+    if hex_path is not None:
+        targets.append((hex_path, 0o644))
+
+    # Reject aliased/duplicate output paths up front before touching the filesystem.
+    resolved_seen: set[Path] = set()
+    for p, _ in targets:
+        rp = p.resolve()
+        if rp in resolved_seen:
+            raise ValueError(f"keygen output paths must be distinct: {p}")
+        resolved_seen.add(rp)
+
+    # Atomically reserve every output file with O_CREAT | O_EXCL so pre-existing
+    # keys can never be truncated or overwritten accidentally.
+    reserved: list[tuple[Path, int]] = []
+    created_paths: list[Path] = []
+    try:
+        for p, mode in targets:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            reserved.append((p, fd))
+            created_paths.append(p)
+
+        # Generate key material inside a private temporary directory before writing
+        # into the reserved descriptors so failures never leave partial key files.
+        with tempfile.TemporaryDirectory(prefix="nilix-kpatch-keygen-") as td:
+            os.chmod(td, 0o700)
+            tmp_priv = Path(td) / "priv.pem"
+            tmp_pub = Path(td) / "pub.pem"
+            run_openssl(
+                ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(tmp_priv)]
+            )
+            os.chmod(tmp_priv, 0o600)
+            run_openssl(["pkey", "-in", str(tmp_priv), "-pubout", "-out", str(tmp_pub)])
+            priv_bytes = tmp_priv.read_bytes()
+            pub_bytes = tmp_pub.read_bytes()
+            pub_hex = extract_uncompressed_pubkey_hex(tmp_pub)
+
+        payloads: list[bytes] = [priv_bytes, pub_bytes]
+        if hex_path is not None:
+            payloads.append((pub_hex + "\n").encode("ascii"))
+
+        while reserved:
+            _, fd = reserved.pop(0)
+            data = payloads.pop(0)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+    except Exception:
+        for _, fd in reserved:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for p in created_paths:
+            p.unlink(missing_ok=True)
+        raise
+
     print(f"Generated P-256 keypair: priv={priv_path} pub={pub_path} sec1={pub_hex[:18]}...")
     return 0
 
@@ -512,6 +572,45 @@ def run_self_test() -> int:
         try:
             verify_patch_image(bytes(high_s_img), pems)
             raise AssertionError("high-S signature unexpectedly verified")
+        except ValueError:
+            pass
+
+        # Existing key files and aliased output paths must be rejected without truncation.
+        orig_priv1 = priv1.read_bytes()
+        try:
+            cmd_keygen(argparse.Namespace(priv=str(priv1), pub=str(root / "new.pub.pem"), hex=None))
+            raise AssertionError("keygen unexpectedly overwrote existing private key")
+        except FileExistsError:
+            pass
+        assert priv1.read_bytes() == orig_priv1
+        assert not (root / "new.pub.pem").exists()
+        try:
+            cmd_keygen(argparse.Namespace(priv=str(root / "dup.pem"), pub=str(root / "dup.pem"), hex=None))
+            raise AssertionError("keygen unexpectedly accepted duplicate paths")
+        except ValueError:
+            pass
+
+        # Oversized handler (complete image > MAX_PATCH_BYTES) must fail before signing and on verify.
+        try:
+            build_patch_image(
+                fmt="zlp3",
+                target_val=0x120,
+                rel_target=True,
+                handler_val=0,
+                rel_handler=False,
+                handler_bytes=b"\x90" * MAX_PATCH_BYTES,
+                deps=[],
+                build_id=build_id,
+                epoch=8,
+                advance_epoch=False,
+                priv_pem_path=priv2,
+            )
+            raise AssertionError("oversized patch unexpectedly signed")
+        except ValueError:
+            pass
+        try:
+            verify_patch_image(b"\x00" * (MAX_PATCH_BYTES + 1), pems)
+            raise AssertionError("oversized patch unexpectedly verified")
         except ValueError:
             pass
 

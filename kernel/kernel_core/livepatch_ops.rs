@@ -121,8 +121,15 @@ impl livepatch::KernelOps for KernelLivepatchOps {
         expected: Option<u8>,
         new_byte: u8,
         mismatch_err: livepatch::Errno,
+        before_write: &dyn Fn(),
     ) -> Result<u8, livepatch::Errno> {
-        crate::probes::livepatch_text_poke_u8(target as u64, expected, new_byte, mismatch_err)
+        crate::probes::livepatch_text_poke_u8(
+            target as u64,
+            expected,
+            new_byte,
+            mismatch_err,
+            before_write,
+        )
     }
 
     fn sync_cores(&self) {
