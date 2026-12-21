@@ -14887,8 +14887,12 @@ impl BpfMapState {
 
     /// Permanently freeze this map against userspace mutations (`BPF_MAP_FREEZE`),
     /// serializing against in-flight userspace writers via the map's backing lock.
-    /// Returns `EBUSY` if the map was already frozen (matching Linux `map_freeze`).
+    /// Returns `EOPNOTSUPP` for `RINGBUF` (consumer position lives in shared writable
+    /// mmap pages) and `EBUSY` if already frozen (matching Linux `map_freeze`).
     pub fn freeze(&self) -> Result<(), SyscallError> {
+        if self.map_type == BPF_MAP_TYPE_RINGBUF {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
         if self.map_type == BPF_MAP_TYPE_PROG_ARRAY {
             let _slots = self.prog_slots.lock();
             if self.frozen.swap(true, Ordering::AcqRel) {
@@ -20618,6 +20622,7 @@ mod uring_wave4_tests {
         let rb = rb_map.ringbuf.get().unwrap();
         assert!(!rb.has_unread());
         assert_eq!(rb_map.ringbuf_query(BPF_RB_RING_SIZE), 64);
+        assert_eq!(rb_map.freeze(), Err(SyscallError::EOPNOTSUPP));
 
         // Reserve 12 bytes (8B hdr + 12B -> rounded to 24B): BUSY_BIT hides record until commit.
         let p1 = rb_map.ringbuf_reserve(12, 0).expect("reserve 1");
