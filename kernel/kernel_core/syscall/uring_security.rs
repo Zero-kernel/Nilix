@@ -18430,9 +18430,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if attr.u64_at(40) != 0 || attr.u64_at(48) != 0 {
                 return Err(SyscallError::EOPNOTSUPP);
             }
-            if in_cnt > 0 && prog_ids_ptr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
             let target = match attach_type {
                 BPF_CGROUP_INET_INGRESS | BPF_CGROUP_INET_EGRESS => {
                     let cb = get_vfs_bpf_callbacks()?;
@@ -18465,22 +18462,28 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     .ok_or(SyscallError::EFAULT)? as *mut u8;
                 copy_to_user(out_cnt_ptr, &(total_cnt as u32).to_ne_bytes())?;
             }
-            let copy_cnt = in_cnt.min(total_cnt);
-            for (i, &(pid_val, pflags)) in matches.as_slice().iter().take(copy_cnt).enumerate() {
-                let off = i.checked_mul(4).ok_or(SyscallError::EFAULT)?;
-                let dst_id = (prog_ids_ptr as usize)
-                    .checked_add(off)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                copy_to_user(dst_id, &pid_val.to_ne_bytes())?;
-                if !prog_attach_flags_ptr.is_null() {
-                    let dst_fl = (prog_attach_flags_ptr as usize)
+            // Linux `BPF_PROG_QUERY` treats `prog_ids == NULL` as a count/flags-only query
+            // even when the caller reuses a non-zero `prog_cnt` from a previous call.
+            if !prog_ids_ptr.is_null() {
+                let copy_cnt = in_cnt.min(total_cnt);
+                for (i, &(pid_val, pflags)) in matches.as_slice().iter().take(copy_cnt).enumerate()
+                {
+                    let off = i.checked_mul(4).ok_or(SyscallError::EFAULT)?;
+                    let dst_id = (prog_ids_ptr as usize)
                         .checked_add(off)
                         .ok_or(SyscallError::EFAULT)? as *mut u8;
-                    copy_to_user(dst_fl, &pflags.to_ne_bytes())?;
+                    copy_to_user(dst_id, &pid_val.to_ne_bytes())?;
+                    if !prog_attach_flags_ptr.is_null() {
+                        let dst_fl = (prog_attach_flags_ptr as usize)
+                            .checked_add(off)
+                            .ok_or(SyscallError::EFAULT)?
+                            as *mut u8;
+                        copy_to_user(dst_fl, &pflags.to_ne_bytes())?;
+                    }
                 }
-            }
-            if in_cnt > 0 && in_cnt < total_cnt {
-                return Err(SyscallError::ENOSPC);
+                if in_cnt > 0 && in_cnt < total_cnt {
+                    return Err(SyscallError::ENOSPC);
+                }
             }
             Ok(0)
         }
@@ -18497,21 +18500,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
                 return Err(SyscallError::EINVAL);
             }
-            let st = get_bpf_map_state_with_access(map_fd, true, is_delete)?;
-            if st.map_type == BPF_MAP_TYPE_RINGBUF {
-                return Err(SyscallError::EINVAL);
-            }
-            if is_delete {
-                if !matches!(
-                    st.map_type,
-                    BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
-                ) {
-                    return Err(SyscallError::EOPNOTSUPP);
-                }
-                if st.is_frozen() {
-                    return Err(SyscallError::EPERM);
-                }
-            }
             let write_count = |cnt: u32| -> Result<(), SyscallError> {
                 if size >= 36 {
                     let cnt_ptr = (attr_ptr as usize)
@@ -18521,100 +18509,103 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 Ok(())
             };
-            if req_count == 0 {
-                write_count(0)?;
-                return Ok(0);
-            }
-            if keys_ptr.is_null() || values_ptr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let ksz = st.key_size as usize;
-            let vsz = st.storage_val_size();
-            let capped_req = req_count.min(BPF_MAX_ENTRIES_CAP);
-            let total_kbytes = (capped_req as usize)
-                .checked_mul(ksz)
-                .ok_or(SyscallError::EFAULT)?;
-            let total_vbytes = (capped_req as usize)
-                .checked_mul(vsz)
-                .ok_or(SyscallError::EFAULT)?;
-            validate_user_ptr_mut(keys_ptr, total_kbytes)?;
-            validate_user_ptr_mut(values_ptr, total_vbytes)?;
-            if !out_batch_ptr.is_null() {
-                super::memory::verify_user_memory(out_batch_ptr as *const u8, 4, true)?;
-            }
-            if size >= 36 {
-                let cnt_ptr = (attr_ptr as usize)
-                    .checked_add(32)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                super::memory::verify_user_memory(cnt_ptr as *const u8, 4, true)?;
-            }
-
-            let mut cursor = if in_batch_ptr.is_null() {
-                0u32
-            } else {
-                let mut raw = [0u8; 4];
-                copy_from_user(&mut raw, in_batch_ptr)?;
-                u32::from_ne_bytes(raw)
-            };
-            let mut key_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            let mut val_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, vsz)
-                .map_err(|_| SyscallError::ENOMEM)?;
-
             let mut done = 0u32;
-            let mut reached_end = false;
-            while done < capped_req {
-                let kdst = (keys_ptr as usize)
-                    .checked_add((done as usize) * ksz)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
-                let vdst = (values_ptr as usize)
-                    .checked_add((done as usize) * vsz)
-                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+            let res: Result<(), SyscallError> = (|| {
+                let st = get_bpf_map_state_with_access(map_fd, true, is_delete)?;
+                if st.map_type == BPF_MAP_TYPE_RINGBUF {
+                    return Err(SyscallError::EINVAL);
+                }
                 if is_delete {
-                    if let Err(e) = super::memory::verify_user_memory(kdst as *const u8, ksz, true)
-                        .and_then(|()| {
-                            super::memory::verify_user_memory(vdst as *const u8, vsz, true)
-                        })
-                    {
-                        let _ = write_count(done);
-                        return Err(e);
+                    if !matches!(
+                        st.map_type,
+                        BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+                    ) {
+                        return Err(SyscallError::EOPNOTSUPP);
+                    }
+                    if st.is_frozen() {
+                        return Err(SyscallError::EPERM);
                     }
                 }
-                match st.batch_lookup_step(
-                    cursor,
-                    is_delete,
-                    key_buf.as_mut_slice(),
-                    val_buf.as_mut_slice(),
-                ) {
-                    Ok(Some(next_cur)) => {
-                        if let Err(e) = copy_to_user(kdst, key_buf.as_slice())
-                            .and_then(|()| copy_to_user(vdst, val_buf.as_slice()))
-                        {
-                            let _ = write_count(done);
-                            return Err(e);
+                if req_count == 0 {
+                    return Ok(());
+                }
+                if keys_ptr.is_null() || values_ptr.is_null() {
+                    return Err(SyscallError::EFAULT);
+                }
+                let ksz = st.key_size as usize;
+                let vsz = st.storage_val_size();
+                let capped_req = req_count.min(BPF_MAX_ENTRIES_CAP);
+                let total_kbytes = (capped_req as usize)
+                    .checked_mul(ksz)
+                    .ok_or(SyscallError::EFAULT)?;
+                let total_vbytes = (capped_req as usize)
+                    .checked_mul(vsz)
+                    .ok_or(SyscallError::EFAULT)?;
+                validate_user_ptr_mut(keys_ptr, total_kbytes)?;
+                validate_user_ptr_mut(values_ptr, total_vbytes)?;
+                if !out_batch_ptr.is_null() {
+                    super::memory::verify_user_memory(out_batch_ptr as *const u8, 4, true)?;
+                }
+                if size >= 36 {
+                    let cnt_ptr = (attr_ptr as usize)
+                        .checked_add(32)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    super::memory::verify_user_memory(cnt_ptr as *const u8, 4, true)?;
+                }
+
+                let mut cursor = if in_batch_ptr.is_null() {
+                    0u32
+                } else {
+                    let mut raw = [0u8; 4];
+                    copy_from_user(&mut raw, in_batch_ptr)?;
+                    u32::from_ne_bytes(raw)
+                };
+                let mut key_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let mut val_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, vsz)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+
+                let mut reached_end = false;
+                while done < capped_req {
+                    let kdst = (keys_ptr as usize)
+                        .checked_add((done as usize) * ksz)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    let vdst = (values_ptr as usize)
+                        .checked_add((done as usize) * vsz)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    if is_delete {
+                        super::memory::verify_user_memory(kdst as *const u8, ksz, true)?;
+                        super::memory::verify_user_memory(vdst as *const u8, vsz, true)?;
+                    }
+                    match st.batch_lookup_step(
+                        cursor,
+                        is_delete,
+                        key_buf.as_mut_slice(),
+                        val_buf.as_mut_slice(),
+                    )? {
+                        Some(next_cur) => {
+                            copy_to_user(kdst, key_buf.as_slice())?;
+                            copy_to_user(vdst, val_buf.as_slice())?;
+                            done += 1;
+                            cursor = next_cur;
                         }
-                        done += 1;
-                        cursor = next_cur;
-                    }
-                    Ok(None) => {
-                        reached_end = true;
-                        break;
-                    }
-                    Err(e) => {
-                        let _ = write_count(done);
-                        return Err(e);
+                        None => {
+                            reached_end = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if !out_batch_ptr.is_null() {
-                copy_to_user(out_batch_ptr, &cursor.to_ne_bytes())?;
-            }
+                if !out_batch_ptr.is_null() {
+                    copy_to_user(out_batch_ptr, &cursor.to_ne_bytes())?;
+                }
+                if reached_end {
+                    Err(SyscallError::ENOENT)
+                } else {
+                    Ok(())
+                }
+            })();
             write_count(done)?;
-            if reached_end {
-                Err(SyscallError::ENOENT)
-            } else {
-                Ok(0)
-            }
+            res.map(|()| 0)
         }
         BPF_MAP_UPDATE_BATCH => {
             let keys_ptr = attr.u64_at(16) as *const u8;
@@ -18626,16 +18617,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if elem_flags > BPF_EXIST || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
                 return Err(SyscallError::EINVAL);
             }
-            if req_count > BPF_MAX_ENTRIES_CAP {
-                return Err(SyscallError::E2BIG);
-            }
-            let st = get_bpf_map_state_with_access(map_fd, false, true)?;
-            if st.map_type == BPF_MAP_TYPE_RINGBUF {
-                return Err(SyscallError::EINVAL);
-            }
-            if st.is_frozen() {
-                return Err(SyscallError::EPERM);
-            }
             let write_count = |cnt: u32| -> Result<(), SyscallError> {
                 if size >= 36 {
                     let cnt_ptr = (attr_ptr as usize)
@@ -18645,24 +18626,39 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 Ok(())
             };
-            if req_count == 0 {
-                write_count(0)?;
-                return Ok(0);
-            }
-            if keys_ptr.is_null() || values_ptr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let ksz = st.key_size as usize;
-            let vsz = st.storage_val_size();
             let mut done = 0u32;
-            while done < req_count {
-                let ksrc = (keys_ptr as usize)
-                    .checked_add((done as usize) * ksz)
-                    .ok_or(SyscallError::EFAULT)? as *const u8;
-                let vsrc = (values_ptr as usize)
-                    .checked_add((done as usize) * vsz)
-                    .ok_or(SyscallError::EFAULT)? as *const u8;
-                let step_res: Result<(), SyscallError> = (|| {
+            let res: Result<(), SyscallError> = (|| {
+                if req_count > BPF_MAX_ENTRIES_CAP {
+                    return Err(SyscallError::E2BIG);
+                }
+                let st = get_bpf_map_state_with_access(map_fd, false, true)?;
+                if st.map_type == BPF_MAP_TYPE_RINGBUF {
+                    return Err(SyscallError::EINVAL);
+                }
+                if st.is_frozen() {
+                    return Err(SyscallError::EPERM);
+                }
+                if req_count == 0 {
+                    return Ok(());
+                }
+                if keys_ptr.is_null() || values_ptr.is_null() {
+                    return Err(SyscallError::EFAULT);
+                }
+                if size >= 36 {
+                    let cnt_ptr = (attr_ptr as usize)
+                        .checked_add(32)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    super::memory::verify_user_memory(cnt_ptr as *const u8, 4, true)?;
+                }
+                let ksz = st.key_size as usize;
+                let vsz = st.storage_val_size();
+                while done < req_count {
+                    let ksrc = (keys_ptr as usize)
+                        .checked_add((done as usize) * ksz)
+                        .ok_or(SyscallError::EFAULT)? as *const u8;
+                    let vsrc = (values_ptr as usize)
+                        .checked_add((done as usize) * vsz)
+                        .ok_or(SyscallError::EFAULT)? as *const u8;
                     if st.map_type == BPF_MAP_TYPE_PROG_ARRAY {
                         let mut raw_idx = [0u8; 4];
                         let mut raw_fd = [0u8; 4];
@@ -18671,50 +18667,50 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         let idx = u32::from_ne_bytes(raw_idx);
                         let prog_fd = i32::from_ne_bytes(raw_fd);
                         let prog = get_bpf_prog_state(prog_fd)?;
-                        return st.update_prog_slot(idx, prog, elem_flags);
+                        st.update_prog_slot(idx, prog, elem_flags)?;
+                    } else {
+                        let mut key = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        let mut val = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, vsz)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        copy_from_user(key.as_mut_slice(), ksrc)?;
+                        copy_from_user(val.as_mut_slice(), vsrc)?;
+                        if st.map_type == BPF_MAP_TYPE_DEVMAP {
+                            if !current_has_root_cap(CAP_NET_ADMIN)?
+                                && !current_has_root_cap(CAP_SYS_ADMIN)?
+                            {
+                                return Err(SyscallError::EPERM);
+                            }
+                            let caller_ns_id =
+                                crate::net_namespace::current_or_root_net_ns().id().raw();
+                            if caller_ns_id != st.owner_net_ns_id {
+                                return Err(SyscallError::EPERM);
+                            }
+                            let target_ifindex =
+                                u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
+                            if target_ifindex != 0 {
+                                let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
+                            }
+                        } else if st.map_type == BPF_MAP_TYPE_CPUMAP {
+                            let cpu_idx =
+                                u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
+                            let qsize =
+                                u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
+                            if cpu_idx >= st.max_entries
+                                || (cpu_idx as usize) >= cpu_local::MAX_CPUS
+                                || qsize > BPF_CPUMAP_MAX_QSIZE
+                            {
+                                return Err(SyscallError::EINVAL);
+                            }
+                        }
+                        st.update_owned(key, val, elem_flags, true)?;
                     }
-                    let mut key = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                    let mut val = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, vsz)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                    copy_from_user(key.as_mut_slice(), ksrc)?;
-                    copy_from_user(val.as_mut_slice(), vsrc)?;
-                    if st.map_type == BPF_MAP_TYPE_DEVMAP {
-                        if !current_has_root_cap(CAP_NET_ADMIN)?
-                            && !current_has_root_cap(CAP_SYS_ADMIN)?
-                        {
-                            return Err(SyscallError::EPERM);
-                        }
-                        let caller_ns_id =
-                            crate::net_namespace::current_or_root_net_ns().id().raw();
-                        if caller_ns_id != st.owner_net_ns_id {
-                            return Err(SyscallError::EPERM);
-                        }
-                        let target_ifindex =
-                            u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
-                        if target_ifindex != 0 {
-                            let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
-                        }
-                    } else if st.map_type == BPF_MAP_TYPE_CPUMAP {
-                        let cpu_idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
-                        let qsize = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
-                        if cpu_idx >= st.max_entries
-                            || (cpu_idx as usize) >= cpu_local::MAX_CPUS
-                            || qsize > BPF_CPUMAP_MAX_QSIZE
-                        {
-                            return Err(SyscallError::EINVAL);
-                        }
-                    }
-                    st.update_owned(key, val, elem_flags, true)
-                })();
-                if let Err(e) = step_res {
-                    let _ = write_count(done);
-                    return Err(e);
+                    done += 1;
                 }
-                done += 1;
-            }
+                Ok(())
+            })();
             write_count(done)?;
-            Ok(0)
+            res.map(|()| 0)
         }
         BPF_MAP_DELETE_BATCH => {
             let keys_ptr = attr.u64_at(16) as *const u8;
@@ -18725,24 +18721,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
                 return Err(SyscallError::EINVAL);
             }
-            if req_count > BPF_MAX_ENTRIES_CAP {
-                return Err(SyscallError::E2BIG);
-            }
-            let st = get_bpf_map_state_with_access(map_fd, false, true)?;
-            if st.is_frozen() {
-                return Err(SyscallError::EPERM);
-            }
-            if !matches!(
-                st.map_type,
-                BPF_MAP_TYPE_HASH
-                    | BPF_MAP_TYPE_PERCPU_HASH
-                    | BPF_MAP_TYPE_LRU_HASH
-                    | BPF_MAP_TYPE_PROG_ARRAY
-                    | BPF_MAP_TYPE_DEVMAP
-                    | BPF_MAP_TYPE_CPUMAP
-            ) {
-                return Err(SyscallError::EINVAL);
-            }
             let write_count = |cnt: u32| -> Result<(), SyscallError> {
                 if size >= 36 {
                     let cnt_ptr = (attr_ptr as usize)
@@ -18752,28 +18730,50 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 Ok(())
             };
-            if req_count == 0 {
-                write_count(0)?;
-                return Ok(0);
-            }
-            if keys_ptr.is_null() {
-                return Err(SyscallError::EFAULT);
-            }
-            let ksz = st.key_size as usize;
-            let mut key = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
-                .map_err(|_| SyscallError::ENOMEM)?;
             let mut done = 0u32;
-            while done < req_count {
-                let ksrc = (keys_ptr as usize)
-                    .checked_add((done as usize) * ksz)
-                    .ok_or(SyscallError::EFAULT)? as *const u8;
-                let step_res: Result<(), SyscallError> = (|| {
+            let res: Result<(), SyscallError> = (|| {
+                if req_count > BPF_MAX_ENTRIES_CAP {
+                    return Err(SyscallError::E2BIG);
+                }
+                let st = get_bpf_map_state_with_access(map_fd, false, true)?;
+                if st.is_frozen() {
+                    return Err(SyscallError::EPERM);
+                }
+                if !matches!(
+                    st.map_type,
+                    BPF_MAP_TYPE_HASH
+                        | BPF_MAP_TYPE_PERCPU_HASH
+                        | BPF_MAP_TYPE_LRU_HASH
+                        | BPF_MAP_TYPE_PROG_ARRAY
+                        | BPF_MAP_TYPE_DEVMAP
+                        | BPF_MAP_TYPE_CPUMAP
+                ) {
+                    return Err(SyscallError::EINVAL);
+                }
+                if req_count == 0 {
+                    return Ok(());
+                }
+                if keys_ptr.is_null() {
+                    return Err(SyscallError::EFAULT);
+                }
+                if size >= 36 {
+                    let cnt_ptr = (attr_ptr as usize)
+                        .checked_add(32)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    super::memory::verify_user_memory(cnt_ptr as *const u8, 4, true)?;
+                }
+                let ksz = st.key_size as usize;
+                let mut key = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                while done < req_count {
+                    let ksrc = (keys_ptr as usize)
+                        .checked_add((done as usize) * ksz)
+                        .ok_or(SyscallError::EFAULT)? as *const u8;
                     copy_from_user(key.as_mut_slice(), ksrc)?;
                     if st.map_type == BPF_MAP_TYPE_PROG_ARRAY {
                         let idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
-                        return st.delete_prog_slot(idx);
-                    }
-                    if matches!(st.map_type, BPF_MAP_TYPE_DEVMAP | BPF_MAP_TYPE_CPUMAP) {
+                        st.delete_prog_slot(idx)?;
+                    } else if matches!(st.map_type, BPF_MAP_TYPE_DEVMAP | BPF_MAP_TYPE_CPUMAP) {
                         let idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
                         if st.map_type == BPF_MAP_TYPE_DEVMAP {
                             if !current_has_root_cap(CAP_NET_ADMIN)?
@@ -18799,18 +18799,16 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         .map_err(|_| SyscallError::ENOMEM)?;
                         let v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4)
                             .map_err(|_| SyscallError::ENOMEM)?;
-                        return st.update_owned(k, v, BPF_ANY, true);
+                        st.update_owned(k, v, BPF_ANY, true)?;
+                    } else {
+                        st.delete_key_res(key.as_slice(), true)?;
                     }
-                    st.delete_key_res(key.as_slice(), true)
-                })();
-                if let Err(e) = step_res {
-                    let _ = write_count(done);
-                    return Err(e);
+                    done += 1;
                 }
-                done += 1;
-            }
+                Ok(())
+            })();
             write_count(done)?;
-            Ok(0)
+            res.map(|()| 0)
         }
         _ => Err(SyscallError::EOPNOTSUPP),
     }
