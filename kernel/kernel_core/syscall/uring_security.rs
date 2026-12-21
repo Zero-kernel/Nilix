@@ -15957,6 +15957,9 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
     }
 
     fn ringbuf_query(&self, flags: u64) -> u64 {
+        if !self.can_read {
+            return 0;
+        }
         self.inner.ringbuf_query(flags)
     }
 
@@ -17744,6 +17747,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         || (max_entries & 0xfff) != 0
                         || !max_entries.is_power_of_two()
                         || max_entries > (1 << 20)
+                        || (map_flags & (BPF_F_RDONLY_PROG | BPF_F_WRONLY_PROG)) != 0
                     {
                         return Err(SyscallError::EINVAL);
                     }
@@ -20965,6 +20969,40 @@ mod uring_wave4_tests {
         assert!(!rb.has_unread());
         assert_eq!(rb_map.ringbuf_query(BPF_RB_RING_SIZE), 64);
         assert_eq!(rb_map.freeze(), Err(SyscallError::EOPNOTSUPP));
+        // Write-only ringbuf handle must block `ringbuf_query` at both runtime and verifier.
+        let wo_rb = RestrictedBpfMapRuntime {
+            inner: Arc::clone(&rb_map),
+            can_read: false,
+            can_write: true,
+        };
+        assert_eq!(wo_rb.ringbuf_query(BPF_RB_RING_SIZE), 0);
+        let rb_query_prog: [[u8; 8]; 5] = [
+            [0x18, 0x11, 0, 0, 0, 0, 0, 0], // r1 = map_fd(0)
+            [0x00, 0x00, 0, 0, 0, 0, 0, 0],
+            [0xb7, 0x02, 0, 0, 1, 0, 0, 0],   // r2 = BPF_RB_RING_SIZE
+            [0x85, 0x00, 0, 0, 134, 0, 0, 0], // call bpf_ringbuf_query
+            [0x95, 0x00, 0, 0, 0, 0, 0, 0],   // exit
+        ];
+        assert_eq!(
+            crate::ebpf::verify_ebpf_program_with_options(
+                &rb_query_prog,
+                |_| {
+                    Ok(crate::ebpf::BpfMapMeta {
+                        map_idx: 0,
+                        map_type: BPF_MAP_TYPE_RINGBUF,
+                        key_size: 0,
+                        value_size: 0,
+                        can_read: false,
+                        can_write: true,
+                    })
+                },
+                None,
+                false,
+                false,
+            )
+            .err(),
+            Some(SyscallError::EACCES)
+        );
 
         // Reserve 12 bytes (8B hdr + 12B -> rounded to 24B): BUSY_BIT hides record until commit.
         let p1 = rb_map.ringbuf_reserve(12, 0).expect("reserve 1");

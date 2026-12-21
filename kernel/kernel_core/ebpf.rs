@@ -2128,6 +2128,7 @@ where
                             BPF_FUNC_RINGBUF_QUERY => {
                                 let RegState::ConstMapPtr {
                                     map_type: BPF_MAP_TYPE_RINGBUF,
+                                    can_read,
                                     ..
                                 } = state.cur().regs[1]
                                 else {
@@ -2137,6 +2138,13 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
+                                if !can_read {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_query denied on write-only map\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
                                 if !state.cur().regs[2].is_scalar() {
                                     return Err(SyscallError::EACCES);
                                 }
