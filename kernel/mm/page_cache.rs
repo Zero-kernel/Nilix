@@ -2447,14 +2447,29 @@ pub struct GlobalPageCache {
     memcg_low_breach_hook: AtomicUsize,
     /// Number of LRU candidates currently detached in flight by
     /// `shrink_matching_batched` before their slots are released or restored.
-    /// Allows concurrent `reserve_admission` callers to distinguish transient
-    /// batch isolation from permanent exhaustion.
+    /// Allows concurrent admission and cgroup-charge callers to distinguish
+    /// transient batch isolation from permanent exhaustion.
     isolated_in_flight: AtomicUsize,
+    /// Monotonic counter bumped on every batch isolation enter and release so
+    /// concurrent scans detect a batch that started and finished mid-scan
+    /// (whether it evicted or restored candidates).
+    isolated_epoch: AtomicU64,
+}
+
+/// Bounded wait parameters when concurrent batch isolation temporarily hides
+/// reclaimable victims from `reserve_admission` or cgroup charge retries.
+const MAX_IN_FLIGHT_WAIT_ROUNDS: usize = 64;
+const IN_FLIGHT_SPIN_ITERS: usize = 256;
+
+enum CgroupChargeOutcome {
+    Charged,
+    Existing(Arc<PageCacheEntry>),
+    Denied,
 }
 
 /// RAII guard tracking candidates detached from `self.lru` during
-/// `shrink_matching_batched` so concurrent `reserve_admission` callers never
-/// misinterpret transient batch isolation as permanent exhaustion.
+/// `shrink_matching_batched` so concurrent admission and cgroup-charge callers
+/// never misinterpret transient batch isolation as permanent exhaustion.
 struct IsolatedFlightGuard<'a> {
     cache: &'a GlobalPageCache,
     remaining: usize,
@@ -2465,6 +2480,8 @@ impl<'a> IsolatedFlightGuard<'a> {
     fn enter(cache: &'a GlobalPageCache, count: usize) -> Self {
         if count > 0 {
             cache.isolated_in_flight.fetch_add(count, Ordering::AcqRel);
+            // lint-fetch-add: allow (epoch counter)
+            cache.isolated_epoch.fetch_add(1, Ordering::Release);
         }
         Self {
             cache,
@@ -2478,6 +2495,8 @@ impl<'a> IsolatedFlightGuard<'a> {
         if n > 0 {
             self.remaining -= n;
             self.cache.isolated_in_flight.fetch_sub(n, Ordering::AcqRel);
+            // lint-fetch-add: allow (epoch counter)
+            self.cache.isolated_epoch.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -2489,6 +2508,8 @@ impl Drop for IsolatedFlightGuard<'_> {
             self.cache
                 .isolated_in_flight
                 .fetch_sub(self.remaining, Ordering::AcqRel);
+            // lint-fetch-add: allow (epoch counter)
+            self.cache.isolated_epoch.fetch_add(1, Ordering::Release);
             self.remaining = 0;
         }
     }
@@ -2611,6 +2632,7 @@ impl GlobalPageCache {
             memcg_protection_hook: AtomicUsize::new(0),
             memcg_low_breach_hook: AtomicUsize::new(0),
             isolated_in_flight: AtomicUsize::new(0),
+            isolated_epoch: AtomicU64::new(0),
         }
     }
 
@@ -3010,10 +3032,80 @@ impl GlobalPageCache {
     ///
     /// Retry across transient SMP contention where another CPU claims the
     /// slot(s) freed by reclaim before our `try_hold_slot()` CAS runs.
+    /// Snapshot `(isolated_in_flight, isolated_epoch)` in `Acquire` order
+    /// (`in_flight` first, `epoch` second) so any overlapping batch isolation
+    /// either shows `in_flight > 0` or advances `epoch`.
+    #[inline]
+    fn isolated_flight_snapshot(&self) -> (usize, u64) {
+        let in_flight = self.isolated_in_flight.load(Ordering::Acquire);
+        let epoch = self.isolated_epoch.load(Ordering::Acquire);
+        (in_flight, epoch)
+    }
+
+    #[inline]
+    fn wait_for_isolated_in_flight(&self, wait_for_free_slot: bool) {
+        let start_epoch = self.isolated_epoch.load(Ordering::Acquire);
+        for _ in 0..IN_FLIGHT_SPIN_ITERS {
+            if self.isolated_in_flight.load(Ordering::Acquire) == 0
+                || self.isolated_epoch.load(Ordering::Acquire) != start_epoch
+                || (wait_for_free_slot
+                    && self.allocated_slots.load(Ordering::Acquire) < self.max_pages())
+            {
+                break;
+            }
+            #[cfg(test)]
+            std::thread::yield_now();
+            #[cfg(not(test))]
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Charge `owner_cgroup_id` for one page-cache entry, reclaiming only
+    /// pages owned by that cgroup on `memory.max` refusal and retrying across
+    /// transient concurrent `shrink_matching_batched` isolation.
+    fn charge_owner_or_reclaim<C>(
+        &self,
+        inode_id: InodeId,
+        index: PageIndex,
+        owner_cgroup_id: u64,
+        try_charge_cgroup: &mut C,
+    ) -> CgroupChargeOutcome
+    where
+        C: FnMut(u64, u64) -> bool,
+    {
+        let mut owner_reclaims = 0u64;
+        let mut in_flight_rounds = 0usize;
+        while !try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
+            if let Some(page) = self.find_get_page(inode_id, index) {
+                return CgroupChargeOutcome::Existing(page);
+            }
+            if owner_reclaims >= self.max_pages() {
+                return CgroupChargeOutcome::Denied;
+            }
+            let (in_flight_before, epoch_before) = self.isolated_flight_snapshot();
+            if self.shrink_owner(owner_cgroup_id, 1) == 0 {
+                let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
+                if (in_flight_before > 0 || in_flight_after > 0 || epoch_before != epoch_after)
+                    && in_flight_rounds < MAX_IN_FLIGHT_WAIT_ROUNDS
+                {
+                    in_flight_rounds += 1;
+                    if in_flight_after > 0 {
+                        self.wait_for_isolated_in_flight(false);
+                    }
+                    continue;
+                }
+                if try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
+                    return CgroupChargeOutcome::Charged;
+                }
+                return CgroupChargeOutcome::Denied;
+            }
+            owner_reclaims += 1;
+        }
+        CgroupChargeOutcome::Charged
+    }
+
     fn reserve_admission(&self, _charge: &CacheCharge) -> Option<CacheAdmission<'_>> {
         const MAX_RECLAIM_ROUNDS: usize = 32;
-        const MAX_IN_FLIGHT_WAIT_ROUNDS: usize = 64;
-        const IN_FLIGHT_SPIN_ITERS: usize = 256;
         let reclaim_batch = (self.max_pages() as usize / 1024).clamp(1, 32);
         let mut reclaim_rounds = 0usize;
         let mut in_flight_rounds = 0usize;
@@ -3024,32 +3116,24 @@ impl GlobalPageCache {
                     committed: false,
                 });
             }
-            let in_flight_before = self.isolated_in_flight.load(Ordering::Acquire);
+            let (in_flight_before, epoch_before) = self.isolated_flight_snapshot();
             if self.shrink_for_admission(reclaim_batch) == 0 {
-                // Load `isolated_in_flight` BEFORE re-checking `try_hold_slot()`
+                // Load the flight snapshot BEFORE re-checking `try_hold_slot()`
                 // so any `release_slots` that happened-before `isolated_in_flight`
                 // dropped to 0 is guaranteed visible to `try_hold_slot()`.
-                let in_flight_after = self.isolated_in_flight.load(Ordering::Acquire);
+                let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
                 if self.try_hold_slot() {
                     return Some(CacheAdmission {
                         cache: self,
                         committed: false,
                     });
                 }
-                if (in_flight_before > 0 || in_flight_after > 0)
+                if (in_flight_before > 0 || in_flight_after > 0 || epoch_before != epoch_after)
                     && in_flight_rounds < MAX_IN_FLIGHT_WAIT_ROUNDS
                 {
                     in_flight_rounds += 1;
-                    for _ in 0..IN_FLIGHT_SPIN_ITERS {
-                        if self.isolated_in_flight.load(Ordering::Acquire) == 0
-                            || self.allocated_slots.load(Ordering::Acquire) < self.max_pages()
-                        {
-                            break;
-                        }
-                        #[cfg(test)]
-                        std::thread::yield_now();
-                        #[cfg(not(test))]
-                        core::hint::spin_loop();
+                    if in_flight_after > 0 {
+                        self.wait_for_isolated_in_flight(true);
                     }
                     continue;
                 }
@@ -5690,19 +5774,12 @@ where
     // Cgroup admission precedes unrestricted global reclaim. A
     // denied tenant may replace its own clean pages, but cannot evict another
     // tenant and then fail its charge. Recheck after refusal because a racing
-    // publisher may already have satisfied this key without a new charge.
-    let mut owner_reclaims = 0u64;
-    while !try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
-        if let Some(page) = cache.find_get_page(inode_id, index) {
-            return Some(page);
-        }
-        if owner_reclaims >= cache.max_pages() {
-            return None;
-        }
-        if cache.shrink_owner(owner_cgroup_id, 1) == 0 {
-            return None;
-        }
-        owner_reclaims += 1;
+    // publisher may already have satisfied this key without a new charge, and
+    // retry across transient concurrent batch isolation.
+    match cache.charge_owner_or_reclaim(inode_id, index, owner_cgroup_id, &mut try_charge_cgroup) {
+        CgroupChargeOutcome::Charged => {}
+        CgroupChargeOutcome::Existing(page) => return Some(page),
+        CgroupChargeOutcome::Denied => return None,
     }
     let charge = CacheCharge::new(owner_cgroup_id, uncharge_cgroup);
 
@@ -5880,18 +5957,17 @@ where
     let page = if let Some(existing) = cache.find_get_page(inode_id, index) {
         existing
     } else {
-        let mut owner_reclaims = 0u64;
-        while !try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
-            if let Some(existing) = cache.find_get_page(inode_id, index) {
+        match cache.charge_owner_or_reclaim(
+            inode_id,
+            index,
+            owner_cgroup_id,
+            &mut try_charge_cgroup,
+        ) {
+            CgroupChargeOutcome::Charged => {}
+            CgroupChargeOutcome::Existing(existing) => {
                 return finish_read_detached_page(cache, key, existing, read_from_disk);
             }
-            if owner_reclaims >= cache.max_pages() {
-                return None;
-            }
-            if cache.shrink_owner(owner_cgroup_id, 1) == 0 {
-                return None;
-            }
-            owner_reclaims += 1;
+            CgroupChargeOutcome::Denied => return None,
         }
         let charge = CacheCharge::new(owner_cgroup_id, uncharge_cgroup);
         if let Some(existing) = cache.find_get_page(inode_id, index) {
@@ -9890,6 +9966,128 @@ mod tests {
         cache_conc.retire_inode(0x9482);
         cache_conc.retire_inode(0x9483);
         cache_conc.retire_inode(0x9484);
+
+        // Case C: Tenant B is at `memory.max` with 1 clean page behind Tenant A's
+        // page. Background `shrink(2)` isolates BOTH pages and stalls on A's
+        // bucket write lock. Both `find_or_create_page_in` and
+        // `read_detached_page_in` must retry across the transient in-flight
+        // isolation instead of returning spurious `None`.
+        static CG_B_BYTES: AtomicU64 = AtomicU64::new(0);
+        fn uncharge_cg_b(cg: u64, bytes: u64) {
+            if cg == 8102 {
+                CG_B_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+        let charge_cg_b = |cg: u64, bytes: u64| -> bool {
+            if cg != 8102 {
+                return true;
+            }
+            CG_B_BYTES
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    if cur.saturating_add(bytes) <= PAGE_CACHE_CGROUP_CHARGE_BYTES {
+                        Some(cur + bytes)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok()
+        };
+
+        for is_detached in [false, true] {
+            CG_B_BYTES.store(0, Ordering::Release);
+            let cache_cg = GlobalPageCache::new_with_explicit_cap(32);
+            let key_a = (0x9490u64, 0u64);
+            let mut b_idx = 1u64;
+            while core::ptr::eq(
+                cache_cg.index.bucket_for(key_a),
+                cache_cg.index.bucket_for((0x9491u64, b_idx)),
+            ) {
+                b_idx += 1;
+            }
+            let key_b = (0x9491u64, b_idx);
+            let pa_cg = find_or_create_page_in(
+                &cache_cg,
+                key_a.0,
+                key_a.1,
+                8101,
+                charge_cg_b,
+                uncharge_cg_b,
+                || Some(0xD5_0001),
+            )
+            .expect("insert A page");
+            pa_cg.set_state(PageState::Uptodate);
+            drop(pa_cg);
+            let pb_cg = find_or_create_page_in(
+                &cache_cg,
+                key_b.0,
+                key_b.1,
+                8102,
+                charge_cg_b,
+                uncharge_cg_b,
+                || Some(0xD5_0002),
+            )
+            .expect("insert B page at memory.max");
+            pb_cg.set_state(PageState::Uptodate);
+            drop(pb_cg);
+            assert_eq!(
+                CG_B_BYTES.load(Ordering::Acquire),
+                PAGE_CACHE_CGROUP_CHARGE_BYTES
+            );
+
+            let hold_a = cache_cg.index.bucket_for(key_a).read();
+            let b_started = AtomicBool::new(false);
+            let (shrunk_cg, res_cg) = std::thread::scope(|s| {
+                let h_shrink = s.spawn(|| cache_cg.shrink(2));
+                while cache_cg.isolated_in_flight.load(Ordering::Acquire) < 2 {
+                    std::thread::yield_now();
+                }
+                let h_b = s.spawn(|| {
+                    b_started.store(true, Ordering::Release);
+                    if is_detached {
+                        read_detached_page_in(
+                            &cache_cg,
+                            0x9492,
+                            0,
+                            8102,
+                            charge_cg_b,
+                            uncharge_cg_b,
+                            || Some(0xD5_0003),
+                            |_| Ok(()),
+                        )
+                    } else {
+                        find_or_create_page_in(
+                            &cache_cg,
+                            0x9492,
+                            0,
+                            8102,
+                            charge_cg_b,
+                            uncharge_cg_b,
+                            || Some(0xD5_0003),
+                        )
+                    }
+                });
+                while !b_started.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..8 {
+                    std::thread::yield_now();
+                }
+                drop(hold_a);
+                (
+                    h_shrink.join().expect("shrink joined"),
+                    h_b.join().expect("tenant B joined"),
+                )
+            });
+            assert_eq!(shrunk_cg, 2);
+            let new_b = res_cg.expect("tenant B must succeed after in-flight shrink uncharges B");
+            new_b.set_state(PageState::Uptodate);
+            drop(new_b);
+            cache_cg.retire_inode(0x9490);
+            cache_cg.retire_inode(0x9491);
+            cache_cg.retire_inode(0x9492);
+            assert_eq!(CG_B_BYTES.load(Ordering::Acquire), 0);
+            assert_eq!(cache_cg.isolated_in_flight.load(Ordering::Acquire), 0);
+        }
     }
 
     #[test]
