@@ -532,6 +532,11 @@ struct PatchMeta {
 
 /// Extract dependency metadata from a parsed patch image.
 ///
+/// For `ZLP3`, `patch_uid` is derived from `SHA-256(raw_header || patch_data)` so
+/// explicit-handler patches with empty `patch_data` still receive distinct UIDs
+/// bound to their target/handler/build_id/epoch. Legacy `ZLP2` preserves
+/// `patch_data_sha256`.
+///
 /// If `PATCH_FLAG_HAS_DEPS` is set in the header flags, `patch_data` is prefixed with:
 ///
 /// ```text
@@ -544,7 +549,14 @@ struct PatchMeta {
 /// Returns `(meta, handler_offset)` where `handler_offset` is the byte offset within
 /// `patch_data` where the actual handler code begins (past the dep table).
 fn extract_patch_meta(img: &PatchImage<'_>) -> Result<(PatchMeta, usize), Errno> {
-    let patch_uid = img.header.patch_data_sha256;
+    let patch_uid = if img.header.is_v3 {
+        let mut h = sha256::Sha256::new();
+        h.update(img.raw_header);
+        h.update(img.patch_data);
+        h.finalize()
+    } else {
+        img.header.patch_data_sha256
+    };
     let mut meta = PatchMeta {
         patch_uid,
         dep_count: 0,
@@ -1067,16 +1079,50 @@ pub fn sys_kpatch_enable_all() -> i64 {
 
 fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
     let ops = ops()?;
-    let _ = patch_table();
+    let table = patch_table();
 
     if !ops.is_privileged() {
         return Err(Errno::EPERM);
     }
 
     let order = topo_sort_patch_ids()?;
+
+    // Preflight state, LSM authorization, and projected anti-rollback floor
+    // before mutating any kernel text or advancing `MIN_PATCH_EPOCH`.
+    let mut to_enable: Vec<u64> = Vec::new();
+    {
+        let _reg = PATCH_REG_LOCK.lock();
+        let mut projected_floor = MIN_PATCH_EPOCH.load(Ordering::Acquire);
+        let mut epochs: Vec<u64> = Vec::new();
+        for &id in order.iter() {
+            let Some((_, slot)) = find_slot_index_by_id_locked(table, id) else {
+                return Err(Errno::ENOENT);
+            };
+            let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
+            if st == PatchState::Enabled {
+                continue;
+            }
+            if !matches!(st, PatchState::Registered | PatchState::Disabled) {
+                return Err(Errno::EBUSY);
+            }
+            let ep = slot.patch_epoch.load(Ordering::Acquire);
+            if slot.advance_epoch.load(Ordering::Acquire) != 0 {
+                projected_floor = projected_floor.max(ep);
+            }
+            to_enable.push(id);
+            epochs.push(ep);
+        }
+        if epochs.iter().any(|&ep| ep < projected_floor) {
+            return Err(Errno::EACCES);
+        }
+    }
+    for &id in to_enable.iter() {
+        ops.check_lsm_kpatch_enable(id)?;
+    }
+
     let mut enabled_by_batch: Vec<u64> = Vec::new();
 
-    for &id in order.iter() {
+    for &id in to_enable.iter() {
         // Recheck state — another thread could have changed it.
         let st = match patch_state(id) {
             Some(s) => s,
@@ -1132,10 +1178,26 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
     }
 
     let order = topo_sort_patch_ids()?;
+
+    // Preflight every currently enabled patch's LSM authorization before
+    // modifying any kernel text so an LSM denial on a root patch never
+    // leaves leaf patches disabled.
+    let mut to_disable: Vec<u64> = Vec::new();
+    for &id in order.iter().rev() {
+        let Some(st) = patch_state(id) else {
+            return Err(Errno::ENOENT);
+        };
+        if st != PatchState::Enabled {
+            continue;
+        }
+        ops.check_lsm_kpatch_disable(id)?;
+        to_disable.push(id);
+    }
+
     let mut disabled_by_batch: Vec<u64> = Vec::new();
 
     // Disable in reverse topological order (leaves first, roots last).
-    for &id in order.iter().rev() {
+    for &id in to_disable.iter() {
         let st = match patch_state(id) {
             Some(s) => s,
             None => {
@@ -1170,9 +1232,13 @@ fn rollback_batch(enabled_ids: &[u64]) {
 }
 
 /// Rollback helper: re-enable patches disabled by a failed disable-all batch.
+///
+/// Restores previously-enabled patches without lowering `MIN_PATCH_EPOCH`,
+/// even if a later-enabled patch already raised the anti-rollback floor above
+/// an earlier patch's epoch.
 fn reenable_batch(disabled_ids: &[u64]) {
     for &id in disabled_ids.iter().rev() {
-        let _ = kpatch_enable(id);
+        let _ = kpatch_enable_inner(id, true);
     }
 }
 
@@ -1560,12 +1626,13 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
         addr
     };
 
-    // Handler must be in kernel.text or within this patch's exec allocation.
-    if let Err(e) = validate_patch_handler(handler, exec_addr, exec_len) {
+    // Handler must not equal target (would redirect `#BP` back onto its own `INT3`
+    // in an infinite kernel loop) and must be in kernel.text or this exec allocation.
+    if handler == target || validate_patch_handler(handler, exec_addr, exec_len).is_err() {
         if exec_len != 0 {
             unsafe { ops.free_exec(exec_addr, exec_len) };
         }
-        return Err(e);
+        return Err(Errno::EINVAL);
     }
 
     Ok(LoadedPatch {
@@ -1692,6 +1759,10 @@ pub fn kpatch_register(patch_bytes: &[u8]) -> Result<u64, Errno> {
 /// Before enabling, verifies all declared dependencies are in `Enabled` state.
 /// Returns `ENOENT` if a dependency UID is not loaded, `EBUSY` if not yet enabled.
 pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
+    kpatch_enable_inner(id, false)
+}
+
+fn kpatch_enable_inner(id: u64, is_disable_rollback: bool) -> Result<(), Errno> {
     let _ = ops()?;
     let table = patch_table();
 
@@ -1728,7 +1799,7 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
         }
     };
 
-    let res = unsafe { install_int3_detour(slot) };
+    let res = unsafe { install_int3_detour(slot, is_disable_rollback) };
     match res {
         Ok(()) => {
             // Record enable timestamp for rollback policy.
@@ -1979,13 +2050,13 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
 // INT3 detour plumbing
 // ============================================================================
 
-unsafe fn install_int3_detour(slot: &PatchSlot) -> Result<(), Errno> {
+unsafe fn install_int3_detour(slot: &PatchSlot, is_disable_rollback: bool) -> Result<(), Errno> {
     let ops = ops()?;
     // Serialize text patching AND anti-rollback epoch checks/advancement so an
     // older-epoch enable cannot race past a newer-epoch floor advance on another target.
     let _guard = TEXT_PATCH_LOCK.lock();
     let slot_epoch = slot.patch_epoch.load(Ordering::Acquire);
-    if slot_epoch < MIN_PATCH_EPOCH.load(Ordering::Acquire) {
+    if !is_disable_rollback && slot_epoch < MIN_PATCH_EPOCH.load(Ordering::Acquire) {
         return Err(Errno::EACCES);
     }
 
@@ -2019,7 +2090,7 @@ unsafe fn install_int3_detour(slot: &PatchSlot) -> Result<(), Errno> {
 
     // Advance the anti-rollback floor before releasing `TEXT_PATCH_LOCK` so any
     // concurrent older-epoch enable queued on this lock observes the new floor.
-    if slot.advance_epoch.load(Ordering::Acquire) != 0 {
+    if !is_disable_rollback && slot.advance_epoch.load(Ordering::Acquire) != 0 {
         let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             Some(cur.max(slot_epoch))
         });
@@ -2552,6 +2623,26 @@ mod tests {
             validate_build_and_epoch(&parsed_v2.header, &[0u8; 32], 1),
             Err(Errno::EINVAL)
         );
+
+        // Explicit-handler ZLP3 patches with empty patch_data must still get distinct UIDs.
+        let empty_sha = sha256::sha256(&[]);
+        let mut zlp3_a = vec![0u8; PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN];
+        zlp3_a[0..4].copy_from_slice(&PATCH_MAGIC_V3);
+        zlp3_a[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+        zlp3_a[6..8].copy_from_slice(&(PATCH_HEADER_LEN_V3 as u16).to_le_bytes());
+        zlp3_a[8..12]
+            .copy_from_slice(&(PATCH_FLAG_REL_TARGET | PATCH_FLAG_REL_HANDLER).to_le_bytes());
+        zlp3_a[16..24].copy_from_slice(&0x100u64.to_le_bytes());
+        zlp3_a[24..32].copy_from_slice(&0x200u64.to_le_bytes());
+        zlp3_a[40..72].copy_from_slice(&empty_sha);
+        let mut zlp3_b = zlp3_a.clone();
+        zlp3_b[16..24].copy_from_slice(&0x300u64.to_le_bytes());
+        let (meta_a, off_a) =
+            extract_patch_meta(&PatchImage::parse(&zlp3_a).expect("zlp3_a")).expect("meta_a");
+        let (meta_b, off_b) =
+            extract_patch_meta(&PatchImage::parse(&zlp3_b).expect("zlp3_b")).expect("meta_b");
+        assert_eq!((off_a, off_b), (0, 0));
+        assert_ne!(meta_a.patch_uid, meta_b.patch_uid);
 
         // KASLR relative target/handler resolution + overflow rejection.
         let base = 0xffff_ffff_8010_0000usize;

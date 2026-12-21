@@ -111,6 +111,32 @@ def normalize_low_s(r: int, s: int) -> bytes:
     return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
+def validate_spki_p256_der(der: bytes) -> bytes:
+    if len(der) != len(P256_SPKI_PREFIX) + 65 or not der.startswith(P256_SPKI_PREFIX):
+        raise ValueError("key is not an uncompressed NIST P-256 (prime256v1) SPKI public key")
+    pt = der[len(P256_SPKI_PREFIX) :]
+    if pt[0] != 0x04:
+        raise ValueError("expected uncompressed SEC1 P-256 point (0x04 prefix)")
+    return pt
+
+
+def validate_spki_p256_pem(pem_bytes: bytes) -> bytes:
+    lines = [
+        ln.strip()
+        for ln in pem_bytes.decode("ascii").splitlines()
+        if ln.strip() and not ln.strip().startswith("-----")
+    ]
+    der = base64.b64decode("".join(lines), validate=True)
+    return validate_spki_p256_der(der)
+
+
+def validate_private_key_is_p256(priv_pem_path: Path) -> bytes:
+    der = run_openssl(["pkey", "-in", str(priv_pem_path), "-pubout", "-outform", "DER"])
+    validate_spki_p256_der(der)
+    b64 = base64.encodebytes(der).decode("ascii").strip()
+    return f"-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n".encode("ascii")
+
+
 def parse_pubkey_file_to_spki_pems(path: Path) -> list[bytes]:
     text = path.read_text(encoding="utf-8")
     pems: list[bytes] = []
@@ -121,7 +147,9 @@ def parse_pubkey_file_to_spki_pems(path: Path) -> list[bytes]:
         if in_pem:
             buf.append(line)
             if line == "-----END PUBLIC KEY-----":
-                pems.append(("\n".join(buf) + "\n").encode("ascii"))
+                pem_bytes = ("\n".join(buf) + "\n").encode("ascii")
+                validate_spki_p256_pem(pem_bytes)
+                pems.append(pem_bytes)
                 buf = []
                 in_pem = False
             continue
@@ -147,15 +175,11 @@ def parse_pubkey_file_to_spki_pems(path: Path) -> list[bytes]:
 
 def extract_uncompressed_pubkey_hex(pub_pem_path: Path) -> str:
     der = run_openssl(["pkey", "-pubin", "-in", str(pub_pem_path), "-outform", "DER"])
-    if len(der) != len(P256_SPKI_PREFIX) + 65 or not der.startswith(P256_SPKI_PREFIX):
-        raise ValueError("public key is not an uncompressed NIST P-256 SPKI key")
-    pt = der[len(P256_SPKI_PREFIX) :]
-    if pt[0] != 0x04:
-        raise ValueError("expected uncompressed SEC1 point (0x04 prefix)")
-    return pt.hex()
+    return validate_spki_p256_der(der).hex()
 
 
 def sign_digest_low_s(priv_pem_path: Path, message: bytes) -> bytes:
+    validate_private_key_is_p256(priv_pem_path)
     with tempfile.NamedTemporaryFile(delete=False) as msg_f:
         msg_f.write(message)
         msg_path = Path(msg_f.name)
@@ -249,6 +273,8 @@ def build_patch_image(
             raise ValueError("--handler-offset cannot be combined with inline handler binary")
         patch_data.extend(handler_bytes)
     else:
+        if rel_target == rel_handler and target_val == handler_val:
+            raise ValueError("handler must not resolve to the target address itself")
         if rel_handler:
             flags |= PATCH_FLAG_REL_HANDLER
     if rel_target:
@@ -375,10 +401,13 @@ def verify_patch_image(
     if s_val == 0 or s_val > P256_HALF_ORDER:
         raise ValueError("non-canonical high-S ECDSA signature")
 
+    for pub in pub_pems:
+        validate_spki_p256_pem(pub)
     signed_msg = header + patch_data
     if not any(verify_signature_openssl(pub, signed_msg, sig_rs) for pub in pub_pems):
         raise ValueError("ECDSA P-256 signature verification failed")
 
+    patch_uid = hashlib.sha256(signed_msg).hexdigest() if is_v3 else data_sha.hex()
     return {
         "format": "ZLP3" if is_v3 else "ZLP2",
         "flags": flags,
@@ -387,7 +416,7 @@ def verify_patch_image(
         "data_len": data_len,
         "build_id": build_id.hex(),
         "epoch": epoch,
-        "patch_uid": data_sha.hex(),
+        "patch_uid": patch_uid,
     }
 
 
@@ -519,8 +548,8 @@ def cmd_pack_sign(args: argparse.Namespace) -> int:
         priv_pem_path=priv_path,
     )
 
-    # Self-verify immediately against derived public key before writing output.
-    pub_pem = run_openssl(["pkey", "-in", str(priv_path), "-pubout"])
+    # Self-verify immediately against validated P-256 public key before writing output.
+    pub_pem = validate_private_key_is_p256(priv_path)
     expected_bid = build_id if args.build_id is not None else None
     info = verify_patch_image(
         img, [pub_pem], expected_build_id=expected_bid, min_epoch=args.epoch
@@ -756,6 +785,83 @@ def run_self_test() -> int:
             except ValueError:
                 pass
         assert priv1.read_bytes() == orig_priv1
+
+        # Explicit-handler ZLP3 patches with empty patch_data must have distinct UIDs,
+        # and matching target/handler offsets must be rejected.
+        exp_a = build_patch_image(
+            fmt="zlp3",
+            target_val=0x100,
+            rel_target=True,
+            handler_val=0x200,
+            rel_handler=True,
+            handler_bytes=b"",
+            deps=[],
+            build_id=build_id,
+            epoch=1,
+            advance_epoch=False,
+            priv_pem_path=priv2,
+        )
+        exp_b = build_patch_image(
+            fmt="zlp3",
+            target_val=0x300,
+            rel_target=True,
+            handler_val=0x200,
+            rel_handler=True,
+            handler_bytes=b"",
+            deps=[],
+            build_id=build_id,
+            epoch=1,
+            advance_epoch=False,
+            priv_pem_path=priv2,
+        )
+        uid_a = verify_patch_image(exp_a, pems, expected_build_id=build_id)["patch_uid"]
+        uid_b = verify_patch_image(exp_b, pems, expected_build_id=build_id)["patch_uid"]
+        assert uid_a != uid_b
+        try:
+            build_patch_image(
+                fmt="zlp3",
+                target_val=0x200,
+                rel_target=True,
+                handler_val=0x200,
+                rel_handler=True,
+                handler_bytes=b"",
+                deps=[],
+                build_id=build_id,
+                epoch=1,
+                advance_epoch=False,
+                priv_pem_path=priv2,
+            )
+            raise AssertionError("identical target and handler offset unexpectedly accepted")
+        except ValueError:
+            pass
+
+        # Non-P-256 keys (e.g., P-224 / secp224r1) must be rejected on both sign and verify.
+        p224_priv = root / "p224.priv.pem"
+        p224_pub = root / "p224.pub.pem"
+        run_openssl(["ecparam", "-name", "secp224r1", "-genkey", "-noout", "-out", str(p224_priv)])
+        run_openssl(["pkey", "-in", str(p224_priv), "-pubout", "-out", str(p224_pub)])
+        try:
+            build_patch_image(
+                fmt="zlp3",
+                target_val=0x120,
+                rel_target=True,
+                handler_val=0,
+                rel_handler=False,
+                handler_bytes=b"\x90\xc3",
+                deps=[],
+                build_id=build_id,
+                epoch=1,
+                advance_epoch=False,
+                priv_pem_path=p224_priv,
+            )
+            raise AssertionError("P-224 private key unexpectedly signed patch")
+        except ValueError:
+            pass
+        try:
+            parse_pubkey_file_to_spki_pems(p224_pub)
+            raise AssertionError("P-224 public key unexpectedly accepted")
+        except ValueError:
+            pass
 
     print("kpatch_sign.py self-test: PASS")
     return 0
