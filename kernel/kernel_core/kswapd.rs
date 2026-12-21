@@ -333,6 +333,18 @@ struct KswapdCycleOutcome {
     sweep_exhausted: bool,
 }
 
+/// Maximum consecutive zero-debit cycles on a live non-empty sweep domain
+/// before clearing the stale sweep snapshot and falling back to the normal
+/// 100 ms `KSWAPD_BACKOFF_MS` window.
+const KSWAPD_MAX_ZERO_DEBIT_RETRIES: u8 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KswapdSweepStep {
+    ContinueYield,
+    ContentionBackoff,
+    FullBackoff,
+}
+
 /// Three-domain full-sweep budget for `kswapd` zero-progress tracking:
 /// - `file`: 2 passes over genuine `Active` file pages + 1 pass over `Inactive`
 /// - `unev`: 1 pass over pages ALREADY quarantined on `Unevictable` at start
@@ -389,6 +401,7 @@ impl KswapdSweepBudget {
         file_scanned: usize,
         unevictable_scanned: usize,
         anon_scanned: usize,
+        anon_aged_scanned: usize,
         unevictable_rescued: usize,
         file_promoted: usize,
     ) -> usize {
@@ -400,12 +413,12 @@ impl KswapdSweepBudget {
             .saturating_add(promo_credit.saturating_mul(2));
 
         let unev = unevictable_scanned.min(file_scanned);
-        let anon = anon_scanned.min(file_scanned.saturating_sub(unev));
-        let ordinary_file = file_scanned.saturating_sub(unev).saturating_sub(anon);
+        let anon_evict = anon_scanned.min(file_scanned.saturating_sub(unev));
+        let ordinary_file = file_scanned.saturating_sub(unev).saturating_sub(anon_evict);
 
         let file_debit = ordinary_file.min(self.file);
         let unev_debit = unev.min(self.unev);
-        let anon_debit = anon.min(self.anon);
+        let anon_debit = anon_evict.saturating_add(anon_aged_scanned).min(self.anon);
 
         self.file = self.file.saturating_sub(file_debit);
         self.unev = self.unev.saturating_sub(unev_debit);
@@ -414,6 +427,67 @@ impl KswapdSweepBudget {
         file_debit
             .saturating_add(unev_debit)
             .saturating_add(anon_debit)
+    }
+
+    /// Retire stale sweep credit for domains that shrank, emptied, or were
+    /// disabled mid-sweep (e.g. `POSIX_FADV_DONTNEED` invalidating quarantined
+    /// pages, or swapoff / `swappiness = 0`). Never inflates any domain above
+    /// its remaining snapshotted budget.
+    #[inline]
+    fn reconcile_live(
+        &mut self,
+        live_active_file: usize,
+        live_inactive_file: usize,
+        live_unevictable_file: usize,
+        live_active_anon: usize,
+        live_inactive_anon: usize,
+    ) {
+        if live_active_file == 0 && live_inactive_file == 0 {
+            self.file = 0;
+            self.promo_credit = 0;
+        } else {
+            self.promo_credit = self.promo_credit.min(live_inactive_file);
+            let live_file_cap = live_active_file
+                .saturating_mul(2)
+                .saturating_add(live_inactive_file)
+                .saturating_add(self.promo_credit.saturating_mul(2));
+            self.file = self.file.min(live_file_cap);
+        }
+        self.unev = self.unev.min(live_unevictable_file);
+        let live_anon_cap = live_active_anon
+            .saturating_mul(2)
+            .saturating_add(live_inactive_anon);
+        self.anon = self.anon.min(live_anon_cap);
+    }
+
+    /// Classify the post-debit action for a non-exhausted zero-freed cycle.
+    /// Retries on zero debit against a live non-empty domain are bounded so
+    /// persistent contention or extreme budget starvation cannot loop at 10 ms
+    /// indefinitely instead of refreshing the snapshot after normal backoff.
+    #[inline]
+    fn classify_post_debit(
+        &mut self,
+        sweep_debit: usize,
+        zero_debit_retries: &mut u8,
+    ) -> KswapdSweepStep {
+        if self.is_empty() {
+            *zero_debit_retries = 0;
+            self.clear();
+            KswapdSweepStep::FullBackoff
+        } else if sweep_debit == 0 {
+            let next = zero_debit_retries.saturating_add(1);
+            if next >= KSWAPD_MAX_ZERO_DEBIT_RETRIES {
+                *zero_debit_retries = 0;
+                self.clear();
+                KswapdSweepStep::FullBackoff
+            } else {
+                *zero_debit_retries = next;
+                KswapdSweepStep::ContentionBackoff
+            }
+        } else {
+            *zero_debit_retries = 0;
+            KswapdSweepStep::ContinueYield
+        }
     }
 }
 
@@ -646,6 +720,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
     let mut proactive_trim_zero_wakes: u8 = 0;
     let mut proactive_trim_backoff_until_ms: u64 = 0;
     let mut sweep_budget = KswapdSweepBudget::default();
+    let mut sweep_zero_debit_retries: u8 = 0;
     let mut anon_stalled_file_fallback = false;
     let mut unev_small_budget_turn = false;
 
@@ -677,6 +752,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             proactive_trim_zero_wakes = 0;
         } else {
             sweep_budget.clear();
+            sweep_zero_debit_retries = 0;
             anon_stalled_file_fallback = false;
             if !backoff_required {
                 let now_ms = crate::time::current_timestamp_ms();
@@ -1052,6 +1128,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             KSWAPD_PAGES_RECLAIMED.fetch_add(cycle.total_freed, Ordering::Relaxed);
             backoff_required = false;
             sweep_budget.clear();
+            sweep_zero_debit_retries = 0;
             KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
             let post_stats = mm::FrameAllocator::new().stats();
             let post_wm =
@@ -1101,33 +1178,58 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     )
                 });
             }
+            let anon_aged_scanned = cycle.total_scanned.saturating_sub(cycle.file_scanned);
             let sweep_debit = sweep_budget.debit(
                 cycle.file_scanned as usize,
                 cycle.unevictable_scanned as usize,
                 cycle.anon_scanned as usize,
+                anon_aged_scanned as usize,
                 cycle.unevictable_rescued as usize,
                 cycle.file_promoted as usize,
             );
-            if sweep_debit == 0 && !sweep_budget.is_empty() {
-                // Only already-credited scans ran while the remaining bucket
-                // hit lock contention: back off briefly like contention.
-                const KSWAPD_CONTENTION_BACKOFF_MS: u64 = 10;
-                let now_ms = crate::time::current_timestamp_ms();
-                KSWAPD_BACKOFF_UNTIL_MS.store(
-                    now_ms.saturating_add(KSWAPD_CONTENTION_BACKOFF_MS),
-                    Ordering::Release,
-                );
-                backoff_required = true;
-            } else if !sweep_budget.is_empty() {
-                if !kthread_should_stop() && !KSWAPD_STOP_REQUESTED.load(Ordering::Acquire) {
-                    crate::force_reschedule();
+            // Reconcile against live domain counts before checking for zero
+            // debit so domains emptied or disabled mid-sweep (e.g.
+            // `POSIX_FADV_DONTNEED` clearing `Unevictable`, or swapoff /
+            // `swappiness = 0`) immediately retire stale credit instead of
+            // spinning on the 10 ms contention backoff.
+            let (live_act, live_inact, live_unev) = mm::page_cache::lru_list_counts();
+            let (live_anon_act, live_anon_inact) =
+                if crate::swap::has_active_swap() && mm::reclaim::swappiness() > 0 {
+                    mm::reclaim::active_inactive_tracked_node_counts()
+                } else {
+                    (0, 0)
+                };
+            sweep_budget.reconcile_live(
+                live_act,
+                live_inact,
+                live_unev,
+                live_anon_act,
+                live_anon_inact,
+            );
+            match sweep_budget.classify_post_debit(sweep_debit, &mut sweep_zero_debit_retries) {
+                KswapdSweepStep::ContentionBackoff => {
+                    // Only already-credited scans ran while a live remaining
+                    // domain made zero progress: wait a bounded contention
+                    // retry window.
+                    const KSWAPD_CONTENTION_BACKOFF_MS: u64 = 10;
+                    let now_ms = crate::time::current_timestamp_ms();
+                    KSWAPD_BACKOFF_UNTIL_MS.store(
+                        now_ms.saturating_add(KSWAPD_CONTENTION_BACKOFF_MS),
+                        Ordering::Release,
+                    );
+                    backoff_required = true;
                 }
-            } else {
-                sweep_budget.clear();
-                let now_ms = crate::time::current_timestamp_ms();
-                KSWAPD_BACKOFF_UNTIL_MS
-                    .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
-                backoff_required = true;
+                KswapdSweepStep::ContinueYield => {
+                    if !kthread_should_stop() && !KSWAPD_STOP_REQUESTED.load(Ordering::Acquire) {
+                        crate::force_reschedule();
+                    }
+                }
+                KswapdSweepStep::FullBackoff => {
+                    let now_ms = crate::time::current_timestamp_ms();
+                    KSWAPD_BACKOFF_UNTIL_MS
+                        .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
+                    backoff_required = true;
+                }
             }
         } else {
             // Completed unsuccessful sweep while below high watermark (e.g. only
@@ -1135,6 +1237,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             // bounded timed backoff so newly cleaned or unpinned pages are
             // retried once the backoff expires.
             sweep_budget.clear();
+            sweep_zero_debit_retries = 0;
             let now_ms = crate::time::current_timestamp_ms();
             KSWAPD_BACKOFF_UNTIL_MS
                 .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
@@ -1598,33 +1701,33 @@ mod tests {
             (b1.file, b1.unev, b1.anon, b1.promo_credit),
             (252, 4, 0, 252)
         );
-        assert_eq!(b1.debit(256, 32, 0, 0, 0), 228);
+        assert_eq!(b1.debit(256, 32, 0, 0, 0, 0), 228);
         assert_eq!((b1.file, b1.unev), (28, 0));
-        assert_eq!(b1.debit(64, 8, 0, 0, 0), 28);
+        assert_eq!(b1.debit(64, 8, 0, 0, 0, 0), 28);
         assert!(b1.is_empty());
 
         // Case 2: Empty quarantine + 256 Inactive (revisits to newly quarantined
         // pins get 0 credit, leaving 24 file budget).
         let mut b2 = KswapdSweepBudget::from_snapshot(0, 256, 0, 0, 0);
-        assert_eq!(b2.debit(256, 24, 0, 0, 0), 232);
+        assert_eq!(b2.debit(256, 24, 0, 0, 0, 0), 232);
         assert_eq!((b2.file, b2.unev), (24, 0));
 
         // Case 3: 256 already-quarantined Active pages counted once (256, not 512).
         let mut b3 = KswapdSweepBudget::from_snapshot(0, 0, 256, 0, 0);
         assert_eq!((b3.file, b3.unev), (0, 256));
-        assert_eq!(b3.debit(256, 256, 0, 0, 0), 256);
+        assert_eq!(b3.debit(256, 256, 0, 0, 0, 0), 256);
         assert!(b3.is_empty());
 
         // Case 4: 64 protected Inactive + 192 Unevictable (repeated Inactive
         // scans cannot consume Unevictable share).
         let mut b4 = KswapdSweepBudget::from_snapshot(0, 64, 192, 0, 0);
-        assert_eq!(b4.debit(256, 32, 0, 0, 0), 96);
+        assert_eq!(b4.debit(256, 32, 0, 0, 0, 0), 96);
         assert_eq!((b4.file, b4.unev), (0, 160));
 
         // Case 5: 4 newly unpinned protected quarantine pages rescued to
         // Inactive tail + 252 Inactive pages.
         let mut b5 = KswapdSweepBudget::from_snapshot(0, 252, 4, 0, 0);
-        assert_eq!(b5.debit(256, 4, 0, 4, 0), 256);
+        assert_eq!(b5.debit(256, 4, 0, 0, 4, 0), 256);
         assert_eq!((b5.file, b5.unev), (4, 0));
 
         // Case 6: Tiny 1..=3 file budgets alternate with 1-entry quarantine probes.
@@ -1641,11 +1744,11 @@ mod tests {
         // each promoted page grants 2 extra scans (demotion + eviction attempt),
         // capped at `actual_inactive = 256` promotions.
         let mut b7 = KswapdSweepBudget::from_snapshot(0, 256, 0, 0, 0);
-        assert_eq!(b7.debit(256, 0, 0, 0, 160), 256);
+        assert_eq!(b7.debit(256, 0, 0, 0, 0, 160), 256);
         assert_eq!((b7.file, b7.unev, b7.promo_credit), (320, 0, 96));
-        assert_eq!(b7.debit(256, 0, 0, 0, 96), 256);
+        assert_eq!(b7.debit(256, 0, 0, 0, 0, 96), 256);
         assert_eq!((b7.file, b7.unev, b7.promo_credit), (256, 0, 0));
-        assert_eq!(b7.debit(256, 0, 0, 0, 128), 256);
+        assert_eq!(b7.debit(256, 0, 0, 0, 0, 128), 256);
         assert!(b7.is_empty());
 
         // Case 8: 64 cold huge anon nodes + 1 pinned quarantine + 3 Inactive
@@ -1654,7 +1757,7 @@ mod tests {
         // caps anon at 64 and preserves the 1 remaining file scan for the victim.
         let mut b8 = KswapdSweepBudget::from_snapshot(0, 3, 1, 0, 64);
         assert_eq!((b8.file, b8.unev, b8.anon), (3, 1, 64));
-        assert_eq!(b8.debit(256, 2, 252, 0, 0), 67);
+        assert_eq!(b8.debit(256, 2, 252, 0, 0, 0), 67);
         assert_eq!((b8.file, b8.unev, b8.anon), (1, 0, 0));
         assert!(!b8.is_empty());
 
@@ -1672,5 +1775,66 @@ mod tests {
             kswapd_clamp_proactive_wait_ns(KSWAPD_IDLE_TIMEOUT_NS, 1000, 1080, false),
             Some(KSWAPD_IDLE_TIMEOUT_NS)
         );
+
+        // Case 10: Disappearing domain mid-sweep (256 memory.min Inactive +
+        // 64 pinned Unevictable invalidated via POSIX_FADV_DONTNEED after
+        // round 1): reconcile_live immediately retires stale `unev` credit so
+        // kswapd enters normal 100 ms FullBackoff instead of spinning at 10 ms.
+        let mut b10 = KswapdSweepBudget::from_snapshot(0, 256, 64, 0, 0);
+        let mut retries = 0u8;
+        let d1 = b10.debit(256, 16, 0, 0, 0, 0);
+        assert_eq!(d1, 256);
+        b10.reconcile_live(0, 256, 64, 0, 0);
+        assert_eq!((b10.file, b10.unev), (16, 48));
+        assert_eq!(
+            b10.classify_post_debit(d1, &mut retries),
+            KswapdSweepStep::ContinueYield
+        );
+        // External thread invalidates all 64 quarantined pages (`live_unev = 0`).
+        let d2 = b10.debit(256, 0, 0, 0, 0, 0);
+        assert_eq!(d2, 16);
+        b10.reconcile_live(0, 256, 0, 0, 0);
+        assert!(b10.is_empty());
+        assert_eq!(
+            b10.classify_post_debit(d2, &mut retries),
+            KswapdSweepStep::FullBackoff
+        );
+        assert_eq!(retries, 0);
+
+        // Swap disabled mid-sweep also retires stale anon credit immediately.
+        let mut b10_swap = KswapdSweepBudget::from_snapshot(0, 64, 0, 0, 128);
+        let ds = b10_swap.debit(64, 0, 0, 0, 0, 0);
+        assert_eq!(ds, 64);
+        b10_swap.reconcile_live(0, 64, 0, 0, 0);
+        assert!(b10_swap.is_empty());
+        assert_eq!(
+            b10_swap.classify_post_debit(ds, &mut retries),
+            KswapdSweepStep::FullBackoff
+        );
+
+        // Case 11: Consecutive zero-debit retries against a live non-empty
+        // domain are bounded and refresh the snapshot on FullBackoff.
+        let mut b11 = KswapdSweepBudget::from_snapshot(0, 0, 16, 0, 0);
+        let mut z_retries = 0u8;
+        for expected_retry in 1..KSWAPD_MAX_ZERO_DEBIT_RETRIES {
+            let d = b11.debit(64, 0, 0, 0, 0, 0);
+            assert_eq!(d, 0);
+            b11.reconcile_live(0, 256, 16, 0, 0);
+            assert_eq!(
+                b11.classify_post_debit(d, &mut z_retries),
+                KswapdSweepStep::ContentionBackoff
+            );
+            assert_eq!(z_retries, expected_retry);
+            assert!(!b11.is_empty());
+        }
+        let d_final = b11.debit(64, 0, 0, 0, 0, 0);
+        assert_eq!(d_final, 0);
+        b11.reconcile_live(0, 256, 16, 0, 0);
+        assert_eq!(
+            b11.classify_post_debit(d_final, &mut z_retries),
+            KswapdSweepStep::FullBackoff
+        );
+        assert_eq!(z_retries, 0);
+        assert!(b11.is_empty());
     }
 }
