@@ -338,9 +338,9 @@ guest 已零失败地运行完毕，但仍有部分测试被推迟、跳过或�
 [CODE_OF_CONDUCT](CODE_OF_CONDUCT.md)。改动应包含有效的回归测试和与风险相称的验证证据。
 安全问题通过 [SECURITY](SECURITY.md) 私下报告，其他问题见 [SUPPORT](SUPPORT.md)。
 
-## Star 历史
+## 提交历史
 
-[![Star History Chart](https://api.star-history.com/svg?repos=Zero-kernel/Nilix&type=Date)](https://www.star-history.com/#Zero-kernel/Nilix&Date)
+[![GitStock chart for Zero-kernel/Nilix](https://gitstock.org/Zero-kernel/Nilix/stock.svg)](https://gitstock.org/Zero-kernel/Nilix)
 
 ## 许可证
 
