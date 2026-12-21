@@ -717,15 +717,21 @@ impl LruCore {
         let max_scan = self
             .inactive_nodes
             .saturating_add(self.active_nodes)
-            .saturating_mul(2)
+            .saturating_mul(3)
             .max(target);
         let mut scanned = 0usize;
         while evicted < target && scanned < max_scan {
             let idx = self.inactive_tail;
             if idx == LRU_NONE {
-                if self.active_nodes == 0 || self.shrink_active_list(nodes, target.max(4)) == 0 {
+                if self.active_nodes == 0 {
                     break;
                 }
+                let (aged_scanned, _demoted) =
+                    self.shrink_active_list_counted(nodes, target.max(4));
+                if aged_scanned == 0 {
+                    break;
+                }
+                scanned = scanned.saturating_add(aged_scanned);
                 continue;
             }
             scanned += 1;
@@ -1799,5 +1805,27 @@ mod tests {
         assert!(!should_breach_low_protection_for_direct_reclaim(64, 64, 8));
         // No pages skipped for memory.low -> no redundant second pass.
         assert!(!should_breach_low_protection_for_direct_reclaim(0, 64, 0));
+    }
+
+    #[test]
+    fn evict_cold_evicts_all_referenced_active_pages_after_second_chance() {
+        let mut lru = ActiveInactiveLru::new(16);
+        for i in 0..8u64 {
+            let phys = 0x50_0000 + i * 0x1000;
+            lru.add_new_page(phys, LruPageKind::File);
+            // 1st hit marks referenced on Inactive, 2nd promotes to Active,
+            // 3rd marks referenced on Active.
+            assert!(lru.mark_accessed(phys));
+            assert!(lru.mark_accessed(phys));
+            assert!(lru.mark_accessed(phys));
+        }
+        assert_eq!(lru.inactive_len(), 0);
+        assert_eq!(lru.active_len(), 8);
+
+        // Must clear Active reference bits, demote to Inactive, and evict all 8
+        // instead of aborting with 0 after the first aging pass.
+        assert_eq!(lru.evict_cold(8), 8);
+        assert_eq!(lru.active_len(), 0);
+        assert_eq!(lru.inactive_len(), 0);
     }
 }

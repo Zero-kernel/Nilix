@@ -2006,6 +2006,7 @@ pub fn swap_out_inactive_anon_candidates_with_low(
     let mut attempted = 0usize;
     let mut swapped = 0usize;
     let mut low_skipped = 0usize;
+    let mut cached_proc: Option<(u64, ProcessArc)> = None;
 
     for &phys in candidates {
         if swapped >= target_pages || !has_active_swap() {
@@ -2028,8 +2029,27 @@ pub fn swap_out_inactive_anon_candidates_with_low(
         {
             continue;
         }
-        let Some(proc_arc) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
-            continue;
+        let proc_arc = if let Some((cached_as_id, ref cached_arc)) = cached_proc {
+            if cached_as_id == mapping.as_id
+                && cached_arc.try_lock().is_some_and(|guard| {
+                    !matches!(guard.state, ProcessState::Zombie | ProcessState::Terminated)
+                        && guard.memory_space as u64 == mapping.as_id
+                })
+            {
+                Arc::clone(cached_arc)
+            } else {
+                let Some(found) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
+                    continue;
+                };
+                cached_proc = Some((mapping.as_id, Arc::clone(&found)));
+                found
+            }
+        } else {
+            let Some(found) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
+                continue;
+            };
+            cached_proc = Some((mapping.as_id, Arc::clone(&found)));
+            found
         };
         let proc_cgroup_id = proc_arc.lock().cgroup_id;
         let prot = crate::cgroup::memory_protection_state(proc_cgroup_id);

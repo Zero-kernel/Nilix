@@ -127,6 +127,10 @@ static DCACHE_NONEMPTY_MASK: AtomicU16 = AtomicU16::new(0);
 /// Exact bitmask of non-empty `icache` shards (bit `s` set iff shard `s` has >= 1
 /// entry; updated strictly while holding `ICACHE_SHARDS_ARR[s]`).
 static ICACHE_NONEMPTY_MASK: AtomicU16 = AtomicU16::new(0);
+/// Round-robin starting shard cursors so repeated memory-pressure shrinks evict
+/// cold entries evenly across all active shards instead of thrashing shard 0.
+static DCACHE_SHRINK_CURSOR: AtomicU64 = AtomicU64::new(0);
+static ICACHE_SHRINK_CURSOR: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
@@ -2154,25 +2158,53 @@ pub(crate) fn invalidate_all() {
 // ============================================================================
 
 /// Evict up to `target` least-recently-used dentries (preferring negative
-/// dentries first). Returns the number of dentries actually evicted.
+/// dentries first) round-robin across non-empty shards. Returns the number of
+/// dentries actually evicted.
 pub fn shrink_dcache(target: usize) -> usize {
     if target == 0 {
         return 0;
     }
+    let valid_mask = (1u16.checked_shl(DCACHE_SHARDS as u32).unwrap_or(0)).wrapping_sub(1);
+    let initial_mask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire) & valid_mask;
+    if initial_mask == 0 {
+        return 0;
+    }
+    // lint-fetch-add: allow (round-robin shrink cursor)
+    let start = (DCACHE_SHRINK_CURSOR.fetch_add(1, Ordering::Relaxed) as usize) % DCACHE_SHARDS;
     let mut evicted = 0usize;
-    let mut dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
-    while dmask != 0 && evicted < target {
-        let shard_idx = dmask.trailing_zeros() as usize;
-        dmask &= dmask - 1;
-        if shard_idx >= DCACHE_SHARDS {
+
+    // Pass 1: fair per-shard share across active shards; Pass 2: collect any
+    // remaining deficit from shards that still hold cold entries.
+    for pass in 0..2 {
+        if evicted >= target {
             break;
         }
-        let mut shard = DCACHE[shard_idx].lock();
-        let n = shard.shrink(target - evicted);
-        if n > 0 {
-            DCACHE_RCU[shard_idx].sync_from(&shard);
-            sync_dcache_bit(shard_idx, shard.total_count());
-            evicted += n;
+        let dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire) & valid_mask;
+        let active_shards = dmask.count_ones() as usize;
+        if active_shards == 0 {
+            break;
+        }
+        let fair_quota = if pass == 0 {
+            (target - evicted).div_ceil(active_shards).max(1)
+        } else {
+            target - evicted
+        };
+        for offset in 0..DCACHE_SHARDS {
+            if evicted >= target {
+                break;
+            }
+            let shard_idx = (start + offset) % DCACHE_SHARDS;
+            if (dmask & (1u16 << shard_idx)) == 0 {
+                continue;
+            }
+            let want = fair_quota.min(target - evicted);
+            let mut shard = DCACHE[shard_idx].lock();
+            let n = shard.shrink(want);
+            if n > 0 {
+                DCACHE_RCU[shard_idx].sync_from(&shard);
+                sync_dcache_bit(shard_idx, shard.total_count());
+                evicted += n;
+            }
         }
     }
     if evicted > 0 {
@@ -2182,41 +2214,67 @@ pub fn shrink_dcache(target: usize) -> usize {
     evicted
 }
 
-/// Evict up to `target` least-recently-used cached inodes, dropping their
-/// `Arc<dyn Inode>` handles strictly outside all shard locks.
+/// Evict up to `target` least-recently-used cached inodes round-robin across
+/// non-empty shards, dropping their `Arc<dyn Inode>` handles strictly outside
+/// all shard locks.
 pub fn shrink_icache(target: usize) -> usize {
     if target == 0 {
         return 0;
     }
+    let valid_mask = (1u16.checked_shl(ICACHE_SHARDS as u32).unwrap_or(0)).wrapping_sub(1);
+    let initial_mask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire) & valid_mask;
+    if initial_mask == 0 {
+        return 0;
+    }
+    // lint-fetch-add: allow (round-robin shrink cursor)
+    let start = (ICACHE_SHRINK_CURSOR.fetch_add(1, Ordering::Relaxed) as usize) % ICACHE_SHARDS;
     let mut evicted = 0usize;
-    let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
-    while imask != 0 && evicted < target {
-        let shard_idx = imask.trailing_zeros() as usize;
-        imask &= imask - 1;
-        if shard_idx >= ICACHE_SHARDS {
+
+    for pass in 0..2 {
+        if evicted >= target {
             break;
         }
-        let mut shard_evicted = 0usize;
-        while evicted < target && shard_evicted < ICACHE_ENTRIES_PER_SHARD {
-            let mut drained: [Option<CachedInode>; ICACHE_DRAIN_BATCH] =
-                [const { None }; ICACHE_DRAIN_BATCH];
-            let want = (target - evicted).min(ICACHE_DRAIN_BATCH);
-            let count = {
-                let mut shard = ICACHE[shard_idx].lock();
-                let n = shard.shrink(want, &mut drained);
-                if n > 0 {
-                    ICACHE_META_RCU[shard_idx].sync_from(&shard);
-                    sync_icache_bit(shard_idx, usize::from(shard.count));
-                }
-                n
-            };
-            for slot in drained.iter_mut().take(count) {
-                drop(slot.take());
-            }
-            evicted += count;
-            shard_evicted += count;
-            if count < want {
+        let imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire) & valid_mask;
+        let active_shards = imask.count_ones() as usize;
+        if active_shards == 0 {
+            break;
+        }
+        let fair_quota = if pass == 0 {
+            (target - evicted).div_ceil(active_shards).max(1)
+        } else {
+            target - evicted
+        };
+        for offset in 0..ICACHE_SHARDS {
+            if evicted >= target {
                 break;
+            }
+            let shard_idx = (start + offset) % ICACHE_SHARDS;
+            if (imask & (1u16 << shard_idx)) == 0 {
+                continue;
+            }
+            let shard_target = fair_quota.min(target - evicted);
+            let mut shard_evicted = 0usize;
+            while shard_evicted < shard_target && shard_evicted < ICACHE_ENTRIES_PER_SHARD {
+                let mut drained: [Option<CachedInode>; ICACHE_DRAIN_BATCH] =
+                    [const { None }; ICACHE_DRAIN_BATCH];
+                let want = (shard_target - shard_evicted).min(ICACHE_DRAIN_BATCH);
+                let count = {
+                    let mut shard = ICACHE[shard_idx].lock();
+                    let n = shard.shrink(want, &mut drained);
+                    if n > 0 {
+                        ICACHE_META_RCU[shard_idx].sync_from(&shard);
+                        sync_icache_bit(shard_idx, usize::from(shard.count));
+                    }
+                    n
+                };
+                for slot in drained.iter_mut().take(count) {
+                    drop(slot.take());
+                }
+                evicted += count;
+                shard_evicted += count;
+                if count < want {
+                    break;
+                }
             }
         }
     }
@@ -3174,5 +3232,60 @@ mod tests {
             mirror.probe_rcu(fs_id, parent_ino, &other, other_hash, other_bucket),
             RcuDcacheResult::Miss
         );
+    }
+
+    #[test]
+    fn shrink_dcache_distributes_evictions_round_robin_across_shards() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        invalidate_all();
+
+        let fs_id = 0x8888;
+        let parent_ino = 1;
+        // Insert 4 distinct positive entries into each of 4 distinct shards (16 total).
+        let mut per_shard_counts = [0usize; DCACHE_SHARDS];
+        let mut target_shards = [usize::MAX; 4];
+        let mut chosen = 0usize;
+        let mut seq = 0u64;
+        while chosen < 4 || target_shards.iter().any(|&s| per_shard_counts[s] < 4) {
+            let mut buf = [0u8; 16];
+            let name = alloc::format!("rr_{}", seq);
+            seq += 1;
+            let bytes = name.as_bytes();
+            buf[..bytes.len()].copy_from_slice(bytes);
+            let hash = hash_dentry_key(fs_id, parent_ino, &buf[..bytes.len()]);
+            let (shard_idx, _) = dcache_shard_and_bucket(hash);
+            if !target_shards[..chosen].contains(&shard_idx) {
+                if chosen < 4 {
+                    target_shards[chosen] = shard_idx;
+                    chosen += 1;
+                } else {
+                    continue;
+                }
+            }
+            if per_shard_counts[shard_idx] >= 4 {
+                continue;
+            }
+            insert_dcache(
+                fs_id,
+                parent_ino,
+                &buf[..bytes.len()],
+                DcacheValue::Positive(1000 + seq),
+            );
+            per_shard_counts[shard_idx] += 1;
+        }
+
+        // Evicting 8 of 16 entries must take a fair share (2 each) from all 4
+        // populated shards instead of draining 4 from shard 0 + 4 from shard 1.
+        assert_eq!(shrink_dcache(8), 8);
+        for &s in &target_shards {
+            let remaining = DCACHE[s].lock().total_count();
+            assert_eq!(
+                remaining, 2,
+                "shard {} should retain 2 entries under fair round-robin shrink, got {}",
+                s, remaining
+            );
+        }
+
+        invalidate_all();
     }
 }

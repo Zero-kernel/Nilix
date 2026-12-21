@@ -361,6 +361,47 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 KSWAPD_PAGES_RECLAIMED.fetch_add(high_freed as u64, Ordering::Relaxed);
             }
         }
+        if !backoff_required && mm::page_cache::needs_proactive_trim() {
+            let mut trim_freed = 0usize;
+            let mut trim_stalled = false;
+            for _ in 0..8 {
+                if !mm::page_cache::needs_proactive_trim()
+                    || KSWAPD_GEN.load(Ordering::Acquire) != gen
+                    || kthread_should_stop()
+                    || KSWAPD_STOP_REQUESTED.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                let trim_target = mm::page_cache::proactive_trim_target().clamp(1, 64);
+                let (aged_scanned, _) = mm::page_cache::age_active_pages(trim_target);
+                let out = mm::page_cache::reclaim_pages_budgeted_with_low(
+                    trim_target,
+                    trim_target.saturating_mul(4).clamp(64, 256),
+                    true,
+                    false,
+                );
+                mm::reclaim::record_kswapd_scan(
+                    aged_scanned.saturating_add(out.scanned) as u64,
+                    out.reclaimed as u64,
+                );
+                if out.reclaimed > 0 {
+                    trim_freed = trim_freed.saturating_add(out.reclaimed);
+                    KSWAPD_PAGES_RECLAIMED.fetch_add(out.reclaimed as u64, Ordering::Relaxed);
+                    crate::force_reschedule();
+                } else {
+                    if !out.contended && trim_freed == 0 {
+                        trim_stalled = true;
+                    }
+                    break;
+                }
+            }
+            if trim_stalled {
+                let until_ms = crate::time::current_timestamp_ms()
+                    .saturating_add(KSWAPD_BACKOFF_TIMEOUT_NS / 1_000_000);
+                KSWAPD_BACKOFF_UNTIL_MS.store(until_ms, Ordering::Release);
+                backoff_required = true;
+            }
+        }
         let mem_stats = mm::FrameAllocator::new().stats();
         let wm = mm::reclaim::ZoneWatermarks::from_total_pages(mem_stats.total_physical_pages);
         let below_low = wm.needs_kswapd(mem_stats.free_physical_pages);
