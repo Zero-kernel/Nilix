@@ -431,6 +431,22 @@ impl PageCacheEntry {
             && !matches!(page.state(), PageState::Reading | PageState::Writeback)
             && page.io_lock.try_lock().is_some()
     }
+
+    /// Lock-free pre-check while `page` is still linked in `LruList`
+    /// (`index(1) + lru(1) == 2`). Returns `true` only when `can_reclaim()` is
+    /// guaranteed to return `false`, allowing LRU candidate selection to skip
+    /// pinned, dirty, or in-flight entries in place without dropping
+    /// `lru.lock()`, acquiring `bucket.write()`, and re-acquiring `lru.lock()`.
+    ///
+    /// Note: intentionally checks `strong_count > 2` (not `!= 2`) so a racing
+    /// unindexed entry with `strong_count == 1` is still detached and recycled.
+    #[inline]
+    fn is_definitely_unreclaimable_in_lru(page: &alloc::sync::Arc<PageCacheEntry>) -> bool {
+        alloc::sync::Arc::strong_count(page) > 2
+            || page.refcount() != 0
+            || page.is_dirty()
+            || matches!(page.state(), PageState::Reading | PageState::Writeback)
+    }
 }
 
 // Implement Drop to free physical frame when page cache entry is dropped.
@@ -626,6 +642,34 @@ enum SweepPhase {
     Idle,
     Inactive,
     Active,
+}
+
+/// Maximum LRU nodes examined within a single `self.lru.lock()` hold before
+/// dropping the spinlock so concurrent readers and admissions on other CPUs are
+/// never starved when many pinned or dirty pages sit at the LRU tail.
+const LRU_LOCK_SCAN_BATCH: usize = 64;
+
+/// Result of scanning the Active LRU tail for a reclaim candidate.
+struct ActiveDetachResult {
+    candidate: Option<(u64, Arc<PageCacheEntry>, bool)>,
+    scanned: usize,
+    cleared_ref: bool,
+    skipped_unreclaimable: usize,
+}
+
+/// Outcome of a single bounded `LruList` selection micro-batch.
+enum CandidateSelection {
+    /// Detached a candidate ready for index-bucket validation and eviction.
+    Candidate {
+        idx: u64,
+        page: Arc<PageCacheEntry>,
+        was_active: bool,
+    },
+    /// Hit the per-lock micro-batch scan cap (`LRU_LOCK_SCAN_BATCH`); drop
+    /// `lru.lock()` and continue scanning if overall `scanned < max_scan`.
+    Yield,
+    /// Overall scan budget exhausted or no more eligible entries exist.
+    Stop { exhausted: bool },
 }
 
 /// Chunk geometry for [`ChunkedLruEntries`]: `1024` entries × `32 B = 32 KiB`
@@ -1186,6 +1230,18 @@ impl LruList {
                     self.sync_entry_lru_state(idx as usize);
                     continue;
                 }
+                if self.entries[idx as usize]
+                    .entry
+                    .as_ref()
+                    .is_some_and(PageCacheEntry::is_definitely_unreclaimable_in_lru)
+                {
+                    scanned += 1;
+                    self.unlink_node(idx);
+                    self.entries[idx as usize].referenced = false;
+                    self.link_front(idx, false);
+                    self.sync_entry_lru_state(idx as usize);
+                    continue;
+                }
                 return (
                     self.detach_with_origin(idx)
                         .map(|(page, was_active)| (idx, page, was_active)),
@@ -1217,32 +1273,59 @@ impl LruList {
     /// Select and detach the next reclaim candidate from the Active list tail
     /// (used when an Inactive pass yielded no reclaimable victim and active
     /// aging/demotion is permitted). Referenced Active entries receive one
-    /// rotation before becoming eligible.
-    fn detach_active_reclaim_candidate(
-        &mut self,
-        scan_budget: usize,
-    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize) {
+    /// rotation before becoming eligible; pinned/dirty/in-flight entries are
+    /// rotated in place without dropping the LRU lock for a doomed bucket lock.
+    fn detach_active_reclaim_candidate(&mut self, scan_budget: usize) -> ActiveDetachResult {
         let mut scanned = 0usize;
+        let mut cleared_ref = false;
+        let mut skipped_unreclaimable = 0usize;
         while scanned < scan_budget {
             let act_idx = self.active_tail;
             if act_idx == u64::MAX {
-                return (None, scanned);
+                return ActiveDetachResult {
+                    candidate: None,
+                    scanned,
+                    cleared_ref,
+                    skipped_unreclaimable,
+                };
             }
             if self.is_entry_referenced(act_idx as usize) {
                 scanned += 1;
+                cleared_ref = true;
                 self.unlink_node(act_idx);
                 self.entries[act_idx as usize].referenced = false;
                 self.link_front(act_idx, true);
                 self.sync_entry_lru_state(act_idx as usize);
                 continue;
             }
-            return (
-                self.detach_with_origin(act_idx)
+            if self.entries[act_idx as usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_definitely_unreclaimable_in_lru)
+            {
+                scanned += 1;
+                skipped_unreclaimable += 1;
+                self.unlink_node(act_idx);
+                self.entries[act_idx as usize].referenced = false;
+                self.link_front(act_idx, true);
+                self.sync_entry_lru_state(act_idx as usize);
+                continue;
+            }
+            return ActiveDetachResult {
+                candidate: self
+                    .detach_with_origin(act_idx)
                     .map(|(page, was_active)| (act_idx, page, was_active)),
                 scanned,
-            );
+                cleared_ref,
+                skipped_unreclaimable,
+            };
         }
-        (None, scanned)
+        ActiveDetachResult {
+            candidate: None,
+            scanned,
+            cleared_ref,
+            skipped_unreclaimable,
+        }
     }
 
     /// Owner-filtered candidate selector for cgroup-scoped reclaim (`shrink_owner*` /
@@ -1297,6 +1380,15 @@ impl LruList {
                 self.entries[cur as usize].referenced = false;
                 self.link_front(cur, true);
                 self.sync_entry_lru_state(cur as usize);
+                cur = prev_idx;
+                continue;
+            }
+            if self.entries[cur as usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_definitely_unreclaimable_in_lru)
+            {
+                scanned += 1;
                 cur = prev_idx;
                 continue;
             }
@@ -2127,7 +2219,15 @@ enum CacheInsertResult {
 impl GlobalPageCache {
     /// Create a new global page cache
     pub fn new(requested_max_pages: u64) -> Self {
-        let max_pages = requested_max_pages.min(runtime_page_cache_max_pages());
+        Self::new_inner(requested_max_pages.min(runtime_page_cache_max_pages()))
+    }
+
+    #[cfg(test)]
+    fn new_with_explicit_cap(max_pages: u64) -> Self {
+        Self::new_inner(max_pages)
+    }
+
+    fn new_inner(max_pages: u64) -> Self {
         Self {
             index: PageCacheIndex::new(),
             detached: DetachedPageIndex::new(),
@@ -2387,14 +2487,20 @@ impl GlobalPageCache {
             .is_ok()
     }
 
-    /// Reserve capacity, reclaiming a clean unpinned page before refusing an
+    /// Reserve capacity, reclaiming clean unpinned pages before refusing an
     /// admission at the hard cap. No current-total-free observation is used as
     /// a reservation: `allocated_slots` is the concurrency-safe authority.
     ///
+    /// On large caches, reclaiming a small speculative batch amortizes LRU lock
+    /// acquisition across concurrent CPUs so subsequent admissions hit the
+    /// lock-free `try_hold_slot()` fast path, while small caches (`<= 1024`
+    /// pages) continue reclaiming 1 page at a time.
+    ///
     /// Retry across transient SMP contention where another CPU claims the
-    /// slot freed by `shrink(1)` before our `try_hold_slot()` CAS runs.
+    /// slot(s) freed by reclaim before our `try_hold_slot()` CAS runs.
     fn reserve_admission(&self, _charge: &CacheCharge) -> Option<CacheAdmission<'_>> {
         const MAX_RECLAIM_ROUNDS: usize = 32;
+        let reclaim_batch = (self.max_pages() as usize / 1024).clamp(1, 32);
         for _ in 0..MAX_RECLAIM_ROUNDS {
             if self.try_hold_slot() {
                 return Some(CacheAdmission {
@@ -2402,7 +2508,7 @@ impl GlobalPageCache {
                     committed: false,
                 });
             }
-            if self.shrink(1) == 0 {
+            if self.shrink_for_admission(reclaim_batch) == 0 {
                 // Re-check once in case a concurrent release freed a slot.
                 if self.try_hold_slot() {
                     return Some(CacheAdmission {
@@ -2972,7 +3078,7 @@ impl GlobalPageCache {
     /// Lock ordering: index lock -> LRU lock (same as find_get_page/add_to_cache).
     /// To avoid deadlock, we release LRU before acquiring the index lock.
     pub fn shrink(&self, nr_to_reclaim: usize) -> usize {
-        let out = self.shrink_matching(nr_to_reclaim, None, None, false, true, false, false);
+        let out = self.shrink_matching(nr_to_reclaim, None, None, false, true, false, false, None);
         if out.reclaimed < nr_to_reclaim && out.low_protected_skipped > 0 {
             let extra = self.shrink_matching(
                 nr_to_reclaim - out.reclaimed,
@@ -2982,10 +3088,42 @@ impl GlobalPageCache {
                 true,
                 false,
                 true,
+                None,
             );
             return out.reclaimed.saturating_add(extra.reclaimed);
         }
         out.reclaimed
+    }
+
+    /// Hard-cap admission reclaim: guarantees a full scan to free at least 1
+    /// slot, then caps extra speculative batch scanning to `target_batch * 4`
+    /// entries so near-exhausted caches never pay a full-cache walk for extra
+    /// headroom, and never breaches `memory.low` for speculative extras.
+    fn shrink_for_admission(&self, target_batch: usize) -> usize {
+        let speculative_cap = if target_batch > 1 {
+            Some(target_batch.saturating_mul(4))
+        } else {
+            None
+        };
+        let out = self.shrink_matching(
+            target_batch,
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            speculative_cap,
+        );
+        if out.reclaimed > 0 {
+            return out.reclaimed;
+        }
+        if out.low_protected_skipped > 0 {
+            return self
+                .shrink_matching(1, None, None, false, true, false, true, None)
+                .reclaimed;
+        }
+        0
     }
 
     /// Nonblocking variant for allocator-triggered low-watermark reclaim:
@@ -3001,7 +3139,16 @@ impl GlobalPageCache {
             return (0, false);
         }
         let budget = nr_to_reclaim.saturating_mul(4).clamp(64, 512);
-        let out = self.shrink_matching(nr_to_reclaim, Some(budget), None, true, true, true, false);
+        let out = self.shrink_matching(
+            nr_to_reclaim,
+            Some(budget),
+            None,
+            true,
+            true,
+            true,
+            false,
+            None,
+        );
         if out.reclaimed > 0 {
             return (out.reclaimed, out.contended);
         }
@@ -3009,8 +3156,16 @@ impl GlobalPageCache {
             return (0, true);
         }
         if out.low_protected_skipped > 0 {
-            let fallback =
-                self.shrink_matching(nr_to_reclaim, Some(budget), None, true, true, false, true);
+            let fallback = self.shrink_matching(
+                nr_to_reclaim,
+                Some(budget),
+                None,
+                true,
+                true,
+                false,
+                true,
+                None,
+            );
             if fallback.reclaimed > 0 {
                 return (fallback.reclaimed, fallback.contended);
             }
@@ -3232,6 +3387,7 @@ impl GlobalPageCache {
             allow_active_demote,
             false,
             ignore_low_protection,
+            None,
         )
     }
 
@@ -3240,8 +3396,17 @@ impl GlobalPageCache {
     /// evicting another tenant merely to retry the same charge.
     fn shrink_owner(&self, owner_cgroup_id: u64, nr_to_reclaim: usize) -> usize {
         let ids = [owner_cgroup_id];
-        self.shrink_matching(nr_to_reclaim, None, Some(&ids), false, true, false, true)
-            .reclaimed
+        self.shrink_matching(
+            nr_to_reclaim,
+            None,
+            Some(&ids),
+            false,
+            true,
+            false,
+            true,
+            None,
+        )
+        .reclaimed
     }
 
     /// Reclaim clean cached pages charged to any cgroup in `cgroup_ids`
@@ -3266,6 +3431,7 @@ impl GlobalPageCache {
             true,
             false,
             ignore_low_protection,
+            None,
         );
         (outcome.reclaimed, outcome.low_protected_skipped)
     }
@@ -3451,6 +3617,7 @@ impl GlobalPageCache {
         allow_active_demote: bool,
         persist_sweep: bool,
         ignore_low_protection: bool,
+        speculative_scan_cap_after_first: Option<usize>,
     ) -> ShrinkOutcome {
         let mut reclaimed = 0usize;
         let mut contended = false;
@@ -3459,7 +3626,7 @@ impl GlobalPageCache {
         let mut promoted = 0usize;
         let mut low_protected_skipped = 0usize;
         let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
-        let max_scan = match max_scan_budget {
+        let mut max_scan = match max_scan_budget {
             Some(budget) => budget,
             None => resident.saturating_mul(3).max(4),
         };
@@ -3477,10 +3644,11 @@ impl GlobalPageCache {
         // Non-persistent sweep state (used by blocking admission / kswapd).
         let mut local_inactive_rem: Option<usize> = None;
         let mut local_active_rem: Option<usize> = None;
+        let mut local_prefer_active = false;
         let mut local_owner_inactive_cursor: Option<u64> = None;
         let mut local_owner_active_cursor: Option<u64> = None;
-        let mut local_owner_active_cleared_ref = false;
-        let mut local_owner_active_second_pass = false;
+        let mut local_active_cleared_ref = false;
+        let mut local_active_second_pass = false;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
@@ -3497,7 +3665,7 @@ impl GlobalPageCache {
                     contended = true;
                     break;
                 };
-                let (cand, extra_scanned, extra_promoted, hit_exhausted) = if persist_sweep {
+                let (selection, extra_scanned, extra_promoted) = if persist_sweep {
                     self.select_persistent_candidate(&mut lru, remaining_budget)
                 } else {
                     Self::select_local_candidate(
@@ -3507,20 +3675,34 @@ impl GlobalPageCache {
                         owner_cgroup_ids,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
+                        &mut local_prefer_active,
                         &mut local_owner_inactive_cursor,
                         &mut local_owner_active_cursor,
-                        &mut local_owner_active_cleared_ref,
-                        &mut local_owner_active_second_pass,
+                        &mut local_active_cleared_ref,
+                        &mut local_active_second_pass,
                     )
                 };
                 self.sync_lru_counts(&lru);
                 scanned = scanned.saturating_add(extra_scanned);
                 promoted = promoted.saturating_add(extra_promoted);
-                if hit_exhausted {
-                    exhausted = true;
-                }
-                let Some((detached_idx, page, was_active)) = cand else {
-                    break;
+                let (detached_idx, page, was_active) = match selection {
+                    CandidateSelection::Candidate {
+                        idx,
+                        page,
+                        was_active,
+                    } => (idx, page, was_active),
+                    CandidateSelection::Yield => {
+                        drop(lru);
+                        continue;
+                    }
+                    CandidateSelection::Stop {
+                        exhausted: hit_exhausted,
+                    } => {
+                        if hit_exhausted {
+                            exhausted = true;
+                        }
+                        break;
+                    }
                 };
                 let Some(bucket) = self
                     .index
@@ -3537,7 +3719,7 @@ impl GlobalPageCache {
                 };
                 (bucket, Some(lru), detached_idx, page, was_active)
             } else {
-                let (cand, extra_scanned, extra_promoted, hit_exhausted) = {
+                let (selection, extra_scanned, extra_promoted) = {
                     let mut lru = self.lru.lock();
                     let res = Self::select_local_candidate(
                         &mut lru,
@@ -3546,21 +3728,32 @@ impl GlobalPageCache {
                         owner_cgroup_ids,
                         &mut local_inactive_rem,
                         &mut local_active_rem,
+                        &mut local_prefer_active,
                         &mut local_owner_inactive_cursor,
                         &mut local_owner_active_cursor,
-                        &mut local_owner_active_cleared_ref,
-                        &mut local_owner_active_second_pass,
+                        &mut local_active_cleared_ref,
+                        &mut local_active_second_pass,
                     );
                     self.sync_lru_counts(&lru);
                     res
                 };
                 scanned = scanned.saturating_add(extra_scanned);
                 promoted = promoted.saturating_add(extra_promoted);
-                if hit_exhausted {
-                    exhausted = true;
-                }
-                let Some((detached_idx, page, was_active)) = cand else {
-                    break;
+                let (detached_idx, page, was_active) = match selection {
+                    CandidateSelection::Candidate {
+                        idx,
+                        page,
+                        was_active,
+                    } => (idx, page, was_active),
+                    CandidateSelection::Yield => continue,
+                    CandidateSelection::Stop {
+                        exhausted: hit_exhausted,
+                    } => {
+                        if hit_exhausted {
+                            exhausted = true;
+                        }
+                        break;
+                    }
                 };
                 let bucket = self.index.bucket_for((page.inode_id, page.index)).write();
                 (bucket, None, detached_idx, page, was_active)
@@ -3631,13 +3824,23 @@ impl GlobalPageCache {
                 .record_eviction(evict_inode, evict_index, evict_cgroup);
             lru.reset_sweep();
             self.sync_lru_counts(&lru);
-            // Reset local sweep allowances after making reclaim progress.
-            local_inactive_rem = Some(lru.inactive_count);
-            local_active_rem = None;
-            local_owner_inactive_cursor = None;
-            local_owner_active_cursor = None;
-            local_owner_active_cleared_ref = false;
-            local_owner_active_second_pass = false;
+            // Refresh local sweep allowances after reclaim progress without
+            // throwing away the Inactive-fallback progress when reclaiming a
+            // batch from Active past pinned Inactive pages.
+            if was_active && owner_cgroup_ids.is_none() {
+                local_prefer_active = true;
+                local_active_rem = Some(lru.active_count);
+                local_active_cleared_ref = false;
+                local_active_second_pass = false;
+            } else {
+                local_prefer_active = false;
+                local_inactive_rem = Some(lru.inactive_count);
+                local_active_rem = None;
+                local_owner_inactive_cursor = None;
+                local_owner_active_cursor = None;
+                local_active_cleared_ref = false;
+                local_active_second_pass = false;
+            }
             drop(lru);
             drop(bucket);
 
@@ -3653,6 +3856,11 @@ impl GlobalPageCache {
             self.release_slot();
             reclaimed += 1;
             PAGES_RECLAIMED_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+            if reclaimed == 1 {
+                if let Some(cap) = speculative_scan_cap_after_first {
+                    max_scan = max_scan.min(scanned.saturating_add(cap));
+                }
+            }
 
             // Physical frame is freed by Drop impl when Arc refcount reaches 0
         }
@@ -3668,10 +3876,16 @@ impl GlobalPageCache {
     }
 
     /// Single-call candidate selector for non-persistent `shrink_matching` calls
-    /// (`kswapd`, direct reclaim, and blocking hard-cap admission). Stops
-    /// immediately with `exhausted = true` after one full pass over Inactive
-    /// (and Active when `allow_active_demote` is `true`) so a small pinned list
-    /// never loops repeatedly up to `max_scan`.
+    /// (`kswapd`, direct reclaim, and blocking hard-cap admission).
+    ///
+    /// - Caps each `self.lru.lock()` hold to [`LRU_LOCK_SCAN_BATCH`] entries,
+    ///   returning [`CandidateSelection::Yield`] so concurrent readers/admissions
+    ///   are never starved on SMP systems.
+    /// - When `allow_active_demote && owner_cgroup_ids.is_none()`, interleaves
+    ///   bounded quanta between Inactive and Active whenever Inactive's tail is
+    ///   saturated with pinned/dirty pages (e.g. `MAP_SHARED` RamFS mappings),
+    ///   avoiding an O(N_inactive) walk per admission while still visiting every
+    ///   Inactive and Active entry before reporting `exhausted = true`.
     #[allow(clippy::too_many_arguments)]
     fn select_local_candidate(
         lru: &mut LruList,
@@ -3680,20 +3894,32 @@ impl GlobalPageCache {
         owner_cgroup_ids: Option<&[u64]>,
         local_inactive_rem: &mut Option<usize>,
         local_active_rem: &mut Option<usize>,
+        local_prefer_active: &mut bool,
         local_owner_inactive_cursor: &mut Option<u64>,
         local_owner_active_cursor: &mut Option<u64>,
-        local_owner_active_cleared_ref: &mut bool,
-        local_owner_active_second_pass: &mut bool,
-    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize, usize, bool) {
+        local_active_cleared_ref: &mut bool,
+        local_active_second_pass: &mut bool,
+    ) -> (CandidateSelection, usize, usize) {
         let mut total_extra = 0usize;
         let mut total_promoted = 0usize;
+        let lock_budget = remaining_budget.min(LRU_LOCK_SCAN_BATCH);
+        let interleave_active = allow_active_demote && owner_cgroup_ids.is_none();
+
         loop {
-            let budget = remaining_budget.saturating_sub(total_extra);
+            let budget = lock_budget.saturating_sub(total_extra);
             if budget == 0 {
-                return (None, total_extra, total_promoted, false);
+                let selection = if total_extra < remaining_budget {
+                    CandidateSelection::Yield
+                } else {
+                    CandidateSelection::Stop { exhausted: false }
+                };
+                return (selection, total_extra, total_promoted);
             }
+
             let rem_inact = *local_inactive_rem.get_or_insert(lru.inactive_count);
-            if rem_inact > 0 {
+            let try_active_first = interleave_active && *local_prefer_active;
+
+            if !try_active_first && rem_inact > 0 {
                 let step_budget = budget.min(rem_inact);
                 let (cand, extra, extra_promoted, reached_end, cleared_ref) =
                     if let Some(owners) = owner_cgroup_ids {
@@ -3714,87 +3940,128 @@ impl GlobalPageCache {
                 let consumed = extra.saturating_add(usize::from(cand.is_some()));
                 let next_rem = rem_inact.saturating_sub(consumed);
                 *local_inactive_rem = Some(if reached_end { 0 } else { next_rem });
-                if cand.is_some() {
-                    return (cand, total_extra, total_promoted, false);
+                if let Some((idx, page, was_active)) = cand {
+                    return (
+                        CandidateSelection::Candidate {
+                            idx,
+                            page,
+                            was_active,
+                        },
+                        total_extra,
+                        total_promoted,
+                    );
                 }
                 if *local_inactive_rem == Some(0) {
+                    if interleave_active {
+                        *local_prefer_active = true;
+                    }
                     continue;
                 }
-                return (None, total_extra, total_promoted, false);
+                let active_has_work = lru.active_count > 0
+                    && (*local_active_rem != Some(0)
+                        || (*local_active_cleared_ref && !*local_active_second_pass));
+                if interleave_active && active_has_work {
+                    *local_prefer_active = true;
+                }
+                let selection = if total_extra < remaining_budget {
+                    CandidateSelection::Yield
+                } else {
+                    CandidateSelection::Stop { exhausted: false }
+                };
+                return (selection, total_extra, total_promoted);
             }
+
             if !allow_active_demote {
-                return (None, total_extra, total_promoted, true);
+                return (
+                    CandidateSelection::Stop { exhausted: true },
+                    total_extra,
+                    total_promoted,
+                );
             }
+
             let rem_act = *local_active_rem.get_or_insert(lru.active_count);
             if rem_act == 0 || lru.active_count == 0 {
-                if owner_cgroup_ids.is_some()
-                    && *local_owner_active_cleared_ref
-                    && !*local_owner_active_second_pass
-                    && lru.active_count > 0
-                {
-                    *local_owner_active_second_pass = true;
-                    *local_owner_active_cleared_ref = false;
+                if *local_active_cleared_ref && !*local_active_second_pass && lru.active_count > 0 {
+                    *local_active_second_pass = true;
+                    *local_active_cleared_ref = false;
                     *local_owner_active_cursor = None;
                     *local_active_rem = Some(lru.active_count);
                     continue;
                 }
-                return (None, total_extra, total_promoted, true);
+                *local_active_rem = Some(0);
+                if interleave_active && rem_inact > 0 {
+                    *local_prefer_active = false;
+                    continue;
+                }
+                return (
+                    CandidateSelection::Stop { exhausted: true },
+                    total_extra,
+                    total_promoted,
+                );
             }
+
+            let step_budget = budget.min(rem_act);
             let (cand, extra, reached_end, cleared_ref) = if let Some(owners) = owner_cgroup_ids {
                 lru.detach_owner_reclaim_candidate(
                     true,
                     owners,
-                    budget.min(rem_act),
+                    step_budget,
                     local_owner_active_cursor,
                 )
             } else {
-                let (c, e) = lru.detach_active_reclaim_candidate(budget);
-                (c, e, lru.active_tail == u64::MAX, false)
+                let res = lru.detach_active_reclaim_candidate(step_budget);
+                (
+                    res.candidate,
+                    res.scanned,
+                    lru.active_tail == u64::MAX,
+                    res.cleared_ref,
+                )
             };
             if cleared_ref {
-                *local_owner_active_cleared_ref = true;
+                *local_active_cleared_ref = true;
             }
             total_extra = total_extra.saturating_add(extra);
-            if cand.is_some() {
-                *local_active_rem = Some(rem_act.saturating_sub(if owner_cgroup_ids.is_some() {
-                    extra.saturating_add(1)
-                } else {
-                    1
-                }));
-                return (cand, total_extra, total_promoted, false);
+            let consumed = extra.saturating_add(usize::from(cand.is_some()));
+            let next_rem = rem_act.saturating_sub(consumed);
+            *local_active_rem = Some(if reached_end { 0 } else { next_rem });
+            if let Some((idx, page, was_active)) = cand {
+                return (
+                    CandidateSelection::Candidate {
+                        idx,
+                        page,
+                        was_active,
+                    },
+                    total_extra,
+                    total_promoted,
+                );
             }
-            if reached_end {
-                *local_active_rem = Some(0);
-                if owner_cgroup_ids.is_some()
-                    && *local_owner_active_cleared_ref
-                    && !*local_owner_active_second_pass
-                    && lru.active_count > 0
-                {
-                    *local_owner_active_second_pass = true;
-                    *local_owner_active_cleared_ref = false;
+            if *local_active_rem == Some(0) {
+                if *local_active_cleared_ref && !*local_active_second_pass && lru.active_count > 0 {
+                    *local_active_second_pass = true;
+                    *local_active_cleared_ref = false;
                     *local_owner_active_cursor = None;
                     *local_active_rem = Some(lru.active_count);
                     continue;
                 }
-                return (None, total_extra, total_promoted, true);
-            }
-            if owner_cgroup_ids.is_some() {
-                *local_active_rem = Some(rem_act.saturating_sub(extra));
-                if *local_active_rem == Some(0) {
-                    if *local_owner_active_cleared_ref
-                        && !*local_owner_active_second_pass
-                        && lru.active_count > 0
-                    {
-                        *local_owner_active_second_pass = true;
-                        *local_owner_active_cleared_ref = false;
-                        *local_owner_active_cursor = None;
-                        *local_active_rem = Some(lru.active_count);
-                        continue;
-                    }
-                    return (None, total_extra, total_promoted, true);
+                if interleave_active && rem_inact > 0 {
+                    *local_prefer_active = false;
+                    continue;
                 }
+                return (
+                    CandidateSelection::Stop { exhausted: true },
+                    total_extra,
+                    total_promoted,
+                );
             }
-            return (None, total_extra, total_promoted, false);
+            if interleave_active && rem_inact > 0 {
+                *local_prefer_active = false;
+            }
+            let selection = if total_extra < remaining_budget {
+                CandidateSelection::Yield
+            } else {
+                CandidateSelection::Stop { exhausted: false }
+            };
+            return (selection, total_extra, total_promoted);
         }
     }
 
@@ -3807,13 +4074,19 @@ impl GlobalPageCache {
         &self,
         lru: &mut LruList,
         remaining_budget: usize,
-    ) -> (Option<(u64, Arc<PageCacheEntry>, bool)>, usize, usize, bool) {
+    ) -> (CandidateSelection, usize, usize) {
         let mut total_extra = 0usize;
         let mut total_promoted = 0usize;
+        let lock_budget = remaining_budget.min(LRU_LOCK_SCAN_BATCH);
         loop {
-            let budget = remaining_budget.saturating_sub(total_extra);
+            let budget = lock_budget.saturating_sub(total_extra);
             if budget == 0 {
-                return (None, total_extra, total_promoted, false);
+                let selection = if total_extra < remaining_budget {
+                    CandidateSelection::Yield
+                } else {
+                    CandidateSelection::Stop { exhausted: false }
+                };
+                return (selection, total_extra, total_promoted);
             }
             match lru.sweep_phase {
                 SweepPhase::Idle => {
@@ -3828,7 +4101,11 @@ impl GlobalPageCache {
                     } else {
                         lru.sweep_exhausted = true;
                         lru.sweep_exhausted_epoch = epoch;
-                        return (None, total_extra, total_promoted, true);
+                        return (
+                            CandidateSelection::Stop { exhausted: true },
+                            total_extra,
+                            total_promoted,
+                        );
                     }
                 }
                 SweepPhase::Inactive if lru.sweep_remaining == 0 => {
@@ -3849,7 +4126,11 @@ impl GlobalPageCache {
                         lru.sweep_restarts = 0;
                         lru.sweep_exhausted = true;
                         lru.sweep_exhausted_epoch = now_epoch;
-                        return (None, total_extra, total_promoted, true);
+                        return (
+                            CandidateSelection::Stop { exhausted: true },
+                            total_extra,
+                            total_promoted,
+                        );
                     }
                 }
                 SweepPhase::Active if lru.sweep_remaining == 0 => {
@@ -3866,7 +4147,11 @@ impl GlobalPageCache {
                     lru.sweep_restarts = 0;
                     lru.sweep_exhausted = true;
                     lru.sweep_exhausted_epoch = now_epoch;
-                    return (None, total_extra, total_promoted, true);
+                    return (
+                        CandidateSelection::Stop { exhausted: true },
+                        total_extra,
+                        total_promoted,
+                    );
                 }
                 _ => {}
             }
@@ -3881,27 +4166,56 @@ impl GlobalPageCache {
                     lru.sweep_remaining = lru
                         .sweep_remaining
                         .saturating_sub(extra.saturating_add(usize::from(cand.is_some())));
-                    if cand.is_some() {
-                        return (cand, total_extra, total_promoted, false);
+                    if let Some((idx, page, was_active)) = cand {
+                        return (
+                            CandidateSelection::Candidate {
+                                idx,
+                                page,
+                                was_active,
+                            },
+                            total_extra,
+                            total_promoted,
+                        );
                     }
                     if lru.sweep_remaining == 0 || lru.inactive_tail == u64::MAX {
                         lru.sweep_remaining = 0;
                         continue;
                     }
-                    return (None, total_extra, total_promoted, false);
+                    let selection = if total_extra < remaining_budget {
+                        CandidateSelection::Yield
+                    } else {
+                        CandidateSelection::Stop { exhausted: false }
+                    };
+                    return (selection, total_extra, total_promoted);
                 }
                 SweepPhase::Active => {
-                    let (cand, extra) = lru.detach_active_reclaim_candidate(budget);
-                    total_extra = total_extra.saturating_add(extra);
-                    if cand.is_some() {
-                        lru.sweep_remaining = lru.sweep_remaining.saturating_sub(1);
-                        return (cand, total_extra, total_promoted, false);
+                    let res = lru.detach_active_reclaim_candidate(budget);
+                    total_extra = total_extra.saturating_add(res.scanned);
+                    lru.sweep_remaining = lru.sweep_remaining.saturating_sub(
+                        res.skipped_unreclaimable
+                            .saturating_add(usize::from(res.candidate.is_some())),
+                    );
+                    if let Some((idx, page, was_active)) = res.candidate {
+                        return (
+                            CandidateSelection::Candidate {
+                                idx,
+                                page,
+                                was_active,
+                            },
+                            total_extra,
+                            total_promoted,
+                        );
                     }
-                    if lru.active_tail == u64::MAX {
+                    if lru.sweep_remaining == 0 || lru.active_tail == u64::MAX {
                         lru.sweep_remaining = 0;
                         continue;
                     }
-                    return (None, total_extra, total_promoted, false);
+                    let selection = if total_extra < remaining_budget {
+                        CandidateSelection::Yield
+                    } else {
+                        CandidateSelection::Stop { exhausted: false }
+                    };
+                    return (selection, total_extra, total_promoted);
                 }
                 SweepPhase::Idle => unreachable!(),
             }
@@ -7040,5 +7354,310 @@ mod tests {
         // Clean up the unrelated entry.
         drop(other);
         assert_eq!(cache.invalidate_range(inode, 2, 2), 1);
+    }
+
+    #[test]
+    fn page_cache_hard_cap_reclaim_bypasses_large_pinned_inactive_prefix_in_bounded_scans() {
+        // Reproduce the desktop KVM livelock: thousands of pinned Inactive pages
+        // (e.g. MAP_SHARED RamFS frames with Arc::strong_count == 3) sitting ahead
+        // of thousands of clean Active pages at the hard cap.
+        let max_pages = 4096u64;
+        let cache = GlobalPageCache::new_with_explicit_cap(max_pages);
+        let mut next_pfn = 0x10_0000u64;
+
+        // 1. Insert 2048 clean Active pages (promoted via 2 hits + unreferenced via age_active).
+        for i in 0..2048u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                0x2001,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert active page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+            assert!(cache.find_get_page(0x2001, i).is_some());
+            assert!(cache.find_get_page(0x2001, i).is_some());
+        }
+        assert_eq!(cache.active_inactive_counts(), (2048, 0));
+
+        // 2. Insert 2048 pinned Inactive pages (retaining external Arc so strong_count == 3).
+        let mut pinned_guards = Vec::with_capacity(2048);
+        for i in 0..2048u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                (1u64 << 63) | 0x17,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert pinned ramfs page");
+            p.set_state(PageState::Uptodate);
+            pinned_guards.push(p);
+        }
+        assert_eq!(cache.active_inactive_counts(), (2048, 2048));
+        assert_eq!(cache.stats().nr_pages, max_pages);
+
+        // 3. A 32-page admission reclaim must NOT scan all 2048 pinned Inactive
+        // pages: it probes at most one LRU_LOCK_SCAN_BATCH (64) on Inactive,
+        // switches to Active, and evicts all 32 clean Active pages in O(1) each.
+        let out = cache.shrink_matching(32, None, None, false, true, false, false, Some(128));
+        assert_eq!(out.reclaimed, 32);
+        assert!(
+            out.scanned <= LRU_LOCK_SCAN_BATCH + 32,
+            "expected bounded scan <= {}, got {}",
+            LRU_LOCK_SCAN_BATCH + 32,
+            out.scanned
+        );
+        assert_eq!(cache.active_inactive_counts(), (2016, 2048));
+
+        // 4. Subsequent hard-cap admissions across >batch pages succeed cleanly
+        // without starving on the 2048 pinned Inactive entries.
+        for i in 0..96u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                0x2002,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("hard-cap admission must succeed past pinned inactive");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        assert!(cache.stats().nr_pages <= max_pages);
+
+        drop(pinned_guards);
+        cache.retire_inode(0x2001);
+        cache.retire_inode(0x2002);
+        cache.retire_inode((1u64 << 63) | 0x17);
+        assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn page_cache_interleaved_reclaim_finds_buried_clean_inactive_and_exhausts_cleanly() {
+        // Part A: 300 pinned Inactive pages + 1 clean Inactive page buried at the
+        // MRU head + 150 pinned Active pages (all referenced = true). Interleaved
+        // scanning must still reach and reclaim the buried clean Inactive page.
+        let cache = GlobalPageCache::new_with_explicit_cap(512);
+        let mut next_pfn = 0x20_0000u64;
+        let mut pinned = Vec::new();
+
+        for i in 0..150u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                0x3001,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert pinned active");
+            p.set_state(PageState::Uptodate);
+            // Promote to Active and mark referenced = true.
+            assert!(cache.find_get_page(0x3001, i).is_some());
+            assert!(cache.find_get_page(0x3001, i).is_some());
+            assert!(cache.find_get_page(0x3001, i).is_some());
+            pinned.push(p);
+        }
+        for i in 0..300u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                0x3002,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert pinned inactive");
+            p.set_state(PageState::Uptodate);
+            pinned.push(p);
+        }
+        // Buried clean page at the Inactive MRU head (behind all 300 pinned tail pages).
+        let buried_pfn = next_pfn;
+        next_pfn += 1;
+        let buried = find_or_create_page_in(
+            &cache,
+            0x3003,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(buried_pfn),
+        )
+        .expect("insert buried clean inactive");
+        buried.set_state(PageState::Uptodate);
+        drop(buried);
+
+        assert_eq!(cache.shrink(1), 1);
+        assert!(
+            cache.find_get_page(0x3003, 0).is_none(),
+            "buried clean Inactive page must be reclaimed even when Active is all pinned"
+        );
+
+        // Part B: With 0 clean pages left across both Inactive and Active (including
+        // referenced Active entries), both blocking shrink and persistent nonblocking
+        // sweep must terminate cleanly and report exhaustion.
+        let out = cache.shrink_matching(1, None, None, false, true, false, false, None);
+        assert_eq!(out.reclaimed, 0);
+        assert!(out.exhausted);
+
+        let mut converged = false;
+        for _ in 0..32 {
+            let (rec, incomplete) = cache.shrink_nonblocking(1);
+            assert_eq!(rec, 0);
+            if !incomplete {
+                converged = true;
+                break;
+            }
+        }
+        assert!(
+            converged,
+            "persistent nonblocking sweep must converge when all Inactive and Active entries are pinned"
+        );
+
+        drop(pinned);
+        cache.retire_inode(0x3001);
+        cache.retire_inode(0x3002);
+
+        // Part C: Near-exhaustion speculative cap bounds scanning after reclaiming
+        // the few available clean Active pages instead of walking 2048 pinned entries.
+        let cap_cache = GlobalPageCache::new_with_explicit_cap(4096);
+        let mut cap_pinned = Vec::new();
+        for i in 0..3u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cap_cache,
+                0x3010,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert 3 clean active");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+            assert!(cap_cache.find_get_page(0x3010, i).is_some());
+            assert!(cap_cache.find_get_page(0x3010, i).is_some());
+        }
+        for i in 0..2048u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cap_cache,
+                0x3011,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert 2048 pinned inactive");
+            p.set_state(PageState::Uptodate);
+            cap_pinned.push(p);
+        }
+        let spec_out =
+            cap_cache.shrink_matching(32, None, None, false, true, false, false, Some(128));
+        assert_eq!(spec_out.reclaimed, 3);
+        assert!(
+            spec_out.scanned <= LRU_LOCK_SCAN_BATCH + 128 + 3,
+            "speculative cap should stop near-exhausted batch reclaim early, got {} scans",
+            spec_out.scanned
+        );
+        drop(cap_pinned);
+        cap_cache.retire_inode(0x3011);
+    }
+
+    #[test]
+    fn page_cache_admission_never_breaches_memory_low_for_speculative_batch() {
+        use core::sync::atomic::AtomicU64;
+
+        static SPEC_LOW_BREACHES: AtomicU64 = AtomicU64::new(0);
+        fn mock_prot(cg_id: u64) -> MemcgProtection {
+            if cg_id == 702 {
+                MemcgProtection::Low
+            } else {
+                MemcgProtection::None
+            }
+        }
+        fn mock_breach(cg_id: u64) {
+            if cg_id == 702 {
+                SPEC_LOW_BREACHES.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (test counter)
+            }
+        }
+
+        SPEC_LOW_BREACHES.store(0, Ordering::Relaxed);
+        let cache = GlobalPageCache::new_with_explicit_cap(2048);
+        cache.register_memcg_protection_hooks(mock_prot, mock_breach);
+
+        let mut next_pfn = 0x30_0000u64;
+        // 1 memory.low clean page + 1 unprotected clean page.
+        let p_low = find_or_create_page_in(
+            &cache,
+            0x4001,
+            0,
+            702,
+            |_, _| true,
+            noop_uncharge,
+            || {
+                let p = next_pfn;
+                next_pfn += 1;
+                Some(p)
+            },
+        )
+        .expect("insert memory.low page");
+        p_low.set_state(PageState::Uptodate);
+        drop(p_low);
+
+        let p_free = find_or_create_page_in(
+            &cache,
+            0x4002,
+            0,
+            703,
+            |_, _| true,
+            noop_uncharge,
+            || {
+                let p = next_pfn;
+                next_pfn += 1;
+                Some(p)
+            },
+        )
+        .expect("insert unprotected page");
+        p_free.set_state(PageState::Uptodate);
+        drop(p_free);
+
+        // Speculative batch of 4 must reclaim the 1 unprotected page and MUST NOT
+        // enter pass 2 to breach memory.low for speculative extra slots.
+        assert_eq!(cache.shrink_for_admission(4), 1);
+        assert_eq!(SPEC_LOW_BREACHES.load(Ordering::Relaxed), 0);
+        assert!(cache.find_get_page(0x4001, 0).is_some());
+        assert!(cache.find_get_page(0x4002, 0).is_none());
+
+        // Now that 0 unprotected pages remain, admission falls back to breaching
+        // memory.low for strictly 1 page.
+        assert_eq!(cache.shrink_for_admission(4), 1);
+        assert_eq!(SPEC_LOW_BREACHES.load(Ordering::Relaxed), 1);
+        assert!(cache.find_get_page(0x4001, 0).is_none());
     }
 }
