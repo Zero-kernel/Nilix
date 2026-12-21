@@ -909,8 +909,19 @@ jobs:
             -drive file=nilix-disk.qcow2,format=qcow2,if=virtio \\
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 
-          # 5. Flash any Hybrid UEFI ISO directly to a USB Drive
+          # 5. Flash any Hybrid UEFI ISO (or raw GPT Live image) directly to a USB Drive
+          # WARNING: Double-check the removable target device with lsblk before running
+          # dd or sgdisk; writing to the wrong block device will destroy its data.
+          lsblk -d -o NAME,SIZE,MODEL,TRAN,RM
           sudo dd if=${ISO_NAME} of=/dev/sdX bs=4M status=progress conv=fsync
+
+          # 6. Relocate and verify the backup GPT header when flashing a raw/hybrid GPT image
+          # to a larger USB drive (512-byte logical sectors). Writing a smaller image leaves
+          # the backup GPT header at the end of the image rather than the device's last LBA
+          # (a UEFI GPT recovery-layout requirement; this does NOT resize any partition or filesystem).
+          # Run both commands on the same verified removable device after a successful write:
+          sudo sgdisk -e /dev/sdX
+          sudo sgdisk -v /dev/sdX
           \`\`\`
           EOF
 
