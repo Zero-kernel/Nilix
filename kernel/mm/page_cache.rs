@@ -492,6 +492,10 @@ pub struct ShrinkOutcome {
     pub reclaimed: usize,
     /// Resident LRU entries actually examined (including promotions, dirty/pinned skips, and evictions).
     pub scanned: usize,
+    /// Subset of `scanned` spent examining quarantined `Unevictable` entries
+    /// (used by `kswapd` to cap quarantine probe credit toward full-sweep
+    /// completion at one pass over `Unevictable`).
+    pub unevictable_scanned: usize,
     /// Referenced Inactive pages promoted to Active during this pass (ready for aging in the next round).
     pub promoted: usize,
     /// True if a nonblocking pass bailed early due to `index` or `lru` lock contention.
@@ -4099,6 +4103,7 @@ impl GlobalPageCache {
         let mut contended = false;
         let mut exhausted = false;
         let mut scanned = 0usize;
+        let mut unevictable_scanned = 0usize;
         let mut promoted = 0usize;
         let mut low_protected_skipped = 0usize;
         let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
@@ -4117,6 +4122,7 @@ impl GlobalPageCache {
             return ShrinkOutcome {
                 reclaimed: 0,
                 scanned: 0,
+                unevictable_scanned: 0,
                 promoted: 0,
                 contended: false,
                 exhausted: resident == 0,
@@ -4185,7 +4191,11 @@ impl GlobalPageCache {
                     0
                 };
                 let (selection, extra_scanned, extra_promoted) = if persist_sweep {
-                    self.select_persistent_candidate(&mut lru, remaining_budget)
+                    self.select_persistent_candidate(
+                        &mut lru,
+                        remaining_budget,
+                        &mut unevictable_scanned,
+                    )
                 } else if reserve > 0 && remaining_budget <= reserve {
                     local_unevictable_probed = true;
                     let before_unev = lru.unevictable_count;
@@ -4195,6 +4205,8 @@ impl GlobalPageCache {
                     }
                     let (cand, unev_extra) =
                         lru.detach_unevictable_reclaim_candidate(step, owner_cgroup_ids);
+                    unevictable_scanned = unevictable_scanned
+                        .saturating_add(unev_extra.saturating_add(usize::from(cand.is_some())));
                     if lru.sweep_phase == SweepPhase::Unevictable {
                         lru.sweep_remaining = lru
                             .sweep_remaining
@@ -4229,6 +4241,7 @@ impl GlobalPageCache {
                         &mut local_active_cleared_ref,
                         &mut local_active_second_pass,
                         &mut local_pending_active_rescan,
+                        &mut unevictable_scanned,
                     )
                 };
                 self.sync_lru_counts(&lru);
@@ -4300,6 +4313,8 @@ impl GlobalPageCache {
                         }
                         let (cand, unev_extra) =
                             lru.detach_unevictable_reclaim_candidate(step, owner_cgroup_ids);
+                        unevictable_scanned = unevictable_scanned
+                            .saturating_add(unev_extra.saturating_add(usize::from(cand.is_some())));
                         if lru.sweep_phase == SweepPhase::Unevictable {
                             lru.sweep_remaining = lru.sweep_remaining.saturating_sub(
                                 unev_extra.saturating_add(usize::from(cand.is_some())),
@@ -4335,6 +4350,7 @@ impl GlobalPageCache {
                             &mut local_active_cleared_ref,
                             &mut local_active_second_pass,
                             &mut local_pending_active_rescan,
+                            &mut unevictable_scanned,
                         )
                     };
                     self.sync_lru_counts(&lru);
@@ -4518,6 +4534,7 @@ impl GlobalPageCache {
         ShrinkOutcome {
             reclaimed,
             scanned,
+            unevictable_scanned,
             promoted,
             contended,
             exhausted,
@@ -4549,6 +4566,7 @@ impl GlobalPageCache {
         let mut reclaimed = 0usize;
         let mut exhausted = false;
         let mut scanned = 0usize;
+        let mut unevictable_scanned = 0usize;
         let mut promoted = 0usize;
         let mut low_protected_skipped = 0usize;
 
@@ -4606,6 +4624,8 @@ impl GlobalPageCache {
                         }
                         let (cand, unev_extra) =
                             lru.detach_unevictable_reclaim_candidate(step, None);
+                        unevictable_scanned = unevictable_scanned
+                            .saturating_add(unev_extra.saturating_add(usize::from(cand.is_some())));
                         if lru.sweep_phase == SweepPhase::Unevictable {
                             lru.sweep_remaining = lru.sweep_remaining.saturating_sub(
                                 unev_extra.saturating_add(usize::from(cand.is_some())),
@@ -4655,6 +4675,7 @@ impl GlobalPageCache {
                         &mut local_active_cleared_ref,
                         &mut local_active_second_pass,
                         &mut local_pending_active_rescan,
+                        &mut unevictable_scanned,
                     );
                     scanned = scanned.saturating_add(extra_scanned);
                     promoted = promoted.saturating_add(extra_promoted);
@@ -4850,6 +4871,7 @@ impl GlobalPageCache {
         ShrinkOutcome {
             reclaimed,
             scanned,
+            unevictable_scanned,
             promoted,
             contended: false,
             exhausted,
@@ -4883,6 +4905,7 @@ impl GlobalPageCache {
         local_active_cleared_ref: &mut bool,
         local_active_second_pass: &mut bool,
         local_pending_active_rescan: &mut bool,
+        unevictable_scanned: &mut usize,
     ) -> (CandidateSelection, usize, usize) {
         let mut total_extra = 0usize;
         let mut total_promoted = 0usize;
@@ -5085,6 +5108,7 @@ impl GlobalPageCache {
                         lru.detach_unevictable_reclaim_candidate(step_budget, owner_cgroup_ids);
                     total_extra = total_extra.saturating_add(unev_extra);
                     let consumed = unev_extra.saturating_add(usize::from(cand.is_some()));
+                    *unevictable_scanned = unevictable_scanned.saturating_add(consumed);
                     let next_rem = rem_unev.saturating_sub(consumed);
                     *local_unevictable_rem = Some(if lru.unevictable_count == 0 {
                         0
@@ -5134,6 +5158,7 @@ impl GlobalPageCache {
         &self,
         lru: &mut LruList,
         remaining_budget: usize,
+        unevictable_scanned: &mut usize,
     ) -> (CandidateSelection, usize, usize) {
         let mut total_extra = 0usize;
         let mut total_promoted = 0usize;
@@ -5319,9 +5344,9 @@ impl GlobalPageCache {
                     let (cand, unev_extra) =
                         lru.detach_unevictable_reclaim_candidate(step_budget, None);
                     total_extra = total_extra.saturating_add(unev_extra);
-                    lru.sweep_remaining = lru
-                        .sweep_remaining
-                        .saturating_sub(unev_extra.saturating_add(usize::from(cand.is_some())));
+                    let consumed = unev_extra.saturating_add(usize::from(cand.is_some()));
+                    *unevictable_scanned = unevictable_scanned.saturating_add(consumed);
+                    lru.sweep_remaining = lru.sweep_remaining.saturating_sub(consumed);
                     if let Some((idx, page, was_active)) = cand {
                         return (
                             CandidateSelection::Candidate {
