@@ -151,11 +151,14 @@ fn try_join_two(prefix: &str, rest: &str) -> Result<String, FsError> {
 
 /// Pure host-ID DAC decision using explicit capabilities (`CAP_DAC_OVERRIDE` /
 /// `CAP_DAC_READ_SEARCH`) rather than an implicit `uid == 0` bypass (N-5).
+///
+/// Unmapped user-namespace IDs (`None`) never match any inode owner or group
+/// (including `0` and `65534`) and fall through cleanly to the `other` bits.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn permission_bits_allow_with_caps(
-    fsuid: u32,
-    fsgid: u32,
+    fsuid: Option<u32>,
+    fsgid: Option<u32>,
     supplementary: &[u32],
     stat: &Stat,
     need_read: bool,
@@ -183,8 +186,8 @@ pub(crate) fn permission_bits_allow_with_caps(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn permission_bits_allow_strict(
-    euid: u32,
-    egid: u32,
+    euid: Option<u32>,
+    egid: Option<u32>,
     supplementary: &[u32],
     perm: u16,
     uid: u32,
@@ -193,9 +196,9 @@ pub(crate) fn permission_bits_allow_strict(
     need_write: bool,
     need_exec: bool,
 ) -> bool {
-    let check_bits = if euid == uid {
+    let check_bits = if euid == Some(uid) {
         (perm >> 6) & 0o7
-    } else if egid == gid || supplementary.iter().any(|&g| g == gid) {
+    } else if egid == Some(gid) || supplementary.iter().any(|&g| g == gid) {
         (perm >> 3) & 0o7
     } else {
         perm & 0o7
@@ -217,8 +220,8 @@ pub(crate) fn permission_bits_allow_strict(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn permission_bits_allow_dac(
-    fsuid: u32,
-    fsgid: u32,
+    fsuid: Option<u32>,
+    fsgid: Option<u32>,
     supplementary: &[u32],
     perm: u16,
     uid: u32,
@@ -454,6 +457,7 @@ pub(crate) fn fs_error_to_syscall(err: FsError) -> SyscallError {
         FsError::Interrupted => SyscallError::EINTR,
         FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
         FsError::Range => SyscallError::ERANGE,
+        FsError::Overflow => SyscallError::EOVERFLOW,
         FsError::CrossDev => SyscallError::EXDEV,
         FsError::SymlinkLoop => SyscallError::ELOOP,
         FsError::NotSupported => SyscallError::ENOSYS,
@@ -539,7 +543,8 @@ fn prepare_syscall_memfd(
 ) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
     let op_ctx = crate::context::OperationContext::current_using(Some(authorization))
         .map_err(fs_error_to_syscall)?;
-    let (uid, gid) = (op_ctx.uid, op_ctx.gid);
+    let uid = op_ctx.fsuid.ok_or(SyscallError::EOVERFLOW)?;
+    let gid = op_ctx.fsgid.ok_or(SyscallError::EOVERFLOW)?;
     let fs = get_or_init_memfd_ramfs().map_err(|err| match err {
         FsError::NoSpace => SyscallError::ENOMEM,
         other => fs_error_to_syscall(other),
@@ -572,7 +577,7 @@ fn prepare_sealed_script_memfd(
 ) -> Result<kernel_core::syscall::PreparedVfsOpen, SyscallError> {
     let op_ctx = crate::context::OperationContext::current_using(Some(authorization))
         .map_err(fs_error_to_syscall)?;
-    let (uid, gid) = (op_ctx.uid, op_ctx.gid);
+    let (uid, gid) = (op_ctx.fsuid.unwrap_or(65534), op_ctx.fsgid.unwrap_or(65534));
     let fs = get_or_init_memfd_ramfs().map_err(|err| match err {
         FsError::NoSpace => SyscallError::ENOMEM,
         other => fs_error_to_syscall(other),
@@ -906,7 +911,15 @@ pub fn run_exec_read_file_self_test() {
             // need_exec is allowed IFF the others class has +x (the motivating gate).
             assert_eq!(
                 permission_bits_allow_with_caps(
-                    nobody_uid, nobody_gid, empty, &xstat, false, false, true, false, false
+                    Some(nobody_uid),
+                    Some(nobody_gid),
+                    empty,
+                    &xstat,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false
                 ),
                 (perm & 0o1) != 0,
                 "P6-F5: others-exec decision must match the others +x bit"
@@ -914,7 +927,15 @@ pub fn run_exec_read_file_self_test() {
             // need_write IFF the others class has +w (a guaranteed deny on a 0o755 file).
             assert_eq!(
                 permission_bits_allow_with_caps(
-                    nobody_uid, nobody_gid, empty, &xstat, false, true, false, false, false
+                    Some(nobody_uid),
+                    Some(nobody_gid),
+                    empty,
+                    &xstat,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false
                 ),
                 (perm & 0o2) != 0,
                 "P6-F5: others-write decision must match the others +w bit"
@@ -922,23 +943,49 @@ pub fn run_exec_read_file_self_test() {
             // OWNER class uses the high bits.
             assert_eq!(
                 permission_bits_allow_with_caps(
-                    xstat.uid, nobody_gid, empty, &xstat, false, false, true, false, false
+                    Some(xstat.uid),
+                    Some(nobody_gid),
+                    empty,
+                    &xstat,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false
                 ),
                 (perm >> 6 & 0o1) != 0,
                 "P6-F5: owner-exec decision must match the owner +x bit"
             );
             // Explicit CAP_DAC_OVERRIDE bypasses DAC (bare uid==0 without cap does not).
             assert!(
-                permission_bits_allow_with_caps(0, 0, empty, &xstat, true, true, true, true, true),
+                permission_bits_allow_with_caps(
+                    Some(0),
+                    Some(0),
+                    empty,
+                    &xstat,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true
+                ),
                 "P6-F5: CAP_DAC_OVERRIDE bypasses DAC"
             );
             assert_eq!(
                 permission_bits_allow_with_caps(
-                    0, 0, empty, &xstat, false, true, false, false, false
+                    Some(0),
+                    Some(0),
+                    empty,
+                    &xstat,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false
                 ),
                 permission_bits_allow_strict(
-                    0,
-                    0,
+                    Some(0),
+                    Some(0),
                     empty,
                     xstat.mode.perm,
                     xstat.uid,
@@ -3414,8 +3461,8 @@ mod manager_tests {
 
         // N-5: UID 0 without CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH must be denied.
         assert!(!permission_bits_allow_with_caps(
-            0,
-            0,
+            Some(0),
+            Some(0),
             &[],
             &file_stat,
             true,
@@ -3425,8 +3472,8 @@ mod manager_tests {
             false,
         ));
         assert!(!permission_bits_allow_with_caps(
-            0,
-            0,
+            Some(0),
+            Some(0),
             &[],
             &dir_stat,
             false,
@@ -3438,8 +3485,8 @@ mod manager_tests {
 
         // Explicit CAP_DAC_OVERRIDE allows file read/write; CAP_DAC_READ_SEARCH allows dir search.
         assert!(permission_bits_allow_with_caps(
-            0,
-            0,
+            Some(0),
+            Some(0),
             &[],
             &file_stat,
             true,
@@ -3449,8 +3496,8 @@ mod manager_tests {
             false,
         ));
         assert!(permission_bits_allow_with_caps(
-            0,
-            0,
+            Some(0),
+            Some(0),
             &[],
             &dir_stat,
             false,
@@ -3461,8 +3508,8 @@ mod manager_tests {
         ));
         // Non-root with CAP_DAC_OVERRIDE is also permitted.
         assert!(permission_bits_allow_with_caps(
-            2000,
-            2000,
+            Some(2000),
+            Some(2000),
             &[],
             &file_stat,
             true,
@@ -3490,12 +3537,12 @@ mod manager_tests {
         assert!(!root_no_caps.permits(&file_stat, true, false, false));
 
         // Setting fsuid to 1000 matches owner even when euid/uid is 0 and caps are 0 (N-5).
-        root_no_caps.fsuid = 1000;
-        root_no_caps.fsgid = 1000;
+        root_no_caps.fsuid = Some(1000);
+        root_no_caps.fsgid = Some(1000);
         assert!(root_no_caps.permits(&file_stat, true, true, false));
 
         // Restoring fsuid=0 with CAP_DAC_OVERRIDE permits access again.
-        root_no_caps.fsuid = 0;
+        root_no_caps.fsuid = Some(0);
         root_no_caps.cap_effective = 1u64 << 1; // CAP_DAC_OVERRIDE
         assert!(root_no_caps.permits(&file_stat, true, true, false));
     }

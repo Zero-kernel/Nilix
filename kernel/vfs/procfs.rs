@@ -1444,15 +1444,18 @@ impl Inode for ProcPidIdMapInode {
         // generic VFS DAC check does not reject a valid parent; write_at still
         // repeats the authoritative relationship and namespace checks.
         let creator_write = id_map_parent_still_authorized(&self.identity, &process);
+        let self_write =
+            is_same_thread_group(self.identity.pid, &process) && !process.lock().user_ns.is_root();
         let req_cap = match self.kind {
             IdMapKind::Uid => kernel_core::process::CAP_SETUID,
             IdMapKind::Gid => kernel_core::process::CAP_SETGID,
         };
-        let mode = if creator_write || kernel_core::process::current_has_root_cap(req_cap) {
-            0o666
-        } else {
-            0o644
-        };
+        let mode =
+            if creator_write || self_write || kernel_core::process::current_has_root_cap(req_cap) {
+                0o666
+            } else {
+                0o644
+            };
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
@@ -1496,11 +1499,16 @@ impl Inode for ProcPidIdMapInode {
         }
         let (target, ns) = self.mappings()?;
         let (_, _, caller_is_host_root) = current_id_map_writer_snapshot(self.kind)?;
-        // Only host root or the target's direct creator may publish a map.
-        // The creator check is repeated at write time, including the parent
-        // generation and exact parent user namespace, so opening a procfs
-        // inode before a PID recycle cannot confer authority afterwards.
-        if !caller_is_host_root && !id_map_parent_still_authorized(&self.identity, &target) {
+        // Only host root, the target's direct creator in the parent user
+        // namespace, or the task itself in a newly unshared/cloned non-root
+        // user namespace (subject to single-extent creator-ID & setgroups=deny
+        // enforcement inside `UserNamespace::ensure_parent_mapping_allowed`)
+        // may publish a map.
+        let self_write = is_same_thread_group(self.identity.pid, &target) && !ns.is_root();
+        if !caller_is_host_root
+            && !self_write
+            && !id_map_parent_still_authorized(&self.identity, &target)
+        {
             return Err(FsError::PermDenied);
         }
         let mappings = user_namespace::parse_mapping_text(data).map_err(|error| match error {
@@ -1559,11 +1567,16 @@ impl Inode for ProcPidStatusInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o400),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o400,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -2106,11 +2119,16 @@ impl Inode for ProcPidNsDirInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::directory(0o511),
+            mode: FileMode::directory(proc_pid_self_mode(
+                0o511,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 2,
             uid,
             gid,
@@ -2387,11 +2405,16 @@ impl Inode for ProcPidCmdlineInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o400),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o400,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -2464,11 +2487,16 @@ impl Inode for ProcPidStatInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o400),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o400,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -2533,11 +2561,16 @@ impl Inode for ProcPidMapsInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o400),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o400,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -2613,11 +2646,16 @@ impl Inode for ProcPidMemInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o600),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o600,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -2691,11 +2729,16 @@ impl Inode for ProcPidMemOpenInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o600),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o600,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -2792,11 +2835,16 @@ impl Inode for ProcPidFdDirInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::directory(0o500),
+            mode: FileMode::directory(proc_pid_self_mode(
+                0o500,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 2,
             uid,
             gid,
@@ -3203,11 +3251,16 @@ impl Inode for ProcPidFdInfoDirInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::directory(0o500),
+            mode: FileMode::directory(proc_pid_self_mode(
+                0o500,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 2,
             uid,
             gid,
@@ -3295,22 +3348,37 @@ impl Inode for ProcPidFdInfoEntryInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        let (exists, uid, gid) = authorize_proc_ptrace_read(&self.identity, |target| {
-            let files = target.files.lock();
-            let exists = files.fd_table.contains_key(&(self.fd as i32));
-            let (uid, gid) = target
-                .try_credentials_read()
-                .map(|c| (c.uid, c.gid))
-                .unwrap_or((0, 0));
-            (exists, uid, gid)
-        })?;
+        let (exists, ns_creds, target_tgid, user_ns) =
+            authorize_proc_ptrace_read(&self.identity, |target| {
+                let exists = target.files.lock().fd_table.contains_key(&(self.fd as i32));
+                let ns_creds = target.try_credentials_read().map(|c| (c.uid, c.gid));
+                (exists, ns_creds, target.tgid, target.user_ns.clone())
+            })?;
         if !exists {
             return Err(FsError::NotFound);
         }
+        let (ns_uid, ns_gid) = ns_creds.ok_or(FsError::Busy)?;
+        let (uid, gid, unmapped) = if user_ns.is_root() {
+            (ns_uid, ns_gid, false)
+        } else {
+            let mapped_uid = user_ns.map_uid_from_ns(ns_uid);
+            let mapped_gid = user_ns.map_gid_from_ns(ns_gid);
+            (
+                mapped_uid.unwrap_or(65534),
+                mapped_gid.unwrap_or(65534),
+                mapped_uid.is_none(),
+            )
+        };
+        let same_group = current_in_thread_group(self.identity.pid, target_tgid);
+        let perm = if unmapped && same_group {
+            0o400 | ((0o400 >> 6) & 0o7)
+        } else {
+            0o400
+        };
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o400),
+            mode: FileMode::regular(perm),
             nlink: 1,
             uid,
             gid,
@@ -3373,11 +3441,16 @@ impl Inode for ProcPidSmapsInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o400),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o400,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -4370,7 +4443,9 @@ impl Inode for ProcPidSetgroupsInode {
             validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
         let creator_write = id_map_parent_still_authorized(&self.identity, &process);
+        let self_write = is_same_thread_group(self.identity.pid, &process);
         let mode = if creator_write
+            || self_write
             || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID)
         {
             0o666
@@ -4426,8 +4501,7 @@ impl Inode for ProcPidSetgroupsInode {
         }
         let process =
             validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
-        let caller = get_current_pid();
-        let authorized = caller == self.identity.pid
+        let authorized = is_same_thread_group(self.identity.pid, &process)
             || id_map_parent_still_authorized(&self.identity, &process)
             || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID);
         if !authorized {
@@ -4533,12 +4607,12 @@ impl Inode for ProcPidOomScoreAdjInode {
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let caller = get_current_pid();
+        let is_self_group = is_same_thread_group(self.identity.pid, &process);
         let is_priv = kernel_core::current_is_host_root()
             || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
-        let (target_uid, _) = get_process_owner(&process)?;
-        let same_owner = kernel_core::current_host_euid() == Some(target_uid);
-        if caller != self.identity.pid && !is_priv && !same_owner {
+        let (target_uid, _, target_unmapped) = get_process_owner_info(&process)?;
+        let same_owner = !target_unmapped && kernel_core::current_host_euid() == Some(target_uid);
+        if !is_self_group && !is_priv && !same_owner {
             return Err(FsError::PermDenied);
         }
         let text = core::str::from_utf8(data)
@@ -5833,11 +5907,16 @@ impl Inode for ProcPidEnvironInode {
 
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
-        let (uid, gid) = get_process_owner(&process)?;
+        let (uid, gid, unmapped) = get_process_owner_info(&process)?;
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
-            mode: FileMode::regular(0o400),
+            mode: FileMode::regular(proc_pid_self_mode(
+                0o400,
+                &self.identity,
+                &process,
+                unmapped,
+            )),
             nlink: 1,
             uid,
             gid,
@@ -9379,11 +9458,10 @@ fn can_access_pid(pid: u32) -> bool {
 /// credentials lookup.
 fn can_access_process(pid: u32, target: &BoundProcess) -> bool {
     let cur_pid = process::current_pid();
-    // Self access is always allowed
-    if let Some(cp) = cur_pid {
-        if cp as u32 == pid {
-            return true;
-        }
+    // Self and same-thread-group access (including `/proc/self/*` from a
+    // non-leader worker thread in an unmapped child user namespace) is always allowed.
+    if is_same_thread_group(pid, target) {
+        return true;
     }
     // P-11 (N-5): Privileged cross-process /proc access requires root-ns
     // CAP_SYS_PTRACE, CAP_DAC_OVERRIDE, or root-ns CapRights::ADMIN (never bare euid == 0).
@@ -10007,13 +10085,81 @@ fn current_group_leader_pid() -> Option<u32> {
     }
 }
 
-/// Get process owner (uid, gid)
+/// Get host-mapped process owner `(uid, gid, uid_unmapped)`.
 ///
-/// Now returns actual process credentials
+/// Maps the process's namespace-local `(uid, gid)` through `process.user_ns`
+/// (falling back to `65534` / `OVERFLOW_ID` when unmapped in a new user
+/// namespace) after releasing the PCB lock.
+fn get_process_owner_info(process: &BoundProcess) -> Result<(u32, u32, bool), FsError> {
+    let (ns_uid, ns_gid, user_ns) = {
+        let p = process.lock();
+        let creds = p.try_credentials_read().ok_or(FsError::Busy)?;
+        (creds.uid, creds.gid, p.user_ns.clone())
+    };
+    if user_ns.is_root() {
+        return Ok((ns_uid, ns_gid, false));
+    }
+    let host_uid = user_ns.map_uid_from_ns(ns_uid);
+    let host_gid = user_ns.map_gid_from_ns(ns_gid);
+    Ok((
+        host_uid.unwrap_or(65534),
+        host_gid.unwrap_or(65534),
+        host_uid.is_none(),
+    ))
+}
+
+/// Get host-mapped process owner `(uid, gid)`.
 fn get_process_owner(process: &BoundProcess) -> Result<(u32, u32), FsError> {
-    let process = process.lock();
-    let creds = process.try_credentials_read().ok_or(FsError::Busy)?;
-    Ok((creds.uid, creds.gid))
+    let (uid, gid, _) = get_process_owner_info(process)?;
+    Ok((uid, gid))
+}
+
+/// True when the current task is `identity_pid` or belongs to the same thread
+/// group (`tgid == target_tgid`). Drops `PROCESS_TABLE` before returning.
+fn current_in_thread_group(identity_pid: u32, target_tgid: usize) -> bool {
+    let Some(cur_pid) = process::current_pid() else {
+        return false;
+    };
+    if cur_pid as u32 == identity_pid {
+        return true;
+    }
+    let cur_proc = {
+        let table = PROCESS_TABLE.read();
+        table.get(cur_pid).and_then(|slot| slot.as_ref()).cloned()
+    };
+    cur_proc.is_some_and(|p| p.lock().tgid == target_tgid)
+}
+
+/// True when the current task is `identity_pid` or shares `target`'s thread group.
+fn is_same_thread_group(identity_pid: u32, target: &BoundProcess) -> bool {
+    let Some(cur_pid) = process::current_pid() else {
+        return false;
+    };
+    if cur_pid as u32 == identity_pid {
+        return true;
+    }
+    let target_tgid = target.lock().tgid;
+    current_in_thread_group(identity_pid, target_tgid)
+}
+
+/// Effective mode for `0o400`/`0o500`/`0o511`/`0o600` per-PID procfs entries
+/// whose caller has already passed `validate_proc_identity()`. When a task
+/// accesses its own thread group's `/proc/self/*` entry while its UID is
+/// unmapped in a newly created user namespace, mirror owner permission bits
+/// into `other` so generic VFS DAC allows self-access without altering
+/// root-namespace modes or weakening cross-process isolation.
+#[inline]
+fn proc_pid_self_mode(
+    base_mode: u16,
+    identity: &ProcIdentity,
+    process: &BoundProcess,
+    uid_unmapped: bool,
+) -> u16 {
+    if uid_unmapped && is_same_thread_group(identity.pid, process) {
+        base_mode | ((base_mode >> 6) & 0o7)
+    } else {
+        base_mode
+    }
 }
 
 /// Map a process's UID through its user namespace to obtain the host UID.
@@ -13113,5 +13259,104 @@ mod thread_listing_tests {
             read_all(&stat_inode).trim_end().split(' ').nth(2).unwrap(),
             "R"
         );
+    }
+
+    #[test]
+    fn unmapped_self_can_read_status_and_write_self_id_maps() {
+        let _serial = TEST_LOCK.lock();
+        let root_user_ns = user_namespace::root_user_namespace();
+        let child_user_ns =
+            user_namespace::UserNamespace::new_child_with_owner(root_user_ns, Some((1000, 1000)))
+                .expect("child user_ns");
+
+        let self_pid = {
+            let table = PROCESS_TABLE.read();
+            let mut found = None;
+            for pid in 256..512 {
+                if table.get(pid).is_none_or(Option::is_none) {
+                    found = Some(pid);
+                    break;
+                }
+            }
+            found.expect("free pid slot")
+        };
+
+        let proc_arc = Process::try_new_pcb(
+            self_pid,
+            1,
+            ProcessNameSnapshot::from_parts("unshare-self", ""),
+            120,
+        )
+        .expect("self pcb");
+        {
+            let mut p = proc_arc.lock();
+            p.state = ProcessState::Ready;
+            p.user_ns = child_user_ns.clone();
+            p.user_ns_for_children = child_user_ns.clone();
+            let creds = p.shared_credentials();
+            creds.hosted_mutate_credentials(|c| {
+                c.uid = 1000;
+                c.euid = 1000;
+                c.suid = 1000;
+                c.fsuid = 1000;
+                c.gid = 1000;
+                c.egid = 1000;
+                c.sgid = 1000;
+                c.fsgid = 1000;
+            });
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= self_pid {
+                let missing = self_pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= self_pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[self_pid] = Some(proc_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(self_pid));
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let pid_str = alloc::format!("{}", self_pid);
+        let self_dir = fs.lookup(&root, &pid_str).expect("lookup /proc/<self>");
+
+        // 1) /proc/self/status must be readable via `other` bits while self is unmapped.
+        let status = fs.lookup(&self_dir, "status").expect("lookup status");
+        let status_st = status.stat().expect("stat status");
+        assert_eq!(status_st.mode.perm & 0o004, 0o004);
+        assert_eq!((status_st.uid, status_st.gid), (65534, 65534));
+        let mut buf = [0u8; 256];
+        let n = status.read_at(0, &mut buf).expect("read status");
+        assert!(n > 0);
+
+        // 2) /proc/self/uid_map, gid_map, setgroups advertise write access to self.
+        let uid_map = fs.lookup(&self_dir, "uid_map").expect("lookup uid_map");
+        let gid_map = fs.lookup(&self_dir, "gid_map").expect("lookup gid_map");
+        let setgroups = fs.lookup(&self_dir, "setgroups").expect("lookup setgroups");
+        assert_eq!(uid_map.stat().expect("uid_map stat").mode.perm, 0o666);
+        assert_eq!(gid_map.stat().expect("gid_map stat").mode.perm, 0o666);
+        assert_eq!(setgroups.stat().expect("setgroups stat").mode.perm, 0o666);
+
+        // 3) CVE-2014-8989: gid_map before setgroups="deny" fails; non-owner uid fails.
+        assert_eq!(uid_map.write_at(0, b"0 9999 1\n"), Err(FsError::PermDenied));
+        assert_eq!(gid_map.write_at(0, b"0 1000 1\n"), Err(FsError::PermDenied));
+
+        // 4) Single-extent self uid_map + setgroups="deny" + self gid_map succeed.
+        assert_eq!(uid_map.write_at(0, b"0 1000 1\n"), Ok(9));
+        assert_eq!(uid_map.write_at(0, b"0 1000 1\n"), Err(FsError::Busy));
+        assert_eq!(setgroups.write_at(0, b"deny\n"), Ok(5));
+        assert_eq!(gid_map.write_at(0, b"0 1000 1\n"), Ok(9));
+        assert!(child_user_ns.uid_map_is_set());
+        assert!(child_user_ns.gid_map_is_set());
+
+        // Cleanup table slot & restore current_pid.
+        process::set_current_pid(prev_pid);
+        PROCESS_TABLE.lock()[self_pid] = None;
     }
 }

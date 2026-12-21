@@ -237,15 +237,45 @@ pub struct MutationContext<'a> {
     _guard: &'a WriteGuard,
     pub uid: u32,
     pub gid: u32,
+    /// True iff `uid`/`gid` came from mapped host credentials (false when the
+    /// caller runs in an unmapped child user namespace, so callers like cgroupfs
+    /// never mistake the `65534` fallback for an explicitly delegated `nobody` UID).
+    mapped: bool,
+}
+
+impl MutationContext<'_> {
+    #[inline]
+    pub(crate) fn mapped_uid(&self) -> Option<u32> {
+        self.mapped.then_some(self.uid)
+    }
 }
 
 impl WriteGuard {
     pub(crate) fn context<'a>(&'a self, authority: &OperationContext) -> MutationContext<'a> {
         MutationContext {
             _guard: self,
-            uid: authority.fsuid,
-            gid: authority.fsgid,
+            uid: authority.fsuid.unwrap_or(65534),
+            gid: authority.fsgid.unwrap_or(65534),
+            mapped: authority.fsuid.is_some() && authority.fsgid.is_some(),
         }
+    }
+
+    /// Construct a `MutationContext` for inode creation, requiring both host
+    /// `fsuid` and `fsgid` to be mapped in the caller's user namespace (returning
+    /// `FsError::Overflow` / `EOVERFLOW` when unmapped, matching Linux
+    /// `inode_init_owner`).
+    pub(crate) fn try_create_context<'a>(
+        &'a self,
+        authority: &OperationContext,
+    ) -> Result<MutationContext<'a>, crate::types::FsError> {
+        let uid = authority.fsuid.ok_or(crate::types::FsError::Overflow)?;
+        let gid = authority.fsgid.ok_or(crate::types::FsError::Overflow)?;
+        Ok(MutationContext {
+            _guard: self,
+            uid,
+            gid,
+            mapped: true,
+        })
     }
 
     /// Explicit construction for boot and isolated filesystem fixtures.
@@ -254,6 +284,7 @@ impl WriteGuard {
             _guard: self,
             uid,
             gid,
+            mapped: true,
         }
     }
 

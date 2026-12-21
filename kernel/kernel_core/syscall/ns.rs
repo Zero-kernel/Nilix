@@ -245,17 +245,31 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
 
     // Prepare CLONE_NEWUSER first so any accompanying CLONE_NEWNS / CLONE_NEWTIME
     // records the newly created user namespace as its owner (matching Linux unshare).
+    // Linux `create_user_ns()`: require the creator's `(euid, egid)` to be mapped
+    // in `current_user_ns` (`EPERM` if unmapped) and read credentials outside the
+    // PCB lock via `begin_authorization()` so write contention never drops owner IDs.
     let prepared_user_ns = if creating_user_ns {
+        let creds_arc = proc_arc.lock().shared_credentials();
+        let (owner_euid, owner_egid) = {
+            let auth = creds_arc.begin_authorization();
+            let c = auth.read();
+            (c.euid, c.egid)
+        };
+        if current_user_ns.map_uid_from_ns(owner_euid).is_none()
+            || current_user_ns.map_gid_from_ns(owner_egid).is_none()
+        {
+            return Err(SyscallError::EPERM);
+        }
         Some(
-            crate::user_namespace::clone_user_namespace(current_user_ns.clone()).map_err(|e| {
-                match e {
-                    crate::user_namespace::UserNsError::MaxDepthExceeded => SyscallError::EUSERS,
-                    crate::user_namespace::UserNsError::MaxNamespaces
-                    | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
-                        SyscallError::ENOSPC
-                    }
-                    _ => SyscallError::ENOMEM,
-                }
+            crate::user_namespace::clone_user_namespace_with_owner(
+                current_user_ns.clone(),
+                Some((owner_euid, owner_egid)),
+            )
+            .map_err(|e| match e {
+                crate::user_namespace::UserNsError::MaxDepthExceeded => SyscallError::EUSERS,
+                crate::user_namespace::UserNsError::MaxNamespaces
+                | crate::user_namespace::UserNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                _ => SyscallError::ENOMEM,
             })?,
         )
     } else {

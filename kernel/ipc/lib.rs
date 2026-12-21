@@ -870,6 +870,7 @@ fn fs_error_to_syscall(err: vfs::types::FsError) -> SyscallError {
         FsError::Interrupted => SyscallError::EINTR,
         FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
         FsError::Range => SyscallError::ERANGE,
+        FsError::Overflow => SyscallError::EOVERFLOW,
     }
 }
 

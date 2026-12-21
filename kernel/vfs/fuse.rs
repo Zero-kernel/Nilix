@@ -24,7 +24,7 @@ use kernel_core::fuse_channel::{
     FUSE_RENAME2, FUSE_RMDIR, FUSE_ROOT_ID, FUSE_SETATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_UNLINK,
     FUSE_WRITE,
 };
-use kernel_core::process::{current_host_euid_egid, current_pid, FileDescriptor};
+use kernel_core::process::{current_host_fsuid_fsgid_mapped, current_pid, FileDescriptor};
 use kernel_core::syscall::{SyscallError, SyscallResult};
 use kernel_core::usercopy::copy_from_user_safe;
 use mm::fallible_map::FallibleOrderedMap;
@@ -169,9 +169,20 @@ fn map_fuse_errno(errno: i32) -> FsError {
 }
 
 fn current_caller_ids() -> (u32, u32, u32) {
-    let pid = current_pid().unwrap_or(0) as u32;
-    let (uid, gid) = current_host_euid_egid().unwrap_or((0, 0));
-    (uid, gid, pid)
+    let Some(pid) = current_pid() else {
+        // Kernel context (no active user process, e.g. early boot / kernel thread).
+        return (0, 0, 0);
+    };
+    // Never fall back to `(0, 0)` (host root) or `(65534, 65534)` for unmapped
+    // child user namespaces; use Linux `FUSE_INVALID_UID` / `FUSE_INVALID_GID`
+    // (`u32::MAX`).
+    if let Some((uid, gid)) = crate::context::active_operation_creds(pid) {
+        return (uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX), pid as u32);
+    }
+    let (uid, gid) = current_host_fsuid_fsgid_mapped()
+        .map(|(u, g)| (u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX)))
+        .unwrap_or((u32::MAX, u32::MAX));
+    (uid, gid, pid as u32)
 }
 
 fn file_type_from_mode(mode: u32) -> Result<FileType, FsError> {

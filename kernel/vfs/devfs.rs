@@ -3972,10 +3972,14 @@ impl Inode for DevFdEntryInode {
         })
         .flatten()
         .ok_or(FsError::NotFound)?;
-        let (uid, gid) = match crate::context::active_operation_creds(pid) {
+        let (uid_opt, gid_opt) = match crate::context::active_operation_creds(pid) {
             Some(creds) => creds,
-            None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
+            None => match kernel_core::process::current_host_fsuid_fsgid() {
+                Some((u, g)) => (Some(u), Some(g)),
+                None => (None, None),
+            },
         };
+        let (uid, gid) = (uid_opt.unwrap_or(65534), gid_opt.unwrap_or(65534));
         // Keep `/dev/fd/<N>` link metadata strictly local to devfs (`S_IFLNK`, `st_size == 0`)
         // so `lstat` and link classification never invoke cross-filesystem `stat()` (e.g. FUSE)
         // under VFS topology locks.
@@ -4225,18 +4229,28 @@ impl Inode for DevFdSpecialTargetInode {
                 return src_fh.inode.stat();
             }
         }
-        let (uid, gid) =
+        let (uid_opt, gid_opt) =
             match kernel_core::current_pid().and_then(crate::context::active_operation_creds) {
                 Some(creds) => creds,
-                None => kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0)),
+                None => match kernel_core::process::current_host_fsuid_fsgid() {
+                    Some((u, g)) => (Some(u), Some(g)),
+                    None => (None, None),
+                },
             };
+        let (uid, gid) = (uid_opt.unwrap_or(65534), gid_opt.unwrap_or(65534));
         let acc = cloned.status_flags().unwrap_or(0) & 3;
         let write_sealed = (cloned.fcntl_get_seals().unwrap_or(0) & 0x08) != 0;
-        let perm = if acc != 0 && !write_sealed {
+        let mut perm = if acc != 0 && !write_sealed {
             0o600
         } else {
             0o400
         };
+        // `/dev/fd/<N>` is strictly per-current-task; mirror owner bits into `other`
+        // when the calling task's `fsuid` is unmapped in a child user namespace so
+        // opening its own `/dev/fd/<pipe_or_socket>` passes generic VFS DAC.
+        if uid_opt.is_none() {
+            perm |= (perm >> 6) & 0o7;
+        }
         let (file_type, size) = if cloned.pipe_id().is_some() {
             (crate::FileType::Fifo, 0)
         } else {

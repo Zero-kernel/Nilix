@@ -11,15 +11,15 @@ use crate::types::{FileMode, FsError, Stat};
 #[derive(Clone, Copy)]
 struct ActiveOpCredEntry {
     pid: kernel_core::ProcessId,
-    fsuid: u32,
-    fsgid: u32,
+    fsuid: Option<u32>,
+    fsgid: Option<u32>,
 }
 
 impl ActiveOpCredEntry {
     const EMPTY: Self = Self {
         pid: 0,
-        fsuid: 0,
-        fsgid: 0,
+        fsuid: None,
+        fsgid: None,
     };
 }
 
@@ -70,8 +70,11 @@ fn active_op_creds_shard(pid: kernel_core::ProcessId) -> &'static ActiveOpCredsS
 
 /// Look up the host-mapped `(fsuid, fsgid)` from the innermost active
 /// `OperationContext` for `pid`, avoiding re-entering credential reader locks
-/// during VFS callbacks (e.g. VirtIO-FS / FUSE).
-pub(crate) fn active_operation_creds(pid: kernel_core::ProcessId) -> Option<(u32, u32)> {
+/// during VFS callbacks (e.g. VirtIO-FS / FUSE). `None` components indicate
+/// unmapped IDs in a child user namespace (never impersonating `0` or `65534`).
+pub(crate) fn active_operation_creds(
+    pid: kernel_core::ProcessId,
+) -> Option<(Option<u32>, Option<u32>)> {
     if pid == 0 {
         return None;
     }
@@ -91,13 +94,17 @@ pub(crate) fn active_operation_creds(pid: kernel_core::ProcessId) -> Option<(u32
 
 pub(crate) struct ActiveOpCredsGuard {
     pid: kernel_core::ProcessId,
-    fsuid: u32,
-    fsgid: u32,
+    fsuid: Option<u32>,
+    fsgid: Option<u32>,
     registered: bool,
 }
 
 impl ActiveOpCredsGuard {
-    fn register(pid: kernel_core::ProcessId, fsuid: u32, fsgid: u32) -> Result<Self, FsError> {
+    fn register(
+        pid: kernel_core::ProcessId,
+        fsuid: Option<u32>,
+        fsgid: Option<u32>,
+    ) -> Result<Self, FsError> {
         if pid == 0 {
             return Ok(Self::none());
         }
@@ -123,8 +130,8 @@ impl ActiveOpCredsGuard {
     fn none() -> Self {
         Self {
             pid: 0,
-            fsuid: 0,
-            fsgid: 0,
+            fsuid: None,
+            fsgid: None,
             registered: false,
         }
     }
@@ -172,12 +179,17 @@ pub(crate) struct OperationContext {
     pub landlock_domain: Option<Arc<kernel_core::syscall::LandlockDomain>>,
     pub fs: FsContextState,
     pub umask: u16,
-    pub uid: u32,
-    pub gid: u32,
-    /// Filesystem UID/GID (`fsuid`/`fsgid`) mapped from `authorization` for
-    /// filesystem ownership defaults (e.g., `tmpfs`/`ramfs` root inode).
-    pub fsuid: u32,
-    pub fsgid: u32,
+    /// Host-mapped effective UID/GID (`None` when unmapped in a child user namespace).
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// Host-mapped filesystem UID/GID (`fsuid`/`fsgid`, `None` when unmapped in a
+    /// child user namespace so DAC evaluates `other` bits only without matching `0` or `65534`).
+    pub fsuid: Option<u32>,
+    pub fsgid: Option<u32>,
+    /// Host-mapped real UID/GID (`None` when unmapped), used by `access(2)` /
+    /// `faccessat(2)` without `AT_EACCESS` so unmapped tasks never falsely match `65534`.
+    pub real_uid: Option<u32>,
+    pub real_gid: Option<u32>,
     /// Effective `CAP_SYS_ADMIN` sampled from `authorization` so mount/umount
     /// authority is tied to the exact credential snapshot verified by `revalidate()`.
     pub has_cap_sys_admin: bool,
@@ -396,7 +408,18 @@ impl OperationContext {
         snapshot_seq: u64,
         cwd_omitted: bool,
     ) -> Result<Self, FsError> {
-        let (uid, gid, fsuid, fsgid, has_cap_sys_admin, cap_effective, groups, subject) = {
+        let (
+            uid,
+            gid,
+            fsuid,
+            fsgid,
+            real_uid,
+            real_gid,
+            has_cap_sys_admin,
+            cap_effective,
+            groups,
+            subject,
+        ) = {
             let creds = authorization.read();
             let has_cap_sys_admin = creds.has_cap(kernel_core::process::CAP_SYS_ADMIN);
             let cap_effective = creds.cap_effective;
@@ -405,10 +428,12 @@ impl OperationContext {
                 Some(ns) => ns.is_root(),
             };
             if is_root_user_ns {
-                let uid = creds.euid;
-                let gid = creds.egid;
-                let fsuid = creds.fsuid;
-                let fsgid = creds.fsgid;
+                let uid = Some(creds.euid);
+                let gid = Some(creds.egid);
+                let fsuid = Some(creds.fsuid);
+                let fsgid = Some(creds.fsgid);
+                let real_uid = Some(creds.uid);
+                let real_gid = Some(creds.gid);
                 let mut groups = AdmittedVec::new(HeapClass::Vfs);
                 if !creds.supplementary_groups.is_empty() {
                     groups
@@ -418,12 +443,15 @@ impl OperationContext {
                         groups.push_reserved(group).map_err(|_| FsError::NoMem)?;
                     }
                 }
-                let subject = lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, uid, gid);
+                let subject =
+                    lsm::ProcessCtx::new(pid, tgid, creds.uid, creds.gid, creds.euid, creds.egid);
                 (
                     uid,
                     gid,
                     fsuid,
                     fsgid,
+                    real_uid,
+                    real_gid,
                     has_cap_sys_admin,
                     cap_effective,
                     groups,
@@ -433,36 +461,44 @@ impl OperationContext {
                 let uns = user_namespace
                     .as_ref()
                     .expect("non-root user_namespace present");
-                let map_uid = |value| uns.map_uid_from_ns(value).ok_or(FsError::PermDenied);
-                let map_gid = |value| uns.map_gid_from_ns(value).ok_or(FsError::PermDenied);
-                let uid = map_uid(creds.euid)?;
-                let gid = map_gid(creds.egid)?;
-                let fsuid = map_uid(creds.fsuid)?;
-                let fsgid = map_gid(creds.fsgid)?;
+                // Linux user_namespaces(7): tasks in a newly created user namespace
+                // before `uid_map`/`gid_map` are written have unmapped host IDs (`None`).
+                // They must still construct an `OperationContext` so path lookups and
+                // opens on world-accessible paths (`0755`, `0666`, `1777`, `/proc/self/*`)
+                // succeed via `other` bits instead of failing upfront with `EACCES`.
+                let uid = uns.map_uid_from_ns(creds.euid);
+                let gid = uns.map_gid_from_ns(creds.egid);
+                let fsuid = uns.map_uid_from_ns(creds.fsuid);
+                let fsgid = uns.map_gid_from_ns(creds.fsgid);
+                let real_uid = uns.map_uid_from_ns(creds.uid);
+                let real_gid = uns.map_gid_from_ns(creds.gid);
                 let mut groups = AdmittedVec::new(HeapClass::Vfs);
                 if !creds.supplementary_groups.is_empty() {
                     groups
                         .try_reserve_exact(creds.supplementary_groups.len())
                         .map_err(|_| FsError::NoMem)?;
                     for &group in creds.supplementary_groups.iter() {
-                        groups
-                            .push_reserved(map_gid(group)?)
-                            .map_err(|_| FsError::NoMem)?;
+                        if let Some(host_gid) = uns.map_gid_from_ns(group) {
+                            groups.push_reserved(host_gid).map_err(|_| FsError::NoMem)?;
+                        }
                     }
                 }
+                const OVERFLOW_ID: u32 = 65534;
                 let subject = lsm::ProcessCtx::new(
                     pid,
                     tgid,
-                    map_uid(creds.uid)?,
-                    map_gid(creds.gid)?,
-                    uid,
-                    gid,
+                    real_uid.unwrap_or(OVERFLOW_ID),
+                    real_gid.unwrap_or(OVERFLOW_ID),
+                    uid.unwrap_or(OVERFLOW_ID),
+                    gid.unwrap_or(OVERFLOW_ID),
                 );
                 (
                     uid,
                     gid,
                     fsuid,
                     fsgid,
+                    real_uid,
+                    real_gid,
                     has_cap_sys_admin,
                     cap_effective,
                     groups,
@@ -486,6 +522,8 @@ impl OperationContext {
             gid,
             fsuid,
             fsgid,
+            real_uid,
+            real_gid,
             has_cap_sys_admin,
             cap_effective,
             groups,
@@ -631,10 +669,12 @@ impl OperationContext {
             landlock_domain: None,
             fs,
             umask: 0,
-            uid: 0,
-            gid: 0,
-            fsuid: 0,
-            fsgid: 0,
+            uid: Some(0),
+            gid: Some(0),
+            fsuid: Some(0),
+            fsgid: Some(0),
+            real_uid: Some(0),
+            real_gid: Some(0),
             has_cap_sys_admin: true,
             cap_effective: kernel_core::process::CAP_VALID_MASK,
             groups: AdmittedVec::new(HeapClass::Vfs),
@@ -717,7 +757,7 @@ impl OperationContext {
 
     pub fn creation_mode(&self, mode: FileMode) -> FileMode {
         let mut perm = mode.perm & !self.umask;
-        if self.uid != 0 {
+        if self.uid != Some(0) {
             perm &= !0o4000;
             if !mode.is_dir() {
                 perm &= !0o2000;
@@ -780,31 +820,34 @@ mod tests {
         let pid = 0x55AA_1234;
         assert_eq!(active_operation_creds(pid), None);
 
-        let g1 = ActiveOpCredsGuard::register(pid, 1001, 2001).expect("g1");
-        assert_eq!(active_operation_creds(pid), Some((1001, 2001)));
+        let g1 = ActiveOpCredsGuard::register(pid, Some(1001), Some(2001)).expect("g1");
+        assert_eq!(active_operation_creds(pid), Some((Some(1001), Some(2001))));
 
-        let g2 = ActiveOpCredsGuard::register(pid, 1002, 2002).expect("g2");
-        let g3 = ActiveOpCredsGuard::register(pid, 1003, 2003).expect("g3");
-        let g4 = ActiveOpCredsGuard::register(pid, 1004, 2004).expect("g4");
+        let g2 = ActiveOpCredsGuard::register(pid, Some(1002), Some(2002)).expect("g2");
+        let g3 = ActiveOpCredsGuard::register(pid, Some(1003), Some(2003)).expect("g3");
+        let g4 = ActiveOpCredsGuard::register(pid, Some(1004), Some(2004)).expect("g4");
         // 5th and 6th push into shard overflow while preserving LIFO order.
-        let g5 = ActiveOpCredsGuard::register(pid, 1005, 2005).expect("g5");
-        let g6 = ActiveOpCredsGuard::register(pid, 1006, 2006).expect("g6");
-        assert_eq!(active_operation_creds(pid), Some((1006, 2006)));
+        let g5 = ActiveOpCredsGuard::register(pid, Some(1005), Some(2005)).expect("g5");
+        let g6 = ActiveOpCredsGuard::register(pid, None, None).expect("g6");
+        assert_eq!(active_operation_creds(pid), Some((None, None)));
 
         // Unrelated PID on a distinct shard does not interfere.
         let other_pid = pid + 1;
-        let other = ActiveOpCredsGuard::register(other_pid, 777, 888).expect("other");
-        assert_eq!(active_operation_creds(other_pid), Some((777, 888)));
-        assert_eq!(active_operation_creds(pid), Some((1006, 2006)));
+        let other = ActiveOpCredsGuard::register(other_pid, Some(777), Some(888)).expect("other");
+        assert_eq!(
+            active_operation_creds(other_pid),
+            Some((Some(777), Some(888)))
+        );
+        assert_eq!(active_operation_creds(pid), Some((None, None)));
 
         drop(g6);
-        assert_eq!(active_operation_creds(pid), Some((1005, 2005)));
+        assert_eq!(active_operation_creds(pid), Some((Some(1005), Some(2005))));
         drop(g5);
-        assert_eq!(active_operation_creds(pid), Some((1004, 2004)));
+        assert_eq!(active_operation_creds(pid), Some((Some(1004), Some(2004))));
         drop(g4);
         drop(g3);
         drop(g2);
-        assert_eq!(active_operation_creds(pid), Some((1001, 2001)));
+        assert_eq!(active_operation_creds(pid), Some((Some(1001), Some(2001))));
         drop(g1);
         assert_eq!(active_operation_creds(pid), None);
         drop(other);
