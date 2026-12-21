@@ -658,6 +658,7 @@ fn kswapd_sweep_domain_routing(
 struct KswapdFileLowState {
     skipped_in_sweep: bool,
     unprotected_remaining: Option<usize>,
+    unprotected_unev_remaining: Option<usize>,
     breach_remaining: usize,
 }
 
@@ -672,34 +673,43 @@ impl KswapdFileLowState {
         self.breach_remaining > 0
     }
 
+    /// Returns `(pending_inactive_scans, pending_unevictable_scans)` required
+    /// before this two-phase `memory.low` state can settle.
     #[inline]
-    const fn pending_scans(&self) -> usize {
+    const fn pending_scans(&self) -> (usize, usize) {
         if self.breach_remaining > 0 {
-            self.breach_remaining
+            (self.breach_remaining, 0)
         } else if self.skipped_in_sweep {
-            match self.unprotected_remaining {
+            let inact = match self.unprotected_remaining {
                 Some(rem) => rem,
                 None => 0,
-            }
+            };
+            let unev = match self.unprotected_unev_remaining {
+                Some(rem) => rem,
+                None => 0,
+            };
+            (inact, unev)
         } else {
-            0
+            (0, 0)
         }
     }
 
     #[inline]
     const fn has_pending_work(&self) -> bool {
-        self.pending_scans() > 0
+        let (inact, unev) = self.pending_scans();
+        inact > 0 || unev > 0
     }
 
     /// Update state after Pass 1 (`reclaim_pages_budgeted_with_low`), returning
     /// `true` if Pass 2 (`ignore_low = true`) should run immediately in this
-    /// round (i.e. the full unprotected pass just completed with zero reclaimed
-    /// pages and at least one `memory.low` page was skipped).
+    /// round (i.e. both the unprotected `Inactive` pass AND the initial
+    /// `Unevictable` quarantine pass completed with zero reclaimed pages and
+    /// at least one `memory.low` page was skipped).
     ///
-    /// Snapshots `pre_pass1_inactive_file` once before the first unprotected
-    /// scan and debits each examined ordinary page once so pages quarantined
-    /// onto `Unevictable` during earlier rounds are never double-counted
-    /// against remaining unexamined `Inactive` pages.
+    /// Snapshots `pre_pass1_inactive_file` and `pre_probe_unevictable_file`
+    /// once before the first unprotected scan and debits each examined page
+    /// once so quarantined pages are never double-counted and unpinned
+    /// unprotected quarantine pages are reached before breaching `memory.low`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn on_pass1(
@@ -707,11 +717,14 @@ impl KswapdFileLowState {
         was_breach: bool,
         reclaimed: usize,
         ordinary_scanned: usize,
+        unev_scanned_total: usize,
         exhausted: bool,
         low_skipped: usize,
         pre_pass1_inactive_file: usize,
         post_pass1_inactive_file: usize,
-        rescued_to_inactive: usize,
+        pre_probe_unevictable_file: usize,
+        post_pass1_unevictable_file: usize,
+        added_to_inactive: usize,
     ) -> bool {
         if reclaimed > 0 {
             self.reset();
@@ -728,20 +741,34 @@ impl KswapdFileLowState {
             }
             return false;
         }
-        let rem = match self.unprotected_remaining {
-            Some(prev) => prev.saturating_add(rescued_to_inactive),
+        let inact_rem = match self.unprotected_remaining {
+            Some(prev) => prev.saturating_add(added_to_inactive),
             None => pre_pass1_inactive_file,
         };
-        let next_rem = if exhausted || post_pass1_inactive_file == 0 {
+        let next_inact_rem = if exhausted || post_pass1_inactive_file == 0 {
             0
         } else {
-            rem.saturating_sub(ordinary_scanned)
+            inact_rem.saturating_sub(ordinary_scanned)
         };
-        self.unprotected_remaining = Some(next_rem);
+        self.unprotected_remaining = Some(next_inact_rem);
+
+        let unev_rem = match self.unprotected_unev_remaining {
+            Some(prev) => prev,
+            None => pre_probe_unevictable_file,
+        };
+        let next_unev_rem = if exhausted || post_pass1_unevictable_file == 0 {
+            0
+        } else {
+            unev_rem
+                .saturating_sub(unev_scanned_total)
+                .min(post_pass1_unevictable_file)
+        };
+        self.unprotected_unev_remaining = Some(next_unev_rem);
+
         if low_skipped > 0 {
             self.skipped_in_sweep = true;
         }
-        self.skipped_in_sweep && next_rem == 0
+        self.skipped_in_sweep && next_inact_rem == 0 && next_unev_rem == 0
     }
 
     /// Update state after an immediate Pass 2 breach attempt.
@@ -758,6 +785,7 @@ impl KswapdFileLowState {
         } else {
             self.skipped_in_sweep = false;
             self.unprotected_remaining = None;
+            self.unprotected_unev_remaining = None;
             self.breach_remaining = live_inactive_file.saturating_sub(ordinary_scanned);
         }
     }
@@ -1285,6 +1313,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     unev_probed,
                     unev_rescued,
                     evict_budget,
+                    pre_probe_unev,
                     pre_pass1_inact,
                     out,
                 ) = if file_budget > 0 {
@@ -1298,7 +1327,8 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     };
                     let (aged_scanned, aged_demoted) = mm::page_cache::age_active_pages(age_budget);
                     let after_age_budget = file_budget.saturating_sub(aged_scanned);
-                    let has_unev = mm::page_cache::unevictable_file_count() > 0;
+                    let pre_probe_unev = mm::page_cache::unevictable_file_count();
+                    let has_unev = pre_probe_unev > 0;
                     let unev_probe_budget = if focus_unev {
                         if has_unev && after_age_budget > 0 {
                             (after_age_budget / 2).max(1)
@@ -1329,27 +1359,31 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         unev_probed,
                         unev_rescued,
                         evict_budget,
+                        pre_probe_unev,
                         pre_pass1_inact,
                         out,
                     )
                 } else {
                     let mut out = mm::page_cache::ShrinkOutcome::default();
                     out.exhausted = true;
-                    (0, 0, 0, 0, 0, 0, out)
+                    (0, 0, 0, 0, 0, 0, 0, out)
                 };
                 lru_stolen = lru_stolen.saturating_add(out.reclaimed);
                 freed = freed.saturating_add(out.reclaimed);
                 let run_file_pass2 = if file_budget > 0 {
-                    let (_, post_pass1_inact, _) = mm::page_cache::lru_list_counts();
+                    let (_, post_pass1_inact, post_pass1_unev) = mm::page_cache::lru_list_counts();
                     file_low_state.on_pass1(
                         pass1_was_breach,
                         out.reclaimed,
                         out.scanned.saturating_sub(out.unevictable_scanned),
+                        unev_probed.saturating_add(out.unevictable_scanned),
                         out.exhausted,
                         out.low_protected_skipped,
                         pre_pass1_inact,
                         post_pass1_inact,
-                        unev_rescued,
+                        pre_probe_unev,
+                        post_pass1_unev,
+                        unev_rescued.saturating_add(aged_demoted),
                     )
                 } else {
                     false
@@ -1546,12 +1580,15 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 } else {
                     (0, 0)
                 };
-            let pending_low_scans = file_low_state.pending_scans();
-            if pending_low_scans > 0 {
+            let (pending_low_inact, pending_low_unev) = file_low_state.pending_scans();
+            if pending_low_inact > 0 {
                 // Ensure both the remaining unprotected pass (after a mid-sweep
                 // low skip) and the bounded 1-pass breach traversal finish
                 // before the sweep declares file exhaustion and backs off.
-                sweep_budget.file_inactive = sweep_budget.file_inactive.max(pending_low_scans);
+                sweep_budget.file_inactive = sweep_budget.file_inactive.max(pending_low_inact);
+            }
+            if pending_low_unev > 0 {
+                sweep_budget.unev = sweep_budget.unev.max(pending_low_unev);
             }
             sweep_budget.reconcile_live(
                 live_act,
@@ -2438,13 +2475,13 @@ mod tests {
         //     `memory.low` pages.
         let mut ls_defer = KswapdFileLowState::default();
         assert!(!ls_defer.pass1_ignore_low());
-        assert!(!ls_defer.on_pass1(false, 0, 64, false, 1, 192, 192, 0));
+        assert!(!ls_defer.on_pass1(false, 0, 64, 0, false, 1, 192, 192, 0, 0, 0));
         assert!(!ls_defer.pass1_ignore_low());
         assert_eq!(ls_defer.unprotected_remaining, Some(128));
-        assert!(!ls_defer.on_pass1(false, 0, 64, false, 0, 192, 192, 0));
+        assert!(!ls_defer.on_pass1(false, 0, 64, 0, false, 0, 192, 192, 0, 0, 0));
         assert!(!ls_defer.pass1_ignore_low());
         assert_eq!(ls_defer.unprotected_remaining, Some(64));
-        assert!(!ls_defer.on_pass1(false, 32, 64, false, 32, 192, 160, 0));
+        assert!(!ls_defer.on_pass1(false, 32, 64, 0, false, 32, 192, 160, 0, 0, 0));
         assert!(!ls_defer.has_pending_work());
 
         // (b) 112 Inactive pages (1 clean memory.low at tail + 111 memory.min)
@@ -2453,9 +2490,10 @@ mod tests {
         //     unprotected pass (56 + 56 = 112) and triggers Pass 2 breach
         //     immediately with the skipped low page back at the tail!
         let mut ls_res = KswapdFileLowState::default();
-        assert!(!ls_res.on_pass1(false, 0, 56, false, 1, 112, 112, 0));
+        assert!(!ls_res.on_pass1(false, 0, 56, 8, false, 1, 112, 112, 4, 4, 0));
         assert_eq!(ls_res.unprotected_remaining, Some(56));
-        assert!(ls_res.on_pass1(false, 0, 56, false, 0, 112, 112, 0));
+        assert_eq!(ls_res.unprotected_unev_remaining, Some(0));
+        assert!(ls_res.on_pass1(false, 0, 56, 8, false, 0, 112, 112, 4, 4, 0));
         // If Pass 2 immediately reclaims the low page, state resets cleanly.
         ls_res.on_pass2(1, 1, false, 111);
         assert!(!ls_res.has_pending_work());
@@ -2464,15 +2502,15 @@ mod tests {
         //     the skipped low page yet, breach mode continues for 101 remaining
         //     scans and drains cleanly to 0 if nothing is reclaimable.
         let mut ls_cont = KswapdFileLowState::default();
-        assert!(!ls_cont.on_pass1(false, 0, 56, false, 1, 157, 157, 0));
-        assert!(!ls_cont.on_pass1(false, 0, 56, false, 0, 157, 157, 0));
-        assert!(ls_cont.on_pass1(false, 0, 45, false, 0, 157, 157, 0));
+        assert!(!ls_cont.on_pass1(false, 0, 56, 0, false, 1, 157, 157, 0, 0, 0));
+        assert!(!ls_cont.on_pass1(false, 0, 56, 0, false, 0, 157, 157, 0, 0, 0));
+        assert!(ls_cont.on_pass1(false, 0, 45, 0, false, 0, 157, 157, 0, 0, 0));
         ls_cont.on_pass2(0, 56, false, 157);
         assert!(ls_cont.pass1_ignore_low());
         assert_eq!(ls_cont.breach_remaining, 101);
-        assert!(!ls_cont.on_pass1(true, 0, 56, false, 0, 157, 157, 0));
+        assert!(!ls_cont.on_pass1(true, 0, 56, 0, false, 0, 157, 157, 0, 0, 0));
         assert_eq!(ls_cont.breach_remaining, 45);
-        assert!(!ls_cont.on_pass1(true, 0, 45, false, 0, 157, 157, 0));
+        assert!(!ls_cont.on_pass1(true, 0, 45, 0, false, 0, 157, 157, 0, 0, 0));
         assert!(!ls_cont.has_pending_work());
 
         // (d) 256 Inactive pages ordered tail-first as 128 memory.min then
@@ -2481,14 +2519,14 @@ mod tests {
         //     traversal, so round 4 finishes the unprotected pass and triggers
         //     Pass 2 breach instead of resetting at FullBackoff indefinitely.
         let mut ls_late = KswapdFileLowState::default();
-        assert!(!ls_late.on_pass1(false, 0, 64, false, 0, 256, 256, 0));
-        assert!(!ls_late.on_pass1(false, 0, 64, false, 0, 256, 256, 0));
-        assert!(!ls_late.on_pass1(false, 0, 64, false, 64, 256, 256, 0));
+        assert!(!ls_late.on_pass1(false, 0, 64, 0, false, 0, 256, 256, 0, 0, 0));
+        assert!(!ls_late.on_pass1(false, 0, 64, 0, false, 0, 256, 256, 0, 0, 0));
+        assert!(!ls_late.on_pass1(false, 0, 64, 0, false, 64, 256, 256, 0, 0, 0));
         assert_eq!(ls_late.unprotected_remaining, Some(64));
-        assert!(ls_late.on_pass1(false, 0, 64, false, 64, 256, 256, 0));
+        assert!(ls_late.on_pass1(false, 0, 64, 0, false, 64, 256, 256, 0, 0, 0));
         ls_late.on_pass2(0, 64, false, 256);
         assert!(ls_late.pass1_ignore_low());
-        assert_eq!(ls_late.pending_scans(), 192);
+        assert_eq!(ls_late.pending_scans(), (192, 0));
 
         // (e) 128 Inactive pages ordered as 64 pinned, 57 clean memory.low,
         //     then 7 clean unprotected pages: Round 1 quarantines all 64 pinned
@@ -2497,12 +2535,28 @@ mod tests {
         //     8 unprotected scans remaining so Round 3 reaches the 7
         //     unprotected pages without breaching the 57th memory.low page.
         let mut ls_quar = KswapdFileLowState::default();
-        assert!(!ls_quar.on_pass1(false, 0, 64, false, 0, 128, 64, 0));
+        assert!(!ls_quar.on_pass1(false, 0, 64, 0, false, 0, 128, 64, 0, 64, 0));
         assert_eq!(ls_quar.unprotected_remaining, Some(64));
-        assert!(!ls_quar.on_pass1(false, 0, 56, false, 56, 64, 64, 0));
+        assert!(!ls_quar.on_pass1(false, 0, 56, 8, false, 56, 64, 64, 64, 64, 0));
         assert!(!ls_quar.pass1_ignore_low());
         assert_eq!(ls_quar.unprotected_remaining, Some(8));
-        assert!(!ls_quar.on_pass1(false, 7, 8, false, 1, 64, 57, 0));
+        assert!(!ls_quar.on_pass1(false, 7, 8, 4, false, 1, 64, 57, 64, 64, 0));
         assert!(!ls_quar.has_pending_work());
+
+        // (f) 1 clean memory.low Inactive page + 129 quarantined pages (128
+        //     pinned followed by 1 unpinned clean page): Round 1 probes 4 +
+        //     reclaim scans 1 Inactive (low) + 59 quarantine (63 total unev
+        //     scans out of 129). `unprotected_unev_remaining` stays 66 > 0,
+        //     deferring `memory.low` breach until quarantine finishes (where
+        //     the unpinned clean page is reclaimed without breaching low).
+        let mut ls_qlow = KswapdFileLowState::default();
+        assert!(!ls_qlow.on_pass1(false, 0, 1, 63, false, 1, 1, 1, 129, 129, 0));
+        assert!(!ls_qlow.pass1_ignore_low());
+        assert_eq!(ls_qlow.pending_scans(), (0, 66));
+        assert!(!ls_qlow.on_pass1(false, 0, 1, 63, false, 1, 1, 1, 129, 129, 0));
+        assert_eq!(ls_qlow.pending_scans(), (0, 3));
+        // Round 3 reaches the 129th unpinned clean quarantine page -> resets!
+        assert!(!ls_qlow.on_pass1(false, 1, 1, 3, false, 1, 1, 1, 129, 128, 0));
+        assert!(!ls_qlow.has_pending_work());
     }
 }
