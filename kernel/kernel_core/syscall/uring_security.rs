@@ -1600,12 +1600,33 @@ enum AsyncReqKind {
     },
 }
 
+/// Snapshotted submission inputs for deferred `EPOLL_CTL`, `BIND`, and `*XATTR`
+/// SQEs so `IORING_FEAT_SUBMIT_STABLE` holds if userspace reuses or unmaps the
+/// submission buffers after `io_uring_enter` returns.
+struct DeferredXattrMeta {
+    name: Result<mm::AdmittedVec<u8>, SyscallError>,
+    path: Option<Result<mm::AdmittedVec<u8>, SyscallError>>,
+    value: Option<Result<mm::AdmittedVec<u8>, SyscallError>>,
+}
+
+enum DeferredSubmitMeta {
+    EpollEvent(Result<(u32, u64), SyscallError>),
+    BindAddr {
+        bytes: mm::AdmittedVec<u8>,
+        err: Option<SyscallError>,
+    },
+    Xattr(Arc<DeferredXattrMeta>),
+}
+
 /// Linked SQE successors deferred until their asynchronous predecessor completes.
 struct DeferredLinkChain {
     sqes: mm::AdmittedVec<IoUringSqe>,
     /// Pre-imported `(base, len)` iovecs parallel to `sqes` so deferred
     /// `READV`/`WRITEV` requests honor `IORING_FEAT_SUBMIT_STABLE`.
     iovecs: mm::AdmittedVec<Option<mm::AdmittedVec<(usize, usize)>>>,
+    /// Pre-snapshotted submission metadata parallel to `sqes` so deferred
+    /// `EPOLL_CTL`, `BIND`, and `*XATTR` honor `IORING_FEAT_SUBMIT_STABLE`.
+    meta: mm::AdmittedVec<Option<DeferredSubmitMeta>>,
     hardlink: bool,
     owner: Option<IoUringOwnerCtx>,
 }
@@ -2453,6 +2474,7 @@ fn execute_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pr
         state,
         chain.sqes.as_slice(),
         Some(chain.iovecs.as_mut_slice()),
+        Some(chain.meta.as_mut_slice()),
         true,
         true,
         chain.owner.as_ref(),
@@ -4132,7 +4154,7 @@ fn arm_async_timeout(
     sqe: &IoUringSqe,
     linked_target_id: Option<u64>,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<TimeoutArmOutcome, SyscallError> {
     let deadline_ns = parse_timeout_deadline_ns(owner_ctx, sqe)?;
     let now_ns = crate::time::monotonic_ns();
@@ -4179,7 +4201,7 @@ fn arm_async_timeout(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             match reqs.try_push(entry) {
                 Ok(()) => {
@@ -4188,7 +4210,10 @@ fn arm_async_timeout(
                     }
                     Ok(true)
                 }
-                Err(_) => Err(SyscallError::ENOMEM),
+                Err((_, failed)) => {
+                    *deferred_chain = failed.deferred_chain;
+                    Err(SyscallError::ENOMEM)
+                }
             }
         }
     };
@@ -4363,7 +4388,7 @@ fn arm_async_poll_add(
     fixed: bool,
     force_async: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<PollAddOutcome, SyscallError> {
     if (sqe.len & !IORING_POLL_ADD_MULTI) != 0 {
         return Err(SyscallError::EINVAL);
@@ -4482,9 +4507,10 @@ fn arm_async_poll_add(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             if let Err((_, e)) = reqs.try_push(entry) {
+                *deferred_chain = e.deferred_chain;
                 let mut f_opt = None;
                 if let AsyncReqKind::Poll { file, .. } = e.kind {
                     f_opt = file;
@@ -4625,7 +4651,7 @@ fn arm_async_multishot_accept(
     fixed: bool,
     buf_select: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<u64, SyscallError> {
     validate_multishot_accept_sqe(sqe, fixed, buf_select)?;
     let (kind, file, cap_entry, owner, is_stream) =
@@ -4679,9 +4705,10 @@ fn arm_async_multishot_accept(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             if let Err((_, e)) = reqs.try_push(entry) {
+                *deferred_chain = e.deferred_chain;
                 let mut f_opt = None;
                 if let AsyncReqKind::MultishotAccept { file, .. } = e.kind {
                     f_opt = file;
@@ -4715,7 +4742,7 @@ fn arm_async_multishot_recv(
     fixed: bool,
     buf_select: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<u64, SyscallError> {
     validate_multishot_recv_sqe(sqe, fixed, buf_select)?;
     let (kind, file, cap_entry, owner, is_stream) =
@@ -4767,9 +4794,10 @@ fn arm_async_multishot_recv(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             if let Err((_, e)) = reqs.try_push(entry) {
+                *deferred_chain = e.deferred_chain;
                 let mut f_opt = None;
                 if let AsyncReqKind::MultishotRecv { file, .. } = e.kind {
                     f_opt = file;
@@ -4974,7 +5002,7 @@ fn try_dispatch_iowq_sqe(
     sqe: &IoUringSqe,
     from_async_ctx: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
     preimported_iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
 ) -> Result<Option<u64>, SyscallError> {
     if !iowq_dispatch_eligible(sqe.opcode) {
@@ -5109,9 +5137,12 @@ fn try_dispatch_iowq_sqe(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             })
-            .map_err(|_| SyscallError::ENOMEM)
+            .map_err(|(_, failed)| {
+                *deferred_chain = failed.deferred_chain;
+                SyscallError::ENOMEM
+            })
         }
     };
     if let Err(err) = push_res {
@@ -5972,9 +6003,239 @@ fn decode_sqe_bytes(sqe_raw: &[u8; 64]) -> IoUringSqe {
     }
 }
 
+/// Capture submission-time user metadata for deferred `EPOLL_CTL`, `BIND`, and
+/// `*XATTR` SQEs so `IORING_FEAT_SUBMIT_STABLE` holds if the caller reuses or
+/// unmaps those input buffers immediately after `io_uring_enter` returns.
+fn snapshot_deferred_submit_meta(
+    sqe: &IoUringSqe,
+    owner: Option<&IoUringOwnerCtx>,
+) -> Option<DeferredSubmitMeta> {
+    const XATTR_MAX_IO_LEN: usize = 65_536;
+    const MAX_SOCK_ADDR: usize = 128;
+
+    let owner = owner?;
+    let fixed = (sqe.flags & IOSQE_FIXED_FILE) != 0;
+    let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
+    if fixed || buf_select {
+        return None;
+    }
+
+    match sqe.opcode {
+        IORING_OP_EPOLL_CTL => {
+            let Ok((_, op, _, ev_ptr)) = decode_io_uring_epoll_ctl_sqe(sqe, false) else {
+                return None;
+            };
+            if matches!(
+                op,
+                crate::epoll::EPOLL_CTL_ADD | crate::epoll::EPOLL_CTL_MOD
+            ) {
+                let mut raw = [0u8; 12];
+                let res = owner
+                    .copy_from_user_bytes(ev_ptr as usize, &mut raw)
+                    .map(|()| {
+                        let events = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        let data = u64::from_ne_bytes([
+                            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+                        ]);
+                        (events, data)
+                    });
+                Some(DeferredSubmitMeta::EpollEvent(res))
+            } else {
+                None
+            }
+        }
+        IORING_OP_BIND => {
+            if sqe.ioprio != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                return None;
+            }
+            let Ok(addrlen) = u32::try_from(sqe.off) else {
+                return None;
+            };
+            let empty = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if sqe.addr == 0 {
+                return Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: Some(SyscallError::EFAULT),
+                });
+            }
+            let cap = (addrlen as usize).min(MAX_SOCK_ADDR);
+            if cap == 0 {
+                return Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: None,
+                });
+            }
+            let Ok(mut buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, cap) else {
+                return Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: Some(SyscallError::ENOMEM),
+                });
+            };
+            match owner.copy_from_user_bytes(sqe.addr as usize, buf.as_mut_slice()) {
+                Ok(()) => Some(DeferredSubmitMeta::BindAddr {
+                    bytes: buf,
+                    err: None,
+                }),
+                Err(SyscallError::EFAULT) => {
+                    let page_rem = (0x1000 - ((sqe.addr as usize) & 0xfff)).min(cap);
+                    if page_rem > 0 && page_rem < cap {
+                        let Ok(mut partial) =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, page_rem)
+                        else {
+                            return Some(DeferredSubmitMeta::BindAddr {
+                                bytes: empty,
+                                err: Some(SyscallError::ENOMEM),
+                            });
+                        };
+                        if owner
+                            .copy_from_user_bytes(sqe.addr as usize, partial.as_mut_slice())
+                            .is_ok()
+                        {
+                            return Some(DeferredSubmitMeta::BindAddr {
+                                bytes: partial,
+                                err: None,
+                            });
+                        }
+                    }
+                    Some(DeferredSubmitMeta::BindAddr {
+                        bytes: empty,
+                        err: Some(SyscallError::EFAULT),
+                    })
+                }
+                Err(e) => Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: Some(e),
+                }),
+            }
+        }
+        IORING_OP_FSETXATTR | IORING_OP_SETXATTR | IORING_OP_FGETXATTR | IORING_OP_GETXATTR => {
+            let is_fd = matches!(sqe.opcode, IORING_OP_FSETXATTR | IORING_OP_FGETXATTR);
+            let is_set = matches!(sqe.opcode, IORING_OP_FSETXATTR | IORING_OP_SETXATTR);
+            if sqe.ioprio != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+                || (is_fd && sqe.addr3 != 0)
+                || (!is_set && sqe.op_flags != 0)
+            {
+                return None;
+            }
+            let copy_exact = |slice: &[u8]| -> Result<mm::AdmittedVec<u8>, SyscallError> {
+                let mut v = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                if !slice.is_empty() {
+                    v.try_reserve_exact(slice.len())
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    for &b in slice {
+                        v.try_push(b).map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+                Ok(v)
+            };
+            let name = {
+                let mut name_buf = [0u8; 256];
+                match owner.copy_cstr_from_user(sqe.addr as usize, &mut name_buf) {
+                    Ok(Some(0)) | Ok(None) => Err(SyscallError::ERANGE),
+                    Ok(Some(nlen)) => match core::str::from_utf8(&name_buf[..nlen]) {
+                        Ok(_) => copy_exact(&name_buf[..nlen]),
+                        Err(_) => Err(SyscallError::EINVAL),
+                    },
+                    Err(e) => Err(e),
+                }
+            };
+            let path = if is_fd {
+                None
+            } else {
+                Some(
+                    match mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4096) {
+                        Err(_) => Err(SyscallError::ENOMEM),
+                        Ok(mut pbuf) => {
+                            match owner.copy_cstr_from_user(sqe.addr3 as usize, pbuf.as_mut_slice())
+                            {
+                                Ok(None) => Err(SyscallError::ENAMETOOLONG),
+                                Ok(Some(plen)) => {
+                                    match core::str::from_utf8(&pbuf.as_slice()[..plen]) {
+                                        Ok(_) => copy_exact(&pbuf.as_slice()[..plen]),
+                                        Err(_) => Err(SyscallError::EINVAL),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    },
+                )
+            };
+            let value = if is_set {
+                let size = sqe.len as usize;
+                Some(if size > XATTR_MAX_IO_LEN {
+                    Err(SyscallError::E2BIG)
+                } else if size > 0 && sqe.off == 0 {
+                    Err(SyscallError::EFAULT)
+                } else if size == 0 {
+                    Ok(mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
+                } else {
+                    match mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, size) {
+                        Err(_) => Err(SyscallError::ENOMEM),
+                        Ok(mut v) => {
+                            match owner.copy_from_user_bytes(sqe.off as usize, v.as_mut_slice()) {
+                                Ok(()) => Ok(v),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                })
+            } else {
+                None
+            };
+            Arc::try_new(DeferredXattrMeta { name, path, value })
+                .ok()
+                .map(DeferredSubmitMeta::Xattr)
+        }
+        _ => None,
+    }
+}
+
+fn restore_deferred_chain_snapshots(
+    deferred: Option<DeferredLinkChain>,
+    start_idx: usize,
+    mut preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
+    mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
+) {
+    let Some(chain) = deferred else {
+        return;
+    };
+    if let Some(dst) = preimported_iovecs.as_deref_mut() {
+        for (rel, slot) in chain.iovecs.into_iter().enumerate() {
+            if let Some(target) = dst.get_mut(start_idx + rel) {
+                if target.is_none() {
+                    *target = slot;
+                }
+            }
+        }
+    }
+    if let Some(dst) = preimported_meta.as_deref_mut() {
+        for (rel, slot) in chain.meta.into_iter().enumerate() {
+            if let Some(target) = dst.get_mut(start_idx + rel) {
+                if target.is_none() {
+                    *target = slot;
+                }
+            }
+        }
+    }
+}
+
 fn build_deferred_chain(
     batch: &[IoUringSqe],
     mut preimported: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
+    mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
     start_idx: usize,
     hardlink: bool,
     owner: Option<&IoUringOwnerCtx>,
@@ -5991,6 +6252,10 @@ fn build_deferred_chain(
     iovecs
         .try_reserve_exact(tail_len)
         .map_err(|_| SyscallError::ENOMEM)?;
+    let mut meta: mm::AdmittedVec<Option<DeferredSubmitMeta>> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    meta.try_reserve_exact(tail_len)
+        .map_err(|_| SyscallError::ENOMEM)?;
     for (rel, sqe) in batch[start_idx..].iter().enumerate() {
         let imported = if let Some(prev) = preimported
             .as_deref_mut()
@@ -6005,14 +6270,26 @@ fn build_deferred_chain(
             // reports the exact error when its turn arrives.
             import_sqe_iovecs(sqe, owner).ok().flatten()
         };
+        let captured_meta = if let Some(prev) = preimported_meta
+            .as_deref_mut()
+            .and_then(|s| s.get_mut(start_idx + rel))
+            .and_then(|slot| slot.take())
+        {
+            Some(prev)
+        } else {
+            snapshot_deferred_submit_meta(sqe, owner)
+        };
         sqes.try_push(*sqe).map_err(|_| SyscallError::ENOMEM)?;
         iovecs
             .try_push(imported)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        meta.try_push(captured_meta)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
     Ok(Some(DeferredLinkChain {
         sqes,
         iovecs,
+        meta,
         hardlink,
         owner: owner.cloned(),
     }))
@@ -6028,13 +6305,14 @@ fn submit_sqe_batch(
     from_async_ctx: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
 ) -> usize {
-    submit_sqe_batch_inner(state, batch, None, from_async_ctx, false, owner_ctx)
+    submit_sqe_batch_inner(state, batch, None, None, from_async_ctx, false, owner_ctx)
 }
 
 fn submit_sqe_batch_inner(
     state: &IoUringState,
     batch: &[IoUringSqe],
     mut preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
+    mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
     from_async_ctx: bool,
     in_completion_drain: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
@@ -6093,7 +6371,14 @@ fn submit_sqe_batch_inner(
         if sqe.opcode == IORING_OP_LINK_TIMEOUT {
             if in_link_chain {
                 if let Some(target_id) = last_async_req_id.take() {
-                    match arm_async_timeout(state, sqe, Some(target_id), owner_ctx, None) {
+                    let mut no_deferred = None;
+                    match arm_async_timeout(
+                        state,
+                        sqe,
+                        Some(target_id),
+                        owner_ctx,
+                        &mut no_deferred,
+                    ) {
                         Ok(TimeoutArmOutcome::Armed(_tid)) => {
                             if tail_already_deferred {
                                 break;
@@ -6215,9 +6500,10 @@ fn submit_sqe_batch_inner(
 
         // Async `IORING_OP_POLL_ADD`.
         if sqe.opcode == IORING_OP_POLL_ADD {
-            let deferred = match build_deferred_chain(
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -6240,7 +6526,7 @@ fn submit_sqe_batch_inner(
                 fixed,
                 is_async_flag || from_async_ctx,
                 owner_ctx,
-                deferred,
+                &mut deferred,
             ) {
                 Ok(PollAddOutcome::Armed(req_id)) => {
                     if has_immediate_link_timeout {
@@ -6259,6 +6545,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Ok(PollAddOutcome::Immediate(r, cf)) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, r, cf, from_async_ctx);
                     if r < 0 && is_link && !is_hardlink {
                         link_broken = true;
@@ -6269,6 +6561,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6283,9 +6581,10 @@ fn submit_sqe_batch_inner(
 
         // Async `IORING_OP_TIMEOUT`.
         if sqe.opcode == IORING_OP_TIMEOUT {
-            let deferred = match build_deferred_chain(
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -6302,7 +6601,7 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
             };
-            match arm_async_timeout(state, sqe, None, owner_ctx, deferred) {
+            match arm_async_timeout(state, sqe, None, owner_ctx, &mut deferred) {
                 Ok(TimeoutArmOutcome::Armed(req_id)) => {
                     if has_immediate_link_timeout {
                         last_async_req_id = Some(req_id);
@@ -6320,6 +6619,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Ok(TimeoutArmOutcome::ImmediateTimeout | TimeoutArmOutcome::LinkedTargetGone) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, IORING_ERR_ETIME, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6330,6 +6635,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6348,9 +6659,10 @@ fn submit_sqe_batch_inner(
             || (sqe.opcode == IORING_OP_RECV && (sqe.ioprio & IORING_RECV_MULTISHOT) != 0)
         {
             let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
-            let deferred = match build_deferred_chain(
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -6368,9 +6680,9 @@ fn submit_sqe_batch_inner(
                 }
             };
             let arm_res = if sqe.opcode == IORING_OP_ACCEPT {
-                arm_async_multishot_accept(state, sqe, fixed, buf_select, owner_ctx, deferred)
+                arm_async_multishot_accept(state, sqe, fixed, buf_select, owner_ctx, &mut deferred)
             } else {
-                arm_async_multishot_recv(state, sqe, fixed, buf_select, owner_ctx, deferred)
+                arm_async_multishot_recv(state, sqe, fixed, buf_select, owner_ctx, &mut deferred)
             };
             match arm_res {
                 Ok(req_id) => {
@@ -6390,6 +6702,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6406,11 +6724,12 @@ fn submit_sqe_batch_inner(
         // Guard on `iowq_dispatch_eligible` BEFORE calling `build_deferred_chain`
         // so inline async-context ops (such as `IORING_OP_MSG_RING` in a deferred
         // `TIMEOUT -> MSG_RING -> WRITEV` link chain) never steal and drop the
-        // tail's `preimported_iovecs` snapshot.
+        // tail's `preimported_iovecs` or `preimported_meta` snapshots.
         if (is_async_flag || from_async_ctx) && iowq_dispatch_eligible(sqe.opcode) {
-            let deferred = match build_deferred_chain(
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -6436,7 +6755,7 @@ fn submit_sqe_batch_inner(
                 sqe,
                 from_async_ctx,
                 owner_ctx,
-                deferred,
+                &mut deferred,
                 preimported_cur,
             ) {
                 Ok(Some(req_id)) => {
@@ -6455,8 +6774,21 @@ fn submit_sqe_batch_inner(
                     idx += 1;
                     continue;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
+                }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6552,7 +6884,17 @@ fn submit_sqe_batch_inner(
                     if state.sqpoll_enabled {
                         (SyscallError::EOPNOTSUPP as i32, 0)
                     } else {
-                        execute_deferred_owner_syscall_sqe(sqe, fixed, owner_ctx)
+                        let meta_cur = preimported_meta
+                            .as_deref_mut()
+                            .and_then(|s| s.get_mut(idx))
+                            .and_then(|slot| slot.take());
+                        execute_deferred_owner_syscall_sqe(
+                            sqe,
+                            fixed,
+                            (sqe.flags & IOSQE_BUFFER_SELECT) != 0,
+                            owner_ctx,
+                            meta_cur,
+                        )
                     }
                 }
                 _ => (SyscallError::EOPNOTSUPP as i32, 0),
@@ -8114,11 +8456,17 @@ fn decode_io_uring_epoll_ctl_sqe(
 fn execute_deferred_owner_syscall_sqe(
     sqe: &IoUringSqe,
     fixed: bool,
+    buf_select: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
+    meta: Option<DeferredSubmitMeta>,
 ) -> (i32, u32) {
     const AT_EMPTY_PATH_XATTR: i32 = 0x1000;
     const XATTR_MAX_IO_LEN: usize = 65_536;
     const XATTR_STACK_BUF_LEN: usize = 512;
+
+    if buf_select {
+        return (SyscallError::EINVAL as i32, 0);
+    }
 
     let res: SyscallResult = match sqe.opcode {
         IORING_OP_EPOLL_CTL => {
@@ -8126,19 +8474,23 @@ fn execute_deferred_owner_syscall_sqe(
                 let owner = owner_ctx.ok_or(SyscallError::ESRCH)?;
                 let proc_arc = owner.verify_live()?;
                 let event_res = match op {
-                    crate::epoll::EPOLL_CTL_ADD | crate::epoll::EPOLL_CTL_MOD => {
-                        let mut raw = [0u8; 12];
-                        owner
-                            .copy_from_user_bytes(ev_ptr as usize, &mut raw)
-                            .map(|()| {
-                                let events = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                                let data = u64::from_ne_bytes([
-                                    raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10],
-                                    raw[11],
-                                ]);
-                                Some((events, data))
-                            })
-                    }
+                    crate::epoll::EPOLL_CTL_ADD | crate::epoll::EPOLL_CTL_MOD => match meta {
+                        Some(DeferredSubmitMeta::EpollEvent(saved)) => saved.map(Some),
+                        _ => {
+                            let mut raw = [0u8; 12];
+                            owner
+                                .copy_from_user_bytes(ev_ptr as usize, &mut raw)
+                                .map(|()| {
+                                    let events =
+                                        u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                                    let data = u64::from_ne_bytes([
+                                        raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10],
+                                        raw[11],
+                                    ]);
+                                    Some((events, data))
+                                })
+                        }
+                    },
                     crate::epoll::EPOLL_CTL_DEL => Ok(None),
                     _ => Err(SyscallError::EINVAL),
                 };
@@ -8163,11 +8515,7 @@ fn execute_deferred_owner_syscall_sqe(
             } else if (sqe.off as i64) < 0 {
                 Err(SyscallError::EINVAL)
             } else {
-                let owner = match owner_ctx {
-                    Some(o) => Ok(o),
-                    None => Err(SyscallError::ESRCH),
-                };
-                owner.and_then(|owner| {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
                     let proc_arc = owner.verify_live()?;
                     if let Some(r) = try_secretmem_ftruncate_for_process(&proc_arc, sqe.fd, sqe.off)
                     {
@@ -8198,15 +8546,35 @@ fn execute_deferred_owner_syscall_sqe(
                     .and_then(|addrlen| {
                         let owner = owner_ctx.ok_or(SyscallError::ESRCH)?;
                         let proc_arc = owner.verify_live()?;
-                        let mut copy_fn =
-                            |ptr: usize, dst: &mut [u8]| owner.copy_from_user_bytes(ptr, dst);
-                        sys_bind_for_process(
-                            &proc_arc,
-                            sqe.fd,
-                            sqe.addr as usize,
-                            addrlen,
-                            &mut copy_fn,
-                        )
+                        if let Some(DeferredSubmitMeta::BindAddr { bytes, err }) = meta {
+                            let mut copy_saved = |_ptr: usize, dst: &mut [u8]| {
+                                if let Some(e) = err {
+                                    return Err(e);
+                                }
+                                if dst.len() > bytes.len() {
+                                    return Err(SyscallError::EFAULT);
+                                }
+                                dst.copy_from_slice(&bytes.as_slice()[..dst.len()]);
+                                Ok(())
+                            };
+                            sys_bind_for_process(
+                                &proc_arc,
+                                sqe.fd,
+                                sqe.addr as usize,
+                                addrlen,
+                                &mut copy_saved,
+                            )
+                        } else {
+                            let mut copy_fn =
+                                |ptr: usize, dst: &mut [u8]| owner.copy_from_user_bytes(ptr, dst);
+                            sys_bind_for_process(
+                                &proc_arc,
+                                sqe.fd,
+                                sqe.addr as usize,
+                                addrlen,
+                                &mut copy_fn,
+                            )
+                        }
                     })
             }
         }
@@ -8252,6 +8620,48 @@ fn execute_deferred_owner_syscall_sqe(
                     }
                     if size > 0 && sqe.off == 0 {
                         return Err(SyscallError::EFAULT);
+                    }
+                    if let Some(DeferredSubmitMeta::Xattr(xm)) = meta {
+                        let name_bytes = xm.name.as_ref().map_err(|&e| e)?;
+                        let name_str = core::str::from_utf8(name_bytes.as_slice())
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        let cb = get_vfs_process_context_callbacks()?;
+                        let val_bytes = xm
+                            .value
+                            .as_ref()
+                            .ok_or(SyscallError::EINVAL)?
+                            .as_ref()
+                            .map_err(|&e| e)?;
+                        if is_fd {
+                            (cb.setxattr)(
+                                &proc_arc,
+                                sqe.fd,
+                                None,
+                                AT_EMPTY_PATH_XATTR,
+                                name_str,
+                                val_bytes.as_slice(),
+                                sqe.op_flags,
+                            )?;
+                        } else {
+                            let path_bytes = xm
+                                .path
+                                .as_ref()
+                                .ok_or(SyscallError::EINVAL)?
+                                .as_ref()
+                                .map_err(|&e| e)?;
+                            let path_str = core::str::from_utf8(path_bytes.as_slice())
+                                .map_err(|_| SyscallError::EINVAL)?;
+                            (cb.setxattr)(
+                                &proc_arc,
+                                AT_FDCWD,
+                                Some(path_str),
+                                0,
+                                name_str,
+                                val_bytes.as_slice(),
+                                sqe.op_flags,
+                            )?;
+                        }
+                        return Ok(0);
                     }
                     let mut name_buf = [0u8; 256];
                     let name_len = owner
@@ -8332,19 +8742,39 @@ fn execute_deferred_owner_syscall_sqe(
                         return Err(SyscallError::EFAULT);
                     }
                     let mut name_buf = [0u8; 256];
-                    let name_len = owner
-                        .copy_cstr_from_user(sqe.addr as usize, &mut name_buf)?
-                        .ok_or(SyscallError::ERANGE)?;
-                    if name_len == 0 {
-                        return Err(SyscallError::ERANGE);
-                    }
-                    let name_str = core::str::from_utf8(&name_buf[..name_len])
-                        .map_err(|_| SyscallError::EINVAL)?;
+                    let saved_xm = match meta {
+                        Some(DeferredSubmitMeta::Xattr(xm)) => Some(xm),
+                        _ => None,
+                    };
+                    let name_str: &str = if let Some(ref xm) = saved_xm {
+                        let nb = xm.name.as_ref().map_err(|&e| e)?;
+                        core::str::from_utf8(nb.as_slice()).map_err(|_| SyscallError::EINVAL)?
+                    } else {
+                        let name_len = owner
+                            .copy_cstr_from_user(sqe.addr as usize, &mut name_buf)?
+                            .ok_or(SyscallError::ERANGE)?;
+                        if name_len == 0 {
+                            return Err(SyscallError::ERANGE);
+                        }
+                        core::str::from_utf8(&name_buf[..name_len])
+                            .map_err(|_| SyscallError::EINVAL)?
+                    };
                     let cb = get_vfs_process_context_callbacks()?;
                     let path_holder: Option<mm::AdmittedVec<u8>>;
                     let (dirfd, path_opt, at_flags) = if is_fd {
                         path_holder = None;
                         (sqe.fd, None, AT_EMPTY_PATH_XATTR)
+                    } else if let Some(ref xm) = saved_xm {
+                        let pb = xm
+                            .path
+                            .as_ref()
+                            .ok_or(SyscallError::EINVAL)?
+                            .as_ref()
+                            .map_err(|&e| e)?;
+                        let _ = core::str::from_utf8(pb.as_slice())
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        path_holder = None;
+                        (AT_FDCWD, Some(pb.len()), 0)
                     } else {
                         let mut pbuf =
                             mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4096)
@@ -8357,8 +8787,20 @@ fn execute_deferred_owner_syscall_sqe(
                         path_holder = Some(pbuf);
                         (AT_FDCWD, Some(plen), 0)
                     };
-                    let path_str_opt = match (&path_holder, path_opt) {
-                        (Some(v), Some(plen)) => Some(
+                    let path_str_opt = match (&saved_xm, &path_holder, path_opt) {
+                        (Some(xm), None, Some(_)) => {
+                            let pb = xm
+                                .path
+                                .as_ref()
+                                .ok_or(SyscallError::EINVAL)?
+                                .as_ref()
+                                .map_err(|&e| e)?;
+                            Some(
+                                core::str::from_utf8(pb.as_slice())
+                                    .map_err(|_| SyscallError::EINVAL)?,
+                            )
+                        }
+                        (_, Some(v), Some(plen)) => Some(
                             core::str::from_utf8(&v.as_slice()[..plen])
                                 .map_err(|_| SyscallError::EINVAL)?,
                         ),
@@ -19300,9 +19742,15 @@ mod uring_wave4_tests {
                 iovecs.install_prepared(prepared).unwrap();
             }
             assert!(iovecs.try_push(None).is_ok());
+            let mut meta = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(prepared) = meta.prepare_exact_capacity(1).unwrap() {
+                meta.install_prepared(prepared).unwrap();
+            }
+            assert!(meta.try_push(None).is_ok());
             let chain = DeferredLinkChain {
                 sqes,
                 iovecs,
+                meta,
                 hardlink: false,
                 owner: None,
             };
@@ -20070,6 +20518,7 @@ mod uring_wave4_tests {
                 &link_ring,
                 &batch,
                 Some(&mut preimported),
+                None,
                 true,
                 true,
                 None,
@@ -20328,12 +20777,195 @@ mod uring_wave4_tests {
                 &normal_ring_state,
                 &[trunc_sqe],
                 None,
+                None,
                 true,
                 false,
                 Some(&owner),
             );
             assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd001, 0, 0)));
             assert_eq!(sm_state.inner.lock().size, 8192);
+
+            // `IOSQE_BUFFER_SELECT` must be rejected with `EINVAL` on deferred
+            // syscall-backed ops before causing any side effect (size stays 8192).
+            let trunc_buf_select = IoUringSqe {
+                opcode: IORING_OP_FTRUNCATE,
+                flags: IOSQE_BUFFER_SELECT,
+                fd: sm_fd,
+                off: 4096,
+                buf_index: 0,
+                user_data: 0xd011,
+                ..IoUringSqe::default()
+            };
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[trunc_buf_select],
+                None,
+                None,
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd011, SyscallError::EINVAL as i32, 0))
+            );
+            assert_eq!(sm_state.inner.lock().size, 8192);
+
+            // Verify `DeferredSubmitMeta` honors `IORING_FEAT_SUBMIT_STABLE` and
+            // survives multi-hop `build_deferred_chain` + `restore_deferred_chain_snapshots`:
+            // (a) Deferred `EPOLL_CTL_ADD` on `target_fd = 7` with `sqe.addr = 0`
+            //     succeeds using the snapshotted `epoll_event`.
+            // (b) Deferred `BIND` (abstract `AF_UNIX`) + `LISTEN` with unmapped
+            //     `sqe.addr = 0x1000` succeeds using the snapshotted `sockaddr_un`.
+            let ep = crate::epoll::create_epoll_instance().expect("create epoll");
+            let (ep_cap_id, unix_sock, unix_cap_id) = {
+                let (cap_auth, creds) = {
+                    let proc = proc_arc.lock();
+                    (proc.capability_table_authority(), proc.shared_credentials())
+                };
+                let auth1 = creds.begin_authorization();
+                let ep_cap = {
+                    let proc = proc_arc.lock();
+                    prepare_cap_allocation_authorized(&proc, &cap_auth, auth1).expect("ep cap")
+                };
+                let ep_cid = ep_cap.cap_id();
+                let ep_grant = ep_cap.install(cap::CapEntry::with_flags(
+                    cap::CapObject::Epoll(ep.id),
+                    cap::CapRights::READ | cap::CapRights::WRITE,
+                    cap::CapFlags::empty(),
+                ));
+                let _ = ep_grant.audit();
+
+                let ns_id = proc_arc.lock().net_ns.id();
+                let usock = crate::unix_socket::create_unix_socket(
+                    crate::unix_socket::UnixSockType::Stream,
+                    ns_id,
+                    lsm::ProcessCtx::new(712, 712, 0, 0, 0, 0),
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: 712,
+                        host_uid: Some(0),
+                        host_gid: Some(0),
+                    },
+                )
+                .expect("create unix sock");
+                let auth2 = creds.begin_authorization();
+                let u_cap = {
+                    let proc = proc_arc.lock();
+                    prepare_cap_allocation_authorized(&proc, &cap_auth, auth2).expect("u cap")
+                };
+                let u_cid = u_cap.cap_id();
+                let u_grant = u_cap.install(cap::CapEntry::with_flags(
+                    cap::CapObject::UnixSocket(cap::Socket::new(usock.id, ns_id.raw())),
+                    cap::CapRights::READ
+                        | cap::CapRights::WRITE
+                        | cap::CapRights::BIND
+                        | cap::CapRights::LISTEN,
+                    cap::CapFlags::empty(),
+                ));
+                let _ = u_grant.audit();
+                (ep_cid, usock, u_cid)
+            };
+            let ep_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prep ep fd")
+                .finalize(super::abi::EpollFile::new_with_cached(
+                    ep_cap_id,
+                    ep.id,
+                    Some(Arc::clone(&ep)),
+                ));
+            let ep_fd = proc_arc.lock().allocate_fd(ep_desc).expect("alloc ep fd");
+            let unix_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prep unix fd")
+                .finalize(super::abi::UnixSocketFile::new_with_sock(
+                    unix_cap_id,
+                    &unix_sock,
+                ));
+            let unix_fd = proc_arc
+                .lock()
+                .allocate_fd(unix_desc)
+                .expect("alloc unix fd");
+            // Install a real pollable target at fd 7 (target_fd > 3).
+            let target_ring_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prep target ring fd")
+                .finalize(IoUringFile {
+                    state: Arc::clone(&normal_ring_state),
+                });
+            let target_fd7 = proc_arc
+                .lock()
+                .allocate_fd_from_with_cloexec(target_ring_desc, 7, false)
+                .expect("install target at fd 7");
+            assert_eq!(target_fd7, 7);
+
+            let mut sun_bytes = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            // AF_UNIX (1u16 LE) + '\0' + "uring_def_meta"
+            let raw_sun: &[u8] = b"\x01\x00\x00uring_def_meta";
+            sun_bytes.try_reserve_exact(raw_sun.len()).expect("sun cap");
+            for &b in raw_sun {
+                sun_bytes.try_push(b).expect("sun byte");
+            }
+            let epoll_add_sqe = IoUringSqe {
+                opcode: IORING_OP_EPOLL_CTL,
+                flags: IOSQE_IO_LINK,
+                fd: ep_fd,
+                len: crate::epoll::EPOLL_CTL_ADD as u32,
+                off: 7,
+                addr: 0, // user buffer "unmapped" after submission; must use snapshot!
+                user_data: 0xd101,
+                ..IoUringSqe::default()
+            };
+            let bind_sqe = IoUringSqe {
+                opcode: IORING_OP_BIND,
+                flags: IOSQE_IO_LINK,
+                fd: unix_fd,
+                addr: 0x1000, // user buffer "unmapped" after submission; must use snapshot!
+                off: raw_sun.len() as u64,
+                user_data: 0xd102,
+                ..IoUringSqe::default()
+            };
+            let listen_sqe = IoUringSqe {
+                opcode: IORING_OP_LISTEN,
+                fd: unix_fd,
+                len: 8,
+                user_data: 0xd103,
+                ..IoUringSqe::default()
+            };
+            let stable_batch = [epoll_add_sqe, bind_sqe, listen_sqe];
+            let mut stable_meta = [
+                Some(DeferredSubmitMeta::EpollEvent(Ok((1, 0xfeed_face)))),
+                Some(DeferredSubmitMeta::BindAddr {
+                    bytes: sun_bytes,
+                    err: None,
+                }),
+                None,
+            ];
+            // Round-trip through build_deferred_chain + restore_deferred_chain_snapshots
+            // to prove multi-hop deferral preserves every metadata snapshot intact.
+            let hop_chain = build_deferred_chain(
+                &stable_batch,
+                None,
+                Some(&mut stable_meta),
+                0,
+                false,
+                Some(&owner),
+            )
+            .expect("build multi-hop chain");
+            assert!(stable_meta[0].is_none() && stable_meta[1].is_none());
+            restore_deferred_chain_snapshots(hop_chain, 0, None, Some(&mut stable_meta));
+            assert!(stable_meta[0].is_some() && stable_meta[1].is_some());
+
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &stable_batch,
+                None,
+                Some(&mut stable_meta),
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd101, 0, 0)));
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd102, 0, 0)));
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd103, 0, 0)));
+            crate::unix_socket::close_unix_socket(unix_sock.id);
+            crate::epoll::close_epoll_instance(ep.id);
 
             // Deferred BIND/LISTEN/EPOLL_CTL on a non-SQPOLL ring run against
             // `owner` (returning ENOTSOCK/EBADF for non-socket/invalid fds, NOT EOPNOTSUPP).
@@ -20362,6 +20994,7 @@ mod uring_wave4_tests {
             let _ = submit_sqe_batch_inner(
                 &normal_ring_state,
                 &[bind_non_sock, listen_non_sock, epoll_bad_fd],
+                None,
                 None,
                 true,
                 false,
@@ -20398,8 +21031,15 @@ mod uring_wave4_tests {
                     user_data: 0xe000 + u64::from(op),
                     ..IoUringSqe::default()
                 };
-                let _ =
-                    submit_sqe_batch_inner(&normal_ring, &[sqe], None, true, false, Some(&owner));
+                let _ = submit_sqe_batch_inner(
+                    &normal_ring,
+                    &[sqe],
+                    None,
+                    None,
+                    true,
+                    false,
+                    Some(&owner),
+                );
                 assert_eq!(
                     pop_test_cqe(&normal_ring),
                     Some((0xe000 + u64::from(op), SyscallError::EOPNOTSUPP as i32, 0)),
