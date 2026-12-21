@@ -792,11 +792,11 @@ pub fn protected_runtime_ranges() -> [(usize, usize); 6] {
 static PATCH_REG_LOCK: Mutex<()> = Mutex::new(());
 /// Serialize text patching to prevent concurrent page-permission conflicts.
 static TEXT_PATCH_LOCK: Mutex<()> = Mutex::new(());
-/// Serialize enable/disable transactions and anti-rollback epoch updates across
-/// `kpatch_enable`, `kpatch_disable`, `sys_kpatch_enable_all`, and
-/// `sys_kpatch_disable_all` so batch enable/disable operations execute as
-/// serializable transactions and `MIN_PATCH_EPOCH` is only published after an
-/// `enable_all` batch succeeds.
+/// Serialize enable/disable/unload transactions and anti-rollback epoch updates
+/// across `kpatch_enable`, `kpatch_disable`, `kpatch_unload`,
+/// `sys_kpatch_enable_all`, and `sys_kpatch_disable_all` so batch enable/disable
+/// operations (including rollback) execute as serializable transactions and
+/// `MIN_PATCH_EPOCH` is only published after an `enable_all` batch succeeds.
 ///
 /// Lock hierarchy: `EPOCH_TX_LOCK` -> `PATCH_REG_LOCK` / `TEXT_PATCH_LOCK` -> `KPROBE_ADMIN_LOCK`.
 static EPOCH_TX_LOCK: Mutex<()> = Mutex::new(());
@@ -2041,6 +2041,11 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     let ops = ops()?;
     let table = patch_table();
 
+    // Serialize unload with batch enable-all / disable-all transactions so a
+    // concurrent unload cannot remove a temporarily-disabled prerequisite
+    // before `disable_all` completes or rolls back via `reenable_batch`.
+    let _epoch_tx = EPOCH_TX_LOCK.lock();
+
     // Bind slot lookup, ID verification, dependent gate, and transition directly
     // from `Registered` or `Disabled` into `Loading` atomically under `PATCH_REG_LOCK`
     // so a stale unload cannot race past slot reuse and remove a newer patch.
@@ -2151,6 +2156,7 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
         };
         slot.state.store(final_state as u8, Ordering::Release);
     }
+    drop(_epoch_tx);
 
     // `exec_addr/exec_len` are intentionally retained in RETIRED_EXEC.  They
     // may only be reclaimed by a stop-the-world teardown that can prove no
