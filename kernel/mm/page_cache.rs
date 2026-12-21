@@ -4340,7 +4340,11 @@ impl GlobalPageCache {
             lru.workingset
                 .record_eviction(evict_inode, evict_index, evict_cgroup);
             lru.reset_sweep();
-            let rescued_to_circulation = if owner_cgroup_ids.is_none() && lru.unevictable_count > 0
+            let rescued_to_circulation = if !nonblocking
+                && !persist_sweep
+                && max_scan_budget.is_none()
+                && owner_cgroup_ids.is_none()
+                && lru.unevictable_count > 0
             {
                 lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
             } else {
@@ -4672,11 +4676,12 @@ impl GlobalPageCache {
                 }
                 if to_recycle_len > 0 {
                     lru.reset_sweep();
-                    let rescued_to_circulation = if lru.unevictable_count > 0 {
-                        lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
-                    } else {
-                        0
-                    };
+                    let rescued_to_circulation =
+                        if max_scan_budget.is_none() && lru.unevictable_count > 0 {
+                            lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
+                        } else {
+                            0
+                        };
                     if evicted_from_active && !evicted_from_inactive && rescued_to_circulation == 0
                     {
                         local_prefer_active = true;
