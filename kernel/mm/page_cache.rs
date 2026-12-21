@@ -3069,6 +3069,26 @@ impl GlobalPageCache {
         }
     }
 
+    /// Wait (without scanning the LRU) while a competing batch isolation is
+    /// still in flight, invoking `try_ready` after each wait step so callers
+    /// claim newly freed slots or cgroup headroom as soon as Phase 4 finishes.
+    #[inline]
+    fn wait_while_isolated_in_flight<F>(&self, wait_for_free_slot: bool, mut try_ready: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        for _ in 0..MAX_IN_FLIGHT_WAIT_ROUNDS {
+            if try_ready() {
+                return true;
+            }
+            if self.isolated_in_flight.load(Ordering::Acquire) == 0 {
+                return try_ready();
+            }
+            self.wait_for_isolated_in_flight(wait_for_free_slot);
+        }
+        try_ready()
+    }
+
     /// Charge `owner_cgroup_id` for one page-cache entry, reclaiming only
     /// pages owned by that cgroup on `memory.max` refusal and retrying across
     /// transient concurrent `shrink_matching_batched` isolation.
@@ -3082,8 +3102,9 @@ impl GlobalPageCache {
     where
         C: FnMut(u64, u64) -> bool,
     {
+        const MAX_COMPETING_RESCANS: usize = 1;
         let mut owner_reclaims = 0u64;
-        let mut in_flight_rounds = 0usize;
+        let mut competing_rescans = 0usize;
         while !try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
             if let Some(page) = self.find_get_page(inode_id, index) {
                 return CgroupChargeOutcome::Existing(page);
@@ -3094,20 +3115,26 @@ impl GlobalPageCache {
             let (in_flight_before, epoch_before) = self.isolated_flight_snapshot();
             if self.shrink_owner(owner_cgroup_id, 1) == 0 {
                 let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
-                if (in_flight_before > 0 || in_flight_after > 0 || epoch_before != epoch_after)
-                    && in_flight_rounds < MAX_IN_FLIGHT_WAIT_ROUNDS
-                {
-                    in_flight_rounds += 1;
-                    if in_flight_after > 0 {
-                        self.wait_for_isolated_in_flight(false);
+                if in_flight_before > 0 || in_flight_after > 0 || epoch_before != epoch_after {
+                    if self.wait_while_isolated_in_flight(false, || {
+                        try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES)
+                    }) {
+                        return CgroupChargeOutcome::Charged;
                     }
-                    continue;
+                    if let Some(page) = self.find_get_page(inode_id, index) {
+                        return CgroupChargeOutcome::Existing(page);
+                    }
+                    if competing_rescans < MAX_COMPETING_RESCANS {
+                        competing_rescans += 1;
+                        continue;
+                    }
                 }
                 if try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
                     return CgroupChargeOutcome::Charged;
                 }
                 return CgroupChargeOutcome::Denied;
             }
+            competing_rescans = 0;
             owner_reclaims += 1;
         }
         CgroupChargeOutcome::Charged
@@ -3115,9 +3142,10 @@ impl GlobalPageCache {
 
     fn reserve_admission(&self, _charge: &CacheCharge) -> Option<CacheAdmission<'_>> {
         const MAX_RECLAIM_ROUNDS: usize = 32;
+        const MAX_COMPETING_RESCANS: usize = 1;
         let reclaim_batch = (self.max_pages() as usize / 1024).clamp(1, 32);
         let mut reclaim_rounds = 0usize;
-        let mut in_flight_rounds = 0usize;
+        let mut competing_rescans = 0usize;
         while reclaim_rounds < MAX_RECLAIM_ROUNDS {
             if self.try_hold_slot() {
                 return Some(CacheAdmission {
@@ -3140,14 +3168,17 @@ impl GlobalPageCache {
                 }
                 let competing_epoch_changed =
                     epoch_after.wrapping_sub(epoch_before) != self_epoch_bumps;
-                if (in_flight_before > 0 || in_flight_after > 0 || competing_epoch_changed)
-                    && in_flight_rounds < MAX_IN_FLIGHT_WAIT_ROUNDS
-                {
-                    in_flight_rounds += 1;
-                    if in_flight_after > 0 {
-                        self.wait_for_isolated_in_flight(true);
+                if in_flight_before > 0 || in_flight_after > 0 || competing_epoch_changed {
+                    if self.wait_while_isolated_in_flight(true, || self.try_hold_slot()) {
+                        return Some(CacheAdmission {
+                            cache: self,
+                            committed: false,
+                        });
                     }
-                    continue;
+                    if competing_rescans < MAX_COMPETING_RESCANS {
+                        competing_rescans += 1;
+                        continue;
+                    }
                 }
                 // Never invoke synchronous VFS writeback directly from cache
                 // admission (callers may hold filesystem inode locks such as
@@ -3158,6 +3189,7 @@ impl GlobalPageCache {
                 }
                 return None;
             }
+            competing_rescans = 0;
             reclaim_rounds += 1;
         }
         if self.try_hold_slot() {
@@ -10161,6 +10193,54 @@ mod tests {
         );
         assert!(denied.is_none());
         assert_eq!(FULL_MIN_PROBES.load(Ordering::Acquire), 2048);
+
+        // Two concurrent denied admissions on the same full 2,048-slot
+        // `memory.min`-protected cache must bound rescans to at most 1
+        // verification pass each (<= 4 * 2,048 total checks, never 65x/CPU).
+        FULL_MIN_PROBES.store(0, Ordering::Release);
+        let ready = AtomicUsize::new(0);
+        let (d1, d2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                // lint-fetch-add: allow (test barrier)
+                ready.fetch_add(1, Ordering::AcqRel);
+                while ready.load(Ordering::Acquire) < 2 {
+                    std::thread::yield_now();
+                }
+                find_or_create_page_in(
+                    &cache_full_min,
+                    0x9499,
+                    1,
+                    0,
+                    |_, _| true,
+                    noop_uncharge,
+                    || Some(0xD7_0001),
+                )
+            });
+            let h2 = s.spawn(|| {
+                // lint-fetch-add: allow (test barrier)
+                ready.fetch_add(1, Ordering::AcqRel);
+                while ready.load(Ordering::Acquire) < 2 {
+                    std::thread::yield_now();
+                }
+                find_or_create_page_in(
+                    &cache_full_min,
+                    0x9499,
+                    2,
+                    0,
+                    |_, _| true,
+                    noop_uncharge,
+                    || Some(0xD7_0002),
+                )
+            });
+            (h1.join().expect("t1 joined"), h2.join().expect("t2 joined"))
+        });
+        assert!(d1.is_none());
+        assert!(d2.is_none());
+        let conc_probes = FULL_MIN_PROBES.load(Ordering::Acquire);
+        assert!(
+            conc_probes <= 4 * 2048,
+            "two concurrent denied admissions ran too many protection checks: {conc_probes}"
+        );
         cache_full_min.retire_inode(0x9498);
     }
 
