@@ -4299,7 +4299,7 @@ const CGROUP_PARENT_LEAF_CAP: usize = MAX_CGROUPS;
 static CGROUP_PARENT_LEAF: spin::RwLock<[(u64, u64); CGROUP_PARENT_LEAF_CAP]> =
     spin::RwLock::new([(0, 0); CGROUP_PARENT_LEAF_CAP]);
 
-fn record_cgroup_parent_leaf(child_id: CgroupId, parent_id: CgroupId) {
+pub(crate) fn record_cgroup_parent_leaf(child_id: CgroupId, parent_id: CgroupId) {
     if child_id == 0 {
         return;
     }
@@ -4318,7 +4318,7 @@ fn record_cgroup_parent_leaf(child_id: CgroupId, parent_id: CgroupId) {
     }
 }
 
-fn remove_cgroup_parent_leaf(child_id: CgroupId) {
+pub(crate) fn remove_cgroup_parent_leaf(child_id: CgroupId) {
     if child_id == 0 {
         return;
     }
