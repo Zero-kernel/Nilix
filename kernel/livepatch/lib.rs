@@ -792,9 +792,11 @@ pub fn protected_runtime_ranges() -> [(usize, usize); 6] {
 static PATCH_REG_LOCK: Mutex<()> = Mutex::new(());
 /// Serialize text patching to prevent concurrent page-permission conflicts.
 static TEXT_PATCH_LOCK: Mutex<()> = Mutex::new(());
-/// Serialize anti-rollback epoch transactions across `kpatch_enable` and
-/// `sys_kpatch_enable_all` so batch enable defers publishing `MIN_PATCH_EPOCH`
-/// until the entire batch succeeds without racing with concurrent enables.
+/// Serialize enable/disable transactions and anti-rollback epoch updates across
+/// `kpatch_enable`, `kpatch_disable`, `sys_kpatch_enable_all`, and
+/// `sys_kpatch_disable_all` so batch enable/disable operations execute as
+/// serializable transactions and `MIN_PATCH_EPOCH` is only published after an
+/// `enable_all` batch succeeds.
 ///
 /// Lock hierarchy: `EPOCH_TX_LOCK` -> `PATCH_REG_LOCK` / `TEXT_PATCH_LOCK` -> `KPROBE_ADMIN_LOCK`.
 static EPOCH_TX_LOCK: Mutex<()> = Mutex::new(());
@@ -1227,6 +1229,10 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
         return Err(Errno::EPERM);
     }
 
+    // Serialize disable-all with enable-all and standalone enable/disable
+    // transitions from before the snapshot through completion or rollback.
+    let _epoch_tx = EPOCH_TX_LOCK.lock();
+
     let order = topo_sort_patch_ids()?;
 
     // Preflight every currently enabled patch's LSM authorization before
@@ -1264,7 +1270,7 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
             reenable_batch(&disabled_by_batch);
             return Err(e);
         }
-        if let Err(e) = kpatch_disable(id) {
+        if let Err(e) = kpatch_disable_inner(id) {
             reenable_batch(&disabled_by_batch);
             return Err(e);
         }
@@ -1275,9 +1281,11 @@ fn do_sys_kpatch_disable_all() -> Result<(), Errno> {
 }
 
 /// Rollback helper: disable patches enabled by a failed enable-all batch.
+///
+/// Caller must already hold `EPOCH_TX_LOCK`.
 fn rollback_batch(enabled_ids: &[u64]) {
     for &id in enabled_ids.iter().rev() {
-        let _ = kpatch_disable(id);
+        let _ = kpatch_disable_inner(id);
     }
 }
 
@@ -1953,6 +1961,12 @@ fn kpatch_enable_inner(id: u64, epoch_policy: EnableEpochPolicy<'_>) -> Result<(
 /// Before disabling, verifies no active (`Enabled`/`Enabling`/`Disabling`) patch
 /// depends on this one. Returns `EBUSY` if active dependents exist.
 pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
+    let _ = ops()?;
+    let _epoch_tx = EPOCH_TX_LOCK.lock();
+    kpatch_disable_inner(id)
+}
+
+fn kpatch_disable_inner(id: u64) -> Result<(), Errno> {
     let _ = ops()?;
     let table = patch_table();
 
