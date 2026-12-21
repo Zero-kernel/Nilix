@@ -303,6 +303,39 @@ pub trait FileSystem: Send + Sync {
         Err(FsError::Invalid)
     }
 
+    /// Atomically rename an entry and leave a `0:0` character-device whiteout
+    /// behind at `(old_parent, old_name)` (`renameat2(..., RENAME_WHITEOUT)`).
+    ///
+    /// Returns `Ok(Some(whiteout_inode))` when a local filesystem created a new
+    /// whiteout inode, or `Ok(None)` when the rename was a same-inode no-op or
+    /// delegated to an external filesystem (e.g. FUSE) that materializes the
+    /// whiteout remotely. Filesystems that do not support whiteout creation
+    /// return `Err(FsError::Invalid)` (`EINVAL`).
+    #[allow(clippy::too_many_arguments)]
+    fn rename_whiteout(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        noreplace: bool,
+        expected_src_ino: u64,
+        expected_dest_ino: Option<u64>,
+        context: &MutationContext<'_>,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        let _ = (
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+            noreplace,
+            expected_src_ino,
+            expected_dest_ino,
+            context,
+        );
+        Err(FsError::Invalid)
+    }
+
     /// Create a symbolic link
     ///
     /// # Arguments

@@ -6475,6 +6475,199 @@ impl FileSystem for RamFs {
         Ok(())
     }
 
+    fn rename_whiteout(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        noreplace: bool,
+        expected_src_ino: u64,
+        expected_dest_ino: Option<u64>,
+        context: &MutationContext<'_>,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        context.defer(&self.retirement)?;
+        let old_parent = self.downcast_inode(old_parent)?;
+        let new_parent = self.downcast_inode(new_parent)?;
+        if old_name == "." || old_name == ".." || new_name == "." || new_name == ".." {
+            return Err(FsError::Invalid);
+        }
+        if new_name.is_empty()
+            || new_name.len() > 255
+            || new_name.contains('/')
+            || new_name.contains('\0')
+        {
+            return Err(FsError::NameTooLong);
+        }
+        let _topology = RAMFS_TOPOLOGY_LOCK.lock();
+        old_parent.ensure_attached_dir()?;
+        new_parent.ensure_attached_dir()?;
+        let same_parent = core::ptr::eq(old_parent, new_parent);
+        let old_entries = old_parent.dir_entries().ok_or(FsError::NotDir)?;
+        let new_entries = new_parent.dir_entries().ok_or(FsError::NotDir)?;
+        let inode = old_parent.lookup_child(old_name)?;
+        let dest = match new_parent.lookup_child(new_name) {
+            Ok(dest) => Some(dest),
+            Err(FsError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        verify_rename_identity(&inode, &dest, expected_src_ino, expected_dest_ino)?;
+        let inode_is_dir = inode.is_dir();
+        let dest_empty = dest
+            .as_ref()
+            .filter(|dest| dest.is_dir())
+            .map(|dest| dest.child_count() == 0);
+        let decision = rename_decide(
+            &inode,
+            inode_is_dir,
+            dest.clone(),
+            dest_empty,
+            noreplace,
+            old_parent,
+            new_parent,
+        )?;
+        if matches!(decision, RenameDecision::NoOp) {
+            return Ok(None);
+        }
+        if inode_is_dir && !same_parent && dir_subtree_contains_ino(&inode, new_parent.ino())? {
+            return Err(FsError::Invalid);
+        }
+
+        // Pre-allocate all directory metadata, whiteout inode/edge, and destination
+        // capacity BEFORE mutating either directory map so any OOM/quota failure
+        // leaves the filesystem completely untouched.
+        let parent_record = if inode_is_dir {
+            Some(new_parent.parent_record(new_name)?)
+        } else {
+            None
+        };
+        let wh_uid = context.uid;
+        let wh_gid = {
+            let parent_meta = old_parent.meta.read();
+            if parent_meta.mode.perm & 0o2000 != 0 {
+                parent_meta.gid
+            } else {
+                context.gid
+            }
+        };
+        let wh_ino = self.alloc_ino()?;
+        let whiteout = RamFsInode::new_char_device(
+            self.fs_id,
+            wh_ino,
+            0,
+            wh_uid,
+            wh_gid,
+            0,
+            self.mount_quota.as_ref(),
+        )?;
+        let whiteout_edge = Edge::try_new(
+            whiteout.clone(),
+            old_parent.retirement.as_ref().ok_or(FsError::NotDir)?,
+        )?;
+
+        let is_move = matches!(decision, RenameDecision::Move);
+        let new_owner = new_entries.read().heap_charge.growth_owner();
+        let prepared_key = if is_move {
+            Some(PreparedDirectoryKey::try_new(new_name, new_owner.clone())?)
+        } else {
+            None
+        };
+        // Unlike plain rename, same-parent move with RENAME_WHITEOUT keeps
+        // `old_name` occupied by the whiteout while inserting `new_name`, so
+        // directory entry count increases by +1 even when `same_parent == true`.
+        let new_backing = if is_move {
+            let state = new_entries.read();
+            let target = state.entries.len().checked_add(1).ok_or(FsError::NoSpace)?;
+            if state.entries.capacity() < target {
+                Some(PreparedDirectoryCapacity::try_new(
+                    target,
+                    new_owner.clone(),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let victim = if same_parent {
+            let mut state = old_entries.write();
+            if is_move {
+                let transfer = DirectoryOwnerTransfer::prepare(new_parent, &state, new_owner)?;
+                transfer.commit(new_parent, &mut state);
+            }
+            let source = core::mem::replace(
+                state
+                    .entries
+                    .get_mut(old_name)
+                    .expect("validated RAMFS source disappeared"),
+                whiteout_edge,
+            );
+            if is_move {
+                commit_directory_insert(&mut state, prepared_key.unwrap(), new_backing, source)
+                    .expect("prepared RAMFS same-parent rename_whiteout publication failed");
+                None
+            } else {
+                Some(core::mem::replace(
+                    state
+                        .entries
+                        .get_mut(new_name)
+                        .expect("validated RAMFS victim disappeared"),
+                    source,
+                ))
+            }
+        } else {
+            let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
+                let old = old_entries.write();
+                let new = new_entries.write();
+                (old, new)
+            } else {
+                let new = new_entries.write();
+                let old = old_entries.write();
+                (old, new)
+            };
+            if is_move {
+                let transfer = DirectoryOwnerTransfer::prepare(new_parent, &new_state, new_owner)?;
+                transfer.commit(new_parent, &mut new_state);
+            }
+            let source = core::mem::replace(
+                old_state
+                    .entries
+                    .get_mut(old_name)
+                    .expect("validated RAMFS source disappeared"),
+                whiteout_edge,
+            );
+            if is_move {
+                commit_directory_insert(&mut new_state, prepared_key.unwrap(), new_backing, source)
+                    .expect("prepared RAMFS cross-parent rename_whiteout publication failed");
+                None
+            } else {
+                Some(core::mem::replace(
+                    new_state
+                        .entries
+                        .get_mut(new_name)
+                        .expect("validated RAMFS victim disappeared"),
+                    source,
+                ))
+            }
+        };
+        if inode_is_dir {
+            *inode.parent.write() = parent_record;
+        }
+        if let Some(victim) = victim {
+            new_parent.retain_detached(victim);
+        }
+        rename_apply_accounting(
+            old_parent,
+            new_parent,
+            &inode,
+            inode_is_dir,
+            &dest,
+            same_parent,
+        );
+        Ok(Some(whiteout as Arc<dyn Inode>))
+    }
+
     fn symlink(
         &self,
         parent: &Arc<dyn Inode>,

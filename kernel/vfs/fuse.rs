@@ -47,6 +47,7 @@ const FATTR_SIZE: u32 = 1 << 3;
 const FATTR_ATIME: u32 = 1 << 4;
 const FATTR_MTIME: u32 = 1 << 5;
 const RENAME_NOREPLACE: u32 = 1 << 0;
+const RENAME_WHITEOUT: u32 = 1 << 2;
 
 const FUSE_ATTR_LEN: usize = 88;
 const FUSE_ATTR_COMPAT_LEN: usize = 80;
@@ -625,7 +626,7 @@ impl FileSystem for FuseFs {
         new_parent: &Arc<dyn Inode>,
         new_name: &str,
         noreplace: bool,
-        _expected_src_ino: u64,
+        expected_src_ino: u64,
         expected_dest_ino: Option<u64>,
         context: &MutationContext<'_>,
     ) -> Result<(), FsError> {
@@ -644,6 +645,9 @@ impl FileSystem for FuseFs {
         {
             return Err(FsError::Invalid);
         }
+        if !noreplace && expected_dest_ino == Some(expected_src_ino) {
+            return Ok(());
+        }
 
         if noreplace {
             // struct fuse_rename2_in: newdir(8), flags(4), padding(4) + oldname\0 + newname\0
@@ -658,13 +662,18 @@ impl FileSystem for FuseFs {
             payload.push(0);
             payload.extend_from_slice(new_name.as_bytes());
             payload.push(0);
-            let _ = self.call_daemon_with_creds(
-                FUSE_RENAME2,
-                old_dir_id,
-                context.uid,
-                context.gid,
-                &payload,
-            )?;
+            let _ = self
+                .call_daemon_with_creds(
+                    FUSE_RENAME2,
+                    old_dir_id,
+                    context.uid,
+                    context.gid,
+                    &payload,
+                )
+                .map_err(|err| match err {
+                    FsError::NotSupported => FsError::Invalid,
+                    other => other,
+                })?;
             return Ok(());
         }
 
@@ -687,6 +696,56 @@ impl FileSystem for FuseFs {
             &payload,
         )?;
         Ok(())
+    }
+
+    fn rename_whiteout(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        noreplace: bool,
+        expected_src_ino: u64,
+        expected_dest_ino: Option<u64>,
+        context: &MutationContext<'_>,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        if self.opts.readonly {
+            return Err(FsError::ReadOnly);
+        }
+        if noreplace && expected_dest_ino.is_some() {
+            return Err(FsError::Exists);
+        }
+        let old_dir_id = self.require_nodeid(old_parent)?;
+        let new_dir_id = self.require_nodeid(new_parent)?;
+        if old_name.is_empty()
+            || new_name.is_empty()
+            || old_name.contains('\0')
+            || new_name.contains('\0')
+        {
+            return Err(FsError::Invalid);
+        }
+        if !noreplace && expected_dest_ino == Some(expected_src_ino) {
+            return Ok(None);
+        }
+        let flags = RENAME_WHITEOUT | if noreplace { RENAME_NOREPLACE } else { 0 };
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(16 + old_name.len() + 1 + new_name.len() + 1)
+            .map_err(|_| FsError::NoMem)?;
+        payload.extend_from_slice(&new_dir_id.to_le_bytes());
+        payload.extend_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(old_name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(new_name.as_bytes());
+        payload.push(0);
+        let _ = self
+            .call_daemon_with_creds(FUSE_RENAME2, old_dir_id, context.uid, context.gid, &payload)
+            .map_err(|err| match err {
+                FsError::NotSupported => FsError::Invalid,
+                other => other,
+            })?;
+        Ok(None)
     }
 
     fn symlink(

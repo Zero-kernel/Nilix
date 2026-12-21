@@ -11652,19 +11652,21 @@ impl Vfs {
     ) -> Result<(), FsError> {
         const RENAME_NOREPLACE: u32 = 1 << 0;
         const RENAME_EXCHANGE: u32 = 1 << 1;
-        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 {
+        const RENAME_WHITEOUT: u32 = 1 << 2;
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
             return Err(FsError::Invalid);
         }
         let noreplace = (flags & RENAME_NOREPLACE) != 0;
         let exchange = (flags & RENAME_EXCHANGE) != 0;
-        if noreplace && exchange {
+        let whiteout = (flags & RENAME_WHITEOUT) != 0;
+        if exchange && (noreplace || whiteout) {
             return Err(FsError::Invalid);
         }
         let context = OperationContext::current()?;
         if exchange {
             return self.rename_at_exchange_using(olddirfd, old, newdirfd, new, context);
         }
-        self.rename_at_replace_using(olddirfd, old, newdirfd, new, noreplace, context)
+        self.rename_at_replace_using(olddirfd, old, newdirfd, new, noreplace, whiteout, context)
     }
 
     fn rename_at_exchange_using(
@@ -12004,8 +12006,12 @@ impl Vfs {
         newdirfd: i32,
         new: &str,
         noreplace: bool,
+        whiteout: bool,
         context: OperationContext,
     ) -> Result<(), FsError> {
+        if whiteout && !context.has_root_cap(kernel_core::process::CAP_MKNOD) {
+            return Err(FsError::NotPermitted);
+        }
         let old_base = Self::dirfd_base_handle(&context, olddirfd, old, false)?;
         let new_base = Self::dirfd_base_handle(&context, newdirfd, new, false)?;
         let plan_locks = |locks: &mut path::ViewLock<'_>| {
@@ -12055,13 +12061,13 @@ impl Vfs {
                 Self::sticky(&context, &new_stat, &dest_stat)?;
                 dst_req |= Self::landlock_remove_bit(dest_stat.mode.is_dir());
             }
-            Self::landlock_check_path(
-                &context,
-                locks.view(),
-                &old_parent,
-                None,
-                Self::landlock_remove_bit(source_stat.mode.is_dir()),
-            )?;
+            let old_req = Self::landlock_remove_bit(source_stat.mode.is_dir())
+                | if whiteout {
+                    kernel_core::syscall::LANDLOCK_ACCESS_FS_MAKE_CHAR
+                } else {
+                    0
+                };
+            Self::landlock_check_path(&context, locks.view(), &old_parent, None, old_req)?;
             Self::landlock_check_path(&context, locks.view(), &new_parent, None, dst_req)?;
             Self::landlock_check_reparent(
                 &context,
@@ -12099,6 +12105,15 @@ impl Vfs {
                         hash_path(&new_name),
                     )
                     .map_err(|_| FsError::PermDenied)?;
+                    if whiteout {
+                        lsm::hook_file_create(
+                            &context.subject,
+                            old_parent.inode.ino(),
+                            hash_path(&old_name),
+                            FileMode::char_device(0).to_raw(),
+                        )
+                        .map_err(|_| FsError::PermDenied)?;
+                    }
                 }
                 if old_parent.mount.fs.is_userspace_blocking() {
                     if self.covered_in_any_namespace(&source) {
@@ -12115,17 +12130,33 @@ impl Vfs {
                     }
                     let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
                     let unlocked = topology::unlocked_for_userspace_fs();
-                    let mutation = unlocked.context(&context);
-                    old_parent.mount.fs.rename(
-                        &old_parent.inode,
-                        &old_name,
-                        &new_parent.inode,
-                        &new_name,
-                        noreplace,
-                        source.ino(),
-                        dest.as_ref().map(|d| d.ino()),
-                        &mutation,
-                    )?;
+                    if whiteout {
+                        let mutation = unlocked.try_create_context(&context)?;
+                        if let Some(wh) = old_parent.mount.fs.rename_whiteout(
+                            &old_parent.inode,
+                            &old_name,
+                            &new_parent.inode,
+                            &new_name,
+                            noreplace,
+                            source.ino(),
+                            dest.as_ref().map(|d| d.ino()),
+                            &mutation,
+                        )? {
+                            crate::cache::on_inode_created(&old_parent.mount.fs, wh.ino(), false);
+                        }
+                    } else {
+                        let mutation = unlocked.context(&context);
+                        old_parent.mount.fs.rename(
+                            &old_parent.inode,
+                            &old_name,
+                            &new_parent.inode,
+                            &new_name,
+                            noreplace,
+                            source.ino(),
+                            dest.as_ref().map(|d| d.ino()),
+                            &mutation,
+                        )?;
+                    }
                     topology::notify_unlocked_mutation();
                     let same_inode_noop = dest.as_ref().is_some_and(|dest_inode| {
                         dest_inode.fs_id() == source.fs_id() && dest_inode.ino() == source.ino()
@@ -12197,7 +12228,11 @@ impl Vfs {
             };
             let table = self.ensure_namespace_table(context.mount_namespace())?;
             let topology = topology::write_targeted();
-            let mutation = topology.context(&context);
+            let mutation = if whiteout {
+                topology.try_create_context(&context)?
+            } else {
+                topology.context(&context)
+            };
             let view = table.view.read();
             context.revalidate()?;
             let (
@@ -12305,16 +12340,31 @@ impl Vfs {
                     .filter(|d| d.ino() != current_source.ino())
                     .map(|d| (d.ino(), d.is_dir())),
             );
-            current_old.mount.fs.rename(
-                &current_old.inode,
-                &current_old_name,
-                &current_new.inode,
-                &current_new_name,
-                noreplace,
-                current_source.ino(),
-                current_dest.as_ref().map(|dest| dest.ino()),
-                &mutation,
-            )?;
+            if whiteout {
+                if let Some(wh) = current_old.mount.fs.rename_whiteout(
+                    &current_old.inode,
+                    &current_old_name,
+                    &current_new.inode,
+                    &current_new_name,
+                    noreplace,
+                    current_source.ino(),
+                    current_dest.as_ref().map(|dest| dest.ino()),
+                    &mutation,
+                )? {
+                    crate::cache::on_inode_created(&current_old.mount.fs, wh.ino(), false);
+                }
+            } else {
+                current_old.mount.fs.rename(
+                    &current_old.inode,
+                    &current_old_name,
+                    &current_new.inode,
+                    &current_new_name,
+                    noreplace,
+                    current_source.ino(),
+                    current_dest.as_ref().map(|dest| dest.ino()),
+                    &mutation,
+                )?;
+            }
             // POSIX rename(2): renaming between two distinct hard links to the same
             // inode is a successful no-op that leaves both directory entries intact.
             let same_inode_noop = current_dest.as_ref().is_some_and(|dest_inode| {
@@ -22238,6 +22288,253 @@ mod tests {
         assert_eq!(
             vfs.rename_at_exchange_using(-100, "/d1/f1", -100, "/d1", root_ctx()),
             Err(FsError::Invalid)
+        );
+    }
+
+    #[test]
+    fn rename_at_whiteout_semantics_capabilities_and_edge_cases() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = Vfs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", RamFs::try_new().unwrap())
+            .expect("mount root");
+
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let make_file = |path: &str, data: &[u8]| {
+            let inode = vfs
+                .create_using(path, FileMode::regular(0o644), root_ctx())
+                .expect("create file");
+            assert_eq!(inode.write_at(0, data).expect("write file"), data.len());
+            inode
+        };
+
+        let a_inode = make_file("/a", b"ALPHA");
+        let target_inode = make_file("/target", b"OLD");
+        vfs.create_using("/d1", FileMode::directory(0o2755), root_ctx())
+            .expect("mkdir /d1");
+        vfs.create_using("/d2", FileMode::directory(0o755), root_ctx())
+            .expect("mkdir /d2");
+        let d1_inode = vfs
+            .lookup_using("/d1", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap()
+            .inode;
+        {
+            let ctx = root_ctx();
+            let topo = topology::write_targeted();
+            let mutation = topo.context(&ctx);
+            d1_inode
+                .setattr(
+                    &crate::types::SetAttr {
+                        mode: Some(0o2755),
+                        gid: Some(42),
+                        ..Default::default()
+                    },
+                    &mutation,
+                )
+                .expect("setgid /d1");
+        }
+        let dir_src = vfs
+            .create_using("/d1/sub", FileMode::directory(0o755), root_ctx())
+            .expect("mkdir /d1/sub");
+        make_file("/d1/sub/inside", b"IN");
+
+        // 1) Same-parent RENAME_WHITEOUT move leaves a 0:0 char device at /a and moves data to /b.
+        vfs.rename_at_replace_using(-100, "/a", -100, "/b", false, true, root_ctx())
+            .expect("same-parent rename_whiteout /a -> /b");
+        let wh_a = vfs
+            .stat_using("/a", false, root_ctx())
+            .expect("stat whiteout /a");
+        assert!(wh_a.mode.is_char_device());
+        assert_eq!(wh_a.mode.perm, 0);
+        assert_eq!(wh_a.rdev, 0);
+        assert_eq!(wh_a.nlink, 1);
+        assert_ne!(wh_a.ino, a_inode.ino());
+        let b_stat = vfs.stat_using("/b", false, root_ctx()).expect("stat /b");
+        assert_eq!(b_stat.ino, a_inode.ino());
+        let mut buf = [0u8; 8];
+        let b_inode = vfs
+            .lookup_using("/b", ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+            .unwrap()
+            .inode;
+        assert_eq!(b_inode.read_at(0, &mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], b"ALPHA");
+
+        // 2) RENAME_WHITEOUT | RENAME_NOREPLACE fails with EEXIST and creates NO whiteout.
+        assert_eq!(
+            vfs.rename_at_replace_using(-100, "/b", -100, "/target", true, true, root_ctx()),
+            Err(FsError::Exists)
+        );
+        assert_eq!(
+            vfs.stat_using("/b", false, root_ctx()).unwrap().ino,
+            a_inode.ino()
+        );
+        assert_eq!(
+            vfs.stat_using("/target", false, root_ctx()).unwrap().ino,
+            target_inode.ino()
+        );
+        assert_eq!(
+            vfs.rename_at_replace_using(-100, "/b", -100, "/b", true, true, root_ctx()),
+            Err(FsError::Exists)
+        );
+
+        // 3) Same-inode no-op without NOREPLACE (both self-rename and hard-link rename)
+        //    returns Ok and creates NO whiteout.
+        vfs.rename_at_replace_using(-100, "/b", -100, "/b", false, true, root_ctx())
+            .expect("same-inode whiteout no-op");
+        let b_after_noop = vfs.stat_using("/b", false, root_ctx()).unwrap();
+        assert_eq!(b_after_noop.ino, a_inode.ino());
+        assert!(b_after_noop.mode.is_file());
+        {
+            let ctx = root_ctx();
+            let root_dir = vfs
+                .lookup_using("/", ResolveFlags::empty(), FinalLink::Follow, &ctx)
+                .unwrap();
+            let topo = topology::write_targeted();
+            let mutation = topo.context(&ctx);
+            root_dir
+                .mount
+                .fs
+                .link(&root_dir.inode, "b_link", &b_inode, &mutation)
+                .expect("hardlink /b_link");
+        }
+        vfs.rename_at_replace_using(-100, "/b", -100, "/b_link", false, true, root_ctx())
+            .expect("hardlink same-inode whiteout no-op");
+        assert_eq!(
+            vfs.stat_using("/b", false, root_ctx()).unwrap().ino,
+            a_inode.ino()
+        );
+        assert!(vfs
+            .stat_using("/b", false, root_ctx())
+            .unwrap()
+            .mode
+            .is_file());
+        assert_eq!(
+            vfs.stat_using("/b_link", false, root_ctx()).unwrap().ino,
+            a_inode.ino()
+        );
+
+        // 4) Replace existing destination with RENAME_WHITEOUT evicts victim and creates whiteout.
+        vfs.rename_at_replace_using(-100, "/b", -100, "/target", false, true, root_ctx())
+            .expect("replace /target with /b via whiteout");
+        let wh_b = vfs.stat_using("/b", false, root_ctx()).unwrap();
+        assert!(wh_b.mode.is_char_device());
+        assert_eq!(wh_b.rdev, 0);
+        assert_eq!(wh_b.mode.perm, 0);
+        assert_eq!(
+            vfs.stat_using("/target", false, root_ctx()).unwrap().ino,
+            a_inode.ino()
+        );
+
+        // 5) Cross-directory directory move with RENAME_WHITEOUT updates parent nlink, `..`,
+        //    and inherits setgid directory GID (42) on the whiteout while keeping perm == 0.
+        let d1_nlink_before = vfs.stat_using("/d1", false, root_ctx()).unwrap().nlink;
+        let d2_nlink_before = vfs.stat_using("/d2", false, root_ctx()).unwrap().nlink;
+        vfs.rename_at_replace_using(
+            -100,
+            "/d1/sub",
+            -100,
+            "/d2/sub_moved",
+            false,
+            true,
+            root_ctx(),
+        )
+        .expect("cross-parent dir whiteout");
+        let wh_sub = vfs.stat_using("/d1/sub", false, root_ctx()).unwrap();
+        assert!(wh_sub.mode.is_char_device());
+        assert_eq!(wh_sub.rdev, 0);
+        assert_eq!(wh_sub.mode.perm, 0);
+        assert_eq!(wh_sub.gid, 42);
+        assert_eq!(
+            vfs.stat_using("/d1", false, root_ctx()).unwrap().nlink,
+            d1_nlink_before - 1
+        );
+        assert_eq!(
+            vfs.stat_using("/d2", false, root_ctx()).unwrap().nlink,
+            d2_nlink_before + 1
+        );
+        assert_eq!(
+            vfs.stat_using("/d2/sub_moved", false, root_ctx())
+                .unwrap()
+                .ino,
+            dir_src.ino()
+        );
+        let moved_parent = vfs
+            .lookup_using(
+                "/d2/sub_moved/..",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap()
+            .inode;
+        assert_eq!(
+            moved_parent.ino(),
+            vfs.stat_using("/d2", false, root_ctx()).unwrap().ino
+        );
+
+        // 6) Dropping CAP_MKNOD rejects RENAME_WHITEOUT with EPERM without mutating entries.
+        let mut no_mknod_ctx = root_ctx();
+        no_mknod_ctx.cap_effective &= !(1u64 << kernel_core::process::CAP_MKNOD);
+        assert_eq!(
+            vfs.rename_at_replace_using(
+                -100,
+                "/target",
+                -100,
+                "/denied",
+                false,
+                true,
+                no_mknod_ctx,
+            ),
+            Err(FsError::NotPermitted)
+        );
+        assert_eq!(
+            vfs.stat_using("/target", false, root_ctx()).unwrap().ino,
+            a_inode.ino()
+        );
+        assert_eq!(
+            vfs.stat_using("/denied", false, root_ctx()).err(),
+            Some(FsError::NotFound)
+        );
+
+        // 7) Invalid ancestor -> descendant directory cycle fails cleanly without leaving whiteout.
+        assert_eq!(
+            vfs.rename_at_replace_using(
+                -100,
+                "/d2/sub_moved",
+                -100,
+                "/d2/sub_moved/cycle",
+                false,
+                true,
+                root_ctx(),
+            ),
+            Err(FsError::Invalid)
+        );
+        assert!(vfs
+            .stat_using("/d2/sub_moved", false, root_ctx())
+            .unwrap()
+            .mode
+            .is_dir());
+
+        // 8) ProcFs rejects RENAME_WHITEOUT with EPERM.
+        vfs.create_using("/proc", FileMode::directory(0o755), root_ctx())
+            .expect("mkdir /proc");
+        vfs.mount_in_namespace(
+            &ROOT_MNT_NAMESPACE,
+            "/proc",
+            crate::procfs::ProcFs::try_new().unwrap(),
+        )
+        .expect("mount /proc");
+        assert_eq!(
+            vfs.rename_at_replace_using(
+                -100,
+                "/proc/uptime",
+                -100,
+                "/proc/uptime2",
+                false,
+                true,
+                root_ctx(),
+            ),
+            Err(FsError::NotPermitted)
         );
     }
 }
