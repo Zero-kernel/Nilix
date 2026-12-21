@@ -14265,6 +14265,7 @@ fn bpf_hash_key(key: &[u8]) -> u64 {
 pub struct BpfMapEntry {
     pub key: mm::AdmittedVec<u8>,
     pub val: mm::AdmittedVec<u8>,
+    pub seq: u32,
     pub lru_prev: u32,
     pub lru_next: u32,
     pub iter_prev: u32,
@@ -14277,6 +14278,7 @@ impl BpfMapEntry {
         Self {
             key,
             val,
+            seq: 0,
             lru_prev: BPF_HASH_EMPTY,
             lru_next: BPF_HASH_EMPTY,
             iter_prev: BPF_HASH_EMPTY,
@@ -14287,8 +14289,8 @@ impl BpfMapEntry {
 
 /// Backing storage for `BpfMapState` entries with an O(1) open-addressing hash index
 /// (for hash-family maps), an intrusive O(1) doubly-linked LRU list, and a separate
-/// intrusive O(1) iteration list for `BPF_MAP_GET_NEXT_KEY` so surviving key order is
-/// preserved across `swap_remove` deletions and LRU promotions.
+/// intrusive O(1) `seq`-ordered iteration list so both `BPF_MAP_GET_NEXT_KEY` and
+/// `BPF_MAP_LOOKUP_BATCH` remain stable across `swap_remove` deletions and LRU promotions.
 pub struct BpfMapEntries {
     pub items: mm::AdmittedVec<BpfMapEntry>,
     pub hash_index: mm::AdmittedVec<u32>,
@@ -14296,6 +14298,8 @@ pub struct BpfMapEntries {
     pub lru_tail: u32,
     pub iter_head: u32,
     pub iter_tail: u32,
+    pub next_seq: u32,
+    pub batch_hint_pos: u32,
 }
 
 impl BpfMapEntries {
@@ -14307,6 +14311,8 @@ impl BpfMapEntries {
             lru_tail: BPF_HASH_EMPTY,
             iter_head: BPF_HASH_EMPTY,
             iter_tail: BPF_HASH_EMPTY,
+            next_seq: 1,
+            batch_hint_pos: BPF_HASH_EMPTY,
         }
     }
 
@@ -14318,7 +14324,29 @@ impl BpfMapEntries {
             lru_tail: BPF_HASH_EMPTY,
             iter_head: BPF_HASH_EMPTY,
             iter_tail: BPF_HASH_EMPTY,
+            next_seq: 1,
+            batch_hint_pos: BPF_HASH_EMPTY,
         }
+    }
+
+    /// Allocate a strictly increasing logical sequence number (`1..u32::MAX`) for
+    /// hash-family batch cursors, compacting live `iter` entries in-place if needed.
+    fn alloc_seq(&mut self) -> u32 {
+        if self.next_seq == u32::MAX {
+            let mut cur = self.iter_head;
+            let mut seq = 1u32;
+            while cur != BPF_HASH_EMPTY {
+                let idx = cur as usize;
+                let entry = &mut self.items.as_mut_slice()[idx];
+                entry.seq = seq;
+                seq = seq.saturating_add(1);
+                cur = entry.iter_next;
+            }
+            self.next_seq = seq;
+        }
+        let s = self.next_seq;
+        self.next_seq = s.saturating_add(1);
+        s
     }
 
     #[inline]
@@ -14592,6 +14620,50 @@ impl BpfMapEntries {
         }
     }
 
+    /// Find the first entry in `iter` order with `entry.seq > cursor` in O(1) amortized
+    /// time using `batch_hint_pos`, independent of `swap_remove` relocation or LRU order.
+    fn next_hash_batch_pos(&mut self, cursor: u32) -> Option<usize> {
+        if self.iter_head == BPF_HASH_EMPTY {
+            self.batch_hint_pos = BPF_HASH_EMPTY;
+            return None;
+        }
+        if cursor == 0 {
+            let head = self.iter_head as usize;
+            self.batch_hint_pos = self.items.as_slice()[head].iter_next;
+            return Some(head);
+        }
+        if self.iter_tail != BPF_HASH_EMPTY
+            && self.items.as_slice()[self.iter_tail as usize].seq <= cursor
+        {
+            self.batch_hint_pos = BPF_HASH_EMPTY;
+            return None;
+        }
+        let slice = self.items.as_slice();
+        if self.batch_hint_pos != BPF_HASH_EMPTY && (self.batch_hint_pos as usize) < slice.len() {
+            let hint = self.batch_hint_pos as usize;
+            let entry = &slice[hint];
+            if entry.seq > cursor
+                && (entry.iter_prev == BPF_HASH_EMPTY
+                    || slice[entry.iter_prev as usize].seq <= cursor)
+            {
+                self.batch_hint_pos = entry.iter_next;
+                return Some(hint);
+            }
+        }
+        let mut cur = self.iter_head;
+        while cur != BPF_HASH_EMPTY {
+            let idx = cur as usize;
+            let entry = &slice[idx];
+            if entry.seq > cursor {
+                self.batch_hint_pos = entry.iter_next;
+                return Some(idx);
+            }
+            cur = entry.iter_next;
+        }
+        self.batch_hint_pos = BPF_HASH_EMPTY;
+        None
+    }
+
     /// O(1) indexed hash-entry removal via swap-remove with deferred drops.
     fn swap_remove_hash_at(
         &mut self,
@@ -14605,6 +14677,9 @@ impl BpfMapEntries {
         let last = self.items.len() - 1;
         let pos_hash = bpf_hash_key(self.items.as_slice()[pos].key.as_slice());
         self.hash_remove_pos(pos_hash, pos);
+        if self.batch_hint_pos == pos as u32 {
+            self.batch_hint_pos = self.items.as_slice()[pos].iter_next;
+        }
         self.iter_unlink(pos);
         if is_lru {
             self.lru_unlink(pos);
@@ -14613,6 +14688,9 @@ impl BpfMapEntries {
             let last_hash = bpf_hash_key(self.items.as_slice()[last].key.as_slice());
             self.hash_update_pos(last_hash, last, pos);
             self.iter_relocate(last, pos);
+            if self.batch_hint_pos == last as u32 {
+                self.batch_hint_pos = pos as u32;
+            }
             if is_lru {
                 self.lru_relocate(last, pos);
             }
@@ -14621,6 +14699,7 @@ impl BpfMapEntries {
         let removed = self.items.remove_retaining_capacity(last);
         let retired_cap = self.items.take_empty_capacity();
         let retired_idx = if self.items.is_empty() {
+            self.batch_hint_pos = BPF_HASH_EMPTY;
             core::mem::replace(
                 &mut self.hash_index,
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -14774,14 +14853,20 @@ impl BpfMapState {
 
     /// Permanently freeze this map against userspace mutations (`BPF_MAP_FREEZE`),
     /// serializing against in-flight userspace writers via the map's backing lock.
-    pub fn freeze(&self) {
+    /// Returns `EBUSY` if the map was already frozen (matching Linux `map_freeze`).
+    pub fn freeze(&self) -> Result<(), SyscallError> {
         if self.map_type == BPF_MAP_TYPE_PROG_ARRAY {
             let _slots = self.prog_slots.lock();
-            self.frozen.store(true, Ordering::Release);
+            if self.frozen.swap(true, Ordering::AcqRel) {
+                return Err(SyscallError::EBUSY);
+            }
         } else {
             let _entries = self.entries.lock();
-            self.frozen.store(true, Ordering::Release);
+            if self.frozen.swap(true, Ordering::AcqRel) {
+                return Err(SyscallError::EBUSY);
+            }
         }
+        Ok(())
     }
 
     /// Update a `BPF_MAP_TYPE_PROG_ARRAY` slot at `index` with `prog`, dropping any
@@ -15025,15 +15110,16 @@ impl BpfMapState {
             return Ok(Some(cursor.saturating_add(1)));
         }
 
-        // Hash-family non-deleting batch lookup: read in stable slot order without
-        // mutating LRU recency list (and unaffected by intervening LRU promotions).
-        let entries = self.entries.lock();
-        let Some(entry) = entries.items.as_slice().get(cursor as usize) else {
+        // Hash-family non-deleting batch lookup: walk `seq`-ordered `iter` chain so
+        // cursor progress stays stable across both LRU promotions and `swap_remove` deletions.
+        let mut entries = self.entries.lock();
+        let Some(pos) = entries.next_hash_batch_pos(cursor) else {
             return Ok(None);
         };
+        let entry = &entries.items.as_slice()[pos];
         key_out.copy_from_slice(entry.key.as_slice());
         val_out.copy_from_slice(entry.val.as_slice());
-        Ok(Some(cursor.saturating_add(1)))
+        Ok(Some(entry.seq))
     }
 
     /// Update or insert a map entry using detached prepare/publish so zero heap
@@ -15116,11 +15202,17 @@ impl BpfMapState {
                             let old_hash =
                                 bpf_hash_key(entries.items.as_slice()[evict_pos].key.as_slice());
                             entries.hash_remove_pos(old_hash, evict_pos);
+                            if entries.batch_hint_pos == evict_pos as u32 {
+                                entries.batch_hint_pos =
+                                    entries.items.as_slice()[evict_pos].iter_next;
+                            }
                             entries.lru_move_to_tail(evict_pos);
                             entries.iter_move_to_tail(evict_pos);
+                            let new_seq = entries.alloc_seq();
                             let k = key_opt.take().unwrap();
                             let v = val_opt.take().unwrap();
                             let slot = &mut entries.items.as_mut_slice()[evict_pos];
+                            slot.seq = new_seq;
                             drop_key = Some(core::mem::replace(&mut slot.key, k));
                             drop_val = Some(core::mem::replace(&mut slot.val, v));
                             entries.hash_insert_pos(evict_pos);
@@ -15172,9 +15264,12 @@ impl BpfMapState {
                                     retired_index = Some(old_idx);
                                 }
                                 let new_pos = entries.items.len();
+                                let new_seq = if is_hash { entries.alloc_seq() } else { 0 };
                                 let k = key_opt.take().unwrap();
                                 let v = val_opt.take().unwrap();
-                                let _ = entries.items.push_reserved(BpfMapEntry::new(k, v));
+                                let mut entry = BpfMapEntry::new(k, v);
+                                entry.seq = new_seq;
+                                let _ = entries.items.push_reserved(entry);
                                 if is_hash {
                                     entries.hash_insert_pos(new_pos);
                                     entries.iter_push_tail(new_pos);
@@ -15344,10 +15439,11 @@ impl BpfMapState {
                                 retired_index = Some(old_idx);
                             }
                             let new_pos = entries.items.len();
-                            let _ = entries.items.push_reserved(BpfMapEntry::new(
-                                key_opt.take().unwrap(),
-                                val_opt.take().unwrap(),
-                            ));
+                            let new_seq = if is_hash { entries.alloc_seq() } else { 0 };
+                            let mut entry =
+                                BpfMapEntry::new(key_opt.take().unwrap(), val_opt.take().unwrap());
+                            entry.seq = new_seq;
+                            let _ = entries.items.push_reserved(entry);
                             if is_hash {
                                 entries.hash_insert_pos(new_pos);
                                 entries.iter_push_tail(new_pos);
@@ -18692,7 +18788,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             let map_fd = attr.u32_at(0) as i32;
             let st = get_bpf_map_state_with_access(map_fd, false, true)?;
-            st.freeze();
+            st.freeze()?;
             Ok(0)
         }
         BPF_MAP_LOOKUP_AND_DELETE_ELEM => {
@@ -19650,17 +19746,17 @@ mod uring_wave4_tests {
             .batch_lookup_step(0, false, &mut bk, &mut bv)
             .expect("batch step 0")
             .expect("entry 0");
-        assert_eq!(c1, 1);
+        assert!(c1 > 0);
         assert_eq!(u32::from_ne_bytes(bk), 1);
         assert_eq!(u32::from_ne_bytes(bv), 10);
-        // Intervening lookup promotes key 1 to MRU; batch cursor 1 must still visit key 3!
+        // Intervening lookup promotes key 1 to MRU; resuming from cursor `c1` must still visit key 3!
         assert!(lru.lookup_full_copy(&1u32.to_ne_bytes(), &mut val_out));
         assert_eq!(u32::from_ne_bytes(val_out), 10);
         let c2 = lru
             .batch_lookup_step(c1, false, &mut bk, &mut bv)
             .expect("batch step 1")
             .expect("entry 1");
-        assert_eq!(c2, 2);
+        assert!(c2 > c1);
         assert_eq!(u32::from_ne_bytes(bk), 3);
         assert_eq!(u32::from_ne_bytes(bv), 30);
         assert_eq!(
@@ -19715,7 +19811,8 @@ mod uring_wave4_tests {
             lru.update_copy(&1u32.to_ne_bytes(), &10u32.to_ne_bytes(), BPF_ANY),
             0
         );
-        lru.freeze();
+        lru.freeze().expect("first freeze succeeds");
+        assert_eq!(lru.freeze(), Err(SyscallError::EBUSY));
         assert!(lru.is_frozen());
         let fk =
             mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &1u32.to_ne_bytes())
@@ -19785,16 +19882,42 @@ mod uring_wave4_tests {
             iter_hash.update_copy(&30u32.to_ne_bytes(), &300u32.to_ne_bytes(), BPF_ANY),
             0
         );
-        // Promoting key 10 in LRU must not disturb GET_NEXT_KEY order [10, 20, 30].
+        // Deleting already-processed key 10 between batch calls (swap-removing 30 into slot 0)
+        // must still let `batch_lookup_step` resume and visit both 20 and 30 without skipping 30!
+        let b_cur1 = iter_hash
+            .batch_lookup_step(0, false, &mut bk, &mut bv)
+            .expect("iter batch 0")
+            .expect("key 10");
+        assert_eq!(u32::from_ne_bytes(bk), 10);
+        assert_eq!(u32::from_ne_bytes(bv), 100);
+        // Promoting key 10 in LRU must not disturb GET_NEXT_KEY or batch order [10, 20, 30].
         assert!(iter_hash.lookup_copy(&10u32.to_ne_bytes(), &mut val_out));
         let mut nk = [0u8; 4];
         assert!(iter_hash.next_key_copy(None, &mut nk));
         assert_eq!(u32::from_ne_bytes(nk), 10);
         assert!(iter_hash.next_key_copy(Some(&10u32.to_ne_bytes()), &mut nk));
         assert_eq!(u32::from_ne_bytes(nk), 20);
-        // Delete 10 (swap-removes 30 into slot 0): GET_NEXT_KEY(20) must still visit 30!
+        // Delete 10 (swap-removes 30 into slot 0): both GET_NEXT_KEY(20) and resumed batch must visit 20 then 30!
         assert_eq!(iter_hash.delete_key(&10u32.to_ne_bytes()), 0);
         assert!(!iter_hash.lookup_copy(&10u32.to_ne_bytes(), &mut val_out));
+        let b_cur2 = iter_hash
+            .batch_lookup_step(b_cur1, false, &mut bk, &mut bv)
+            .expect("iter batch 1")
+            .expect("key 20");
+        assert_eq!(u32::from_ne_bytes(bk), 20);
+        assert_eq!(u32::from_ne_bytes(bv), 200);
+        let b_cur3 = iter_hash
+            .batch_lookup_step(b_cur2, false, &mut bk, &mut bv)
+            .expect("iter batch 2")
+            .expect("key 30");
+        assert_eq!(u32::from_ne_bytes(bk), 30);
+        assert_eq!(u32::from_ne_bytes(bv), 300);
+        assert_eq!(
+            iter_hash
+                .batch_lookup_step(b_cur3, false, &mut bk, &mut bv)
+                .expect("iter batch end"),
+            None
+        );
         assert!(iter_hash.next_key_copy(Some(&20u32.to_ne_bytes()), &mut nk));
         assert_eq!(u32::from_ne_bytes(nk), 30);
         assert!(!iter_hash.next_key_copy(Some(&30u32.to_ne_bytes()), &mut nk));
@@ -20271,8 +20394,10 @@ mod uring_wave4_tests {
             pa.update_prog_slot(1, prog_b_wrong, BPF_ANY),
             Err(SyscallError::EINVAL)
         );
-        // Freezing `PROG_ARRAY` rejects subsequent slot updates and deletes with EPERM.
-        pa.freeze();
+        // Freezing `PROG_ARRAY` rejects subsequent slot updates/deletes with EPERM
+        // and a second freeze with EBUSY.
+        pa.freeze().expect("first prog_array freeze");
+        assert_eq!(pa.freeze(), Err(SyscallError::EBUSY));
         assert_eq!(
             pa.update_prog_slot(1, Arc::clone(&prog_a), BPF_ANY),
             Err(SyscallError::EPERM)
