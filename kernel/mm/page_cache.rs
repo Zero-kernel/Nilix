@@ -4748,8 +4748,21 @@ impl GlobalPageCache {
             self.sync_lru_counts(&lru);
             // Refresh local sweep allowances after reclaim progress without
             // throwing away the Inactive-fallback progress when reclaiming a
-            // batch from Active past pinned Inactive pages.
-            if was_active && owner_cgroup_ids.is_none() && rescued_to_circulation == 0 {
+            // batch from Active past pinned Inactive pages, or throwing away
+            // exhausted ordinary lists when draining owner quarantine victims.
+            if owner_cgroup_ids.is_some() && local_unevictable_rem.is_some() {
+                local_prefer_active = false;
+                local_inactive_rem = Some(0);
+                local_active_rem = Some(0);
+                local_unevictable_rem = Some(
+                    local_unevictable_rem
+                        .unwrap_or(lru.unevictable_count)
+                        .min(lru.unevictable_count),
+                );
+                local_active_cleared_ref = false;
+                local_active_second_pass = false;
+                local_pending_active_rescan = false;
+            } else if was_active && owner_cgroup_ids.is_none() && rescued_to_circulation == 0 {
                 local_prefer_active = true;
                 local_active_rem = Some(lru.active_count);
                 local_active_cleared_ref = false;
@@ -10434,6 +10447,50 @@ mod tests {
         cache.retire_inode(0x9502);
         cache.retire_inode(0x9503);
         assert_eq!(cache.stats().nr_pages, 0);
+
+        // Subtree reclaim after quarantine eviction: 10 clean pages quarantined
+        // while pinned under cgroup 9504, then 100 dirty Inactive pages added
+        // under cgroup 9504 and pins released. `shrink_subtree(&[9504], 10)`
+        // must reclaim all 10 clean quarantined pages without restarting the
+        // 100-page dirty Inactive scan after every victim.
+        let cache_sub = GlobalPageCache::new_with_explicit_cap(128);
+        let mut sub_pinned = alloc::vec::Vec::with_capacity(10);
+        for i in 0..10u64 {
+            let p = find_or_create_page_in(
+                &cache_sub,
+                0x9504,
+                i,
+                9504,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xE3_0000 + i),
+            )
+            .expect("insert subtree quarantined page");
+            p.set_state(PageState::Uptodate);
+            sub_pinned.push(p);
+        }
+        assert_eq!(cache_sub.shrink(1), 0);
+        assert_eq!(cache_sub.unevictable_count(), 10);
+        for i in 0..100u64 {
+            let p = find_or_create_page_in(
+                &cache_sub,
+                0x9505,
+                i,
+                9504,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xE4_0000 + i),
+            )
+            .expect("insert subtree dirty page");
+            p.set_state(PageState::Uptodate);
+            cache_sub.mark_dirty(&p);
+            drop(p);
+        }
+        drop(sub_pinned);
+        assert_eq!(cache_sub.shrink_subtree(&[9504], 10), 10);
+        assert_eq!(cache_sub.unevictable_count(), 0);
+        cache_sub.retire_inode(0x9504);
+        cache_sub.retire_inode(0x9505);
     }
 
     #[test]

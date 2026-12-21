@@ -644,6 +644,45 @@ fn kswapd_sweep_domain_routing(
     )
 }
 
+/// Track bounded `memory.low` breach continuation across `kswapd` rounds so
+/// a skipped `memory.low` candidate cannot resonate back to the Inactive tail
+/// when Pass 1 + Pass 2 step sizes divide the list length (e.g. 56 + 56 = 112).
+///
+/// - When already in breach mode (`was_breach_mode`), decrement remaining
+///   traversal by ordinary non-quarantine scans, or reset to 0 on reclaim/exhaustion.
+/// - When Pass 1 skipped `memory.low` pages and Pass 2 hit its scan cap without
+///   reclaiming (`pass2_ran && pass2_reclaimed == 0 && !pass2_exhausted`), arm
+///   a single bounded traversal covering the remaining `live_inactive_file`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn kswapd_update_file_low_breach(
+    current_remaining: usize,
+    was_breach_mode: bool,
+    pass1_reclaimed: usize,
+    pass1_ordinary_scanned: usize,
+    pass1_exhausted: bool,
+    pass2_ran: bool,
+    pass2_reclaimed: usize,
+    pass2_ordinary_scanned: usize,
+    pass2_exhausted: bool,
+    live_inactive_file: usize,
+) -> usize {
+    if pass1_reclaimed > 0 || pass2_reclaimed > 0 {
+        return 0;
+    }
+    if was_breach_mode {
+        if pass1_exhausted {
+            0
+        } else {
+            current_remaining.saturating_sub(pass1_ordinary_scanned)
+        }
+    } else if pass2_ran && !pass2_exhausted {
+        live_inactive_file.saturating_sub(pass2_ordinary_scanned)
+    } else {
+        0
+    }
+}
+
 /// Choose the per-round `Unevictable` quarantine probe budget from the
 /// remaining file scan budget after Active aging:
 /// - For budgets `>= 4`, allocate `min(4, after_age_budget / 4)`.
@@ -857,6 +896,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
     let mut sweep_budget = KswapdSweepBudget::default();
     let mut sweep_zero_debit_retries: u8 = 0;
     let mut anon_stalled_file_fallback = false;
+    let mut file_low_breach_remaining: usize = 0;
     let mut unev_small_budget_turn = false;
 
     while KSWAPD_GEN.load(Ordering::Acquire) == gen
@@ -889,6 +929,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             sweep_budget.clear();
             sweep_zero_debit_retries = 0;
             anon_stalled_file_fallback = false;
+            file_low_breach_remaining = 0;
             if !backoff_required {
                 let now_ms = crate::time::current_timestamp_ms();
                 let trim_due = proactive_trim_backoff_until_ms == 0
@@ -1187,11 +1228,12 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                             mm::page_cache::probe_unevictable_budgeted(unev_probe_budget, true);
                         let evict_budget = after_age_budget.saturating_sub(unev_probed);
                         let file_target = target.saturating_sub(freed);
+                        let pass1_ignore_low = file_low_breach_remaining > 0;
                         let out = mm::page_cache::reclaim_pages_budgeted_with_low(
                             file_target,
                             evict_budget,
                             false,
-                            false,
+                            pass1_ignore_low,
                         );
                         (
                             aged_scanned,
@@ -1206,6 +1248,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         out.exhausted = true;
                         (0, 0, 0, 0, 0, out)
                     };
+                let pass1_was_breach = file_budget > 0 && file_low_breach_remaining > 0;
                 lru_stolen = lru_stolen.saturating_add(out.reclaimed);
                 freed = freed.saturating_add(out.reclaimed);
 
@@ -1228,6 +1271,9 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let mut extra_file_scanned = 0usize;
                 let mut extra_unev_scanned = 0usize;
                 let mut extra_file_promoted = 0usize;
+                let mut file_pass2_ran = false;
+                let mut file_pass2_reclaimed = 0usize;
+                let mut file_pass2_exhausted = false;
                 if freed < target
                     && (out.low_protected_skipped > 0
                         || anon_low_skipped > 0
@@ -1240,6 +1286,9 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                             false,
                             true,
                         );
+                        file_pass2_ran = true;
+                        file_pass2_reclaimed = out2.reclaimed;
+                        file_pass2_exhausted = out2.exhausted;
                         extra_file_scanned = extra_file_scanned.saturating_add(out2.scanned);
                         extra_unev_scanned =
                             extra_unev_scanned.saturating_add(out2.unevictable_scanned);
@@ -1273,6 +1322,23 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         }
                     }
                 }
+                if freed > 0 {
+                    file_low_breach_remaining = 0;
+                } else if pass1_was_breach || file_pass2_ran {
+                    let (_, live_inact_file, _) = mm::page_cache::lru_list_counts();
+                    file_low_breach_remaining = kswapd_update_file_low_breach(
+                        file_low_breach_remaining,
+                        pass1_was_breach,
+                        out.reclaimed,
+                        out.scanned.saturating_sub(out.unevictable_scanned),
+                        out.exhausted,
+                        file_pass2_ran,
+                        file_pass2_reclaimed,
+                        extra_file_scanned.saturating_sub(extra_unev_scanned),
+                        file_pass2_exhausted,
+                        live_inact_file,
+                    );
+                }
 
                 if freed < target {
                     freed = freed.saturating_add(mm::reclaim_slab_caches_budgeted(target - freed));
@@ -1286,6 +1352,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     || out.promoted > 0
                     || anon_more_work
                     || anon_stalled_file_fallback
+                    || file_low_breach_remaining > 0
                     || (anon_aged_scanned > 0 && allow_anon && has_swap && swappiness > 0)
                     || flushed > 0;
                 let file_scanned = aged_scanned
@@ -1324,6 +1391,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             backoff_required = false;
             sweep_budget.clear();
             sweep_zero_debit_retries = 0;
+            file_low_breach_remaining = 0;
             KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
             let post_stats = mm::FrameAllocator::new().stats();
             let post_wm =
@@ -2261,6 +2329,48 @@ mod tests {
         assert_eq!(
             b16.classify_post_debit(d16_2, &mut r16),
             KswapdSweepStep::ContinueYield
+        );
+
+        // Case 17: 112 Inactive pages (1 clean memory.low at tail + 111
+        // memory.min) with 4 pinned quarantine entries -> 56-scan Pass 1 skips
+        // the low page and 56-scan Pass 2 rotates the 112-entry list back to
+        // its original order. `kswapd_update_file_low_breach` retains 56 breach
+        // scans into Round 2 so Round 2 immediately reaches and evicts the
+        // skipped memory.low page instead of repeating forever.
+        let breach_after_r1 =
+            kswapd_update_file_low_breach(0, false, 0, 56, false, true, 0, 56, false, 112);
+        assert_eq!(breach_after_r1, 56);
+        // Round 2 runs directly in breach mode and evicts the low page -> clears to 0.
+        assert_eq!(
+            kswapd_update_file_low_breach(
+                breach_after_r1,
+                true,
+                1,
+                1,
+                false,
+                false,
+                0,
+                0,
+                false,
+                111
+            ),
+            0
+        );
+        // If no page is reclaimable even in breach mode, breach drains to 0 in 1 pass.
+        assert_eq!(
+            kswapd_update_file_low_breach(
+                breach_after_r1,
+                true,
+                0,
+                56,
+                false,
+                false,
+                0,
+                0,
+                false,
+                112
+            ),
+            0
         );
     }
 }
