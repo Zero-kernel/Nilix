@@ -14243,6 +14243,38 @@ impl BpfRingBufBacking {
     }
 }
 
+/// Backing storage for `BpfMapState` entries plus a monotonic LRU recency clock.
+/// Storing the recency tick on each entry keeps vector positions stable across
+/// intervening lookups and updates so batch cursors never skip or duplicate keys.
+pub struct BpfMapEntries {
+    pub items: mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>, u64)>,
+    pub lru_clock: u64,
+}
+
+impl BpfMapEntries {
+    pub fn new() -> Self {
+        Self {
+            items: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            lru_clock: 0,
+        }
+    }
+
+    pub fn from_items(
+        items: mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>, u64)>,
+    ) -> Self {
+        Self {
+            items,
+            lru_clock: 0,
+        }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock
+    }
+}
+
 pub struct BpfMapState {
     pub id: u32,
     pub map_type: u32,
@@ -14262,7 +14294,7 @@ pub struct BpfMapState {
     pub owner_net_ns_id: u64,
     /// Permanently frozen via `BPF_MAP_FREEZE` (blocks all userspace mutations with `EPERM`).
     pub frozen: AtomicBool,
-    pub entries: spin::Mutex<mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>>,
+    pub entries: spin::Mutex<BpfMapEntries>,
     pub prog_slots: spin::Mutex<mm::AdmittedVec<Option<Arc<BpfProgState>>>>,
     pub ringbuf: spin::Once<BpfRingBufBacking>,
     pub ringbuf_bytes: AtomicU64,
@@ -14479,8 +14511,8 @@ impl BpfMapState {
         }
         let (popped, retired_cap) = {
             let mut entries = self.entries.lock();
-            let item = entries.remove_retaining_capacity(0);
-            if let Some((_, ref payload)) = item {
+            let item = entries.items.remove_retaining_capacity(0);
+            if let Some((_, ref payload, _)) = item {
                 let len = payload.len() as u64;
                 let _ =
                     self.ringbuf_bytes
@@ -14488,11 +14520,11 @@ impl BpfMapState {
                             Some(cur.saturating_sub(len))
                         });
             }
-            let retired = entries.take_empty_capacity();
+            let retired = entries.items.take_empty_capacity();
             (item, retired)
         };
         drop(retired_cap);
-        popped.map(|(empty_k, payload)| {
+        popped.map(|(empty_k, payload, _)| {
             drop(empty_k);
             payload
         })
@@ -14519,7 +14551,7 @@ impl BpfMapState {
         let mut entries = self.entries.lock();
         if self.is_array_like() {
             let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]) as usize;
-            if let Some((k, v)) = entries.as_slice().get(idx) {
+            if let Some((k, v, _)) = entries.items.as_slice().get(idx) {
                 if k.as_slice() == key {
                     out.copy_from_slice(v.as_slice());
                     return true;
@@ -14527,15 +14559,15 @@ impl BpfMapState {
             }
         }
         if let Some(pos) = entries
+            .items
             .as_slice()
             .iter()
-            .position(|(k, _)| k.as_slice() == key)
+            .position(|(k, _, _)| k.as_slice() == key)
         {
-            out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
-            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                if let Some(item) = entries.remove_retaining_capacity(pos) {
-                    let _ = entries.push_reserved(item);
-                }
+            out.copy_from_slice(entries.items.as_slice()[pos].1.as_slice());
+            if self.map_type == BPF_MAP_TYPE_LRU_HASH {
+                let tick = entries.next_tick();
+                entries.items.as_mut_slice()[pos].2 = tick;
             }
             true
         } else if self.is_array_like() {
@@ -14565,15 +14597,16 @@ impl BpfMapState {
                 return Err(SyscallError::EPERM);
             }
             let Some(pos) = entries
+                .items
                 .as_slice()
                 .iter()
-                .position(|(k, _)| k.as_slice() == key)
+                .position(|(k, _, _)| k.as_slice() == key)
             else {
                 return Err(SyscallError::ENOENT);
             };
-            out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
-            let removed = entries.remove_retaining_capacity(pos);
-            let retired_cap = entries.take_empty_capacity();
+            out.copy_from_slice(entries.items.as_slice()[pos].1.as_slice());
+            let removed = entries.items.remove_retaining_capacity(pos);
+            let retired_cap = entries.items.take_empty_capacity();
             (removed, retired_cap)
         };
         drop(removed);
@@ -14609,15 +14642,15 @@ impl BpfMapState {
                 if self.frozen.load(Ordering::Acquire) {
                     return Err(SyscallError::EPERM);
                 }
-                if entries.is_empty() {
+                if entries.items.is_empty() {
                     return Ok(None);
                 }
                 // O(1) tail pop avoids shifting the whole hash backing on every step.
-                let last = entries.len() - 1;
-                key_out.copy_from_slice(entries.as_slice()[last].0.as_slice());
-                val_out.copy_from_slice(entries.as_slice()[last].1.as_slice());
-                let removed = entries.remove_retaining_capacity(last);
-                let retired_cap = entries.take_empty_capacity();
+                let last = entries.items.len() - 1;
+                key_out.copy_from_slice(entries.items.as_slice()[last].0.as_slice());
+                val_out.copy_from_slice(entries.items.as_slice()[last].1.as_slice());
+                let removed = entries.items.remove_retaining_capacity(last);
+                let retired_cap = entries.items.take_empty_capacity();
                 (removed, retired_cap)
             };
             drop(removed);
@@ -14645,16 +14678,17 @@ impl BpfMapState {
             let kbytes = cursor.to_ne_bytes();
             key_out.copy_from_slice(&kbytes);
             let entries = self.entries.lock();
-            if let Some((k, v)) = entries.as_slice().get(cursor as usize) {
+            if let Some((k, v, _)) = entries.items.as_slice().get(cursor as usize) {
                 if k.as_slice() == kbytes {
                     val_out.copy_from_slice(v.as_slice());
                     return Ok(Some(cursor.saturating_add(1)));
                 }
             }
-            if let Some((_, v)) = entries
+            if let Some((_, v, _)) = entries
+                .items
                 .as_slice()
                 .iter()
-                .find(|(k, _)| k.as_slice() == kbytes)
+                .find(|(k, _, _)| k.as_slice() == kbytes)
             {
                 val_out.copy_from_slice(v.as_slice());
             } else {
@@ -14663,9 +14697,10 @@ impl BpfMapState {
             return Ok(Some(cursor.saturating_add(1)));
         }
 
-        // Hash-family non-deleting batch lookup: read in place without mutating LRU order.
+        // Hash-family non-deleting batch lookup: read in stable slot order without
+        // mutating LRU recency ticks (and unaffected by intervening LRU promotions).
         let entries = self.entries.lock();
-        let Some((k, v)) = entries.as_slice().get(cursor as usize) else {
+        let Some((k, v, _)) = entries.items.as_slice().get(cursor as usize) else {
             return Ok(None);
         };
         key_out.copy_from_slice(k.as_slice());
@@ -14692,7 +14727,7 @@ impl BpfMapState {
         {
             return Err(SyscallError::EINVAL);
         }
-        if self.is_array_like() {
+        let array_idx = if self.is_array_like() {
             if flags == BPF_NOEXIST {
                 return Err(SyscallError::EEXIST);
             }
@@ -14705,14 +14740,17 @@ impl BpfMapState {
             if idx >= self.max_entries {
                 return Err(SyscallError::E2BIG);
             }
-        }
+            Some(idx as usize)
+        } else {
+            None
+        };
         let mut key_opt = Some(key_owned);
         let mut val_opt = Some(val_owned);
         let mut prepared: Option<
-            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>,
+            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>, u64)>,
         > = None;
         loop {
-            let mut drop_pair: Option<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)> = None;
+            let mut drop_pair: Option<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>, u64)> = None;
             let mut drop_val: Option<mm::AdmittedVec<u8>> = None;
             let mut retired_cap = None;
             let mut need_cap = 0usize;
@@ -14722,53 +14760,77 @@ impl BpfMapState {
                     Some(Err(SyscallError::EPERM))
                 } else {
                     let key_bytes = key_opt.as_ref().unwrap().as_slice();
-                    if let Some(pos) = entries
-                        .as_slice()
-                        .iter()
-                        .position(|(k, _)| k.as_slice() == key_bytes)
-                    {
+                    // O(1) indexed lookup for dense array-like maps with fallback for sparse backing.
+                    let existing_pos = array_idx
+                        .and_then(|idx| {
+                            entries
+                                .items
+                                .as_slice()
+                                .get(idx)
+                                .filter(|(k, _, _)| k.as_slice() == key_bytes)
+                                .map(|_| idx)
+                        })
+                        .or_else(|| {
+                            entries
+                                .items
+                                .as_slice()
+                                .iter()
+                                .position(|(k, _, _)| k.as_slice() == key_bytes)
+                        });
+                    if let Some(pos) = existing_pos {
                         if flags == BPF_NOEXIST {
                             Some(Err(SyscallError::EEXIST))
                         } else {
                             let new_val = val_opt.take().unwrap();
-                            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                                if let Some((existing_k, old_v)) =
-                                    entries.remove_retaining_capacity(pos)
-                                {
-                                    drop_val = Some(old_v);
-                                    let _ = entries.push_reserved((existing_k, new_val));
-                                }
-                            } else {
-                                drop_val = Some(core::mem::replace(
-                                    &mut entries.as_mut_slice()[pos].1,
-                                    new_val,
-                                ));
+                            drop_val = Some(core::mem::replace(
+                                &mut entries.items.as_mut_slice()[pos].1,
+                                new_val,
+                            ));
+                            if self.map_type == BPF_MAP_TYPE_LRU_HASH {
+                                let tick = entries.next_tick();
+                                entries.items.as_mut_slice()[pos].2 = tick;
                             }
                             Some(Ok(()))
                         }
                     } else if flags == BPF_EXIST && !self.is_array_like() {
                         Some(Err(SyscallError::ENOENT))
-                    } else if entries.len() >= self.max_entries as usize {
-                        if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
-                            drop_pair = entries.remove_retaining_capacity(0);
+                    } else if entries.items.len() >= self.max_entries as usize {
+                        if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.items.is_empty() {
+                            let evict_pos = entries
+                                .items
+                                .as_slice()
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, (_, _, tick))| *tick)
+                                .map(|(i, _)| i)
+                                .unwrap_or(0);
+                            let tick = entries.next_tick();
                             let k = key_opt.take().unwrap();
                             let v = val_opt.take().unwrap();
-                            let _ = entries.push_reserved((k, v));
+                            drop_pair = Some(core::mem::replace(
+                                &mut entries.items.as_mut_slice()[evict_pos],
+                                (k, v, tick),
+                            ));
                             Some(Ok(()))
                         } else {
                             Some(Err(SyscallError::E2BIG))
                         }
                     } else {
-                        let required = entries.len() + 1;
-                        if entries.capacity() < required {
+                        let required = entries.items.len() + 1;
+                        if entries.items.capacity() < required {
                             if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
                                 let prep = prepared.take().unwrap();
-                                match entries.install_prepared_deferred(prep) {
+                                match entries.items.install_prepared_deferred(prep) {
                                     Ok(old) => {
                                         retired_cap = Some(old);
+                                        let tick = if self.map_type == BPF_MAP_TYPE_LRU_HASH {
+                                            entries.next_tick()
+                                        } else {
+                                            0
+                                        };
                                         let k = key_opt.take().unwrap();
                                         let v = val_opt.take().unwrap();
-                                        let _ = entries.push_reserved((k, v));
+                                        let _ = entries.items.push_reserved((k, v, tick));
                                         Some(Ok(()))
                                     }
                                     Err(_) => Some(Err(SyscallError::ENOMEM)),
@@ -14778,9 +14840,14 @@ impl BpfMapState {
                                 None
                             }
                         } else {
+                            let tick = if self.map_type == BPF_MAP_TYPE_LRU_HASH {
+                                entries.next_tick()
+                            } else {
+                                0
+                            };
                             let k = key_opt.take().unwrap();
                             let v = val_opt.take().unwrap();
-                            let _ = entries.push_reserved((k, v));
+                            let _ = entries.items.push_reserved((k, v, tick));
                             Some(Ok(()))
                         }
                     }
@@ -14823,7 +14890,7 @@ impl BpfMapState {
         {
             return Err(SyscallError::EINVAL);
         }
-        if self.map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
+        let array_idx = if self.map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
             if flags == BPF_NOEXIST {
                 return Err(SyscallError::EEXIST);
             }
@@ -14831,7 +14898,10 @@ impl BpfMapState {
             if idx >= self.max_entries {
                 return Err(SyscallError::E2BIG);
             }
-        }
+            Some(idx as usize)
+        } else {
+            None
+        };
         let ncpus = self.num_cpus.max(1) as usize;
         let cpu_idx = (cpu_id as usize) % ncpus;
         let stride = bpf_percpu_stride(self.value_size);
@@ -14840,15 +14910,27 @@ impl BpfMapState {
 
         {
             let mut entries = self.entries.lock();
-            if let Some(pos) = entries
-                .as_slice()
-                .iter()
-                .position(|(k, _)| k.as_slice() == key)
-            {
+            let existing_pos = array_idx
+                .and_then(|idx| {
+                    entries
+                        .items
+                        .as_slice()
+                        .get(idx)
+                        .filter(|(k, _, _)| k.as_slice() == key)
+                        .map(|_| idx)
+                })
+                .or_else(|| {
+                    entries
+                        .items
+                        .as_slice()
+                        .iter()
+                        .position(|(k, _, _)| k.as_slice() == key)
+                });
+            if let Some(pos) = existing_pos {
                 if flags == BPF_NOEXIST {
                     return Err(SyscallError::EEXIST);
                 }
-                entries.as_mut_slice()[pos].1.as_mut_slice()[slot_off..slot_off + vsz]
+                entries.items.as_mut_slice()[pos].1.as_mut_slice()[slot_off..slot_off + vsz]
                     .copy_from_slice(val);
                 return Ok(());
             }
@@ -14867,40 +14949,54 @@ impl BpfMapState {
         let mut key_opt = Some(key_owned);
         let mut val_opt = Some(full_val);
         let mut prepared: Option<
-            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>,
+            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>, u64)>,
         > = None;
         loop {
             let mut retired_cap = None;
             let mut need_cap = 0usize;
             let res = {
                 let mut entries = self.entries.lock();
-                if let Some(pos) = entries
-                    .as_slice()
-                    .iter()
-                    .position(|(k, _)| k.as_slice() == key)
-                {
+                let existing_pos = array_idx
+                    .and_then(|idx| {
+                        entries
+                            .items
+                            .as_slice()
+                            .get(idx)
+                            .filter(|(k, _, _)| k.as_slice() == key)
+                            .map(|_| idx)
+                    })
+                    .or_else(|| {
+                        entries
+                            .items
+                            .as_slice()
+                            .iter()
+                            .position(|(k, _, _)| k.as_slice() == key)
+                    });
+                if let Some(pos) = existing_pos {
                     if flags == BPF_NOEXIST {
                         Some(Err(SyscallError::EEXIST))
                     } else {
-                        entries.as_mut_slice()[pos].1.as_mut_slice()[slot_off..slot_off + vsz]
+                        entries.items.as_mut_slice()[pos].1.as_mut_slice()
+                            [slot_off..slot_off + vsz]
                             .copy_from_slice(val);
                         Some(Ok(()))
                     }
                 } else if flags == BPF_EXIST && self.map_type == BPF_MAP_TYPE_PERCPU_HASH {
                     Some(Err(SyscallError::ENOENT))
-                } else if entries.len() >= self.max_entries as usize {
+                } else if entries.items.len() >= self.max_entries as usize {
                     Some(Err(SyscallError::E2BIG))
                 } else {
-                    let required = entries.len() + 1;
-                    if entries.capacity() < required {
+                    let required = entries.items.len() + 1;
+                    if entries.items.capacity() < required {
                         if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
                             let prep = prepared.take().unwrap();
-                            match entries.install_prepared_deferred(prep) {
+                            match entries.items.install_prepared_deferred(prep) {
                                 Ok(old) => {
                                     retired_cap = Some(old);
-                                    let _ = entries.push_reserved((
+                                    let _ = entries.items.push_reserved((
                                         key_opt.take().unwrap(),
                                         val_opt.take().unwrap(),
+                                        0,
                                     ));
                                     Some(Ok(()))
                                 }
@@ -14911,8 +15007,11 @@ impl BpfMapState {
                             None
                         }
                     } else {
-                        let _ = entries
-                            .push_reserved((key_opt.take().unwrap(), val_opt.take().unwrap()));
+                        let _ = entries.items.push_reserved((
+                            key_opt.take().unwrap(),
+                            val_opt.take().unwrap(),
+                            0,
+                        ));
                         Some(Ok(()))
                     }
                 }
@@ -14952,14 +15051,15 @@ impl BpfMapState {
                 return Err(SyscallError::EPERM);
             }
             let Some(pos) = entries
+                .items
                 .as_slice()
                 .iter()
-                .position(|(k, _)| k.as_slice() == key)
+                .position(|(k, _, _)| k.as_slice() == key)
             else {
                 return Err(SyscallError::ENOENT);
             };
-            let item = entries.remove_retaining_capacity(pos);
-            let retired = entries.take_empty_capacity();
+            let item = entries.items.remove_retaining_capacity(pos);
+            let retired = entries.items.take_empty_capacity();
             (item, retired)
         };
         drop(removed);
@@ -15368,7 +15468,7 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         let mut entries = self.entries.lock();
         if self.is_array_like() {
             let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]) as usize;
-            if let Some((k, v)) = entries.as_slice().get(idx) {
+            if let Some((k, v, _)) = entries.items.as_slice().get(idx) {
                 if k.as_slice() == key {
                     if self.is_percpu() {
                         let ncpus = self.num_cpus.max(1) as usize;
@@ -15385,9 +15485,10 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             }
         }
         if let Some(pos) = entries
+            .items
             .as_slice()
             .iter()
-            .position(|(k, _)| k.as_slice() == key)
+            .position(|(k, _, _)| k.as_slice() == key)
         {
             if self.is_percpu() {
                 let ncpus = self.num_cpus.max(1) as usize;
@@ -15395,14 +15496,13 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
                 let stride = bpf_percpu_stride(self.value_size);
                 let off = cpu_idx * stride;
                 let vsz = self.value_size as usize;
-                out.copy_from_slice(&entries.as_slice()[pos].1.as_slice()[off..off + vsz]);
+                out.copy_from_slice(&entries.items.as_slice()[pos].1.as_slice()[off..off + vsz]);
             } else {
-                out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
+                out.copy_from_slice(entries.items.as_slice()[pos].1.as_slice());
             }
-            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                if let Some(item) = entries.remove_retaining_capacity(pos) {
-                    let _ = entries.push_reserved(item);
-                }
+            if self.map_type == BPF_MAP_TYPE_LRU_HASH {
+                let tick = entries.next_tick();
+                entries.items.as_mut_slice()[pos].2 = tick;
             }
             true
         } else if self.is_array_like() {
@@ -15483,7 +15583,7 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         };
         let mut payload_opt = Some(payload);
         let mut prepared: Option<
-            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>,
+            mm::PreparedAdmittedVecCapacity<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>, u64)>,
         > = None;
         loop {
             let mut retired_cap = None;
@@ -15492,20 +15592,23 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
                 let mut entries = self.entries.lock();
                 let cur_bytes = self.ringbuf_bytes.load(Ordering::Acquire);
                 let new_bytes = cur_bytes.saturating_add(data.len() as u64);
-                if entries.len() >= BPF_RINGBUF_MAX_RECORDS || new_bytes > self.max_entries as u64 {
+                if entries.items.len() >= BPF_RINGBUF_MAX_RECORDS
+                    || new_bytes > self.max_entries as u64
+                {
                     Some(SyscallError::EAGAIN as i64)
                 } else {
-                    let required = entries.len() + 1;
-                    if entries.capacity() < required {
+                    let required = entries.items.len() + 1;
+                    if entries.items.capacity() < required {
                         if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
                             let prep = prepared.take().unwrap();
-                            match entries.install_prepared_deferred(prep) {
+                            match entries.items.install_prepared_deferred(prep) {
                                 Ok(old) => {
                                     retired_cap = Some(old);
                                     let p = payload_opt.take().unwrap();
-                                    let _ = entries.push_reserved((
+                                    let _ = entries.items.push_reserved((
                                         mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                                         p,
+                                        0,
                                     ));
                                     self.ringbuf_bytes.store(new_bytes, Ordering::Release);
                                     Some(0)
@@ -15518,8 +15621,11 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
                         }
                     } else {
                         let p = payload_opt.take().unwrap();
-                        let _ = entries
-                            .push_reserved((mm::AdmittedVec::new(mm::HeapClass::CoreProcess), p));
+                        let _ = entries.items.push_reserved((
+                            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                            p,
+                            0,
+                        ));
                         self.ringbuf_bytes.store(new_bytes, Ordering::Release);
                         Some(0)
                     }
@@ -15589,9 +15695,10 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             return false;
         };
         if let Some(pos) = entries
+            .items
             .as_slice()
             .iter()
-            .position(|(k, _)| k.as_slice() == key)
+            .position(|(k, _, _)| k.as_slice() == key)
         {
             if self.is_percpu() {
                 let ncpus = self.num_cpus.max(1) as usize;
@@ -15599,9 +15706,9 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
                 let stride = bpf_percpu_stride(self.value_size);
                 let off = cpu_idx * stride;
                 let vsz = self.value_size as usize;
-                out.copy_from_slice(&entries.as_slice()[pos].1.as_slice()[off..off + vsz]);
+                out.copy_from_slice(&entries.items.as_slice()[pos].1.as_slice()[off..off + vsz]);
             } else {
-                out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
+                out.copy_from_slice(entries.items.as_slice()[pos].1.as_slice());
             }
             true
         } else if self.is_array_like() {
@@ -15632,10 +15739,11 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         let Some(mut entries) = self.entries.try_lock() else {
             return SyscallError::EAGAIN as i64;
         };
-        if let Some((_, existing_val)) = entries
+        if let Some((_, existing_val, _)) = entries
+            .items
             .as_mut_slice()
             .iter_mut()
-            .find(|(k, _)| k.as_slice() == key)
+            .find(|(k, _, _)| k.as_slice() == key)
         {
             if flags == BPF_NOEXIST {
                 return SyscallError::EEXIST as i64;
@@ -16911,7 +17019,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             }
             let can_read = (map_flags & BPF_F_WRONLY) == 0;
             let can_write = (map_flags & BPF_F_RDONLY) == 0;
-            let mut entries: mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)> =
+            let mut entries: mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>, u64)> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             if matches!(
                 map_type,
@@ -16941,7 +17049,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     let v =
                         mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, val_storage_len)
                             .map_err(|_| SyscallError::ENOMEM)?;
-                    entries.try_push((k, v)).map_err(|_| SyscallError::ENOMEM)?;
+                    entries
+                        .try_push((k, v, 0))
+                        .map_err(|_| SyscallError::ENOMEM)?;
                 }
             }
             let mut prog_slots: mm::AdmittedVec<Option<Arc<BpfProgState>>> =
@@ -16980,7 +17090,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 owner_prog_type: AtomicU32::new(0),
                 owner_net_ns_id,
                 frozen: AtomicBool::new(false),
-                entries: spin::Mutex::new(entries),
+                entries: spin::Mutex::new(BpfMapEntries::from_items(entries)),
                 prog_slots: spin::Mutex::new(prog_slots),
                 ringbuf: ringbuf_once,
                 ringbuf_bytes: AtomicU64::new(0),
@@ -17176,15 +17286,16 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 let target_idx = match cur_key {
                     None => 0,
                     Some(ref ck) => match entries
+                        .items
                         .as_slice()
                         .iter()
-                        .position(|(k, _)| k.as_slice() == ck.as_slice())
+                        .position(|(k, _, _)| k.as_slice() == ck.as_slice())
                     {
                         Some(pos) => pos + 1,
                         None => 0,
                     },
                 };
-                if let Some((k, _)) = entries.as_slice().get(target_idx) {
+                if let Some((k, _, _)) = entries.items.as_slice().get(target_idx) {
                     next_k.as_mut_slice().copy_from_slice(k.as_slice());
                     true
                 } else {
@@ -18284,7 +18395,8 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if val_ptr.is_null() {
                 return Err(SyscallError::EFAULT);
             }
-            validate_user_ptr_mut(val_ptr, val_len)?;
+            // Verify user destination pages are mapped and writable before removing the key.
+            super::memory::verify_user_memory(val_ptr as *const u8, val_len, true)?;
             let mut key =
                 mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
                     .map_err(|_| SyscallError::ENOMEM)?;
@@ -18428,13 +18540,13 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             validate_user_ptr_mut(keys_ptr, total_kbytes)?;
             validate_user_ptr_mut(values_ptr, total_vbytes)?;
             if !out_batch_ptr.is_null() {
-                validate_user_ptr_mut(out_batch_ptr, 4)?;
+                super::memory::verify_user_memory(out_batch_ptr as *const u8, 4, true)?;
             }
             if size >= 36 {
                 let cnt_ptr = (attr_ptr as usize)
                     .checked_add(32)
                     .ok_or(SyscallError::EFAULT)? as *mut u8;
-                validate_user_ptr_mut(cnt_ptr, 4)?;
+                super::memory::verify_user_memory(cnt_ptr as *const u8, 4, true)?;
             }
 
             let mut cursor = if in_batch_ptr.is_null() {
@@ -18452,6 +18564,22 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let mut done = 0u32;
             let mut reached_end = false;
             while done < capped_req {
+                let kdst = (keys_ptr as usize)
+                    .checked_add((done as usize) * ksz)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                let vdst = (values_ptr as usize)
+                    .checked_add((done as usize) * vsz)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                if is_delete {
+                    if let Err(e) = super::memory::verify_user_memory(kdst as *const u8, ksz, true)
+                        .and_then(|()| {
+                            super::memory::verify_user_memory(vdst as *const u8, vsz, true)
+                        })
+                    {
+                        let _ = write_count(done);
+                        return Err(e);
+                    }
+                }
                 match st.batch_lookup_step(
                     cursor,
                     is_delete,
@@ -18459,14 +18587,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     val_buf.as_mut_slice(),
                 ) {
                     Ok(Some(next_cur)) => {
-                        let kdst = (keys_ptr as usize)
-                            .checked_add((done as usize) * ksz)
-                            .ok_or(SyscallError::EFAULT)?
-                            as *mut u8;
-                        let vdst = (values_ptr as usize)
-                            .checked_add((done as usize) * vsz)
-                            .ok_or(SyscallError::EFAULT)?
-                            as *mut u8;
                         if let Err(e) = copy_to_user(kdst, key_buf.as_slice())
                             .and_then(|()| copy_to_user(vdst, val_buf.as_slice()))
                         {
@@ -19173,7 +19293,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
@@ -19201,10 +19321,9 @@ mod uring_wave4_tests {
         assert!(lru.lookup_copy(&3u32.to_ne_bytes(), &mut val_out));
         assert_eq!(u32::from_ne_bytes(val_out), 30);
 
-        // 1a. Non-deleting `batch_lookup_step` on `LRU_HASH` walks all entries without
-        // disturbing LRU order (key 1 is older than key 3 after the lookups above),
-        // `lookup_and_delete_full_copy` atomically pops a single key, and `BPF_MAP_FREEZE`
-        // blocks all userspace mutations while keeping reads & in-program runtime writes active.
+        // 1a. Non-deleting `batch_lookup_step` on `LRU_HASH` walks all entries in stable
+        // slot order independent of LRU recency promotion (an intervening `lookup_full_copy`
+        // must neither duplicate key 1 nor skip key 3), without disturbing LRU recency itself.
         let mut bk = [0u8; 4];
         let mut bv = [0u8; 4];
         let c1 = lru
@@ -19214,6 +19333,9 @@ mod uring_wave4_tests {
         assert_eq!(c1, 1);
         assert_eq!(u32::from_ne_bytes(bk), 1);
         assert_eq!(u32::from_ne_bytes(bv), 10);
+        // Intervening lookup promotes key 1 to MRU; batch cursor 1 must still visit key 3!
+        assert!(lru.lookup_full_copy(&1u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(u32::from_ne_bytes(val_out), 10);
         let c2 = lru
             .batch_lookup_step(c1, false, &mut bk, &mut bv)
             .expect("batch step 1")
@@ -19226,20 +19348,21 @@ mod uring_wave4_tests {
                 .expect("batch end"),
             None
         );
-        // Inserting key 4 must still evict key 1 (proving batch lookup didn't promote key 1 to MRU).
+        // Key 3 is now least-recently-used (batch step 1 did NOT promote key 3 over key 1),
+        // so inserting key 4 must evict key 3 while retaining key 1 and key 4.
         assert_eq!(
             lru.update_copy(&4u32.to_ne_bytes(), &40u32.to_ne_bytes(), BPF_ANY),
             0
         );
-        assert!(!lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
-        // `lookup_and_delete_full_copy` pops key 3 and returns ENOENT on repeat.
+        assert!(!lru.lookup_copy(&3u32.to_ne_bytes(), &mut val_out));
+        // `lookup_and_delete_full_copy` pops key 1 and returns ENOENT on repeat.
         assert_eq!(
-            lru.lookup_and_delete_full_copy(&3u32.to_ne_bytes(), &mut val_out),
+            lru.lookup_and_delete_full_copy(&1u32.to_ne_bytes(), &mut val_out),
             Ok(())
         );
-        assert_eq!(u32::from_ne_bytes(val_out), 30);
+        assert_eq!(u32::from_ne_bytes(val_out), 10);
         assert_eq!(
-            lru.lookup_and_delete_full_copy(&3u32.to_ne_bytes(), &mut val_out),
+            lru.lookup_and_delete_full_copy(&1u32.to_ne_bytes(), &mut val_out),
             Err(SyscallError::ENOENT)
         );
         // Deleting batch step drains remaining entries in O(1) tail-pop order, then returns Ok(None).
@@ -19322,7 +19445,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
@@ -19467,7 +19590,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
@@ -19585,7 +19708,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
@@ -19627,7 +19750,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
@@ -19702,7 +19825,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
             prog_slots: spin::Mutex::new(slots),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
@@ -19870,7 +19993,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: rb_once,
             ringbuf_bytes: AtomicU64::new(0),
@@ -19950,7 +20073,7 @@ mod uring_wave4_tests {
         let v0 =
             mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &0u64.to_ne_bytes())
                 .expect("v0");
-        init_entries.try_push((k0, v0)).expect("push slot 0");
+        init_entries.try_push((k0, v0, 0)).expect("push slot 0");
         let result_map = Arc::try_new(BpfMapState {
             id: 9201,
             map_type: BPF_MAP_TYPE_ARRAY,
@@ -19964,7 +20087,7 @@ mod uring_wave4_tests {
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
             frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(init_entries),
+            entries: spin::Mutex::new(BpfMapEntries::from_items(init_entries)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
@@ -20903,7 +21026,7 @@ mod uring_wave4_tests {
             )
             .expect("k");
             let v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 8).expect("v");
-            assert!(entries.try_push((k, v)).is_ok());
+            assert!(entries.try_push((k, v, 0)).is_ok());
         }
         use crate::ebpf::BpfMapRuntime;
         let map = Arc::try_new(BpfMapState {
@@ -20916,7 +21039,7 @@ mod uring_wave4_tests {
             num_cpus: 1,
             uref: AtomicUsize::new(0),
             name: *b"tramp_out\0\0\0\0\0\0\0",
-            entries: spin::Mutex::new(entries),
+            entries: spin::Mutex::new(BpfMapEntries::from_items(entries)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
@@ -21045,7 +21168,7 @@ mod uring_wave4_tests {
                     &val.to_ne_bytes(),
                 )
                 .expect("v");
-                assert!(entries.try_push((k, v)).is_ok());
+                assert!(entries.try_push((k, v, 0)).is_ok());
             }
             Arc::try_new(BpfMapState {
                 id,
@@ -21057,7 +21180,7 @@ mod uring_wave4_tests {
                 num_cpus: 1,
                 uref: AtomicUsize::new(0),
                 name: [0u8; 16],
-                entries: spin::Mutex::new(entries),
+                entries: spin::Mutex::new(BpfMapEntries::from_items(entries)),
                 prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
                 owner_prog_type: AtomicU32::new(0),
                 owner_net_ns_id: 0,
