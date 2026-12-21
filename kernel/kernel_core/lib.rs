@@ -101,6 +101,7 @@ pub mod khugepaged;
 pub mod kstack_flush;
 pub mod kswapd;
 pub mod kthread;
+pub mod livepatch_ops;
 #[cfg(feature = "mitigation_probe")]
 mod mitigation_probe;
 pub mod mount_namespace;

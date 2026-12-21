@@ -878,13 +878,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Report the capability actually available to callers.
     if !livepatch::SUPPORTED {
         klog_force!(
-            "      Livepatch: unsupported ({})",
+            "      Livepatch: fail-closed ({})",
             livepatch::UNSUPPORTED_REASON
         );
     } else if livepatch::has_placeholder_keys() {
         klog_force!("      ! WARNING: Livepatch ECDSA public keys are all-zero placeholders!");
         klog_force!("      ! Livepatch signature verification is non-functional.");
-        klog_force!("      ! Generate production P-256 keys and embed them in livepatch::TRUSTED_P256_PUBKEYS_UNCOMPRESSED.");
+        klog_force!("      ! Provision production P-256 keys via NILIX_LIVEPATCH_PUBKEYS_FILE at build time.");
+    } else {
+        klog_always!(
+            "      ✓ Livepatch trust root provisioned ({} P-256 key(s))",
+            livepatch::trusted_key_count()
+        );
     }
 
     // KASLR/KPTI/PCID initialization
@@ -2195,6 +2200,21 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     kernel_core::probes::init_probe_subsystem();
     arch::interrupts::register_arch_kprobe_blacklist();
     klog_always!("      ✓ Dynamic int3 kprobe/uprobe & eBPF trace hooks initialized");
+
+    match kernel_core::livepatch_ops::init_livepatch_subsystem() {
+        Ok(key_count) => {
+            klog_always!(
+                "      ✓ Production livepatch initialized ({} ECDSA P-256 trust key(s), W^X + LSM armed)",
+                key_count
+            );
+        }
+        Err(livepatch::Errno::ENOSYS) => {
+            klog_always!("      - Livepatch remains fail-closed (no build-time P-256 trust keys)");
+        }
+        Err(err) => {
+            klog_force!("      ! Livepatch initialization failed closed: {:?}", err);
+        }
+    }
 
     klog_always!("[8/8] Verifying memory management...");
     klog_always!("      ✓ Page table manager compiled");

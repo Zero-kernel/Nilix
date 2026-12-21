@@ -354,6 +354,18 @@ pub fn init_probe_subsystem() {
             register_kprobe_blacklist_range(fn_addr, fn_addr.saturating_add(span));
         }
     }
+    for (fn_addr, span) in livepatch::protected_runtime_ranges() {
+        if fn_addr != 0 {
+            let start = fn_addr as u64;
+            register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+        }
+    }
+    for (fn_addr, span) in crate::livepatch_ops::protected_ops_ranges() {
+        if fn_addr != 0 {
+            let start = fn_addr as u64;
+            register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+        }
+    }
 
     // Export safe kernel symbols resolvable by `kprobe_events` and `perf_event_open(PERF_TYPE_KPROBE)`.
     trace::probes::register_kernel_symbol(
@@ -479,9 +491,14 @@ fn resolve_hosted_alias(addr: u64) -> Option<u64> {
     }
 }
 
-/// Resolve a validated kernel `.text` virtual address into its RW+NX direct-map
+#[inline]
+pub(crate) fn sync_all_cores_icache_pub() {
+    sync_all_cores_icache();
+}
+
+/// Resolve a validated kernel `.text` virtual address into its `RW+NX` direct-map
 /// alias address without ever marking kernel `.text` writable.
-fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallError> {
+fn resolve_kernel_text_alias_va(addr: u64) -> Result<(u64, u64), SyscallError> {
     if is_kprobe_blacklisted(addr) {
         return Err(SyscallError::EACCES);
     }
@@ -557,7 +574,78 @@ fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallErro
         let alias_va = mm::page_table::try_phys_to_virt(phys, 1)
             .ok_or(SyscallError::EFAULT)?
             .as_u64();
+        Ok((alias_va, text_end))
+    }
 
+    #[cfg(not(target_os = "none"))]
+    {
+        let alias_va = resolve_hosted_alias(addr).ok_or(SyscallError::EACCES)?;
+        Ok((alias_va, u64::MAX))
+    }
+}
+
+/// Validate a livepatch target against the shared kprobe/arch/livepatch blacklist
+/// and active kprobe slots so kprobes and livepatches stay strictly mutually exclusive.
+pub(crate) fn validate_livepatch_target(addr: u64) -> Result<(), SyscallError> {
+    if is_kprobe_blacklisted(addr) {
+        return Err(SyscallError::EACCES);
+    }
+    let _admin = KPROBE_ADMIN_LOCK.lock();
+    for slot in KPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
+            && slot.addr.load(Ordering::Acquire) == addr
+        {
+            return Err(SyscallError::EBUSY);
+        }
+    }
+    let _ = resolve_kernel_text_alias_va(addr)?;
+    Ok(())
+}
+
+/// Atomically inspect and patch a single byte in kernel `.text` through its
+/// validated `RW+NX` direct-map alias without ever marking `.text` writable.
+pub(crate) fn livepatch_text_poke_u8(
+    addr: u64,
+    expected: Option<u8>,
+    new_byte: u8,
+    mismatch_err: livepatch::Errno,
+) -> Result<u8, livepatch::Errno> {
+    if is_kprobe_blacklisted(addr) {
+        return Err(livepatch::Errno::EINVAL);
+    }
+    let _admin = KPROBE_ADMIN_LOCK.lock();
+    for slot in KPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
+            && slot.addr.load(Ordering::Acquire) == addr
+        {
+            return Err(livepatch::Errno::EBUSY);
+        }
+    }
+    let (alias_va, _) = resolve_kernel_text_alias_va(addr).map_err(|_| livepatch::Errno::EINVAL)?;
+    let was_irq = save_and_disable_irq();
+    let current = unsafe { core::ptr::read_volatile(alias_va as *const u8) };
+    let matches = match expected {
+        Some(exp) => current == exp,
+        None => current != INT3_OPCODE,
+    };
+    if !matches {
+        restore_irq(was_irq);
+        return Err(mismatch_err);
+    }
+    unsafe {
+        patch_code_byte_atomic(alias_va, new_byte);
+    }
+    restore_irq(was_irq);
+    Ok(current)
+}
+
+/// Resolve a validated kernel `.text` virtual address into its RW+NX direct-map
+/// alias address without ever marking kernel `.text` writable.
+fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallError> {
+    let (alias_va, text_end) = resolve_kernel_text_alias_va(addr)?;
+
+    #[cfg(target_os = "none")]
+    {
         let mut opcode_buf = [0u8; 6];
         let mut opcode_len = 0usize;
         for i in 0..opcode_buf.len() {
@@ -587,7 +675,7 @@ fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallErro
 
     #[cfg(not(target_os = "none"))]
     {
-        let alias_va = resolve_hosted_alias(addr).ok_or(SyscallError::EACCES)?;
+        let _ = text_end;
         let mut opcode_buf = [0u8; 6];
         let mut opcode_len = 0usize;
         for i in 0..opcode_buf.len() {
@@ -880,6 +968,10 @@ pub fn install_int3_kprobe(
         return Err(SyscallError::EOPNOTSUPP);
     }
     let _admin = KPROBE_ADMIN_LOCK.lock();
+
+    if livepatch::is_target_registered(addr as usize) {
+        return Err(SyscallError::EBUSY);
+    }
 
     for slot in KPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
@@ -2601,6 +2693,15 @@ mod tests {
             install_int3_kprobe("kp_dup", "kp_sym", 0, base + 4, ProbeKind::Entry, 0).err(),
             Some(SyscallError::EBUSY)
         );
+        // Livepatch targeting an address with an armed kprobe must fail with EBUSY.
+        assert_eq!(
+            validate_livepatch_target(base + 4).err(),
+            Some(SyscallError::EBUSY)
+        );
+        assert_eq!(
+            livepatch_text_poke_u8(base + 4, None, INT3_OPCODE, livepatch::Errno::EBUSY),
+            Err(livepatch::Errno::EBUSY)
+        );
 
         // 3. Simulate `#BP` hit at `(base + 4) + 1`: rewinds RIP, restores `0x55`, sets TF=1, IF=0.
         let regs = ProbePtRegs {
@@ -2632,6 +2733,34 @@ mod tests {
 
         // 5. Remove kprobe: restores original `0x55`.
         remove_int3_kprobe(kp_id).expect("remove kprobe");
+        assert_eq!(
+            unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
+            0x55
+        );
+
+        // 5b. Livepatch alias text-poke installs `0xCC`, rejects double-poke and wrong expected byte,
+        //     and cleanly restores `0x55`.
+        assert!(validate_livepatch_target(base + 4).is_ok());
+        assert_eq!(
+            livepatch_text_poke_u8(base + 4, None, INT3_OPCODE, livepatch::Errno::EBUSY),
+            Ok(0x55)
+        );
+        assert_eq!(
+            unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
+            INT3_OPCODE
+        );
+        assert_eq!(
+            livepatch_text_poke_u8(base + 4, None, INT3_OPCODE, livepatch::Errno::EBUSY),
+            Err(livepatch::Errno::EBUSY)
+        );
+        assert_eq!(
+            livepatch_text_poke_u8(base + 4, Some(0x90), 0x55, livepatch::Errno::EINVAL),
+            Err(livepatch::Errno::EINVAL)
+        );
+        assert_eq!(
+            livepatch_text_poke_u8(base + 4, Some(INT3_OPCODE), 0x55, livepatch::Errno::EINVAL),
+            Ok(INT3_OPCODE)
+        );
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
             0x55

@@ -87,6 +87,32 @@ static KAT_STATE: AtomicU8 = AtomicU8::new(KatState::Uninit as u8);
 // Utility functions
 // ============================================================================
 
+/// Half of the NIST P-256 curve order `floor(n / 2)` in big-endian bytes.
+///
+/// Canonical ECDSA signatures must satisfy `1 <= s <= HALF_N_BE` (low-S) to
+/// eliminate signature malleability (`(r, s)` vs `(r, n - s)`).
+const P256_HALF_N_BE: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
+];
+
+/// Returns `true` iff the 32-byte big-endian scalar `s` is canonical low-S (`1 <= s <= n/2`).
+#[inline]
+fn is_canonical_low_s(s: &[u8]) -> bool {
+    if s.len() != 32 || ct_is_all_zero(s) {
+        return false;
+    }
+    for i in 0..32 {
+        if s[i] < P256_HALF_N_BE[i] {
+            return true;
+        }
+        if s[i] > P256_HALF_N_BE[i] {
+            return false;
+        }
+    }
+    true
+}
+
 /// Constant-time check if a byte slice is all zeros.
 ///
 /// Uses XOR accumulator to avoid early-exit leaking information about key content.
@@ -355,6 +381,11 @@ pub fn verify_prehash_any(
         .all(|k| ct_is_all_zero(k))
     {
         return Err(VerifyError::NoTrustedPublicKeys);
+    }
+
+    // Reject non-canonical high-S signatures to eliminate ECDSA signature malleability.
+    if !is_canonical_low_s(&sig_rs[32..64]) {
+        return Err(VerifyError::InvalidSignature);
     }
 
     // Parse the signature once (shared across all key attempts).

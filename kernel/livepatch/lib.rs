@@ -214,6 +214,50 @@ pub trait KernelOps: Sync {
     /// Caller must ensure the range matches a prior make_text_writable call.
     unsafe fn make_text_readonly(&self, addr: usize, len: usize);
 
+    /// Validate a resolved kernel `.text` target against kernel-owned blacklists
+    /// (e.g. IDT stubs, kprobe/uprobe handlers, active kprobes).
+    ///
+    /// Default allows any target already validated by `validate_patch_target`.
+    fn validate_target(&self, _target: usize) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// Atomically inspect and patch a single byte of kernel `.text` at `target`.
+    ///
+    /// - If `expected` is `Some(b)`, the current byte at `target` must equal `b`
+    ///   (returns `mismatch_err` otherwise, without writing).
+    /// - If `expected` is `None`, the current byte must not already be `INT3`
+    ///   (returns `EBUSY` otherwise, without writing).
+    /// - On success, writes `new_byte` atomically and returns the previous byte.
+    ///
+    /// Production implementors should override this to write through a validated
+    /// `RW+NX` physical alias so kernel `.text` is NEVER mapped writable (W^X).
+    ///
+    /// # Safety
+    ///
+    /// Caller must hold `TEXT_PATCH_LOCK` and have validated `target`.
+    unsafe fn text_poke_u8(
+        &self,
+        target: usize,
+        expected: Option<u8>,
+        new_byte: u8,
+        mismatch_err: Errno,
+    ) -> Result<u8, Errno> {
+        unsafe { self.make_text_writable(target, 1)? };
+        let current = unsafe { core::ptr::read_volatile(target as *const u8) };
+        let matches = match expected {
+            Some(exp) => current == exp,
+            None => current != INT3,
+        };
+        if !matches {
+            unsafe { self.make_text_readonly(target, 1) };
+            return Err(mismatch_err);
+        }
+        unsafe { atomic_write_u8(target, new_byte) };
+        unsafe { self.make_text_readonly(target, 1) };
+        Ok(current)
+    }
+
     /// Ensure instruction stream synchronization across all CPUs after text modification.
     ///
     /// SECURITY: After this returns, no CPU may execute stale instruction bytes from
@@ -226,14 +270,30 @@ pub trait KernelOps: Sync {
 
 static KERNEL_OPS: Once<&'static dyn KernelOps> = Once::new();
 
-/// Live patching is unsupported until kernel hooks, provisioned trust
-/// keys and cross-core patch/rollback validation are supplied together.
-pub const SUPPORTED: bool = false;
-pub const UNSUPPORTED_REASON: &str = "kernel hooks and production trust keys are not provisioned";
+// Build-time provisioned ECDSA P-256 trust root keys and kernel build ID.
+include!(concat!(env!("OUT_DIR"), "/trusted_p256_keys.rs"));
+
+/// Live patching is enabled automatically once production P-256 trust keys are
+/// provisioned at build time (`NILIX_LIVEPATCH_PUBKEYS_FILE`) and kernel hooks
+/// are registered via [`init`]. Unprovisioned builds stay strictly fail-closed.
+pub const SUPPORTED: bool = PROVISIONED_TRUST_KEYS;
+pub const UNSUPPORTED_REASON: &str =
+    "production P-256 trust keys are not provisioned (set NILIX_LIVEPATCH_PUBKEYS_FILE at build time)";
+
+/// Number of non-zero trusted P-256 public keys embedded in `.rodata`.
+pub fn trusted_key_count() -> usize {
+    TRUSTED_P256_PUBKEYS_UNCOMPRESSED
+        .iter()
+        .filter(|k| !k.iter().all(|&b| b == 0))
+        .count()
+}
 
 /// Initialize the livepatch module and install kernel hooks.
 pub fn init(ops: &'static dyn KernelOps) -> Result<(), Errno> {
-    if !SUPPORTED {
+    if !SUPPORTED || has_placeholder_keys() {
+        return Err(Errno::ENOSYS);
+    }
+    if !ecdsa_p256::run_kat_if_needed() {
         return Err(Errno::ENOSYS);
     }
     let _ = KERNEL_OPS.call_once(|| ops);
@@ -303,14 +363,25 @@ fn ops() -> Result<&'static dyn KernelOps, Errno> {
 // Patch format constants
 // ============================================================================
 
-const PATCH_MAGIC: [u8; 4] = *b"ZLP2";
+const PATCH_MAGIC_V2: [u8; 4] = *b"ZLP2";
+const PATCH_MAGIC_V3: [u8; 4] = *b"ZLP3";
 const PATCH_VERSION: u16 = 1;
-const PATCH_HEADER_LEN: usize = 72;
+const PATCH_HEADER_LEN_V2: usize = 72;
+const PATCH_HEADER_LEN_V3: usize = 120;
 const PATCH_SIGNATURE_LEN: usize = 64;
 const INT3: u8 = 0xCC;
 
 /// Flag bit 0: patch_data starts with a dependency table.
-const PATCH_FLAG_HAS_DEPS: u32 = 1;
+const PATCH_FLAG_HAS_DEPS: u32 = 1 << 0;
+/// Flag bit 1: `target_addr` is an offset relative to live `kernel_text_start` (KASLR-safe).
+const PATCH_FLAG_REL_TARGET: u32 = 1 << 1;
+/// Flag bit 2: `handler_addr` (when non-zero) is an offset relative to live `kernel_text_start`.
+const PATCH_FLAG_REL_HANDLER: u32 = 1 << 2;
+/// Flag bit 3 (`ZLP3` only): enabling this patch advances the monotonic anti-rollback epoch floor.
+const PATCH_FLAG_ADVANCE_EPOCH: u32 = 1 << 3;
+const PATCH_KNOWN_FLAGS_V2: u32 =
+    PATCH_FLAG_HAS_DEPS | PATCH_FLAG_REL_TARGET | PATCH_FLAG_REL_HANDLER;
+const PATCH_KNOWN_FLAGS_V3: u32 = PATCH_KNOWN_FLAGS_V2 | PATCH_FLAG_ADVANCE_EPOCH;
 
 /// Maximum number of dependencies a single patch may declare.
 const MAX_PATCH_DEPS: usize = 4;
@@ -319,14 +390,16 @@ const MAX_PATCH_DEPS: usize = 4;
 pub const MAX_PATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 struct PatchHeader {
-    #[allow(dead_code)]
+    is_v3: bool,
     flags: u32,
     target_addr: u64,
     handler_addr: u64,
+    #[allow(dead_code)]
     patch_data_len: u32,
     patch_data_sha256: [u8; 32],
+    kernel_build_id: [u8; 32],
+    patch_epoch: u64,
 }
 
 #[derive(Debug)]
@@ -339,16 +412,23 @@ struct PatchImage<'a> {
 
 impl<'a> PatchImage<'a> {
     fn parse(buf: &'a [u8]) -> Result<Self, Errno> {
-        if buf.len() < PATCH_HEADER_LEN + PATCH_SIGNATURE_LEN {
+        if buf.len() < PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN {
             return Err(Errno::EINVAL);
         }
 
-        let raw_header = &buf[..PATCH_HEADER_LEN];
+        let (is_v3, expected_header_len, allowed_flags) = if buf[0..4] == PATCH_MAGIC_V2 {
+            (false, PATCH_HEADER_LEN_V2, PATCH_KNOWN_FLAGS_V2)
+        } else if buf[0..4] == PATCH_MAGIC_V3 {
+            (true, PATCH_HEADER_LEN_V3, PATCH_KNOWN_FLAGS_V3)
+        } else {
+            return Err(Errno::EINVAL);
+        };
 
-        // magic
-        if raw_header[0..4] != PATCH_MAGIC {
+        if buf.len() < expected_header_len + PATCH_SIGNATURE_LEN {
             return Err(Errno::EINVAL);
         }
+
+        let raw_header = &buf[..expected_header_len];
 
         let version = read_le_u16(raw_header, 0x04)?;
         if version != PATCH_VERSION {
@@ -356,19 +436,40 @@ impl<'a> PatchImage<'a> {
         }
 
         let header_len = read_le_u16(raw_header, 0x06)? as usize;
-        if header_len != PATCH_HEADER_LEN {
+        if header_len != expected_header_len {
             return Err(Errno::EINVAL);
         }
 
         let flags = read_le_u32(raw_header, 0x08)?;
+        if (flags & !allowed_flags) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let reserved0 = read_le_u32(raw_header, 0x0c)?;
         let target_addr = read_le_u64(raw_header, 0x10)?;
         let handler_addr = read_le_u64(raw_header, 0x18)?;
         let patch_data_len = read_le_u32(raw_header, 0x20)?;
+        let reserved1 = read_le_u32(raw_header, 0x24)?;
+        if reserved0 != 0 || reserved1 != 0 {
+            return Err(Errno::EINVAL);
+        }
 
         let mut patch_data_sha256 = [0u8; 32];
         patch_data_sha256.copy_from_slice(&raw_header[0x28..0x48]);
 
-        let total_len = PATCH_HEADER_LEN
+        let (kernel_build_id, patch_epoch) = if is_v3 {
+            let mut bid = [0u8; 32];
+            bid.copy_from_slice(&raw_header[0x48..0x68]);
+            let epoch = read_le_u64(raw_header, 0x68)?;
+            let reserved2 = read_le_u64(raw_header, 0x70)?;
+            if reserved2 != 0 {
+                return Err(Errno::EINVAL);
+            }
+            (bid, epoch)
+        } else {
+            ([0u8; 32], 0u64)
+        };
+
+        let total_len = expected_header_len
             .checked_add(PATCH_SIGNATURE_LEN)
             .and_then(|v| v.checked_add(patch_data_len as usize))
             .ok_or(Errno::EINVAL)?;
@@ -378,8 +479,8 @@ impl<'a> PatchImage<'a> {
             return Err(Errno::EINVAL);
         }
 
-        let sig_off = PATCH_HEADER_LEN;
-        let data_off = PATCH_HEADER_LEN + PATCH_SIGNATURE_LEN;
+        let sig_off = expected_header_len;
+        let data_off = expected_header_len + PATCH_SIGNATURE_LEN;
 
         let signature: &'a [u8; 64] = buf[sig_off..sig_off + PATCH_SIGNATURE_LEN]
             .try_into()
@@ -388,11 +489,14 @@ impl<'a> PatchImage<'a> {
         let patch_data = &buf[data_off..data_off + patch_data_len as usize];
 
         let header = PatchHeader {
+            is_v3,
             flags,
             target_addr,
             handler_addr,
             patch_data_len,
             patch_data_sha256,
+            kernel_build_id,
+            patch_epoch,
         };
 
         Ok(Self {
@@ -560,6 +664,10 @@ struct PatchSlot {
     // Used for panic-time rollback of recently-enabled patches.
     enabled_tsc: AtomicU64,
 
+    // Anti-rollback epoch metadata (ZLP3).
+    patch_epoch: AtomicU64,
+    advance_epoch: AtomicU8,
+
     // In-flight dispatch counter.
     //
     // Incremented by `breakpoint_dispatch` before redirecting RIP into the handler
@@ -581,6 +689,8 @@ impl PatchSlot {
             exec_addr: AtomicUsize::new(0),
             exec_len: AtomicUsize::new(0),
             enabled_tsc: AtomicU64::new(0),
+            patch_epoch: AtomicU64::new(0),
+            advance_epoch: AtomicU8::new(0),
             in_flight: AtomicU32::new(0),
         }
     }
@@ -588,6 +698,72 @@ impl PatchSlot {
 
 static PATCH_TABLE: Once<&'static [PatchSlot]> = Once::new();
 static NEXT_PATCH_ID: AtomicU64 = AtomicU64::new(1);
+/// Count of slots currently in a `#BP`-active state (`Enabling`/`Enabled`/`Disabling`).
+/// Allows the Ring-0 `#BP` handler to skip table scans with one atomic load when idle.
+static ACTIVE_PATCH_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Monotonic anti-rollback epoch floor updated by `ZLP3` patches carrying
+/// `PATCH_FLAG_ADVANCE_EPOCH`.
+static MIN_PATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn inc_active_patch_count() {
+    let _ = ACTIVE_PATCH_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+        Some(c.saturating_add(1))
+    });
+}
+
+#[inline]
+fn dec_active_patch_count() {
+    let _ = ACTIVE_PATCH_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+        Some(c.saturating_sub(1))
+    });
+}
+
+/// Fast lock-free predicate checked by the Ring-0 `#BP` handler.
+#[inline]
+pub fn has_active_patches() -> bool {
+    ACTIVE_PATCH_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Returns `true` iff any non-empty, non-retired patch slot currently owns `target`.
+/// Used by `probes` to keep kprobes and livepatches mutually exclusive on target addresses.
+pub fn is_target_registered(target: usize) -> bool {
+    let Some(table) = patch_table_get() else {
+        return false;
+    };
+    for slot in table.iter() {
+        let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
+        if matches!(st, PatchState::Empty | PatchState::Retired) {
+            continue;
+        }
+        if slot.target.load(Ordering::Acquire) == target {
+            return true;
+        }
+    }
+    false
+}
+
+/// Current monotonic anti-rollback epoch floor.
+#[inline]
+pub fn min_patch_epoch() -> u64 {
+    MIN_PATCH_EPOCH.load(Ordering::Acquire)
+}
+
+/// Protected runtime code spans that neither livepatches nor kprobes may patch.
+pub fn protected_runtime_ranges() -> [(usize, usize); 6] {
+    const GUARD_SPAN: usize = 4096;
+    [
+        (breakpoint_dispatch as *const () as usize, GUARD_SPAN),
+        (breakpoint_dispatch_value as *const () as usize, GUARD_SPAN),
+        (kpatch_handler_return as *const () as usize, GUARD_SPAN),
+        (install_int3_detour as *const () as usize, GUARD_SPAN),
+        (
+            restore_original_byte_inner as *const () as usize,
+            GUARD_SPAN,
+        ),
+        (has_active_patches as *const () as usize, GUARD_SPAN),
+    ]
+}
 
 /// Serialize patch registration to prevent duplicate-target races.
 static PATCH_REG_LOCK: Mutex<()> = Mutex::new(());
@@ -1147,33 +1323,27 @@ compile_error!(
     "SECURITY: `insecure-ecdsa-stub` feature must only be enabled in test builds. \
      Remove this feature flag from production Cargo.toml to enable real ECDSA verification."
 );
-#[allow(dead_code)]
-const TRUSTED_P256_PUBKEYS_UNCOMPRESSED: &[[u8; 65]] = &[
-    [0u8; 65], // Slot 0: Current production key (replace with real key)
-    [0u8; 65], // Slot 1: Next key for staged rotation
-];
 
 /// Production signature verifier: SHA-256 integrity + ECDSA P-256 authenticity.
 ///
 /// This function performs:
 /// 1. Integrity check: Verifies patch_data matches the SHA-256 hash in the header.
-/// 2. Authenticity check: Verifies ECDSA-P256(SHA-256(header||patch_data)) signature.
+/// 2. Authenticity check: Verifies canonical low-S ECDSA-P256(SHA-256(header||patch_data)).
 ///
 /// The verification is KAT-gated: signature checks are disabled until the FIPS
 /// Known Answer Test passes (see `ecdsa_p256::ensure_kat()`).
-///
-/// # Security
-///
-/// - Fail-closed: Returns ENOSYS if no valid public keys are configured.
-/// - Constant-time operations where applicable.
-/// - Supports key rotation via multiple trusted keys.
 #[cfg(not(feature = "insecure-ecdsa-stub"))]
 fn verify_patch_authenticity(img: &PatchImage<'_>) -> Result<(), Errno> {
+    verify_patch_authenticity_with_keys(img, TRUSTED_P256_PUBKEYS_UNCOMPRESSED)
+}
+
+#[cfg(not(feature = "insecure-ecdsa-stub"))]
+fn verify_patch_authenticity_with_keys(
+    img: &PatchImage<'_>,
+    trusted_keys: &[[u8; 65]],
+) -> Result<(), Errno> {
     // SECURITY: Fail-closed if all trusted public keys are all-zero placeholders.
-    if TRUSTED_P256_PUBKEYS_UNCOMPRESSED
-        .iter()
-        .all(|k| k.iter().all(|&b| b == 0))
-    {
+    if trusted_keys.iter().all(|k| k.iter().all(|&b| b == 0)) {
         return Err(Errno::ENOSYS);
     }
 
@@ -1190,9 +1360,8 @@ fn verify_patch_authenticity(img: &PatchImage<'_>) -> Result<(), Errno> {
     h.update(img.patch_data);
     let digest = h.finalize();
 
-    // Verify against any trusted public key (key rotation support).
-    match ecdsa_p256::verify_prehash_any(TRUSTED_P256_PUBKEYS_UNCOMPRESSED, &digest, img.signature)
-    {
+    // Verify against any trusted public key (key rotation support + low-S enforcement).
+    match ecdsa_p256::verify_prehash_any(trusted_keys, &digest, img.signature) {
         Ok(()) => Ok(()),
         // Invalid signature = access denied (cryptographic verification failed).
         Err(ecdsa_p256::VerifyError::SignatureInvalid)
@@ -1266,6 +1435,45 @@ struct LoadedPatch {
     exec_len: usize,
     /// Dependency metadata extracted from the ZLPM image.
     meta: PatchMeta,
+    patch_epoch: u64,
+    advance_epoch: bool,
+}
+
+fn validate_build_and_epoch(
+    hdr: &PatchHeader,
+    expected_build_id: &[u8; 32],
+    min_epoch: u64,
+) -> Result<(), Errno> {
+    let kernel_has_build_id = !expected_build_id.iter().all(|&b| b == 0);
+    if !hdr.is_v3 {
+        // Prevent downgrading from build-bound or epoch-enforced kernels via legacy ZLP2.
+        if kernel_has_build_id || min_epoch > 0 {
+            return Err(Errno::EINVAL);
+        }
+        return Ok(());
+    }
+    let patch_has_build_id = !hdr.kernel_build_id.iter().all(|&b| b == 0);
+    if (kernel_has_build_id || patch_has_build_id)
+        && !ct_eq(&hdr.kernel_build_id, expected_build_id)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if hdr.patch_epoch < min_epoch {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
+fn resolve_text_address(raw: u64, is_relative: bool, text_base: usize) -> Result<usize, Errno> {
+    if is_relative {
+        let off = usize::try_from(raw).map_err(|_| Errno::EINVAL)?;
+        text_base.checked_add(off).ok_or(Errno::EINVAL)
+    } else {
+        if raw == 0 || !is_kernel_canonical_u64(raw) {
+            return Err(Errno::EINVAL);
+        }
+        usize::try_from(raw).map_err(|_| Errno::EINVAL)
+    }
 }
 
 fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
@@ -1276,13 +1484,21 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
 
     let img = PatchImage::parse(patch_bytes)?;
     verify_patch_authenticity(&img)?;
+    validate_build_and_epoch(
+        &img.header,
+        &KERNEL_BUILD_ID,
+        MIN_PATCH_EPOCH.load(Ordering::Acquire),
+    )?;
 
-    // Target must be within the kernel.text section.
-    if img.header.target_addr == 0 || !is_kernel_canonical_u64(img.header.target_addr) {
-        return Err(Errno::EINVAL);
-    }
-    let target = img.header.target_addr as usize;
+    let (text_base, _) = kernel_text_bounds();
+    let rel_target = (img.header.flags & PATCH_FLAG_REL_TARGET) != 0;
+    let rel_handler = (img.header.flags & PATCH_FLAG_REL_HANDLER) != 0;
+
+    // Target must be within the kernel .text section and pass kernel blacklist checks.
+    let target = resolve_text_address(img.header.target_addr, rel_target, text_base)?;
     validate_patch_target(target)?;
+    let ops = ops()?;
+    ops.validate_target(target)?;
 
     // Extract dependency metadata from the ZLPM image.
     // handler_offset is the byte offset past the dep table within patch_data.
@@ -1293,21 +1509,20 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
 
     let handler = if img.header.handler_addr != 0 {
         // Explicit handler must be within the kernel.text section.
-        if !is_kernel_canonical_u64(img.header.handler_addr) {
-            return Err(Errno::EINVAL);
-        }
-        let h = img.header.handler_addr as usize;
+        let h = resolve_text_address(img.header.handler_addr, rel_handler, text_base)?;
         if !is_in_kernel_text(h) {
             return Err(Errno::EINVAL);
         }
         h
     } else {
+        if rel_handler {
+            return Err(Errno::EINVAL);
+        }
         // Handler code is provided by patch_data (after optional dep table).
         let handler_blob = img.patch_data.get(handler_offset..).ok_or(Errno::EINVAL)?;
         if handler_blob.is_empty() {
             return Err(Errno::EINVAL);
         }
-        let ops = ops()?;
         let len = handler_blob.len();
         let addr = unsafe { ops.alloc_exec(len)? };
         // Validate allocated address is in kernel space.
@@ -1337,7 +1552,6 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
     // Handler must be in kernel.text or within this patch's exec allocation.
     if let Err(e) = validate_patch_handler(handler, exec_addr, exec_len) {
         if exec_len != 0 {
-            let ops = ops()?;
             unsafe { ops.free_exec(exec_addr, exec_len) };
         }
         return Err(e);
@@ -1349,6 +1563,8 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
         exec_addr,
         exec_len,
         meta,
+        patch_epoch: img.header.patch_epoch,
+        advance_epoch: (img.header.flags & PATCH_FLAG_ADVANCE_EPOCH) != 0,
     })
 }
 
@@ -1404,6 +1620,9 @@ fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
             slot.orig_valid.store(0, Ordering::Release);
             slot.orig_byte.store(0, Ordering::Release);
             slot.enabled_tsc.store(0, Ordering::Release);
+            slot.patch_epoch.store(patch.patch_epoch, Ordering::Release);
+            slot.advance_epoch
+                .store(u8::from(patch.advance_epoch), Ordering::Release);
             meta_table[slot_index] = Some(patch.meta);
             slot.state
                 .store(PatchState::Registered as u8, Ordering::Release);
@@ -1491,21 +1710,36 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
         }
     };
 
+    // Anti-rollback re-check: refuse re-enabling a patch older than the current epoch floor.
+    let slot_epoch = slot.patch_epoch.load(Ordering::Acquire);
+    if slot_epoch < MIN_PATCH_EPOCH.load(Ordering::Acquire) {
+        slot.state
+            .store(PatchState::Disabled as u8, Ordering::Release);
+        return Err(Errno::EACCES);
+    }
+
     // Dependency gate — all declared deps must be Enabled.
     // Once `slot.state` enters `Enabling` (`is_bp_active() == true`), never
     // roll back to `Registered`: a peer CPU hitting an existing INT3 at
     // `target` could have observed the slot and redirected RIP, so any failed
     // enable transitions to `Disabled` (requiring quarantine on unload).
     let _ = prev;
+    inc_active_patch_count();
     if let Err(e) = check_dependencies(slot_index) {
         slot.state
             .store(PatchState::Disabled as u8, Ordering::Release);
+        dec_active_patch_count();
         return Err(e);
     }
 
     let res = unsafe { install_int3_detour(slot) };
     match res {
         Ok(()) => {
+            if slot.advance_epoch.load(Ordering::Acquire) != 0 {
+                let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.max(slot_epoch))
+                });
+            }
             // Record enable timestamp for rollback policy.
             slot.enabled_tsc.store(read_tsc(), Ordering::Release);
             slot.state
@@ -1527,6 +1761,7 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
             slot.enabled_tsc.store(0, Ordering::Release);
             slot.state
                 .store(PatchState::Disabled as u8, Ordering::Release);
+            dec_active_patch_count();
             Err(e)
         }
     }
@@ -1580,6 +1815,7 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
             slot.enabled_tsc.store(0, Ordering::Release);
             slot.state
                 .store(PatchState::Disabled as u8, Ordering::Release);
+            dec_active_patch_count();
             // Avoid raw address in profile-visible output.
             // Gate address detail behind #[cfg(debug_assertions)].
             let target = slot.target.load(Ordering::Acquire);
@@ -1694,6 +1930,8 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     slot.orig_valid.store(0, Ordering::Release);
     slot.orig_byte.store(0, Ordering::Release);
     slot.enabled_tsc.store(0, Ordering::Release);
+    slot.patch_epoch.store(0, Ordering::Release);
+    slot.advance_epoch.store(0, Ordering::Release);
 
     if was_never_enabled {
         slot.in_flight.store(0, Ordering::Release);
@@ -1743,37 +1981,22 @@ unsafe fn install_int3_detour(slot: &PatchSlot) -> Result<(), Errno> {
     let _guard = TEXT_PATCH_LOCK.lock();
     let target = slot.target.load(Ordering::Acquire);
 
-    // Validate target is within mapped kernel.text before dereferencing.
+    // Validate target is within mapped kernel.text and not blacklisted.
     validate_patch_target(target)?;
-
-    unsafe { ops.make_text_writable(target, 1)? };
-
-    // Read current byte at target address.
-    let current = unsafe { core::ptr::read_volatile(target as *const u8) };
-    if current == INT3 {
-        unsafe { ops.make_text_readonly(target, 1) };
-        return Err(Errno::EBUSY);
-    }
+    ops.validate_target(target)?;
 
     // Capture original byte once; on re-enable, verify text hasn't changed unexpectedly.
     if slot.orig_valid.load(Ordering::Acquire) == 0 {
-        slot.orig_byte.store(current, Ordering::Release);
+        let orig = unsafe { ops.text_poke_u8(target, None, INT3, Errno::EBUSY)? };
+        slot.orig_byte.store(orig, Ordering::Release);
         slot.orig_valid.store(1, Ordering::Release);
     } else {
         let orig = slot.orig_byte.load(Ordering::Acquire);
-        if current != orig {
-            unsafe { ops.make_text_readonly(target, 1) };
-            return Err(Errno::EBUSY);
-        }
+        let _ = unsafe { ops.text_poke_u8(target, Some(orig), INT3, Errno::EBUSY)? };
     }
-
-    // Atomic single-byte write for SMP safety.
-    unsafe { atomic_write_u8(target, INT3) };
 
     ops.flush_icache(target, 1);
     ops.sync_cores();
-
-    unsafe { ops.make_text_readonly(target, 1) };
     Ok(())
 }
 
@@ -1812,24 +2035,14 @@ unsafe fn restore_original_byte_inner(
     }
     let orig = slot.orig_byte.load(Ordering::Acquire);
 
-    unsafe { ops.make_text_writable(target, 1)? };
-
     // Verify current byte is still INT3 before restoring
     // (defends against double-disable or external text modification).
-    let current = unsafe { core::ptr::read_volatile(target as *const u8) };
-    if current != INT3 {
-        unsafe { ops.make_text_readonly(target, 1) };
-        return Err(Errno::EINVAL);
-    }
-
-    unsafe { atomic_write_u8(target, orig) };
+    let _ = unsafe { ops.text_poke_u8(target, Some(INT3), orig, Errno::EINVAL)? };
 
     ops.flush_icache(target, 1);
     if sync_cores {
         ops.sync_cores();
     }
-
-    unsafe { ops.make_text_readonly(target, 1) };
     Ok(())
 }
 
@@ -1869,19 +2082,16 @@ unsafe fn atomic_write_u8(addr: usize, value: u8) {
 /// **Critical**: `kpatch_unload` never frees exec memory and never reuses its
 /// slot, because a concurrent `breakpoint_dispatch` may already have redirected
 /// RIP and the signed handler is not trusted to cooperate with reclamation.
-pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
-    let table = match patch_table_get() {
-        Some(t) => t,
-        None => return false,
-    };
-
-    // For INT3, the CPU-pushed RIP points to the next instruction,
-    // so the actual INT3 address is RIP-1.
-    let rip = stack_frame.instruction_pointer.as_u64() as usize;
-    if rip == 0 {
-        return false;
+/// Lock-free `#BP` lookup returning the replacement handler RIP if `rip - 1`
+/// matches an active livepatch `INT3` detour.
+///
+/// Designed for paranoid IDT handlers operating on `&mut InterruptStackFrameValue`.
+pub fn breakpoint_dispatch_value(rip: u64) -> Option<u64> {
+    if !has_active_patches() || rip == 0 {
+        return None;
     }
-    let hit = rip.wrapping_sub(1);
+    let table = patch_table_get()?;
+    let hit = (rip as usize).wrapping_sub(1);
 
     for slot in table.iter() {
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
@@ -1894,33 +2104,34 @@ pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
 
         let handler = slot.handler.load(Ordering::Acquire);
         if handler == 0 {
-            return false;
+            return None;
         }
 
         // Track in-flight dispatches with saturating arithmetic. Never refuse
         // RIP redirection on saturation while `INT3` is installed: returning
-        // `false` would resume `iretq` at `target + 1` (mid-instruction UB).
-        // Unload safety relies on permanent slot/exec retirement, not `in_flight`.
+        // `None` would resume `iretq` at `target + 1` (mid-instruction UB).
         let _ = slot
             .in_flight
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 Some(count.saturating_add(1))
             });
 
-        // Rewrite RIP to patch handler using Volatile::update().
-        // The x86_64 crate's InterruptStackFrame wraps the value in Volatile
-        // to prevent optimizations that could break exception handling.
-        //
-        // NOTE: A cooperative handler may call `kpatch_handler_return`, but
-        // unload does not trust that call for memory or slot lifetime safety.
-        unsafe {
-            stack_frame.as_mut().update(|frame| {
-                frame.instruction_pointer = VirtAddr::new(handler as u64);
-            });
-        }
-        return true;
+        return Some(handler as u64);
     }
-    false
+    None
+}
+
+pub fn breakpoint_dispatch(stack_frame: &mut InterruptStackFrame) -> bool {
+    let rip = stack_frame.instruction_pointer.as_u64();
+    let Some(handler) = breakpoint_dispatch_value(rip) else {
+        return false;
+    };
+    unsafe {
+        stack_frame.as_mut().update(|frame| {
+            frame.instruction_pointer = VirtAddr::new(handler);
+        });
+    }
+    true
 }
 
 /// Decrement the in-flight dispatch counter for a patch slot.
@@ -1993,7 +2204,7 @@ fn do_sys_kpatch_load(user_ptr: usize, len: usize) -> Result<u64, Errno> {
     if len > MAX_PATCH_BYTES {
         return Err(Errno::E2BIG);
     }
-    if len < PATCH_HEADER_LEN + PATCH_SIGNATURE_LEN {
+    if len < PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN {
         return Err(Errno::EINVAL);
     }
 
@@ -2209,24 +2420,32 @@ mod tests {
                 panic!("disabled hook called")
             }
         }
-        assert!(!SUPPORTED);
-        assert!(matches!(init(&DisabledOps), Err(Errno::ENOSYS)));
-        assert_eq!(
-            sys_kpatch_load(usize::MAX, usize::MAX),
-            Errno::ENOSYS.as_i64()
-        );
-        assert_eq!(sys_kpatch_enable(u64::MAX), Errno::ENOSYS.as_i64());
-        assert_eq!(sys_kpatch_disable(u64::MAX), Errno::ENOSYS.as_i64());
-        assert_eq!(sys_kpatch_unload(u64::MAX), Errno::ENOSYS.as_i64());
-        assert_eq!(sys_kpatch_enable_all(), Errno::ENOSYS.as_i64());
-        assert_eq!(sys_kpatch_disable_all(), Errno::ENOSYS.as_i64());
-        assert!(matches!(kpatch_register(&[]), Err(Errno::ENOSYS)));
-        assert!(matches!(kpatch_enable(u64::MAX), Err(Errno::ENOSYS)));
-        assert!(matches!(kpatch_disable(u64::MAX), Err(Errno::ENOSYS)));
-        assert!(matches!(kpatch_unload(u64::MAX), Err(Errno::ENOSYS)));
-        assert!(patch_state(u64::MAX).is_none());
-        assert!(KERNEL_OPS.get().is_none());
-        assert!(PATCH_TABLE.get().is_none());
+        if !SUPPORTED {
+            assert!(has_placeholder_keys());
+            assert_eq!(trusted_key_count(), 0);
+            assert!(matches!(init(&DisabledOps), Err(Errno::ENOSYS)));
+            assert_eq!(
+                sys_kpatch_load(usize::MAX, usize::MAX),
+                Errno::ENOSYS.as_i64()
+            );
+            assert_eq!(sys_kpatch_enable(u64::MAX), Errno::ENOSYS.as_i64());
+            assert_eq!(sys_kpatch_disable(u64::MAX), Errno::ENOSYS.as_i64());
+            assert_eq!(sys_kpatch_unload(u64::MAX), Errno::ENOSYS.as_i64());
+            assert_eq!(sys_kpatch_enable_all(), Errno::ENOSYS.as_i64());
+            assert_eq!(sys_kpatch_disable_all(), Errno::ENOSYS.as_i64());
+            assert!(matches!(kpatch_register(&[]), Err(Errno::ENOSYS)));
+            assert!(matches!(kpatch_enable(u64::MAX), Err(Errno::ENOSYS)));
+            assert!(matches!(kpatch_disable(u64::MAX), Err(Errno::ENOSYS)));
+            assert!(matches!(kpatch_unload(u64::MAX), Err(Errno::ENOSYS)));
+            assert!(patch_state(u64::MAX).is_none());
+            assert!(KERNEL_OPS.get().is_none());
+            assert!(PATCH_TABLE.get().is_none());
+        } else {
+            assert!(!has_placeholder_keys());
+            assert!(trusted_key_count() >= 1);
+            assert!(init(&DisabledOps).is_ok());
+            assert!(matches!(kpatch_register(&[]), Err(Errno::EINVAL)));
+        }
     }
 
     #[test]
@@ -2236,6 +2455,80 @@ mod tests {
             PatchState::Retired
         );
         assert_eq!(PatchState::from_u8(0xff), PatchState::Failed);
+
+        // Verify ZLP3 header parsing, build_id binding, anti-rollback epoch,
+        // ZLP2 downgrade rejection, and KASLR relative offset resolution.
+        let payload = [0x90u8, 0xc3u8];
+        let payload_sha = sha256::sha256(&payload);
+        let build_id = [0x42u8; 32];
+        let mut zlp3 = vec![0u8; PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN + payload.len()];
+        zlp3[0..4].copy_from_slice(&PATCH_MAGIC_V3);
+        zlp3[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+        zlp3[6..8].copy_from_slice(&(PATCH_HEADER_LEN_V3 as u16).to_le_bytes());
+        zlp3[8..12]
+            .copy_from_slice(&(PATCH_FLAG_REL_TARGET | PATCH_FLAG_ADVANCE_EPOCH).to_le_bytes());
+        zlp3[16..24].copy_from_slice(&0x120u64.to_le_bytes());
+        zlp3[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        zlp3[40..72].copy_from_slice(&payload_sha);
+        zlp3[72..104].copy_from_slice(&build_id);
+        zlp3[104..112].copy_from_slice(&5u64.to_le_bytes());
+        zlp3[PATCH_HEADER_LEN_V3 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
+
+        let parsed = PatchImage::parse(&zlp3).expect("valid ZLP3 image");
+        assert!(parsed.header.is_v3);
+        assert_eq!(parsed.header.patch_epoch, 5);
+        assert_eq!(parsed.header.kernel_build_id, build_id);
+        assert!(validate_build_and_epoch(&parsed.header, &build_id, 5).is_ok());
+        assert_eq!(
+            validate_build_and_epoch(&parsed.header, &[0x11u8; 32], 5),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&parsed.header, &build_id, 6),
+            Err(Errno::EACCES)
+        );
+
+        // Non-zero reserved field or unknown flag bit must fail closed.
+        let mut bad_res = zlp3.clone();
+        bad_res[112] = 1;
+        assert_eq!(PatchImage::parse(&bad_res).unwrap_err(), Errno::EINVAL);
+        let mut bad_flag = zlp3.clone();
+        bad_flag[8..12].copy_from_slice(&(1u32 << 15).to_le_bytes());
+        assert_eq!(PatchImage::parse(&bad_flag).unwrap_err(), Errno::EINVAL);
+
+        // Legacy ZLP2 must be rejected when kernel pins a build ID or epoch floor > 0.
+        let mut zlp2 = vec![0u8; PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN + payload.len()];
+        zlp2[0..4].copy_from_slice(&PATCH_MAGIC_V2);
+        zlp2[4..6].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+        zlp2[6..8].copy_from_slice(&(PATCH_HEADER_LEN_V2 as u16).to_le_bytes());
+        zlp2[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        zlp2[40..72].copy_from_slice(&payload_sha);
+        zlp2[PATCH_HEADER_LEN_V2 + PATCH_SIGNATURE_LEN..].copy_from_slice(&payload);
+        let parsed_v2 = PatchImage::parse(&zlp2).expect("valid ZLP2 image");
+        assert!(validate_build_and_epoch(&parsed_v2.header, &[0u8; 32], 0).is_ok());
+        assert_eq!(
+            validate_build_and_epoch(&parsed_v2.header, &build_id, 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_build_and_epoch(&parsed_v2.header, &[0u8; 32], 1),
+            Err(Errno::EINVAL)
+        );
+
+        // KASLR relative target/handler resolution + overflow rejection.
+        let base = 0xffff_ffff_8010_0000usize;
+        assert_eq!(
+            resolve_text_address(0x120, true, base),
+            Ok(0xffff_ffff_8010_0120)
+        );
+        assert_eq!(
+            resolve_text_address(u64::MAX, true, base),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            resolve_text_address(0x0000_0000_0040_0000, false, base),
+            Err(Errno::EINVAL)
+        );
     }
 
     #[test]
@@ -2253,13 +2546,66 @@ mod tests {
             .filter(|entry| entry.is_some())
             .count();
         assert_eq!(after, before + 1);
+
+        // ECDSA P-256 low-S enforcement & multi-key rotation verification using
+        // the RFC 6979 Appendix A.2.5 public test vector (no private key embedded).
+        const RFC6979_PUB: [u8; 65] = [
+            0x04, 0x60, 0xFE, 0xD4, 0xBA, 0x25, 0x5A, 0x9D, 0x31, 0xC9, 0x61, 0xEB, 0x74, 0xC6,
+            0x35, 0x6D, 0x68, 0xC0, 0x49, 0xB8, 0x92, 0x3B, 0x61, 0xFA, 0x6C, 0xE6, 0x69, 0x62,
+            0x2E, 0x60, 0xF2, 0x9F, 0xB6, 0x79, 0x03, 0xFE, 0x10, 0x08, 0xB8, 0xBC, 0x99, 0xA4,
+            0x1A, 0xE9, 0xE9, 0x56, 0x28, 0xBC, 0x64, 0xF2, 0xF1, 0xB2, 0x0C, 0x2D, 0x7E, 0x9F,
+            0x51, 0x77, 0xA3, 0xC2, 0x94, 0xD4, 0x46, 0x22, 0x99,
+        ];
+        const DIGEST: [u8; 32] = [
+            0xAF, 0x2B, 0xDB, 0xE1, 0xAA, 0x9B, 0x6E, 0xC1, 0xE2, 0xAD, 0xE1, 0xD6, 0x94, 0xF4,
+            0x1F, 0xC7, 0x1A, 0x83, 0x1D, 0x02, 0x68, 0xE9, 0x89, 0x15, 0x62, 0x11, 0x3D, 0x8A,
+            0x62, 0xAD, 0xD1, 0xBF,
+        ];
+        // Original RFC 6979 s is high-S (> n/2) and must be rejected as malleable.
+        const HIGH_S_SIG: [u8; 64] = [
+            0xEF, 0xD4, 0x8B, 0x2A, 0xAC, 0xB6, 0xA8, 0xFD, 0x11, 0x40, 0xDD, 0x9C, 0xD4, 0x5E,
+            0x81, 0xD6, 0x9D, 0x2C, 0x87, 0x7B, 0x56, 0xAA, 0xF9, 0x91, 0xC3, 0x4D, 0x0E, 0xA8,
+            0x4E, 0xAF, 0x37, 0x16, 0xF7, 0xCB, 0x1C, 0x94, 0x2D, 0x65, 0x7C, 0x41, 0xD4, 0x36,
+            0xC7, 0xA1, 0xB6, 0xE2, 0x9F, 0x65, 0xF3, 0xE9, 0x00, 0xDB, 0xB9, 0xAF, 0xF4, 0x06,
+            0x4D, 0xC4, 0xAB, 0x2F, 0x84, 0x3A, 0xCD, 0xA8,
+        ];
+        // Canonical low-S counterpart (r, n - s): mathematically equivalent and <= n/2.
+        const LOW_S_SIG: [u8; 64] = [
+            0xEF, 0xD4, 0x8B, 0x2A, 0xAC, 0xB6, 0xA8, 0xFD, 0x11, 0x40, 0xDD, 0x9C, 0xD4, 0x5E,
+            0x81, 0xD6, 0x9D, 0x2C, 0x87, 0x7B, 0x56, 0xAA, 0xF9, 0x91, 0xC3, 0x4D, 0x0E, 0xA8,
+            0x4E, 0xAF, 0x37, 0x16, 0x08, 0x34, 0xE3, 0x6A, 0xD2, 0x9A, 0x83, 0xBF, 0x2B, 0xC9,
+            0x38, 0x5E, 0x49, 0x1D, 0x60, 0x99, 0xC8, 0xFD, 0xF9, 0xD1, 0xED, 0x67, 0xAA, 0x7E,
+            0xA5, 0xF5, 0x1F, 0x93, 0x78, 0x28, 0x57, 0xA9,
+        ];
+        let rotated_keys = [[0u8; 65], RFC6979_PUB];
+        assert_eq!(
+            ecdsa_p256::verify_prehash_any(&rotated_keys, &DIGEST, &HIGH_S_SIG),
+            Err(ecdsa_p256::VerifyError::InvalidSignature)
+        );
+        assert_eq!(
+            ecdsa_p256::verify_prehash_any(&rotated_keys, &DIGEST, &LOW_S_SIG),
+            Ok(())
+        );
+        let mut wrong_digest = DIGEST;
+        wrong_digest[31] ^= 0x01;
+        assert_eq!(
+            ecdsa_p256::verify_prehash_any(&rotated_keys, &wrong_digest, &LOW_S_SIG),
+            Err(ecdsa_p256::VerifyError::SignatureInvalid)
+        );
+        assert_eq!(
+            ecdsa_p256::verify_prehash_any(&[[0u8; 65]], &DIGEST, &LOW_S_SIG),
+            Err(ecdsa_p256::VerifyError::NoTrustedPublicKeys)
+        );
     }
 
     #[test]
     fn validate_patch_target_rejects_livepatch_runtime_functions() {
-        let bp_addr = breakpoint_dispatch as *const () as usize;
-        assert_eq!(validate_patch_target(bp_addr), Err(Errno::EINVAL));
+        for (base, _) in protected_runtime_ranges() {
+            assert_eq!(validate_patch_target(base), Err(Errno::EINVAL));
+        }
         assert_eq!(validate_patch_target(0), Err(Errno::EINVAL));
+        assert!(!has_active_patches());
+        assert_eq!(breakpoint_dispatch_value(0), None);
     }
 }
 
@@ -2292,15 +2638,8 @@ fn validate_patch_target(target: usize) -> Result<(), Errno> {
     }
     // Reject patching livepatch's own #BP / text-patching helpers to prevent
     // recursive #BP -> #DF -> triple-fault reboot.
-    const NO_KPATCH_GUARD_SPAN: usize = 4096;
-    let protected: [usize; 4] = [
-        breakpoint_dispatch as *const () as usize,
-        kpatch_handler_return as *const () as usize,
-        install_int3_detour as *const () as usize,
-        restore_original_byte_inner as *const () as usize,
-    ];
-    for base in protected {
-        if base != 0 && target >= base && target < base.saturating_add(NO_KPATCH_GUARD_SPAN) {
+    for (base, span) in protected_runtime_ranges() {
+        if base != 0 && target >= base && target < base.saturating_add(span) {
             return Err(Errno::EINVAL);
         }
     }

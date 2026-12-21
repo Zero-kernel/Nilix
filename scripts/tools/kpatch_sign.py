@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""
+Nilix Production Livepatch Offline Keygen & Signing Tool (ECDSA P-256 + SHA-256)
+
+Generates offline NIST P-256 (prime256v1) trust root keypairs, packs and signs
+ZLP2 / ZLP3 livepatch images with canonical low-S IEEE P1363 (r||s) signatures,
+and verifies signed patch images.
+
+Zero third-party Python dependencies: uses stdlib + system `openssl` CLI.
+
+Usage:
+    python3 scripts/tools/kpatch_sign.py keygen --priv root.key.pem --pub root.pub.pem [--hex root.pub.hex]
+    python3 scripts/tools/kpatch_sign.py pack-sign --priv root.key.pem --out fix.zlp \\
+        --target-offset 0x1234 --handler-bin handler.bin --build-id <64hex> --epoch 1 --advance-epoch
+    python3 scripts/tools/kpatch_sign.py verify --pub root.pub.pem --in fix.zlp
+    python3 scripts/tools/kpatch_sign.py --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P256_HALF_ORDER = P256_ORDER >> 1
+P256_SPKI_PREFIX = bytes.fromhex(
+    "3059301306072a8648ce3d020106082a8648ce3d030107034200"
+)
+
+PATCH_MAGIC_V2 = b"ZLP2"
+PATCH_MAGIC_V3 = b"ZLP3"
+PATCH_VERSION = 1
+PATCH_HEADER_LEN_V2 = 72
+PATCH_HEADER_LEN_V3 = 120
+PATCH_SIG_LEN = 64
+
+PATCH_FLAG_HAS_DEPS = 1 << 0
+PATCH_FLAG_REL_TARGET = 1 << 1
+PATCH_FLAG_REL_HANDLER = 1 << 2
+PATCH_FLAG_ADVANCE_EPOCH = 1 << 3
+
+
+def run_openssl(args: list[str], stdin_bytes: bytes | None = None) -> bytes:
+    proc = subprocess.run(
+        ["openssl", *args],
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"openssl {' '.join(args)} failed (rc={proc.returncode}): "
+            f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    return proc.stdout
+
+
+def parse_asn1_der_ecdsa_sig(der: bytes) -> tuple[int, int]:
+    idx = 0
+    if len(der) < 8 or der[idx] != 0x30:
+        raise ValueError("invalid DER ECDSA signature: missing SEQUENCE")
+    seq_len = der[idx + 1]
+    idx += 2
+    if seq_len & 0x80:
+        raise ValueError("unexpected long-form DER length in P-256 signature")
+    if idx + seq_len != len(der):
+        raise ValueError("trailing bytes in DER ECDSA signature")
+
+    def read_int(pos: int) -> tuple[int, int]:
+        if pos + 2 > len(der) or der[pos] != 0x02:
+            raise ValueError("invalid DER ECDSA signature: missing INTEGER")
+        ilen = der[pos + 1]
+        pos += 2
+        if pos + ilen > len(der) or ilen == 0:
+            raise ValueError("invalid DER INTEGER length")
+        val = int.from_bytes(der[pos : pos + ilen], "big")
+        return val, pos + ilen
+
+    r, idx = read_int(idx)
+    s, idx = read_int(idx)
+    if idx != len(der):
+        raise ValueError("trailing bytes after (r, s) in DER signature")
+    if not (1 <= r < P256_ORDER and 1 <= s < P256_ORDER):
+        raise ValueError("ECDSA signature scalar out of range")
+    return r, s
+
+
+def encode_asn1_der_ecdsa_sig(r: int, s: int) -> bytes:
+    def enc_int(v: int) -> bytes:
+        raw = v.to_bytes((v.bit_length() + 7) // 8 or 1, "big")
+        if raw[0] & 0x80:
+            raw = b"\x00" + raw
+        return bytes([0x02, len(raw)]) + raw
+
+    body = enc_int(r) + enc_int(s)
+    return bytes([0x30, len(body)]) + body
+
+
+def normalize_low_s(r: int, s: int) -> bytes:
+    if s > P256_HALF_ORDER:
+        s = P256_ORDER - s
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def parse_pubkey_file_to_spki_pems(path: Path) -> list[bytes]:
+    text = path.read_text(encoding="utf-8")
+    pems: list[bytes] = []
+    in_pem = False
+    buf: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if in_pem:
+            buf.append(line)
+            if line == "-----END PUBLIC KEY-----":
+                pems.append(("\n".join(buf) + "\n").encode("ascii"))
+                buf = []
+                in_pem = False
+            continue
+        if not line or line.startswith("#"):
+            continue
+        if line == "-----BEGIN PUBLIC KEY-----":
+            in_pem = True
+            buf = [line]
+            continue
+        clean = line[2:] if line.lower().startswith("0x") else line
+        raw_pt = bytes.fromhex(clean)
+        if len(raw_pt) != 65 or raw_pt[0] != 0x04:
+            raise ValueError(f"invalid uncompressed SEC1 P-256 hex key in {path}")
+        der = P256_SPKI_PREFIX + raw_pt
+        b64 = base64.encodebytes(der).decode("ascii").strip()
+        pems.append(f"-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n".encode("ascii"))
+    if in_pem:
+        raise ValueError(f"unterminated PEM block in {path}")
+    if not pems:
+        raise ValueError(f"no public keys found in {path}")
+    return pems
+
+
+def extract_uncompressed_pubkey_hex(pub_pem_path: Path) -> str:
+    der = run_openssl(["pkey", "-pubin", "-in", str(pub_pem_path), "-outform", "DER"])
+    if len(der) != len(P256_SPKI_PREFIX) + 65 or not der.startswith(P256_SPKI_PREFIX):
+        raise ValueError("public key is not an uncompressed NIST P-256 SPKI key")
+    pt = der[len(P256_SPKI_PREFIX) :]
+    if pt[0] != 0x04:
+        raise ValueError("expected uncompressed SEC1 point (0x04 prefix)")
+    return pt.hex()
+
+
+def sign_digest_low_s(priv_pem_path: Path, message: bytes) -> bytes:
+    with tempfile.NamedTemporaryFile(delete=False) as msg_f:
+        msg_f.write(message)
+        msg_path = Path(msg_f.name)
+    try:
+        der_sig = run_openssl(["dgst", "-sha256", "-sign", str(priv_pem_path), str(msg_path)])
+    finally:
+        msg_path.unlink(missing_ok=True)
+    r, s = parse_asn1_der_ecdsa_sig(der_sig)
+    return normalize_low_s(r, s)
+
+
+def verify_signature_openssl(pub_pem: bytes, message: bytes, sig_rs: bytes) -> bool:
+    if len(sig_rs) != 64:
+        return False
+    r = int.from_bytes(sig_rs[:32], "big")
+    s = int.from_bytes(sig_rs[32:], "big")
+    if not (1 <= r < P256_ORDER and 1 <= s <= P256_HALF_ORDER):
+        return False
+    der_sig = encode_asn1_der_ecdsa_sig(r, s)
+    with tempfile.NamedTemporaryFile(delete=False) as pub_f, tempfile.NamedTemporaryFile(
+        delete=False
+    ) as sig_f, tempfile.NamedTemporaryFile(delete=False) as msg_f:
+        pub_f.write(pub_pem)
+        sig_f.write(der_sig)
+        msg_f.write(message)
+        pub_p, sig_p, msg_p = Path(pub_f.name), Path(sig_f.name), Path(msg_f.name)
+    try:
+        proc = subprocess.run(
+            [
+                "openssl",
+                "dgst",
+                "-sha256",
+                "-verify",
+                str(pub_p),
+                "-signature",
+                str(sig_p),
+                str(msg_p),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        return proc.returncode == 0
+    finally:
+        pub_p.unlink(missing_ok=True)
+        sig_p.unlink(missing_ok=True)
+        msg_p.unlink(missing_ok=True)
+
+
+def build_patch_image(
+    *,
+    fmt: str,
+    target_val: int,
+    rel_target: bool,
+    handler_val: int,
+    rel_handler: bool,
+    handler_bytes: bytes,
+    deps: list[bytes],
+    build_id: bytes,
+    epoch: int,
+    advance_epoch: bool,
+    priv_pem_path: Path,
+) -> bytes:
+    if len(build_id) != 32:
+        raise ValueError("build_id must be 32 bytes")
+    if len(deps) > 4:
+        raise ValueError("at most 4 dependencies are supported")
+
+    flags = 0
+    patch_data = bytearray()
+    if deps:
+        flags |= PATCH_FLAG_HAS_DEPS
+        patch_data.append(len(deps))
+        for d in deps:
+            if len(d) != 32:
+                raise ValueError("each dep UID must be 32 bytes")
+            patch_data.extend(d)
+    if handler_val == 0:
+        if not handler_bytes:
+            raise ValueError("handler_bytes must be non-empty when handler_addr == 0")
+        if rel_handler:
+            raise ValueError("--handler-offset cannot be combined with inline handler binary")
+        patch_data.extend(handler_bytes)
+    else:
+        if rel_handler:
+            flags |= PATCH_FLAG_REL_HANDLER
+    if rel_target:
+        flags |= PATCH_FLAG_REL_TARGET
+    if advance_epoch:
+        if fmt != "zlp3":
+            raise ValueError("--advance-epoch requires --format zlp3")
+        flags |= PATCH_FLAG_ADVANCE_EPOCH
+
+    patch_data_bytes = bytes(patch_data)
+    data_sha = hashlib.sha256(patch_data_bytes).digest()
+
+    if fmt == "zlp2":
+        header = (
+            struct.pack(
+                "<4sHHIIQQII",
+                PATCH_MAGIC_V2,
+                PATCH_VERSION,
+                PATCH_HEADER_LEN_V2,
+                flags,
+                0,
+                target_val,
+                handler_val,
+                len(patch_data_bytes),
+                0,
+            )
+            + data_sha
+        )
+        assert len(header) == PATCH_HEADER_LEN_V2
+    elif fmt == "zlp3":
+        header = (
+            struct.pack(
+                "<4sHHIIQQII",
+                PATCH_MAGIC_V3,
+                PATCH_VERSION,
+                PATCH_HEADER_LEN_V3,
+                flags,
+                0,
+                target_val,
+                handler_val,
+                len(patch_data_bytes),
+                0,
+            )
+            + data_sha
+            + build_id
+            + struct.pack("<QQ", epoch, 0)
+        )
+        assert len(header) == PATCH_HEADER_LEN_V3
+    else:
+        raise ValueError(f"unsupported format '{fmt}'")
+
+    sig_rs = sign_digest_low_s(priv_pem_path, header + patch_data_bytes)
+    assert len(sig_rs) == PATCH_SIG_LEN
+    return header + sig_rs + patch_data_bytes
+
+
+def verify_patch_image(
+    image: bytes,
+    pub_pems: list[bytes],
+    expected_build_id: bytes | None = None,
+    min_epoch: int = 0,
+) -> dict[str, object]:
+    if len(image) < PATCH_HEADER_LEN_V2 + PATCH_SIG_LEN:
+        raise ValueError("image too short")
+    magic = image[:4]
+    if magic == PATCH_MAGIC_V2:
+        hdr_len = PATCH_HEADER_LEN_V2
+        is_v3 = False
+    elif magic == PATCH_MAGIC_V3:
+        hdr_len = PATCH_HEADER_LEN_V3
+        is_v3 = True
+    else:
+        raise ValueError(f"bad magic {magic!r}")
+    if len(image) < hdr_len + PATCH_SIG_LEN:
+        raise ValueError("truncated header/signature")
+
+    header = image[:hdr_len]
+    _, version, decl_hdr_len, flags, res0, target, handler, data_len, res1 = struct.unpack(
+        "<4sHHIIQQII", header[:40]
+    )
+    if version != PATCH_VERSION or decl_hdr_len != hdr_len:
+        raise ValueError("invalid version or header_len")
+    if res0 != 0 or res1 != 0:
+        raise ValueError("non-zero reserved header field")
+
+    data_sha = header[40:72]
+    if is_v3:
+        build_id = header[72:104]
+        epoch, res2 = struct.unpack("<QQ", header[104:120])
+        if res2 != 0:
+            raise ValueError("non-zero ZLP3 reserved2")
+    else:
+        build_id = b"\x00" * 32
+        epoch = 0
+
+    if len(image) != hdr_len + PATCH_SIG_LEN + data_len:
+        raise ValueError("image length mismatch")
+
+    sig_rs = image[hdr_len : hdr_len + PATCH_SIG_LEN]
+    patch_data = image[hdr_len + PATCH_SIG_LEN :]
+    if hashlib.sha256(patch_data).digest() != data_sha:
+        raise ValueError("patch_data SHA-256 mismatch")
+
+    if expected_build_id is not None and any(expected_build_id):
+        if not is_v3 or build_id != expected_build_id:
+            raise ValueError("kernel_build_id mismatch")
+    if epoch < min_epoch:
+        raise ValueError(f"patch epoch {epoch} < min_epoch {min_epoch}")
+
+    s_val = int.from_bytes(sig_rs[32:], "big")
+    if s_val == 0 or s_val > P256_HALF_ORDER:
+        raise ValueError("non-canonical high-S ECDSA signature")
+
+    signed_msg = header + patch_data
+    if not any(verify_signature_openssl(pub, signed_msg, sig_rs) for pub in pub_pems):
+        raise ValueError("ECDSA P-256 signature verification failed")
+
+    return {
+        "format": "ZLP3" if is_v3 else "ZLP2",
+        "flags": flags,
+        "target": target,
+        "handler": handler,
+        "data_len": data_len,
+        "build_id": build_id.hex(),
+        "epoch": epoch,
+        "patch_uid": data_sha.hex(),
+    }
+
+
+def cmd_keygen(args: argparse.Namespace) -> int:
+    priv_path = Path(args.priv)
+    pub_path = Path(args.pub)
+    priv_path.parent.mkdir(parents=True, exist_ok=True)
+    pub_path.parent.mkdir(parents=True, exist_ok=True)
+    run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv_path)])
+    os.chmod(priv_path, 0o600)
+    run_openssl(["pkey", "-in", str(priv_path), "-pubout", "-out", str(pub_path)])
+    pub_hex = extract_uncompressed_pubkey_hex(pub_path)
+    if args.hex:
+        hex_path = Path(args.hex)
+        hex_path.parent.mkdir(parents=True, exist_ok=True)
+        hex_path.write_text(pub_hex + "\n", encoding="utf-8")
+    print(f"Generated P-256 keypair: priv={priv_path} pub={pub_path} sec1={pub_hex[:18]}...")
+    return 0
+
+
+def cmd_pack_sign(args: argparse.Namespace) -> int:
+    if (args.target_addr is None) == (args.target_offset is None):
+        raise ValueError("specify exactly one of --target-addr or --target-offset")
+    rel_target = args.target_offset is not None
+    target_val = int(args.target_offset if rel_target else args.target_addr, 0)
+
+    handler_modes = sum(
+        x is not None for x in (args.handler_addr, args.handler_offset, args.handler_bin)
+    )
+    if handler_modes != 1:
+        raise ValueError("specify exactly one of --handler-addr, --handler-offset, or --handler-bin")
+    rel_handler = args.handler_offset is not None
+    handler_val = 0
+    handler_bytes = b""
+    if args.handler_bin is not None:
+        handler_bytes = Path(args.handler_bin).read_bytes()
+    else:
+        handler_val = int(args.handler_offset if rel_handler else args.handler_addr, 0)
+
+    build_id = bytes.fromhex(args.build_id) if args.build_id else b"\x00" * 32
+    deps = [bytes.fromhex(d) for d in (args.dep or [])]
+    priv_path = Path(args.priv)
+
+    img = build_patch_image(
+        fmt=args.format,
+        target_val=target_val,
+        rel_target=rel_target,
+        handler_val=handler_val,
+        rel_handler=rel_handler,
+        handler_bytes=handler_bytes,
+        deps=deps,
+        build_id=build_id,
+        epoch=args.epoch,
+        advance_epoch=args.advance_epoch,
+        priv_pem_path=priv_path,
+    )
+
+    # Self-verify immediately against derived public key before writing output.
+    pub_pem = run_openssl(["pkey", "-in", str(priv_path), "-pubout"])
+    info = verify_patch_image(img, [pub_pem], expected_build_id=build_id if any(build_id) else None)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(img)
+    print(f"Signed {info['format']} patch -> {out_path} ({len(img)} bytes, uid={info['patch_uid']})")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    pub_pems = parse_pubkey_file_to_spki_pems(Path(args.pub))
+    img = Path(args.image).read_bytes()
+    expected_bid = bytes.fromhex(args.build_id) if args.build_id else None
+    info = verify_patch_image(img, pub_pems, expected_build_id=expected_bid, min_epoch=args.min_epoch)
+    print(
+        f"OK: verified {info['format']} patch (uid={info['patch_uid']}, "
+        f"epoch={info['epoch']}, bytes={len(img)})"
+    )
+    return 0
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="nilix-kpatch-selftest-") as td:
+        root = Path(td)
+        priv1 = root / "k1.priv.pem"
+        pub1 = root / "k1.pub.pem"
+        hex1 = root / "k1.pub.hex"
+        priv2 = root / "k2.priv.pem"
+        pub2 = root / "k2.pub.pem"
+        cmd_keygen(argparse.Namespace(priv=str(priv1), pub=str(pub1), hex=str(hex1)))
+        cmd_keygen(argparse.Namespace(priv=str(priv2), pub=str(pub2), hex=None))
+
+        # Rotation bundle containing both PEM and hex keys.
+        bundle = root / "bundle.keys"
+        bundle.write_text(
+            "# rotation bundle\n"
+            + pub1.read_text(encoding="utf-8")
+            + "\n"
+            + extract_uncompressed_pubkey_hex(pub2)
+            + "\n",
+            encoding="utf-8",
+        )
+        pems = parse_pubkey_file_to_spki_pems(bundle)
+        assert len(pems) == 2
+
+        build_id = hashlib.sha256(b"nilix-selftest-build").digest()
+        dep_uid = hashlib.sha256(b"dep-0").digest()
+        img = build_patch_image(
+            fmt="zlp3",
+            target_val=0x120,
+            rel_target=True,
+            handler_val=0,
+            rel_handler=False,
+            handler_bytes=b"\x90\xc3",
+            deps=[dep_uid],
+            build_id=build_id,
+            epoch=7,
+            advance_epoch=True,
+            priv_pem_path=priv2,
+        )
+        info = verify_patch_image(img, pems, expected_build_id=build_id, min_epoch=7)
+        assert info["format"] == "ZLP3" and info["epoch"] == 7
+
+        # Tampered payload must fail.
+        bad_payload = bytearray(img)
+        bad_payload[-1] ^= 0x01
+        try:
+            verify_patch_image(bytes(bad_payload), pems)
+            raise AssertionError("tampered payload unexpectedly verified")
+        except ValueError:
+            pass
+
+        # Tampered header must fail.
+        bad_hdr = bytearray(img)
+        bad_hdr[0x68] ^= 0x01
+        try:
+            verify_patch_image(bytes(bad_hdr), pems)
+            raise AssertionError("tampered header unexpectedly verified")
+        except ValueError:
+            pass
+
+        # High-S malleable signature must fail.
+        high_s_img = bytearray(img)
+        s_off = PATCH_HEADER_LEN_V3 + 32
+        s_low = int.from_bytes(high_s_img[s_off : s_off + 32], "big")
+        high_s_img[s_off : s_off + 32] = (P256_ORDER - s_low).to_bytes(32, "big")
+        try:
+            verify_patch_image(bytes(high_s_img), pems)
+            raise AssertionError("high-S signature unexpectedly verified")
+        except ValueError:
+            pass
+
+    print("kpatch_sign.py self-test: PASS")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Nilix Livepatch P-256 keygen/sign/verify tool")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in self-tests")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_kg = sub.add_parser("keygen", help="Generate offline NIST P-256 keypair")
+    p_kg.add_argument("--priv", required=True, help="Output private key PEM path")
+    p_kg.add_argument("--pub", required=True, help="Output public key SPKI PEM path")
+    p_kg.add_argument("--hex", help="Optional 65-byte uncompressed SEC1 hex output path")
+
+    p_ps = sub.add_parser("pack-sign", help="Pack and sign a ZLP2/ZLP3 livepatch image")
+    p_ps.add_argument("--priv", required=True, help="Signing P-256 private key PEM path")
+    p_ps.add_argument("--out", required=True, help="Output signed patch path")
+    p_ps.add_argument("--format", choices=["zlp2", "zlp3"], default="zlp3")
+    p_ps.add_argument("--target-addr", help="Absolute kernel .text VA (hex/int)")
+    p_ps.add_argument("--target-offset", help="KASLR-safe offset from text_start (hex/int)")
+    p_ps.add_argument("--handler-addr", help="Absolute kernel .text handler VA (hex/int)")
+    p_ps.add_argument("--handler-offset", help="KASLR-safe handler offset from text_start")
+    p_ps.add_argument("--handler-bin", help="Raw machine-code handler binary file")
+    p_ps.add_argument("--build-id", help="64-hex-char kernel build ID (ZLP3)")
+    p_ps.add_argument("--epoch", type=int, default=0, help="Anti-rollback patch epoch (ZLP3)")
+    p_ps.add_argument("--advance-epoch", action="store_true", help="Advance floor on enable")
+    p_ps.add_argument("--dep", action="append", help="Dependency patch UID (64-hex-char SHA-256)")
+
+    p_vf = sub.add_parser("verify", help="Verify a signed ZLP2/ZLP3 patch image")
+    p_vf.add_argument("--pub", required=True, help="Trusted public key file (PEM or SEC1 hex)")
+    p_vf.add_argument("--in", dest="image", required=True, help="Input patch image path")
+    p_vf.add_argument("--build-id", help="Expected 64-hex-char kernel build ID")
+    p_vf.add_argument("--min-epoch", type=int, default=0, help="Minimum required patch epoch")
+
+    args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
+    if args.cmd == "keygen":
+        return cmd_keygen(args)
+    if args.cmd == "pack-sign":
+        return cmd_pack_sign(args)
+    if args.cmd == "verify":
+        return cmd_verify(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
