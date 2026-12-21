@@ -773,11 +773,13 @@ pub fn min_patch_epoch() -> u64 {
 }
 
 /// Protected runtime code spans that neither livepatches nor kprobes may patch.
-pub fn protected_runtime_ranges() -> [(usize, usize); 6] {
+pub fn protected_runtime_ranges() -> [(usize, usize); 8] {
     const GUARD_SPAN: usize = 4096;
     [
         (breakpoint_dispatch as *const () as usize, GUARD_SPAN),
         (breakpoint_dispatch_value as *const () as usize, GUARD_SPAN),
+        (dispatch_from_table as *const () as usize, GUARD_SPAN),
+        (patch_table_get as *const () as usize, GUARD_SPAN),
         (kpatch_handler_return as *const () as usize, GUARD_SPAN),
         (install_int3_detour as *const () as usize, GUARD_SPAN),
         (
@@ -2887,7 +2889,19 @@ mod tests {
 
     #[test]
     fn validate_patch_target_rejects_livepatch_runtime_functions() {
-        for (base, _) in protected_runtime_ranges() {
+        let protected = protected_runtime_ranges();
+        let dispatch_helper_addr = dispatch_from_table as *const () as usize;
+        assert!(
+            protected
+                .iter()
+                .any(|&(base, _)| base == dispatch_helper_addr),
+            "dispatch_from_table must be explicitly protected"
+        );
+        assert_eq!(
+            validate_patch_target(dispatch_helper_addr),
+            Err(Errno::EINVAL)
+        );
+        for (base, _) in protected {
             assert_eq!(validate_patch_target(base), Err(Errno::EINVAL));
         }
         assert_eq!(validate_patch_target(0), Err(Errno::EINVAL));

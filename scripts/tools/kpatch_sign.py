@@ -591,21 +591,25 @@ def cmd_pack_sign(args: argparse.Namespace) -> int:
     )
     if handler_modes != 1:
         raise ValueError("specify exactly one of --handler-addr, --handler-offset, or --handler-bin")
+    priv_path = Path(args.priv)
+    out_path = Path(args.out)
+    if paths_alias(out_path, priv_path):
+        raise ValueError(f"refusing to write patch over signing private key: {out_path}")
+
     rel_handler = args.handler_offset is not None
     handler_val = 0
     handler_bytes = b""
     handler_bin_path = Path(args.handler_bin) if args.handler_bin is not None else None
     if handler_bin_path is not None:
+        if paths_alias(handler_bin_path, priv_path):
+            raise ValueError(
+                f"refusing to embed signing private key as handler binary: {handler_bin_path}"
+            )
+        if paths_alias(out_path, handler_bin_path):
+            raise ValueError(f"refusing to write patch over handler input binary: {out_path}")
         handler_bytes = handler_bin_path.read_bytes()
     else:
         handler_val = int(args.handler_offset if rel_handler else args.handler_addr, 0)
-
-    priv_path = Path(args.priv)
-    out_path = Path(args.out)
-    if paths_alias(out_path, priv_path):
-        raise ValueError(f"refusing to write patch over signing private key: {out_path}")
-    if handler_bin_path is not None and paths_alias(out_path, handler_bin_path):
-        raise ValueError(f"refusing to write patch over handler input binary: {out_path}")
 
     build_id = parse_build_id_hex(args.build_id) if args.build_id is not None else b"\x00" * 32
     deps = [bytes.fromhex(d) for d in (args.dep or [])]
@@ -861,6 +865,33 @@ def run_self_test() -> int:
             except ValueError:
                 pass
         assert priv1.read_bytes() == orig_priv1
+
+        # pack-sign must refuse embedding --priv as --handler-bin (directly, via symlink, or via hardlink).
+        leak_out = root / "leak.zlp"
+        for bad_handler in (priv1, priv_symlink, priv_hardlink):
+            try:
+                cmd_pack_sign(
+                    argparse.Namespace(
+                        priv=str(priv1),
+                        out=str(leak_out),
+                        format="zlp3",
+                        target_addr=None,
+                        target_offset="0x120",
+                        handler_addr=None,
+                        handler_offset=None,
+                        handler_bin=str(bad_handler),
+                        build_id=None,
+                        epoch=0,
+                        advance_epoch=False,
+                        dep=None,
+                    )
+                )
+                raise AssertionError(
+                    f"pack-sign unexpectedly embedded private key from {bad_handler}"
+                )
+            except ValueError:
+                pass
+        assert not leak_out.exists()
 
         # Explicit-handler ZLP3 patches with empty patch_data must have distinct UIDs,
         # and matching target/handler offsets must be rejected.
