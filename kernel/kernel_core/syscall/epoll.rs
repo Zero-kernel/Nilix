@@ -801,9 +801,36 @@ pub(super) fn sys_epoll_ctl(
     event_ptr: *const u8,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
+    let event_res = match op {
+        EPOLL_CTL_ADD | EPOLL_CTL_MOD => read_epoll_event_from_user(event_ptr).map(Some),
+        EPOLL_CTL_DEL => Ok(None),
+        _ => Err(SyscallError::EINVAL),
+    };
+    sys_epoll_ctl_inner(epfd, op, target_fd, event_res, entry_proc)
+}
+
+/// Process-scoped `epoll_ctl` for deferred non-SQPOLL `io_uring` link chains.
+pub(super) fn sys_epoll_ctl_for_process(
+    proc: &ProcessArc,
+    epfd: i32,
+    op: i32,
+    target_fd: i32,
+    event_res: Result<Option<(u32, u64)>, SyscallError>,
+) -> SyscallResult {
+    sys_epoll_ctl_inner(epfd, op, target_fd, event_res, Some(proc))
+}
+
+fn sys_epoll_ctl_inner(
+    epfd: i32,
+    op: i32,
+    target_fd: i32,
+    event_res: Result<Option<(u32, u64)>, SyscallError>,
+    entry_proc: Option<&ProcessArc>,
+) -> SyscallResult {
     let user_event = match op {
-        EPOLL_CTL_ADD | EPOLL_CTL_MOD => match read_epoll_event_from_user(event_ptr) {
-            Ok(ev) => Some(ev),
+        EPOLL_CTL_ADD | EPOLL_CTL_MOD => match event_res {
+            Ok(Some(ev)) => Some(ev),
+            Ok(None) => return Err(SyscallError::EFAULT),
             Err(err) => {
                 // Preserve Linux error precedence: invalid `epfd` or `epfd == target_fd`
                 // takes priority over `event_ptr` `EFAULT`.

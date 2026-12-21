@@ -1457,7 +1457,44 @@ pub(super) fn sys_vsock_bind(
     }
     let mut raw = [0u8; SOCKADDR_VM_LEN];
     crate::usercopy::copy_from_user_safe(&mut raw, addr).map_err(|_| SyscallError::EFAULT)?;
-    let svm = SockAddrVm::decode(&raw)?;
+    let can_bind_privileged =
+        crate::process::current_has_root_cap(crate::process::CAP_NET_BIND_SERVICE)
+            || crate::current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
+    sys_vsock_bind_raw(resolved, &raw, can_bind_privileged)
+}
+
+pub(super) fn sys_vsock_bind_for_process(
+    process_arc: &ProcessArc,
+    resolved: &ResolvedVsockFd,
+    addr_ptr: usize,
+    addrlen: u32,
+    copy_addr: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    if !resolved.rights.allows(cap::CapRights::BIND) {
+        return Err(SyscallError::EACCES);
+    }
+    if addr_ptr == 0 || (addrlen as usize) < SOCKADDR_VM_LEN {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut raw = [0u8; SOCKADDR_VM_LEN];
+    copy_addr(addr_ptr, &mut raw)?;
+    let can_bind_privileged = {
+        let proc = process_arc.lock();
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+        let root_cap =
+            proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_NET_BIND_SERVICE);
+        drop(creds);
+        root_cap || proc.has_cap_rights(cap::CapRights::NET_BIND_SERVICE)
+    };
+    sys_vsock_bind_raw(resolved, &raw, can_bind_privileged)
+}
+
+fn sys_vsock_bind_raw(
+    resolved: &ResolvedVsockFd,
+    raw: &[u8; SOCKADDR_VM_LEN],
+    can_bind_privileged: bool,
+) -> SyscallResult {
+    let svm = SockAddrVm::decode(raw)?;
     let _ = expire_endpoint_if_overdue(&resolved.endpoint, false, false);
     let local_cid = virtio_vsock::local_cid() as u32;
     if svm.cid != VMADDR_CID_ANY && svm.cid != VMADDR_CID_LOCAL as u32 && svm.cid != local_cid {
@@ -1471,10 +1508,7 @@ pub(super) fn sys_vsock_bind(
     const VSOCK_PRIVILEGED_PORT_LIMIT: u32 = 1024;
     // P-7: Privileged vsock port binding requires root-ns CAP_NET_BIND_SERVICE
     // or CapRights::NET_BIND_SERVICE (never bare euid == 0).
-    if port < VSOCK_PRIVILEGED_PORT_LIMIT
-        && !(crate::process::current_has_root_cap(crate::process::CAP_NET_BIND_SERVICE)
-            || crate::current_has_cap_rights(cap::CapRights::NET_BIND_SERVICE))
-    {
+    if port < VSOCK_PRIVILEGED_PORT_LIMIT && !can_bind_privileged {
         return Err(SyscallError::EACCES);
     }
     let bind_cid = if svm.cid == VMADDR_CID_ANY {

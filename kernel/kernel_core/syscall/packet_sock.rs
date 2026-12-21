@@ -455,6 +455,115 @@ pub(super) fn sys_packet_bind(
     }
 }
 
+pub(super) fn sys_packet_bind_for_process(
+    process_arc: &ProcessArc,
+    cap_id: cap::CapId,
+    packet_id: u64,
+    addr_ptr: usize,
+    addrlen: u32,
+    copy_addr: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    let (entry, caller_ns_id, task_ctx) = {
+        let proc = process_arc.lock();
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match &entry.object {
+            cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {}
+            _ => return Err(SyscallError::ENOTSOCK),
+        }
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+        let task_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+        drop(creds);
+        (entry, proc.net_ns.id(), task_ctx)
+    };
+    let sock = packet_sock::get_packet_socket(packet_id).ok_or(SyscallError::EBADF)?;
+    if sock.net_ns_id() != caller_ns_id {
+        return Err(SyscallError::EACCES);
+    }
+    if !entry.rights.allows(cap::CapRights::BIND) {
+        return Err(SyscallError::EACCES);
+    }
+    let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+    lsm::hook_net_bind(&task_ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
+
+    let (_, kind, _, _, _) =
+        net::packet_sock::get_packet_socket_info(sock.id).ok_or(SyscallError::EBADF)?;
+
+    match kind {
+        net::packet_sock::PacketSockKind::PacketRaw
+        | net::packet_sock::PacketSockKind::PacketDgram => {
+            if addr_ptr == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            if (addrlen as usize) < core::mem::size_of::<net::packet_sock::SockAddrLl>() {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut raw = [0u8; 20];
+            copy_addr(addr_ptr, &mut raw)?;
+            let sa = net::packet_sock::SockAddrLl {
+                sll_family: u16::from_ne_bytes([raw[0], raw[1]]),
+                sll_protocol: u16::from_ne_bytes([raw[2], raw[3]]),
+                sll_ifindex: i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                sll_hatype: u16::from_ne_bytes([raw[8], raw[9]]),
+                sll_pkttype: raw[10],
+                sll_halen: raw[11],
+                sll_addr: [
+                    raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
+                ],
+            };
+            if sa.sll_family != net::packet_sock::AF_PACKET {
+                return Err(SyscallError::EINVAL);
+            }
+            if sa.sll_ifindex < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let ifindex = sa.sll_ifindex as u32;
+            if ifindex != 0 && !verify_ifindex_in_ns(&sock.net_ns, ifindex) {
+                return Err(SyscallError::ENODEV);
+            }
+            let proto_host = u16::from_be(sa.sll_protocol);
+            net::packet_sock::bind_packet_ll(sock.id, ifindex, proto_host)
+                .map_err(map_packet_sock_err)?;
+            Ok(0)
+        }
+        net::packet_sock::PacketSockKind::InetRaw { .. } => {
+            if addr_ptr == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            if (addrlen as usize) < 16 {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut raw = [0u8; 16];
+            copy_addr(addr_ptr, &mut raw)?;
+            let family = u16::from_ne_bytes([raw[0], raw[1]]);
+            if family as u32 != AF_INET {
+                return Err(SyscallError::EAFNOSUPPORT);
+            }
+            let ip = net::Ipv4Addr([raw[4], raw[5], raw[6], raw[7]]);
+            let ns_id = sock.net_ns.id().0;
+            if !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !net::stack::is_local_virtual_ip(ns_id, ip)
+            {
+                let eth0_ip = if sock.net_ns.has_physical_eth0() {
+                    sock.net_ns
+                        .net_config()
+                        .or_else(|| (ns_id == 0).then(net::network_config))
+                        .map(|c| c.our_ip)
+                } else {
+                    None
+                };
+                if eth0_ip != Some(ip) {
+                    return Err(SyscallError::EADDRNOTAVAIL);
+                }
+            }
+            net::packet_sock::bind_raw_ipv4(sock.id, ip).map_err(map_packet_sock_err)?;
+            Ok(0)
+        }
+    }
+}
+
 /// `getsockname(fd, addr, addrlen)` for `AF_PACKET` and `AF_INET` `SOCK_RAW`.
 pub(super) fn sys_packet_getsockname(
     sock: Arc<PacketSocketState>,

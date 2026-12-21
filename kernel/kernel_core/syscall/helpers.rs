@@ -2522,6 +2522,48 @@ pub(crate) fn get_vfs_xattr_notify_callbacks(
     VFS_XATTR_NOTIFY_CALLBACKS.get().ok_or(SyscallError::ENOSYS)
 }
 
+/// VFS callbacks accepting an explicit owning `ProcessArc` so deferred
+/// non-SQPOLL `io_uring` chains can run `FTRUNCATE`, `*XATTR`, and pathname
+/// `AF_UNIX` `BIND` on behalf of the captured submitter without `current_pid()`.
+pub struct VfsProcessContextCallbacks {
+    pub truncate: fn(&crate::process::ProcessArc, i32, u64) -> Result<(), SyscallError>,
+    pub setxattr: fn(
+        &crate::process::ProcessArc,
+        i32,
+        Option<&str>,
+        i32,
+        &str,
+        &[u8],
+        u32,
+    ) -> Result<(), SyscallError>,
+    pub getxattr: fn(
+        &crate::process::ProcessArc,
+        i32,
+        Option<&str>,
+        i32,
+        &str,
+        Option<&mut [u8]>,
+    ) -> Result<usize, SyscallError>,
+    pub create_socket_at:
+        fn(&crate::process::ProcessArc, i32, &str, u32) -> Result<VfsStat, SyscallError>,
+    pub unlink_if_ino_at:
+        fn(&crate::process::ProcessArc, i32, &str, u64) -> Result<(), SyscallError>,
+}
+
+static VFS_PROCESS_CONTEXT_CALLBACKS: spin::Once<VfsProcessContextCallbacks> = spin::Once::new();
+
+pub fn register_vfs_process_context_callbacks(cb: VfsProcessContextCallbacks) {
+    VFS_PROCESS_CONTEXT_CALLBACKS.call_once(|| cb);
+}
+
+#[inline]
+pub(crate) fn get_vfs_process_context_callbacks(
+) -> Result<&'static VfsProcessContextCallbacks, SyscallError> {
+    VFS_PROCESS_CONTEXT_CALLBACKS
+        .get()
+        .ok_or(SyscallError::ENOSYS)
+}
+
 /// Linux 6.17 `struct file_attr` (24 bytes, `FILE_ATTR_SIZE_VER0`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

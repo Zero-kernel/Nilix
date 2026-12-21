@@ -28,21 +28,11 @@ pub(super) enum ParsedUnixAddr {
     Pathname(UnixPathBuf),
 }
 
-pub(super) fn read_sockaddr_un(
-    user_addr: *const u8,
-    addrlen: u32,
-) -> Result<ParsedUnixAddr, SyscallError> {
-    if user_addr.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-    let len = addrlen as usize;
+fn decode_sockaddr_un_slice(raw: &[u8]) -> Result<ParsedUnixAddr, SyscallError> {
+    let len = raw.len();
     if !(2..=(2 + UNIX_PATH_MAX)).contains(&len) {
         return Err(SyscallError::EINVAL);
     }
-    validate_user_ptr(user_addr, len)?;
-    let mut raw = [0u8; 2 + UNIX_PATH_MAX];
-    copy_from_user(&mut raw[..len], user_addr)?;
-
     let family = u16::from_ne_bytes([raw[0], raw[1]]);
     if family == AF_UNSPEC as u16 {
         return Ok(ParsedUnixAddr::Unspec);
@@ -70,6 +60,23 @@ pub(super) fn read_sockaddr_un(
     let _ = core::str::from_utf8(&path_slice[..end]).map_err(|_| SyscallError::EINVAL)?;
     let path = UnixPathBuf::from_slice(&path_slice[..end]).ok_or(SyscallError::ENAMETOOLONG)?;
     Ok(ParsedUnixAddr::Pathname(path))
+}
+
+pub(super) fn read_sockaddr_un(
+    user_addr: *const u8,
+    addrlen: u32,
+) -> Result<ParsedUnixAddr, SyscallError> {
+    if user_addr.is_null() {
+        return Err(SyscallError::EFAULT);
+    }
+    let len = addrlen as usize;
+    if !(2..=(2 + UNIX_PATH_MAX)).contains(&len) {
+        return Err(SyscallError::EINVAL);
+    }
+    validate_user_ptr(user_addr, len)?;
+    let mut raw = [0u8; 2 + UNIX_PATH_MAX];
+    copy_from_user(&mut raw[..len], user_addr)?;
+    decode_sockaddr_un_slice(&raw[..len])
 }
 
 pub(super) fn write_sockaddr_un(
@@ -957,6 +964,81 @@ pub(super) fn sys_unix_bind(
             if let Err(e) = unix_socket::bind_unix_pathname(&sock, key, path_buf) {
                 // Only unlink if the path still points to the exact inode we created.
                 let _ = (ext.unlink_if_ino_at)(AT_FDCWD, path_str, stat.ino);
+                return Err(e);
+            }
+            Ok(0)
+        }
+    }
+}
+
+pub(super) fn sys_unix_bind_for_process(
+    process_arc: &ProcessArc,
+    cap_id: cap::CapId,
+    unix_id: u64,
+    addr_ptr: usize,
+    addrlen: u32,
+    copy_addr: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    let (entry, caller_ns_id, proc_ctx) = {
+        let proc = process_arc.lock();
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match &entry.object {
+            cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+            _ => return Err(SyscallError::ENOTSOCK),
+        }
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+        let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+        drop(creds);
+        (entry, proc.net_ns.id(), ctx)
+    };
+    let sock = unix_socket::get_unix_socket(unix_id).ok_or(SyscallError::EBADF)?;
+    if sock.net_ns_id != caller_ns_id {
+        return Err(SyscallError::EACCES);
+    }
+    if !entry.rights.allows(cap::CapRights::BIND) {
+        return Err(SyscallError::EACCES);
+    }
+    if sock.bound_addr() != UnixBoundAddr::Unbound {
+        return Err(SyscallError::EINVAL);
+    }
+    if addr_ptr == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    let len = addrlen as usize;
+    if !(2..=(2 + UNIX_PATH_MAX)).contains(&len) {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut raw = [0u8; 2 + UNIX_PATH_MAX];
+    copy_addr(addr_ptr, &mut raw[..len])?;
+    let parsed = decode_sockaddr_un_slice(&raw[..len])?;
+
+    let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+    lsm::hook_net_bind(&proc_ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
+
+    match parsed {
+        ParsedUnixAddr::Unspec | ParsedUnixAddr::Unnamed => Err(SyscallError::EINVAL),
+        ParsedUnixAddr::Abstract(name) => {
+            unix_socket::bind_unix_abstract(&sock, name)?;
+            Ok(0)
+        }
+        ParsedUnixAddr::Pathname(path_buf) => {
+            let path_str =
+                core::str::from_utf8(path_buf.as_bytes()).map_err(|_| SyscallError::EINVAL)?;
+            let cb = get_vfs_process_context_callbacks()?;
+            let mode = S_IFSOCK | 0o777;
+            let stat = match (cb.create_socket_at)(process_arc, AT_FDCWD, path_str, mode) {
+                Ok(s) => s,
+                Err(SyscallError::EEXIST) => return Err(SyscallError::EADDRINUSE),
+                Err(e) => return Err(e),
+            };
+            let key = FsSocketKey {
+                dev: stat.dev,
+                ino: stat.ino,
+            };
+            if let Err(e) = unix_socket::bind_unix_pathname(&sock, key, path_buf) {
+                let _ = (cb.unlink_if_ino_at)(process_arc, AT_FDCWD, path_str, stat.ino);
                 return Err(e);
             }
             Ok(0)

@@ -285,6 +285,7 @@ const IORING_OP_MADVISE: u8 = 25;
 const IORING_OP_SEND: u8 = 26;
 const IORING_OP_RECV: u8 = 27;
 const IORING_OP_OPENAT2: u8 = 28;
+const IORING_OP_EPOLL_CTL: u8 = 29;
 const IORING_OP_SPLICE: u8 = 30;
 const IORING_OP_PROVIDE_BUFFERS: u8 = 31;
 const IORING_OP_REMOVE_BUFFERS: u8 = 32;
@@ -295,8 +296,67 @@ const IORING_OP_UNLINKAT: u8 = 36;
 const IORING_OP_MKDIRAT: u8 = 37;
 const IORING_OP_SYMLINKAT: u8 = 38;
 const IORING_OP_LINKAT: u8 = 39;
+const IORING_OP_MSG_RING: u8 = 40;
+const IORING_OP_FSETXATTR: u8 = 41;
+const IORING_OP_SETXATTR: u8 = 42;
+const IORING_OP_FGETXATTR: u8 = 43;
+const IORING_OP_GETXATTR: u8 = 44;
 const IORING_OP_SOCKET: u8 = 45;
-const IORING_OP_LAST_KNOWN: usize = 46;
+const IORING_OP_FTRUNCATE: u8 = 55;
+const IORING_OP_BIND: u8 = 56;
+const IORING_OP_LISTEN: u8 = 57;
+const IORING_OP_LAST_KNOWN: usize = 58;
+
+const IORING_MSG_DATA: u64 = 0;
+const IORING_MSG_SEND_FD: u64 = 1;
+const IORING_MSG_RING_CQE_SKIP: u32 = 1 << 0;
+const IORING_MSG_RING_FLAGS_PASS: u32 = 1 << 1;
+const IORING_MSG_RING_SUPPORTED_FLAGS: u32 = IORING_MSG_RING_CQE_SKIP | IORING_MSG_RING_FLAGS_PASS;
+
+/// Inline, allocation-free queue of `IORING_OP_MSG_RING` target ring IDs
+/// handed back to the outermost `drain_ring_completions` loop so arbitrary
+/// cross-ring `MSG_RING` chains drain iteratively in O(1) stack space without
+/// relying on fallible workqueue enqueues.
+struct MsgRingDrainQueue {
+    ids: [u64; 64],
+    head: usize,
+    len: usize,
+    overflow: bool,
+}
+
+impl MsgRingDrainQueue {
+    const fn new() -> Self {
+        Self {
+            ids: [0; 64],
+            head: 0,
+            len: 0,
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, ring_id: u64) {
+        if self.len < self.ids.len() {
+            let tail = (self.head + self.len) % self.ids.len();
+            self.ids[tail] = ring_id;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u64> {
+        if self.len == 0 {
+            return None;
+        }
+        let id = self.ids[self.head];
+        self.head = (self.head + 1) % self.ids.len();
+        self.len -= 1;
+        Some(id)
+    }
+}
+
+static MSG_RING_PENDING_DRAINS: spin::Mutex<MsgRingDrainQueue> =
+    spin::Mutex::new(MsgRingDrainQueue::new());
 
 const IOSQE_FIXED_FILE: u8 = 1 << 0;
 const IOSQE_IO_DRAIN: u8 = 1 << 1;
@@ -419,6 +479,7 @@ const fn sqpoll_op_supported(op: u8) -> bool {
             | IORING_OP_FADVISE
             | IORING_OP_PROVIDE_BUFFERS
             | IORING_OP_REMOVE_BUFFERS
+            | IORING_OP_MSG_RING
     )
 }
 
@@ -464,6 +525,7 @@ const fn io_uring_op_supported(op: u8) -> bool {
             | IORING_OP_SEND
             | IORING_OP_RECV
             | IORING_OP_OPENAT2
+            | IORING_OP_EPOLL_CTL
             | IORING_OP_SPLICE
             | IORING_OP_PROVIDE_BUFFERS
             | IORING_OP_REMOVE_BUFFERS
@@ -474,7 +536,15 @@ const fn io_uring_op_supported(op: u8) -> bool {
             | IORING_OP_MKDIRAT
             | IORING_OP_SYMLINKAT
             | IORING_OP_LINKAT
+            | IORING_OP_MSG_RING
+            | IORING_OP_FSETXATTR
+            | IORING_OP_SETXATTR
+            | IORING_OP_FGETXATTR
+            | IORING_OP_GETXATTR
             | IORING_OP_SOCKET
+            | IORING_OP_FTRUNCATE
+            | IORING_OP_BIND
+            | IORING_OP_LISTEN
     )
 }
 
@@ -1334,6 +1404,34 @@ impl IoUringOwnerCtx {
         )
     }
 
+    /// Copy a NUL-terminated C string from the owning process's user address space
+    /// into `out`, capping each read at page boundaries so strings near the end of
+    /// a mapped page never fault on an unmapped following page.
+    ///
+    /// Returns `Ok(Some(len))` for the byte length excluding NUL, or `Ok(None)` if
+    /// no NUL terminator appears within `out.len()` bytes.
+    fn copy_cstr_from_user(
+        &self,
+        remote_addr: usize,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, SyscallError> {
+        if remote_addr == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let cur = remote_addr.checked_add(pos).ok_or(SyscallError::EFAULT)?;
+            let page_rem = 0x1000 - (cur & 0xfff);
+            let chunk = page_rem.min(out.len() - pos);
+            self.copy_from_user_bytes(cur, &mut out[pos..pos + chunk])?;
+            if let Some(rel_nul) = out[pos..pos + chunk].iter().position(|&b| b == 0) {
+                return Ok(Some(pos + rel_nul));
+            }
+            pos += chunk;
+        }
+        Ok(None)
+    }
+
     fn clone_fd(&self, fd: i32) -> Result<FileDescriptor, SyscallError> {
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
@@ -1342,6 +1440,23 @@ impl IoUringOwnerCtx {
         }
         let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         fd_obj.try_clone_box().map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn resolve_io_uring_state(&self, fd: i32) -> Result<Arc<IoUringState>, SyscallError> {
+        if fd < 0 {
+            return Err(SyscallError::EBADF);
+        }
+        let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
+        let proc = proc_arc.lock();
+        if !self.matches_proc(&proc) {
+            return Err(SyscallError::ESRCH);
+        }
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let uring = fd_obj
+            .as_any()
+            .downcast_ref::<IoUringFile>()
+            .ok_or(SyscallError::EOPNOTSUPP)?;
+        Ok(Arc::clone(&uring.state))
     }
 
     fn close_fd(&self, fd: i32) -> Result<(), SyscallError> {
@@ -1485,12 +1600,33 @@ enum AsyncReqKind {
     },
 }
 
+/// Snapshotted submission inputs for deferred `EPOLL_CTL`, `BIND`, and `*XATTR`
+/// SQEs so `IORING_FEAT_SUBMIT_STABLE` holds if userspace reuses or unmaps the
+/// submission buffers after `io_uring_enter` returns.
+struct DeferredXattrMeta {
+    name: Result<mm::AdmittedVec<u8>, SyscallError>,
+    path: Option<Result<mm::AdmittedVec<u8>, SyscallError>>,
+    value: Option<Result<mm::AdmittedVec<u8>, SyscallError>>,
+}
+
+enum DeferredSubmitMeta {
+    EpollEvent(Result<(u32, u64), SyscallError>),
+    BindAddr {
+        bytes: mm::AdmittedVec<u8>,
+        err: Option<SyscallError>,
+    },
+    Xattr(Arc<DeferredXattrMeta>),
+}
+
 /// Linked SQE successors deferred until their asynchronous predecessor completes.
 struct DeferredLinkChain {
     sqes: mm::AdmittedVec<IoUringSqe>,
     /// Pre-imported `(base, len)` iovecs parallel to `sqes` so deferred
     /// `READV`/`WRITEV` requests honor `IORING_FEAT_SUBMIT_STABLE`.
     iovecs: mm::AdmittedVec<Option<mm::AdmittedVec<(usize, usize)>>>,
+    /// Pre-snapshotted submission metadata parallel to `sqes` so deferred
+    /// `EPOLL_CTL`, `BIND`, and `*XATTR` honor `IORING_FEAT_SUBMIT_STABLE`.
+    meta: mm::AdmittedVec<Option<DeferredSubmitMeta>>,
     hardlink: bool,
     owner: Option<IoUringOwnerCtx>,
 }
@@ -1932,6 +2068,7 @@ pub struct IoUringState {
     owner: Option<IoUringOwnerCtx>,
     closing: AtomicBool,
     poll_recheck_queued: AtomicBool,
+    msg_drain_pending: AtomicBool,
     cq_posted_seq: AtomicU64,
     iowq_inflight: AtomicU32,
     pending_iowq: spin::Mutex<mm::AdmittedVec<u64>>,
@@ -2183,6 +2320,16 @@ fn flush_cq_overflow(state: &IoUringState) {
 ///
 /// Lock order: may be called while holding `state.async_reqs` (`async_reqs` -> `submit_lock` -> `cq_overflow`).
 fn write_cqe_slot(state: &IoUringState, user_data: u64, res: i32, cqe_flags: u32) -> Option<u64> {
+    write_cqe_slot_inner(state, user_data, res, cqe_flags, true)
+}
+
+fn write_cqe_slot_inner(
+    state: &IoUringState,
+    user_data: u64,
+    res: i32,
+    cqe_flags: u32,
+    count_drop_on_full: bool,
+) -> Option<u64> {
     let cq_mask = state.cq_entries - 1;
     let _guard = state.submit_lock.lock();
     let mut overflow = state.cq_overflow.lock();
@@ -2219,13 +2366,15 @@ fn write_cqe_slot(state: &IoUringState, user_data: u64, res: i32, cqe_flags: u32
         let next_seq = state.cq_posted_seq.fetch_add(1, Ordering::AcqRel) + 1;
         Some(next_seq)
     } else {
-        let ov = state
-            .ring_pages
-            .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
-            .unwrap_or(0);
-        let _ = state
-            .ring_pages
-            .store_u32_release(RING_OFF_CQ_OVERFLOW, ov.wrapping_add(1));
+        if count_drop_on_full {
+            let ov = state
+                .ring_pages
+                .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
+                .unwrap_or(0);
+            let _ = state
+                .ring_pages
+                .store_u32_release(RING_OFF_CQ_OVERFLOW, ov.wrapping_add(1));
+        }
         None
     }
 }
@@ -2325,9 +2474,113 @@ fn execute_deferred_chain(state: &IoUringState, mut chain: DeferredLinkChain, pr
         state,
         chain.sqes.as_slice(),
         Some(chain.iovecs.as_mut_slice()),
+        Some(chain.meta.as_mut_slice()),
+        true,
         true,
         chain.owner.as_ref(),
     );
+}
+
+fn enqueue_msg_ring_drain(target_state: &IoUringState) {
+    target_state
+        .msg_drain_pending
+        .store(true, Ordering::Release);
+    mark_completion_drain_needed(target_state);
+    MSG_RING_PENDING_DRAINS.lock().push(target_state.id);
+}
+
+struct MsgRingOverflowScan {
+    active: bool,
+    cursor: u64,
+    batch_ids: [u64; 64],
+    batch_pos: usize,
+    batch_len: usize,
+}
+
+impl MsgRingOverflowScan {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            cursor: 0,
+            batch_ids: [0; 64],
+            batch_pos: 0,
+            batch_len: 0,
+        }
+    }
+}
+
+fn pop_next_msg_ring_drain(scan: &mut MsgRingOverflowScan) -> Option<Arc<IoUringState>> {
+    loop {
+        let popped_id = MSG_RING_PENDING_DRAINS.lock().pop();
+        if let Some(rid) = popped_id {
+            let state = {
+                let rings = IO_URING_RINGS.lock();
+                rings.get(&rid).and_then(|w| w.upgrade())
+            };
+            if let Some(state) = state {
+                if state.msg_drain_pending.swap(false, Ordering::AcqRel)
+                    && !state.closing.load(Ordering::Acquire)
+                {
+                    return Some(state);
+                }
+            }
+            continue;
+        }
+
+        while scan.batch_pos < scan.batch_len {
+            let rid = scan.batch_ids[scan.batch_pos];
+            scan.batch_pos += 1;
+            let state = {
+                let rings = IO_URING_RINGS.lock();
+                rings.get(&rid).and_then(|w| w.upgrade())
+            };
+            if let Some(state) = state {
+                if !state.closing.load(Ordering::Acquire)
+                    && state.msg_drain_pending.swap(false, Ordering::AcqRel)
+                {
+                    return Some(state);
+                }
+            }
+        }
+
+        if !scan.active {
+            let start_pass = {
+                let mut q = MSG_RING_PENDING_DRAINS.lock();
+                if q.overflow {
+                    q.overflow = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !start_pass {
+                return None;
+            }
+            scan.active = true;
+            scan.cursor = 0;
+        }
+
+        scan.batch_pos = 0;
+        scan.batch_len = 0;
+        {
+            let rings = IO_URING_RINGS.lock();
+            for (&rid, _) in rings.range((
+                core::ops::Bound::Excluded(scan.cursor),
+                core::ops::Bound::Unbounded,
+            )) {
+                scan.batch_ids[scan.batch_len] = rid;
+                scan.batch_len += 1;
+                if scan.batch_len == scan.batch_ids.len() {
+                    break;
+                }
+            }
+        }
+        if scan.batch_len == 0 {
+            scan.active = false;
+            continue;
+        }
+        scan.cursor = scan.batch_ids[scan.batch_len - 1];
+    }
 }
 
 const DRAIN_IDLE: u8 = 0;
@@ -2375,11 +2628,22 @@ fn complete_ready_count_timeouts_no_drain(state: &IoUringState) {
 }
 
 /// Iteratively drain all queued deferred link chains and armed standalone
-/// count-based `IORING_OP_TIMEOUT` entries whose `target_events` threshold has
-/// been satisfied. Uses a single `AtomicU8` state machine (`IDLE` / `ACTIVE` /
-/// `NEEDED`) so producer publication and drainer retirement serialize atomically
-/// with O(1) stack depth and no lost-wakeup window.
+/// count-based `IORING_OP_TIMEOUT` entries on `state`, plus any cross-ring
+/// `IORING_OP_MSG_RING` targets handed back to the outermost drainer, in O(1)
+/// stack space with no fallible workqueue dependency.
 fn drain_ring_completions(state: &IoUringState) {
+    if drain_ring_completions_single(state) {
+        let mut scan = MsgRingOverflowScan::new();
+        while let Some(next_ring) = pop_next_msg_ring_drain(&mut scan) {
+            let _ = drain_ring_completions_single(&next_ring);
+        }
+    }
+}
+
+/// Drain `state` alone, returning `true` iff this call acquired `DRAIN_ACTIVE`
+/// and ran the drain loop (as opposed to marking `DRAIN_NEEDED` for an active
+/// enclosing drainer).
+fn drain_ring_completions_single(state: &IoUringState) -> bool {
     struct DrainGuard<'a> {
         state: &'a IoUringState,
         armed: bool,
@@ -2415,7 +2679,7 @@ fn drain_ring_completions(state: &IoUringState) {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return,
+                    Ok(_) => return false,
                     Err(actual) => cur = actual,
                 }
             }
@@ -2429,7 +2693,7 @@ fn drain_ring_completions(state: &IoUringState) {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return,
+                    Ok(_) => return false,
                     Err(actual) => cur = actual,
                 }
             }
@@ -2473,7 +2737,7 @@ fn drain_ring_completions(state: &IoUringState) {
         ) {
             Ok(_) => {
                 guard.armed = false;
-                return;
+                return true;
             }
             Err(_) => {
                 // Transition `DRAIN_NEEDED -> DRAIN_ACTIVE` with `AcqRel` so any
@@ -3890,7 +4154,7 @@ fn arm_async_timeout(
     sqe: &IoUringSqe,
     linked_target_id: Option<u64>,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<TimeoutArmOutcome, SyscallError> {
     let deadline_ns = parse_timeout_deadline_ns(owner_ctx, sqe)?;
     let now_ns = crate::time::monotonic_ns();
@@ -3937,7 +4201,7 @@ fn arm_async_timeout(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             match reqs.try_push(entry) {
                 Ok(()) => {
@@ -3946,7 +4210,10 @@ fn arm_async_timeout(
                     }
                     Ok(true)
                 }
-                Err(_) => Err(SyscallError::ENOMEM),
+                Err((_, failed)) => {
+                    *deferred_chain = failed.deferred_chain;
+                    Err(SyscallError::ENOMEM)
+                }
             }
         }
     };
@@ -4028,7 +4295,8 @@ fn arm_async_timeout(
                 None
             }
         };
-        if removed.is_some() {
+        if let Some(entry) = removed {
+            *deferred_chain = entry.deferred_chain;
             if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
                 state.wake_sqpoll();
@@ -4121,7 +4389,7 @@ fn arm_async_poll_add(
     fixed: bool,
     force_async: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<PollAddOutcome, SyscallError> {
     if (sqe.len & !IORING_POLL_ADD_MULTI) != 0 {
         return Err(SyscallError::EINVAL);
@@ -4240,9 +4508,10 @@ fn arm_async_poll_add(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             if let Err((_, e)) = reqs.try_push(entry) {
+                *deferred_chain = e.deferred_chain;
                 let mut f_opt = None;
                 if let AsyncReqKind::Poll { file, .. } = e.kind {
                     f_opt = file;
@@ -4383,7 +4652,7 @@ fn arm_async_multishot_accept(
     fixed: bool,
     buf_select: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<u64, SyscallError> {
     validate_multishot_accept_sqe(sqe, fixed, buf_select)?;
     let (kind, file, cap_entry, owner, is_stream) =
@@ -4437,9 +4706,10 @@ fn arm_async_multishot_accept(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             if let Err((_, e)) = reqs.try_push(entry) {
+                *deferred_chain = e.deferred_chain;
                 let mut f_opt = None;
                 if let AsyncReqKind::MultishotAccept { file, .. } = e.kind {
                     f_opt = file;
@@ -4473,7 +4743,7 @@ fn arm_async_multishot_recv(
     fixed: bool,
     buf_select: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
 ) -> Result<u64, SyscallError> {
     validate_multishot_recv_sqe(sqe, fixed, buf_select)?;
     let (kind, file, cap_entry, owner, is_stream) =
@@ -4525,9 +4795,10 @@ fn arm_async_multishot_recv(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             };
             if let Err((_, e)) = reqs.try_push(entry) {
+                *deferred_chain = e.deferred_chain;
                 let mut f_opt = None;
                 if let AsyncReqKind::MultishotRecv { file, .. } = e.kind {
                     f_opt = file;
@@ -4709,16 +4980,10 @@ fn import_sqe_iovecs(
 /// into `state.pending_iowq` if per-ring `iowq_max_workers` is saturated), or
 /// `Ok(None)` if the opcode does not support remote `io-wq` execution and
 /// should fall back inline.
-fn try_dispatch_iowq_sqe(
-    state: &IoUringState,
-    sqe: &IoUringSqe,
-    from_async_ctx: bool,
-    owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
-    preimported_iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
-) -> Result<Option<u64>, SyscallError> {
-    if !matches!(
-        sqe.opcode,
+#[inline]
+const fn iowq_dispatch_eligible(opcode: u8) -> bool {
+    matches!(
+        opcode,
         IORING_OP_NOP
             | IORING_OP_READ
             | IORING_OP_WRITE
@@ -4730,7 +4995,18 @@ fn try_dispatch_iowq_sqe(
             | IORING_OP_CLOSE
             | IORING_OP_FILES_UPDATE
             | IORING_OP_FADVISE
-    ) {
+    )
+}
+
+fn try_dispatch_iowq_sqe(
+    state: &IoUringState,
+    sqe: &IoUringSqe,
+    from_async_ctx: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    deferred_chain: &mut Option<DeferredLinkChain>,
+    preimported_iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
+) -> Result<Option<u64>, SyscallError> {
+    if !iowq_dispatch_eligible(sqe.opcode) {
         return Ok(None);
     }
     let Some(wq) = io_uring_wq() else {
@@ -4862,9 +5138,12 @@ fn try_dispatch_iowq_sqe(
                 },
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain,
+                deferred_chain: deferred_chain.take(),
             })
-            .map_err(|_| SyscallError::ENOMEM)
+            .map_err(|(_, failed)| {
+                *deferred_chain = failed.deferred_chain;
+                SyscallError::ENOMEM
+            })
         }
     };
     if let Err(err) = push_res {
@@ -4902,7 +5181,8 @@ fn try_dispatch_iowq_sqe(
                         .position(|r| r.req_id == req_id)
                         .and_then(|pos| reqs.remove(pos))
                 };
-                if let Some(_entry) = removed {
+                if let Some(entry) = removed {
+                    *deferred_chain = entry.deferred_chain;
                     let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
                     if let Some(mut j) = removed_job {
                         if let Some((bgid, buf)) = j.picked_buf.take() {
@@ -4936,7 +5216,8 @@ fn try_dispatch_iowq_sqe(
                     .position(|r| r.req_id == req_id)
                     .and_then(|pos| reqs.remove(pos))
             };
-            if removed.is_some() {
+            if let Some(entry) = removed {
+                *deferred_chain = entry.deferred_chain;
                 let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
                 if let Some(mut j) = removed_job {
                     if let Some((bgid, buf)) = j.picked_buf.take() {
@@ -5725,9 +6006,241 @@ fn decode_sqe_bytes(sqe_raw: &[u8; 64]) -> IoUringSqe {
     }
 }
 
+/// Capture submission-time user metadata for deferred `EPOLL_CTL`, `BIND`, and
+/// `*XATTR` SQEs so `IORING_FEAT_SUBMIT_STABLE` holds if the caller reuses or
+/// unmaps those input buffers immediately after `io_uring_enter` returns.
+fn snapshot_deferred_submit_meta(
+    sqe: &IoUringSqe,
+    owner: Option<&IoUringOwnerCtx>,
+) -> Result<Option<DeferredSubmitMeta>, SyscallError> {
+    const XATTR_MAX_IO_LEN: usize = 65_536;
+    const MAX_SOCK_ADDR: usize = 128;
+
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let fixed = (sqe.flags & IOSQE_FIXED_FILE) != 0;
+    let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
+    if fixed || buf_select {
+        return Ok(None);
+    }
+
+    match sqe.opcode {
+        IORING_OP_EPOLL_CTL => {
+            let Ok((_, op, _, ev_ptr)) = decode_io_uring_epoll_ctl_sqe(sqe, false) else {
+                return Ok(None);
+            };
+            if matches!(
+                op,
+                crate::epoll::EPOLL_CTL_ADD | crate::epoll::EPOLL_CTL_MOD
+            ) {
+                let mut raw = [0u8; 12];
+                let res = owner
+                    .copy_from_user_bytes(ev_ptr as usize, &mut raw)
+                    .map(|()| {
+                        let events = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        let data = u64::from_ne_bytes([
+                            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+                        ]);
+                        (events, data)
+                    });
+                Ok(Some(DeferredSubmitMeta::EpollEvent(res)))
+            } else {
+                Ok(None)
+            }
+        }
+        IORING_OP_BIND => {
+            if sqe.ioprio != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                return Ok(None);
+            }
+            let Ok(addrlen) = u32::try_from(sqe.off) else {
+                return Ok(None);
+            };
+            let empty = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if sqe.addr == 0 {
+                return Ok(Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: Some(SyscallError::EFAULT),
+                }));
+            }
+            let cap = (addrlen as usize).min(MAX_SOCK_ADDR);
+            if cap == 0 {
+                return Ok(Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: None,
+                }));
+            }
+            let Ok(mut buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, cap) else {
+                return Ok(Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: Some(SyscallError::ENOMEM),
+                }));
+            };
+            match owner.copy_from_user_bytes(sqe.addr as usize, buf.as_mut_slice()) {
+                Ok(()) => Ok(Some(DeferredSubmitMeta::BindAddr {
+                    bytes: buf,
+                    err: None,
+                })),
+                Err(SyscallError::EFAULT) => {
+                    let page_rem = (0x1000 - ((sqe.addr as usize) & 0xfff)).min(cap);
+                    if page_rem > 0 && page_rem < cap {
+                        let Ok(mut partial) =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, page_rem)
+                        else {
+                            return Ok(Some(DeferredSubmitMeta::BindAddr {
+                                bytes: empty,
+                                err: Some(SyscallError::ENOMEM),
+                            }));
+                        };
+                        if owner
+                            .copy_from_user_bytes(sqe.addr as usize, partial.as_mut_slice())
+                            .is_ok()
+                        {
+                            return Ok(Some(DeferredSubmitMeta::BindAddr {
+                                bytes: partial,
+                                err: None,
+                            }));
+                        }
+                    }
+                    Ok(Some(DeferredSubmitMeta::BindAddr {
+                        bytes: empty,
+                        err: Some(SyscallError::EFAULT),
+                    }))
+                }
+                Err(e) => Ok(Some(DeferredSubmitMeta::BindAddr {
+                    bytes: empty,
+                    err: Some(e),
+                })),
+            }
+        }
+        IORING_OP_FSETXATTR | IORING_OP_SETXATTR | IORING_OP_FGETXATTR | IORING_OP_GETXATTR => {
+            let is_fd = matches!(sqe.opcode, IORING_OP_FSETXATTR | IORING_OP_FGETXATTR);
+            let is_set = matches!(sqe.opcode, IORING_OP_FSETXATTR | IORING_OP_SETXATTR);
+            if sqe.ioprio != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+                || (is_fd && sqe.addr3 != 0)
+                || (!is_set && sqe.op_flags != 0)
+            {
+                return Ok(None);
+            }
+            let copy_exact = |slice: &[u8]| -> Result<mm::AdmittedVec<u8>, SyscallError> {
+                let mut v = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                if !slice.is_empty() {
+                    v.try_reserve_exact(slice.len())
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    for &b in slice {
+                        v.try_push(b).map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+                Ok(v)
+            };
+            let name = {
+                let mut name_buf = [0u8; 256];
+                match owner.copy_cstr_from_user(sqe.addr as usize, &mut name_buf) {
+                    Ok(Some(0)) | Ok(None) => Err(SyscallError::ERANGE),
+                    Ok(Some(nlen)) => match core::str::from_utf8(&name_buf[..nlen]) {
+                        Ok(_) => copy_exact(&name_buf[..nlen]),
+                        Err(_) => Err(SyscallError::EINVAL),
+                    },
+                    Err(e) => Err(e),
+                }
+            };
+            let path = if is_fd {
+                None
+            } else {
+                Some(
+                    match mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4096) {
+                        Err(_) => Err(SyscallError::ENOMEM),
+                        Ok(mut pbuf) => {
+                            match owner.copy_cstr_from_user(sqe.addr3 as usize, pbuf.as_mut_slice())
+                            {
+                                Ok(None) => Err(SyscallError::ENAMETOOLONG),
+                                Ok(Some(plen)) => {
+                                    match core::str::from_utf8(&pbuf.as_slice()[..plen]) {
+                                        Ok(_) => copy_exact(&pbuf.as_slice()[..plen]),
+                                        Err(_) => Err(SyscallError::EINVAL),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    },
+                )
+            };
+            let value = if is_set {
+                let size = sqe.len as usize;
+                Some(if size > XATTR_MAX_IO_LEN {
+                    Err(SyscallError::E2BIG)
+                } else if size > 0 && sqe.off == 0 {
+                    Err(SyscallError::EFAULT)
+                } else if size == 0 {
+                    Ok(mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
+                } else {
+                    match mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, size) {
+                        Err(_) => Err(SyscallError::ENOMEM),
+                        Ok(mut v) => {
+                            match owner.copy_from_user_bytes(sqe.off as usize, v.as_mut_slice()) {
+                                Ok(()) => Ok(v),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                })
+            } else {
+                None
+            };
+            let xm = Arc::try_new(DeferredXattrMeta { name, path, value })
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Ok(Some(DeferredSubmitMeta::Xattr(xm)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn restore_deferred_chain_snapshots(
+    deferred: Option<DeferredLinkChain>,
+    start_idx: usize,
+    mut preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
+    mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
+) {
+    let Some(chain) = deferred else {
+        return;
+    };
+    if let Some(dst) = preimported_iovecs.as_deref_mut() {
+        for (rel, slot) in chain.iovecs.into_iter().enumerate() {
+            if let Some(target) = dst.get_mut(start_idx + rel) {
+                if target.is_none() {
+                    *target = slot;
+                }
+            }
+        }
+    }
+    if let Some(dst) = preimported_meta.as_deref_mut() {
+        for (rel, slot) in chain.meta.into_iter().enumerate() {
+            if let Some(target) = dst.get_mut(start_idx + rel) {
+                if target.is_none() {
+                    *target = slot;
+                }
+            }
+        }
+    }
+}
+
 fn build_deferred_chain(
     batch: &[IoUringSqe],
     mut preimported: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
+    mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
     start_idx: usize,
     hardlink: bool,
     owner: Option<&IoUringOwnerCtx>,
@@ -5744,6 +6257,10 @@ fn build_deferred_chain(
     iovecs
         .try_reserve_exact(tail_len)
         .map_err(|_| SyscallError::ENOMEM)?;
+    let mut meta: mm::AdmittedVec<Option<DeferredSubmitMeta>> =
+        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    meta.try_reserve_exact(tail_len)
+        .map_err(|_| SyscallError::ENOMEM)?;
     for (rel, sqe) in batch[start_idx..].iter().enumerate() {
         let imported = if let Some(prev) = preimported
             .as_deref_mut()
@@ -5758,14 +6275,26 @@ fn build_deferred_chain(
             // reports the exact error when its turn arrives.
             import_sqe_iovecs(sqe, owner).ok().flatten()
         };
+        let captured_meta = if let Some(prev) = preimported_meta
+            .as_deref_mut()
+            .and_then(|s| s.get_mut(start_idx + rel))
+            .and_then(|slot| slot.take())
+        {
+            Some(prev)
+        } else {
+            snapshot_deferred_submit_meta(sqe, owner)?
+        };
         sqes.try_push(*sqe).map_err(|_| SyscallError::ENOMEM)?;
         iovecs
             .try_push(imported)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        meta.try_push(captured_meta)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
     Ok(Some(DeferredLinkChain {
         sqes,
         iovecs,
+        meta,
         hardlink,
         owner: owner.cloned(),
     }))
@@ -5781,14 +6310,16 @@ fn submit_sqe_batch(
     from_async_ctx: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
 ) -> usize {
-    submit_sqe_batch_inner(state, batch, None, from_async_ctx, owner_ctx)
+    submit_sqe_batch_inner(state, batch, None, None, from_async_ctx, false, owner_ctx)
 }
 
 fn submit_sqe_batch_inner(
     state: &IoUringState,
     batch: &[IoUringSqe],
     mut preimported_iovecs: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
+    mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
     from_async_ctx: bool,
+    in_completion_drain: bool,
     owner_ctx: Option<&IoUringOwnerCtx>,
 ) -> usize {
     let mut in_link_chain = false;
@@ -5845,7 +6376,14 @@ fn submit_sqe_batch_inner(
         if sqe.opcode == IORING_OP_LINK_TIMEOUT {
             if in_link_chain {
                 if let Some(target_id) = last_async_req_id.take() {
-                    match arm_async_timeout(state, sqe, Some(target_id), owner_ctx, None) {
+                    let mut no_deferred = None;
+                    match arm_async_timeout(
+                        state,
+                        sqe,
+                        Some(target_id),
+                        owner_ctx,
+                        &mut no_deferred,
+                    ) {
                         Ok(TimeoutArmOutcome::Armed(_tid)) => {
                             if tail_already_deferred {
                                 break;
@@ -5967,9 +6505,10 @@ fn submit_sqe_batch_inner(
 
         // Async `IORING_OP_POLL_ADD`.
         if sqe.opcode == IORING_OP_POLL_ADD {
-            let deferred = match build_deferred_chain(
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -5992,7 +6531,7 @@ fn submit_sqe_batch_inner(
                 fixed,
                 is_async_flag || from_async_ctx,
                 owner_ctx,
-                deferred,
+                &mut deferred,
             ) {
                 Ok(PollAddOutcome::Armed(req_id)) => {
                     if has_immediate_link_timeout {
@@ -6011,6 +6550,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Ok(PollAddOutcome::Immediate(r, cf)) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, r, cf, from_async_ctx);
                     if r < 0 && is_link && !is_hardlink {
                         link_broken = true;
@@ -6021,6 +6566,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6035,9 +6586,10 @@ fn submit_sqe_batch_inner(
 
         // Async `IORING_OP_TIMEOUT`.
         if sqe.opcode == IORING_OP_TIMEOUT {
-            let deferred = match build_deferred_chain(
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -6054,7 +6606,7 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
             };
-            match arm_async_timeout(state, sqe, None, owner_ctx, deferred) {
+            match arm_async_timeout(state, sqe, None, owner_ctx, &mut deferred) {
                 Ok(TimeoutArmOutcome::Armed(req_id)) => {
                     if has_immediate_link_timeout {
                         last_async_req_id = Some(req_id);
@@ -6072,6 +6624,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Ok(TimeoutArmOutcome::ImmediateTimeout | TimeoutArmOutcome::LinkedTargetGone) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, IORING_ERR_ETIME, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6082,6 +6640,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6100,9 +6664,10 @@ fn submit_sqe_batch_inner(
             || (sqe.opcode == IORING_OP_RECV && (sqe.ioprio & IORING_RECV_MULTISHOT) != 0)
         {
             let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
-            let deferred = match build_deferred_chain(
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -6120,9 +6685,9 @@ fn submit_sqe_batch_inner(
                 }
             };
             let arm_res = if sqe.opcode == IORING_OP_ACCEPT {
-                arm_async_multishot_accept(state, sqe, fixed, buf_select, owner_ctx, deferred)
+                arm_async_multishot_accept(state, sqe, fixed, buf_select, owner_ctx, &mut deferred)
             } else {
-                arm_async_multishot_recv(state, sqe, fixed, buf_select, owner_ctx, deferred)
+                arm_async_multishot_recv(state, sqe, fixed, buf_select, owner_ctx, &mut deferred)
             };
             match arm_res {
                 Ok(req_id) => {
@@ -6142,6 +6707,12 @@ fn submit_sqe_batch_inner(
                     continue;
                 }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6155,10 +6726,15 @@ fn submit_sqe_batch_inner(
         }
 
         // Async `io-wq` dispatch when `IOSQE_ASYNC` is set or running on `SQPOLL`/deferred worker.
-        if is_async_flag || from_async_ctx {
-            let deferred = match build_deferred_chain(
+        // Guard on `iowq_dispatch_eligible` BEFORE calling `build_deferred_chain`
+        // so inline async-context ops (such as `IORING_OP_MSG_RING` in a deferred
+        // `TIMEOUT -> MSG_RING -> WRITEV` link chain) never steal and drop the
+        // tail's `preimported_iovecs` or `preimported_meta` snapshots.
+        if (is_async_flag || from_async_ctx) && iowq_dispatch_eligible(sqe.opcode) {
+            let mut deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
+                preimported_meta.as_deref_mut(),
                 deferred_tail_start,
                 is_hardlink,
                 owner_ctx,
@@ -6184,7 +6760,7 @@ fn submit_sqe_batch_inner(
                 sqe,
                 from_async_ctx,
                 owner_ctx,
-                deferred,
+                &mut deferred,
                 preimported_cur,
             ) {
                 Ok(Some(req_id)) => {
@@ -6203,8 +6779,21 @@ fn submit_sqe_batch_inner(
                     idx += 1;
                     continue;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
+                }
                 Err(e) => {
+                    restore_deferred_chain_snapshots(
+                        deferred,
+                        deferred_tail_start,
+                        preimported_iovecs.as_deref_mut(),
+                        preimported_meta.as_deref_mut(),
+                    );
                     publish_cqe(state, sqe.user_data, e as i32, 0, from_async_ctx);
                     if is_link && !is_hardlink {
                         link_broken = true;
@@ -6280,6 +6869,37 @@ fn submit_sqe_batch_inner(
                     match res {
                         Ok(v) => (v as i32, 0),
                         Err(e) => (e as i32, 0),
+                    }
+                }
+                IORING_OP_MSG_RING => {
+                    match execute_io_uring_msg_ring(
+                        sqe,
+                        fixed,
+                        (sqe.flags & IOSQE_BUFFER_SELECT) != 0,
+                        owner_ctx,
+                        in_completion_drain,
+                    ) {
+                        Ok(v) => (v as i32, 0),
+                        Err(e) => (e as i32, 0),
+                    }
+                }
+                IORING_OP_EPOLL_CTL | IORING_OP_FSETXATTR | IORING_OP_SETXATTR
+                | IORING_OP_FGETXATTR | IORING_OP_GETXATTR | IORING_OP_FTRUNCATE
+                | IORING_OP_BIND | IORING_OP_LISTEN => {
+                    if state.sqpoll_enabled {
+                        (SyscallError::EOPNOTSUPP as i32, 0)
+                    } else {
+                        let meta_cur = preimported_meta
+                            .as_deref_mut()
+                            .and_then(|s| s.get_mut(idx))
+                            .and_then(|slot| slot.take());
+                        execute_deferred_owner_syscall_sqe(
+                            sqe,
+                            fixed,
+                            (sqe.flags & IOSQE_BUFFER_SELECT) != 0,
+                            owner_ctx,
+                            meta_cur,
+                        )
                     }
                 }
                 _ => (SyscallError::EOPNOTSUPP as i32, 0),
@@ -6611,6 +7231,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         owner: Some(owner_ctx),
         closing: AtomicBool::new(false),
         poll_recheck_queued: AtomicBool::new(false),
+        msg_drain_pending: AtomicBool::new(false),
         cq_posted_seq: AtomicU64::new(0),
         iowq_inflight: AtomicU32::new(0),
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -6969,6 +7590,109 @@ fn update_registered_files_from_user(
     }
     drop(displaced);
     Ok(count)
+}
+
+/// Validate `IORING_OP_MSG_RING` SQE fields against Linux `<linux/io_uring.h>`
+/// (`IORING_MSG_DATA` contract) and return the target CQE flags on success.
+fn validate_msg_ring_sqe(
+    sqe: &IoUringSqe,
+    fixed: bool,
+    buf_select: bool,
+) -> Result<u32, SyscallError> {
+    if fixed
+        || buf_select
+        || sqe.buf_index != 0
+        || sqe.personality != 0
+        || sqe.pad2 != 0
+        || (sqe.op_flags & !IORING_MSG_RING_SUPPORTED_FLAGS) != 0
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    match sqe.addr {
+        IORING_MSG_DATA => {
+            if sqe.ioprio != 0 || sqe.addr3 != 0 || (sqe.op_flags & IORING_MSG_RING_CQE_SKIP) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let pass_flags = (sqe.op_flags & IORING_MSG_RING_FLAGS_PASS) != 0;
+            if !pass_flags && sqe.splice_fd_in != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            Ok(if pass_flags {
+                sqe.splice_fd_in as u32
+            } else {
+                0
+            })
+        }
+        IORING_MSG_SEND_FD => Err(SyscallError::EOPNOTSUPP),
+        _ => Err(SyscallError::EINVAL),
+    }
+}
+
+/// Post one auxiliary `IORING_OP_MSG_RING` CQE to `target_state`, waking any
+/// waiters/eventfd (`from_async = true`) and draining count-based timeouts /
+/// deferred chains iteratively in O(1) kernel stack space (handing nested
+/// targets back to the outermost `drain_ring_completions` loop when
+/// `defer_drain` is true).
+fn post_msg_ring_cqe(
+    target_state: &IoUringState,
+    user_data: u64,
+    res: i32,
+    cqe_flags: u32,
+    defer_drain: bool,
+) -> Result<(), SyscallError> {
+    if target_state.closing.load(Ordering::Acquire) || target_state.disabled.load(Ordering::Acquire)
+    {
+        return Err(SyscallError::EBADF);
+    }
+    if write_cqe_slot_inner(target_state, user_data, res, cqe_flags, false).is_none() {
+        return Err(SyscallError::EOVERFLOW);
+    }
+    notify_cqe_published(target_state, true);
+    if defer_drain {
+        enqueue_msg_ring_drain(target_state);
+    } else {
+        drain_ring_completions(target_state);
+    }
+    Ok(())
+}
+
+fn execute_io_uring_msg_ring(
+    sqe: &IoUringSqe,
+    fixed: bool,
+    buf_select: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    defer_drain: bool,
+) -> SyscallResult {
+    let target_cqe_flags = validate_msg_ring_sqe(sqe, fixed, buf_select)?;
+    if sqe.fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let target_state = if let Some(ctx) = owner_ctx {
+        ctx.resolve_io_uring_state(sqe.fd)?
+    } else {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(
+            pid,
+            |process| -> Result<Arc<IoUringState>, SyscallError> {
+                let proc = process.lock();
+                let fd_obj = proc.get_fd(sqe.fd).ok_or(SyscallError::EBADF)?;
+                let uring = fd_obj
+                    .as_any()
+                    .downcast_ref::<IoUringFile>()
+                    .ok_or(SyscallError::EOPNOTSUPP)?;
+                Ok(Arc::clone(&uring.state))
+            },
+        )
+        .ok_or(SyscallError::ESRCH)??
+    };
+    post_msg_ring_cqe(
+        &target_state,
+        sqe.off,
+        sqe.len as i32,
+        target_cqe_flags,
+        defer_drain,
+    )?;
+    Ok(0)
 }
 
 fn execute_io_uring_sqe(
@@ -7559,11 +8283,581 @@ fn execute_io_uring_sqe(
                 )
             }
         }
+        IORING_OP_EPOLL_CTL => {
+            decode_io_uring_epoll_ctl_sqe(sqe, fixed).and_then(|(epfd, op, target_fd, ev_ptr)| {
+                sys_epoll_ctl(epfd, op, target_fd, ev_ptr, None)
+            })
+        }
+        IORING_OP_MSG_RING => execute_io_uring_msg_ring(sqe, fixed, buf_select, owner_ctx, false),
+        IORING_OP_FSETXATTR => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_fsetxattr(
+                    sqe.fd,
+                    sqe.addr as *const u8,
+                    sqe.off as *const u8,
+                    sqe.len as usize,
+                    sqe.op_flags,
+                )
+            }
+        }
+        IORING_OP_SETXATTR => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_setxattr(
+                    sqe.addr3 as *const u8,
+                    sqe.addr as *const u8,
+                    sqe.off as *const u8,
+                    sqe.len as usize,
+                    sqe.op_flags,
+                )
+            }
+        }
+        IORING_OP_FGETXATTR => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_fgetxattr(
+                    sqe.fd,
+                    sqe.addr as *const u8,
+                    sqe.off as *mut u8,
+                    sqe.len as usize,
+                )
+            }
+        }
+        IORING_OP_GETXATTR => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_getxattr(
+                    sqe.addr3 as *const u8,
+                    sqe.addr as *const u8,
+                    sqe.off as *mut u8,
+                    sqe.len as usize,
+                )
+            }
+        }
+        IORING_OP_FTRUNCATE => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.addr != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_ftruncate(sqe.fd, sqe.off as i64)
+            }
+        }
+        IORING_OP_BIND => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                u32::try_from(sqe.off)
+                    .map_err(|_| SyscallError::EINVAL)
+                    .and_then(|addrlen| sys_bind(sqe.fd, sqe.addr as *const SockAddrIn, addrlen))
+            }
+        }
+        IORING_OP_LISTEN => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.addr != 0
+                || sqe.off != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                sys_listen(sqe.fd, sqe.len as i32)
+            }
+        }
         _ => Err(SyscallError::EOPNOTSUPP),
     };
     match res {
         Ok(v) => (v as i32, 0),
         // SyscallError discriminants are already negative Linux errnos (e.g. EBADF = -9).
+        Err(e) => (e as i32, 0),
+    }
+}
+
+/// Decode a Linux `IORING_OP_EPOLL_CTL` SQE into `(epfd, op, target_fd, event_ptr)`.
+///
+/// Per Linux `io_uring/epoll.c` (`io_epoll_ctl_prep`), `sqe.fd` is the epoll fd,
+/// `sqe.len` carries the `EPOLL_CTL_*` operation, `sqe.off` carries the target fd,
+/// and `sqe.addr` points to `struct epoll_event`.
+#[inline]
+fn decode_io_uring_epoll_ctl_sqe(
+    sqe: &IoUringSqe,
+    fixed: bool,
+) -> Result<(i32, i32, i32, *const u8), SyscallError> {
+    if fixed
+        || sqe.ioprio != 0
+        || sqe.op_flags != 0
+        || sqe.buf_index != 0
+        || sqe.personality != 0
+        || sqe.splice_fd_in != 0
+        || sqe.addr3 != 0
+        || sqe.pad2 != 0
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    let op = sqe.len as i32;
+    let target_fd = i32::try_from(sqe.off as i64).unwrap_or(-1);
+    Ok((sqe.fd, op, target_fd, sqe.addr as *const u8))
+}
+
+/// Execute one of the deferred syscall-backed opcodes (`EPOLL_CTL`, `*XATTR`,
+/// `FTRUNCATE`, `BIND`, `LISTEN`) on a non-SQPOLL ring using the captured
+/// submitter `IoUringOwnerCtx` (rather than `current_pid()`, which is a kthread
+/// when resuming a linked chain after an async predecessor completes).
+fn execute_deferred_owner_syscall_sqe(
+    sqe: &IoUringSqe,
+    fixed: bool,
+    buf_select: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    meta: Option<DeferredSubmitMeta>,
+) -> (i32, u32) {
+    const AT_EMPTY_PATH_XATTR: i32 = 0x1000;
+    const XATTR_MAX_IO_LEN: usize = 65_536;
+    const XATTR_STACK_BUF_LEN: usize = 512;
+
+    if buf_select {
+        return (SyscallError::EINVAL as i32, 0);
+    }
+
+    let res: SyscallResult = match sqe.opcode {
+        IORING_OP_EPOLL_CTL => {
+            decode_io_uring_epoll_ctl_sqe(sqe, fixed).and_then(|(epfd, op, target_fd, ev_ptr)| {
+                let owner = owner_ctx.ok_or(SyscallError::ESRCH)?;
+                let proc_arc = owner.verify_live()?;
+                let event_res = match op {
+                    crate::epoll::EPOLL_CTL_ADD | crate::epoll::EPOLL_CTL_MOD => match meta {
+                        Some(DeferredSubmitMeta::EpollEvent(saved)) => saved.map(Some),
+                        _ => {
+                            let mut raw = [0u8; 12];
+                            owner
+                                .copy_from_user_bytes(ev_ptr as usize, &mut raw)
+                                .map(|()| {
+                                    let events =
+                                        u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                                    let data = u64::from_ne_bytes([
+                                        raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10],
+                                        raw[11],
+                                    ]);
+                                    Some((events, data))
+                                })
+                        }
+                    },
+                    crate::epoll::EPOLL_CTL_DEL => Ok(None),
+                    _ => Err(SyscallError::EINVAL),
+                };
+                sys_epoll_ctl_for_process(&proc_arc, epfd, op, target_fd, event_res)
+            })
+        }
+        IORING_OP_FTRUNCATE => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.addr != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else if sqe.fd < 0 {
+                Err(SyscallError::EBADF)
+            } else if (sqe.off as i64) < 0 {
+                Err(SyscallError::EINVAL)
+            } else {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    if let Some(r) = try_secretmem_ftruncate_for_process(&proc_arc, sqe.fd, sqe.off)
+                    {
+                        r?;
+                        return Ok(0);
+                    }
+                    let cb = get_vfs_process_context_callbacks()?;
+                    (cb.truncate)(&proc_arc, sqe.fd, sqe.off)?;
+                    Ok(0)
+                })
+            }
+        }
+        IORING_OP_BIND => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                u32::try_from(sqe.off)
+                    .map_err(|_| SyscallError::EINVAL)
+                    .and_then(|addrlen| {
+                        let owner = owner_ctx.ok_or(SyscallError::ESRCH)?;
+                        let proc_arc = owner.verify_live()?;
+                        if let Some(DeferredSubmitMeta::BindAddr { bytes, err }) = meta {
+                            let mut copy_saved = |_ptr: usize, dst: &mut [u8]| {
+                                if let Some(e) = err {
+                                    return Err(e);
+                                }
+                                if dst.len() > bytes.len() {
+                                    return Err(SyscallError::EFAULT);
+                                }
+                                dst.copy_from_slice(&bytes.as_slice()[..dst.len()]);
+                                Ok(())
+                            };
+                            sys_bind_for_process(
+                                &proc_arc,
+                                sqe.fd,
+                                sqe.addr as usize,
+                                addrlen,
+                                &mut copy_saved,
+                            )
+                        } else {
+                            let mut copy_fn =
+                                |ptr: usize, dst: &mut [u8]| owner.copy_from_user_bytes(ptr, dst);
+                            sys_bind_for_process(
+                                &proc_arc,
+                                sqe.fd,
+                                sqe.addr as usize,
+                                addrlen,
+                                &mut copy_fn,
+                            )
+                        }
+                    })
+            }
+        }
+        IORING_OP_LISTEN => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.addr != 0
+                || sqe.off != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    sys_listen_for_process(&proc_arc, sqe.fd, sqe.len as i32)
+                })
+            }
+        }
+        IORING_OP_FSETXATTR | IORING_OP_SETXATTR => {
+            let is_fd = sqe.opcode == IORING_OP_FSETXATTR;
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+                || (is_fd && sqe.addr3 != 0)
+            {
+                Err(SyscallError::EINVAL)
+            } else if is_fd && sqe.fd < 0 {
+                Err(SyscallError::EBADF)
+            } else {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    let size = sqe.len as usize;
+                    if size > XATTR_MAX_IO_LEN {
+                        return Err(SyscallError::E2BIG);
+                    }
+                    if size > 0 && sqe.off == 0 {
+                        return Err(SyscallError::EFAULT);
+                    }
+                    if let Some(DeferredSubmitMeta::Xattr(xm)) = meta {
+                        let name_bytes = xm.name.as_ref().map_err(|&e| e)?;
+                        let name_str = core::str::from_utf8(name_bytes.as_slice())
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        let cb = get_vfs_process_context_callbacks()?;
+                        let val_bytes = xm
+                            .value
+                            .as_ref()
+                            .ok_or(SyscallError::EINVAL)?
+                            .as_ref()
+                            .map_err(|&e| e)?;
+                        if is_fd {
+                            (cb.setxattr)(
+                                &proc_arc,
+                                sqe.fd,
+                                None,
+                                AT_EMPTY_PATH_XATTR,
+                                name_str,
+                                val_bytes.as_slice(),
+                                sqe.op_flags,
+                            )?;
+                        } else {
+                            let path_bytes = xm
+                                .path
+                                .as_ref()
+                                .ok_or(SyscallError::EINVAL)?
+                                .as_ref()
+                                .map_err(|&e| e)?;
+                            let path_str = core::str::from_utf8(path_bytes.as_slice())
+                                .map_err(|_| SyscallError::EINVAL)?;
+                            (cb.setxattr)(
+                                &proc_arc,
+                                AT_FDCWD,
+                                Some(path_str),
+                                0,
+                                name_str,
+                                val_bytes.as_slice(),
+                                sqe.op_flags,
+                            )?;
+                        }
+                        return Ok(0);
+                    }
+                    let mut name_buf = [0u8; 256];
+                    let name_len = owner
+                        .copy_cstr_from_user(sqe.addr as usize, &mut name_buf)?
+                        .ok_or(SyscallError::ERANGE)?;
+                    if name_len == 0 {
+                        return Err(SyscallError::ERANGE);
+                    }
+                    let name_str = core::str::from_utf8(&name_buf[..name_len])
+                        .map_err(|_| SyscallError::EINVAL)?;
+                    let cb = get_vfs_process_context_callbacks()?;
+                    let mut stack_val = [0u8; XATTR_STACK_BUF_LEN];
+                    let heap_val: mm::AdmittedVec<u8>;
+                    let val_slice: &[u8] = if size == 0 {
+                        &[]
+                    } else if size <= XATTR_STACK_BUF_LEN {
+                        owner.copy_from_user_bytes(sqe.off as usize, &mut stack_val[..size])?;
+                        &stack_val[..size]
+                    } else {
+                        let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, size)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        owner.copy_from_user_bytes(sqe.off as usize, v.as_mut_slice())?;
+                        heap_val = v;
+                        heap_val.as_slice()
+                    };
+                    if is_fd {
+                        (cb.setxattr)(
+                            &proc_arc,
+                            sqe.fd,
+                            None,
+                            AT_EMPTY_PATH_XATTR,
+                            name_str,
+                            val_slice,
+                            sqe.op_flags,
+                        )?;
+                    } else {
+                        let mut path_buf =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4096)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        let path_len = owner
+                            .copy_cstr_from_user(sqe.addr3 as usize, path_buf.as_mut_slice())?
+                            .ok_or(SyscallError::ENAMETOOLONG)?;
+                        let path_str = core::str::from_utf8(&path_buf.as_slice()[..path_len])
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        (cb.setxattr)(
+                            &proc_arc,
+                            AT_FDCWD,
+                            Some(path_str),
+                            0,
+                            name_str,
+                            val_slice,
+                            sqe.op_flags,
+                        )?;
+                    }
+                    Ok(0)
+                })
+            }
+        }
+        IORING_OP_FGETXATTR | IORING_OP_GETXATTR => {
+            let is_fd = sqe.opcode == IORING_OP_FGETXATTR;
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+                || (is_fd && sqe.addr3 != 0)
+            {
+                Err(SyscallError::EINVAL)
+            } else if is_fd && sqe.fd < 0 {
+                Err(SyscallError::EBADF)
+            } else {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    let size = sqe.len as usize;
+                    if size > 0 && sqe.off == 0 {
+                        return Err(SyscallError::EFAULT);
+                    }
+                    let mut name_buf = [0u8; 256];
+                    let saved_xm = match meta {
+                        Some(DeferredSubmitMeta::Xattr(xm)) => Some(xm),
+                        _ => None,
+                    };
+                    let name_str: &str = if let Some(ref xm) = saved_xm {
+                        let nb = xm.name.as_ref().map_err(|&e| e)?;
+                        core::str::from_utf8(nb.as_slice()).map_err(|_| SyscallError::EINVAL)?
+                    } else {
+                        let name_len = owner
+                            .copy_cstr_from_user(sqe.addr as usize, &mut name_buf)?
+                            .ok_or(SyscallError::ERANGE)?;
+                        if name_len == 0 {
+                            return Err(SyscallError::ERANGE);
+                        }
+                        core::str::from_utf8(&name_buf[..name_len])
+                            .map_err(|_| SyscallError::EINVAL)?
+                    };
+                    let cb = get_vfs_process_context_callbacks()?;
+                    let path_holder: Option<mm::AdmittedVec<u8>>;
+                    let (dirfd, path_opt, at_flags) = if is_fd {
+                        path_holder = None;
+                        (sqe.fd, None, AT_EMPTY_PATH_XATTR)
+                    } else if let Some(ref xm) = saved_xm {
+                        let pb = xm
+                            .path
+                            .as_ref()
+                            .ok_or(SyscallError::EINVAL)?
+                            .as_ref()
+                            .map_err(|&e| e)?;
+                        let _ = core::str::from_utf8(pb.as_slice())
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        path_holder = None;
+                        (AT_FDCWD, Some(pb.len()), 0)
+                    } else {
+                        let mut pbuf =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4096)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        let plen = owner
+                            .copy_cstr_from_user(sqe.addr3 as usize, pbuf.as_mut_slice())?
+                            .ok_or(SyscallError::ENAMETOOLONG)?;
+                        let _ = core::str::from_utf8(&pbuf.as_slice()[..plen])
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        path_holder = Some(pbuf);
+                        (AT_FDCWD, Some(plen), 0)
+                    };
+                    let path_str_opt = match (&saved_xm, &path_holder, path_opt) {
+                        (Some(xm), None, Some(_)) => {
+                            let pb = xm
+                                .path
+                                .as_ref()
+                                .ok_or(SyscallError::EINVAL)?
+                                .as_ref()
+                                .map_err(|&e| e)?;
+                            Some(
+                                core::str::from_utf8(pb.as_slice())
+                                    .map_err(|_| SyscallError::EINVAL)?,
+                            )
+                        }
+                        (_, Some(v), Some(plen)) => Some(
+                            core::str::from_utf8(&v.as_slice()[..plen])
+                                .map_err(|_| SyscallError::EINVAL)?,
+                        ),
+                        _ => None,
+                    };
+                    let cap = size.min(XATTR_MAX_IO_LEN);
+                    if size == 0 {
+                        return (cb.getxattr)(
+                            &proc_arc,
+                            dirfd,
+                            path_str_opt,
+                            at_flags,
+                            name_str,
+                            None,
+                        );
+                    }
+                    if cap <= XATTR_STACK_BUF_LEN {
+                        let mut stack_out = [0u8; XATTR_STACK_BUF_LEN];
+                        let n = (cb.getxattr)(
+                            &proc_arc,
+                            dirfd,
+                            path_str_opt,
+                            at_flags,
+                            name_str,
+                            Some(&mut stack_out[..cap]),
+                        )?;
+                        if n > 0 {
+                            owner.copy_to_user_bytes(sqe.off as usize, &stack_out[..n])?;
+                        }
+                        return Ok(n);
+                    }
+                    let mut out_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, cap)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    let n = (cb.getxattr)(
+                        &proc_arc,
+                        dirfd,
+                        path_str_opt,
+                        at_flags,
+                        name_str,
+                        Some(out_buf.as_mut_slice()),
+                    )?;
+                    if n > 0 {
+                        owner.copy_to_user_bytes(sqe.off as usize, &out_buf.as_slice()[..n])?;
+                    }
+                    Ok(n)
+                })
+            }
+        }
+        _ => Err(SyscallError::EOPNOTSUPP),
+    };
+    match res {
+        Ok(v) => (v as i32, 0),
         Err(e) => (e as i32, 0),
     }
 }
@@ -8694,6 +9988,24 @@ pub(super) fn landlock_check_tcp(port: u16, access: u64) -> Result<(), SyscallEr
     Ok(())
 }
 
+pub(super) fn landlock_check_tcp_for_process(
+    process: &crate::process::ProcessArc,
+    port: u16,
+    access: u64,
+) -> Result<(), SyscallError> {
+    let allowed = {
+        let proc = process.lock();
+        match proc.landlock_domain.as_deref() {
+            Some(dom) => dom.permits_net_port(port, access),
+            None => true,
+        }
+    };
+    if !allowed {
+        return Err(SyscallError::EACCES);
+    }
+    Ok(())
+}
+
 /// Fast-leaf `landlock_create_ruleset(attr, size, flags)` (444) using
 /// `copy_from_user_safe_on_cpu` + single-lock `files_ptr` installation.
 #[inline(never)]
@@ -9494,6 +10806,14 @@ pub(super) fn sys_memfd_secret(flags: u32) -> SyscallResult {
 pub(super) fn try_secretmem_ftruncate(fd: i32, length: u64) -> Option<Result<(), SyscallError>> {
     let pid = current_pid()?;
     let process = get_process(pid)?;
+    try_secretmem_ftruncate_for_process(&process, fd, length)
+}
+
+pub(super) fn try_secretmem_ftruncate_for_process(
+    process: &crate::process::ProcessArc,
+    fd: i32,
+    length: u64,
+) -> Option<Result<(), SyscallError>> {
     let state = {
         let proc = process.lock();
         let desc = proc.get_fd(fd)?;
@@ -16686,6 +18006,7 @@ mod uring_wave4_tests {
             IORING_OP_SEND,
             IORING_OP_RECV,
             IORING_OP_OPENAT2,
+            IORING_OP_EPOLL_CTL,
             IORING_OP_SPLICE,
             IORING_OP_PROVIDE_BUFFERS,
             IORING_OP_REMOVE_BUFFERS,
@@ -16696,12 +18017,76 @@ mod uring_wave4_tests {
             IORING_OP_MKDIRAT,
             IORING_OP_SYMLINKAT,
             IORING_OP_LINKAT,
+            IORING_OP_MSG_RING,
+            IORING_OP_FSETXATTR,
+            IORING_OP_SETXATTR,
+            IORING_OP_FGETXATTR,
+            IORING_OP_GETXATTR,
             IORING_OP_SOCKET,
+            IORING_OP_FTRUNCATE,
+            IORING_OP_BIND,
+            IORING_OP_LISTEN,
         ] {
             assert!(io_uring_op_supported(op), "opcode {} must be supported", op);
             assert!((op as usize) < IORING_OP_LAST_KNOWN);
         }
+        assert!(sqpoll_op_supported(IORING_OP_MSG_RING));
+        for non_sqpoll_op in [
+            IORING_OP_EPOLL_CTL,
+            IORING_OP_FSETXATTR,
+            IORING_OP_SETXATTR,
+            IORING_OP_FGETXATTR,
+            IORING_OP_GETXATTR,
+            IORING_OP_FTRUNCATE,
+            IORING_OP_BIND,
+            IORING_OP_LISTEN,
+        ] {
+            assert!(!sqpoll_op_supported(non_sqpoll_op));
+        }
         assert!((IOSQE_SUPPORTED_FLAGS & IOSQE_BUFFER_SELECT) != 0);
+
+        // Validate `IORING_OP_MSG_RING` SQE field contract (`IORING_MSG_DATA` + `FLAGS_PASS`).
+        let mut msg_sqe = IoUringSqe {
+            opcode: IORING_OP_MSG_RING,
+            fd: 3,
+            off: 0xdead_beef,
+            addr: IORING_MSG_DATA,
+            len: 42,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(validate_msg_ring_sqe(&msg_sqe, false, false), Ok(0));
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_sqe, true, false),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_sqe, false, true),
+            Err(SyscallError::EINVAL)
+        );
+        msg_sqe.splice_fd_in = 0x1234;
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_sqe, false, false),
+            Err(SyscallError::EINVAL)
+        );
+        msg_sqe.op_flags = IORING_MSG_RING_FLAGS_PASS;
+        assert_eq!(validate_msg_ring_sqe(&msg_sqe, false, false), Ok(0x1234));
+        msg_sqe.op_flags = IORING_MSG_RING_CQE_SKIP;
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_sqe, false, false),
+            Err(SyscallError::EINVAL)
+        );
+        msg_sqe.op_flags = 0;
+        msg_sqe.splice_fd_in = 0;
+        msg_sqe.addr = IORING_MSG_SEND_FD;
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_sqe, false, false),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        msg_sqe.addr = 99;
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_sqe, false, false),
+            Err(SyscallError::EINVAL)
+        );
     }
 
     #[test]
@@ -17859,6 +19244,11 @@ mod uring_wave4_tests {
         crate::probes::set_hosted_text_range_for_test(None);
     }
 
+    /// Serializes host-harness tests that touch global `IO_URING_RINGS` /
+    /// `MSG_RING_PENDING_DRAINS` or allocate large `CoreProcess`-admitted test rings.
+    #[cfg(feature = "host_harness")]
+    static IO_URING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[cfg(feature = "host_harness")]
     fn make_test_io_uring_state(
         ring_id: u64,
@@ -17906,6 +19296,7 @@ mod uring_wave4_tests {
             owner: None,
             closing: AtomicBool::new(false),
             poll_recheck_queued: AtomicBool::new(false),
+            msg_drain_pending: AtomicBool::new(false),
             cq_posted_seq: AtomicU64::new(0),
             iowq_inflight: AtomicU32::new(0),
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -17989,6 +19380,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_async_poll_timeout_link_timeout_and_cancel() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         let state = make_test_io_uring_state(99_001, 16, 32);
 
         // 1. Arm an async POLL_ADD (non-ready synthetic eventfd) and cancel via POLL_REMOVE.
@@ -18189,6 +19581,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_sqpoll_and_iowq_dispatch_nops_and_wakeup_flags() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         let state = make_test_io_uring_state(99_002, 16, 32);
 
         // Verify IORING_SQ_NEED_WAKEUP toggle reflects idle/active SQPOLL state.
@@ -18318,6 +19711,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_iterative_completion_drain_deep_count_timeout_cancel_chain() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         // Reproduces the High-1 stack-overflow vector: 128 chained
         // `[TIMEOUT(IOSQE_IO_LINK, off=1), ASYNC_CANCEL]` pairs followed by a
         // triggering CQE publication. All 128 count-based timeouts become ready
@@ -18353,9 +19747,15 @@ mod uring_wave4_tests {
                 iovecs.install_prepared(prepared).unwrap();
             }
             assert!(iovecs.try_push(None).is_ok());
+            let mut meta = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if let Some(prepared) = meta.prepare_exact_capacity(1).unwrap() {
+                meta.install_prepared(prepared).unwrap();
+            }
+            assert!(meta.try_push(None).is_ok());
             let chain = DeferredLinkChain {
                 sqes,
                 iovecs,
+                meta,
                 hardlink: false,
                 owner: None,
             };
@@ -18816,6 +20216,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_owner_ctx_rejects_cross_mm_pbuf_and_exec_gen_mismatch() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         let proc_a = crate::process::Process::try_new_pcb(
@@ -18945,52 +20346,750 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_cq_overflow_nodrop_preserves_fifo_and_flushes() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // Small CQ ring of 4 slots: write 7 CQEs without draining so 3 overflow.
-        let state = make_test_io_uring_state(98_002, 4, 4);
-        for i in 1u64..=7 {
+        {
+            let state = make_test_io_uring_state(98_002, 4, 4);
+            for i in 1u64..=7 {
+                assert!(
+                    write_cqe_slot(&state, i, i as i32, 0).is_some(),
+                    "N-16: IORING_FEAT_NODROP must buffer overflow CQE #{i}"
+                );
+            }
+            assert_ne!(
+                state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
+                0,
+                "N-16: IORING_SQ_CQ_OVERFLOW flag must be published on overflow"
+            );
+            assert_eq!(state.cq_overflow.lock().len(), 3);
+
+            // Simulate SQPOLL setting NEED_WAKEUP while CQ overflow is active;
+            // flushing the overflow queue must clear only CQ_OVERFLOW and leave
+            // NEED_WAKEUP published in both shadow and mapped SQ flags.
+            state.set_sq_need_wakeup(true);
+            assert_eq!(
+                state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
+                Some(IORING_SQ_CQ_OVERFLOW | IORING_SQ_NEED_WAKEUP)
+            );
+
+            // Drain first 4 from CQ ring -> flush_cq_overflow moves the 3 buffered CQEs in FIFO order.
+            for expected in 1u64..=4 {
+                assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+            }
+            flush_cq_overflow(&state);
+            assert!(state.cq_overflow.lock().is_empty());
+            assert_eq!(
+                state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
+                0,
+                "N-16: IORING_SQ_CQ_OVERFLOW must clear once overflow queue empties"
+            );
+            assert_eq!(
+                state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
+                Some(IORING_SQ_NEED_WAKEUP),
+                "serialized SQ flag update must preserve IORING_SQ_NEED_WAKEUP when clearing overflow"
+            );
+            for expected in 5u64..=7 {
+                assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+            }
+            assert_eq!(pop_test_cqe(&state), None);
+        }
+
+        // Verify `post_msg_ring_cqe` rejects disabled (`IORING_SETUP_R_DISABLED`)
+        // target rings with EBADF without altering CQ state, delivers target
+        // user_data/res/flags once enabled, wakes a count-based timeout on the
+        // target ring, drains deferred cross-ring handoffs iteratively (including
+        // the overflow-scan path), fails with EOVERFLOW without inflating target
+        // `cq_overflow` drop counter when completely full, and rejects closing
+        // target rings with EBADF.
+        let target = make_test_io_uring_state(98_003, 4, 4);
+        target.disabled.store(true, Ordering::Release);
+        assert_eq!(
+            post_msg_ring_cqe(&target, 0xdead_0001, 1, 0, false),
+            Err(SyscallError::EBADF)
+        );
+        assert_eq!(pop_test_cqe(&target), None);
+        assert_eq!(target.cq_posted_seq.load(Ordering::Acquire), 0);
+        target.disabled.store(false, Ordering::Release);
+
+        assert_eq!(
+            post_msg_ring_cqe(&target, 0xcafe_babe, -5, 0x55aa, false),
+            Ok(())
+        );
+        assert_eq!(pop_test_cqe(&target), Some((0xcafe_babe, -5, 0x55aa)));
+
+        // Arm a count-based timeout (target_events = 1) on `target`; posting one
+        // MSG_RING CQE must satisfy and complete the timeout via drain_ring_completions.
+        let start_seq = target.cq_posted_seq.load(Ordering::Acquire);
+        target
+            .async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: 77_001,
+                user_data: 0x7777,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: u64::MAX,
+                    start_cq_seq: start_seq,
+                    target_events: 1,
+                    linked_target_id: None,
+                    timer_gen: 0,
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push count timeout");
+        assert_eq!(post_msg_ring_cqe(&target, 0x1111, 7, 0, false), Ok(()));
+        assert_eq!(pop_test_cqe(&target), Some((0x1111, 7, 0)));
+        assert_eq!(pop_test_cqe(&target), Some((0x7777, 0, 0)));
+        assert_eq!(pop_test_cqe(&target), None);
+
+        // Verify deferred cross-ring handoff (`defer_drain = true`) hands all
+        // pending targets to the outermost `drain_ring_completions` loop without
+        // recursion or workqueue enqueue, exercising >64 distinct pending rings
+        // (70 rings) so the 64-slot ring buffer genuinely overflows into the
+        // linear cursor-based registry scan.
+        {
+            const OVERFLOW_TEST_RINGS: usize = 70;
+            let mut chain_rings = alloc::vec::Vec::with_capacity(OVERFLOW_TEST_RINGS);
+            for i in 0..(OVERFLOW_TEST_RINGS as u64) {
+                let r = make_test_io_uring_state(98_100 + i, 4, 4);
+                let s0 = r.cq_posted_seq.load(Ordering::Acquire);
+                {
+                    let mut reqs = r.async_reqs.lock();
+                    if let Some(prepared) = reqs.prepare_exact_capacity(1).unwrap() {
+                        reqs.install_prepared(prepared).unwrap();
+                    }
+                    reqs.try_push(AsyncReqEntry {
+                        req_id: 77_100 + i,
+                        user_data: 0x8000 + i,
+                        kind: AsyncReqKind::Timeout {
+                            deadline_ns: u64::MAX,
+                            start_cq_seq: s0,
+                            target_events: 1,
+                            linked_target_id: None,
+                            timer_gen: 0,
+                        },
+                        linked_timeout_id: None,
+                        work_id: None,
+                        deferred_chain: None,
+                    })
+                    .expect("push chained count timeout");
+                }
+                assert_eq!(post_msg_ring_cqe(&r, 0x9000 + i, i as i32, 0, true), Ok(()));
+                chain_rings.push(r);
+            }
             assert!(
-                write_cqe_slot(&state, i, i as i32, 0).is_some(),
-                "N-16: IORING_FEAT_NODROP must buffer overflow CQE #{i}"
+                MSG_RING_PENDING_DRAINS.lock().overflow,
+                "70 distinct pending rings must overflow the 64-slot fast queue"
+            );
+            drain_ring_completions(&target);
+            for (idx, r) in chain_rings.iter().enumerate() {
+                let i = idx as u64;
+                assert_eq!(pop_test_cqe(r), Some((0x9000 + i, i as i32, 0)));
+                assert_eq!(pop_test_cqe(r), Some((0x8000 + i, 0, 0)));
+                assert_eq!(pop_test_cqe(r), None);
+                IO_URING_RINGS.lock().remove(&r.id);
+            }
+        }
+
+        // Verify `MSG_RING` running inline in a deferred link chain preserves
+        // the successor's `preimported_iovecs` snapshot (`IORING_FEAT_SUBMIT_STABLE`).
+        {
+            let link_ring = make_test_io_uring_state(98_200, 4, 4);
+            let batch = [
+                IoUringSqe {
+                    opcode: IORING_OP_MSG_RING,
+                    flags: IOSQE_IO_LINK,
+                    fd: -1, // fails inline with EBADF and cancels successor
+                    addr: IORING_MSG_DATA,
+                    user_data: 0xaa01,
+                    ..IoUringSqe::default()
+                },
+                IoUringSqe {
+                    opcode: IORING_OP_WRITEV,
+                    fd: 0,
+                    user_data: 0xaa02,
+                    ..IoUringSqe::default()
+                },
+            ];
+            let mut saved_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            saved_iov
+                .try_push((0x1000usize, 16usize))
+                .expect("push iov");
+            let mut preimported = [None, Some(saved_iov)];
+            let _ = submit_sqe_batch_inner(
+                &link_ring,
+                &batch,
+                Some(&mut preimported),
+                None,
+                true,
+                true,
+                None,
+            );
+            assert!(
+                preimported[1].is_some(),
+                "inline MSG_RING must not steal successor preimported_iovecs via build_deferred_chain"
+            );
+            assert_eq!(
+                pop_test_cqe(&link_ring),
+                Some((0xaa01, SyscallError::EBADF as i32, 0))
+            );
+            assert_eq!(
+                pop_test_cqe(&link_ring),
+                Some((0xaa02, IORING_ERR_ECANCELED, 0))
             );
         }
-        assert_ne!(
-            state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
-            0,
-            "N-16: IORING_SQ_CQ_OVERFLOW flag must be published on overflow"
-        );
-        assert_eq!(state.cq_overflow.lock().len(), 3);
 
-        // Simulate SQPOLL setting NEED_WAKEUP while CQ overflow is active;
-        // flushing the overflow queue must clear only CQ_OVERFLOW and leave
-        // NEED_WAKEUP published in both shadow and mapped SQ flags.
-        state.set_sq_need_wakeup(true);
+        // Fill target CQ ring + full software overflow queue, then confirm
+        // `post_msg_ring_cqe` returns EOVERFLOW and does not bump `RING_OFF_CQ_OVERFLOW`.
+        for i in 0..(4 + IORING_MAX_CQ_OVERFLOW) {
+            assert!(write_cqe_slot(&target, i as u64, 0, 0).is_some());
+        }
+        let ov_before = target
+            .ring_pages
+            .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
+            .unwrap_or(0);
         assert_eq!(
-            state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
-            Some(IORING_SQ_CQ_OVERFLOW | IORING_SQ_NEED_WAKEUP)
+            post_msg_ring_cqe(&target, 0x9999, 1, 0, false),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(
+            target.ring_pages.load_u32_acquire(RING_OFF_CQ_OVERFLOW),
+            Some(ov_before)
         );
 
-        // Drain first 4 from CQ ring -> flush_cq_overflow moves the 3 buffered CQEs in FIFO order.
-        for expected in 1u64..=4 {
-            assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
-        }
-        flush_cq_overflow(&state);
-        assert!(state.cq_overflow.lock().is_empty());
+        // Closing target ring fails with EBADF.
+        target.closing.store(true, Ordering::Release);
         assert_eq!(
-            state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
-            0,
-            "N-16: IORING_SQ_CQ_OVERFLOW must clear once overflow queue empties"
+            post_msg_ring_cqe(&target, 0x8888, 1, 0, false),
+            Err(SyscallError::EBADF)
         );
+        drop(target);
+
+        // Verify `IORING_OP_EPOLL_CTL` follows Linux `io_uring/epoll.c`:
+        // `sqe.len` is `EPOLL_CTL_*` op and `sqe.off` is target fd (test target fd > 3
+        // and fd == 2 so a len/off reversal is caught immediately).
+        let epoll_add_fd7 = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 1, // EPOLL_CTL_ADD
+            off: 7, // target fd > 3
+            addr: 0x1000,
+            ..IoUringSqe::default()
+        };
         assert_eq!(
-            state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
-            Some(IORING_SQ_NEED_WAKEUP),
-            "serialized SQ flag update must preserve IORING_SQ_NEED_WAKEUP when clearing overflow"
+            decode_io_uring_epoll_ctl_sqe(&epoll_add_fd7, false),
+            Ok((5, 1, 7, 0x1000 as *const u8))
         );
-        for expected in 5u64..=7 {
-            assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+        let epoll_add_fd2 = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 1, // EPOLL_CTL_ADD (must NOT become EPOLL_CTL_DEL on fd 1)
+            off: 2,
+            addr: 0x2000,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            decode_io_uring_epoll_ctl_sqe(&epoll_add_fd2, false),
+            Ok((5, 1, 2, 0x2000 as *const u8))
+        );
+        let epoll_bad_hi = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 1,
+            off: (1u64 << 32) | 7,
+            addr: 0x1000,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            decode_io_uring_epoll_ctl_sqe(&epoll_bad_hi, false),
+            Ok((5, 1, -1, 0x1000 as *const u8))
+        );
+        let epoll_neg_fd = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 2, // EPOLL_CTL_DEL
+            off: u64::MAX,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            decode_io_uring_epoll_ctl_sqe(&epoll_neg_fd, false),
+            Ok((5, 2, -1, core::ptr::null()))
+        );
+
+        // Reserved-field & IOSQE_FIXED_FILE validation on the new syscall-backed opcodes.
+        let dummy = make_test_io_uring_state(98_099, 4, 4);
+        for op in [
+            IORING_OP_EPOLL_CTL,
+            IORING_OP_FSETXATTR,
+            IORING_OP_SETXATTR,
+            IORING_OP_FGETXATTR,
+            IORING_OP_GETXATTR,
+            IORING_OP_FTRUNCATE,
+            IORING_OP_BIND,
+            IORING_OP_LISTEN,
+        ] {
+            let fixed_sqe = IoUringSqe {
+                opcode: op,
+                flags: IOSQE_FIXED_FILE,
+                ..IoUringSqe::default()
+            };
+            assert_eq!(
+                execute_io_uring_sqe(&dummy, &fixed_sqe, None),
+                (SyscallError::EINVAL as i32, 0),
+                "opcode {} must reject IOSQE_FIXED_FILE with EINVAL",
+                op
+            );
+            let bad_ioprio = IoUringSqe {
+                opcode: op,
+                ioprio: 1,
+                ..IoUringSqe::default()
+            };
+            assert_eq!(
+                execute_io_uring_sqe(&dummy, &bad_ioprio, None),
+                (SyscallError::EINVAL as i32, 0),
+                "opcode {} must reject nonzero ioprio with EINVAL",
+                op
+            );
         }
-        assert_eq!(pop_test_cqe(&state), None);
+        // `IORING_OP_BIND` rejects addrlen > u32::MAX without truncating.
+        let bind_overflow = IoUringSqe {
+            opcode: IORING_OP_BIND,
+            fd: 0,
+            off: (u64::from(u32::MAX)) + 1,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            execute_io_uring_sqe(&dummy, &bind_overflow, None),
+            (SyscallError::EINVAL as i32, 0)
+        );
+
+        // `IORING_MSG_SEND_FD` stores the source slot in `sqe.addr3` per liburing
+        // (`io_uring_prep_msg_ring_fd`), so nonzero `addr3` must still reach
+        // `EOPNOTSUPP`, whereas `IORING_MSG_DATA` rejects nonzero `addr3` with `EINVAL`.
+        let send_fd_slot3 = IoUringSqe {
+            opcode: IORING_OP_MSG_RING,
+            fd: 3,
+            addr: IORING_MSG_SEND_FD,
+            addr3: 3,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            validate_msg_ring_sqe(&send_fd_slot3, false, false),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        let msg_data_addr3 = IoUringSqe {
+            opcode: IORING_OP_MSG_RING,
+            fd: 3,
+            addr: IORING_MSG_DATA,
+            addr3: 3,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_data_addr3, false, false),
+            Err(SyscallError::EINVAL)
+        );
+        drop(dummy);
+
+        // Deferred execution (`from_async_ctx = true`) on a non-SQPOLL ring
+        // executes the new syscall-backed opcodes against the captured submitter
+        // `IoUringOwnerCtx`, while SQPOLL rings continue to return `EOPNOTSUPP`.
+        {
+            let proc_arc = crate::process::Process::try_new_pcb(
+                712,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("uring-def", ""),
+                120,
+            )
+            .expect("proc_arc");
+            proc_arc.lock().memory_space = 0x4000;
+            let sm_state = SecretMemState::try_new().expect("secretmem state");
+            let sm_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prepare sm fd")
+                .finalize(SecretMemFile {
+                    state: Arc::clone(&sm_state),
+                });
+            let sm_fd = proc_arc.lock().allocate_fd(sm_desc).expect("alloc sm fd");
+            let (mm_ptr, mm_exec_gen) = {
+                let proc = proc_arc.lock();
+                let ptr = Arc::as_ptr(&proc.mm) as usize;
+                let gen = proc.mm.lock().mm_exec_gen;
+                (ptr, gen)
+            };
+            let owner = IoUringOwnerCtx {
+                pid: 712,
+                proc_weak: Arc::downgrade(&proc_arc),
+                mm_ptr,
+                root_phys: 0x4000,
+                mm_exec_gen,
+                user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+            };
+
+            let normal_ring = make_test_io_uring_state(98_301, 4, 4);
+            // Create a non-SQPOLL copy of the ring state (`sqpoll_enabled = false`).
+            let normal_ring_state = Arc::try_new(IoUringState {
+                id: 98_302,
+                sq_entries: 4,
+                cq_entries: 4,
+                sq_array_off: normal_ring.sq_array_off,
+                sqpoll_enabled: false,
+                sq_thread_idle_ms: 0,
+                ring_pages: Arc::clone(&normal_ring.ring_pages),
+                sqe_pages: Arc::clone(&normal_ring.sqe_pages),
+                disabled: AtomicBool::new(false),
+                submit_lock: spin::Mutex::new(()),
+                inflight_sqes: AtomicU32::new(0),
+                registered_files: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                registered_buffers: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                registered_eventfd: spin::Mutex::new(None),
+                eventfd_async: AtomicBool::new(false),
+                provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
+                iowq_max_workers: spin::Mutex::new([4, 4]),
+                owner: None,
+                closing: AtomicBool::new(false),
+                poll_recheck_queued: AtomicBool::new(false),
+                msg_drain_pending: AtomicBool::new(false),
+                cq_posted_seq: AtomicU64::new(0),
+                iowq_inflight: AtomicU32::new(0),
+                pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                pending_deferred_chains: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                completion_drain_state: AtomicU8::new(DRAIN_IDLE),
+                sq_flags_shadow: AtomicU32::new(0),
+                sq_flags_lock: spin::Mutex::new(()),
+                cq_overflow: spin::Mutex::new(mm::AdmittedDeque::new(mm::HeapClass::CoreProcess)),
+                sqpoll_quota_held: false,
+                sqpoll_ctrl: None,
+                sqpoll_handle: spin::Mutex::new(None),
+            })
+            .expect("normal ring");
+            let trunc_sqe = IoUringSqe {
+                opcode: IORING_OP_FTRUNCATE,
+                fd: sm_fd,
+                off: 8192,
+                user_data: 0xd001,
+                ..IoUringSqe::default()
+            };
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[trunc_sqe],
+                None,
+                None,
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd001, 0, 0)));
+            assert_eq!(sm_state.inner.lock().size, 8192);
+
+            // `IOSQE_BUFFER_SELECT` must be rejected with `EINVAL` on deferred
+            // syscall-backed ops before causing any side effect (size stays 8192).
+            let trunc_buf_select = IoUringSqe {
+                opcode: IORING_OP_FTRUNCATE,
+                flags: IOSQE_BUFFER_SELECT,
+                fd: sm_fd,
+                off: 4096,
+                buf_index: 0,
+                user_data: 0xd011,
+                ..IoUringSqe::default()
+            };
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[trunc_buf_select],
+                None,
+                None,
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd011, SyscallError::EINVAL as i32, 0))
+            );
+            assert_eq!(sm_state.inner.lock().size, 8192);
+
+            // Verify `DeferredSubmitMeta` honors `IORING_FEAT_SUBMIT_STABLE` and
+            // survives multi-hop `build_deferred_chain` + `restore_deferred_chain_snapshots`:
+            // (a) Deferred `EPOLL_CTL_ADD` on `target_fd = 7` with `sqe.addr = 0`
+            //     succeeds using the snapshotted `epoll_event`.
+            // (b) Deferred `BIND` (abstract `AF_UNIX`) + `LISTEN` with unmapped
+            //     `sqe.addr = 0x1000` succeeds using the snapshotted `sockaddr_un`.
+            let ep = crate::epoll::create_epoll_instance().expect("create epoll");
+            let (ep_cap_id, unix_sock, unix_cap_id) = {
+                let (cap_auth, creds) = {
+                    let proc = proc_arc.lock();
+                    (proc.capability_table_authority(), proc.shared_credentials())
+                };
+                let auth1 = creds.begin_authorization();
+                let ep_cap = {
+                    let proc = proc_arc.lock();
+                    prepare_cap_allocation_authorized(&proc, &cap_auth, auth1).expect("ep cap")
+                };
+                let ep_cid = ep_cap.cap_id();
+                let ep_grant = ep_cap.install(cap::CapEntry::with_flags(
+                    cap::CapObject::Epoll(ep.id),
+                    cap::CapRights::READ | cap::CapRights::WRITE,
+                    cap::CapFlags::empty(),
+                ));
+                let _ = ep_grant.audit();
+
+                let ns_id = proc_arc.lock().net_ns.id();
+                let usock = crate::unix_socket::create_unix_socket(
+                    crate::unix_socket::UnixSockType::Stream,
+                    ns_id,
+                    lsm::ProcessCtx::new(712, 712, 0, 0, 0, 0),
+                    crate::unix_socket::UnixPeerCred {
+                        host_tgid: 712,
+                        host_uid: Some(0),
+                        host_gid: Some(0),
+                    },
+                )
+                .expect("create unix sock");
+                let auth2 = creds.begin_authorization();
+                let u_cap = {
+                    let proc = proc_arc.lock();
+                    prepare_cap_allocation_authorized(&proc, &cap_auth, auth2).expect("u cap")
+                };
+                let u_cid = u_cap.cap_id();
+                let u_grant = u_cap.install(cap::CapEntry::with_flags(
+                    cap::CapObject::UnixSocket(cap::Socket::new(usock.id, ns_id.raw())),
+                    cap::CapRights::READ
+                        | cap::CapRights::WRITE
+                        | cap::CapRights::BIND
+                        | cap::CapRights::LISTEN,
+                    cap::CapFlags::empty(),
+                ));
+                let _ = u_grant.audit();
+                (ep_cid, usock, u_cid)
+            };
+            let ep_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prep ep fd")
+                .finalize(super::abi::EpollFile::new_with_cached(
+                    ep_cap_id,
+                    ep.id,
+                    Some(Arc::clone(&ep)),
+                ));
+            let ep_fd = proc_arc.lock().allocate_fd(ep_desc).expect("alloc ep fd");
+            let unix_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prep unix fd")
+                .finalize(super::abi::UnixSocketFile::new_with_sock(
+                    unix_cap_id,
+                    &unix_sock,
+                ));
+            let unix_fd = proc_arc
+                .lock()
+                .allocate_fd(unix_desc)
+                .expect("alloc unix fd");
+            // Install a real pollable target at fd 7 (target_fd > 3).
+            let target_ring_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prep target ring fd")
+                .finalize(IoUringFile {
+                    state: Arc::clone(&normal_ring_state),
+                });
+            let target_fd7 = proc_arc
+                .lock()
+                .allocate_fd_from_with_cloexec(target_ring_desc, 7, false)
+                .expect("install target at fd 7");
+            assert_eq!(target_fd7, 7);
+
+            let mut sun_bytes = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            // AF_UNIX (1u16 LE) + '\0' + "uring_def_meta"
+            let raw_sun: &[u8] = b"\x01\x00\x00uring_def_meta";
+            sun_bytes.try_reserve_exact(raw_sun.len()).expect("sun cap");
+            for &b in raw_sun {
+                sun_bytes.try_push(b).expect("sun byte");
+            }
+            let epoll_add_sqe = IoUringSqe {
+                opcode: IORING_OP_EPOLL_CTL,
+                flags: IOSQE_IO_LINK,
+                fd: ep_fd,
+                len: crate::epoll::EPOLL_CTL_ADD as u32,
+                off: 7,
+                addr: 0, // user buffer "unmapped" after submission; must use snapshot!
+                user_data: 0xd101,
+                ..IoUringSqe::default()
+            };
+            let bind_sqe = IoUringSqe {
+                opcode: IORING_OP_BIND,
+                flags: IOSQE_IO_LINK,
+                fd: unix_fd,
+                addr: 0x1000, // user buffer "unmapped" after submission; must use snapshot!
+                off: raw_sun.len() as u64,
+                user_data: 0xd102,
+                ..IoUringSqe::default()
+            };
+            let listen_sqe = IoUringSqe {
+                opcode: IORING_OP_LISTEN,
+                fd: unix_fd,
+                len: 8,
+                user_data: 0xd103,
+                ..IoUringSqe::default()
+            };
+            let stable_batch = [epoll_add_sqe, bind_sqe, listen_sqe];
+            let mut stable_meta = [
+                Some(DeferredSubmitMeta::EpollEvent(Ok((1, 0xfeed_face)))),
+                Some(DeferredSubmitMeta::BindAddr {
+                    bytes: sun_bytes,
+                    err: None,
+                }),
+                None,
+            ];
+            // Round-trip through build_deferred_chain + restore_deferred_chain_snapshots
+            // to prove multi-hop deferral preserves every metadata snapshot intact.
+            let hop_chain = build_deferred_chain(
+                &stable_batch,
+                None,
+                Some(&mut stable_meta),
+                0,
+                false,
+                Some(&owner),
+            )
+            .expect("build multi-hop chain");
+            assert!(stable_meta[0].is_none() && stable_meta[1].is_none());
+            restore_deferred_chain_snapshots(hop_chain, 0, None, Some(&mut stable_meta));
+            assert!(stable_meta[0].is_some() && stable_meta[1].is_some());
+
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &stable_batch,
+                None,
+                Some(&mut stable_meta),
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd101, 0, 0)));
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd102, 0, 0)));
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd103, 0, 0)));
+
+            // Hard-linked `NOP -> EPOLL_CTL_MOD` where `NOP` fails `io-wq` dispatch
+            // (rollback restores `deferred_chain`) must still deliver the saved
+            // `DeferredSubmitMeta::EpollEvent` snapshot to the hard-linked successor.
+            let nop_hardlink = IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_HARDLINK | IOSQE_BUFFER_SELECT,
+                user_data: 0xd201,
+                ..IoUringSqe::default()
+            };
+            let epoll_mod_sqe = IoUringSqe {
+                opcode: IORING_OP_EPOLL_CTL,
+                fd: ep_fd,
+                len: crate::epoll::EPOLL_CTL_MOD as u32,
+                off: 7,
+                addr: 0, // unmapped user ptr -> succeeds only if rollback restored snapshot!
+                user_data: 0xd202,
+                ..IoUringSqe::default()
+            };
+            let mut rollback_meta = [
+                None,
+                Some(DeferredSubmitMeta::EpollEvent(Ok((4, 0xcafe_d00d)))),
+            ];
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[nop_hardlink, epoll_mod_sqe],
+                None,
+                Some(&mut rollback_meta),
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd201, SyscallError::EINVAL as i32, 0))
+            );
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd202, 0, 0)));
+            crate::unix_socket::close_unix_socket(unix_sock.id);
+            crate::epoll::close_epoll_instance(ep.id);
+
+            // Deferred BIND/LISTEN/EPOLL_CTL on a non-SQPOLL ring run against
+            // `owner` (returning ENOTSOCK/EBADF for non-socket/invalid fds, NOT EOPNOTSUPP).
+            let bind_non_sock = IoUringSqe {
+                opcode: IORING_OP_BIND,
+                fd: sm_fd,
+                off: 16,
+                user_data: 0xd002,
+                ..IoUringSqe::default()
+            };
+            let listen_non_sock = IoUringSqe {
+                opcode: IORING_OP_LISTEN,
+                fd: sm_fd,
+                len: 8,
+                user_data: 0xd003,
+                ..IoUringSqe::default()
+            };
+            let epoll_bad_fd = IoUringSqe {
+                opcode: IORING_OP_EPOLL_CTL,
+                fd: 99,
+                len: 1, // EPOLL_CTL_ADD
+                off: 7, // target fd > 3
+                user_data: 0xd004,
+                ..IoUringSqe::default()
+            };
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[bind_non_sock, listen_non_sock, epoll_bad_fd],
+                None,
+                None,
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd002, SyscallError::ENOTSOCK as i32, 0))
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd003, SyscallError::ENOTSOCK as i32, 0))
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd004, SyscallError::EBADF as i32, 0))
+            );
+
+            // On an SQPOLL ring (`sqpoll_enabled = true`), all 8 stay EOPNOTSUPP.
+            for op in [
+                IORING_OP_EPOLL_CTL,
+                IORING_OP_FSETXATTR,
+                IORING_OP_SETXATTR,
+                IORING_OP_FGETXATTR,
+                IORING_OP_GETXATTR,
+                IORING_OP_FTRUNCATE,
+                IORING_OP_BIND,
+                IORING_OP_LISTEN,
+            ] {
+                let sqe = IoUringSqe {
+                    opcode: op,
+                    fd: sm_fd,
+                    off: 4096,
+                    user_data: 0xe000 + u64::from(op),
+                    ..IoUringSqe::default()
+                };
+                let _ = submit_sqe_batch_inner(
+                    &normal_ring,
+                    &[sqe],
+                    None,
+                    None,
+                    true,
+                    false,
+                    Some(&owner),
+                );
+                assert_eq!(
+                    pop_test_cqe(&normal_ring),
+                    Some((0xe000 + u64::from(op), SyscallError::EOPNOTSUPP as i32, 0)),
+                    "SQPOLL ring must still reject opcode {} with EOPNOTSUPP",
+                    op
+                );
+            }
+        }
     }
 
     #[cfg(feature = "host_harness")]

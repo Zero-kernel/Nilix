@@ -1465,6 +1465,29 @@ pub fn register_syscall_callbacks() {
             open_fanotify_fd: |obj, event_f_flags| VFS.open_fanotify_event_fd(obj, event_f_flags),
         },
     );
+    kernel_core::syscall::register_vfs_process_context_callbacks(
+        kernel_core::syscall::VfsProcessContextCallbacks {
+            truncate: vfs_truncate_for_process_callback,
+            setxattr: |process, dirfd, path, at_flags, name, value, flags| {
+                VFS.xattr_set_at_for_process(process, dirfd, path, at_flags, name, value, flags)
+            },
+            getxattr: |process, dirfd, path, at_flags, name, dst| {
+                VFS.xattr_get_at_for_process(process, dirfd, path, at_flags, name, dst)
+            },
+            create_socket_at: |process, dirfd, path, raw_mode| {
+                let perm = (raw_mode & 0o7777) as u16;
+                let inode = VFS
+                    .create_at_for_process(process, dirfd, path, FileMode::socket(perm))
+                    .map_err(fs_error_to_syscall)?;
+                let stat = inode.stat().map_err(fs_error_to_syscall)?;
+                vfs_stat_from(stat)
+            },
+            unlink_if_ino_at: |process, dirfd, path, expected_ino| {
+                VFS.unlink_if_ino_at_for_process(process, dirfd, path, expected_ino)
+                    .map_err(fs_error_to_syscall)
+            },
+        },
+    );
     kernel_core::syscall::register_vfs_modern_mount_callbacks(
         kernel_core::syscall::VfsModernMountCallbacks {
             fchroot: |fd| VFS.fchroot(fd).map_err(fs_error_to_syscall),
@@ -2420,6 +2443,25 @@ mod open_tests {
 /// Called by sys_ftruncate to truncate a file
 fn vfs_truncate_callback(fd: i32, length: u64) -> Result<(), SyscallError> {
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
+    vfs_truncate_with_context(context, fd, length)
+}
+
+fn vfs_truncate_for_process_callback(
+    process: &kernel_core::process::ProcessArc,
+    fd: i32,
+    length: u64,
+) -> Result<(), SyscallError> {
+    let pid = process.lock().pid;
+    let context = crate::context::OperationContext::from_process(pid, Arc::clone(process), None)
+        .map_err(fs_error_to_syscall)?;
+    vfs_truncate_with_context(context, fd, length)
+}
+
+fn vfs_truncate_with_context(
+    context: crate::context::OperationContext,
+    fd: i32,
+    length: u64,
+) -> Result<(), SyscallError> {
     let file = context
         .with_process(|process| {
             let proc = process.lock();

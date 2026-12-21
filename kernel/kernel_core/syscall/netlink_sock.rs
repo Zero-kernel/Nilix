@@ -287,6 +287,62 @@ pub(super) fn sys_netlink_bind(
     Ok(0)
 }
 
+pub(super) fn sys_netlink_bind_for_process(
+    process_arc: &ProcessArc,
+    cap_id: cap::CapId,
+    netlink_id: u64,
+    addr_ptr: usize,
+    addrlen: u32,
+    copy_addr: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    let (entry, task_ctx, has_audit_read, caller_tgid) = {
+        let proc = process_arc.lock();
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match &entry.object {
+            cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
+            _ => return Err(SyscallError::ENOTSOCK),
+        }
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+        let task_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+        let has_audit_read =
+            proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_AUDIT_READ);
+        drop(creds);
+        let caller_tgid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+            .unwrap_or(proc.tgid) as u32;
+        (entry, task_ctx, has_audit_read, caller_tgid)
+    };
+    let sock = netlink::get_netlink_socket(netlink_id).ok_or(SyscallError::EBADF)?;
+    if !entry.rights.allows(cap::CapRights::BIND) {
+        return Err(SyscallError::EACCES);
+    }
+    if addr_ptr == 0 {
+        return Err(SyscallError::EFAULT);
+    }
+    if (addrlen as usize) < core::mem::size_of::<SockAddrNl>() {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut raw = [0u8; 12];
+    copy_addr(addr_ptr, &mut raw)?;
+    let sa = SockAddrNl {
+        nl_family: u16::from_ne_bytes([raw[0], raw[1]]),
+        nl_pad: u16::from_ne_bytes([raw[2], raw[3]]),
+        nl_pid: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        nl_groups: u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]),
+    };
+    if sa.nl_family != AF_NETLINK as u16 {
+        return Err(SyscallError::EINVAL);
+    }
+    if sock.protocol == NETLINK_AUDIT && sa.nl_groups != 0 && !has_audit_read {
+        return Err(SyscallError::EPERM);
+    }
+    let lsm_ctx = sock.lsm_ctx(Some(cap_id));
+    lsm::hook_net_bind(&task_ctx, &lsm_ctx).map_err(lsm_error_to_syscall)?;
+    sock.bind(sa.nl_pid, sa.nl_groups, caller_tgid)?;
+    Ok(0)
+}
+
 /// `connect(fd, &sockaddr_nl, sizeof(sockaddr_nl))` — allows connecting to kernel (`nl_pid == 0`).
 pub(super) fn sys_netlink_connect(
     cap_id: cap::CapId,
