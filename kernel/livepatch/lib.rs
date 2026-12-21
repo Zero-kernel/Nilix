@@ -792,6 +792,12 @@ pub fn protected_runtime_ranges() -> [(usize, usize); 6] {
 static PATCH_REG_LOCK: Mutex<()> = Mutex::new(());
 /// Serialize text patching to prevent concurrent page-permission conflicts.
 static TEXT_PATCH_LOCK: Mutex<()> = Mutex::new(());
+/// Serialize anti-rollback epoch transactions across `kpatch_enable` and
+/// `sys_kpatch_enable_all` so batch enable defers publishing `MIN_PATCH_EPOCH`
+/// until the entire batch succeeds without racing with concurrent enables.
+///
+/// Lock hierarchy: `EPOCH_TX_LOCK` -> `PATCH_REG_LOCK` / `TEXT_PATCH_LOCK` -> `KPROBE_ADMIN_LOCK`.
+static EPOCH_TX_LOCK: Mutex<()> = Mutex::new(());
 
 /// Per-slot dependency metadata, parallel to PATCH_TABLE.
 ///
@@ -1104,15 +1110,21 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
         return Err(Errno::EPERM);
     }
 
+    // Serialize the entire batch against standalone `kpatch_enable` and other
+    // `enable_all` calls so `MIN_PATCH_EPOCH` is only published after every
+    // patch in the batch succeeds.
+    let _epoch_tx = EPOCH_TX_LOCK.lock();
+
     let order = topo_sort_patch_ids()?;
 
     // Preflight state, LSM authorization, and sequential anti-rollback floor
     // in topological order before mutating any kernel text or advancing
     // `MIN_PATCH_EPOCH`.
     let mut to_enable: Vec<u64> = Vec::new();
+    let initial_floor = MIN_PATCH_EPOCH.load(Ordering::Acquire);
     {
         let _reg = PATCH_REG_LOCK.lock();
-        let mut projected_floor = MIN_PATCH_EPOCH.load(Ordering::Acquire);
+        let mut projected_floor = initial_floor;
         for &id in order.iter() {
             let Some((_, slot)) = find_slot_index_by_id_locked(table, id) else {
                 return Err(Errno::ENOENT);
@@ -1135,6 +1147,7 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
     }
 
     let mut enabled_by_batch: Vec<u64> = Vec::new();
+    let mut batch_floor = initial_floor;
 
     for &id in to_enable.iter() {
         // Recheck state — another thread could have changed it.
@@ -1160,11 +1173,22 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
             rollback_batch(&enabled_by_batch);
             return Err(e);
         }
-        if let Err(e) = kpatch_enable(id) {
+        if let Err(e) =
+            kpatch_enable_inner(id, EnableEpochPolicy::DeferredInBatch(&mut batch_floor))
+        {
             rollback_batch(&enabled_by_batch);
             return Err(e);
         }
         enabled_by_batch.push(id);
+    }
+
+    // All patches in the batch are enabled; atomically publish the deferred
+    // anti-rollback floor before releasing `EPOCH_TX_LOCK`.
+    if batch_floor > MIN_PATCH_EPOCH.load(Ordering::Acquire) {
+        let _text_guard = TEXT_PATCH_LOCK.lock();
+        let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.max(batch_floor))
+        });
     }
 
     Ok(())
@@ -1252,7 +1276,7 @@ fn rollback_batch(enabled_ids: &[u64]) {
 /// an earlier patch's epoch.
 fn reenable_batch(disabled_ids: &[u64]) {
     for &id in disabled_ids.iter().rev() {
-        let _ = kpatch_enable_inner(id, true);
+        let _ = kpatch_enable_inner(id, EnableEpochPolicy::DisableRollback);
     }
 }
 
@@ -1818,15 +1842,28 @@ pub fn kpatch_register(patch_bytes: &[u8]) -> Result<u64, Errno> {
     }
 }
 
+enum EnableEpochPolicy<'a> {
+    /// Standalone enable: check against and immediately advance `MIN_PATCH_EPOCH`.
+    Immediate,
+    /// Part of an `enable_all` batch: check against and advance the batch's local
+    /// floor; `MIN_PATCH_EPOCH` is published only after the entire batch succeeds.
+    DeferredInBatch(&'a mut u64),
+    /// Internal re-enable while rolling back a failed `disable_all` batch:
+    /// skip epoch checks and never modify `MIN_PATCH_EPOCH`.
+    DisableRollback,
+}
+
 /// Enable a previously loaded patch by id (installs INT3 at target entry).
 ///
 /// Before enabling, verifies all declared dependencies are in `Enabled` state.
 /// Returns `ENOENT` if a dependency UID is not loaded, `EBUSY` if not yet enabled.
 pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
-    kpatch_enable_inner(id, false)
+    let _ = ops()?;
+    let _epoch_tx = EPOCH_TX_LOCK.lock();
+    kpatch_enable_inner(id, EnableEpochPolicy::Immediate)
 }
 
-fn kpatch_enable_inner(id: u64, is_disable_rollback: bool) -> Result<(), Errno> {
+fn kpatch_enable_inner(id: u64, epoch_policy: EnableEpochPolicy<'_>) -> Result<(), Errno> {
     let _ = ops()?;
     let table = patch_table();
 
@@ -1863,7 +1900,7 @@ fn kpatch_enable_inner(id: u64, is_disable_rollback: bool) -> Result<(), Errno> 
         }
     };
 
-    let res = unsafe { install_int3_detour(slot, is_disable_rollback) };
+    let res = unsafe { install_int3_detour(slot, epoch_policy) };
     match res {
         Ok(()) => {
             // Record enable timestamp for rollback policy.
@@ -2114,14 +2151,28 @@ pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
 // INT3 detour plumbing
 // ============================================================================
 
-unsafe fn install_int3_detour(slot: &PatchSlot, is_disable_rollback: bool) -> Result<(), Errno> {
+unsafe fn install_int3_detour(
+    slot: &PatchSlot,
+    epoch_policy: EnableEpochPolicy<'_>,
+) -> Result<(), Errno> {
     let ops = ops()?;
     // Serialize text patching AND anti-rollback epoch checks/advancement so an
     // older-epoch enable cannot race past a newer-epoch floor advance on another target.
     let _guard = TEXT_PATCH_LOCK.lock();
     let slot_epoch = slot.patch_epoch.load(Ordering::Acquire);
-    if !is_disable_rollback && slot_epoch < MIN_PATCH_EPOCH.load(Ordering::Acquire) {
-        return Err(Errno::EACCES);
+    match &epoch_policy {
+        EnableEpochPolicy::Immediate => {
+            if slot_epoch < MIN_PATCH_EPOCH.load(Ordering::Acquire) {
+                return Err(Errno::EACCES);
+            }
+        }
+        EnableEpochPolicy::DeferredInBatch(batch_floor) => {
+            let effective_floor = (**batch_floor).max(MIN_PATCH_EPOCH.load(Ordering::Acquire));
+            if slot_epoch < effective_floor {
+                return Err(Errno::EACCES);
+            }
+        }
+        EnableEpochPolicy::DisableRollback => {}
     }
 
     let target = slot.target.load(Ordering::Acquire);
@@ -2153,11 +2204,21 @@ unsafe fn install_int3_detour(slot: &PatchSlot, is_disable_rollback: bool) -> Re
     ops.sync_cores();
 
     // Advance the anti-rollback floor before releasing `TEXT_PATCH_LOCK` so any
-    // concurrent older-epoch enable queued on this lock observes the new floor.
-    if !is_disable_rollback && slot.advance_epoch.load(Ordering::Acquire) != 0 {
-        let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            Some(cur.max(slot_epoch))
-        });
+    // concurrent older-epoch enable observes the new floor. For `enable_all`
+    // batches, only advance the batch-local floor here; the caller publishes it
+    // to `MIN_PATCH_EPOCH` under `EPOCH_TX_LOCK` once the whole batch succeeds.
+    if slot.advance_epoch.load(Ordering::Acquire) != 0 {
+        match epoch_policy {
+            EnableEpochPolicy::Immediate => {
+                let _ = MIN_PATCH_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.max(slot_epoch))
+                });
+            }
+            EnableEpochPolicy::DeferredInBatch(batch_floor) => {
+                *batch_floor = (*batch_floor).max(slot_epoch);
+            }
+            EnableEpochPolicy::DisableRollback => {}
+        }
     }
     Ok(())
 }

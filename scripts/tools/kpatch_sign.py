@@ -46,6 +46,11 @@ PATCH_FLAG_HAS_DEPS = 1 << 0
 PATCH_FLAG_REL_TARGET = 1 << 1
 PATCH_FLAG_REL_HANDLER = 1 << 2
 PATCH_FLAG_ADVANCE_EPOCH = 1 << 3
+PATCH_KNOWN_FLAGS_V2 = (
+    PATCH_FLAG_HAS_DEPS | PATCH_FLAG_REL_TARGET | PATCH_FLAG_REL_HANDLER
+)
+PATCH_KNOWN_FLAGS_V3 = PATCH_KNOWN_FLAGS_V2 | PATCH_FLAG_ADVANCE_EPOCH
+MAX_PATCH_DEPS = 4
 
 KERNEL_HIGH_HALF_MIN = 0xFFFF800000000000
 U64_MAX = 0xFFFFFFFFFFFFFFFF
@@ -275,8 +280,8 @@ def build_patch_image(
         raise ValueError("build_id must be 32 bytes")
     if epoch < 0 or epoch >= (1 << 64):
         raise ValueError("epoch must fit in u64")
-    if len(deps) > 4:
-        raise ValueError("at most 4 dependencies are supported")
+    if len(deps) > MAX_PATCH_DEPS:
+        raise ValueError(f"at most {MAX_PATCH_DEPS} dependencies are supported")
     if fmt == "zlp2":
         if epoch != 0:
             raise ValueError("--epoch requires --format zlp3")
@@ -378,9 +383,11 @@ def verify_patch_image(
     if magic == PATCH_MAGIC_V2:
         hdr_len = PATCH_HEADER_LEN_V2
         is_v3 = False
+        allowed_flags = PATCH_KNOWN_FLAGS_V2
     elif magic == PATCH_MAGIC_V3:
         hdr_len = PATCH_HEADER_LEN_V3
         is_v3 = True
+        allowed_flags = PATCH_KNOWN_FLAGS_V3
     else:
         raise ValueError(f"bad magic {magic!r}")
     if len(image) < hdr_len + PATCH_SIG_LEN:
@@ -392,6 +399,10 @@ def verify_patch_image(
     )
     if version != PATCH_VERSION or decl_hdr_len != hdr_len:
         raise ValueError("invalid version or header_len")
+    if (flags & ~allowed_flags) != 0:
+        raise ValueError(
+            f"unsupported header flags 0x{flags:x} for {'ZLP3' if is_v3 else 'ZLP2'}"
+        )
     if res0 != 0 or res1 != 0:
         raise ValueError("non-zero reserved header field")
     validate_patch_addresses(
@@ -419,6 +430,36 @@ def verify_patch_image(
     if hashlib.sha256(patch_data).digest() != data_sha:
         raise ValueError("patch_data SHA-256 mismatch")
 
+    signed_msg = header + patch_data
+    patch_uid_bytes = hashlib.sha256(signed_msg).digest() if is_v3 else data_sha
+
+    # Match kernel `extract_patch_meta` and `load_patch_from_bytes` payload checks.
+    if flags & PATCH_FLAG_HAS_DEPS:
+        if not patch_data:
+            raise ValueError("PATCH_FLAG_HAS_DEPS set with empty patch_data")
+        dep_count = patch_data[0]
+        if dep_count == 0 or dep_count > MAX_PATCH_DEPS:
+            raise ValueError(
+                f"invalid dependency count {dep_count} (expected 1..={MAX_PATCH_DEPS})"
+            )
+        table_len = 1 + dep_count * 32
+        if len(patch_data) < table_len:
+            raise ValueError(
+                f"truncated dependency table: need {table_len} bytes, got {len(patch_data)}"
+            )
+        for i in range(dep_count):
+            dep_uid = patch_data[1 + i * 32 : 1 + (i + 1) * 32]
+            if dep_uid == patch_uid_bytes:
+                raise ValueError("patch must not declare itself as a dependency")
+        handler_offset = table_len
+    else:
+        handler_offset = 0
+
+    if handler == 0 and len(patch_data) <= handler_offset:
+        raise ValueError(
+            "inline handler requires non-empty handler bytes after any dependency table"
+        )
+
     if expected_build_id is not None:
         if len(expected_build_id) != 32:
             raise ValueError("expected_build_id must be 32 bytes (64 hex chars)")
@@ -430,17 +471,19 @@ def verify_patch_image(
     if epoch < min_epoch:
         raise ValueError(f"patch epoch {epoch} < min_epoch {min_epoch}")
 
+    r_val = int.from_bytes(sig_rs[:32], "big")
     s_val = int.from_bytes(sig_rs[32:], "big")
+    if r_val == 0 or r_val >= P256_ORDER:
+        raise ValueError("invalid ECDSA signature r component")
     if s_val == 0 or s_val > P256_HALF_ORDER:
         raise ValueError("non-canonical high-S ECDSA signature")
 
     for pub in pub_pems:
         validate_spki_p256_pem(pub)
-    signed_msg = header + patch_data
     if not any(verify_signature_openssl(pub, signed_msg, sig_rs) for pub in pub_pems):
         raise ValueError("ECDSA P-256 signature verification failed")
 
-    patch_uid = hashlib.sha256(signed_msg).hexdigest() if is_v3 else data_sha.hex()
+    patch_uid = patch_uid_bytes.hex()
     return {
         "format": "ZLP3" if is_v3 else "ZLP2",
         "flags": flags,
@@ -943,6 +986,130 @@ def run_self_test() -> int:
             raise AssertionError("verify_patch_image unexpectedly accepted low-half target_addr")
         except ValueError:
             pass
+
+        # Helper to craft validly signed raw images to verify kernel-parity checks.
+        def sign_raw_image(
+            magic: bytes,
+            flags_raw: int,
+            target_raw: int,
+            handler_raw: int,
+            payload: bytes,
+            bid: bytes = b"\x00" * 32,
+            ep: int = 0,
+        ) -> bytes:
+            hlen = PATCH_HEADER_LEN_V3 if magic == PATCH_MAGIC_V3 else PATCH_HEADER_LEN_V2
+            dsha = hashlib.sha256(payload).digest()
+            hdr = (
+                struct.pack(
+                    "<4sHHIIQQII",
+                    magic,
+                    PATCH_VERSION,
+                    hlen,
+                    flags_raw,
+                    0,
+                    target_raw,
+                    handler_raw,
+                    len(payload),
+                    0,
+                )
+                + dsha
+            )
+            if magic == PATCH_MAGIC_V3:
+                hdr += bid + struct.pack("<QQ", ep, 0)
+            sig = sign_digest_low_s(priv2, hdr + payload)
+            return hdr + sig + payload
+
+        # 1) Signed ZLP2 with ADVANCE_EPOCH must be rejected.
+        bad_v2_adv = sign_raw_image(
+            PATCH_MAGIC_V2,
+            PATCH_FLAG_REL_TARGET | PATCH_FLAG_ADVANCE_EPOCH,
+            0x120,
+            0,
+            b"\x90\xc3",
+        )
+        # 2) Signed ZLP3 with unknown flag bit (1 << 4) must be rejected.
+        bad_v3_flag = sign_raw_image(
+            PATCH_MAGIC_V3,
+            PATCH_FLAG_REL_TARGET | (1 << 4),
+            0x120,
+            0,
+            b"\x90\xc3",
+            bid=build_id,
+            ep=1,
+        )
+        # 3) Signed ZLP3 with HAS_DEPS and dep_count=0, dep_count=5, or truncated dep table.
+        bad_dep_zero = sign_raw_image(
+            PATCH_MAGIC_V3,
+            PATCH_FLAG_REL_TARGET | PATCH_FLAG_HAS_DEPS,
+            0x120,
+            0,
+            b"\x00\x90\xc3",
+            bid=build_id,
+            ep=1,
+        )
+        bad_dep_over = sign_raw_image(
+            PATCH_MAGIC_V3,
+            PATCH_FLAG_REL_TARGET | PATCH_FLAG_HAS_DEPS,
+            0x120,
+            0,
+            bytes([MAX_PATCH_DEPS + 1]) + b"\x11" * (32 * (MAX_PATCH_DEPS + 1)) + b"\x90",
+            bid=build_id,
+            ep=1,
+        )
+        bad_dep_trunc = sign_raw_image(
+            PATCH_MAGIC_V3,
+            PATCH_FLAG_REL_TARGET | PATCH_FLAG_HAS_DEPS,
+            0x120,
+            0,
+            b"\x01" + b"\x22" * 16,
+            bid=build_id,
+            ep=1,
+        )
+        # 4) Signed ZLP3 with handler==0 and empty inline handler (with or without deps).
+        bad_empty_inline = sign_raw_image(
+            PATCH_MAGIC_V3,
+            PATCH_FLAG_REL_TARGET,
+            0x120,
+            0,
+            b"",
+            bid=build_id,
+            ep=1,
+        )
+        bad_dep_only_inline = sign_raw_image(
+            PATCH_MAGIC_V3,
+            PATCH_FLAG_REL_TARGET | PATCH_FLAG_HAS_DEPS,
+            0x120,
+            0,
+            b"\x01" + b"\x33" * 32,
+            bid=build_id,
+            ep=1,
+        )
+        for label, bad_img in (
+            ("zlp2+ADVANCE_EPOCH", bad_v2_adv),
+            ("zlp3+unknown_flag", bad_v3_flag),
+            ("dep_count=0", bad_dep_zero),
+            ("dep_count>MAX", bad_dep_over),
+            ("truncated_dep_table", bad_dep_trunc),
+            ("empty_inline_handler", bad_empty_inline),
+            ("deps_only_inline_handler", bad_dep_only_inline),
+        ):
+            try:
+                verify_patch_image(bad_img, pems)
+                raise AssertionError(f"verify_patch_image unexpectedly accepted {label}")
+            except ValueError:
+                pass
+
+        # Signed ZLP3 with explicit handler + valid dep table and no inline code must succeed.
+        ok_explicit_with_dep = sign_raw_image(
+            PATCH_MAGIC_V3,
+            PATCH_FLAG_REL_TARGET | PATCH_FLAG_REL_HANDLER | PATCH_FLAG_HAS_DEPS,
+            0x120,
+            0x240,
+            b"\x01" + b"\x44" * 32,
+            bid=build_id,
+            ep=1,
+        )
+        verify_patch_image(ok_explicit_with_dep, pems, expected_build_id=build_id, min_epoch=1)
 
     print("kpatch_sign.py self-test: PASS")
     return 0
