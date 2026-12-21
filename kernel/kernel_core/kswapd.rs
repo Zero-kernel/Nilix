@@ -304,6 +304,10 @@ struct KswapdBatchOutcome {
     /// (credited to `remaining_non_unev_budget` so immediate repeat scans of
     /// newly rescued pages do not consume original `Inactive` sweep progress).
     unevictable_rescued: usize,
+    /// Referenced `Inactive` file entries promoted to `Active` during this
+    /// round (bounded-credited to `remaining_non_unev_budget` for their extra
+    /// aging pass).
+    file_promoted: usize,
     /// Page-cache LRU pages actually evicted (fed into `pgsteal_kswapd`).
     lru_stolen: usize,
     /// Total pages freed across LRU evictions + slab cache releases.
@@ -319,22 +323,21 @@ struct KswapdCycleOutcome {
     file_scanned: u64,
     unevictable_scanned: u64,
     unevictable_rescued: u64,
+    file_promoted: u64,
     lru_stolen: u64,
     total_freed: u64,
     sweep_exhausted: bool,
 }
 
-/// Compute the initial full-sweep budget split into two symmetric buckets from
-/// a pre-cycle snapshot of per-list counts:
+/// Compute the initial full-sweep budget split into two symmetric buckets plus
+/// a bounded promotion credit cap from a pre-cycle snapshot of per-list counts:
 /// - `non_unev_budget`: 2 passes over pages genuinely on `Active` (clear
 ///   reference bits + demote) plus 1 pass over `Inactive` (and tracked anon
 ///   lists when swap is active).
 /// - `unev_budget`: 1 pass over pages ALREADY quarantined on `Unevictable` at
 ///   sweep start (never doubled even if originally quarantined from `Active`).
-///
-/// Keeping both buckets separate prevents repeated `Unevictable` probes from
-/// exhausting `Inactive`/`Active` progress AND prevents repeated `Inactive`
-/// rotations from consuming quarantine progress before `Unevictable` finishes.
+/// - `promo_credit`: capped at `actual_inactive_file` (at most 1 extra aging
+///   pass per original `Inactive` page promoted to `Active` during the sweep).
 #[inline]
 fn kswapd_initial_sweep_budget(
     actual_active_file: usize,
@@ -342,13 +345,13 @@ fn kswapd_initial_sweep_budget(
     unevictable_file: usize,
     active_anon: usize,
     inactive_anon: usize,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let non_unev_budget = actual_active_file
         .saturating_mul(2)
         .saturating_add(actual_inactive_file)
         .saturating_add(active_anon.saturating_mul(2))
         .saturating_add(inactive_anon);
-    (non_unev_budget, unevictable_file)
+    (non_unev_budget, unevictable_file, actual_inactive_file)
 }
 
 /// Choose the per-round `Unevictable` quarantine probe budget from the
@@ -379,19 +382,26 @@ fn kswapd_unev_probe_budget(
 /// Debit one zero-progress cycle's file scans symmetrically across the
 /// non-quarantine and quarantine sweep buckets, capping each bucket's debit at
 /// its own remaining share. Pages rescued from `Unevictable` back to `Inactive`
-/// (`unevictable_rescued`) add matching credit to `remaining_non_unev_budget`
-/// so immediate repeat scans of rescued tail entries never cut original
+/// (`unevictable_rescued`) and referenced `Inactive` pages promoted to `Active`
+/// (`file_promoted`, bounded by `remaining_promo_credit`) add matching credit
+/// to `remaining_non_unev_budget` so repeat/aging scans never cut original
 /// `Inactive` sweep progress short. Returns the actual forward sweep debit
 /// applied (so callers detect 0-progress contention).
 #[inline]
 fn kswapd_debit_sweep_budget(
     remaining_non_unev_budget: &mut usize,
     remaining_unev_budget: &mut usize,
+    remaining_promo_credit: &mut usize,
     file_scanned: usize,
     unevictable_scanned: usize,
     unevictable_rescued: usize,
+    file_promoted: usize,
 ) -> usize {
-    *remaining_non_unev_budget = remaining_non_unev_budget.saturating_add(unevictable_rescued);
+    let promo_credit = file_promoted.min(*remaining_promo_credit);
+    *remaining_promo_credit = remaining_promo_credit.saturating_sub(promo_credit);
+    *remaining_non_unev_budget = remaining_non_unev_budget
+        .saturating_add(unevictable_rescued)
+        .saturating_add(promo_credit);
     let unev = unevictable_scanned.min(file_scanned);
     let non_unev = file_scanned.saturating_sub(unev);
     let non_unev_debit = non_unev.min(*remaining_non_unev_budget);
@@ -439,6 +449,7 @@ where
         out.unevictable_rescued = out
             .unevictable_rescued
             .saturating_add(batch.unevictable_rescued as u64);
+        out.file_promoted = out.file_promoted.saturating_add(batch.file_promoted as u64);
         out.lru_stolen = out.lru_stolen.saturating_add(batch.lru_stolen as u64);
         out.total_freed = out.total_freed.saturating_add(batch.total_freed as u64);
 
@@ -580,6 +591,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
     let mut proactive_trim_backoff_until_ms: u64 = 0;
     let mut remaining_non_unev_budget: usize = 0;
     let mut remaining_unev_budget: usize = 0;
+    let mut remaining_promo_credit: usize = 0;
     let mut anon_stalled_file_fallback = false;
     let mut unev_small_budget_turn = false;
 
@@ -612,6 +624,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
         } else {
             remaining_non_unev_budget = 0;
             remaining_unev_budget = 0;
+            remaining_promo_credit = 0;
             anon_stalled_file_fallback = false;
             if !backoff_required {
                 let now_ms = crate::time::current_timestamp_ms();
@@ -881,6 +894,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // when unprotected reclaim could not meet `target`.
                 let mut extra_file_scanned = 0usize;
                 let mut extra_unev_scanned = 0usize;
+                let mut extra_file_promoted = 0usize;
                 if freed < target
                     && (out.low_protected_skipped > 0
                         || anon_low_skipped > 0
@@ -896,6 +910,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         extra_file_scanned = extra_file_scanned.saturating_add(out2.scanned);
                         extra_unev_scanned =
                             extra_unev_scanned.saturating_add(out2.unevictable_scanned);
+                        extra_file_promoted = extra_file_promoted.saturating_add(out2.promoted);
                         lru_stolen = lru_stolen.saturating_add(out2.reclaimed);
                         freed = freed.saturating_add(out2.reclaimed);
                     }
@@ -947,6 +962,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     file_scanned,
                     unevictable_scanned,
                     unevictable_rescued: unev_rescued,
+                    file_promoted: out.promoted.saturating_add(extra_file_promoted),
                     lru_stolen,
                     total_freed: freed,
                     more_work,
@@ -964,6 +980,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             backoff_required = false;
             remaining_non_unev_budget = 0;
             remaining_unev_budget = 0;
+            remaining_promo_credit = 0;
             KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
             let post_stats = mm::FrameAllocator::new().stats();
             let post_wm =
@@ -996,8 +1013,8 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             // cooperative yields, debiting ONLY file pages examined so
             // anonymous aging never truncates the file sweep prematurely.
             if remaining_non_unev_budget == 0 && remaining_unev_budget == 0 {
-                let (non_unev_budget, unev_budget) =
-                    pre_cycle_sweep_snapshot.unwrap_or_else(|| {
+                let (non_unev_budget, unev_budget, promo_credit) = pre_cycle_sweep_snapshot
+                    .unwrap_or_else(|| {
                         let (actual_act, actual_inact, pre_unev) =
                             mm::page_cache::lru_list_counts();
                         let (anon_act, anon_inact) =
@@ -1016,13 +1033,16 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     });
                 remaining_non_unev_budget = non_unev_budget;
                 remaining_unev_budget = unev_budget;
+                remaining_promo_credit = promo_credit;
             }
             let sweep_debit = kswapd_debit_sweep_budget(
                 &mut remaining_non_unev_budget,
                 &mut remaining_unev_budget,
+                &mut remaining_promo_credit,
                 cycle.file_scanned as usize,
                 cycle.unevictable_scanned as usize,
                 cycle.unevictable_rescued as usize,
+                cycle.file_promoted as usize,
             );
             let remaining_total = remaining_non_unev_budget.saturating_add(remaining_unev_budget);
             if sweep_debit == 0 && remaining_total > 0 {
@@ -1040,6 +1060,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     crate::force_reschedule();
                 }
             } else {
+                remaining_promo_credit = 0;
                 let now_ms = crate::time::current_timestamp_ms();
                 KSWAPD_BACKOFF_UNTIL_MS
                     .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
@@ -1052,6 +1073,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             // retried once the backoff expires.
             remaining_non_unev_budget = 0;
             remaining_unev_budget = 0;
+            remaining_promo_credit = 0;
             let now_ms = crate::time::current_timestamp_ms();
             KSWAPD_BACKOFF_UNTIL_MS
                 .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
@@ -1094,6 +1116,7 @@ mod tests {
                     file_scanned: lru + 5,
                     unevictable_scanned: 0,
                     unevictable_rescued: 0,
+                    file_promoted: 0,
                     lru_stolen: lru,
                     total_freed: step,
                     more_work: false,
@@ -1137,6 +1160,7 @@ mod tests {
                         file_scanned: 12,
                         unevictable_scanned: 0,
                         unevictable_rescued: 0,
+                        file_promoted: 0,
                         lru_stolen: 10,
                         total_freed: 10,
                         more_work: false,
@@ -1148,6 +1172,7 @@ mod tests {
                         file_scanned: 8,
                         unevictable_scanned: 0,
                         unevictable_rescued: 0,
+                        file_promoted: 0,
                         lru_stolen: 0,
                         total_freed: 0,
                         more_work: false,
@@ -1177,6 +1202,7 @@ mod tests {
                     file_scanned: KSWAPD_MAX_SCAN_PER_ROUND - 16,
                     unevictable_scanned: 0,
                     unevictable_rescued: 0,
+                    file_promoted: 0,
                     lru_stolen: 0,
                     total_freed: 0,
                     more_work: true,
@@ -1502,27 +1528,44 @@ mod tests {
     #[test]
     fn kswapd_sweep_budget_caps_repeated_quarantine_probe_credit_at_one_pass() {
         // Case 1: 4 already-quarantined Unevictable pages + 252 Inactive pages
-        // (251 memory.min + 1 clean page at pos 252). Split buckets: (252, 4).
+        // (251 memory.min + 1 clean page at pos 252). Split buckets: (252, 4, 252).
         // Across 4 rounds of 64 scans (56 Inactive + 8 repeated Unevictable
         // probes), debit is 224 + 4 = 228, leaving (28, 0) so kswapd reaches
         // page 252 without sleeping 100 ms.
-        let (mut rem_non_unev, mut rem_unev) = kswapd_initial_sweep_budget(0, 252, 4, 0, 0);
-        assert_eq!((rem_non_unev, rem_unev), (252, 4));
+        let (mut rem_non_unev, mut rem_unev, mut rem_promo) =
+            kswapd_initial_sweep_budget(0, 252, 4, 0, 0);
+        assert_eq!((rem_non_unev, rem_unev, rem_promo), (252, 4, 252));
 
-        let debit1 = kswapd_debit_sweep_budget(&mut rem_non_unev, &mut rem_unev, 256, 32, 0);
+        let debit1 = kswapd_debit_sweep_budget(
+            &mut rem_non_unev,
+            &mut rem_unev,
+            &mut rem_promo,
+            256,
+            32,
+            0,
+            0,
+        );
         assert_eq!(debit1, 228);
         assert_eq!((rem_non_unev, rem_unev), (28, 0));
 
-        let debit2 = kswapd_debit_sweep_budget(&mut rem_non_unev, &mut rem_unev, 64, 8, 0);
+        let debit2 = kswapd_debit_sweep_budget(
+            &mut rem_non_unev,
+            &mut rem_unev,
+            &mut rem_promo,
+            64,
+            8,
+            0,
+            0,
+        );
         assert_eq!(debit2, 28);
         assert_eq!((rem_non_unev, rem_unev), (0, 0));
 
         // Case 2: Pre-cycle snapshot with empty quarantine (0) and 256 Inactive
         // (255 pinned + 1 clean victim). Revisits to newly quarantined pins get
         // 0 credit and 24 budget remains so kswapd reaches the victim cleanly.
-        let (mut non2, mut unev2) = kswapd_initial_sweep_budget(0, 256, 0, 0, 0);
-        assert_eq!((non2, unev2), (256, 0));
-        let d2 = kswapd_debit_sweep_budget(&mut non2, &mut unev2, 256, 24, 0);
+        let (mut non2, mut unev2, mut promo2) = kswapd_initial_sweep_budget(0, 256, 0, 0, 0);
+        assert_eq!((non2, unev2, promo2), (256, 0, 256));
+        let d2 = kswapd_debit_sweep_budget(&mut non2, &mut unev2, &mut promo2, 256, 24, 0, 0);
         assert_eq!(d2, 232);
         assert_eq!((non2, unev2), (24, 0));
 
@@ -1530,9 +1573,9 @@ mod tests {
         // (`actual_active = 0, actual_inactive = 0, unevictable = 256`).
         // Counted ONCE in `unev_budget` (256, not 512) so one 256-scan pass
         // finishes the sweep and enters 100 ms backoff cleanly.
-        let (mut non3, mut unev3) = kswapd_initial_sweep_budget(0, 0, 256, 0, 0);
-        assert_eq!((non3, unev3), (0, 256));
-        let d3 = kswapd_debit_sweep_budget(&mut non3, &mut unev3, 256, 256, 0);
+        let (mut non3, mut unev3, mut promo3) = kswapd_initial_sweep_budget(0, 0, 256, 0, 0);
+        assert_eq!((non3, unev3, promo3), (0, 256, 0));
+        let d3 = kswapd_debit_sweep_budget(&mut non3, &mut unev3, &mut promo3, 256, 256, 0, 0);
         assert_eq!(d3, 256);
         assert_eq!((non3, unev3), (0, 0));
 
@@ -1541,9 +1584,9 @@ mod tests {
         // over 4 rounds) cap at their own 64-unit bucket and CANNOT consume
         // the 192-unit quarantine bucket, leaving 160 quarantine units so the
         // sweep reaches pos 33 without waiting through 100 ms backoff.
-        let (mut non4, mut unev4) = kswapd_initial_sweep_budget(0, 64, 192, 0, 0);
-        assert_eq!((non4, unev4), (64, 192));
-        let d4 = kswapd_debit_sweep_budget(&mut non4, &mut unev4, 256, 32, 0);
+        let (mut non4, mut unev4, mut promo4) = kswapd_initial_sweep_budget(0, 64, 192, 0, 0);
+        assert_eq!((non4, unev4, promo4), (64, 192, 64));
+        let d4 = kswapd_debit_sweep_budget(&mut non4, &mut unev4, &mut promo4, 256, 32, 0, 0);
         assert_eq!(d4, 96);
         assert_eq!((non4, unev4), (0, 160));
 
@@ -1554,9 +1597,9 @@ mod tests {
         // unev_scanned = 4, unev_rescued = 4`). Adding `unev_rescued = 4` to
         // `non_unev` leaves 4 remaining so kswapd reaches the victim without
         // sleeping 100 ms.
-        let (mut non5, mut unev5) = kswapd_initial_sweep_budget(0, 252, 4, 0, 0);
-        assert_eq!((non5, unev5), (252, 4));
-        let d5 = kswapd_debit_sweep_budget(&mut non5, &mut unev5, 256, 4, 4);
+        let (mut non5, mut unev5, mut promo5) = kswapd_initial_sweep_budget(0, 252, 4, 0, 0);
+        assert_eq!((non5, unev5, promo5), (252, 4, 252));
+        let d5 = kswapd_debit_sweep_budget(&mut non5, &mut unev5, &mut promo5, 256, 4, 4, 0);
         assert_eq!(d5, 256);
         assert_eq!((non5, unev5), (4, 0));
 
@@ -1571,5 +1614,19 @@ mod tests {
         assert_eq!(kswapd_unev_probe_budget(3, true, &mut small_turn), 1);
         assert_eq!(kswapd_unev_probe_budget(4, true, &mut small_turn), 1);
         assert_eq!(kswapd_unev_probe_budget(64, true, &mut small_turn), 4);
+
+        // Case 7: 256 clean Inactive pages (oldest 160 referenced once, 96
+        // unreferenced clean pages behind them). Across 4 rounds, 160 entries
+        // promote to Active and 96 demote (`file_scanned = 256, file_promoted =
+        // 160`). Bounded promotion credit adds 160 to `non_unev` (leaving 160
+        // remaining) so kswapd reaches the 96 clean tail pages without 100 ms
+        // backoff, while capping total extra credit at `actual_inactive = 256`.
+        let (mut non7, mut unev7, mut promo7) = kswapd_initial_sweep_budget(0, 256, 0, 0, 0);
+        let d7 = kswapd_debit_sweep_budget(&mut non7, &mut unev7, &mut promo7, 256, 0, 0, 160);
+        assert_eq!(d7, 256);
+        assert_eq!((non7, unev7, promo7), (160, 0, 96));
+        let d7b = kswapd_debit_sweep_budget(&mut non7, &mut unev7, &mut promo7, 256, 0, 0, 256);
+        assert_eq!(d7b, 256);
+        assert_eq!((non7, unev7, promo7), (0, 0, 0));
     }
 }
