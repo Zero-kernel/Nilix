@@ -537,6 +537,39 @@ fn kswapd_clamp_proactive_wait_ns(
     Some(timeout_ns.min(rem_ns))
 }
 
+/// Redirect scan budget away from domains whose sweep share is already spent
+/// with zero reclaim progress in the current `kswapd` sweep cycle until the
+/// sweep resets.
+/// Returns `(allow_anon, effective_has_swap, effective_total_file, focus_unev)`.
+#[inline]
+fn kswapd_sweep_domain_routing(
+    sweep_budget: &KswapdSweepBudget,
+    has_swap: bool,
+    total_file: usize,
+) -> (bool, bool, usize, bool) {
+    if sweep_budget.is_empty() {
+        return (true, has_swap, total_file, false);
+    }
+    let file_pending = sweep_budget.file > 0;
+    let unev_pending = sweep_budget.unev > 0;
+    let anon_pending = sweep_budget.anon > 0;
+
+    let allow_anon = anon_pending || (!file_pending && !unev_pending);
+    let effective_has_swap = has_swap && allow_anon;
+    let effective_total_file = if file_pending || unev_pending {
+        total_file
+    } else {
+        0
+    };
+    let focus_unev = !file_pending && unev_pending;
+    (
+        allow_anon,
+        effective_has_swap,
+        effective_total_file,
+        focus_unev,
+    )
+}
+
 /// Choose the per-round `Unevictable` quarantine probe budget from the
 /// remaining file scan budget after Active aging:
 /// - For budgets `>= 4`, allocate `min(4, after_age_budget / 4)`.
@@ -937,6 +970,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
 
         // lint-fetch-add: allow
         KSWAPD_RECLAIM_RUNS.fetch_add(1, Ordering::Relaxed);
+        let sweep_budget_snapshot = sweep_budget;
         let cycle = run_kswapd_reclaim_cycle(
             || {
                 let s = mm::FrameAllocator::new().stats();
@@ -947,24 +981,32 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // anonymous active aging, swappiness-weighted inactive anon
                 // swap-out, file active aging, and file inactive eviction, and
                 // flush dirty pages without an unbounded synchronous shrink.
-                let anon_age_budget = target.min(KSWAPD_MAX_SCAN_PER_ROUND / 4).max(1);
-                let (anon_aged_scanned, _anon_aged_demoted) =
-                    mm::reclaim::lru_age_active_counted(anon_age_budget);
-                let rem_after_anon_age =
-                    KSWAPD_MAX_SCAN_PER_ROUND.saturating_sub(anon_aged_scanned);
-
+                // Once a domain's sweep credit is spent with zero progress,
+                // redirect its share to remaining domains until the sweep resets.
                 let swappiness = mm::reclaim::swappiness();
                 let has_swap = crate::swap::has_active_swap();
                 let (_active_anon, inactive_anon) = mm::reclaim::active_inactive_anon_counts();
                 let (active_file, inactive_file) = mm::page_cache::active_inactive_file_counts();
                 let total_file = active_file.saturating_add(inactive_file);
+                let (allow_anon, effective_has_swap, effective_total_file, focus_unev) =
+                    kswapd_sweep_domain_routing(&sweep_budget_snapshot, has_swap, total_file);
+
+                let (anon_aged_scanned, _anon_aged_demoted) = if allow_anon {
+                    let anon_age_budget = target.min(KSWAPD_MAX_SCAN_PER_ROUND / 4).max(1);
+                    mm::reclaim::lru_age_active_counted(anon_age_budget)
+                } else {
+                    (0, 0)
+                };
+                let rem_after_anon_age =
+                    KSWAPD_MAX_SCAN_PER_ROUND.saturating_sub(anon_aged_scanned);
+
                 let (mut anon_evict_budget, mut base_file_budget) =
                     mm::reclaim::split_reclaim_scan_budget(
                         rem_after_anon_age,
                         swappiness,
-                        has_swap,
+                        effective_has_swap,
                         inactive_anon,
-                        total_file,
+                        effective_total_file,
                     );
                 // If the previous round spent its full budget on anonymous
                 // scanning (e.g. swappiness == 200 over cold unswappable 2 MiB
@@ -973,12 +1015,12 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // scanning stays strictly within KSWAPD_MAX_SCAN_PER_ROUND.
                 if anon_stalled_file_fallback
                     && base_file_budget == 0
-                    && total_file > 0
+                    && effective_total_file > 0
                     && anon_evict_budget > 0
                 {
                     let fallback = (rem_after_anon_age / 4)
                         .max(1)
-                        .min(total_file)
+                        .min(effective_total_file)
                         .min(anon_evict_budget);
                     anon_evict_budget -= fallback;
                     base_file_budget += fallback;
@@ -992,7 +1034,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let mut anon_low_skipped = 0usize;
                 let mut anon_cands = [0u64; KSWAPD_ANON_SWAP_BATCH_CAP];
                 let mut anon_cand_len = 0usize;
-                if has_swap && swappiness > 0 && anon_evict_budget > 0 {
+                if effective_has_swap && swappiness > 0 && anon_evict_budget > 0 {
                     let scan = mm::reclaim::lru_scan_inactive_anon_candidates(
                         anon_evict_budget,
                         &mut anon_cands,
@@ -1018,41 +1060,69 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 }
 
                 // Transfer any unused anonymous scan capacity (e.g. when InactiveAnon
-                // held fewer nodes than budgeted) back to file aging and eviction.
+                // held fewer nodes than budgeted) back to file aging and eviction,
+                // unless the file+unevictable sweep is already exhausted and only
+                // anonymous sweep work remains.
+                let file_sweep_exhausted = !sweep_budget_snapshot.is_empty()
+                    && sweep_budget_snapshot.file == 0
+                    && sweep_budget_snapshot.unev == 0;
                 let unused_anon_budget = anon_evict_budget.saturating_sub(anon_evict_scanned);
-                let file_budget = base_file_budget.saturating_add(unused_anon_budget);
-                anon_stalled_file_fallback =
-                    file_budget == 0 && total_file > 0 && freed == 0 && anon_evict_budget > 0;
-                let age_budget = target.min((file_budget / 2).max(usize::from(file_budget > 0)));
-                let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
-                let after_age_budget = file_budget.saturating_sub(aged_scanned);
-                // Periodically probe a bounded slice of `Unevictable` even on
-                // successful physical-pressure rounds, deducting the probe from
-                // `evict_budget` and charging it to `file_scanned` so unpinned
-                // cold pages return to `Inactive` tail instead of stranding
-                // behind a replenished working set.
-                let unev_probe_budget = kswapd_unev_probe_budget(
-                    after_age_budget,
-                    mm::page_cache::unevictable_file_count() > 0,
-                    &mut unev_small_budget_turn,
-                );
-                let (unev_probed, unev_rescued) =
-                    mm::page_cache::probe_unevictable_budgeted(unev_probe_budget, true);
-                let evict_budget = after_age_budget.saturating_sub(unev_probed);
-                let file_target = target.saturating_sub(freed);
-                let out = mm::page_cache::reclaim_pages_budgeted_with_low(
-                    file_target,
-                    evict_budget,
-                    false,
-                    false,
-                );
+                let file_budget = if file_sweep_exhausted {
+                    0
+                } else {
+                    base_file_budget.saturating_add(unused_anon_budget)
+                };
+                anon_stalled_file_fallback = file_budget == 0
+                    && effective_total_file > 0
+                    && freed == 0
+                    && anon_evict_budget > 0;
+                let (aged_scanned, unev_probed, unev_rescued, evict_budget, out) =
+                    if file_budget > 0 {
+                        let age_budget = if focus_unev {
+                            0
+                        } else {
+                            target.min((file_budget / 2).max(1))
+                        };
+                        let (aged_scanned, _aged_demoted) =
+                            mm::page_cache::age_active_pages(age_budget);
+                        let after_age_budget = file_budget.saturating_sub(aged_scanned);
+                        let has_unev = mm::page_cache::unevictable_file_count() > 0;
+                        let unev_probe_budget = if focus_unev {
+                            if has_unev && after_age_budget > 0 {
+                                (after_age_budget / 2).max(1)
+                            } else {
+                                0
+                            }
+                        } else {
+                            kswapd_unev_probe_budget(
+                                after_age_budget,
+                                has_unev,
+                                &mut unev_small_budget_turn,
+                            )
+                        };
+                        let (unev_probed, unev_rescued) =
+                            mm::page_cache::probe_unevictable_budgeted(unev_probe_budget, true);
+                        let evict_budget = after_age_budget.saturating_sub(unev_probed);
+                        let file_target = target.saturating_sub(freed);
+                        let out = mm::page_cache::reclaim_pages_budgeted_with_low(
+                            file_target,
+                            evict_budget,
+                            false,
+                            false,
+                        );
+                        (aged_scanned, unev_probed, unev_rescued, evict_budget, out)
+                    } else {
+                        let mut out = mm::page_cache::ShrinkOutcome::default();
+                        out.exhausted = true;
+                        (0, 0, 0, 0, out)
+                    };
                 lru_stolen = lru_stolen.saturating_add(out.reclaimed);
                 freed = freed.saturating_add(out.reclaimed);
 
                 // Pass 1 tmpfs/shmem swap-out (honoring memory.min / memory.low)
                 // when file + anon reclaim did not satisfy `target`.
                 let mut shmem_low_skipped = 0usize;
-                if freed < target && has_swap && swappiness > 0 {
+                if freed < target && effective_has_swap && swappiness > 0 {
                     let (shmem_swapped, s_low) =
                         crate::swap::reclaim_shmem_pages(None, target - freed, false);
                     shmem_low_skipped = s_low;
@@ -1100,7 +1170,11 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                             KSWAPD_ANON_SWAPPED_OUT.fetch_add(swapped2 as u64, Ordering::Relaxed);
                         }
                     }
-                    if freed < target && shmem_low_skipped > 0 && has_swap && swappiness > 0 {
+                    if freed < target
+                        && shmem_low_skipped > 0
+                        && effective_has_swap
+                        && swappiness > 0
+                    {
                         let (shmem_swapped2, _) =
                             crate::swap::reclaim_shmem_pages(None, target - freed, true);
                         if shmem_swapped2 > 0 {
@@ -1121,6 +1195,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     || unev_rescued > 0
                     || out.promoted > 0
                     || anon_more_work
+                    || (anon_aged_scanned > 0 && effective_has_swap && swappiness > 0)
                     || flushed > 0;
                 let file_scanned = aged_scanned
                     .saturating_add(unev_probed)
@@ -1169,7 +1244,10 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // batches so other threads are never starved.
                 crate::force_reschedule();
             }
-        } else if !cycle.sweep_exhausted && cycle.file_scanned == 0 {
+        } else if !cycle.sweep_exhausted
+            && cycle.file_scanned == 0
+            && (sweep_budget.anon == 0 || cycle.total_scanned == 0)
+        {
             // Sustained lock contention prevented the cycle from examining any
             // file LRU entries: preserve `remaining_sweep_budget` for actual
             // file scans and wait a bounded contention retry window.
@@ -1900,6 +1978,53 @@ mod tests {
         assert_eq!(
             b12.classify_post_debit(d12_3, &mut r12),
             KswapdSweepStep::FullBackoff
+        );
+
+        // Case 13: Once anon sweep credit is spent with zero progress
+        // (swappiness 199, 64 cold huge anon nodes + 4,096 memory.min Inactive
+        // file pages), redirect the anon share to remaining file work so
+        // subsequent cycles scan 64 file pages/round instead of repeating
+        // 63 unswappable anon scans/round for 4,096 rounds.
+        let mut b13 = KswapdSweepBudget::from_snapshot(0, 4096, 0, 0, 64);
+        assert_eq!(
+            kswapd_sweep_domain_routing(&KswapdSweepBudget::default(), true, 4096),
+            (true, true, 4096, false)
+        );
+        assert_eq!(b13.debit(256, 0, 252, 0, 0, 0, 0), 68);
+        assert_eq!((b13.file, b13.unev, b13.anon), (4092, 0, 0));
+        let (allow_anon, eff_swap, eff_file, focus_unev) =
+            kswapd_sweep_domain_routing(&b13, true, 4096);
+        assert_eq!(
+            (allow_anon, eff_swap, eff_file, focus_unev),
+            (false, false, 4096, false)
+        );
+        assert_eq!(
+            mm::reclaim::split_reclaim_scan_budget(64, 199, eff_swap, 64, eff_file),
+            (0, 64)
+        );
+        // Symmetric: file+unev spent with anon pending redirects budget to anon.
+        let b13_anon = KswapdSweepBudget {
+            file: 0,
+            unev: 0,
+            anon: 128,
+            promo_credit: 0,
+            anon_promo_credit: 128,
+        };
+        assert_eq!(
+            kswapd_sweep_domain_routing(&b13_anon, true, 64),
+            (true, true, 0, false)
+        );
+        // File spent with unev pending focuses budget on Unevictable probes.
+        let b13_unev = KswapdSweepBudget {
+            file: 0,
+            unev: 256,
+            anon: 0,
+            promo_credit: 0,
+            anon_promo_credit: 0,
+        };
+        assert_eq!(
+            kswapd_sweep_domain_routing(&b13_unev, true, 256),
+            (false, false, 256, true)
         );
     }
 }

@@ -505,6 +505,10 @@ pub struct ShrinkOutcome {
     /// Number of clean candidates skipped solely because their owning cgroup was
     /// protected by `memory.low` during the unprotected first pass.
     pub low_protected_skipped: usize,
+    /// Number of `GlobalPageCache::isolated_epoch` increments performed by this
+    /// call itself (used by `reserve_admission` to ignore its own isolation
+    /// cycles when detecting competing in-flight batches).
+    pub(crate) isolated_epoch_bumps: u64,
 }
 
 /// Number of 2-way associative sets in the inline workingset shadow table
@@ -2472,19 +2476,22 @@ enum CgroupChargeOutcome {
 /// never misinterpret transient batch isolation as permanent exhaustion.
 struct IsolatedFlightGuard<'a> {
     cache: &'a GlobalPageCache,
+    self_bumps: &'a mut u64,
     remaining: usize,
 }
 
 impl<'a> IsolatedFlightGuard<'a> {
     #[inline]
-    fn enter(cache: &'a GlobalPageCache, count: usize) -> Self {
+    fn enter(cache: &'a GlobalPageCache, count: usize, self_bumps: &'a mut u64) -> Self {
         if count > 0 {
             cache.isolated_in_flight.fetch_add(count, Ordering::AcqRel);
             // lint-fetch-add: allow (epoch counter)
             cache.isolated_epoch.fetch_add(1, Ordering::Release);
+            *self_bumps = self_bumps.wrapping_add(1);
         }
         Self {
             cache,
+            self_bumps,
             remaining: count,
         }
     }
@@ -2497,6 +2504,7 @@ impl<'a> IsolatedFlightGuard<'a> {
             self.cache.isolated_in_flight.fetch_sub(n, Ordering::AcqRel);
             // lint-fetch-add: allow (epoch counter)
             self.cache.isolated_epoch.fetch_add(1, Ordering::Release);
+            *self.self_bumps = self.self_bumps.wrapping_add(1);
         }
     }
 }
@@ -2510,6 +2518,7 @@ impl Drop for IsolatedFlightGuard<'_> {
                 .fetch_sub(self.remaining, Ordering::AcqRel);
             // lint-fetch-add: allow (epoch counter)
             self.cache.isolated_epoch.fetch_add(1, Ordering::Release);
+            *self.self_bumps = self.self_bumps.wrapping_add(1);
             self.remaining = 0;
         }
     }
@@ -3117,7 +3126,8 @@ impl GlobalPageCache {
                 });
             }
             let (in_flight_before, epoch_before) = self.isolated_flight_snapshot();
-            if self.shrink_for_admission(reclaim_batch) == 0 {
+            let (reclaimed, self_epoch_bumps) = self.shrink_for_admission_with_epoch(reclaim_batch);
+            if reclaimed == 0 {
                 // Load the flight snapshot BEFORE re-checking `try_hold_slot()`
                 // so any `release_slots` that happened-before `isolated_in_flight`
                 // dropped to 0 is guaranteed visible to `try_hold_slot()`.
@@ -3128,7 +3138,9 @@ impl GlobalPageCache {
                         committed: false,
                     });
                 }
-                if (in_flight_before > 0 || in_flight_after > 0 || epoch_before != epoch_after)
+                let competing_epoch_changed =
+                    epoch_after.wrapping_sub(epoch_before) != self_epoch_bumps;
+                if (in_flight_before > 0 || in_flight_after > 0 || competing_epoch_changed)
                     && in_flight_rounds < MAX_IN_FLIGHT_WAIT_ROUNDS
                 {
                     in_flight_rounds += 1;
@@ -3742,7 +3754,16 @@ impl GlobalPageCache {
     /// slot, then caps extra speculative batch scanning to `target_batch * 4`
     /// entries so near-exhausted caches never pay a full-cache walk for extra
     /// headroom, and never breaches `memory.low` for speculative extras.
+    #[cfg(test)]
     fn shrink_for_admission(&self, target_batch: usize) -> usize {
+        self.shrink_for_admission_with_epoch(target_batch).0
+    }
+
+    /// Variant of `shrink_for_admission` that also returns the count of
+    /// `isolated_epoch` increments performed by this call itself so
+    /// `reserve_admission` discounts its own isolation passes when checking
+    /// for competing in-flight batches.
+    fn shrink_for_admission_with_epoch(&self, target_batch: usize) -> (usize, u64) {
         let speculative_cap = if target_batch > 1 {
             Some(target_batch.saturating_mul(4))
         } else {
@@ -3759,14 +3780,17 @@ impl GlobalPageCache {
             speculative_cap,
         );
         if out.reclaimed > 0 {
-            return out.reclaimed;
+            return (out.reclaimed, out.isolated_epoch_bumps);
         }
         if out.low_protected_skipped > 0 {
-            return self
-                .shrink_matching(1, None, None, false, true, false, true, None)
-                .reclaimed;
+            let out2 = self.shrink_matching(1, None, None, false, true, false, true, None);
+            return (
+                out2.reclaimed,
+                out.isolated_epoch_bumps
+                    .wrapping_add(out2.isolated_epoch_bumps),
+            );
         }
-        0
+        (0, out.isolated_epoch_bumps)
     }
 
     /// Nonblocking variant for allocator-triggered low-watermark reclaim:
@@ -4310,6 +4334,7 @@ impl GlobalPageCache {
                 contended: false,
                 exhausted: resident == 0,
                 low_protected_skipped: 0,
+                isolated_epoch_bumps: 0,
             };
         }
 
@@ -4722,6 +4747,7 @@ impl GlobalPageCache {
             contended,
             exhausted,
             low_protected_skipped,
+            isolated_epoch_bumps: 0,
         }
     }
 
@@ -4752,6 +4778,7 @@ impl GlobalPageCache {
         let mut unevictable_scanned = 0usize;
         let mut promoted = 0usize;
         let mut low_protected_skipped = 0usize;
+        let mut isolated_epoch_bumps = 0u64;
 
         let mut local_inactive_rem: Option<usize> = None;
         let mut local_active_rem: Option<usize> = None;
@@ -4903,7 +4930,7 @@ impl GlobalPageCache {
                     }
                 }
                 self.sync_lru_counts(&lru);
-                IsolatedFlightGuard::enter(self, isolated_len)
+                IsolatedFlightGuard::enter(self, isolated_len, &mut isolated_epoch_bumps)
             };
 
             if isolated_len == 0 {
@@ -5076,6 +5103,7 @@ impl GlobalPageCache {
             contended: false,
             exhausted,
             low_protected_skipped,
+            isolated_epoch_bumps,
         }
     }
 
@@ -10088,6 +10116,52 @@ mod tests {
             assert_eq!(CG_B_BYTES.load(Ordering::Acquire), 0);
             assert_eq!(cache_cg.isolated_in_flight.load(Ordering::Acquire), 0);
         }
+
+        // Case D: Full 2,048-slot cache where every page is clean and
+        // `memory.min`-protected, with NO competing reclaimer: admission's own
+        // isolation epoch bumps MUST NOT trigger the 64-round in-flight retry
+        // loop (exactly 1 full pass of 2,048 protection checks, not 65x).
+        static FULL_MIN_PROBES: AtomicU64 = AtomicU64::new(0);
+        fn check_full_min(cg: u64) -> MemcgProtection {
+            if cg == 8199 {
+                // lint-fetch-add: allow (test counter)
+                FULL_MIN_PROBES.fetch_add(1, Ordering::Relaxed);
+                MemcgProtection::Min
+            } else {
+                MemcgProtection::None
+            }
+        }
+        fn noop_low_cb(_cg: u64) {}
+
+        FULL_MIN_PROBES.store(0, Ordering::Release);
+        let cache_full_min = GlobalPageCache::new_with_explicit_cap(2048);
+        cache_full_min.register_memcg_protection_hooks(check_full_min, noop_low_cb);
+        for i in 0..2048u64 {
+            let p = find_or_create_page_in(
+                &cache_full_min,
+                0x9498,
+                i,
+                8199,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xD6_0000 + i),
+            )
+            .expect("insert full memory.min page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        let denied = find_or_create_page_in(
+            &cache_full_min,
+            0x9499,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xD7_0000),
+        );
+        assert!(denied.is_none());
+        assert_eq!(FULL_MIN_PROBES.load(Ordering::Acquire), 2048);
+        cache_full_min.retire_inode(0x9498);
     }
 
     #[test]
