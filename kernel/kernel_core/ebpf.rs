@@ -111,11 +111,13 @@ pub const BPF_FUNC_PROBE_READ_USER: i32 = 112;
 pub const BPF_FUNC_PROBE_READ_KERNEL: i32 = 113;
 pub const BPF_FUNC_PROBE_READ_USER_STR: i32 = 114;
 pub const BPF_FUNC_PROBE_READ_KERNEL_STR: i32 = 115;
+pub const BPF_FUNC_KTIME_GET_BOOT_NS: i32 = 125;
 pub const BPF_FUNC_RINGBUF_OUTPUT: i32 = 130;
 pub const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
 pub const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 pub const BPF_FUNC_RINGBUF_DISCARD: i32 = 133;
 pub const BPF_FUNC_RINGBUF_QUERY: i32 = 134;
+pub const BPF_FUNC_KTIME_GET_COARSE_NS: i32 = 160;
 pub const BPF_FUNC_LOOP: i32 = 181;
 
 // BPF map type constants (mirrored from syscall/uring_security.rs)
@@ -1867,6 +1869,8 @@ where
                                 state.cur_mut().regs[0] = RegState::scalar_range(0, 4);
                             }
                             BPF_FUNC_KTIME_GET_NS
+                            | BPF_FUNC_KTIME_GET_BOOT_NS
+                            | BPF_FUNC_KTIME_GET_COARSE_NS
                             | BPF_FUNC_GET_PRANDOM_U32
                             | BPF_FUNC_GET_SMP_PROCESSOR_ID
                             | BPF_FUNC_GET_CURRENT_PID_TGID
@@ -2124,6 +2128,7 @@ where
                             BPF_FUNC_RINGBUF_QUERY => {
                                 let RegState::ConstMapPtr {
                                     map_type: BPF_MAP_TYPE_RINGBUF,
+                                    can_read,
                                     ..
                                 } = state.cur().regs[1]
                                 else {
@@ -2133,6 +2138,13 @@ where
                                     );
                                     return Err(SyscallError::EACCES);
                                 };
+                                if !can_read {
+                                    verify_log_write(
+                                        &mut log,
+                                        "ebpf: ringbuf_query denied on write-only map\n",
+                                    );
+                                    return Err(SyscallError::EACCES);
+                                }
                                 if !state.cur().regs[2].is_scalar() {
                                     return Err(SyscallError::EACCES);
                                 }
@@ -2677,6 +2689,9 @@ pub type ProbeReadFn = fn(&mut [u8], u64) -> Result<(), i64>;
 ///
 /// `#[repr(C)]` pins `tail_active` at offset 0 and `tail_ret` at offset 8 so the
 /// x86_64 JIT can unwind tail calls directly without fragile layout assumptions.
+/// Function signature for injectable live eBPF clock readers (used by tests).
+pub type KtimeClockFn = fn() -> u64;
+
 #[repr(C)]
 pub struct BpfExecEnv<'a> {
     pub tail_active: u64,
@@ -2694,6 +2709,8 @@ pub struct BpfExecEnv<'a> {
     comm: [u8; 16],
     probe_read_kernel_fn: Option<ProbeReadFn>,
     probe_read_user_fn: Option<ProbeReadFn>,
+    ktime_boot_fn: Option<KtimeClockFn>,
+    ktime_coarse_fn: Option<KtimeClockFn>,
     pub remaining_loop_iters: u64,
     pending_tail_target: Option<Arc<dyn BpfTailCallTarget>>,
     pending_tail_ctx: [u8; BPF_STATIC_CTX_SIZE],
@@ -2732,6 +2749,8 @@ impl<'a> BpfExecEnv<'a> {
             comm: [0u8; 16],
             probe_read_kernel_fn: None,
             probe_read_user_fn: None,
+            ktime_boot_fn: None,
+            ktime_coarse_fn: None,
             remaining_loop_iters: BPF_MAX_LOOPS,
             pending_tail_target: None,
             pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
@@ -2803,6 +2822,36 @@ impl<'a> BpfExecEnv<'a> {
         self
     }
 
+    /// Install custom live clock readers for `bpf_ktime_get_boot_ns` and
+    /// `bpf_ktime_get_coarse_ns` (used for deterministic hosted tests).
+    pub fn with_ktime_clocks(
+        mut self,
+        boot_fn: Option<KtimeClockFn>,
+        coarse_fn: Option<KtimeClockFn>,
+    ) -> Self {
+        self.ktime_boot_fn = boot_fn;
+        self.ktime_coarse_fn = coarse_fn;
+        self
+    }
+
+    #[inline]
+    pub fn helper_ktime_get_boot_ns(&self) -> u64 {
+        if let Some(f) = self.ktime_boot_fn {
+            f()
+        } else {
+            crate::time::boottime_ns()
+        }
+    }
+
+    #[inline]
+    pub fn helper_ktime_get_coarse_ns(&self) -> u64 {
+        if let Some(f) = self.ktime_coarse_fn {
+            f()
+        } else {
+            crate::time::monotonic_coarse_ns()
+        }
+    }
+
     /// Clone execution context metadata for a tail-called target program with its own maps.
     pub fn child_for_tail_call<'b>(
         &self,
@@ -2814,7 +2863,8 @@ impl<'a> BpfExecEnv<'a> {
         let mut child = BpfExecEnv::new(child_maps, self.ktime_ns, self.pid_tgid, self.uid_gid)
             .with_context(self.cpu_id, self.cgroup_id, self.comm)
             .with_tail_call_meta(child_prog_type, next_tail_cnt)
-            .with_probe_readers(self.probe_read_kernel_fn, self.probe_read_user_fn);
+            .with_probe_readers(self.probe_read_kernel_fn, self.probe_read_user_fn)
+            .with_ktime_clocks(self.ktime_boot_fn, self.ktime_coarse_fn);
         child.remaining_loop_iters = remaining_loop_iters;
         child
     }
@@ -3883,6 +3933,34 @@ extern "C" fn jit_helper_ktime_get_ns(
     }
 }
 
+extern "C" fn jit_helper_ktime_get_boot_ns(
+    _r1: u64,
+    _r2: u64,
+    _r3: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        env.helper_ktime_get_boot_ns()
+    }
+}
+
+extern "C" fn jit_helper_ktime_get_coarse_ns(
+    _r1: u64,
+    _r2: u64,
+    _r3: u64,
+    _r4: u64,
+    _r5: u64,
+    env: *mut (),
+) -> u64 {
+    unsafe {
+        let env = &*(env as *const BpfExecEnv<'_>);
+        env.helper_ktime_get_coarse_ns()
+    }
+}
+
 extern "C" fn jit_helper_get_pid_tgid(
     _r1: u64,
     _r2: u64,
@@ -3989,6 +4067,12 @@ fn helper_fn_address(helper_id: i32) -> Option<u64> {
         BPF_FUNC_MAP_DELETE_ELEM => Some(jit_helper_map_delete as *const () as usize as u64),
         BPF_FUNC_PROBE_READ => Some(jit_helper_probe_read as *const () as usize as u64),
         BPF_FUNC_KTIME_GET_NS => Some(jit_helper_ktime_get_ns as *const () as usize as u64),
+        BPF_FUNC_KTIME_GET_BOOT_NS => {
+            Some(jit_helper_ktime_get_boot_ns as *const () as usize as u64)
+        }
+        BPF_FUNC_KTIME_GET_COARSE_NS => {
+            Some(jit_helper_ktime_get_coarse_ns as *const () as usize as u64)
+        }
         BPF_FUNC_GET_PRANDOM_U32 => Some(jit_helper_get_prandom_u32 as *const () as usize as u64),
         BPF_FUNC_GET_SMP_PROCESSOR_ID => {
             Some(jit_helper_get_smp_processor_id as *const () as usize as u64)
@@ -4338,6 +4422,12 @@ fn interpret_ebpf_at(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
                         BPF_FUNC_KTIME_GET_NS => jit_helper_ktime_get_ns(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_KTIME_GET_BOOT_NS => jit_helper_ktime_get_boot_ns(
+                            regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
+                        ),
+                        BPF_FUNC_KTIME_GET_COARSE_NS => jit_helper_ktime_get_coarse_ns(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
                         BPF_FUNC_GET_PRANDOM_U32 => jit_helper_get_prandom_u32(
@@ -6087,6 +6177,51 @@ mod tests {
         let ctx = [0u8; BPF_STATIC_CTX_SIZE];
         let mut env = BpfExecEnv::new(&[], 1000, 99, 1000);
         assert_eq!(interpret_ebpf(&verified, &ctx, &mut env), 1056);
+
+        // Verify `BPF_FUNC_KTIME_GET_BOOT_NS` (125) and `BPF_FUNC_KTIME_GET_COARSE_NS` (160)
+        // dispatch to live boot-time and coarse monotonic clocks (distinct from env.ktime_ns),
+        // advancing between consecutive calls in the same program.
+        static TEST_BOOT_CLOCK: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(10_000);
+        fn fake_boot_ns() -> u64 {
+            TEST_BOOT_CLOCK.fetch_add(250, core::sync::atomic::Ordering::Relaxed)
+        }
+        fn fake_coarse_ns() -> u64 {
+            5_000_000
+        }
+        TEST_BOOT_CLOCK.store(10_000, core::sync::atomic::Ordering::Relaxed);
+        assert_ne!(
+            helper_fn_address(BPF_FUNC_KTIME_GET_BOOT_NS),
+            helper_fn_address(BPF_FUNC_KTIME_GET_NS)
+        );
+        assert_ne!(
+            helper_fn_address(BPF_FUNC_KTIME_GET_COARSE_NS),
+            helper_fn_address(BPF_FUNC_KTIME_GET_BOOT_NS)
+        );
+        let ktime_ext_raw = [
+            // r6 = boot_ns() (10_000)
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_BOOT_NS),
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            // r0 = boot_ns() (10_250); r0 -= r6 -> elapsed 250
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_BOOT_NS),
+            insn(BPF_ALU64 | BPF_SUB | BPF_X, 0, 6, 0, 0),
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0),
+            // r0 = coarse_ns() (5_000_000); r0 += r7 -> 5_000_250
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_COARSE_NS),
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 7, 0, 0),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let verified_ktime =
+            verify_ebpf_program(&ktime_ext_raw, |_| Err(SyscallError::EBADF), None)
+                .expect("ktime_get_boot_ns + ktime_get_coarse_ns must verify");
+        let jit_ktime = jit_compile_x86_64(&verified_ktime).expect("ktime JIT codegen");
+        assert!(jit_ktime.len() > 16);
+        let mut live_env = BpfExecEnv::new(&[], 1000, 99, 1000)
+            .with_ktime_clocks(Some(fake_boot_ns), Some(fake_coarse_ns));
+        assert_eq!(
+            interpret_ebpf(&verified_ktime, &ctx, &mut live_env),
+            5_000_250
+        );
     }
 
     #[test]
