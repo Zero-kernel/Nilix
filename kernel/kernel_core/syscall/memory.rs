@@ -1826,61 +1826,99 @@ fn check_mmap_range_rejects_top_canonical_guard_page() {
     );
 }
 
-// mremap flag values and the supported relocation shape.
-// Only "resize this VMA, moving it if you must" is supported. The address
-// replacement surface (MREMAP_FIXED) is deliberately not enabled, mirroring
-// the MAP_FIXED boundary above: enabling it here would offer a strictly wider
-// capability than the mmap ABI this kernel exposes.
+// mremap flag values (Linux x86_64 ABI).
 pub(super) const MREMAP_MAYMOVE: i32 = 0x1;
 pub(super) const MREMAP_FIXED: i32 = 0x2;
-#[allow(dead_code)]
 pub(super) const MREMAP_DONTUNMAP: i32 = 0x4;
+const MREMAP_KNOWN_FLAGS: i32 = MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP;
 
-/// whole-flags contract for `sys_mremap`.
+/// Whole-flags contract for `sys_mremap`.
 ///
-/// `0` (in-place only) and `MREMAP_MAYMOVE` are the implemented shapes.
-/// `MREMAP_FIXED`, `MREMAP_DONTUNMAP`, any unknown bit and any negative word
-/// are rejected before the VMA/page-table/cgroup transaction begins, so an
-/// unsupported request can never leave partial state behind.
+/// Mirrors Linux `mm/mremap.c`:
+/// - Unknown bits or negative words return `EINVAL`.
+/// - `MREMAP_FIXED` and `MREMAP_DONTUNMAP` each require `MREMAP_MAYMOVE`.
+/// - Valid combinations are `0`, `MREMAP_MAYMOVE`, `MREMAP_MAYMOVE | MREMAP_FIXED`,
+///   `MREMAP_MAYMOVE | MREMAP_DONTUNMAP`, and
+///   `MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP`.
 #[inline]
 pub(super) fn validate_mremap_flags(flags: i32) -> Result<(), SyscallError> {
-    if flags == 0 || flags == MREMAP_MAYMOVE {
-        Ok(())
-    } else {
-        Err(SyscallError::EOPNOTSUPP)
+    if (flags & !MREMAP_KNOWN_FLAGS) != 0 {
+        return Err(SyscallError::EINVAL);
     }
+    if (flags & MREMAP_FIXED) != 0 && (flags & MREMAP_MAYMOVE) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (flags & MREMAP_DONTUNMAP) != 0 && (flags & MREMAP_MAYMOVE) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
+/// Validate the caller-supplied destination `[new_addr, new_addr + new_len)`
+/// for `MREMAP_FIXED` before any overlap eviction or VMA mutation begins.
+#[inline]
+pub(super) fn validate_mremap_fixed_range(
+    old_base: usize,
+    old_len: usize,
+    new_addr: u64,
+    new_len: usize,
+) -> Result<usize, SyscallError> {
+    let new_base = new_addr as usize;
+    if new_base & 0xfff != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if new_base < crate::usercopy::MMAP_MIN_ADDR {
+        return Err(SyscallError::EPERM);
+    }
+    let old_end = old_base.checked_add(old_len).ok_or(SyscallError::EINVAL)?;
+    let new_end = new_base
+        .checked_add(new_len)
+        .filter(|&end| end <= USER_SPACE_TOP)
+        .ok_or(SyscallError::EINVAL)?;
+    // Linux `mremap_to`: destination range must not overlap the source range.
+    if old_base < new_end && new_base < old_end {
+        return Err(SyscallError::EINVAL);
+    }
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+    if new_base < win_end && new_end > win_start {
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(new_base)
 }
 
 /// Pure flag contract oracle used by the integration gate.
 /// The production path invokes the same validator before any address-space
 /// state is read or changed.
 pub fn run_mremap_flags_self_test() {
-    assert!(
-        validate_mremap_flags(0).is_ok(),
-        "in-place mremap is supported"
-    );
-    assert!(
-        validate_mremap_flags(MREMAP_MAYMOVE).is_ok(),
-        "MREMAP_MAYMOVE is supported"
-    );
-    for flags in [
-        MREMAP_FIXED,
-        MREMAP_DONTUNMAP,
+    for valid in [
+        0,
+        MREMAP_MAYMOVE,
         MREMAP_MAYMOVE | MREMAP_FIXED,
         MREMAP_MAYMOVE | MREMAP_DONTUNMAP,
+        MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
+    ] {
+        assert!(
+            validate_mremap_flags(valid).is_ok(),
+            "valid mremap flags must be accepted: {valid:#x}"
+        );
+    }
+    for invalid in [
+        MREMAP_FIXED,
+        MREMAP_DONTUNMAP,
+        MREMAP_FIXED | MREMAP_DONTUNMAP,
         0x8,
         0x4000,
+        MREMAP_MAYMOVE | 0x4000,
         -1,
     ] {
         assert_eq!(
-            validate_mremap_flags(flags),
-            Err(SyscallError::EOPNOTSUPP),
-            "unsupported mremap flags must fail closed: {flags:#x}"
+            validate_mremap_flags(invalid),
+            Err(SyscallError::EINVAL),
+            "invalid mremap flags must fail closed with EINVAL: {invalid:#x}"
         );
     }
-    // The address-replacement flag stays distinct from MAYMOVE; enabling one
-    // must never be read as enabling the other.
     assert_ne!(MREMAP_FIXED & MREMAP_MAYMOVE, MREMAP_FIXED);
+    assert_ne!(MREMAP_DONTUNMAP & MREMAP_MAYMOVE, MREMAP_DONTUNMAP);
 }
 
 /// Where a growing mapping goes.
@@ -2077,6 +2115,74 @@ mod mremap_oracle_tests {
     #[test]
     fn mremap_flags_fail_closed_outside_the_supported_shape() {
         run_mremap_flags_self_test();
+    }
+
+    #[test]
+    fn mremap_fixed_range_and_uncharged_reserve_matrix() {
+        let base = 0x2000_0000usize;
+        let len = 0x4000usize;
+        // Disjoint page-aligned user target succeeds.
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, (base + 0x10000) as u64, len),
+            Ok(base + 0x10000)
+        );
+        // Adjacent non-overlapping ranges (touching at boundary) succeed.
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, (base + len) as u64, len),
+            Ok(base + len)
+        );
+        // Unaligned target fails with EINVAL.
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, (base + 0x10001) as u64, len),
+            Err(SyscallError::EINVAL)
+        );
+        // Below MMAP_MIN_ADDR fails with EPERM.
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, 0, len),
+            Err(SyscallError::EPERM)
+        );
+        // Exact same address / partial overlap fails with EINVAL.
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, base as u64, len),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, (base + 0x1000) as u64, len),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, (base - 0x2000) as u64, 0x3000),
+            Err(SyscallError::EINVAL)
+        );
+        // Exceeding USER_SPACE_TOP or wrapping u64 fails with EINVAL.
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, USER_SPACE_TOP as u64, len),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, u64::MAX - 0xfff, 0x2000),
+            Err(SyscallError::EINVAL)
+        );
+        // Overlapping reserved user-stack window fails with ENOMEM.
+        let (win_start, _) = crate::elf_loader::user_mapping_reserved_window();
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, win_start as u64, 0x1000),
+            Err(SyscallError::ENOMEM)
+        );
+
+        // Verify uncharged-reserve arithmetic across all 6 mremap shapes:
+        // 1. in-place grow: reserved=tail, charged=tail -> uncharged=0
+        assert_eq!(mremap_uncharged_reserve(0x3000, 0x3000, false), 0);
+        // 2. relocate grow: reserved=new(0x5000), charged=tail(0x3000) -> uncharged=old(0x2000)
+        assert_eq!(mremap_uncharged_reserve(0x5000, 0x3000, false), 0x2000);
+        // 3. MREMAP_FIXED equal move: reserved=old(0x4000), charged=0 -> uncharged=0x4000
+        assert_eq!(mremap_uncharged_reserve(0x4000, 0, false), 0x4000);
+        // 4. MREMAP_FIXED shrink move: reserved=new(0x2000), charged=0 -> uncharged=0x2000
+        assert_eq!(mremap_uncharged_reserve(0x2000, 0, false), 0x2000);
+        // 5. MREMAP_DONTUNMAP: reserved=old(0x4000), charged=old(0x4000) -> uncharged=0
+        assert_eq!(mremap_uncharged_reserve(0x4000, 0x4000, false), 0);
+        // 6. PROT_NONE any move/grow: uncharged=reserved
+        assert_eq!(mremap_uncharged_reserve(0x4000, 0, true), 0x4000);
     }
 
     #[test]
@@ -10377,6 +10483,9 @@ pub(super) struct MremapTx {
     pub(super) committed_flags: usize,
     /// The VMA is being relocated to `new_base`.
     pub(super) moved: bool,
+    /// `MREMAP_DONTUNMAP`: source VMA at `old_base` remains mapped as an empty
+    /// demand-zero private anonymous VMA (preserving any `userfaultfd` binding).
+    pub(super) dontunmap: bool,
     /// Key of the temporary `PENDING_MAP` entry reserving the growth window
     /// (`old_base + old_len` for an in-place grow, `new_base` for a move).
     /// `0` when the operation only releases address space.
@@ -10384,6 +10493,10 @@ pub(super) struct MremapTx {
     pub(super) old_next_mmap_addr: usize,
     /// This call advanced `next_mmap_addr` and must restore it on rollback.
     pub(super) next_advanced: bool,
+    /// Bytes charged to the process cgroup in Phase 1 (uncharged verbatim on
+    /// Phase-2 rollback): `new_len - old_len` for grow, `old_len` for
+    /// `MREMAP_DONTUNMAP`, `0` for equal/shrink move and `PROT_NONE`.
+    pub(super) phase1_charged_bytes: u64,
     /// LEAD-MREMAP-MIGRATE-1: what this call added to
     /// `MmState::mremap_uncharged_reserve_bytes`; removed again by the commit or
     /// the rollback that replaces the reservation.
@@ -10562,6 +10675,18 @@ pub(super) fn stage_mremap_hold(
     // it the tail, into the same carried list: reserve both, as `try_reserve`
     // counts from the current length.
     let carry = populate_prune_reserve(len / 0x1000) + populate_prune_reserve(tail_pages);
+    // Reserve batch free-list capacity when a `MREMAP_FIXED` relocation also
+    // shrinks (`removed_len > len`) so truncated tail frames are flushed and
+    // released in bounded batches instead of per-page IPIs under `IF=0`.
+    let shrunk_tail_pages = removed_len.saturating_sub(len) / 0x1000;
+    if shrunk_tail_pages > 0
+        && stage
+            .frames_to_free
+            .try_reserve_exact(shrunk_tail_pages.min(MREMAP_FREE_RESERVE))
+            .is_err()
+    {
+        return Err(SyscallError::ENOMEM);
+    }
     if stage.tables.try_reserve_exact(bound).is_err()
         || stage
             .reclaimed
@@ -10582,16 +10707,20 @@ pub(super) fn stage_mremap_hold(
     Ok(stage)
 }
 
-/// Resize (grow, shrink, or relocate with `MREMAP_MAYMOVE`) a `MAP_SHARED`
-/// file-backed VMA (`SharedFilePages`), supporting e.g. `libwayland-server`'s
-/// `wl_shm_pool.resize()` over `memfd`/tmpfs/Ext3 shared buffers.
+/// Resize (grow, shrink, or relocate with `MREMAP_MAYMOVE`/`MREMAP_FIXED`) a
+/// `MAP_SHARED` file-backed VMA (`SharedFilePages`), supporting e.g.
+/// `libwayland-server`'s `wl_shm_pool.resize()` over `memfd`/tmpfs/Ext3 shared buffers.
 fn sys_mremap_shared_file(
     process: &ProcessArc,
     old_base: usize,
     old_len: usize,
     new_len: usize,
     flags: i32,
+    fixed_new_base: Option<usize>,
 ) -> Result<usize, SyscallError> {
+    if (flags & MREMAP_DONTUNMAP) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
     use x86_64::structures::paging::PhysFrame;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10685,62 +10814,85 @@ fn sys_mremap_shared_file(
         if !fr.shared || fr.backing.mmio_phys_range().is_some() {
             return Err(SyscallError::EOPNOTSUPP);
         }
+        fr.file_offset
+            .checked_add(new_len as u64)
+            .filter(|&end_off| end_off <= i64::MAX as u64)
+            .ok_or(SyscallError::EINVAL)?;
 
         let committed_flags = entry.flags();
         let ctx = lsm_process_ctx_from(&proc)?;
         if lsm::hook_memory_munmap(&ctx, old_base as u64, old_len as u64).is_err() {
             return Err(SyscallError::EPERM);
         }
-        if new_len == old_len {
+        if fixed_new_base.is_none() && new_len == old_len {
             return Ok(old_base);
         }
 
         let old_next_mmap_addr = mm.next_mmap_addr;
-        let (mode, new_base, reserved_base, reserved_len) = if new_len < old_len {
-            (
-                SharedFileMremapMode::ShrinkInPlace,
-                old_base,
-                0usize,
-                0usize,
-            )
-        } else if (flags & MREMAP_MAYMOVE) != 0 {
-            let base = auto_mmap_base(&mm, new_len)?;
-            let end = base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
-            if !range_is_free(&mm, base, end)? {
-                return Err(SyscallError::ENOMEM);
-            }
-            (SharedFileMremapMode::Relocate, base, base, new_len)
-        } else {
-            let tail_len = new_len - old_len;
-            let tail_end = old_end.checked_add(tail_len).ok_or(SyscallError::EFAULT)?;
-            if !range_is_free(&mm, old_end, tail_end)? {
-                return Err(SyscallError::ENOMEM);
-            }
-            (
-                SharedFileMremapMode::GrowInPlace,
-                old_base,
-                old_end,
-                tail_len,
-            )
-        };
+        let (mode, new_base, reserved_base, reserved_len) =
+            if let Some(target_base) = fixed_new_base {
+                let target_end = target_base
+                    .checked_add(new_len)
+                    .ok_or(SyscallError::EFAULT)?;
+                if mm.is_range_sealed(target_base, target_end) {
+                    return Err(SyscallError::EPERM);
+                }
+                if !range_is_free(&mm, target_base, target_end)? {
+                    return Err(SyscallError::ENOMEM);
+                }
+                (
+                    SharedFileMremapMode::Relocate,
+                    target_base,
+                    target_base,
+                    new_len,
+                )
+            } else if new_len < old_len {
+                (
+                    SharedFileMremapMode::ShrinkInPlace,
+                    old_base,
+                    0usize,
+                    0usize,
+                )
+            } else if (flags & MREMAP_MAYMOVE) != 0 {
+                let base = auto_mmap_base(&mm, new_len)?;
+                let end = base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
+                if !range_is_free(&mm, base, end)? {
+                    return Err(SyscallError::ENOMEM);
+                }
+                (SharedFileMremapMode::Relocate, base, base, new_len)
+            } else {
+                let tail_len = new_len - old_len;
+                let tail_end = old_end.checked_add(tail_len).ok_or(SyscallError::EFAULT)?;
+                if !range_is_free(&mm, old_end, tail_end)? {
+                    return Err(SyscallError::ENOMEM);
+                }
+                (
+                    SharedFileMremapMode::GrowInPlace,
+                    old_base,
+                    old_end,
+                    tail_len,
+                )
+            };
 
         let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
-        if new_len > old_len {
-            let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
-            if rlim_as != crate::process::RLIM_INFINITY {
-                let projected_as = mm
-                    .vm_charged_bytes
-                    .saturating_add(mm.elf_charged_bytes)
-                    .saturating_add((new_len - old_len) as u64);
-                if projected_as > rlim_as {
-                    return Err(SyscallError::ENOMEM);
+        if new_len > old_len || mode == SharedFileMremapMode::Relocate {
+            if new_len > old_len {
+                let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+                if rlim_as != crate::process::RLIM_INFINITY {
+                    let projected_as = mm
+                        .vm_charged_bytes
+                        .saturating_add(mm.elf_charged_bytes)
+                        .saturating_add((new_len - old_len) as u64);
+                    if projected_as > rlim_as {
+                        return Err(SyscallError::ENOMEM);
+                    }
                 }
             }
             check_mmap_wx_policy(
                 user_strict_wxorx(),
                 u64::from(mm.mdwe_flags),
                 mmap_flags_to_prot(committed_flags) as i32,
-                true,
+                false,
             )?;
             if lsm::hook_memory_mmap(
                 &ctx,
@@ -10763,6 +10915,16 @@ fn sys_mremap_shared_file(
         let old_sfp = Arc::clone(old_sfp_ref);
         let mm_peer_id = mm.peer_mm_id();
         let old_peer_state = fr.peer_state.as_ref().map(Arc::clone);
+
+        // Pre-reserve file_regions + VMA metadata capacity before mutating
+        // maps so Phase-3 commit cannot fail or drop `replacement_fr`.
+        mm.file_regions
+            .try_reserve(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
+        if mode == SharedFileMremapMode::Relocate {
+            let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, new_base, new_len)?;
+        }
 
         if reserved_len > 0 {
             if mm
@@ -10796,8 +10958,9 @@ fn sys_mremap_shared_file(
         }
 
         let mut next_advanced = false;
-        if mode == SharedFileMremapMode::Relocate
-            || (mode == SharedFileMremapMode::GrowInPlace && mm.next_mmap_addr < new_end)
+        if fixed_new_base.is_none()
+            && (mode == SharedFileMremapMode::Relocate
+                || (mode == SharedFileMremapMode::GrowInPlace && mm.next_mmap_addr < new_end))
         {
             mm.next_mmap_addr = new_end;
             next_advanced = mm.next_mmap_addr != old_next_mmap_addr;
@@ -11041,6 +11204,34 @@ fn sys_mremap_shared_file(
         replacement_fr.peer_state = old_peer_state;
         let _ = replacement_fr.set_writable_peer_lease(new_peer_lease);
         let _ = mm.file_regions.try_insert(new_base, replacement_fr);
+        match mode {
+            SharedFileMremapMode::Relocate => {
+                mm.clear_huge_policy_range(old_base, old_base.saturating_add(old_len));
+                let _ = mm.relocate_madv_flags(old_base, old_len, new_base, new_len);
+                let _ = mm.relocate_mbind_policies(old_base, old_len, new_base, new_len);
+            }
+            SharedFileMremapMode::ShrinkInPlace => {
+                let tail_start = old_base.saturating_add(new_len);
+                let tail_end = old_base.saturating_add(old_len);
+                mm.clear_huge_policy_range(tail_start, tail_end);
+                mm.clear_madv_flags_range(tail_start, tail_end);
+                mm.clear_mbind_policies_range(tail_start, tail_end);
+            }
+            SharedFileMremapMode::GrowInPlace => {
+                if !mm.madv_flags.is_empty() {
+                    let tail_mask = mm.query_madv_flags(old_base.saturating_add(old_len - 1));
+                    if tail_mask != 0 {
+                        let _ = mm.update_madv_flags(
+                            old_base.saturating_add(old_len),
+                            old_base.saturating_add(new_len),
+                            tail_mask,
+                            0,
+                        );
+                    }
+                }
+                mm.extend_mbind_policy_tail(old_base, old_len, new_len);
+            }
+        }
         if new_pt_bytes > 0 {
             let ledgered = if mm
                 .pt_charged_frames
@@ -11100,36 +11291,27 @@ fn sys_mremap_shared_file(
 
 /// mremap(2) - remap a virtual memory address
 ///
-/// Resizes an anonymous private VMA, relocating it when
-/// `MREMAP_MAYMOVE` is given and there is no free address space directly above
-/// the mapping.  See `docs/review/design/st-k2-mremap-anonymous-design.md` for
-/// the transaction, the ownership argument and the fail-closed boundary.
+/// Resizes and/or relocates a private anonymous (including `PROT_NONE`) or
+/// `MAP_SHARED` file-backed VMA.
 ///
-/// Supported: private anonymous and private `PROT_NONE` VMAs, resized in place
-/// or relocated.  `old_size` must match the live VMA exactly — a sub-range
-/// resize would require splitting the VMA and is rejected.  Shared-anonymous
-/// VMAs, `MREMAP_FIXED`, `MREMAP_DONTUNMAP` and unknown flag bits return a
-/// stable errno before any VMA/page-table/cgroup state changes.
+/// Supported flag combinations (matching Linux `mm/mremap.c`):
+/// - `0`: in-place resize only.
+/// - `MREMAP_MAYMOVE`: resize in place, or relocate to a kernel-chosen address.
+/// - `MREMAP_MAYMOVE | MREMAP_FIXED`: relocate (grow, shrink, or equal-size) to
+///   caller-chosen `new_addr`, evicting any existing VMAs in `[new_addr, new_addr + new_len)`.
+/// - `MREMAP_MAYMOVE | MREMAP_DONTUNMAP` (optionally with `MREMAP_FIXED`):
+///   move equal-size private anonymous pages to the destination while keeping
+///   the source VMA mapped as an empty demand-zero private anonymous VMA
+///   (preserving any `userfaultfd` registration on the source).
 ///
-/// `new_addr` is meaningful only with `MREMAP_FIXED`, which is not supported.
-/// With `MREMAP_MAYMOVE` alone a C caller reaches this through a varargs ABI
-/// and leaves the register undefined (musl's `realloc` calls
-/// `mremap(old, o, n, MREMAP_MAYMOVE)`), so the argument is deliberately not
-/// read — that is the documented meaning of the argument, not a dropped
-/// request.
-///
-/// # Arguments
-/// - `old_addr`: current mapping address
-/// - `old_size`: current mapping size (must match the VMA exactly)
-/// - `new_size`: desired new size
-/// - `flags`: `MREMAP_MAYMOVE` or 0
-/// - `new_addr`: unused (see above)
+/// `new_addr` is read ONLY when `MREMAP_FIXED` is set (since C callers using
+/// `MREMAP_MAYMOVE` alone invoke a varargs ABI that leaves arg5 undefined).
 pub(super) fn sys_mremap(
     old_addr: u64,
     old_size: usize,
     new_size: usize,
     flags: i32,
-    _new_addr: u64,
+    new_addr: u64,
 ) -> Result<usize, SyscallError> {
     use mm::page_table::with_current_manager;
     use x86_64::structures::paging::{Page, PhysFrame};
@@ -11160,11 +11342,211 @@ pub(super) fn sys_mremap(
 
     let old_len = old_size.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
     let new_len = new_size.checked_add(0xfff).ok_or(SyscallError::EINVAL)? & !0xfff;
+    let old_end = old_base
+        .checked_add(old_len)
+        .filter(|&end| end <= USER_SPACE_TOP)
+        .ok_or(SyscallError::EINVAL)?;
+
+    let is_fixed = (flags & MREMAP_FIXED) != 0;
+    let is_dontunmap = (flags & MREMAP_DONTUNMAP) != 0;
+    if is_dontunmap && old_len != new_len {
+        return Err(SyscallError::EINVAL);
+    }
+    let fixed_new_base = if is_fixed {
+        Some(validate_mremap_fixed_range(
+            old_base, old_len, new_addr, new_len,
+        )?)
+    } else {
+        None
+    };
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
+
+    // ---- Phase 0 (MREMAP_FIXED only): pre-validate source VMA, destination
+    // security policies, resource limits, and metadata capacity BEFORE evicting
+    // overlapping VMAs at `[fixed_base, fixed_end)`. This guarantees a failing
+    // call (bad source, policy denial, RLIMIT_AS, max_map_count, or metadata
+    // exhaustion) never destroys the caller's existing mapping at `new_addr`. ----
+    if let Some(target_base) = fixed_new_base {
+        let target_end = target_base
+            .checked_add(new_len)
+            .ok_or(SyscallError::EINVAL)?;
+        {
+            let proc = process.lock();
+            let mut mm = proc.mm.lock();
+            if mm.fork_in_progress || mm.swap_out_in_progress {
+                return Err(SyscallError::EAGAIN);
+            }
+            if mm.is_range_sealed(old_base, old_end) || mm.is_range_sealed(target_base, target_end)
+            {
+                return Err(SyscallError::EPERM);
+            }
+            let entry = *mm.mmap_regions.get(&old_base).ok_or(SyscallError::EINVAL)?;
+            if entry.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if entry.len() != old_len {
+                return Err(SyscallError::EINVAL);
+            }
+            if is_dontunmap && (entry.is_shared() || entry.is_file()) {
+                return Err(SyscallError::EINVAL);
+            }
+            let is_shared_file = entry.is_shared() && entry.is_file();
+            if is_shared_file {
+                if entry.is_prot_none() || entry.is_mlocked() {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                let Some(fr) = mm.file_regions.get(&old_base) else {
+                    return Err(SyscallError::EOPNOTSUPP);
+                };
+                if !fr.shared || fr.shared_pages.is_none() || fr.backing.mmio_phys_range().is_some()
+                {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                fr.file_offset
+                    .checked_add(new_len as u64)
+                    .filter(|&end_off| end_off <= i64::MAX as u64)
+                    .ok_or(SyscallError::EINVAL)?;
+            } else if entry.is_shared() || entry.is_file() {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let committed_flags = entry.flags();
+            let prot_none = committed_flags & MMAP_REGION_FLAG_PROT_NONE != 0;
+            let ctx = lsm_process_ctx_from(&proc)?;
+            if lsm::hook_memory_munmap(&ctx, old_base as u64, old_len as u64).is_err() {
+                return Err(SyscallError::EPERM);
+            }
+            check_mmap_wx_policy(
+                user_strict_wxorx(),
+                u64::from(mm.mdwe_flags),
+                mmap_flags_to_prot(committed_flags) as i32,
+                !is_shared_file,
+            )?;
+            let mmap_lsm_flags = if is_shared_file {
+                MAP_SHARED as u32
+            } else {
+                (MAP_PRIVATE | MAP_ANONYMOUS) as u32
+            };
+            if lsm::hook_memory_mmap(
+                &ctx,
+                target_base as u64,
+                new_len as u64,
+                mmap_flags_to_prot(committed_flags),
+                mmap_lsm_flags,
+            )
+            .is_err()
+            {
+                return Err(SyscallError::EPERM);
+            }
+
+            // Compute evicted bytes & net VMA-slot delta from existing VMAs
+            // overlapping `[target_base, target_end)` so RLIMIT_AS and
+            // `max_map_count` are pre-checked without false rejects or
+            // destructive eviction.
+            let mut evicted_charged_bytes: u64 = 0;
+            let mut removed_whole_vmas: usize = 0;
+            let mut added_split_vmas: usize = 0;
+            if let Some((&pb, &pe)) = mm.mmap_regions.range(..target_base).next_back() {
+                let plen = mmap_region_len(pe);
+                let pend = pb.checked_add(plen).ok_or(SyscallError::EFAULT)?;
+                if plen > 0 && pend > target_base {
+                    let ov_len = pend.min(target_end) - target_base;
+                    if !pe.is_prot_none() && !pe.is_shared() {
+                        evicted_charged_bytes = evicted_charged_bytes.saturating_add(ov_len as u64);
+                    }
+                    if pend > target_end {
+                        // A single VMA strictly straddling [target_base, target_end)
+                        // splits into left + right surviving halves (+1 VMA).
+                        added_split_vmas = added_split_vmas.saturating_add(1);
+                    }
+                }
+            }
+            for (&rb, &re) in mm.mmap_regions.range(target_base..target_end) {
+                let rlen = mmap_region_len(re);
+                let rend = rb.checked_add(rlen).ok_or(SyscallError::EFAULT)?;
+                let ov_len = rend.min(target_end) - rb;
+                if !re.is_prot_none() && !re.is_shared() {
+                    evicted_charged_bytes = evicted_charged_bytes.saturating_add(ov_len as u64);
+                }
+                if rend <= target_end {
+                    removed_whole_vmas = removed_whole_vmas.saturating_add(1);
+                }
+            }
+
+            let as_delta = if is_dontunmap {
+                old_len
+            } else {
+                new_len.saturating_sub(old_len)
+            };
+            if as_delta > 0 {
+                let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+                if rlim_as != crate::process::RLIM_INFINITY {
+                    let projected_as = mm
+                        .vm_charged_bytes
+                        .saturating_sub(evicted_charged_bytes)
+                        .saturating_add(mm.elf_charged_bytes)
+                        .saturating_add(as_delta as u64);
+                    if projected_as > rlim_as {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+            }
+
+            let projected_vmas = mm
+                .mmap_regions
+                .len()
+                .saturating_sub(removed_whole_vmas)
+                .saturating_add(added_split_vmas);
+            if projected_vmas.saturating_add(1) >= runtime_max_map_count() {
+                return Err(SyscallError::ENOMEM);
+            }
+
+            if is_shared_file {
+                mm.file_regions
+                    .try_reserve(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            } else if !prot_none {
+                let is_lazy_grow = (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0;
+                if is_dontunmap {
+                    if !has_enough_free_pages_after_slab_reclaim(old_len / 0x1000) {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    mm.reserve_shared_fault_pt(Some((old_base, old_len)))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    if is_lazy_grow {
+                        mm.reserve_shared_fault_pt(Some((target_base, new_len)))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                } else if is_lazy_grow {
+                    let tail_pages = new_len.saturating_sub(old_len) / 0x1000;
+                    if tail_pages > 0 && !has_enough_free_pages_after_slab_reclaim(tail_pages) {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    mm.reserve_shared_fault_pt(Some((target_base, new_len)))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                let phase1_charge_len = if is_dontunmap {
+                    old_len as u64
+                } else {
+                    new_len.saturating_sub(old_len) as u64
+                };
+                if phase1_charge_len > evicted_charged_bytes {
+                    let net_charge = phase1_charge_len - evicted_charged_bytes;
+                    // Probe cgroup memory headroom before evicting destination
+                    // VMAs; immediately release the probe charge.
+                    cgroup::try_charge_memory(proc.cgroup_id, net_charge)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    cgroup::uncharge_memory(proc.cgroup_id, net_charge);
+                }
+            }
+            mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
+            let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, target_base, new_len)?;
+        }
+        evict_map_fixed_overlaps(&process, pid, target_base, new_len)?;
+    }
 
     // ---- Phase 1: validate, then claim the source and reserve the
     // destination under ONE Process → MmState critical section. ----
@@ -11181,10 +11563,8 @@ pub(super) fn sys_mremap(
         if mm.fork_in_progress || mm.swap_out_in_progress {
             return Err(SyscallError::EAGAIN);
         }
-        if let Some(old_end) = old_base.checked_add(old_len) {
-            if mm.is_range_sealed(old_base, old_end) {
-                return Err(SyscallError::EPERM);
-            }
+        if mm.is_range_sealed(old_base, old_end) {
+            return Err(SyscallError::EPERM);
         }
 
         let entry = *mm.mmap_regions.get(&old_base).ok_or(SyscallError::EINVAL)?;
@@ -11194,10 +11574,20 @@ pub(super) fn sys_mremap(
             // mprotect Path A/B).  Fail closed rather than race it.
             return Err(SyscallError::EBUSY);
         }
+        if is_dontunmap && (entry.is_shared() || entry.is_file()) {
+            return Err(SyscallError::EINVAL);
+        }
         if entry.is_shared() && entry.is_file() {
             drop(mm);
             drop(proc);
-            return sys_mremap_shared_file(&process, old_base, old_len, new_len, flags);
+            return sys_mremap_shared_file(
+                &process,
+                old_base,
+                old_len,
+                new_len,
+                flags,
+                fixed_new_base,
+            );
         }
         if entry.is_shared() || entry.is_file() {
             // A shared-anonymous or private file-backed VMA carries side-table
@@ -11264,11 +11654,11 @@ pub(super) fn sys_mremap(
 
         let old_next_mmap_addr = mm.next_mmap_addr;
 
-        let result = if new_len == old_len {
-            // Resize to the current size: fully validated, nothing to change.
+        let result = if !is_fixed && !is_dontunmap && new_len == old_len {
+            // Resize to the current size in place: fully validated, nothing to change.
             None
-        } else if new_len < old_len {
-            // ---- Shrink: claim the source; Phase 2 removes the tail. ----
+        } else if !is_fixed && !is_dontunmap && new_len < old_len {
+            // ---- In-place shrink: claim the source; Phase 2 removes the tail. ----
             mm.mmap_regions
                 .try_insert(
                     old_base,
@@ -11283,22 +11673,42 @@ pub(super) fn sys_mremap(
                 new_len,
                 committed_flags,
                 moved: false,
+                dontunmap: false,
                 reserved_base: 0,
                 old_next_mmap_addr,
                 next_advanced: false,
+                phase1_charged_bytes: 0,
                 // A shrink reserves nothing; the claimed source stays charged.
                 uncharged_reserve: 0,
             })
         } else {
-            // ---- Grow: choose the destination, then reserve it. ----
-            let old_end = old_base.checked_add(old_len).ok_or(SyscallError::EFAULT)?;
-            let tail_len = new_len - old_len;
-            let tail_end = old_end.checked_add(tail_len).ok_or(SyscallError::EFAULT)?;
+            // ---- Grow, MREMAP_FIXED relocation (grow/equal/shrink), or MREMAP_DONTUNMAP ----
+            let (new_base, reserved_base, reserved_len) = if let Some(target_base) = fixed_new_base
+            {
+                let target_end = target_base
+                    .checked_add(new_len)
+                    .ok_or(SyscallError::EFAULT)?;
+                if mm.is_range_sealed(target_base, target_end) {
+                    return Err(SyscallError::EPERM);
+                }
+                if !range_is_free(&mm, target_base, target_end)? {
+                    return Err(SyscallError::ENOMEM);
+                }
+                (target_base, target_base, new_len)
+            } else if is_dontunmap {
+                let base = auto_mmap_base(&mm, new_len)?;
+                let end = base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
+                if !range_is_free(&mm, base, end)? {
+                    return Err(SyscallError::ENOMEM);
+                }
+                (base, base, new_len)
+            } else {
+                let tail_len = new_len - old_len;
+                let tail_end = old_end.checked_add(tail_len).ok_or(SyscallError::EFAULT)?;
 
-            // The source entry ends exactly at `old_end`, so the half-open
-            // overlap test below never reports the source against itself.
-            let in_place = range_is_free(&mm, old_end, tail_end)?;
-            let (new_base, reserved_base, reserved_len) =
+                // The source entry ends exactly at `old_end`, so the half-open
+                // overlap test below never reports the source against itself.
+                let in_place = range_is_free(&mm, old_end, tail_end)?;
                 match decide_mremap_placement(in_place, flags & MREMAP_MAYMOVE != 0) {
                     MremapPlacement::InPlace => (old_base, old_end, tail_len),
                     MremapPlacement::Refuse => {
@@ -11314,7 +11724,8 @@ pub(super) fn sys_mremap(
                         }
                         (base, base, new_len)
                     }
-                };
+                }
+            };
 
             // Compute the final end address BEFORE any mutation: a `?` after
             // the reservation/charge/claim below would strand all three.
@@ -11324,7 +11735,7 @@ pub(super) fn sys_mremap(
                 let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, new_base, new_len)?;
             }
 
-            // Refuse growing a pre-MDWE RWX VMA into fresh RWX pages once
+            // Refuse growing/relocating a pre-MDWE RWX VMA into fresh RWX pages once
             // `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` is latched.
             check_mmap_wx_policy(
                 user_strict_wxorx(),
@@ -11345,47 +11756,79 @@ pub(super) fn sys_mremap(
                 return Err(SyscallError::EPERM);
             }
 
-            // Enforce RLIMIT_AS on VMA growth when finite.
-            let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
-            if rlim_as != crate::process::RLIM_INFINITY {
-                let projected_as = mm
-                    .vm_charged_bytes
-                    .saturating_add(mm.elf_charged_bytes)
-                    .saturating_add(tail_len as u64);
-                if projected_as > rlim_as {
-                    return Err(SyscallError::ENOMEM);
+            // Enforce RLIMIT_AS on net VMA growth (including MREMAP_DONTUNMAP,
+            // which retains the source VMA and adds a second mapping of `old_len`).
+            let as_delta = if is_dontunmap {
+                old_len
+            } else {
+                new_len.saturating_sub(old_len)
+            };
+            if as_delta > 0 {
+                let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+                if rlim_as != crate::process::RLIM_INFINITY {
+                    let projected_as = mm
+                        .vm_charged_bytes
+                        .saturating_add(mm.elf_charged_bytes)
+                        .saturating_add(as_delta as u64);
+                    if projected_as > rlim_as {
+                        return Err(SyscallError::ENOMEM);
+                    }
                 }
             }
 
             // style bound: the transient peak is the live map plus the
-            // growth-window reservation (a relocation to a NEW key adds one
-            // more slot, so require room for it explicitly).
+            // destination reservation (and MREMAP_DONTUNMAP keeps both VMAs).
             if mm.mmap_regions.len().saturating_add(1) >= runtime_max_map_count() {
                 return Err(SyscallError::ENOMEM);
             }
 
-            // If growing/relocating a lazy private-anonymous VMA, run the
-            // physical-RAM precheck for the grown tail and reserve demand-fault
-            // PT ledger capacity for the destination range before committing.
-            if (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && !prot_none {
-                let tail_pages = tail_len / 0x1000;
-                if !has_enough_free_pages_after_slab_reclaim(tail_pages) {
-                    return Err(SyscallError::ENOMEM);
+            let is_lazy_grow = (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0;
+            // Bytes to charge in Phase 1: growth tail for grow, full `old_len`
+            // for `MREMAP_DONTUNMAP` (which leaves an extra demand-zero VMA at
+            // `old_base`), and 0 for equal/shrink moves or `PROT_NONE`.
+            let phase1_charge_len = if prot_none {
+                0
+            } else if is_dontunmap {
+                old_len
+            } else {
+                new_len.saturating_sub(old_len)
+            };
+
+            // Precheck free RAM and reserve demand-fault PT ledger capacity for
+            // lazy anonymous VMAs (including the surviving source VMA of
+            // `MREMAP_DONTUNMAP`, which becomes/stays `LAZY_ANON`).
+            if !prot_none {
+                if is_dontunmap {
+                    if !has_enough_free_pages_after_slab_reclaim(old_len / 0x1000) {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    mm.reserve_shared_fault_pt(Some((old_base, old_len)))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    if is_lazy_grow {
+                        mm.reserve_shared_fault_pt(Some((new_base, new_len)))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                } else if is_lazy_grow {
+                    let tail_pages = new_len.saturating_sub(old_len) / 0x1000;
+                    if tail_pages > 0 && !has_enough_free_pages_after_slab_reclaim(tail_pages) {
+                        return Err(SyscallError::ENOMEM);
+                    }
+                    mm.reserve_shared_fault_pt(Some((new_base, new_len)))
+                        .map_err(|_| SyscallError::ENOMEM)?;
                 }
-                mm.reserve_shared_fault_pt(Some((new_base, new_len)))
-                    .map_err(|_| SyscallError::ENOMEM)?;
             }
 
-            // Reserve the growth window BEFORE claiming the source, so a
+            // Reserve the destination window BEFORE claiming the source, so a
             // concurrent mmap cannot take it during Phase 2.  `reserved_base`
             // is always a new key here (a growth tail, or a relocation
             // destination), so this is the fallible insert.
-            // Preserve LAZY_ANON on lazy growth reservations so concurrent
-            // Phase-2 OOM snapshots do not count unpopulated tail bytes as RSS
-            // (while cgroup accounting still counts them via `mremap_uncharged_reserve`).
-            let is_lazy_grow = (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0;
+            // Preserve LAZY_ANON on lazy reservations AND on `MREMAP_DONTUNMAP`
+            // (which charges `old_len` in Phase 1 while only 1x physical frames
+            // exist until the kept source is later faulted) so Phase-2 OOM /
+            // `sample_hiwater_rss()` never double-count resident pages.
+            let reserve_lazy = is_lazy_grow || (is_dontunmap && !prot_none);
             let reserve_flags = MMAP_REGION_FLAG_PENDING_MAP
-                | if is_lazy_grow {
+                | if reserve_lazy {
                     MMAP_REGION_FLAG_LAZY_ANON
                 } else {
                     0
@@ -11400,7 +11843,7 @@ pub(super) fn sys_mremap(
             {
                 return Err(SyscallError::ENOMEM);
             }
-            if is_lazy_grow {
+            if reserve_lazy {
                 // Keep lazy PT cache exact while the temporary PENDING_MAP |
                 // LAZY_ANON reservation is visible to concurrent CLONE_VM
                 // siblings (and across any Phase-1 rollback under this lock).
@@ -11409,7 +11852,9 @@ pub(super) fn sys_mremap(
 
             // Charge the delta under the same lock, exactly like sys_mmap's
             // Phase-1 DATA charge.  A PROT_NONE reservation is never charged.
-            if !prot_none && cgroup::try_charge_memory(proc.cgroup_id, tail_len as u64).is_err() {
+            if phase1_charge_len > 0
+                && cgroup::try_charge_memory(proc.cgroup_id, phase1_charge_len as u64).is_err()
+            {
                 mm.mmap_regions.remove(&reserved_base);
                 return Err(SyscallError::ENOMEM);
             }
@@ -11425,8 +11870,8 @@ pub(super) fn sys_mremap(
                 .is_err()
             {
                 mm.mmap_regions.remove(&reserved_base);
-                if !prot_none {
-                    cgroup::uncharge_memory(proc.cgroup_id, tail_len as u64);
+                if phase1_charge_len > 0 {
+                    cgroup::uncharge_memory(proc.cgroup_id, phase1_charge_len as u64);
                 }
                 return Err(SyscallError::ENOMEM);
             }
@@ -11434,7 +11879,8 @@ pub(super) fn sys_mremap(
             // LEAD-MREMAP-MIGRATE-1 FIX: the reservation and the claimed source
             // overstate what was just charged; compute_cgroup_charged_bytes
             // subtracts the difference until the commit or rollback.
-            let uncharged_reserve = mremap_uncharged_reserve(reserved_len, tail_len, prot_none);
+            let uncharged_reserve =
+                mremap_uncharged_reserve(reserved_len, phase1_charge_len, prot_none);
             mm.mremap_uncharged_reserve_bytes = mm
                 .mremap_uncharged_reserve_bytes
                 .saturating_add(uncharged_reserve as u64);
@@ -11448,8 +11894,9 @@ pub(super) fn sys_mremap(
             let mut next_advanced = false;
             // Keep the auto-placement cursor at the relocated end (so wrapped
             // placements resume without re-scanning) or at least past an in-place
-            // grow's new end.
-            if moved || mm.next_mmap_addr < new_end {
+            // grow's new end. Do not drag `next_mmap_addr` to an arbitrary
+            // caller-chosen `MREMAP_FIXED` address.
+            if !is_fixed && (moved || mm.next_mmap_addr < new_end) {
                 mm.next_mmap_addr = new_end;
                 next_advanced = mm.next_mmap_addr != old_next_mmap_addr;
             }
@@ -11461,9 +11908,11 @@ pub(super) fn sys_mremap(
                 new_len,
                 committed_flags,
                 moved,
+                dontunmap: is_dontunmap,
                 reserved_base,
                 old_next_mmap_addr,
                 next_advanced,
+                phase1_charged_bytes: phase1_charge_len as u64,
                 uncharged_reserve,
             })
         };
@@ -11516,8 +11965,10 @@ pub(super) fn sys_mremap(
         Err(error) => Err((populate_errno(error), populator.into_failure(error))),
         Ok(()) => 'phase2: {
             let relocating = tx.moved && !prot_none;
-            // The range step 2 removes: the whole source of a move, the tail of
-            // a shrink.
+            let copy_len = tx.old_len.min(tx.new_len);
+            // The range step 2 removes: the whole source of a move (including
+            // `MREMAP_FIXED` grow/equal/shrink and `MREMAP_DONTUNMAP`), or the
+            // tail of an in-place shrink.
             let (removed_start, removed_len) = if tx.moved {
                 (tx.old_base, tx.old_len)
             } else if tx.new_len < tx.old_len {
@@ -11557,7 +12008,7 @@ pub(super) fn sys_mremap(
                 &process,
                 frame_alloc,
                 carried,
-                relocating.then_some((tx.new_base, tx.old_len)),
+                relocating.then_some((tx.new_base, copy_len)),
                 removed_len,
                 tail_pages,
             );
@@ -11616,7 +12067,7 @@ pub(super) fn sys_mremap(
                                 );
                                 let is_lazy_anon =
                                     (tx.committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0;
-                                for offset in (0..tx.old_len).step_by(0x1000) {
+                                for offset in (0..copy_len).step_by(0x1000) {
                                     if (offset & 0xF_FFFF) == 0 && offset != 0 {
                                         mm::tlb_shootdown::drain_local_mailbox_if_pending();
                                     }
@@ -11640,7 +12091,7 @@ pub(super) fn sys_mremap(
                                                         manager,
                                                         tx.new_base,
                                                         offset / 0x1000,
-                                                        tx.old_len,
+                                                        copy_len,
                                                         carried,
                                                     );
                                                     return Err(SyscallError::ENOMEM);
@@ -11658,7 +12109,7 @@ pub(super) fn sys_mremap(
                                                         manager,
                                                         tx.new_base,
                                                         offset / 0x1000,
-                                                        tx.old_len,
+                                                        copy_len,
                                                         carried,
                                                     );
                                                     return Err(SyscallError::ENOMEM);
@@ -11678,7 +12129,7 @@ pub(super) fn sys_mremap(
                                             manager,
                                             tx.new_base,
                                             offset / 0x1000,
-                                            tx.old_len,
+                                            copy_len,
                                             carried,
                                         );
                                         return Err(SyscallError::EFAULT);
@@ -11717,7 +12168,7 @@ pub(super) fn sys_mremap(
                                             manager,
                                             tx.new_base,
                                             offset / 0x1000,
-                                            tx.old_len,
+                                            copy_len,
                                             carried,
                                         );
                                         return Err(SyscallError::ENOMEM);
@@ -11737,8 +12188,11 @@ pub(super) fn sys_mremap(
                             // here.
                             let mut removed_leaf = false;
                             // Counts every leaf the sweep reclaimed, present or not,
-                            // for both the PROT_NONE assertion and lazy-anon RSS debit.
+                            // for the PROT_NONE assertion in debug builds.
+                            #[cfg(debug_assertions)]
                             let mut removed_frames: usize = 0;
+                            // Counts non-relocated (shrunk) leaves for lazy-anon RSS debit.
+                            let mut shrunk_frames: usize = 0;
 
                             if removed_len != 0 {
                                 for offset in (0..removed_len).step_by(0x1000) {
@@ -11760,22 +12214,21 @@ pub(super) fn sys_mremap(
 
                                     if let Some(frame) = frame_opt {
                                         removed_leaf = true;
-                                        removed_frames += 1;
+                                        #[cfg(debug_assertions)]
+                                        {
+                                            removed_frames += 1;
+                                        }
                                         // LEAD-MREMAP-RELOC-UAF-1 FIX: a RELOCATED
                                         // frame's reference moved to the destination
                                         // PTE in step 1; it is neither released nor
-                                        // freed here (this test used to read
-                                        // `relocated || release`, freeing every moved
-                                        // frame while the destination still mapped
-                                        // it).  A PROT_NONE reservation never
-                                        // relocates (its range is rebuilt as a bare
-                                        // reservation with no destination PTEs), so
-                                        // any stray leaf it owns is released, keeping
-                                        // the refcount ledger consistent with the
-                                        // buddy even for the defensive non-present
-                                        // case.
-                                        let relocated = tx.moved && !prot_none;
+                                        // freed here. When `MREMAP_FIXED` moves AND
+                                        // shrinks (`new_len < old_len`), only pages
+                                        // with `offset < copy_len` were relocated;
+                                        // truncated tail pages (`offset >= copy_len`)
+                                        // MUST be released and freed after TLB flush.
+                                        let relocated = tx.moved && !prot_none && offset < copy_len;
                                         if !relocated {
+                                            shrunk_frames += 1;
                                             // Issue #109 rollup audit (ASTRA-1 / H1):
                                             // Always complete TLB shootdown BEFORE calling
                                             // `PAGE_REF_COUNT.release` so a fork peer on
@@ -11846,8 +12299,8 @@ pub(super) fn sys_mremap(
                                 "PROT_NONE reservation owned {removed_frames} leaf frame(s)"
                             );
 
-                            let shrunk_leaf_count = if !tx.moved && tx.new_len < tx.old_len {
-                                removed_frames
+                            let shrunk_leaf_count = if tx.new_len < tx.old_len {
+                                shrunk_frames
                             } else {
                                 0
                             };
@@ -11927,7 +12380,7 @@ pub(super) fn sys_mremap(
 
                 if tx.reserved_base != 0 {
                     mm.mmap_regions.remove(&tx.reserved_base);
-                    if is_lazy_anon {
+                    if is_lazy_anon || (tx.dontunmap && !prot_none) {
                         mm.invalidate_lazy_anon_cache();
                     }
                 }
@@ -11949,8 +12402,8 @@ pub(super) fn sys_mremap(
                         .mremap_lazy_uncharged_reserve_bytes
                         .saturating_sub(tx.uncharged_reserve as u64);
                 }
-                if !prot_none && tx.new_len > tx.old_len {
-                    cgroup::uncharge_memory(proc.cgroup_id, (tx.new_len - tx.old_len) as u64);
+                if tx.phase1_charged_bytes > 0 {
+                    cgroup::uncharge_memory(proc.cgroup_id, tx.phase1_charged_bytes);
                 }
                 // Debit the ledgered tables the rollback pruned and
                 // charge the ones it built and could not prune.
@@ -12012,6 +12465,10 @@ pub(super) fn sys_mremap(
         }
         let committed = MmapEntry::from_len_flags(tx.new_len, final_flags);
         debug_validate_mmap_entry(committed);
+        // Sample pre-commit RSS BEFORE clearing `mremap_uncharged_reserve_bytes`
+        // while both `old_base` and `reserved_base` are still in `mmap_regions`,
+        // so equal moves and `PROT_NONE` reservations never inflate `hiwater_rss_kb`.
+        let _ = mm.sample_hiwater_rss();
         // LEAD-MREMAP-MIGRATE-1: the committed entry counts exactly the charged
         // bytes again, so the lane goes in this section, before the inserts
         // below: if one ever failed, the stuck entries would over-count, never
@@ -12029,7 +12486,6 @@ pub(super) fn sys_mremap(
         // cannot allocate and cannot fail.  ST-K3 Phase D style: the tag exists
         // to FALSIFY that annotation — if it ever fires, the VMA is left in its
         // transient state with no rollback, exactly like sys_mmap's E8 site.
-        let _ = mm.sample_hiwater_rss();
         let mut mremap_uffd_removed = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         if tx.moved {
             // The destination key is already present (Phase-1 reservation).
@@ -12040,15 +12496,38 @@ pub(super) fn sys_mremap(
                     kprintln!("[ST-K2-MREMAP] ENOMEM site=M1 stage=commit_move dest");
                     SyscallError::ENOMEM
                 })?;
-            mm.mmap_regions.remove(&tx.old_base);
+            if tx.dontunmap {
+                // `MREMAP_DONTUNMAP`: retain `old_base` as an empty demand-zero
+                // private anonymous VMA (preserving `PROT_*` and any registered
+                // `userfaultfd` binding on `old_base`, while clearing `MLOCKED`
+                // since all resident pages moved to `new_base`). `old_base` is
+                // already a key in `mmap_regions`, so this overwrite cannot allocate.
+                let kept_flags = if prot_none {
+                    tx.committed_flags
+                } else {
+                    (tx.committed_flags
+                        & (MMAP_REGION_FLAG_PROT_READ
+                            | MMAP_REGION_FLAG_PROT_WRITE
+                            | MMAP_REGION_FLAG_PROT_EXEC))
+                        | MMAP_REGION_FLAG_LAZY_ANON
+                        | MMAP_REGION_FLAG_UNFAULTED
+                };
+                let kept = MmapEntry::from_len_flags(tx.old_len, kept_flags);
+                debug_validate_mmap_entry(kept);
+                let _ = mm.mmap_regions.try_insert(tx.old_base, kept);
+            } else {
+                mm.mmap_regions.remove(&tx.old_base);
+            }
             mm.clear_huge_policy_range(tx.old_base, tx.old_base.saturating_add(tx.old_len));
             let _ = mm.relocate_madv_flags(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
             let _ = mm.relocate_mbind_policies(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
-            mremap_uffd_removed = mm.remove_uffd_range_collect(
-                tx.old_base,
-                tx.old_base.saturating_add(tx.old_len),
-                None,
-            );
+            if !tx.dontunmap {
+                mremap_uffd_removed = mm.remove_uffd_range_collect(
+                    tx.old_base,
+                    tx.old_base.saturating_add(tx.old_len),
+                    None,
+                );
+            }
         } else {
             mm.mmap_regions
                 .try_insert(tx.old_base, committed)
@@ -12104,19 +12583,26 @@ pub(super) fn sys_mremap(
         // DATA leg: move the delta between the two lengths.  A PROT_NONE
         // reservation carries no byte charge in either direction.
         if !prot_none {
-            match mremap_byte_delta(tx.old_len, tx.new_len) {
-                None => {}
-                Some((true, bytes)) => {
-                    mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(bytes as u64);
-                }
-                Some((false, bytes)) => {
-                    mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(bytes as u64);
-                    if is_lazy_anon && phase2.shrunk_leaf_count > 0 {
-                        mm.lazy_anon_resident_bytes = mm.lazy_anon_resident_bytes.saturating_sub(
-                            (phase2.shrunk_leaf_count as u64).saturating_mul(0x1000),
-                        );
+            if tx.dontunmap {
+                // `MREMAP_DONTUNMAP` charged `old_len` to cgroup in Phase 1 for
+                // the retained demand-zero source VMA; mirror it into vm_charged_bytes.
+                mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(tx.old_len as u64);
+            } else {
+                match mremap_byte_delta(tx.old_len, tx.new_len) {
+                    None => {}
+                    Some((true, bytes)) => {
+                        mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(bytes as u64);
                     }
-                    cgroup::uncharge_memory(cgroup_id, bytes as u64);
+                    Some((false, bytes)) => {
+                        mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(bytes as u64);
+                        if is_lazy_anon && phase2.shrunk_leaf_count > 0 {
+                            mm.lazy_anon_resident_bytes =
+                                mm.lazy_anon_resident_bytes.saturating_sub(
+                                    (phase2.shrunk_leaf_count as u64).saturating_mul(0x1000),
+                                );
+                        }
+                        cgroup::uncharge_memory(cgroup_id, bytes as u64);
+                    }
                 }
             }
         }
