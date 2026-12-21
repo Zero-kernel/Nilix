@@ -644,42 +644,110 @@ fn kswapd_sweep_domain_routing(
     )
 }
 
-/// Track bounded `memory.low` breach continuation across `kswapd` rounds so
-/// a skipped `memory.low` candidate cannot resonate back to the Inactive tail
-/// when Pass 1 + Pass 2 step sizes divide the list length (e.g. 56 + 56 = 112).
-///
-/// - When already in breach mode (`was_breach_mode`), decrement remaining
-///   traversal by ordinary non-quarantine scans, or reset to 0 on reclaim/exhaustion.
-/// - When Pass 1 skipped `memory.low` pages and Pass 2 hit its scan cap without
-///   reclaiming (`pass2_ran && pass2_reclaimed == 0 && !pass2_exhausted`), arm
-///   a single bounded traversal covering the remaining `live_inactive_file`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn kswapd_update_file_low_breach(
-    current_remaining: usize,
-    was_breach_mode: bool,
-    pass1_reclaimed: usize,
-    pass1_ordinary_scanned: usize,
-    pass1_exhausted: bool,
-    pass2_ran: bool,
-    pass2_reclaimed: usize,
-    pass2_ordinary_scanned: usize,
-    pass2_exhausted: bool,
-    live_inactive_file: usize,
-) -> usize {
-    if pass1_reclaimed > 0 || pass2_reclaimed > 0 {
-        return 0;
+/// Bounded two-phase `memory.low` breach state for `kswapd` file reclaim:
+/// 1. Phase 1 (`skipped_in_sweep && unprotected_remaining > 0`): finish
+///    scanning all fresh unexamined `Inactive` pages with `memory.low`
+///    protection intact so unprotected clean pages later in the list are
+///    reclaimed before breaching any `memory.low`-protected cgroup.
+/// 2. Phase 2 (`breach_remaining > 0`): once the full unprotected pass yields
+///    zero reclaimable pages and at least one `memory.low` page was skipped,
+///    allow up to one full `Inactive` traversal in breach mode (`ignore_low = true`)
+///    so skipped `memory.low` pages are always reached even if Pass 1 + Pass 2
+///    step sizes divide the list length (e.g. 56 + 56 = 112).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KswapdFileLowState {
+    skipped_in_sweep: bool,
+    unprotected_remaining: usize,
+    breach_remaining: usize,
+}
+
+impl KswapdFileLowState {
+    #[inline]
+    fn reset(&mut self) {
+        *self = Self::default();
     }
-    if was_breach_mode {
-        if pass1_exhausted {
-            0
-        } else {
-            current_remaining.saturating_sub(pass1_ordinary_scanned)
+
+    #[inline]
+    const fn pass1_ignore_low(&self) -> bool {
+        self.breach_remaining > 0
+    }
+
+    #[inline]
+    const fn has_pending_work(&self) -> bool {
+        self.breach_remaining > 0 || (self.skipped_in_sweep && self.unprotected_remaining > 0)
+    }
+
+    /// Update state after Pass 1 (`reclaim_pages_budgeted_with_low`), returning
+    /// `true` if Pass 2 (`ignore_low = true`) should run immediately in this
+    /// round (i.e. the full unprotected pass just completed with zero reclaimed
+    /// pages and at least one `memory.low` page was skipped).
+    #[inline]
+    fn on_pass1(
+        &mut self,
+        was_breach: bool,
+        reclaimed: usize,
+        ordinary_scanned: usize,
+        exhausted: bool,
+        low_skipped: usize,
+        live_inactive_file: usize,
+    ) -> bool {
+        if reclaimed > 0 {
+            self.reset();
+            return false;
         }
-    } else if pass2_ran && !pass2_exhausted {
-        live_inactive_file.saturating_sub(pass2_ordinary_scanned)
-    } else {
-        0
+        if was_breach {
+            self.breach_remaining = if exhausted {
+                0
+            } else {
+                self.breach_remaining.saturating_sub(ordinary_scanned)
+            };
+            if self.breach_remaining == 0 {
+                self.skipped_in_sweep = false;
+                self.unprotected_remaining = 0;
+            }
+            return false;
+        }
+        if low_skipped > 0 {
+            if !self.skipped_in_sweep {
+                self.skipped_in_sweep = true;
+                self.unprotected_remaining = if exhausted {
+                    0
+                } else {
+                    live_inactive_file.saturating_sub(ordinary_scanned)
+                };
+            } else {
+                self.unprotected_remaining = if exhausted {
+                    0
+                } else {
+                    self.unprotected_remaining.saturating_sub(ordinary_scanned)
+                };
+            }
+        } else if self.skipped_in_sweep {
+            self.unprotected_remaining = if exhausted {
+                0
+            } else {
+                self.unprotected_remaining.saturating_sub(ordinary_scanned)
+            };
+        }
+        self.skipped_in_sweep && self.unprotected_remaining == 0
+    }
+
+    /// Update state after an immediate Pass 2 breach attempt.
+    #[inline]
+    fn on_pass2(
+        &mut self,
+        reclaimed: usize,
+        ordinary_scanned: usize,
+        exhausted: bool,
+        live_inactive_file: usize,
+    ) {
+        if reclaimed > 0 || exhausted {
+            self.reset();
+        } else {
+            self.skipped_in_sweep = false;
+            self.unprotected_remaining = 0;
+            self.breach_remaining = live_inactive_file.saturating_sub(ordinary_scanned);
+        }
     }
 }
 
@@ -896,7 +964,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
     let mut sweep_budget = KswapdSweepBudget::default();
     let mut sweep_zero_debit_retries: u8 = 0;
     let mut anon_stalled_file_fallback = false;
-    let mut file_low_breach_remaining: usize = 0;
+    let mut file_low_state = KswapdFileLowState::default();
     let mut unev_small_budget_turn = false;
 
     while KSWAPD_GEN.load(Ordering::Acquire) == gen
@@ -929,7 +997,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             sweep_budget.clear();
             sweep_zero_debit_retries = 0;
             anon_stalled_file_fallback = false;
-            file_low_breach_remaining = 0;
+            file_low_state.reset();
             if !backoff_required {
                 let now_ms = crate::time::current_timestamp_ms();
                 let trim_due = proactive_trim_backoff_until_ms == 0
@@ -1186,7 +1254,8 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // anonymous sweep work remains.
                 let file_sweep_exhausted = !sweep_budget_snapshot.is_empty()
                     && !sweep_budget_snapshot.file_pending()
-                    && sweep_budget_snapshot.unev == 0;
+                    && sweep_budget_snapshot.unev == 0
+                    && !file_low_state.has_pending_work();
                 let unused_anon_budget = anon_evict_budget.saturating_sub(anon_evict_scanned);
                 let file_budget = if file_sweep_exhausted {
                     0
@@ -1197,6 +1266,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     && effective_total_file > 0
                     && freed == 0
                     && anon_evict_budget > 0;
+                let pass1_was_breach = file_budget > 0 && file_low_state.pass1_ignore_low();
                 let (aged_scanned, aged_demoted, unev_probed, unev_rescued, evict_budget, out) =
                     if file_budget > 0 {
                         let skip_file_aging = focus_unev
@@ -1228,12 +1298,11 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                             mm::page_cache::probe_unevictable_budgeted(unev_probe_budget, true);
                         let evict_budget = after_age_budget.saturating_sub(unev_probed);
                         let file_target = target.saturating_sub(freed);
-                        let pass1_ignore_low = file_low_breach_remaining > 0;
                         let out = mm::page_cache::reclaim_pages_budgeted_with_low(
                             file_target,
                             evict_budget,
                             false,
-                            pass1_ignore_low,
+                            pass1_was_breach,
                         );
                         (
                             aged_scanned,
@@ -1248,14 +1317,29 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         out.exhausted = true;
                         (0, 0, 0, 0, 0, out)
                     };
-                let pass1_was_breach = file_budget > 0 && file_low_breach_remaining > 0;
                 lru_stolen = lru_stolen.saturating_add(out.reclaimed);
                 freed = freed.saturating_add(out.reclaimed);
+                let run_file_pass2 = if file_budget > 0 {
+                    let (_, live_inact_file, _) = mm::page_cache::lru_list_counts();
+                    file_low_state.on_pass1(
+                        pass1_was_breach,
+                        out.reclaimed,
+                        out.scanned.saturating_sub(out.unevictable_scanned),
+                        out.exhausted,
+                        out.low_protected_skipped,
+                        live_inact_file,
+                    )
+                } else {
+                    false
+                };
 
                 // Pass 1 tmpfs/shmem swap-out (honoring memory.min / memory.low)
-                // when file + anon reclaim did not satisfy `target`.
+                // when file + anon reclaim did not satisfy `target`. Gated on
+                // actual `has_swap` rather than `effective_has_swap` so tmpfs
+                // inodes that become unlocked remain reclaimable even after
+                // anonymous LRU scanning completes its pass.
                 let mut shmem_low_skipped = 0usize;
-                if freed < target && effective_has_swap && swappiness > 0 {
+                if freed < target && has_swap && swappiness > 0 {
                     let (shmem_swapped, s_low) =
                         crate::swap::reclaim_shmem_pages(None, target - freed, false);
                     shmem_low_skipped = s_low;
@@ -1267,34 +1351,36 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
 
                 // Pass 2 (`memory.low` best-effort breach fallback while STILL
                 // strictly sparing `memory.min`-protected cgroups): only entered
-                // when unprotected reclaim could not meet `target`.
+                // when unprotected reclaim could not meet `target` (and for
+                // page-cache file pages, strictly after the full unprotected
+                // Inactive traversal finishes so fresh unprotected pages later
+                // in the list are never preempted by a `memory.low` breach).
                 let mut extra_file_scanned = 0usize;
                 let mut extra_unev_scanned = 0usize;
                 let mut extra_file_promoted = 0usize;
-                let mut file_pass2_ran = false;
-                let mut file_pass2_reclaimed = 0usize;
-                let mut file_pass2_exhausted = false;
                 if freed < target
-                    && (out.low_protected_skipped > 0
-                        || anon_low_skipped > 0
-                        || shmem_low_skipped > 0)
+                    && (run_file_pass2 || anon_low_skipped > 0 || shmem_low_skipped > 0)
                 {
-                    if out.low_protected_skipped > 0 && evict_budget > 0 {
+                    if run_file_pass2 && evict_budget > 0 {
                         let out2 = mm::page_cache::reclaim_pages_budgeted_with_low(
                             target - freed,
                             evict_budget,
                             false,
                             true,
                         );
-                        file_pass2_ran = true;
-                        file_pass2_reclaimed = out2.reclaimed;
-                        file_pass2_exhausted = out2.exhausted;
                         extra_file_scanned = extra_file_scanned.saturating_add(out2.scanned);
                         extra_unev_scanned =
                             extra_unev_scanned.saturating_add(out2.unevictable_scanned);
                         extra_file_promoted = extra_file_promoted.saturating_add(out2.promoted);
                         lru_stolen = lru_stolen.saturating_add(out2.reclaimed);
                         freed = freed.saturating_add(out2.reclaimed);
+                        let (_, live_inact_file, _) = mm::page_cache::lru_list_counts();
+                        file_low_state.on_pass2(
+                            out2.reclaimed,
+                            out2.scanned.saturating_sub(out2.unevictable_scanned),
+                            out2.exhausted,
+                            live_inact_file,
+                        );
                     }
                     if freed < target && anon_low_skipped > 0 && anon_cand_len > 0 {
                         let (_att2, swapped2, _) =
@@ -1309,11 +1395,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                             KSWAPD_ANON_SWAPPED_OUT.fetch_add(swapped2 as u64, Ordering::Relaxed);
                         }
                     }
-                    if freed < target
-                        && shmem_low_skipped > 0
-                        && effective_has_swap
-                        && swappiness > 0
-                    {
+                    if freed < target && shmem_low_skipped > 0 && has_swap && swappiness > 0 {
                         let (shmem_swapped2, _) =
                             crate::swap::reclaim_shmem_pages(None, target - freed, true);
                         if shmem_swapped2 > 0 {
@@ -1323,21 +1405,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     }
                 }
                 if freed > 0 {
-                    file_low_breach_remaining = 0;
-                } else if pass1_was_breach || file_pass2_ran {
-                    let (_, live_inact_file, _) = mm::page_cache::lru_list_counts();
-                    file_low_breach_remaining = kswapd_update_file_low_breach(
-                        file_low_breach_remaining,
-                        pass1_was_breach,
-                        out.reclaimed,
-                        out.scanned.saturating_sub(out.unevictable_scanned),
-                        out.exhausted,
-                        file_pass2_ran,
-                        file_pass2_reclaimed,
-                        extra_file_scanned.saturating_sub(extra_unev_scanned),
-                        file_pass2_exhausted,
-                        live_inact_file,
-                    );
+                    file_low_state.reset();
                 }
 
                 if freed < target {
@@ -1352,7 +1420,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     || out.promoted > 0
                     || anon_more_work
                     || anon_stalled_file_fallback
-                    || file_low_breach_remaining > 0
+                    || file_low_state.has_pending_work()
                     || (anon_aged_scanned > 0 && allow_anon && has_swap && swappiness > 0)
                     || flushed > 0;
                 let file_scanned = aged_scanned
@@ -1391,7 +1459,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             backoff_required = false;
             sweep_budget.clear();
             sweep_zero_debit_retries = 0;
-            file_low_breach_remaining = 0;
+            file_low_state.reset();
             KSWAPD_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
             let post_stats = mm::FrameAllocator::new().stats();
             let post_wm =
@@ -1456,6 +1524,13 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 } else {
                     (0, 0)
                 };
+            if file_low_state.breach_remaining > 0 {
+                // Ensure the bounded 1-pass breach traversal finishes before
+                // the sweep declares file exhaustion and backs off.
+                sweep_budget.file_inactive = sweep_budget
+                    .file_inactive
+                    .max(file_low_state.breach_remaining);
+            }
             sweep_budget.reconcile_live(
                 live_act,
                 live_inact,
@@ -1482,6 +1557,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     }
                 }
                 KswapdSweepStep::FullBackoff => {
+                    file_low_state.reset();
                     let now_ms = crate::time::current_timestamp_ms();
                     KSWAPD_BACKOFF_UNTIL_MS
                         .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
@@ -1495,6 +1571,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             // retried once the backoff expires.
             sweep_budget.clear();
             sweep_zero_debit_retries = 0;
+            file_low_state.reset();
             let now_ms = crate::time::current_timestamp_ms();
             KSWAPD_BACKOFF_UNTIL_MS
                 .store(now_ms.saturating_add(KSWAPD_BACKOFF_MS), Ordering::Release);
@@ -2331,46 +2408,49 @@ mod tests {
             KswapdSweepStep::ContinueYield
         );
 
-        // Case 17: 112 Inactive pages (1 clean memory.low at tail + 111
-        // memory.min) with 4 pinned quarantine entries -> 56-scan Pass 1 skips
-        // the low page and 56-scan Pass 2 rotates the 112-entry list back to
-        // its original order. `kswapd_update_file_low_breach` retains 56 breach
-        // scans into Round 2 so Round 2 immediately reaches and evicts the
-        // skipped memory.low page instead of repeating forever.
-        let breach_after_r1 =
-            kswapd_update_file_low_breach(0, false, 0, 56, false, true, 0, 56, false, 112);
-        assert_eq!(breach_after_r1, 56);
-        // Round 2 runs directly in breach mode and evicts the low page -> clears to 0.
-        assert_eq!(
-            kswapd_update_file_low_breach(
-                breach_after_r1,
-                true,
-                1,
-                1,
-                false,
-                false,
-                0,
-                0,
-                false,
-                111
-            ),
-            0
-        );
-        // If no page is reclaimable even in breach mode, breach drains to 0 in 1 pass.
-        assert_eq!(
-            kswapd_update_file_low_breach(
-                breach_after_r1,
-                true,
-                0,
-                56,
-                false,
-                false,
-                0,
-                0,
-                false,
-                112
-            ),
-            0
-        );
+        // Case 17: Two-phase `KswapdFileLowState`:
+        // (a) 192 Inactive pages ordered as 1 low, 127 min, 32 low, 32
+        //     unprotected clean (64-scan steps): Rounds 1 and 2 MUST keep
+        //     `pass1_ignore_low() == false` and defer Pass 2 breach so Round 3
+        //     reclaims the 32 unprotected clean pages without breaching any
+        //     `memory.low` pages.
+        let mut ls_defer = KswapdFileLowState::default();
+        assert!(!ls_defer.pass1_ignore_low());
+        assert!(!ls_defer.on_pass1(false, 0, 64, false, 1, 192));
+        assert!(!ls_defer.pass1_ignore_low());
+        assert_eq!(ls_defer.unprotected_remaining, 128);
+        assert!(!ls_defer.on_pass1(false, 0, 64, false, 0, 192));
+        assert!(!ls_defer.pass1_ignore_low());
+        assert_eq!(ls_defer.unprotected_remaining, 64);
+        assert!(!ls_defer.on_pass1(false, 32, 64, false, 32, 160));
+        assert!(!ls_defer.has_pending_work());
+
+        // (b) 112 Inactive pages (1 clean memory.low at tail + 111 memory.min)
+        //     with 4 pinned quarantine entries (56-scan step): Round 1 skips
+        //     the low page without breaching yet; Round 2 finishes the full
+        //     unprotected pass (56 + 56 = 112) and triggers Pass 2 breach
+        //     immediately with the skipped low page back at the tail!
+        let mut ls_res = KswapdFileLowState::default();
+        assert!(!ls_res.on_pass1(false, 0, 56, false, 1, 112));
+        assert_eq!(ls_res.unprotected_remaining, 56);
+        assert!(ls_res.on_pass1(false, 0, 56, false, 0, 112));
+        // If Pass 2 immediately reclaims the low page, state resets cleanly.
+        ls_res.on_pass2(1, 1, false, 111);
+        assert!(!ls_res.has_pending_work());
+
+        // (c) If Pass 2 scans 56 min pages on a 157-page list without reaching
+        //     the skipped low page yet, breach mode continues for 101 remaining
+        //     scans and drains cleanly to 0 if nothing is reclaimable.
+        let mut ls_cont = KswapdFileLowState::default();
+        assert!(!ls_cont.on_pass1(false, 0, 56, false, 1, 157));
+        assert!(!ls_cont.on_pass1(false, 0, 56, false, 0, 157));
+        assert!(ls_cont.on_pass1(false, 0, 45, false, 0, 157));
+        ls_cont.on_pass2(0, 56, false, 157);
+        assert!(ls_cont.pass1_ignore_low());
+        assert_eq!(ls_cont.breach_remaining, 101);
+        assert!(!ls_cont.on_pass1(true, 0, 56, false, 0, 157));
+        assert_eq!(ls_cont.breach_remaining, 45);
+        assert!(!ls_cont.on_pass1(true, 0, 45, false, 0, 157));
+        assert!(!ls_cont.has_pending_work());
     }
 }
