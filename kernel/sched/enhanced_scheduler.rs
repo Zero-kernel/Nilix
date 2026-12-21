@@ -5752,7 +5752,7 @@ impl Scheduler {
             }
         }
         next.enter_running_at(now_tick);
-        next.last_cpu = local_cpu as u32;
+        next.last_cpu = local_cpu as u8;
         next.on_cpu.store(true, Ordering::Release);
         if !matches!(
             next.sched_class(),
@@ -6301,6 +6301,10 @@ pub fn run_bounded_selector_self_test() {
 
     // A contended terminal handoff can retry while timer IRQs wake its boot-CR3
     // loop. Such wakes must never make the Zombie eligible for tick mutation.
+    // Issue #391: while still `Running` + `on_cpu = true`, also verify that an
+    // armed `sleep_until_tick` or `sleep_until_ns` deadline excludes the task
+    // from tick billing (reusing the same fixture PCB so `CoreProcess` boot
+    // admission stays unchanged).
     let mut exiting = Process::new(
         0x178_3700,
         1,
@@ -6309,6 +6313,16 @@ pub fn run_bounded_selector_self_test() {
     );
     exiting.enter_running_at(0);
     exiting.on_cpu.store(true, Ordering::Release);
+    assert!(Scheduler::current_task_may_consume_tick(&exiting));
+    exiting.sleep_until_tick.store(100, Ordering::Release);
+    assert!(!Scheduler::current_task_may_consume_tick(&exiting));
+    exiting.sleep_until_tick.store(0, Ordering::Release);
+    assert!(Scheduler::current_task_may_consume_tick(&exiting));
+    exiting.sleep_until_ns.store(50_000_000, Ordering::Release);
+    assert!(!Scheduler::current_task_may_consume_tick(&exiting));
+    exiting.sleep_until_ns.store(0, Ordering::Release);
+    assert!(Scheduler::current_task_may_consume_tick(&exiting));
+
     exiting.state = ProcessState::Zombie;
     let exit_slice = exiting.time_slice;
     for _ in 0..=300 {
@@ -6316,28 +6330,6 @@ pub fn run_bounded_selector_self_test() {
     }
     assert_eq!(exiting.state, ProcessState::Zombie);
     assert_eq!(exiting.time_slice, exit_slice);
-
-    // Issue #391: A task parked in `nanosleep`/`clock_nanosleep` remains in
-    // `Running` + `on_cpu = true` while halted on an otherwise-idle CPU, with
-    // `sleep_until_tick` or `sleep_until_ns` armed. It must never be billed
-    // system CPU ticks while either sleep deadline guard is armed.
-    let mut sleeper = Process::new(
-        0x178_3701,
-        1,
-        alloc::string::String::from("issue-391-sleeper"),
-        120,
-    );
-    sleeper.enter_running_at(0);
-    sleeper.on_cpu.store(true, Ordering::Release);
-    assert!(Scheduler::current_task_may_consume_tick(&sleeper));
-    sleeper.sleep_until_tick.store(100, Ordering::Release);
-    assert!(!Scheduler::current_task_may_consume_tick(&sleeper));
-    sleeper.sleep_until_tick.store(0, Ordering::Release);
-    assert!(Scheduler::current_task_may_consume_tick(&sleeper));
-    sleeper.sleep_until_ns.store(50_000_000, Ordering::Release);
-    assert!(!Scheduler::current_task_may_consume_tick(&sleeper));
-    sleeper.sleep_until_ns.store(0, Ordering::Release);
-    assert!(Scheduler::current_task_may_consume_tick(&sleeper));
 
     // Production terminal/idle eligibility never abandons a live
     // task or incomplete synchronous teardown, and never edits its on_cpu gate.

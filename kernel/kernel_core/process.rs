@@ -9612,12 +9612,14 @@ pub struct Process {
     /// `rseq_addr == 0` indicates no active registration (fast-path zero-cost check).
     /// Cleared on `fork()`/`clone()` child creation and `execve()`.
     pub rseq_addr: u64,
-    pub rseq_len: u32,
+    pub rseq_len: u16,
     pub rseq_sig: u32,
     pub rseq_last_cpu: u32,
 
     /// Last CPU ID this task was scheduled onto (for `/proc/[pid]/stat` field 39).
-    pub last_cpu: u32,
+    /// Stored as `u8` (`MAX_CPUS <= 64`) so it packs into existing PCB padding
+    /// without pushing `Arc<Mutex<Process>>` into a larger allocator size class.
+    pub last_cpu: u8,
 
     // ========== F.1: PID Namespace Support ==========
     /// PID namespace membership chain (root -> owning namespace)
@@ -33397,5 +33399,9 @@ mod process_hotpath_tests {
         assert_eq!(after1.user_ticks, before1.user_ticks);
         assert!(total_interrupts() >= before_intr + 2);
         assert!(total_context_switches() >= before_ctxt + 1);
+        assert!(
+            core::mem::size_of::<Process>() <= 3776,
+            "Process PCB size must stay within the 3776-byte 1x boot CoreProcess budget"
+        );
     }
 }

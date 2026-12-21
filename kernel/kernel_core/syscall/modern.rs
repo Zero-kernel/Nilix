@@ -262,7 +262,7 @@ pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> Sy
         let mut proc = proc_arc.lock();
         if proc.rseq_addr == 0
             || proc.rseq_addr != rseq_ptr
-            || proc.rseq_len != rseq_len
+            || u32::from(proc.rseq_len) != rseq_len
             || proc.rseq_sig != sig
         {
             return Err(SyscallError::EINVAL);
@@ -278,7 +278,10 @@ pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> Sy
     {
         let proc = proc_arc.lock();
         if proc.rseq_addr != 0 {
-            if proc.rseq_addr == rseq_ptr && proc.rseq_len == rseq_len && proc.rseq_sig == sig {
+            if proc.rseq_addr == rseq_ptr
+                && u32::from(proc.rseq_len) == rseq_len
+                && proc.rseq_sig == sig
+            {
                 return Err(SyscallError::EBUSY);
             }
             return Err(SyscallError::EINVAL);
@@ -294,7 +297,7 @@ pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> Sy
 
     let mut proc = proc_arc.lock();
     proc.rseq_addr = rseq_ptr;
-    proc.rseq_len = rseq_len;
+    proc.rseq_len = rseq_len as u16;
     proc.rseq_sig = sig;
     proc.rseq_last_cpu = cur_cpu;
     ANY_RSEQ_REGISTERED.store(true, Ordering::Release);

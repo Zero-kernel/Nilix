@@ -10274,7 +10274,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             process.priority,
             process.nice,
             process.created_at / MS_PER_USER_TICK,
-            process.last_cpu,
+            u32::from(process.last_cpu),
         )
     };
 
@@ -12973,6 +12973,7 @@ mod thread_listing_tests {
             line.split_whitespace()
                 .skip(1)
                 .map(|tok| tok.parse::<u64>().expect("parse cpu tick"))
+                // lint-fallible: INFALLIBLE-OK(hosted unit test)
                 .collect()
         };
 
@@ -13060,6 +13061,7 @@ mod thread_listing_tests {
         let proc_fs = ProcFs::try_new().expect("create procfs");
         let root = proc_fs.root_inode();
         let dir = proc_fs
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
             .lookup(&root, &pid.to_string())
             .expect("/proc/<pid>");
         let status_inode = proc_fs.lookup(&dir, "status").expect("status");
@@ -13072,6 +13074,7 @@ mod thread_listing_tests {
             "expected S (sleeping), got:\n{status_s}"
         );
         let stat_s = read_all(&stat_inode);
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
         let fields: Vec<&str> = stat_s.trim_end().split(' ').collect();
         assert_eq!(fields.len(), 52);
         assert_eq!(fields[2], "S", "field 3 state while sleep_until_tick armed");
