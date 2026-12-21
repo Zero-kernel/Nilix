@@ -2029,6 +2029,33 @@ pub(crate) fn invalidate_for_rename(
     }
 }
 
+pub(crate) fn invalidate_for_rename_exchange(
+    fs: &Arc<dyn FileSystem>,
+    old_parent_ino: u64,
+    old_name: &str,
+    new_parent_ino: u64,
+    new_name: &str,
+    src_dir_ino: Option<u64>,
+    dest_dir_ino: Option<u64>,
+) {
+    if fs.overlay_stack_depth() > 0 {
+        invalidate_all();
+        return;
+    }
+    if !fs.supports_vfs_cache() {
+        return;
+    }
+    let fs_id = fs.fs_id();
+    invalidate_dentry_raw(fs_id, old_parent_ino, old_name.as_bytes());
+    invalidate_dentry_raw(fs_id, new_parent_ino, new_name.as_bytes());
+    if let Some(ino) = src_dir_ino {
+        invalidate_parent_raw(fs_id, ino);
+    }
+    if let Some(ino) = dest_dir_ino {
+        invalidate_parent_raw(fs_id, ino);
+    }
+}
+
 /// Evict every `dcache` and `icache` entry belonging to `fs_id` (used on
 /// unmount and `MountNamespace` destruction before dropping mounts).
 pub(crate) fn invalidate_fs(fs_id: u64) {

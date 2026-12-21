@@ -3791,6 +3791,135 @@ fn rename_apply_accounting(
     }
 }
 
+impl RamFsInode {
+    fn append_write_inner(
+        &self,
+        data_in: &[u8],
+        direct_align: Option<usize>,
+    ) -> Result<(usize, u64), FsError> {
+        if let Some(align) = direct_align {
+            if !data_in.is_empty() && !data_in.len().is_multiple_of(align) {
+                return Err(FsError::Invalid);
+            }
+        }
+        match &self.kind {
+            NodeKind::File { state: state_lock } => {
+                let charge_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                if charge_cgroup_id != 0 && !data_in.is_empty() {
+                    self.ensure_registered_for_cgroup_reparent()?;
+                }
+                // Lock file data (inode-level) for atomic EOF + write
+                let mut state = loop {
+                    let guard = state_lock.write();
+                    let off = guard.len();
+                    if let Some(align) = direct_align {
+                        if !data_in.is_empty() && !off.is_multiple_of(align as u64) {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                    if !data_in.is_empty() && self.swapped_pages.load(Ordering::Acquire) > 0 {
+                        let end = off
+                            .checked_add(data_in.len() as u64)
+                            .ok_or(FsError::Invalid)?;
+                        let start_pg = off / RAMFS_PAGE_SIZE as u64;
+                        let end_pg = end.div_ceil(RAMFS_PAGE_SIZE as u64);
+                        if let Some(swapped_idx) = guard.first_swapped_in_range(start_pg, end_pg) {
+                            drop(guard);
+                            self.swap_in_single_page(swapped_idx)?;
+                            continue;
+                        }
+                    }
+                    break guard;
+                };
+                let offset = state.len();
+                let required_len = offset
+                    .checked_add(data_in.len() as u64)
+                    .ok_or(FsError::Invalid)?;
+                if required_len > i64::MAX as u64 {
+                    return Err(FsError::Invalid);
+                }
+
+                // Enforce memfd write/grow seals atomically under FileState write lock.
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                    if required_len > offset && (seals & F_SEAL_GROW) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+
+                let mut grew_pages = false;
+                if !data_in.is_empty() {
+                    let pages_before = state.allocated_pages();
+                    let start_pg = offset / RAMFS_PAGE_SIZE as u64;
+                    let end_pg = required_len.div_ceil(RAMFS_PAGE_SIZE as u64);
+                    state.ensure_pages_allocated(
+                        start_pg,
+                        end_pg,
+                        self.mount_quota.as_deref(),
+                        charge_cgroup_id,
+                    )?;
+                    let pages_after = state.allocated_pages();
+                    if pages_after != pages_before {
+                        self.allocated_pages
+                            .store(pages_after as u64, Ordering::Release);
+                        grew_pages = true;
+                    }
+
+                    // Write data at EOF
+                    self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+                    state.write_slice(offset, data_in);
+                    state.len = required_len;
+                    self.publish_write_to_page_cache(offset, data_in);
+
+                    // Update metadata
+                    let mut meta = self.meta.write();
+                    meta.size = state.len();
+                    let now = TimeSpec::now();
+                    meta.mtime = now;
+                    meta.ctime = now;
+                    self.cached_write_ms.store(u64::MAX, Ordering::Release);
+                }
+                drop(state);
+                if grew_pages {
+                    self.ensure_registered_for_swap();
+                }
+
+                Ok((data_in.len(), required_len))
+            }
+            NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
+                (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok((data_in.len(), 0)),
+                (1, 7) => Err(FsError::NoSpace),
+                (5, 0) | (5, 1) => {
+                    if kernel_core::tty::has_tostop() {
+                        kernel_core::pty::check_console_write_job_control()
+                            .map_err(crate::devpts::syscall_to_fs_error)?;
+                    }
+                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
+                        kernel_core::current_pid().unwrap_or(0),
+                    );
+                    if let Ok(s) = core::str::from_utf8(data_in) {
+                        session.write_str(s);
+                    } else {
+                        let mut utf8 = [0u8; 4];
+                        for &b in data_in {
+                            session.write_str((b as char).encode_utf8(&mut utf8));
+                        }
+                    }
+                    Ok((data_in.len(), 0))
+                }
+                _ => Err(FsError::NoDevice),
+            },
+            NodeKind::Dir { .. } => Err(FsError::IsDir),
+            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {
+                Err(FsError::Invalid)
+            }
+        }
+    }
+}
+
 /// Release quota when file inode is dropped
 impl Drop for RamFsInode {
     fn drop(&mut self) {
@@ -4132,6 +4261,14 @@ impl Inode for RamFsInode {
 
     fn supports_dirent64_batch(&self) -> bool {
         matches!(self.kind, NodeKind::Dir { .. })
+    }
+
+    fn direct_io_align(&self) -> Option<usize> {
+        if matches!(self.kind, NodeKind::File { .. }) {
+            Some(512)
+        } else {
+            None
+        }
     }
 
     fn readdir_dirent64_batch(
@@ -4773,116 +4910,11 @@ impl Inode for RamFsInode {
 
     // Atomic append write with inode-level serialization
     fn append_write(&self, data_in: &[u8]) -> Result<(usize, u64), FsError> {
-        match &self.kind {
-            NodeKind::File { state: state_lock } => {
-                let charge_cgroup_id = kernel_core::process::current_cgroup_id().unwrap_or(0);
-                if charge_cgroup_id != 0 && !data_in.is_empty() {
-                    self.ensure_registered_for_cgroup_reparent()?;
-                }
-                // Lock file data (inode-level) for atomic EOF + write
-                let mut state = loop {
-                    let guard = state_lock.write();
-                    let off = guard.len();
-                    if !data_in.is_empty() && self.swapped_pages.load(Ordering::Acquire) > 0 {
-                        let end = off
-                            .checked_add(data_in.len() as u64)
-                            .ok_or(FsError::Invalid)?;
-                        let start_pg = off / RAMFS_PAGE_SIZE as u64;
-                        let end_pg = end.div_ceil(RAMFS_PAGE_SIZE as u64);
-                        if let Some(swapped_idx) = guard.first_swapped_in_range(start_pg, end_pg) {
-                            drop(guard);
-                            self.swap_in_single_page(swapped_idx)?;
-                            continue;
-                        }
-                    }
-                    break guard;
-                };
-                let offset = state.len();
-                let required_len = offset
-                    .checked_add(data_in.len() as u64)
-                    .ok_or(FsError::Invalid)?;
-                if required_len > i64::MAX as u64 {
-                    return Err(FsError::Invalid);
-                }
+        self.append_write_inner(data_in, None)
+    }
 
-                // Enforce memfd write/grow seals atomically under FileState write lock.
-                if let Some(ref seal_lock) = self.memfd_seals {
-                    let seals = seal_lock.lock().seals;
-                    if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                        return Err(FsError::NotPermitted);
-                    }
-                    if required_len > offset && (seals & F_SEAL_GROW) != 0 {
-                        return Err(FsError::NotPermitted);
-                    }
-                }
-
-                let mut grew_pages = false;
-                if !data_in.is_empty() {
-                    let pages_before = state.allocated_pages();
-                    let start_pg = offset / RAMFS_PAGE_SIZE as u64;
-                    let end_pg = required_len.div_ceil(RAMFS_PAGE_SIZE as u64);
-                    state.ensure_pages_allocated(
-                        start_pg,
-                        end_pg,
-                        self.mount_quota.as_deref(),
-                        charge_cgroup_id,
-                    )?;
-                    let pages_after = state.allocated_pages();
-                    if pages_after != pages_before {
-                        self.allocated_pages
-                            .store(pages_after as u64, Ordering::Release);
-                        grew_pages = true;
-                    }
-
-                    // Write data at EOF
-                    self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
-                    state.write_slice(offset, data_in);
-                    state.len = required_len;
-                    self.publish_write_to_page_cache(offset, data_in);
-
-                    // Update metadata
-                    let mut meta = self.meta.write();
-                    meta.size = state.len();
-                    let now = TimeSpec::now();
-                    meta.mtime = now;
-                    meta.ctime = now;
-                    self.cached_write_ms.store(u64::MAX, Ordering::Release);
-                }
-                drop(state);
-                if grew_pages {
-                    self.ensure_registered_for_swap();
-                }
-
-                Ok((data_in.len(), required_len))
-            }
-            NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
-                (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok((data_in.len(), 0)),
-                (1, 7) => Err(FsError::NoSpace),
-                (5, 0) | (5, 1) => {
-                    if kernel_core::tty::has_tostop() {
-                        kernel_core::pty::check_console_write_job_control()
-                            .map_err(crate::devpts::syscall_to_fs_error)?;
-                    }
-                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
-                        kernel_core::current_pid().unwrap_or(0),
-                    );
-                    if let Ok(s) = core::str::from_utf8(data_in) {
-                        session.write_str(s);
-                    } else {
-                        let mut utf8 = [0u8; 4];
-                        for &b in data_in {
-                            session.write_str((b as char).encode_utf8(&mut utf8));
-                        }
-                    }
-                    Ok((data_in.len(), 0))
-                }
-                _ => Err(FsError::NoDevice),
-            },
-            NodeKind::Dir { .. } => Err(FsError::IsDir),
-            NodeKind::Symlink { .. } | NodeKind::Fifo { .. } | NodeKind::Socket { .. } => {
-                Err(FsError::Invalid)
-            }
-        }
+    fn append_write_direct(&self, data: &[u8], _sync: bool) -> Result<(usize, u64), FsError> {
+        self.append_write_inner(data, self.direct_io_align())
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
@@ -6331,6 +6363,115 @@ impl FileSystem for RamFs {
             &dest,
             same_parent,
         );
+        Ok(())
+    }
+
+    fn rename_exchange(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        expected_a_ino: u64,
+        expected_b_ino: u64,
+        context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        context.defer(&self.retirement)?;
+        let old_parent = self.downcast_inode(old_parent)?;
+        let new_parent = self.downcast_inode(new_parent)?;
+        if old_name == "." || old_name == ".." || new_name == "." || new_name == ".." {
+            return Err(FsError::Invalid);
+        }
+        let _topology = RAMFS_TOPOLOGY_LOCK.lock();
+        old_parent.ensure_attached_dir()?;
+        new_parent.ensure_attached_dir()?;
+        let same_parent = core::ptr::eq(old_parent, new_parent);
+        let old_entries = old_parent.dir_entries().ok_or(FsError::NotDir)?;
+        let new_entries = new_parent.dir_entries().ok_or(FsError::NotDir)?;
+        let inode_a = old_parent.lookup_child(old_name)?;
+        let inode_b = new_parent.lookup_child(new_name)?;
+        if inode_a.ino() != expected_a_ino || inode_b.ino() != expected_b_ino {
+            return Err(FsError::Again);
+        }
+        if (same_parent && old_name == new_name) || inode_a.ino() == inode_b.ino() {
+            return Ok(());
+        }
+        let a_is_dir = inode_a.is_dir();
+        let b_is_dir = inode_b.is_dir();
+        if !same_parent {
+            if a_is_dir && dir_subtree_contains_ino(&inode_a, new_parent.ino())? {
+                return Err(FsError::Invalid);
+            }
+            if b_is_dir && dir_subtree_contains_ino(&inode_b, old_parent.ino())? {
+                return Err(FsError::Invalid);
+            }
+        }
+        // Pre-allocate parent records fallibly BEFORE mutating directory entries.
+        let parent_record_a = if a_is_dir {
+            Some(new_parent.parent_record(new_name)?)
+        } else {
+            None
+        };
+        let parent_record_b = if b_is_dir {
+            Some(old_parent.parent_record(old_name)?)
+        } else {
+            None
+        };
+        // Both keys already exist in their respective directory maps, so swapping
+        // values in-place requires zero map allocations or capacity changes.
+        if same_parent {
+            let mut state = old_entries.write();
+            let prev_a = state
+                .entries
+                .get_mut(old_name)
+                .expect("validated RAMFS exchange entry A disappeared")
+                .replace_target(Arc::clone(&inode_b));
+            let _prev_b = state
+                .entries
+                .get_mut(new_name)
+                .expect("validated RAMFS exchange entry B disappeared")
+                .replace_target(prev_a);
+        } else {
+            let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
+                let old = old_entries.write();
+                let new = new_entries.write();
+                (old, new)
+            } else {
+                let new = new_entries.write();
+                let old = old_entries.write();
+                (old, new)
+            };
+            let slot_a = old_state
+                .entries
+                .get_mut(old_name)
+                .expect("validated RAMFS exchange entry A disappeared");
+            let slot_b = new_state
+                .entries
+                .get_mut(new_name)
+                .expect("validated RAMFS exchange entry B disappeared");
+            core::mem::swap(slot_a, slot_b);
+        }
+        if a_is_dir {
+            *inode_a.parent.write() = parent_record_a;
+        }
+        if b_is_dir {
+            *inode_b.parent.write() = parent_record_b;
+        }
+        if !same_parent && a_is_dir != b_is_dir {
+            if a_is_dir {
+                old_parent.dec_nlink();
+                new_parent.inc_nlink();
+            } else {
+                new_parent.dec_nlink();
+                old_parent.inc_nlink();
+            }
+        }
+        inode_a.touch_ctime();
+        inode_b.touch_ctime();
+        old_parent.touch_mtime_ctime();
+        if !same_parent {
+            new_parent.touch_mtime_ctime();
+        }
         Ok(())
     }
 

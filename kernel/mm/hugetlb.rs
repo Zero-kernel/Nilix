@@ -14,7 +14,7 @@
 //!   so pool locks and buddy/PCP locks never nest.
 //! - `alloc_2m_hugepage()` / `try_alloc_2m_hugepage_nonblocking()` pop pre-allocated
 //!   unreserved frames from `POOL_2M` in O(1) (immune to 4 KiB buddy fragmentation)
-//!   before falling back to direct buddy allocation.
+//!   and fail closed with `AllocError::Exhausted` (`ENOMEM`) when the pool is empty.
 
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -1299,24 +1299,26 @@ pub fn release_hugepages(size: HugePageSize, count: usize) {
 }
 
 /// Allocate one physically 2 MiB-aligned, zeroed 512-page frame for `MAP_HUGETLB`:
-/// pops a pre-allocated frame from `POOL_2M` in O(1) when available, otherwise
-/// falls back directly to `buddy_allocator::alloc_2m_huge_frame_as_order0()`.
+/// pops a pre-allocated frame from `POOL_2M` in O(1) when available, and fails
+/// closed with `AllocError::Exhausted` (`ENOMEM`) when the static hugepage
+/// pool has no free frames (matching Linux `MAP_HUGETLB` when `nr_hugepages == 0`).
 pub fn alloc_2m_hugepage() -> Result<PhysFrame<Size4KiB>, AllocError> {
-    if let Some(phys) = POOL_2M.pop_pooled() {
-        return Ok(PhysFrame::containing_address(PhysAddr::new(phys)));
-    }
-    buddy_allocator::alloc_2m_huge_frame_as_order0()
+    POOL_2M
+        .pop_pooled()
+        .map(|phys| PhysFrame::containing_address(PhysAddr::new(phys)))
+        .ok_or(AllocError::Exhausted)
 }
 
 /// Nonblocking variant of [`alloc_2m_hugepage`] safe inside `#PF`.
 ///
 /// Propagates `Err(AllocError::Busy)` when `POOL_2M` is transiently contended so
-/// `#PF` retries instead of falling through to a potentially fragmented buddy.
+/// `#PF` retries, and `Err(AllocError::Exhausted)` when the static hugepage
+/// pool is empty.
 pub fn try_alloc_2m_hugepage_nonblocking() -> Result<PhysFrame<Size4KiB>, AllocError> {
-    if let Some(phys) = POOL_2M.try_pop_pooled_nonblocking()? {
-        return Ok(PhysFrame::containing_address(PhysAddr::new(phys)));
-    }
-    buddy_allocator::try_alloc_2m_huge_frame_as_order0_nonblocking()
+    POOL_2M
+        .try_pop_pooled_nonblocking()?
+        .map(|phys| PhysFrame::containing_address(PhysAddr::new(phys)))
+        .ok_or(AllocError::Exhausted)
 }
 
 /// Return `true` if `phys_base` is a checked-out 2 MiB pool span or if `POOL_2M`
@@ -1805,5 +1807,17 @@ mod tests {
         let mut out = [0u8; 2];
         assert!(backing.read_at(0, &mut out).is_ok());
         assert_eq!(&out, b"ok");
+    }
+
+    #[test]
+    fn alloc_2m_hugepage_fails_closed_when_pool_is_empty() {
+        // Default static 2 MiB pool starts with nr_hugepages == 0; MAP_HUGETLB
+        // must fail with OutOfMemory instead of bypassing the pool via buddy.
+        assert_eq!(pool_stats(HugePageSize::Size2M).free, 0);
+        assert_eq!(alloc_2m_hugepage(), Err(AllocError::Exhausted));
+        assert_eq!(
+            try_alloc_2m_hugepage_nonblocking(),
+            Err(AllocError::Exhausted)
+        );
     }
 }

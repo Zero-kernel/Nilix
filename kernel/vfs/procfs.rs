@@ -187,6 +187,107 @@ impl FileSystem for ProcFs {
         Ok(())
     }
 
+    /// Linux procfs rejects directory-tree mutations (`unlink`, `rmdir`, `create`,
+    /// `mknod_device`, `rename`, `symlink`, `link`) with `EPERM` (`FsError::NotPermitted`)
+    /// rather than `ENOSYS` (`FsError::NotSupported`), while preserving Linux VFS
+    /// errno precedence (`ENOENT` / `ENOTDIR` / `EISDIR` / `EEXIST` checked first).
+    fn create(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        _mode: FileMode,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        if self.lookup(parent, name).is_ok() {
+            return Err(FsError::Exists);
+        }
+        Err(FsError::NotPermitted)
+    }
+
+    fn mknod_device(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        _mode: FileMode,
+        _rdev: u64,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        if self.lookup(parent, name).is_ok() {
+            return Err(FsError::Exists);
+        }
+        Err(FsError::NotPermitted)
+    }
+
+    fn unlink(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        _expected_ino: u64,
+        must_be_dir: Option<bool>,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        let child = self.lookup(parent, name)?;
+        match must_be_dir {
+            Some(true) if !child.is_dir() => return Err(FsError::NotDir),
+            Some(false) if child.is_dir() => return Err(FsError::IsDir),
+            _ => {}
+        }
+        Err(FsError::NotPermitted)
+    }
+
+    fn rename(
+        &self,
+        _old_parent: &Arc<dyn Inode>,
+        _old_name: &str,
+        _new_parent: &Arc<dyn Inode>,
+        _new_name: &str,
+        _noreplace: bool,
+        _expected_src_ino: u64,
+        _expected_dest_ino: Option<u64>,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::NotPermitted)
+    }
+
+    fn rename_exchange(
+        &self,
+        _old_parent: &Arc<dyn Inode>,
+        _old_name: &str,
+        _new_parent: &Arc<dyn Inode>,
+        _new_name: &str,
+        _expected_a_ino: u64,
+        _expected_b_ino: u64,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        Err(FsError::NotPermitted)
+    }
+
+    fn symlink(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        _target: &str,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        if self.lookup(parent, name).is_ok() {
+            return Err(FsError::Exists);
+        }
+        Err(FsError::NotPermitted)
+    }
+
+    fn link(
+        &self,
+        parent: &Arc<dyn Inode>,
+        name: &str,
+        _target: &Arc<dyn Inode>,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        if self.lookup(parent, name).is_ok() {
+            return Err(FsError::Exists);
+        }
+        Err(FsError::NotPermitted)
+    }
+
     fn directory_parent(
         &self,
         inode: &Arc<dyn Inode>,
@@ -13354,6 +13455,81 @@ mod thread_listing_tests {
         assert_eq!(gid_map.write_at(0, b"0 1000 1\n"), Ok(9));
         assert!(child_user_ns.uid_map_is_set());
         assert!(child_user_ns.gid_map_is_set());
+
+        // 5) ProcFs rejects unlink/rename/symlink/link/mknod with EPERM (NotPermitted)
+        // while preserving Linux VFS ENOTDIR/EISDIR/EEXIST precedence.
+        let exe = fs.lookup(&self_dir, "exe").expect("lookup exe");
+        let fd_dir = fs.lookup(&self_dir, "fd").expect("lookup fd");
+        let g = crate::topology::write();
+        let m = g.setup(0, 0);
+        assert_eq!(
+            fs.unlink(&self_dir, "exe", exe.ino(), Some(false), &m),
+            Err(FsError::NotPermitted)
+        );
+        assert_eq!(
+            fs.unlink(&self_dir, "exe", exe.ino(), Some(true), &m),
+            Err(FsError::NotDir)
+        );
+        assert_eq!(
+            fs.unlink(&self_dir, "fd", fd_dir.ino(), Some(false), &m),
+            Err(FsError::IsDir)
+        );
+        assert_eq!(
+            fs.unlink(&self_dir, "fd", fd_dir.ino(), Some(true), &m),
+            Err(FsError::NotPermitted)
+        );
+        assert_eq!(
+            fs.create(&self_dir, "exe", FileMode::regular(0o644), &m)
+                .err(),
+            Some(FsError::Exists)
+        );
+        assert_eq!(
+            fs.create(&self_dir, "new_file", FileMode::regular(0o644), &m)
+                .err(),
+            Some(FsError::NotPermitted)
+        );
+        assert_eq!(
+            fs.mknod_device(&self_dir, "exe", FileMode::char_device(0o666), 0x0103, &m)
+                .err(),
+            Some(FsError::Exists)
+        );
+        assert_eq!(
+            fs.mknod_device(
+                &self_dir,
+                "new_dev",
+                FileMode::char_device(0o666),
+                0x0103,
+                &m
+            )
+            .err(),
+            Some(FsError::NotPermitted)
+        );
+        assert_eq!(
+            fs.rename(
+                &self_dir,
+                "exe",
+                &self_dir,
+                "exe2",
+                false,
+                exe.ino(),
+                None,
+                &m
+            ),
+            Err(FsError::NotPermitted)
+        );
+        assert_eq!(fs.link(&self_dir, "exe", &exe, &m), Err(FsError::Exists));
+        assert_eq!(
+            fs.link(&self_dir, "exe2", &exe, &m),
+            Err(FsError::NotPermitted)
+        );
+        assert_eq!(
+            fs.symlink(&self_dir, "exe", "exe", &m).err(),
+            Some(FsError::Exists)
+        );
+        assert_eq!(
+            fs.symlink(&self_dir, "sym", "exe", &m).err(),
+            Some(FsError::NotPermitted)
+        );
 
         // Cleanup table slot & restore current_pid.
         process::set_current_pid(prev_pid);

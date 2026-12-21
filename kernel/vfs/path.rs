@@ -2179,6 +2179,55 @@ impl ExecFileHandle {
             loc.unlinked = true;
         }
     }
+
+    /// Atomically update a live handle's tracked `(parent, name)` across a
+    /// `RENAME_EXCHANGE` swap without marking either live entry unlinked.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_rename_exchange(
+        &self,
+        parent_a: &ResolvedPath,
+        name_a: &str,
+        name_a_exec: &ExecEntryName,
+        inode_a: &Arc<dyn Inode>,
+        parent_b: &ResolvedPath,
+        name_b: &str,
+        name_b_exec: &ExecEntryName,
+        inode_b: &Arc<dyn Inode>,
+    ) {
+        if parent_a.same_inode(parent_b) && name_a == name_b {
+            return;
+        }
+        let mut guard = self.location.write();
+        let Some(loc) = guard.as_mut() else {
+            return;
+        };
+        if loc.unlinked {
+            return;
+        }
+        if loc.parent.same_inode(parent_a)
+            && loc.name.as_str() == name_a
+            && self.target.inode.fs_id() == inode_a.fs_id()
+            && self.target.inode.ino() == inode_a.ino()
+        {
+            loc.parent = ResolvedPath {
+                mount: loc.parent.mount.clone(),
+                inode: parent_b.inode.clone(),
+                epoch: parent_b.epoch,
+            };
+            loc.name = name_b_exec.clone();
+        } else if loc.parent.same_inode(parent_b)
+            && loc.name.as_str() == name_b
+            && self.target.inode.fs_id() == inode_b.fs_id()
+            && self.target.inode.ino() == inode_b.ino()
+        {
+            loc.parent = ResolvedPath {
+                mount: loc.parent.mount.clone(),
+                inode: parent_a.inode.clone(),
+                epoch: parent_a.epoch,
+            };
+            loc.name = name_a_exec.clone();
+        }
+    }
 }
 
 impl kernel_core::fs_context::FsExecFileHandle for ExecFileHandle {

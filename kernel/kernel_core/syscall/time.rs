@@ -245,6 +245,7 @@ pub(super) const CLOCK_MONOTONIC_RAW: i32 = 4;
 pub(super) const CLOCK_REALTIME_COARSE: i32 = 5;
 pub(super) const CLOCK_MONOTONIC_COARSE: i32 = 6;
 pub(super) const CLOCK_BOOTTIME: i32 = 7;
+pub(super) const CLOCK_TAI: i32 = 11;
 
 /// Build a `struct timespec` from nanoseconds.
 #[inline]
@@ -308,7 +309,7 @@ pub(super) fn timeval_pair_to_ns(sec: i64, usec: i64) -> Result<u64, SyscallErro
 #[inline]
 pub(super) fn read_clock_ns(clockid: i32) -> Result<u64, SyscallError> {
     match clockid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(crate::time::realtime_ns()),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI => Ok(crate::time::realtime_ns()),
         CLOCK_MONOTONIC_RAW => Ok(crate::time::monotonic_ns()),
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => {
             let host_ns = crate::time::monotonic_ns();
@@ -359,7 +360,7 @@ pub(super) fn clockid_to_timer_clock(
     clockid: i32,
 ) -> Result<crate::time::TimerClock, SyscallError> {
     match clockid {
-        CLOCK_REALTIME => Ok(crate::time::TimerClock::Realtime),
+        CLOCK_REALTIME | CLOCK_TAI => Ok(crate::time::TimerClock::Realtime),
         CLOCK_MONOTONIC => Ok(crate::time::TimerClock::Monotonic),
         CLOCK_BOOTTIME => Ok(crate::time::TimerClock::Boottime),
         _ => Err(SyscallError::EINVAL),
@@ -378,6 +379,7 @@ pub(super) fn startup_clockid_supported(clockid: i32) -> bool {
             | CLOCK_REALTIME_COARSE
             | CLOCK_MONOTONIC_COARSE
             | CLOCK_BOOTTIME
+            | CLOCK_TAI
     )
 }
 
@@ -1318,6 +1320,7 @@ pub fn run_startup_abi_self_test() {
         CLOCK_REALTIME_COARSE,
         CLOCK_MONOTONIC_COARSE,
         CLOCK_BOOTTIME,
+        CLOCK_TAI,
     ] {
         assert!(
             startup_clockid_supported(id),
@@ -1326,7 +1329,7 @@ pub fn run_startup_abi_self_test() {
         );
     }
     // Unknown/negative/extreme ids are rejected.
-    for id in [8_i32, 9, 11, -1, i32::MAX, i32::MIN] {
+    for id in [8_i32, 9, 10, 12, -1, i32::MAX, i32::MIN] {
         assert!(
             !startup_clockid_supported(id),
             "clockid {} must be rejected",
@@ -1560,6 +1563,7 @@ mod timer_tests {
             clockid_to_timer_clock(CLOCK_BOOTTIME),
             Ok(TimerClock::Boottime)
         );
+        assert_eq!(clockid_to_timer_clock(CLOCK_TAI), Ok(TimerClock::Realtime));
         assert_eq!(clockid_to_timer_clock(99), Err(SyscallError::EINVAL));
 
         // Relative vs absolute deadline conversion on monotonic and realtime clocks.
