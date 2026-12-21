@@ -2422,6 +2422,8 @@ pub struct GlobalPageCache {
     nr_inactive: AtomicUsize,
     /// Quarantined pinned file-page count (`LruListKind::Unevictable`).
     nr_unevictable: AtomicUsize,
+    /// Subset of `nr_unevictable` originally quarantined from `Active`.
+    nr_unevictable_active: AtomicUsize,
     /// Total number of dirty pages
     nr_dirty: AtomicU64,
     /// Maximum number of pages to cache (runtime RAM-scaled in N3.1c)
@@ -2553,6 +2555,7 @@ impl GlobalPageCache {
             nr_active: AtomicUsize::new(0),
             nr_inactive: AtomicUsize::new(0),
             nr_unevictable: AtomicUsize::new(0),
+            nr_unevictable_active: AtomicUsize::new(0),
             nr_dirty: AtomicU64::new(0),
             max_pages: AtomicU64::new(max_pages),
             allocated_slots: AtomicU64::new(0),
@@ -2755,6 +2758,8 @@ impl GlobalPageCache {
         );
         self.nr_unevictable
             .store(lru.unevictable_count, Ordering::Release);
+        self.nr_unevictable_active
+            .store(lru.unevictable_active_count, Ordering::Release);
     }
 
     /// Lock-free snapshot of `(active_file_pages, inactive_file_pages)` covering
@@ -2765,6 +2770,26 @@ impl GlobalPageCache {
             self.nr_active.load(Ordering::Acquire),
             self.nr_inactive.load(Ordering::Acquire),
         )
+    }
+
+    /// Lock-free snapshot of `(actual_active, actual_inactive, unevictable)`
+    /// counts strictly per LRU list (excluding quarantined entries from
+    /// `actual_active` and `actual_inactive`) so `kswapd` sweep sizing only
+    /// doubles pages genuinely on `Active` and counts each quarantined page once.
+    #[inline]
+    pub fn lru_list_counts(&self) -> (usize, usize, usize) {
+        let unev = self.nr_unevictable.load(Ordering::Acquire);
+        let unev_act = self.nr_unevictable_active.load(Ordering::Acquire).min(unev);
+        let unev_inact = unev.saturating_sub(unev_act);
+        let act = self
+            .nr_active
+            .load(Ordering::Acquire)
+            .saturating_sub(unev_act);
+        let inact = self
+            .nr_inactive
+            .load(Ordering::Acquire)
+            .saturating_sub(unev_inact);
+        (act, inact, unev)
     }
 
     /// Lock-free snapshot of pinned entries currently quarantined on the
@@ -6737,6 +6762,14 @@ pub fn active_inactive_file_counts() -> (usize, usize) {
 #[inline]
 pub fn unevictable_file_count() -> usize {
     PAGE_CACHE.unevictable_count()
+}
+
+/// Lock-free snapshot of `(actual_active, actual_inactive, unevictable)`
+/// per-list counts in the global page cache (excluding quarantined entries from
+/// Active/Inactive for accurate `kswapd` sweep sizing).
+#[inline]
+pub fn lru_list_counts() -> (usize, usize, usize) {
+    PAGE_CACHE.lru_list_counts()
 }
 
 /// True when the global page cache crossed its 93.75% high watermark and
