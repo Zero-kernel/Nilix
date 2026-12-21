@@ -378,6 +378,7 @@ struct KswapdSweepBudget {
     anon_inactive: usize,
     promo_credit: usize,
     anon_promo_credit: usize,
+    anon_demote_refresh: bool,
 }
 
 impl KswapdSweepBudget {
@@ -398,12 +399,13 @@ impl KswapdSweepBudget {
             anon_inactive: inactive_anon,
             promo_credit: actual_inactive_file,
             anon_promo_credit: inactive_anon,
+            anon_demote_refresh: false,
         }
     }
 
     #[inline]
     const fn anon_pending(&self) -> bool {
-        self.anon_active > 0 || self.anon_inactive > 0
+        self.anon_active > 0 || self.anon_inactive > 0 || self.anon_demote_refresh
     }
 
     #[inline]
@@ -451,7 +453,13 @@ impl KswapdSweepBudget {
         let unev_debit = unev.min(self.unev);
         let anon_age_debit = anon_aged_scanned.min(self.anon_active);
         let demote_credit = anon_demoted.min(anon_age_debit);
-        self.anon_inactive = self.anon_inactive.saturating_add(demote_credit);
+        if demote_credit > 0 {
+            // Newly demoted pages are pushed onto the `InactiveAnon` HEAD
+            // behind any unswappable huge nodes at the tail; refresh one full
+            // `live_inactive_anon` pass in `reconcile_live` so routing does
+            // not disable anon swap before those demoted pages are reached.
+            self.anon_demote_refresh = true;
+        }
         let anon_evict_debit = anon_evict.min(self.anon_inactive);
 
         self.file = self.file.saturating_sub(file_debit);
@@ -468,7 +476,8 @@ impl KswapdSweepBudget {
     /// Retire stale sweep credit for domains that shrank, emptied, or were
     /// disabled mid-sweep (e.g. `POSIX_FADV_DONTNEED` invalidating quarantined
     /// pages, or swapoff / `swappiness = 0`). Never inflates any domain above
-    /// its remaining snapshotted budget.
+    /// its remaining snapshotted budget, except refreshing one full
+    /// `live_inactive_anon` traversal when active anon demotions occurred.
     #[inline]
     fn reconcile_live(
         &mut self,
@@ -494,10 +503,16 @@ impl KswapdSweepBudget {
             self.anon_active = 0;
             self.anon_inactive = 0;
             self.anon_promo_credit = 0;
+            self.anon_demote_refresh = false;
         } else {
             self.anon_promo_credit = self.anon_promo_credit.min(live_inactive_anon);
             self.anon_active = self.anon_active.min(live_active_anon.saturating_mul(2));
-            self.anon_inactive = self.anon_inactive.min(live_inactive_anon);
+            if self.anon_demote_refresh {
+                self.anon_demote_refresh = false;
+                self.anon_inactive = live_inactive_anon;
+            } else {
+                self.anon_inactive = self.anon_inactive.min(live_inactive_anon);
+            }
         }
     }
 
@@ -1268,26 +1283,13 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // batches so other threads are never starved.
                 crate::force_reschedule();
             }
-        } else if !cycle.sweep_exhausted
-            && cycle.file_scanned == 0
-            && (!sweep_budget.anon_pending() || cycle.total_scanned == 0)
-        {
-            // Sustained lock contention prevented the cycle from examining any
-            // file LRU entries: preserve `remaining_sweep_budget` for actual
-            // file scans and wait a bounded contention retry window.
-            const KSWAPD_CONTENTION_BACKOFF_MS: u64 = 10;
-            let now_ms = crate::time::current_timestamp_ms();
-            KSWAPD_BACKOFF_UNTIL_MS.store(
-                now_ms.saturating_add(KSWAPD_CONTENTION_BACKOFF_MS),
-                Ordering::Release,
-            );
-            backoff_required = true;
         } else if !cycle.sweep_exhausted {
-            // Bounded scan hit its per-round budget with unexamined file LRU
-            // entries still ahead (e.g. a long pinned tail ahead of clean
-            // evictable pages). Carry a full file-LRU sweep budget across
-            // cooperative yields, debiting ONLY file pages examined so
-            // anonymous aging never truncates the file sweep prematurely.
+            // Bounded scan hit its per-round budget (or lock contention yielded
+            // zero scans with `more_work = true`). Route BOTH partial-scan and
+            // zero-scan contention cycles through `reconcile_live` +
+            // `classify_post_debit` so stale budgets expire after
+            // `KSWAPD_MAX_ZERO_DEBIT_RETRIES` instead of holding stale routing
+            // across indefinite 10 ms retries.
             if sweep_budget.is_empty() {
                 sweep_budget = pre_cycle_sweep_snapshot.unwrap_or_else(|| {
                     let (actual_act, actual_inact, pre_unev) = mm::page_cache::lru_list_counts();
@@ -1983,8 +1985,8 @@ mod tests {
 
         // Case 12: 256 referenced InactiveAnon pages with swap enabled: 4 rounds
         // promote 64 + 48 + 48 + 48 = 208 pages and age/demote 48 of them.
-        // Bounded `anon_promo_credit` + `anon_demoted` preserve credit for the
-        // 48 remaining original pages plus demotion & eviction attempts.
+        // Bounded `anon_promo_credit` + `anon_demote_refresh` preserve credit
+        // for the 48 remaining original pages plus full traversal to demoted pages.
         let mut b12 = KswapdSweepBudget::from_snapshot(0, 0, 0, 0, 256);
         assert_eq!(
             (b12.anon_active, b12.anon_inactive, b12.anon_promo_credit),
@@ -2004,23 +2006,28 @@ mod tests {
         );
         // Next cycle promotes the final 48 original pages, demotes 64, scans 160.
         let d12_2 = b12.debit(160, 0, 160, 64, 64, 0, 0, 48);
-        assert_eq!(d12_2, 224);
+        assert_eq!(d12_2, 160);
         b12.reconcile_live(0, 0, 0, 144, 112);
         assert_eq!(
             (b12.anon_active, b12.anon_inactive, b12.anon_promo_credit),
-            (144, 0, 0)
+            (144, 112, 0)
         );
         assert_eq!(
             b12.classify_post_debit(d12_2, &mut r12),
             KswapdSweepStep::ContinueYield
         );
-        // Remaining 144 active pages demote and are scanned (excess promos ignored).
+        // Final demotions refresh one full `live_inactive_anon` pass (256),
+        // then one clean pass finishes with FullBackoff.
         let d12_3 = b12.debit(144, 0, 144, 144, 144, 0, 0, 128);
-        assert_eq!(d12_3, 288);
+        assert_eq!(d12_3, 256);
+        b12.reconcile_live(0, 0, 0, 0, 256);
+        assert_eq!((b12.anon_active, b12.anon_inactive), (0, 256));
+        let d12_4 = b12.debit(256, 0, 256, 0, 0, 0, 0, 0);
+        assert_eq!(d12_4, 256);
         b12.reconcile_live(0, 0, 0, 0, 256);
         assert!(b12.is_empty());
         assert_eq!(
-            b12.classify_post_debit(d12_3, &mut r12),
+            b12.classify_post_debit(d12_4, &mut r12),
             KswapdSweepStep::FullBackoff
         );
 
@@ -2054,6 +2061,7 @@ mod tests {
             anon_inactive: 128,
             promo_credit: 0,
             anon_promo_credit: 128,
+            anon_demote_refresh: false,
         };
         assert_eq!(
             kswapd_sweep_domain_routing(&b13_anon, true, 64),
@@ -2067,6 +2075,7 @@ mod tests {
             anon_inactive: 0,
             promo_credit: 0,
             anon_promo_credit: 0,
+            anon_demote_refresh: false,
         };
         assert_eq!(
             kswapd_sweep_domain_routing(&b13_unev, true, 256),
@@ -2089,15 +2098,63 @@ mod tests {
             b14.classify_post_debit(d14_1, &mut r14),
             KswapdSweepStep::ContinueYield
         );
-        // Next cycle clears the last 16 refs and demotes 48 base pages, granting
-        // 48 fresh `anon_inactive` credit for their eviction pass.
+        // Next cycle clears the last 16 refs and demotes 48 base pages,
+        // refreshing one full `live_inactive_anon` pass (96) to traverse past
+        // the 48 huge nodes and reach all 48 newly demoted base pages.
         let d14_2 = b14.debit(0, 0, 0, 64, 48, 0, 0, 0);
         assert_eq!(d14_2, 64);
         b14.reconcile_live(0, 0, 0, 32, 96);
-        assert_eq!((b14.anon_active, b14.anon_inactive), (32, 48));
+        assert_eq!((b14.anon_active, b14.anon_inactive), (32, 96));
         assert_eq!(
             b14.classify_post_debit(d14_2, &mut r14),
             KswapdSweepStep::ContinueYield
         );
+
+        // Case 15: 64 referenced active base pages + 192 cold inactive huge
+        // nodes + 4,096 memory.min file pages (swappiness 199): Cycle 1 clears
+        // 64 refs and scans 188 huge nodes (4 inactive credit left); Cycle 2
+        // demotes all 64 to InactiveAnon head while scanning another 188 huge
+        // nodes. Demotion refresh budgets a full 256-node InactiveAnon pass so
+        // routing keeps anon swap enabled until the 64 demoted pages are scanned.
+        let mut b15 = KswapdSweepBudget::from_snapshot(0, 4096, 0, 64, 192);
+        let mut r15 = 0u8;
+        let d15_1 = b15.debit(192, 0, 188, 64, 0, 0, 0, 0);
+        assert_eq!(d15_1, 256);
+        b15.reconcile_live(0, 4096, 0, 64, 192);
+        assert_eq!((b15.anon_active, b15.anon_inactive), (64, 4));
+        let d15_2 = b15.debit(192, 0, 188, 64, 64, 0, 0, 0);
+        assert_eq!(d15_2, 72);
+        b15.reconcile_live(0, 4096, 0, 0, 256);
+        assert_eq!((b15.anon_active, b15.anon_inactive), (0, 256));
+        assert_eq!(
+            kswapd_sweep_domain_routing(&b15, true, 4096),
+            (true, true, 4096, false)
+        );
+        assert_eq!(
+            b15.classify_post_debit(d15_2, &mut r15),
+            KswapdSweepStep::ContinueYield
+        );
+        // Zero-scan contention cycles (file_scanned == 0, total_scanned == 0)
+        // go through the same bounded retry policy and clear stale budgets at
+        // KSWAPD_MAX_ZERO_DEBIT_RETRIES so routing refreshes newly available anon.
+        let mut b15_zero = KswapdSweepBudget::from_snapshot(0, 256, 0, 0, 0);
+        let mut r15_zero = 0u8;
+        for expected in 1..KSWAPD_MAX_ZERO_DEBIT_RETRIES {
+            let dz = b15_zero.debit(0, 0, 0, 0, 0, 0, 0, 0);
+            b15_zero.reconcile_live(0, 256, 0, 0, 64);
+            assert_eq!(
+                b15_zero.classify_post_debit(dz, &mut r15_zero),
+                KswapdSweepStep::ContentionBackoff
+            );
+            assert_eq!(r15_zero, expected);
+        }
+        let dz_last = b15_zero.debit(0, 0, 0, 0, 0, 0, 0, 0);
+        b15_zero.reconcile_live(0, 256, 0, 0, 64);
+        assert_eq!(
+            b15_zero.classify_post_debit(dz_last, &mut r15_zero),
+            KswapdSweepStep::FullBackoff
+        );
+        assert!(b15_zero.is_empty());
+        assert_eq!(r15_zero, 0);
     }
 }
