@@ -367,38 +367,15 @@ pub struct FeatureAbsentHook {
 /// removing the entry, and then the census requires the hook to be called.
 /// A family wired for some of its syscalls only moves to
 /// [`PARTIALLY_WIRED_HOOKS`], which keeps the rest fenced.
-/// Entries with no syscall numbers (file-backed mmap inside `sys_mmap`;
-/// livepatch, which is closed by `SUPPORTED=false` and the KernelOps
-/// default-deny) are closed by the boundary in `reason`, not by a mechanical
-/// gate. INV-SEC-03: a policy may implement these methods, but its
-/// documentation must call them dormant (see `SecureBaselinePolicy`).
-pub const FEATURE_ABSENT_HOOKS: &[FeatureAbsentHook] = &[
-    FeatureAbsentHook {
-        hook: "hook_file_mmap",
-        syscalls: &[],
-        reason: "sys_mmap returns EOPNOTSUPP for fd >= 0 before any mapping",
-    },
-    FeatureAbsentHook {
-        hook: "hook_kpatch_disable",
-        syscalls: &[],
-        reason: "livepatch SUPPORTED=false; no production KernelOps implementor",
-    },
-    FeatureAbsentHook {
-        hook: "hook_kpatch_enable",
-        syscalls: &[],
-        reason: "livepatch SUPPORTED=false; no production KernelOps implementor",
-    },
-    FeatureAbsentHook {
-        hook: "hook_kpatch_load",
-        syscalls: &[],
-        reason: "livepatch SUPPORTED=false; no production KernelOps implementor",
-    },
-    FeatureAbsentHook {
-        hook: "hook_kpatch_unload",
-        syscalls: &[],
-        reason: "livepatch SUPPORTED=false; no production KernelOps implementor",
-    },
-];
+/// Entries with no syscall numbers (file-backed mmap inside `sys_mmap`) are
+/// closed by the boundary in `reason`, not by a mechanical gate. INV-SEC-03:
+/// a policy may implement these methods, but its documentation must call them
+/// dormant (see `SecureBaselinePolicy`).
+pub const FEATURE_ABSENT_HOOKS: &[FeatureAbsentHook] = &[FeatureAbsentHook {
+    hook: "hook_file_mmap",
+    syscalls: &[],
+    reason: "sys_mmap returns EOPNOTSUPP for fd >= 0 before any mapping",
+}];
 
 /// A wired hook family that some of its syscalls do not reach yet
 /// (see [`PARTIALLY_WIRED_HOOKS`]).

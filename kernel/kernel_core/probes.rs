@@ -354,6 +354,18 @@ pub fn init_probe_subsystem() {
             register_kprobe_blacklist_range(fn_addr, fn_addr.saturating_add(span));
         }
     }
+    for (fn_addr, span) in livepatch::protected_runtime_ranges() {
+        if fn_addr != 0 {
+            let start = fn_addr as u64;
+            register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+        }
+    }
+    for (fn_addr, span) in crate::livepatch_ops::protected_ops_ranges() {
+        if fn_addr != 0 {
+            let start = fn_addr as u64;
+            register_kprobe_blacklist_range(start, start.saturating_add(span as u64));
+        }
+    }
 
     // Export safe kernel symbols resolvable by `kprobe_events` and `perf_event_open(PERF_TYPE_KPROBE)`.
     trace::probes::register_kernel_symbol(
@@ -423,10 +435,9 @@ unsafe fn patch_code_byte_atomic(alias_va: u64, byte: u8) {
         // for instruction prefetch pipelines per Intel SDM Vol. 3A §8.1.3).
         core::arch::asm!(
             "push rbx",
-            "xor eax, eax",
             "cpuid",
             "pop rbx",
-            out("eax") _,
+            inout("eax") 0u32 => _,
             out("ecx") _,
             out("edx") _,
             options(preserves_flags)
@@ -479,85 +490,218 @@ fn resolve_hosted_alias(addr: u64) -> Option<u64> {
     }
 }
 
-/// Resolve a validated kernel `.text` virtual address into its RW+NX direct-map
+#[inline]
+pub(crate) fn sync_all_cores_icache_pub() {
+    sync_all_cores_icache();
+}
+
+/// Resolve a validated executable kernel `.text` virtual address into its
+/// backing physical address and `.text` upper bound.
+#[cfg(target_os = "none")]
+fn resolve_kernel_text_phys(addr: u64) -> Result<(u64, u64), SyscallError> {
+    if is_kprobe_blacklisted(addr) {
+        return Err(SyscallError::EACCES);
+    }
+
+    use x86_64::structures::paging::PageTableFlags;
+    use x86_64::{PhysAddr, VirtAddr};
+
+    const PHYS_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    let layout = security::get_kernel_layout();
+    let text_end = layout.text_start.saturating_add(layout.text_size);
+    if layout.text_size == 0 || addr < layout.text_start || addr >= text_end {
+        return Err(SyscallError::EACCES);
+    }
+
+    let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
+    let cr3_phys = cr3_frame.start_address().as_u64();
+    let read_pte = |table_phys: u64, idx: usize| -> Option<(PageTableFlags, u64)> {
+        let phys = PhysAddr::try_new(table_phys).ok()?;
+        let table_va = mm::page_table::try_phys_to_virt(phys, 4096)?.as_u64();
+        let entry_va = table_va.checked_add((idx as u64) * 8)? as usize;
+        let raw = crate::usercopy::probe_read_kernel_u64_ex(entry_va)?;
+        Some((
+            PageTableFlags::from_bits_truncate(raw),
+            raw & PHYS_ADDR_MASK,
+        ))
+    };
+
+    let v = VirtAddr::try_new(addr).map_err(|_| SyscallError::EINVAL)?;
+    let (f4, p3_phys) =
+        read_pte(cr3_phys, usize::from(v.p4_index())).ok_or(SyscallError::EFAULT)?;
+    if !f4.contains(PageTableFlags::PRESENT) || f4.contains(PageTableFlags::HUGE_PAGE) {
+        return Err(SyscallError::EFAULT);
+    }
+    let (f3, p2_phys) = read_pte(p3_phys, usize::from(v.p3_index())).ok_or(SyscallError::EFAULT)?;
+    if !f3.contains(PageTableFlags::PRESENT) {
+        return Err(SyscallError::EFAULT);
+    }
+    let leaf_phys = if f3.contains(PageTableFlags::HUGE_PAGE) {
+        if f3.contains(PageTableFlags::NO_EXECUTE) || f3.contains(PageTableFlags::NO_CACHE) {
+            return Err(SyscallError::EACCES);
+        }
+        (p2_phys & !0x3fff_ffff) | (addr & 0x3fff_ffff)
+    } else {
+        let (f2, p1_phys) =
+            read_pte(p2_phys, usize::from(v.p2_index())).ok_or(SyscallError::EFAULT)?;
+        if !f2.contains(PageTableFlags::PRESENT) {
+            return Err(SyscallError::EFAULT);
+        }
+        if f2.contains(PageTableFlags::HUGE_PAGE) {
+            if f2.contains(PageTableFlags::NO_EXECUTE) || f2.contains(PageTableFlags::NO_CACHE) {
+                return Err(SyscallError::EACCES);
+            }
+            (p1_phys & !0x1f_ffff) | (addr & 0x1f_ffff)
+        } else {
+            let (f1, page_phys) =
+                read_pte(p1_phys, usize::from(v.p1_index())).ok_or(SyscallError::EFAULT)?;
+            if !f1.contains(PageTableFlags::PRESENT) {
+                return Err(SyscallError::EFAULT);
+            }
+            if f1.contains(PageTableFlags::NO_EXECUTE) || f1.contains(PageTableFlags::NO_CACHE) {
+                return Err(SyscallError::EACCES);
+            }
+            page_phys | (addr & 0xfff)
+        }
+    };
+
+    let phys = PhysAddr::try_new(leaf_phys).map_err(|_| SyscallError::EFAULT)?;
+    let _ = mm::page_table::try_phys_to_virt(phys, 1).ok_or(SyscallError::EFAULT)?;
+    Ok((leaf_phys, text_end))
+}
+
+/// Resolve a validated kernel `.text` virtual address into its direct-map
 /// alias address without ever marking kernel `.text` writable.
-fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallError> {
+fn resolve_kernel_text_alias_va(addr: u64) -> Result<(u64, u64), SyscallError> {
     if is_kprobe_blacklisted(addr) {
         return Err(SyscallError::EACCES);
     }
 
     #[cfg(target_os = "none")]
     {
-        use x86_64::structures::paging::PageTableFlags;
-        use x86_64::{PhysAddr, VirtAddr};
-
-        const PHYS_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-        let layout = security::get_kernel_layout();
-        let text_end = layout.text_start.saturating_add(layout.text_size);
-        if layout.text_size == 0 || addr < layout.text_start || addr >= text_end {
-            return Err(SyscallError::EACCES);
-        }
-
-        let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
-        let cr3_phys = cr3_frame.start_address().as_u64();
-        let read_pte = |table_phys: u64, idx: usize| -> Option<(PageTableFlags, u64)> {
-            let phys = PhysAddr::try_new(table_phys).ok()?;
-            let table_va = mm::page_table::try_phys_to_virt(phys, 4096)?.as_u64();
-            let entry_va = table_va.checked_add((idx as u64) * 8)? as usize;
-            let raw = crate::usercopy::probe_read_kernel_u64_ex(entry_va)?;
-            Some((
-                PageTableFlags::from_bits_truncate(raw),
-                raw & PHYS_ADDR_MASK,
-            ))
-        };
-
-        let v = VirtAddr::try_new(addr).map_err(|_| SyscallError::EINVAL)?;
-        let (f4, p3_phys) =
-            read_pte(cr3_phys, usize::from(v.p4_index())).ok_or(SyscallError::EFAULT)?;
-        if !f4.contains(PageTableFlags::PRESENT) || f4.contains(PageTableFlags::HUGE_PAGE) {
-            return Err(SyscallError::EFAULT);
-        }
-        let (f3, p2_phys) =
-            read_pte(p3_phys, usize::from(v.p3_index())).ok_or(SyscallError::EFAULT)?;
-        if !f3.contains(PageTableFlags::PRESENT) {
-            return Err(SyscallError::EFAULT);
-        }
-        let leaf_phys = if f3.contains(PageTableFlags::HUGE_PAGE) {
-            if f3.contains(PageTableFlags::NO_EXECUTE) || f3.contains(PageTableFlags::NO_CACHE) {
-                return Err(SyscallError::EACCES);
-            }
-            (p2_phys & !0x3fff_ffff) | (addr & 0x3fff_ffff)
-        } else {
-            let (f2, p1_phys) =
-                read_pte(p2_phys, usize::from(v.p2_index())).ok_or(SyscallError::EFAULT)?;
-            if !f2.contains(PageTableFlags::PRESENT) {
-                return Err(SyscallError::EFAULT);
-            }
-            if f2.contains(PageTableFlags::HUGE_PAGE) {
-                if f2.contains(PageTableFlags::NO_EXECUTE) || f2.contains(PageTableFlags::NO_CACHE)
-                {
-                    return Err(SyscallError::EACCES);
-                }
-                (p1_phys & !0x1f_ffff) | (addr & 0x1f_ffff)
-            } else {
-                let (f1, page_phys) =
-                    read_pte(p1_phys, usize::from(v.p1_index())).ok_or(SyscallError::EFAULT)?;
-                if !f1.contains(PageTableFlags::PRESENT) {
-                    return Err(SyscallError::EFAULT);
-                }
-                if f1.contains(PageTableFlags::NO_EXECUTE) || f1.contains(PageTableFlags::NO_CACHE)
-                {
-                    return Err(SyscallError::EACCES);
-                }
-                page_phys | (addr & 0xfff)
-            }
-        };
-
-        let phys = PhysAddr::try_new(leaf_phys).map_err(|_| SyscallError::EFAULT)?;
+        let (leaf_phys, text_end) = resolve_kernel_text_phys(addr)?;
+        let phys = x86_64::PhysAddr::try_new(leaf_phys).map_err(|_| SyscallError::EFAULT)?;
         let alias_va = mm::page_table::try_phys_to_virt(phys, 1)
             .ok_or(SyscallError::EFAULT)?
             .as_u64();
+        Ok((alias_va, text_end))
+    }
 
+    #[cfg(not(target_os = "none"))]
+    {
+        let alias_va = resolve_hosted_alias(addr).ok_or(SyscallError::EACCES)?;
+        Ok((alias_va, u64::MAX))
+    }
+}
+
+/// Validate a livepatch target against the shared kprobe/arch/livepatch blacklist
+/// and active kprobe slots so kprobes and livepatches stay strictly mutually exclusive.
+pub(crate) fn validate_livepatch_target(addr: u64) -> Result<(), SyscallError> {
+    if is_kprobe_blacklisted(addr) {
+        return Err(SyscallError::EACCES);
+    }
+    let _admin = KPROBE_ADMIN_LOCK.lock();
+    for slot in KPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
+            && slot.addr.load(Ordering::Acquire) == addr
+        {
+            return Err(SyscallError::EBUSY);
+        }
+    }
+    let _ = resolve_kernel_text_alias_va(addr)?;
+    Ok(())
+}
+
+/// Atomically inspect and patch a single byte in kernel `.text` through a
+/// temporary W^X-safe `RW+NX` text-poke mapping ([`mm::TEXT_POKE_WINDOW_VA`])
+/// without ever marking kernel `.text` or its `PML4[273]` direct-map alias
+/// writable.
+///
+/// Write access is established and verified BEFORE `before_write` runs.
+/// `before_write` runs under `KPROBE_ADMIN_LOCK` with local IRQs disabled after
+/// every blacklist, kprobe-exclusivity, page-table setup, and expected-byte
+/// check has passed, immediately before the atomic byte store.
+pub(crate) fn livepatch_text_poke_u8(
+    addr: u64,
+    expected: Option<u8>,
+    new_byte: u8,
+    mismatch_err: livepatch::Errno,
+    before_write: &dyn Fn(),
+) -> Result<u8, livepatch::Errno> {
+    if is_kprobe_blacklisted(addr) {
+        return Err(livepatch::Errno::EINVAL);
+    }
+    let _admin = KPROBE_ADMIN_LOCK.lock();
+    for slot in KPROBE_SLOTS.iter() {
+        if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
+            && slot.addr.load(Ordering::Acquire) == addr
+        {
+            return Err(livepatch::Errno::EBUSY);
+        }
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        let (leaf_phys, _) =
+            resolve_kernel_text_phys(addr).map_err(|_| livepatch::Errno::EINVAL)?;
+        let phys_page =
+            x86_64::PhysAddr::try_new(leaf_phys & !0xfff).map_err(|_| livepatch::Errno::EINVAL)?;
+        let page_off = leaf_phys & 0xfff;
+        mm::with_text_poke_page(phys_page, |poke_page_va| {
+            let poke_va = poke_page_va.as_u64().wrapping_add(page_off);
+            let was_irq = save_and_disable_irq();
+            let current = unsafe { core::ptr::read_volatile(poke_va as *const u8) };
+            let matches = match expected {
+                Some(exp) => current == exp,
+                None => current != INT3_OPCODE,
+            };
+            if !matches {
+                restore_irq(was_irq);
+                return Err(mismatch_err);
+            }
+            before_write();
+            unsafe {
+                patch_code_byte_atomic(poke_va, new_byte);
+            }
+            restore_irq(was_irq);
+            Ok(current)
+        })
+        .map_err(|err| match err {
+            mm::MapError::FrameAllocationFailed => livepatch::Errno::ENOMEM,
+            _ => livepatch::Errno::EINVAL,
+        })?
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let (alias_va, _) =
+            resolve_kernel_text_alias_va(addr).map_err(|_| livepatch::Errno::EINVAL)?;
+        let was_irq = save_and_disable_irq();
+        let current = unsafe { core::ptr::read_volatile(alias_va as *const u8) };
+        let matches = match expected {
+            Some(exp) => current == exp,
+            None => current != INT3_OPCODE,
+        };
+        if !matches {
+            restore_irq(was_irq);
+            return Err(mismatch_err);
+        }
+        before_write();
+        unsafe {
+            patch_code_byte_atomic(alias_va, new_byte);
+        }
+        restore_irq(was_irq);
+        Ok(current)
+    }
+}
+
+/// Resolve a validated kernel `.text` virtual address into its RW+NX direct-map
+/// alias address without ever marking kernel `.text` writable.
+fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallError> {
+    let (alias_va, text_end) = resolve_kernel_text_alias_va(addr)?;
+
+    #[cfg(target_os = "none")]
+    {
         let mut opcode_buf = [0u8; 6];
         let mut opcode_len = 0usize;
         for i in 0..opcode_buf.len() {
@@ -587,7 +731,7 @@ fn validate_and_resolve_kprobe_alias(addr: u64) -> Result<(u64, u8), SyscallErro
 
     #[cfg(not(target_os = "none"))]
     {
-        let alias_va = resolve_hosted_alias(addr).ok_or(SyscallError::EACCES)?;
+        let _ = text_end;
         let mut opcode_buf = [0u8; 6];
         let mut opcode_len = 0usize;
         for i in 0..opcode_buf.len() {
@@ -880,6 +1024,10 @@ pub fn install_int3_kprobe(
         return Err(SyscallError::EOPNOTSUPP);
     }
     let _admin = KPROBE_ADMIN_LOCK.lock();
+
+    if livepatch::is_target_registered(addr as usize) {
+        return Err(SyscallError::EBUSY);
+    }
 
     for slot in KPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
@@ -2601,6 +2749,28 @@ mod tests {
             install_int3_kprobe("kp_dup", "kp_sym", 0, base + 4, ProbeKind::Entry, 0).err(),
             Some(SyscallError::EBUSY)
         );
+        // Livepatch targeting an address with an armed kprobe must fail with EBUSY.
+        assert_eq!(
+            validate_livepatch_target(base + 4).err(),
+            Some(SyscallError::EBUSY)
+        );
+        let armed_called = core::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            livepatch_text_poke_u8(
+                base + 4,
+                None,
+                INT3_OPCODE,
+                livepatch::Errno::EBUSY,
+                &|| {
+                    armed_called.store(true, Ordering::SeqCst);
+                }
+            ),
+            Err(livepatch::Errno::EBUSY)
+        );
+        assert!(
+            !armed_called.load(Ordering::SeqCst),
+            "before_write must not run when kprobe occupies target"
+        );
 
         // 3. Simulate `#BP` hit at `(base + 4) + 1`: rewinds RIP, restores `0x55`, sets TF=1, IF=0.
         let regs = ProbePtRegs {
@@ -2632,6 +2802,69 @@ mod tests {
 
         // 5. Remove kprobe: restores original `0x55`.
         remove_int3_kprobe(kp_id).expect("remove kprobe");
+        assert_eq!(
+            unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
+            0x55
+        );
+
+        // 5b. Livepatch alias text-poke installs `0xCC`, rejects double-poke and wrong expected byte
+        //     without invoking `before_write`, and cleanly restores `0x55`.
+        assert!(validate_livepatch_target(base + 4).is_ok());
+        let armed_ok = core::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            livepatch_text_poke_u8(
+                base + 4,
+                None,
+                INT3_OPCODE,
+                livepatch::Errno::EBUSY,
+                &|| {
+                    armed_ok.store(true, Ordering::SeqCst);
+                }
+            ),
+            Ok(0x55)
+        );
+        assert!(armed_ok.load(Ordering::SeqCst));
+        assert_eq!(
+            unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
+            INT3_OPCODE
+        );
+        let armed_fail = core::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            livepatch_text_poke_u8(
+                base + 4,
+                None,
+                INT3_OPCODE,
+                livepatch::Errno::EBUSY,
+                &|| {
+                    armed_fail.store(true, Ordering::SeqCst);
+                }
+            ),
+            Err(livepatch::Errno::EBUSY)
+        );
+        assert!(!armed_fail.load(Ordering::SeqCst));
+        assert_eq!(
+            livepatch_text_poke_u8(
+                base + 4,
+                Some(0x90),
+                0x55,
+                livepatch::Errno::EINVAL,
+                &|| {
+                    armed_fail.store(true, Ordering::SeqCst);
+                }
+            ),
+            Err(livepatch::Errno::EINVAL)
+        );
+        assert!(!armed_fail.load(Ordering::SeqCst));
+        assert_eq!(
+            livepatch_text_poke_u8(
+                base + 4,
+                Some(INT3_OPCODE),
+                0x55,
+                livepatch::Errno::EINVAL,
+                &|| {},
+            ),
+            Ok(INT3_OPCODE)
+        );
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
             0x55

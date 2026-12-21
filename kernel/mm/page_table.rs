@@ -71,6 +71,27 @@ pub const MAX_BPF_JIT_PAGES: usize = 8;
 const _: () = assert!(PHYSICAL_MEMORY_OFFSET + MAX_DIRECT_MAP_LIMIT <= BPF_JIT_REGION_BASE);
 const _: () = assert!(BPF_JIT_REGION_END <= KSTACK_REGION_BASE);
 
+/// Dedicated high-half virtual window for W^X-sealed livepatch handler blobs
+/// (`PML4[511]/PDPT[505]`, disjoint from `BPF_JIT_REGION` and strictly below
+/// `KSTACK_REGION_BASE`, absent from user KPTI entry islands).
+pub const KPATCH_EXEC_REGION_BASE: u64 = 0xffff_fffe_4100_0000;
+pub const KPATCH_EXEC_REGION_PAGES: usize = 1024;
+pub const KPATCH_EXEC_REGION_END: u64 =
+    KPATCH_EXEC_REGION_BASE + (KPATCH_EXEC_REGION_PAGES as u64) * 4096;
+pub const MAX_KPATCH_EXEC_PAGES: usize = 16;
+const _: () = assert!(BPF_JIT_REGION_END <= KPATCH_EXEC_REGION_BASE);
+const _: () = assert!(KPATCH_EXEC_REGION_END <= KSTACK_REGION_BASE);
+
+/// Dedicated 4 KiB high-half temporary `RW+NX` window for atomic kernel `.text`
+/// byte patching (`PML4[511]/PDPT[505]`, disjoint from `KPATCH_EXEC_REGION` and
+/// strictly below `KSTACK_REGION_BASE`). Mapped only for the duration of one
+/// serialized text-poke under `TEXT_POKE_LOCK` and unmapped + TLB-flushed
+/// immediately afterward so kernel `.text` stays `R-X` and its direct-map alias
+/// stays `RO+NX`.
+pub const TEXT_POKE_WINDOW_VA: u64 = 0xffff_fffe_4200_0000;
+const _: () = assert!(KPATCH_EXEC_REGION_END <= TEXT_POKE_WINDOW_VA);
+const _: () = assert!(TEXT_POKE_WINDOW_VA + 4096 <= KSTACK_REGION_BASE);
+
 /// LEAD-KSTACK-WINDOW-1: the per-PID kernel-stack region, PML4[511]
 /// PDPT[506..=507]: `[KSTACK_REGION_BASE, KSTACK_REGION_END)`. The fixed
 /// high-half windows (MMIO, framebuffer, boot and per-CPU stacks, kernel image,
@@ -8005,6 +8026,604 @@ impl Drop for KernelJitExecRegion {
             }
             free_bpf_jit_va_slots(self.start_slot, self.page_count);
         }
+    }
+}
+
+// ============================================================================
+// W^X-Sealed Executable Mapping Region for Signed Livepatch Handlers
+// ============================================================================
+
+#[cfg(target_os = "none")]
+const MAX_KPATCH_EXEC_ALLOCS: usize = 64;
+
+#[cfg(target_os = "none")]
+#[derive(Clone, Copy)]
+struct KpatchExecRecord {
+    virt_base: u64,
+    requested_len: usize,
+    page_count: usize,
+    start_slot: usize,
+    phys_frames: [u64; MAX_KPATCH_EXEC_PAGES],
+    demoted_low_alias: [bool; MAX_KPATCH_EXEC_PAGES],
+    aliases_demoted: bool,
+    sealed: bool,
+}
+
+#[cfg(target_os = "none")]
+static KPATCH_EXEC_SLOT_BITMAP: Mutex<[u64; KPATCH_EXEC_REGION_PAGES / 64]> =
+    Mutex::new([0u64; KPATCH_EXEC_REGION_PAGES / 64]);
+
+#[cfg(target_os = "none")]
+static KPATCH_EXEC_TABLE: Mutex<[Option<KpatchExecRecord>; MAX_KPATCH_EXEC_ALLOCS]> =
+    Mutex::new([None; MAX_KPATCH_EXEC_ALLOCS]);
+
+#[cfg(target_os = "none")]
+fn alloc_kpatch_va_slots(pages: usize) -> Option<usize> {
+    if pages == 0 || pages > MAX_KPATCH_EXEC_PAGES {
+        return None;
+    }
+    let mut bitmap = KPATCH_EXEC_SLOT_BITMAP.lock();
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    for slot in 0..KPATCH_EXEC_REGION_PAGES {
+        let word = slot / 64;
+        let bit = slot % 64;
+        if (bitmap[word] & (1u64 << bit)) == 0 {
+            if run_len == 0 {
+                run_start = slot;
+            }
+            run_len += 1;
+            if run_len == pages {
+                for s in run_start..(run_start + pages) {
+                    bitmap[s / 64] |= 1u64 << (s % 64);
+                }
+                return Some(run_start);
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "none")]
+fn free_kpatch_va_slots(start_slot: usize, pages: usize) {
+    let mut bitmap = KPATCH_EXEC_SLOT_BITMAP.lock();
+    for s in start_slot..(start_slot + pages).min(KPATCH_EXEC_REGION_PAGES) {
+        bitmap[s / 64] &= !(1u64 << (s % 64));
+    }
+}
+
+/// Allocate writable, non-executable (`RW+NX`) pages inside `KPATCH_EXEC_REGION`
+/// padded with `0xCC` (`INT3`) so callers can copy signed handler code before
+/// sealing the mapping to strictly `R-X` via [`seal_kpatch_exec_rx`].
+pub fn alloc_kpatch_exec_rw(len: usize) -> Result<usize, MapError> {
+    if len == 0 {
+        return Err(MapError::InvalidRange);
+    }
+    let pages = len.div_ceil(4096);
+    if pages > MAX_KPATCH_EXEC_PAGES {
+        return Err(MapError::InvalidRange);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = pages;
+        Err(MapError::InvalidRange)
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        // Reserve a table slot upfront so we cannot leak or fail after mapping.
+        let table_idx = {
+            let mut tbl = KPATCH_EXEC_TABLE.lock();
+            let Some(idx) = tbl.iter().position(|e| e.is_none()) else {
+                return Err(MapError::FrameAllocationFailed);
+            };
+            // Placeholder sentinel while allocation is in progress (virt_base == 0).
+            tbl[idx] = Some(KpatchExecRecord {
+                virt_base: 0,
+                requested_len: 0,
+                page_count: 0,
+                start_slot: 0,
+                phys_frames: [0u64; MAX_KPATCH_EXEC_PAGES],
+                demoted_low_alias: [false; MAX_KPATCH_EXEC_PAGES],
+                aliases_demoted: false,
+                sealed: false,
+            });
+            idx
+        };
+
+        let mut phys_frames = [0u64; MAX_KPATCH_EXEC_PAGES];
+        let dm_limit = direct_map_limit();
+
+        for i in 0..pages {
+            let Some(frame) = crate::buddy_allocator::alloc_physical_pages(1) else {
+                for &p in &phys_frames[..i] {
+                    unsafe {
+                        let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                        core::ptr::write_bytes(ptr, 0, 4096);
+                        crate::buddy_allocator::free_physical_pages(
+                            PhysFrame::containing_address(PhysAddr::new(p)),
+                            1,
+                        );
+                    }
+                }
+                KPATCH_EXEC_TABLE.lock()[table_idx] = None;
+                return Err(MapError::FrameAllocationFailed);
+            };
+            let phys = frame.start_address().as_u64();
+            if phys >= dm_limit {
+                crate::buddy_allocator::free_physical_pages(frame, 1);
+                for &p in &phys_frames[..i] {
+                    unsafe {
+                        let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                        core::ptr::write_bytes(ptr, 0, 4096);
+                        crate::buddy_allocator::free_physical_pages(
+                            PhysFrame::containing_address(PhysAddr::new(p)),
+                            1,
+                        );
+                    }
+                }
+                KPATCH_EXEC_TABLE.lock()[table_idx] = None;
+                return Err(MapError::InvalidRange);
+            }
+            phys_frames[i] = phys;
+            unsafe {
+                let dst = phys_to_virt(PhysAddr::new(phys)).as_mut_ptr::<u8>();
+                core::ptr::write_bytes(dst, 0xCC, 4096);
+            }
+        }
+
+        let Some(start_slot) = alloc_kpatch_va_slots(pages) else {
+            for &p in &phys_frames[..pages] {
+                unsafe {
+                    let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                    core::ptr::write_bytes(ptr, 0, 4096);
+                    crate::buddy_allocator::free_physical_pages(
+                        PhysFrame::containing_address(PhysAddr::new(p)),
+                        1,
+                    );
+                }
+            }
+            KPATCH_EXEC_TABLE.lock()[table_idx] = None;
+            return Err(MapError::FrameAllocationFailed);
+        };
+        let virt_base = KPATCH_EXEC_REGION_BASE + (start_slot as u64) * 4096;
+
+        let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let (mapped_pages, map_err) = interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            let mut frame_alloc = crate::memory::FrameAllocator::new();
+            let mut mapped = 0usize;
+            for i in 0..pages {
+                let va = VirtAddr::new(virt_base + (i as u64) * 4096);
+                if let Err(e) = ensure_pte_level_on_root(
+                    root_phys,
+                    Page::<Size4KiB>::containing_address(va),
+                    &mut frame_alloc,
+                ) {
+                    return (mapped, Some(e));
+                }
+                match pte_entry_mut_4k_on_root(root_phys, va) {
+                    Ok(pte) => {
+                        pte.set_addr(PhysAddr::new(phys_frames[i]), rw_nx);
+                        mapped = i + 1;
+                    }
+                    Err(e) => return (mapped, Some(e)),
+                }
+            }
+            (mapped, None)
+        });
+
+        if let Some(err) = map_err {
+            if mapped_pages > 0 {
+                interrupts::without_interrupts(|| unsafe {
+                    let _pt_guard = lock_kernel_pt();
+                    let root_phys = edit_root(kpti_root_pair());
+                    for i in 0..mapped_pages {
+                        let va = VirtAddr::new(virt_base + (i as u64) * 4096);
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, va) {
+                            pte.set_unused();
+                        }
+                    }
+                });
+                crate::tlb_shootdown::flush_all_address_spaces();
+            }
+            free_kpatch_va_slots(start_slot, pages);
+            for &p in &phys_frames[..pages] {
+                unsafe {
+                    let ptr = phys_to_virt(PhysAddr::new(p)).as_mut_ptr::<u8>();
+                    core::ptr::write_bytes(ptr, 0, 4096);
+                    crate::buddy_allocator::free_physical_pages(
+                        PhysFrame::containing_address(PhysAddr::new(p)),
+                        1,
+                    );
+                }
+            }
+            KPATCH_EXEC_TABLE.lock()[table_idx] = None;
+            return Err(err);
+        }
+
+        crate::tlb_shootdown::flush_all_address_spaces();
+        KPATCH_EXEC_TABLE.lock()[table_idx] = Some(KpatchExecRecord {
+            virt_base,
+            requested_len: len,
+            page_count: pages,
+            start_slot,
+            phys_frames,
+            demoted_low_alias: [false; MAX_KPATCH_EXEC_PAGES],
+            aliases_demoted: false,
+            sealed: false,
+        });
+        Ok(virt_base as usize)
+    }
+}
+
+/// Transition a livepatch handler region from `RW+NX` to strictly `R-X` with
+/// zero W+X overlap: first demote every linear alias and the region itself to
+/// `RO+NX`, shoot down TLBs across all CPUs, then expose `KPATCH_EXEC_REGION`
+/// strictly `R-X` and shoot down TLBs again.
+pub fn seal_kpatch_exec_rx(addr: usize, len: usize) -> Result<(), MapError> {
+    if addr == 0 || len == 0 {
+        return Err(MapError::InvalidRange);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        Err(MapError::InvalidRange)
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        // Detach the matching unsealed record so no concurrent seal/free can race,
+        // while keeping the table slot reserved via a sentinel (`virt_base == 0`).
+        let (table_idx, mut rec) = {
+            let mut tbl = KPATCH_EXEC_TABLE.lock();
+            let Some(idx) = tbl.iter().position(|e| {
+                e.is_some_and(|r| r.virt_base == addr as u64 && r.requested_len == len && !r.sealed)
+            }) else {
+                return Err(MapError::InvalidRange);
+            };
+            let taken = tbl[idx].unwrap();
+            tbl[idx] = Some(KpatchExecRecord {
+                virt_base: 0,
+                requested_len: 0,
+                page_count: 0,
+                start_slot: 0,
+                phys_frames: [0u64; MAX_KPATCH_EXEC_PAGES],
+                demoted_low_alias: [false; MAX_KPATCH_EXEC_PAGES],
+                aliases_demoted: false,
+                sealed: false,
+            });
+            (idx, taken)
+        };
+
+        let pages = rec.page_count;
+        let ro_nx = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+        let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+
+        // Phase 1: ensure 4 KiB PTEs for linear aliases and demote all aliases + exec VA to RO+NX.
+        let (demoted_pages, mut phase_err) = interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            let mut frame_alloc = crate::memory::FrameAllocator::new();
+            for i in 0..pages {
+                let phys = rec.phys_frames[i];
+                let direct_va = phys_to_virt(PhysAddr::new(phys));
+                if let Err(e) = ensure_pte_level_on_root(
+                    root_phys,
+                    Page::<Size4KiB>::containing_address(direct_va),
+                    &mut frame_alloc,
+                ) {
+                    return (0usize, Some(e));
+                }
+                if phys < DEFAULT_DIRECT_MAP_LIMIT {
+                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                    if is_va_mapped_writable_on_root(root_phys, low_alias_va) {
+                        if let Err(e) = ensure_pte_level_on_root(
+                            root_phys,
+                            Page::<Size4KiB>::containing_address(low_alias_va),
+                            &mut frame_alloc,
+                        ) {
+                            return (0usize, Some(e));
+                        }
+                        rec.demoted_low_alias[i] = true;
+                    }
+                }
+            }
+            let mut demoted = 0usize;
+            for i in 0..pages {
+                let phys = rec.phys_frames[i];
+                let direct_va = phys_to_virt(PhysAddr::new(phys));
+                match pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                    Ok(pte) => pte.set_addr(PhysAddr::new(phys), ro_nx),
+                    Err(e) => return (demoted, Some(e)),
+                }
+                if rec.demoted_low_alias[i] {
+                    let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                    match pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                        Ok(low_pte) => low_pte.set_addr(PhysAddr::new(phys), ro_nx),
+                        Err(e) => {
+                            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                                pte.set_addr(PhysAddr::new(phys), rw_nx);
+                            }
+                            return (demoted, Some(e));
+                        }
+                    }
+                }
+                let exec_va = VirtAddr::new(rec.virt_base + (i as u64) * 4096);
+                match pte_entry_mut_4k_on_root(root_phys, exec_va) {
+                    Ok(exec_pte) => exec_pte.set_addr(PhysAddr::new(phys), ro_nx),
+                    Err(e) => {
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                            pte.set_addr(PhysAddr::new(phys), rw_nx);
+                        }
+                        if rec.demoted_low_alias[i] {
+                            let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                            if let Ok(low_pte) = pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                                low_pte.set_addr(PhysAddr::new(phys), rw_nx);
+                            }
+                        }
+                        return (demoted, Some(e));
+                    }
+                }
+                demoted = i + 1;
+            }
+            (demoted, None)
+        });
+
+        let mut sealed_rx_pages = 0usize;
+        if phase_err.is_none() {
+            // Shoot down all CPUs while every alias and exec VA is RO+NX (zero W+X overlap).
+            crate::tlb_shootdown::flush_all_address_spaces();
+
+            // Phase 2: transition KPATCH_EXEC_REGION PTEs strictly to R-X.
+            let (mapped, err) = interrupts::without_interrupts(|| unsafe {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
+                let rx_flags = PageTableFlags::PRESENT;
+                let mut mapped = 0usize;
+                for i in 0..pages {
+                    let phys = rec.phys_frames[i];
+                    let exec_va = VirtAddr::new(rec.virt_base + (i as u64) * 4096);
+                    match pte_entry_mut_4k_on_root(root_phys, exec_va) {
+                        Ok(pte) => {
+                            pte.set_addr(PhysAddr::new(phys), rx_flags);
+                            mapped = i + 1;
+                        }
+                        Err(e) => return (mapped, Some(e)),
+                    }
+                }
+                (mapped, None)
+            });
+            sealed_rx_pages = mapped;
+            phase_err = err;
+        }
+
+        if let Some(err) = phase_err {
+            if sealed_rx_pages > 0 {
+                interrupts::without_interrupts(|| unsafe {
+                    let _pt_guard = lock_kernel_pt();
+                    let root_phys = edit_root(kpti_root_pair());
+                    for i in 0..sealed_rx_pages {
+                        let phys = rec.phys_frames[i];
+                        let exec_va = VirtAddr::new(rec.virt_base + (i as u64) * 4096);
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, exec_va) {
+                            pte.set_addr(PhysAddr::new(phys), ro_nx);
+                        }
+                    }
+                });
+                crate::tlb_shootdown::flush_all_address_spaces();
+            }
+            if demoted_pages > 0 {
+                interrupts::without_interrupts(|| unsafe {
+                    let _pt_guard = lock_kernel_pt();
+                    let root_phys = edit_root(kpti_root_pair());
+                    for i in 0..demoted_pages {
+                        let phys = rec.phys_frames[i];
+                        let direct_va = phys_to_virt(PhysAddr::new(phys));
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                            pte.set_addr(PhysAddr::new(phys), rw_nx);
+                        }
+                        if rec.demoted_low_alias[i] {
+                            let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                            if let Ok(low_pte) = pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                                low_pte.set_addr(PhysAddr::new(phys), rw_nx);
+                            }
+                        }
+                        let exec_va = VirtAddr::new(rec.virt_base + (i as u64) * 4096);
+                        if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, exec_va) {
+                            pte.set_addr(PhysAddr::new(phys), rw_nx);
+                        }
+                    }
+                });
+                crate::tlb_shootdown::flush_all_address_spaces();
+            }
+            rec.demoted_low_alias = [false; MAX_KPATCH_EXEC_PAGES];
+            rec.aliases_demoted = false;
+            rec.sealed = false;
+            KPATCH_EXEC_TABLE.lock()[table_idx] = Some(rec);
+            return Err(err);
+        }
+
+        crate::tlb_shootdown::flush_all_address_spaces();
+        rec.aliases_demoted = true;
+        rec.sealed = true;
+        KPATCH_EXEC_TABLE.lock()[table_idx] = Some(rec);
+        Ok(())
+    }
+}
+
+/// Unmap, wipe, and return a previously allocated livepatch handler region.
+pub fn free_kpatch_exec(addr: usize, len: usize) {
+    if addr == 0 || len == 0 {
+        return;
+    }
+
+    #[cfg(target_os = "none")]
+    unsafe {
+        let Some(rec) = ({
+            let mut tbl = KPATCH_EXEC_TABLE.lock();
+            tbl.iter()
+                .position(|e| {
+                    e.is_some_and(|r| r.virt_base == addr as u64 && r.requested_len == len)
+                })
+                .and_then(|idx| tbl[idx].take())
+        }) else {
+            return;
+        };
+
+        // Step 1: unmap KPATCH_EXEC_REGION PTEs and broadcast TLB shootdown.
+        interrupts::without_interrupts(|| {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            for i in 0..rec.page_count {
+                let exec_va = VirtAddr::new(rec.virt_base + (i as u64) * 4096);
+                if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, exec_va) {
+                    pte.set_unused();
+                }
+            }
+        });
+        crate::tlb_shootdown::flush_all_address_spaces();
+
+        // Step 2: restore demoted linear aliases to RW+NX before wiping/freeing frames.
+        if rec.aliases_demoted {
+            interrupts::without_interrupts(|| {
+                let _pt_guard = lock_kernel_pt();
+                let root_phys = edit_root(kpti_root_pair());
+                let rw_nx =
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+                for i in 0..rec.page_count {
+                    let phys = rec.phys_frames[i];
+                    let direct_va = phys_to_virt(PhysAddr::new(phys));
+                    if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, direct_va) {
+                        pte.set_addr(PhysAddr::new(phys), rw_nx);
+                    }
+                    if rec.demoted_low_alias[i] {
+                        let low_alias_va = VirtAddr::new(KERNEL_VIRT_BASE + phys);
+                        if let Ok(low_pte) = pte_entry_mut_4k_on_root(root_phys, low_alias_va) {
+                            low_pte.set_addr(PhysAddr::new(phys), rw_nx);
+                        }
+                    }
+                }
+            });
+            crate::tlb_shootdown::flush_all_address_spaces();
+        }
+
+        // Step 3: wipe code bytes and return physical frames + VA slots.
+        for i in 0..rec.page_count {
+            let phys = rec.phys_frames[i];
+            let ptr = phys_to_virt(PhysAddr::new(phys)).as_mut_ptr::<u8>();
+            core::ptr::write_bytes(ptr, 0, 4096);
+            crate::buddy_allocator::free_physical_pages(
+                PhysFrame::containing_address(PhysAddr::new(phys)),
+                1,
+            );
+        }
+        free_kpatch_va_slots(rec.start_slot, rec.page_count);
+    }
+}
+
+// ============================================================================
+// Temporary W^X-Safe Text-Poke Window for Kernel `.text` Patching
+// ============================================================================
+
+#[cfg(target_os = "none")]
+static TEXT_POKE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Pre-allocate the page-table hierarchy backing [`TEXT_POKE_WINDOW_VA`] while
+/// leaving the leaf PTE unmapped (`!PRESENT`).
+///
+/// Called during livepatch subsystem initialization so subsequent text-pokes
+/// (including emergency rollback) do not need to allocate intermediate tables.
+pub fn prepare_text_poke_window() -> Result<(), MapError> {
+    #[cfg(not(target_os = "none"))]
+    {
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        let _poke_guard = TEXT_POKE_LOCK.lock();
+        interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            let mut frame_alloc = crate::memory::FrameAllocator::new();
+            let poke_va = VirtAddr::new(TEXT_POKE_WINDOW_VA);
+            ensure_pte_level_on_root(
+                root_phys,
+                Page::<Size4KiB>::containing_address(poke_va),
+                &mut frame_alloc,
+            )
+        })
+    }
+}
+
+/// Temporarily map a 4 KiB physical page `phys_page` as `RW+NX` at
+/// [`TEXT_POKE_WINDOW_VA`], execute `f` against that writable window, and
+/// unconditionally unmap the window + flush TLBs before returning.
+///
+/// Kernel `.text` remains strictly `R-X` and its `PML4[273]` direct-map alias
+/// remains strictly `RO+NX` under `CR0.WP`. If page-table setup fails, `f` is
+/// never invoked.
+pub fn with_text_poke_page<T, E>(
+    phys_page: PhysAddr,
+    f: impl FnOnce(VirtAddr) -> Result<T, E>,
+) -> Result<Result<T, E>, MapError> {
+    let phys_u64 = phys_page.as_u64();
+    if (phys_u64 & 0xfff) != 0 || phys_u64 >= direct_map_limit() {
+        return Err(MapError::InvalidRange);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = f;
+        Err(MapError::InvalidRange)
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        let _poke_guard = TEXT_POKE_LOCK.lock();
+        let can_broadcast_tlb = interrupts::are_enabled();
+        let poke_va = VirtAddr::new(TEXT_POKE_WINDOW_VA);
+        let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+
+        // Establish write access BEFORE running `f` so callers never arm `#BP`
+        // state if preparation fails.
+        interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            let mut frame_alloc = crate::memory::FrameAllocator::new();
+            ensure_pte_level_on_root(
+                root_phys,
+                Page::<Size4KiB>::containing_address(poke_va),
+                &mut frame_alloc,
+            )?;
+            let pte = pte_entry_mut_4k_on_root(root_phys, poke_va)?;
+            pte.set_addr(phys_page, rw_nx);
+            x86_64::instructions::tlb::flush(poke_va);
+            Ok::<(), MapError>(())
+        })?;
+
+        let res = f(poke_va);
+
+        // Always revoke the temporary writable mapping and flush TLBs before
+        // releasing `TEXT_POKE_LOCK` (even if `f` returned `Err`).
+        interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, poke_va) {
+                pte.set_unused();
+            }
+            x86_64::instructions::tlb::flush(poke_va);
+        });
+        if can_broadcast_tlb {
+            crate::tlb_shootdown::flush_all_address_spaces();
+        }
+
+        Ok(res)
     }
 }
 

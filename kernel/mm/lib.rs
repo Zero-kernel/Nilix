@@ -119,14 +119,16 @@ pub use page_cache::{
     PAGE_CACHE_CGROUP_CHARGE_BYTES, PAGE_CACHE_MAX_PAGES, PAGE_SIZE, PRESSURE_HANDLER,
 };
 pub use page_table::{
-    as_pt_lock_shard, checked_physical_range, direct_map_limit, map_bpf_jit_code, map_mmio,
-    phys_to_virt, pt_lock_owner_cpu, register_boot_root, try_phys_to_virt, unmap_mmio,
+    alloc_kpatch_exec_rw, as_pt_lock_shard, checked_physical_range, direct_map_limit,
+    free_kpatch_exec, map_bpf_jit_code, map_mmio, phys_to_virt, prepare_text_poke_window,
+    pt_lock_owner_cpu, register_boot_root, seal_kpatch_exec_rx, try_phys_to_virt, unmap_mmio,
     virt_to_phys_direct, with_as_pt_lock, with_current_manager, with_kernel_manager,
-    with_kernel_pt_lock, BatchMapUserError, KernelJitExecRegion, MapError, PageTableManager,
-    UnmapError, UpdateFlagsError, UserLeafEntry, AS_PT_LOCK_SHARDS, BPF_JIT_REGION_BASE,
-    BPF_JIT_REGION_END, BPF_JIT_REGION_PAGES, DEFAULT_DIRECT_MAP_LIMIT, DIRECT_MAP_PML4_INDEX,
-    KERNEL_VIRT_BASE, KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_BPF_JIT_PAGES,
-    MAX_DIRECT_MAP_LIMIT, PHYSICAL_MEMORY_OFFSET,
+    with_kernel_pt_lock, with_text_poke_page, BatchMapUserError, KernelJitExecRegion, MapError,
+    PageTableManager, UnmapError, UpdateFlagsError, UserLeafEntry, AS_PT_LOCK_SHARDS,
+    BPF_JIT_REGION_BASE, BPF_JIT_REGION_END, BPF_JIT_REGION_PAGES, DEFAULT_DIRECT_MAP_LIMIT,
+    DIRECT_MAP_PML4_INDEX, KERNEL_VIRT_BASE, KPATCH_EXEC_REGION_BASE, KPATCH_EXEC_REGION_END,
+    KPATCH_EXEC_REGION_PAGES, KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_BPF_JIT_PAGES,
+    MAX_DIRECT_MAP_LIMIT, MAX_KPATCH_EXEC_PAGES, PHYSICAL_MEMORY_OFFSET, TEXT_POKE_WINDOW_VA,
 };
 pub use rmap::{
     rmap_add, rmap_clone_from_parent_batch, rmap_collect_for_frame, rmap_collect_for_frame_checked,

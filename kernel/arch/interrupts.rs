@@ -2109,6 +2109,15 @@ extern "C" fn breakpoint_handler(
     clac_if_smap();
     INTERRUPT_STATS.breakpoint.fetch_add(1, Ordering::Relaxed);
     if (stack_frame.code_segment.0 & 3) == 0 {
+        // Ring-0 signed livepatch `int3` detour dispatch (mutually exclusive with kprobes).
+        if kernel_core::livepatch_ops::has_active_livepatches() {
+            if let Some(new_rip) = kernel_core::livepatch_ops::handle_livepatch_breakpoint(
+                stack_frame.instruction_pointer.as_u64(),
+            ) {
+                stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
+                return;
+            }
+        }
         // Ring-0 `int3` kprobe dispatch + single-step restore.
         if kernel_core::probes::has_active_int3_kprobes() {
             let regs = kernel_core::probes::ProbePtRegs {
