@@ -15299,25 +15299,27 @@ impl BpfMapState {
                 return Err(SyscallError::EOPNOTSUPP);
             }
             let is_lru = self.map_type == BPF_MAP_TYPE_LRU_HASH;
-            let (removed, retired_cap, retired_idx, retired_seq_idx) = {
+            let (entry_seq, removed, retired_cap, retired_idx, retired_seq_idx) = {
                 let mut entries = self.entries.lock();
                 if self.frozen.load(Ordering::Acquire) {
                     return Err(SyscallError::EPERM);
                 }
-                if entries.items.is_empty() {
+                let Some(pos) = entries.next_hash_batch_pos(cursor)? else {
                     return Ok(None);
-                }
-                // O(1) tail pop avoids shifting the whole hash backing on every step.
-                let last = entries.items.len() - 1;
-                key_out.copy_from_slice(entries.items.as_slice()[last].key.as_slice());
-                val_out.copy_from_slice(entries.items.as_slice()[last].val.as_slice());
-                entries.swap_remove_hash_at(last, is_lru)
+                };
+                let entry = &entries.items.as_slice()[pos];
+                let seq = entry.seq;
+                key_out.copy_from_slice(entry.key.as_slice());
+                val_out.copy_from_slice(entry.val.as_slice());
+                let (removed, retired_cap, retired_idx, retired_seq_idx) =
+                    entries.swap_remove_hash_at(pos, is_lru);
+                (seq, removed, retired_cap, retired_idx, retired_seq_idx)
             };
             drop(removed);
             drop(retired_cap);
             drop(retired_idx);
             drop(retired_seq_idx);
-            return Ok(Some(0));
+            return Ok(Some(entry_seq));
         }
 
         if self.map_type == BPF_MAP_TYPE_PROG_ARRAY {
@@ -19230,6 +19232,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
                     return Err(SyscallError::EINVAL);
                 }
+                if req_count > BPF_MAX_ENTRIES_CAP {
+                    return Err(SyscallError::E2BIG);
+                }
                 let st = get_bpf_map_state_with_access(map_fd, true, is_delete)?;
                 if st.map_type == BPF_MAP_TYPE_RINGBUF {
                     return Err(SyscallError::EINVAL);
@@ -19253,11 +19258,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 let ksz = st.key_size as usize;
                 let vsz = st.storage_val_size();
-                let capped_req = req_count.min(BPF_MAX_ENTRIES_CAP);
-                let total_kbytes = (capped_req as usize)
+                let total_kbytes = (req_count as usize)
                     .checked_mul(ksz)
                     .ok_or(SyscallError::EFAULT)?;
-                let total_vbytes = (capped_req as usize)
+                let total_vbytes = (req_count as usize)
                     .checked_mul(vsz)
                     .ok_or(SyscallError::EFAULT)?;
                 validate_user_ptr_mut(keys_ptr, total_kbytes)?;
@@ -19285,7 +19289,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     .map_err(|_| SyscallError::ENOMEM)?;
 
                 let mut reached_end = false;
-                while done < capped_req {
+                while done < req_count {
                     let kdst = (keys_ptr as usize)
                         .checked_add((done as usize) * ksz)
                         .ok_or(SyscallError::EFAULT)? as *mut u8;
@@ -20082,27 +20086,43 @@ mod uring_wave4_tests {
             lru.lookup_and_delete_full_copy(&1u32.to_ne_bytes(), &mut val_out),
             Err(SyscallError::ENOENT)
         );
-        // Deleting batch step drains remaining entries in O(1) tail-pop order, then returns Ok(None).
+        // Deleting batch step honors `cursor` (returns each removed entry's `seq` and
+        // never deletes already-visited keys when continued from a non-zero/EOF cursor).
         assert_eq!(
             lru.update_copy(&5u32.to_ne_bytes(), &50u32.to_ne_bytes(), BPF_ANY),
             0
         );
-        let del_cur0 = lru
-            .batch_lookup_step(0, true, &mut bk, &mut bv)
-            .expect("batch delete 0")
-            .expect("popped tail key 5");
-        assert_eq!(del_cur0, 0);
+        // Peek key 4 with non-deleting lookup, then continue with deleting batch from key 4's
+        // cursor: only key 5 must be deleted, leaving key 4 intact, and continuing at key 5's
+        // EOF cursor must return Ok(None) without deleting key 4!
+        let peek4 = lru
+            .batch_lookup_step(0, false, &mut bk, &mut bv)
+            .expect("peek key 4")
+            .expect("key 4 present");
+        assert_eq!(u32::from_ne_bytes(bk), 4);
+        let del_cur5 = lru
+            .batch_lookup_step(peek4, true, &mut bk, &mut bv)
+            .expect("batch delete after key 4")
+            .expect("popped key 5");
+        assert!(del_cur5 > 0);
         assert_eq!(u32::from_ne_bytes(bk), 5);
         assert_eq!(u32::from_ne_bytes(bv), 50);
-        let del_cur1 = lru
+        assert_eq!(
+            lru.batch_lookup_step(del_cur5, true, &mut bk, &mut bv)
+                .expect("batch delete at EOF cursor"),
+            None
+        );
+        assert!(lru.lookup_copy(&4u32.to_ne_bytes(), &mut val_out));
+        // Now drain remaining key 4 from cursor 0.
+        let del_cur4 = lru
             .batch_lookup_step(0, true, &mut bk, &mut bv)
-            .expect("batch delete 1")
+            .expect("batch delete from 0")
             .expect("popped key 4");
-        assert_eq!(del_cur1, 0);
+        assert!(del_cur4 > 0);
         assert_eq!(u32::from_ne_bytes(bk), 4);
         assert_eq!(u32::from_ne_bytes(bv), 40);
         assert_eq!(
-            lru.batch_lookup_step(0, true, &mut bk, &mut bv)
+            lru.batch_lookup_step(del_cur4, true, &mut bk, &mut bv)
                 .expect("batch delete empty"),
             None
         );
