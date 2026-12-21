@@ -657,6 +657,7 @@ fn kswapd_sweep_domain_routing(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct KswapdFileLowState {
     skipped_in_sweep: bool,
+    unprotected_scanned: usize,
     unprotected_remaining: usize,
     breach_remaining: usize,
 }
@@ -673,8 +674,19 @@ impl KswapdFileLowState {
     }
 
     #[inline]
+    const fn pending_scans(&self) -> usize {
+        if self.breach_remaining > 0 {
+            self.breach_remaining
+        } else if self.skipped_in_sweep {
+            self.unprotected_remaining
+        } else {
+            0
+        }
+    }
+
+    #[inline]
     const fn has_pending_work(&self) -> bool {
-        self.breach_remaining > 0 || (self.skipped_in_sweep && self.unprotected_remaining > 0)
+        self.pending_scans() > 0
     }
 
     /// Update state after Pass 1 (`reclaim_pages_budgeted_with_low`), returning
@@ -702,18 +714,18 @@ impl KswapdFileLowState {
                 self.breach_remaining.saturating_sub(ordinary_scanned)
             };
             if self.breach_remaining == 0 {
-                self.skipped_in_sweep = false;
-                self.unprotected_remaining = 0;
+                self.reset();
             }
             return false;
         }
+        self.unprotected_scanned = self.unprotected_scanned.saturating_add(ordinary_scanned);
         if low_skipped > 0 {
             if !self.skipped_in_sweep {
                 self.skipped_in_sweep = true;
                 self.unprotected_remaining = if exhausted {
                     0
                 } else {
-                    live_inactive_file.saturating_sub(ordinary_scanned)
+                    live_inactive_file.saturating_sub(self.unprotected_scanned)
                 };
             } else {
                 self.unprotected_remaining = if exhausted {
@@ -745,6 +757,7 @@ impl KswapdFileLowState {
             self.reset();
         } else {
             self.skipped_in_sweep = false;
+            self.unprotected_scanned = 0;
             self.unprotected_remaining = 0;
             self.breach_remaining = live_inactive_file.saturating_sub(ordinary_scanned);
         }
@@ -1524,12 +1537,12 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 } else {
                     (0, 0)
                 };
-            if file_low_state.breach_remaining > 0 {
-                // Ensure the bounded 1-pass breach traversal finishes before
-                // the sweep declares file exhaustion and backs off.
-                sweep_budget.file_inactive = sweep_budget
-                    .file_inactive
-                    .max(file_low_state.breach_remaining);
+            let pending_low_scans = file_low_state.pending_scans();
+            if pending_low_scans > 0 {
+                // Ensure both the remaining unprotected pass (after a mid-sweep
+                // low skip) and the bounded 1-pass breach traversal finish
+                // before the sweep declares file exhaustion and backs off.
+                sweep_budget.file_inactive = sweep_budget.file_inactive.max(pending_low_scans);
             }
             sweep_budget.reconcile_live(
                 live_act,
@@ -2452,5 +2465,20 @@ mod tests {
         assert_eq!(ls_cont.breach_remaining, 45);
         assert!(!ls_cont.on_pass1(true, 0, 45, false, 0, 157));
         assert!(!ls_cont.has_pending_work());
+
+        // (d) 256 Inactive pages ordered tail-first as 128 memory.min then
+        //     128 memory.low (64-scan rounds): scans preceding the first low
+        //     skip in rounds 1-2 count toward the full 256-page unprotected
+        //     traversal, so round 4 finishes the unprotected pass and triggers
+        //     Pass 2 breach instead of resetting at FullBackoff indefinitely.
+        let mut ls_late = KswapdFileLowState::default();
+        assert!(!ls_late.on_pass1(false, 0, 64, false, 0, 256));
+        assert!(!ls_late.on_pass1(false, 0, 64, false, 0, 256));
+        assert!(!ls_late.on_pass1(false, 0, 64, false, 64, 256));
+        assert_eq!(ls_late.unprotected_remaining, 64);
+        assert!(ls_late.on_pass1(false, 0, 64, false, 64, 256));
+        ls_late.on_pass2(0, 64, false, 256);
+        assert!(ls_late.pass1_ignore_low());
+        assert_eq!(ls_late.pending_scans(), 192);
     }
 }
