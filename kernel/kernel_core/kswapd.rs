@@ -718,7 +718,16 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     file_budget == 0 && total_file > 0 && freed == 0 && anon_evict_budget > 0;
                 let age_budget = target.min((file_budget / 2).max(usize::from(file_budget > 0)));
                 let (aged_scanned, _aged_demoted) = mm::page_cache::age_active_pages(age_budget);
-                let evict_budget = file_budget.saturating_sub(aged_scanned);
+                let after_age_budget = file_budget.saturating_sub(aged_scanned);
+                // Periodically probe a bounded slice of `Unevictable` even on
+                // successful physical-pressure rounds, deducting the probe from
+                // `evict_budget` and charging it to `file_scanned` so unpinned
+                // cold pages return to `Inactive` tail instead of stranding
+                // behind a replenished working set.
+                let unev_probe_budget = (after_age_budget / 4).min(4);
+                let (unev_probed, unev_rescued) =
+                    mm::page_cache::probe_unevictable_budgeted(unev_probe_budget, true);
+                let evict_budget = after_age_budget.saturating_sub(unev_probed);
                 let file_target = target.saturating_sub(freed);
                 let out = mm::page_cache::reclaim_pages_budgeted_with_low(
                     file_target,
@@ -793,10 +802,12 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let more_work = out.contended
                     || !out.exhausted
                     || aged_scanned > 0
+                    || unev_rescued > 0
                     || out.promoted > 0
                     || anon_more_work
                     || flushed > 0;
                 let file_scanned = aged_scanned
+                    .saturating_add(unev_probed)
                     .saturating_add(out.scanned)
                     .saturating_add(extra_file_scanned)
                     .saturating_add(anon_evict_scanned);

@@ -2784,9 +2784,21 @@ impl GlobalPageCache {
         } else {
             self.lru.lock()
         };
+        let mut ws_guard = if nonblocking {
+            let Some(ws) = self.workingset.try_lock() else {
+                return (0, 0);
+            };
+            Some(ws)
+        } else {
+            None
+        };
         let res = lru.age_active(nr_to_scan);
         if res.1 > 0 {
-            self.workingset.lock().bump_age_by(res.1 as u64);
+            if let Some(mut ws) = ws_guard.take() {
+                ws.bump_age_by(res.1 as u64);
+            } else {
+                self.workingset.lock().bump_age_by(res.1 as u64);
+            }
             self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
             lru.clear_exhausted();
         }
@@ -2815,7 +2827,15 @@ impl GlobalPageCache {
         } else {
             self.lru.lock()
         };
-        let (probed, rescued) = lru.rescue_unpinned_to_circulation(max_probe);
+        let step = if lru.sweep_phase == SweepPhase::Unevictable && lru.sweep_remaining > 0 {
+            max_probe.min(lru.sweep_remaining)
+        } else {
+            max_probe
+        };
+        let (probed, rescued) = lru.rescue_unpinned_to_circulation(step);
+        if lru.sweep_phase == SweepPhase::Unevictable {
+            lru.sweep_remaining = lru.sweep_remaining.saturating_sub(probed);
+        }
         if rescued > 0 {
             // lint-fetch-add: allow (sweep invalidation epoch)
             self.sweep_epoch.fetch_add(1, Ordering::Release);
@@ -3653,6 +3673,7 @@ impl GlobalPageCache {
                 [const { None }; BATCH_CAP];
             let mut batch_len = 0usize;
             let mut done_all = false;
+            let mut contended = false;
 
             {
                 let want = (nr_to_reclaim - reclaimed).min(BATCH_CAP);
@@ -3664,10 +3685,15 @@ impl GlobalPageCache {
 
                 while cursor_bucket < PAGE_CACHE_INDEX_BUCKETS {
                     let Some(mut bucket) = self.index.bucket(cursor_bucket).try_write() else {
-                        return (reclaimed, true);
+                        contended = true;
+                        hit_budget_or_want = true;
+                        break;
                     };
                     let Some(mut lru) = self.lru.try_lock() else {
-                        return (reclaimed, true);
+                        drop(bucket);
+                        contended = true;
+                        hit_budget_or_want = true;
+                        break;
                     };
 
                     let lower = match cursor_key {
@@ -3715,26 +3741,36 @@ impl GlobalPageCache {
                     }
 
                     let mut removed_in_bucket = false;
-                    while bucket_evict_start < evict_len {
-                        let key = evict_keys[bucket_evict_start];
-                        if let Some(indexed_arc) = bucket.remove(&key) {
-                            self.index.total_len.fetch_sub(1, Ordering::AcqRel);
-                            self.index.pfn_remove(indexed_arc.pfn(), key);
-                            let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
-                            let lru_arc = lru.remove(lru_idx);
-                            debug_assert!(lru_arc.is_some());
-                            self.workingset.lock().record_eviction(
-                                indexed_arc.inode_id,
-                                indexed_arc.index,
-                                indexed_arc.owner_cgroup_id(),
-                            );
-                            batch[batch_len] = Some((indexed_arc, lru_arc));
-                            batch_len += 1;
-                            removed_in_bucket = true;
-                        } else {
-                            evict_low_breach[bucket_evict_start] = 0;
+                    if bucket_evict_start < evict_len {
+                        let Some(mut ws) = self.workingset.try_lock() else {
+                            evict_len = bucket_evict_start;
+                            drop(lru);
+                            drop(bucket);
+                            contended = true;
+                            hit_budget_or_want = true;
+                            break;
+                        };
+                        while bucket_evict_start < evict_len {
+                            let key = evict_keys[bucket_evict_start];
+                            if let Some(indexed_arc) = bucket.remove(&key) {
+                                self.index.total_len.fetch_sub(1, Ordering::AcqRel);
+                                self.index.pfn_remove(indexed_arc.pfn(), key);
+                                let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
+                                let lru_arc = lru.remove(lru_idx);
+                                debug_assert!(lru_arc.is_some());
+                                ws.record_eviction(
+                                    indexed_arc.inode_id,
+                                    indexed_arc.index,
+                                    indexed_arc.owner_cgroup_id(),
+                                );
+                                batch[batch_len] = Some((indexed_arc, lru_arc));
+                                batch_len += 1;
+                                removed_in_bucket = true;
+                            } else {
+                                evict_low_breach[bucket_evict_start] = 0;
+                            }
+                            bucket_evict_start += 1;
                         }
-                        bucket_evict_start += 1;
                     }
                     if removed_in_bucket {
                         lru.reset_sweep();
@@ -3765,6 +3801,10 @@ impl GlobalPageCache {
                 self.release_slot();
                 reclaimed += 1;
                 PAGES_RECLAIMED_TOTAL.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+            }
+
+            if contended {
+                return (reclaimed, true);
             }
 
             if reclaimed >= nr_to_reclaim {
@@ -4379,6 +4419,31 @@ impl GlobalPageCache {
             let evict_cgroup = owner_cg;
             let evict_pfn = page.pfn();
 
+            // In nonblocking reclaim, acquire `workingset` nonblockingly BEFORE
+            // committing the bucket removal so we never spin while holding both
+            // `bucket` and `lru`.
+            let mut ws_guard = if nonblocking {
+                let Some(ws) = self.workingset.try_lock() else {
+                    let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
+                    if persist_sweep && lru.sweep_phase == SweepPhase::Unevictable {
+                        lru.restore_detached_tail_to_unevictable(detached_idx, page);
+                    } else {
+                        lru.restore_detached_tail_to(detached_idx, page, was_active);
+                    }
+                    if persist_sweep {
+                        lru.sweep_remaining = lru.sweep_remaining.saturating_add(1);
+                    }
+                    self.sync_lru_counts(&lru);
+                    drop(lru);
+                    drop(bucket);
+                    contended = true;
+                    break;
+                };
+                Some(ws)
+            } else {
+                None
+            };
+
             let removed = bucket.remove(&(evict_inode, evict_index));
             debug_assert!(removed.is_some());
             if removed.is_some() {
@@ -4387,9 +4452,13 @@ impl GlobalPageCache {
             }
             let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
             lru.recycle_detached(detached_idx);
-            self.workingset
-                .lock()
-                .record_eviction(evict_inode, evict_index, evict_cgroup);
+            if let Some(mut ws) = ws_guard.take() {
+                ws.record_eviction(evict_inode, evict_index, evict_cgroup);
+            } else {
+                self.workingset
+                    .lock()
+                    .record_eviction(evict_inode, evict_index, evict_cgroup);
+            }
             lru.reset_sweep();
             let (_, rescued_to_circulation) = if !nonblocking
                 && !persist_sweep
@@ -10024,6 +10093,47 @@ mod tests {
 
         cache.retire_inode(0x9A01);
         cache.retire_inode(0x9A02);
+        assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn page_cache_nonblocking_reclaim_and_aging_report_contention_when_workingset_busy() {
+        let cache = GlobalPageCache::new_with_explicit_cap(32);
+        let p = find_or_create_page_in(
+            &cache,
+            0x9B01,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x130_0000),
+        )
+        .expect("insert page");
+        p.set_state(PageState::Uptodate);
+        drop(p);
+
+        // Hold `cache.workingset` on the current thread (simulating a racing
+        // `retire_inode` scanning the shadow table): every nonblocking aging
+        // and reclaim path MUST return contention immediately instead of
+        // spinning while holding `lru` / `bucket` locks.
+        {
+            let _ws_guard = cache.workingset.lock();
+            assert_eq!(cache.age_active(4, true), (0, 0));
+
+            let out = cache.shrink_nonblocking_budgeted_with_low(1, 16, false, false);
+            assert!(out.contended);
+            assert_eq!(out.reclaimed, 0);
+            assert_eq!(cache.stats().nr_pages, 1);
+
+            assert_eq!(cache.shrink_nonblocking(1), (0, true));
+            assert_eq!(cache.stats().nr_pages, 1);
+
+            assert_eq!(cache.shrink_nonblocking_for_oom(1), (0, true));
+            assert_eq!(cache.stats().nr_pages, 1);
+        }
+
+        // Once `workingset` is free, nonblocking reclaim immediately evicts it.
+        assert_eq!(cache.shrink_nonblocking(1), (1, false));
         assert_eq!(cache.stats().nr_pages, 0);
     }
 }
