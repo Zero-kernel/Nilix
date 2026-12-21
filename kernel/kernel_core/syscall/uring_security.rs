@@ -16475,8 +16475,9 @@ fn query_bpf_attachments(
                     };
                     for entry in reg.cgroup.as_slice() {
                         if entry.target == cur_target {
+                            let mode_flags = entry.flags & !BPF_F_REPLACE;
                             results
-                                .try_push((entry.prog.id, entry.flags))
+                                .try_push((entry.prog.id, mode_flags))
                                 .map_err(|_| SyscallError::ENOMEM)?;
                         }
                     }
@@ -16485,9 +16486,10 @@ fn query_bpf_attachments(
                 let reg = BPF_ATTACHMENTS.read();
                 for entry in reg.cgroup.as_slice() {
                     if entry.target == target {
-                        out_attach_flags |= entry.flags;
+                        let mode_flags = entry.flags & !BPF_F_REPLACE;
+                        out_attach_flags |= mode_flags;
                         results
-                            .try_push((entry.prog.id, entry.flags))
+                            .try_push((entry.prog.id, mode_flags))
                             .map_err(|_| SyscallError::ENOMEM)?;
                     }
                 }
@@ -16500,9 +16502,10 @@ fn query_bpf_attachments(
             let reg = BPF_ATTACHMENTS.read();
             for entry in reg.xdp.as_slice() {
                 if entry.target == target {
-                    out_attach_flags |= entry.flags;
+                    let mode_flags = entry.flags & !BPF_F_REPLACE;
+                    out_attach_flags |= mode_flags;
                     results
-                        .try_push((entry.prog.id, entry.flags))
+                        .try_push((entry.prog.id, mode_flags))
                         .map_err(|_| SyscallError::ENOMEM)?;
                 }
             }
@@ -18497,9 +18500,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let map_fd = attr.u32_at(36) as i32;
             let elem_flags = attr.u64_at(40);
             let flags = attr.u64_at(48);
-            if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
-                return Err(SyscallError::EINVAL);
-            }
             let write_count = |cnt: u32| -> Result<(), SyscallError> {
                 if size >= 36 {
                     let cnt_ptr = (attr_ptr as usize)
@@ -18511,6 +18511,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             };
             let mut done = 0u32;
             let res: Result<(), SyscallError> = (|| {
+                if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
+                    return Err(SyscallError::EINVAL);
+                }
                 let st = get_bpf_map_state_with_access(map_fd, true, is_delete)?;
                 if st.map_type == BPF_MAP_TYPE_RINGBUF {
                     return Err(SyscallError::EINVAL);
@@ -18614,9 +18617,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let map_fd = attr.u32_at(36) as i32;
             let elem_flags = attr.u64_at(40);
             let flags = attr.u64_at(48);
-            if elem_flags > BPF_EXIST || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
-                return Err(SyscallError::EINVAL);
-            }
             let write_count = |cnt: u32| -> Result<(), SyscallError> {
                 if size >= 36 {
                     let cnt_ptr = (attr_ptr as usize)
@@ -18628,6 +18628,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             };
             let mut done = 0u32;
             let res: Result<(), SyscallError> = (|| {
+                if elem_flags > BPF_EXIST || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
+                    return Err(SyscallError::EINVAL);
+                }
                 if req_count > BPF_MAX_ENTRIES_CAP {
                     return Err(SyscallError::E2BIG);
                 }
@@ -18718,9 +18721,6 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let map_fd = attr.u32_at(36) as i32;
             let elem_flags = attr.u64_at(40);
             let flags = attr.u64_at(48);
-            if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
-                return Err(SyscallError::EINVAL);
-            }
             let write_count = |cnt: u32| -> Result<(), SyscallError> {
                 if size >= 36 {
                     let cnt_ptr = (attr_ptr as usize)
@@ -18732,6 +18732,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             };
             let mut done = 0u32;
             let res: Result<(), SyscallError> = (|| {
+                if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
+                    return Err(SyscallError::EINVAL);
+                }
                 if req_count > BPF_MAX_ENTRIES_CAP {
                     return Err(SyscallError::E2BIG);
                 }
@@ -19924,13 +19927,18 @@ mod uring_wave4_tests {
                 net_ns_id: 0xfeed_face,
                 ifindex: 77,
             };
-            attach_bpf_entry(t_root, Arc::clone(&prog_a), Some(9901), BPF_F_ALLOW_MULTI)
-                .expect("attach root cg");
+            attach_bpf_entry(
+                t_root,
+                Arc::clone(&prog_a),
+                Some(9901),
+                BPF_F_ALLOW_MULTI | BPF_F_REPLACE,
+            )
+            .expect("attach root cg");
             attach_bpf_entry(
                 t_child,
                 Arc::clone(&prog_a),
                 Some(9902),
-                BPF_F_ALLOW_OVERRIDE,
+                BPF_F_ALLOW_OVERRIDE | BPF_F_REPLACE,
             )
             .expect("attach child cg");
             attach_bpf_entry(t_xdp, Arc::clone(&prog_a), Some(9903), 0).expect("attach xdp");
