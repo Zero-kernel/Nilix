@@ -4295,7 +4295,8 @@ fn arm_async_timeout(
                 None
             }
         };
-        if removed.is_some() {
+        if let Some(entry) = removed {
+            *deferred_chain = entry.deferred_chain;
             if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
                 state.wake_sqpoll();
@@ -5180,7 +5181,8 @@ fn try_dispatch_iowq_sqe(
                         .position(|r| r.req_id == req_id)
                         .and_then(|pos| reqs.remove(pos))
                 };
-                if let Some(_entry) = removed {
+                if let Some(entry) = removed {
+                    *deferred_chain = entry.deferred_chain;
                     let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
                     if let Some(mut j) = removed_job {
                         if let Some((bgid, buf)) = j.picked_buf.take() {
@@ -5214,7 +5216,8 @@ fn try_dispatch_iowq_sqe(
                     .position(|r| r.req_id == req_id)
                     .and_then(|pos| reqs.remove(pos))
             };
-            if removed.is_some() {
+            if let Some(entry) = removed {
+                *deferred_chain = entry.deferred_chain;
                 let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
                 if let Some(mut j) = removed_job {
                     if let Some((bgid, buf)) = j.picked_buf.take() {
@@ -6009,21 +6012,23 @@ fn decode_sqe_bytes(sqe_raw: &[u8; 64]) -> IoUringSqe {
 fn snapshot_deferred_submit_meta(
     sqe: &IoUringSqe,
     owner: Option<&IoUringOwnerCtx>,
-) -> Option<DeferredSubmitMeta> {
+) -> Result<Option<DeferredSubmitMeta>, SyscallError> {
     const XATTR_MAX_IO_LEN: usize = 65_536;
     const MAX_SOCK_ADDR: usize = 128;
 
-    let owner = owner?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
     let fixed = (sqe.flags & IOSQE_FIXED_FILE) != 0;
     let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
     if fixed || buf_select {
-        return None;
+        return Ok(None);
     }
 
     match sqe.opcode {
         IORING_OP_EPOLL_CTL => {
             let Ok((_, op, _, ev_ptr)) = decode_io_uring_epoll_ctl_sqe(sqe, false) else {
-                return None;
+                return Ok(None);
             };
             if matches!(
                 op,
@@ -6039,9 +6044,9 @@ fn snapshot_deferred_submit_meta(
                         ]);
                         (events, data)
                     });
-                Some(DeferredSubmitMeta::EpollEvent(res))
+                Ok(Some(DeferredSubmitMeta::EpollEvent(res)))
             } else {
-                None
+                Ok(None)
             }
         }
         IORING_OP_BIND => {
@@ -6054,66 +6059,66 @@ fn snapshot_deferred_submit_meta(
                 || sqe.addr3 != 0
                 || sqe.pad2 != 0
             {
-                return None;
+                return Ok(None);
             }
             let Ok(addrlen) = u32::try_from(sqe.off) else {
-                return None;
+                return Ok(None);
             };
             let empty = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             if sqe.addr == 0 {
-                return Some(DeferredSubmitMeta::BindAddr {
+                return Ok(Some(DeferredSubmitMeta::BindAddr {
                     bytes: empty,
                     err: Some(SyscallError::EFAULT),
-                });
+                }));
             }
             let cap = (addrlen as usize).min(MAX_SOCK_ADDR);
             if cap == 0 {
-                return Some(DeferredSubmitMeta::BindAddr {
+                return Ok(Some(DeferredSubmitMeta::BindAddr {
                     bytes: empty,
                     err: None,
-                });
+                }));
             }
             let Ok(mut buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, cap) else {
-                return Some(DeferredSubmitMeta::BindAddr {
+                return Ok(Some(DeferredSubmitMeta::BindAddr {
                     bytes: empty,
                     err: Some(SyscallError::ENOMEM),
-                });
+                }));
             };
             match owner.copy_from_user_bytes(sqe.addr as usize, buf.as_mut_slice()) {
-                Ok(()) => Some(DeferredSubmitMeta::BindAddr {
+                Ok(()) => Ok(Some(DeferredSubmitMeta::BindAddr {
                     bytes: buf,
                     err: None,
-                }),
+                })),
                 Err(SyscallError::EFAULT) => {
                     let page_rem = (0x1000 - ((sqe.addr as usize) & 0xfff)).min(cap);
                     if page_rem > 0 && page_rem < cap {
                         let Ok(mut partial) =
                             mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, page_rem)
                         else {
-                            return Some(DeferredSubmitMeta::BindAddr {
+                            return Ok(Some(DeferredSubmitMeta::BindAddr {
                                 bytes: empty,
                                 err: Some(SyscallError::ENOMEM),
-                            });
+                            }));
                         };
                         if owner
                             .copy_from_user_bytes(sqe.addr as usize, partial.as_mut_slice())
                             .is_ok()
                         {
-                            return Some(DeferredSubmitMeta::BindAddr {
+                            return Ok(Some(DeferredSubmitMeta::BindAddr {
                                 bytes: partial,
                                 err: None,
-                            });
+                            }));
                         }
                     }
-                    Some(DeferredSubmitMeta::BindAddr {
+                    Ok(Some(DeferredSubmitMeta::BindAddr {
                         bytes: empty,
                         err: Some(SyscallError::EFAULT),
-                    })
+                    }))
                 }
-                Err(e) => Some(DeferredSubmitMeta::BindAddr {
+                Err(e) => Ok(Some(DeferredSubmitMeta::BindAddr {
                     bytes: empty,
                     err: Some(e),
-                }),
+                })),
             }
         }
         IORING_OP_FSETXATTR | IORING_OP_SETXATTR | IORING_OP_FGETXATTR | IORING_OP_GETXATTR => {
@@ -6127,7 +6132,7 @@ fn snapshot_deferred_submit_meta(
                 || (is_fd && sqe.addr3 != 0)
                 || (!is_set && sqe.op_flags != 0)
             {
-                return None;
+                return Ok(None);
             }
             let copy_exact = |slice: &[u8]| -> Result<mm::AdmittedVec<u8>, SyscallError> {
                 let mut v = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
@@ -6195,11 +6200,11 @@ fn snapshot_deferred_submit_meta(
             } else {
                 None
             };
-            Arc::try_new(DeferredXattrMeta { name, path, value })
-                .ok()
-                .map(DeferredSubmitMeta::Xattr)
+            let xm = Arc::try_new(DeferredXattrMeta { name, path, value })
+                .map_err(|_| SyscallError::ENOMEM)?;
+            Ok(Some(DeferredSubmitMeta::Xattr(xm)))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -6277,7 +6282,7 @@ fn build_deferred_chain(
         {
             Some(prev)
         } else {
-            snapshot_deferred_submit_meta(sqe, owner)
+            snapshot_deferred_submit_meta(sqe, owner)?
         };
         sqes.try_push(*sqe).map_err(|_| SyscallError::ENOMEM)?;
         iovecs
@@ -20964,6 +20969,43 @@ mod uring_wave4_tests {
             assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd101, 0, 0)));
             assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd102, 0, 0)));
             assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd103, 0, 0)));
+
+            // Hard-linked `NOP -> EPOLL_CTL_MOD` where `NOP` fails `io-wq` dispatch
+            // (rollback restores `deferred_chain`) must still deliver the saved
+            // `DeferredSubmitMeta::EpollEvent` snapshot to the hard-linked successor.
+            let nop_hardlink = IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_HARDLINK | IOSQE_BUFFER_SELECT,
+                user_data: 0xd201,
+                ..IoUringSqe::default()
+            };
+            let epoll_mod_sqe = IoUringSqe {
+                opcode: IORING_OP_EPOLL_CTL,
+                fd: ep_fd,
+                len: crate::epoll::EPOLL_CTL_MOD as u32,
+                off: 7,
+                addr: 0, // unmapped user ptr -> succeeds only if rollback restored snapshot!
+                user_data: 0xd202,
+                ..IoUringSqe::default()
+            };
+            let mut rollback_meta = [
+                None,
+                Some(DeferredSubmitMeta::EpollEvent(Ok((4, 0xcafe_d00d)))),
+            ];
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[nop_hardlink, epoll_mod_sqe],
+                None,
+                Some(&mut rollback_meta),
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd201, SyscallError::EINVAL as i32, 0))
+            );
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd202, 0, 0)));
             crate::unix_socket::close_unix_socket(unix_sock.id);
             crate::epoll::close_epoll_instance(ep.id);
 
