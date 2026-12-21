@@ -1058,57 +1058,6 @@ impl LruList {
         self.sync_entry_lru_state(idx_usize);
     }
 
-    /// Scan up to `max_scan` entries from `unevictable_tail`, moving any entry
-    /// whose external pin was dropped (`!is_pinned_in_lru`) back to `Inactive`
-    /// head for immediate reclaim. Still-pinned entries rotate to `unevictable_head`.
-    ///
-    /// Returns `(scanned, rescued_matching)` where `rescued_matching` counts
-    /// rescued entries matching `owner_cgroup_ids` (or all rescued entries when `None`).
-    fn rescue_unpinned_from_unevictable(
-        &mut self,
-        max_scan: usize,
-        max_rescue: usize,
-        owner_cgroup_ids: Option<&[u64]>,
-    ) -> (usize, usize) {
-        let limit = max_scan.min(self.unevictable_count);
-        let mut scanned = 0usize;
-        let mut rescued_matching = 0usize;
-        while scanned < limit && rescued_matching < max_rescue {
-            let idx = self.unevictable_tail;
-            if idx == u64::MAX {
-                break;
-            }
-            scanned += 1;
-            let idx_usize = idx as usize;
-            let still_pinned = self.entries[idx_usize]
-                .entry
-                .as_ref()
-                .is_some_and(PageCacheEntry::is_pinned_in_lru);
-            let from_active = self.entries[idx_usize].unevictable_from_active;
-            if still_pinned {
-                self.unlink_node(idx);
-                self.link_unevictable_front(idx, from_active);
-            } else {
-                let owner_matches = owner_cgroup_ids
-                    .map(|owners| {
-                        self.entries[idx_usize]
-                            .entry
-                            .as_ref()
-                            .is_some_and(|p| owners.contains(&p.owner_cgroup_id()))
-                    })
-                    .unwrap_or(true);
-                self.unlink_node(idx);
-                self.entries[idx_usize].referenced = false;
-                self.link_front(idx, false);
-                self.sync_entry_lru_state(idx_usize);
-                if owner_matches {
-                    rescued_matching += 1;
-                }
-            }
-        }
-        (scanned, rescued_matching)
-    }
-
     /// Scan up to `scan_budget` entries from `unevictable_tail`:
     /// - Still-pinned entries rotate to `unevictable_head`.
     /// - Newly unpinned entries that are dirty/unreclaimable or outside
@@ -1159,7 +1108,10 @@ impl LruList {
                 scanned += 1;
                 self.unlink_node(idx);
                 self.entries[idx_usize].referenced = false;
-                self.link_front(idx, false);
+                // Place rescued unpinned entries at Inactive tail so the
+                // immediately following scan evaluates and evicts clean pages
+                // even when Inactive holds many protected/dirty entries.
+                self.link_back(idx, false);
                 self.sync_entry_lru_state(idx_usize);
                 continue;
             }
@@ -2840,7 +2792,7 @@ impl GlobalPageCache {
                     let new_used = prev_used + 1;
                     let high_wm = cap.saturating_sub(cap / 16);
                     if new_used >= high_wm && (new_used & 63) == 0 {
-                        let _ = crate::reclaim::wakeup_kswapd();
+                        let _ = crate::reclaim::wakeup_kswapd_for_cache_trim();
                     }
                 }
                 true
@@ -4056,6 +4008,16 @@ impl GlobalPageCache {
         let mut local_active_cleared_ref = false;
         let mut local_active_second_pass = false;
         let mut local_pending_active_rescan = false;
+        // For budgeted non-persistent sweeps (e.g. kswapd), reserve up to 25%
+        // (capped at `UNEVICTABLE_RESCUE_PROBE`) at the tail of the scan budget
+        // so repeated budgeted calls still walk `Unevictable` when `Inactive`
+        // is filled with protected/dirty pages, while paying zero probe cost on
+        // the fast path when `Inactive` already yields clean victims.
+        let budgeted_probe_reserve = if !persist_sweep && max_scan_budget.is_some() {
+            UNEVICTABLE_RESCUE_PROBE.min(max_scan / 4)
+        } else {
+            0
+        };
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
@@ -4072,25 +4034,38 @@ impl GlobalPageCache {
                     contended = true;
                     break;
                 };
-                if !persist_sweep
+                let reserve = if budgeted_probe_reserve > 0
+                    && reclaimed == 0
                     && !local_unevictable_probed
-                    && max_scan_budget.is_none()
                     && lru.unevictable_count > 0
                     && lru.sweep_phase == SweepPhase::Idle
                 {
-                    local_unevictable_probed = true;
-                    let _ = lru.rescue_unpinned_from_unevictable(
-                        UNEVICTABLE_RESCUE_PROBE,
-                        UNEVICTABLE_RESCUE_PROBE,
-                        owner_cgroup_ids,
-                    );
-                }
+                    budgeted_probe_reserve
+                } else {
+                    0
+                };
                 let (selection, extra_scanned, extra_promoted) = if persist_sweep {
                     self.select_persistent_candidate(&mut lru, remaining_budget)
+                } else if reserve > 0 && remaining_budget <= reserve {
+                    local_unevictable_probed = true;
+                    let step = remaining_budget.min(lru.unevictable_count);
+                    let (cand, unev_extra) =
+                        lru.detach_unevictable_reclaim_candidate(step, owner_cgroup_ids);
+                    let sel = match cand {
+                        Some((idx, page, was_active)) => CandidateSelection::Candidate {
+                            idx,
+                            page,
+                            was_active,
+                        },
+                        None if unev_extra < remaining_budget => CandidateSelection::Yield,
+                        None => CandidateSelection::Stop { exhausted: false },
+                    };
+                    (sel, unev_extra, 0)
                 } else {
+                    let step_budget = remaining_budget.saturating_sub(reserve);
                     Self::select_local_candidate(
                         &mut lru,
-                        remaining_budget,
+                        step_budget,
                         allow_active_demote,
                         owner_cgroup_ids,
                         &mut local_inactive_rem,
@@ -4122,6 +4097,14 @@ impl GlobalPageCache {
                     } => {
                         if hit_exhausted {
                             exhausted = true;
+                            break;
+                        }
+                        if reserve > 0 && scanned < max_scan {
+                            // Main budget slice hit `reserve` without finding a
+                            // victim; continue into the reserved Unevictable
+                            // probe slice on the next loop iteration.
+                            drop(lru);
+                            continue;
                         }
                         break;
                     }
@@ -4145,37 +4128,53 @@ impl GlobalPageCache {
                 };
                 (bucket, Some(lru), detached_idx, page, was_active)
             } else {
-                let (selection, extra_scanned, extra_promoted) = {
+                let (selection, extra_scanned, extra_promoted, hit_probe_reserve) = {
                     let mut lru = self.lru.lock();
-                    if !local_unevictable_probed
-                        && max_scan_budget.is_none()
+                    let reserve = if budgeted_probe_reserve > 0
+                        && reclaimed == 0
+                        && !local_unevictable_probed
                         && lru.unevictable_count > 0
                         && lru.sweep_phase == SweepPhase::Idle
                     {
+                        budgeted_probe_reserve
+                    } else {
+                        0
+                    };
+                    let (sel, extra, prom) = if reserve > 0 && remaining_budget <= reserve {
                         local_unevictable_probed = true;
-                        let _ = lru.rescue_unpinned_from_unevictable(
-                            UNEVICTABLE_RESCUE_PROBE,
-                            UNEVICTABLE_RESCUE_PROBE,
+                        let step = remaining_budget.min(lru.unevictable_count);
+                        let (cand, unev_extra) =
+                            lru.detach_unevictable_reclaim_candidate(step, owner_cgroup_ids);
+                        let sel = match cand {
+                            Some((idx, page, was_active)) => CandidateSelection::Candidate {
+                                idx,
+                                page,
+                                was_active,
+                            },
+                            None if unev_extra < remaining_budget => CandidateSelection::Yield,
+                            None => CandidateSelection::Stop { exhausted: false },
+                        };
+                        (sel, unev_extra, 0)
+                    } else {
+                        let step_budget = remaining_budget.saturating_sub(reserve);
+                        Self::select_local_candidate(
+                            &mut lru,
+                            step_budget,
+                            allow_active_demote,
                             owner_cgroup_ids,
-                        );
-                    }
-                    let res = Self::select_local_candidate(
-                        &mut lru,
-                        remaining_budget,
-                        allow_active_demote,
-                        owner_cgroup_ids,
-                        &mut local_inactive_rem,
-                        &mut local_active_rem,
-                        &mut local_unevictable_rem,
-                        &mut local_prefer_active,
-                        &mut local_owner_inactive_cursor,
-                        &mut local_owner_active_cursor,
-                        &mut local_active_cleared_ref,
-                        &mut local_active_second_pass,
-                        &mut local_pending_active_rescan,
-                    );
+                            &mut local_inactive_rem,
+                            &mut local_active_rem,
+                            &mut local_unevictable_rem,
+                            &mut local_prefer_active,
+                            &mut local_owner_inactive_cursor,
+                            &mut local_owner_active_cursor,
+                            &mut local_active_cleared_ref,
+                            &mut local_active_second_pass,
+                            &mut local_pending_active_rescan,
+                        )
+                    };
                     self.sync_lru_counts(&lru);
-                    res
+                    (sel, extra, prom, reserve > 0)
                 };
                 scanned = scanned.saturating_add(extra_scanned);
                 promoted = promoted.saturating_add(extra_promoted);
@@ -4191,6 +4190,10 @@ impl GlobalPageCache {
                     } => {
                         if hit_exhausted {
                             exhausted = true;
+                            break;
+                        }
+                        if hit_probe_reserve && scanned < max_scan {
+                            continue;
                         }
                         break;
                     }
@@ -4355,6 +4358,11 @@ impl GlobalPageCache {
         let mut local_active_cleared_ref = false;
         let mut local_active_second_pass = false;
         let mut local_pending_active_rescan = false;
+        let budgeted_probe_reserve = if max_scan_budget.is_some() {
+            UNEVICTABLE_RESCUE_PROBE.min(max_scan / 4)
+        } else {
+            0
+        };
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let want = (nr_to_reclaim - reclaimed).min(ISOLATE_BATCH_CAP);
@@ -4368,18 +4376,6 @@ impl GlobalPageCache {
             // Phase 1: Isolate up to `want` candidates in a single `lru.lock()` hold.
             {
                 let mut lru = self.lru.lock();
-                if !local_unevictable_probed
-                    && max_scan_budget.is_none()
-                    && lru.unevictable_count > 0
-                    && lru.sweep_phase == SweepPhase::Idle
-                {
-                    local_unevictable_probed = true;
-                    let _ = lru.rescue_unpinned_from_unevictable(
-                        UNEVICTABLE_RESCUE_PROBE,
-                        UNEVICTABLE_RESCUE_PROBE,
-                        None,
-                    );
-                }
                 let mut lock_extra = 0usize;
                 while isolated_len < want
                     && scanned.saturating_add(isolated_len) < max_scan
@@ -4387,13 +4383,42 @@ impl GlobalPageCache {
                 {
                     let rem_overall = max_scan.saturating_sub(scanned.saturating_add(isolated_len));
                     let rem_lock = LRU_LOCK_SCAN_BATCH.saturating_sub(lock_extra);
+                    let reserve = if budgeted_probe_reserve > 0
+                        && reclaimed == 0
+                        && isolated_len == 0
+                        && !local_unevictable_probed
+                        && lru.unevictable_count > 0
+                        && lru.sweep_phase == SweepPhase::Idle
+                    {
+                        budgeted_probe_reserve
+                    } else {
+                        0
+                    };
+                    if reserve > 0 && rem_overall <= reserve {
+                        local_unevictable_probed = true;
+                        let step = rem_overall.min(lru.unevictable_count);
+                        let (cand, unev_extra) =
+                            lru.detach_unevictable_reclaim_candidate(step, None);
+                        scanned = scanned.saturating_add(unev_extra);
+                        lock_extra = lock_extra.saturating_add(unev_extra);
+                        if let Some((idx, page, was_active)) = cand {
+                            isolated[isolated_len] = Some((idx, page, was_active));
+                            isolated_len += 1;
+                            continue;
+                        }
+                        if unev_extra < rem_overall {
+                            continue;
+                        }
+                        phase1_stopped = true;
+                        break;
+                    }
                     // Once we already hold isolated victims, limit per-candidate
                     // extra scanning inside this lock hold to 4 entries so
                     // contiguous clean lists still isolate all 32 in one shot,
                     // while sparse lists immediately release `lru.lock()` and
                     // evict the victims already in hand.
                     let step_cap = if isolated_len == 0 {
-                        rem_overall
+                        rem_overall.saturating_sub(reserve)
                     } else {
                         rem_overall.min(rem_lock).min(4)
                     };
@@ -4434,6 +4459,8 @@ impl GlobalPageCache {
                         CandidateSelection::Stop { exhausted: hit } => {
                             if hit {
                                 phase1_exhausted = true;
+                            } else if reserve > 0 && isolated_len == 0 && scanned < max_scan {
+                                continue;
                             }
                             if isolated_len == 0 {
                                 phase1_stopped = true;
@@ -9407,6 +9434,95 @@ mod tests {
         cache.retire_inode(0x9501);
         cache.retire_inode(0x9502);
         cache.retire_inode(0x9503);
+        assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn page_cache_budgeted_reclaim_probes_quarantine_past_memory_min_protected_inactive() {
+        // 64 memory.min-protected Inactive pages + 5 still-pinned Unevictable
+        // pages ahead of 1 newly unpinned clean Unevictable page. Budgeted
+        // kswapd calls (`max_scan_budget = Some(64)`, `nonblocking = true`)
+        // MUST reserve a small probe slice so repeated budgeted calls walk
+        // Unevictable and evict the clean unpinned page while strictly honoring
+        // `out.scanned <= 64` and sparing every memory.min page.
+        fn check_min(cg: u64) -> MemcgProtection {
+            if cg == 4129 {
+                MemcgProtection::Min
+            } else {
+                MemcgProtection::None
+            }
+        }
+        fn noop_low_breach(_: u64) {}
+
+        let cache = GlobalPageCache::new_with_explicit_cap(128);
+        cache.register_memcg_protection_hooks(check_min, noop_low_breach);
+
+        // Quarantine 6 pinned pages onto Unevictable (0..5 stay pinned, 5 will be unpinned).
+        let mut pinned = alloc::vec::Vec::with_capacity(6);
+        for i in 0..6u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9601,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xF0_0000 + i),
+            )
+            .expect("insert quarantine page");
+            p.set_state(PageState::Uptodate);
+            pinned.push(p);
+        }
+        assert_eq!(cache.shrink(1), 0);
+        assert_eq!(cache.unevictable_count(), 6);
+
+        // Insert 64 memory.min-protected Inactive pages.
+        for i in 0..64u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9602,
+                i,
+                4129,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xF1_0000 + i),
+            )
+            .expect("insert protected page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+
+        // Release the pin on the 6th quarantined page (buried behind 5 still-pinned entries).
+        let _ = pinned.pop();
+        assert_eq!(cache.unevictable_count(), 6);
+
+        // Budgeted 64-scan kswapd calls walk the 6-entry Unevictable ring at
+        // 4 entries per call and must evict the newly unpinned clean page by call 2.
+        let mut total_reclaimed = 0usize;
+        for _ in 0..3 {
+            let out = cache.shrink_nonblocking_budgeted_with_low(1, 64, false, false);
+            assert!(
+                out.scanned <= 64,
+                "budgeted reclaim must never exceed max_scan_budget (got {})",
+                out.scanned
+            );
+            total_reclaimed += out.reclaimed;
+            if total_reclaimed > 0 {
+                break;
+            }
+        }
+        assert_eq!(total_reclaimed, 1);
+        assert!(cache.find_get_page(0x9601, 5).is_none());
+        for i in 0..64u64 {
+            assert!(
+                cache.find_get_page(0x9602, i).is_some(),
+                "memory.min page {i} must remain protected"
+            );
+        }
+
+        drop(pinned);
+        cache.retire_inode(0x9601);
+        cache.retire_inode(0x9602);
         assert_eq!(cache.stats().nr_pages, 0);
     }
 }

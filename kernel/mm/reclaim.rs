@@ -1258,6 +1258,7 @@ static COMPACT_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static COMPACT_TARGET_ORDER: AtomicU32 = AtomicU32::new(0);
 static LAST_KSWAPD_MS: AtomicU64 = AtomicU64::new(0);
 static KSWAPD_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
+static KSWAPD_CACHE_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Raise a lock-free compaction wakeup hint for `kcompactd0` after a high-order
 /// (e.g. order-9 / 2 MiB) buddy allocation failure.
@@ -1319,14 +1320,25 @@ pub fn clear_kswapd_wakeup_hook() {
     KSWAPD_WAKEUP_HOOK.store(0, Ordering::Release);
 }
 
+/// Register the active `kswapd0` cache-only proactive trim wakeup callback.
+pub fn register_kswapd_cache_wakeup_hook(hook: KswapdWakeupHook) {
+    KSWAPD_CACHE_WAKEUP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Clear the `kswapd0` cache-only wakeup callback (e.g., on `kswapd` shutdown).
+pub fn clear_kswapd_cache_wakeup_hook() {
+    KSWAPD_CACHE_WAKEUP_HOOK.store(0, Ordering::Release);
+}
+
 /// Return `true` when the background `kswapd0` kernel thread is active.
 #[inline]
 pub fn kswapd_is_active() -> bool {
     KSWAPD_WAKEUP_HOOK.load(Ordering::Acquire) != 0
 }
 
-/// Wake the background `kswapd0` kernel thread if registered (lock-free,
-/// nonblocking, safe from allocator slow paths and process-context ticks).
+/// Wake the background `kswapd0` kernel thread for physical-memory pressure
+/// if registered (lock-free, nonblocking, safe from allocator slow paths and
+/// process-context ticks).
 #[inline]
 pub fn wakeup_kswapd() -> bool {
     let addr = KSWAPD_WAKEUP_HOOK.load(Ordering::Acquire);
@@ -1334,6 +1346,21 @@ pub fn wakeup_kswapd() -> bool {
         return false;
     }
     // SAFETY: `addr` was published by `register_kswapd_wakeup_hook` from a valid `fn()`.
+    let hook: KswapdWakeupHook = unsafe { core::mem::transmute(addr) };
+    hook();
+    true
+}
+
+/// Wake `kswapd0` solely for proactive page-cache trimming without latching
+/// physical-pressure reclaim (so free memory in `[low, high)` does not start
+/// anonymous swap or `memory.low` breach fallback).
+#[inline]
+pub fn wakeup_kswapd_for_cache_trim() -> bool {
+    let addr = KSWAPD_CACHE_WAKEUP_HOOK.load(Ordering::Acquire);
+    if addr == 0 {
+        return false;
+    }
+    // SAFETY: `addr` was published by `register_kswapd_cache_wakeup_hook` from a valid `fn()`.
     let hook: KswapdWakeupHook = unsafe { core::mem::transmute(addr) };
     hook();
     true
