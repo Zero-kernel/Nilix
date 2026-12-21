@@ -1676,24 +1676,26 @@ fn would_create_redirect_cycle(table: &[PatchSlot], new_target: usize, new_handl
 }
 
 fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
-    let _ = ops()?;
+    let ops = ops()?;
     let table = patch_table();
 
     let _guard = PATCH_REG_LOCK.lock();
-    let mut meta_table = PATCH_META_TABLE.lock();
 
     // Reject multiple patches to the same target and duplicate patch UIDs so
     // UID-based dependency lookup stays unambiguous.
-    for (idx, slot) in table.iter().enumerate() {
-        let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
-        if !matches!(st, PatchState::Empty | PatchState::Retired) {
-            if slot.target.load(Ordering::Acquire) == patch.target {
-                return Err(Errno::EBUSY);
-            }
-            // SAFETY: PATCH_REG_LOCK is held.
-            if let Some(existing_meta) = meta_table.get(idx).copied().flatten() {
-                if ct_eq(&existing_meta.patch_uid, &patch.meta.patch_uid) {
-                    return Err(Errno::EEXIST);
+    {
+        let meta_table = PATCH_META_TABLE.lock();
+        for (idx, slot) in table.iter().enumerate() {
+            let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
+            if !matches!(st, PatchState::Empty | PatchState::Retired) {
+                if slot.target.load(Ordering::Acquire) == patch.target {
+                    return Err(Errno::EBUSY);
+                }
+                // SAFETY: PATCH_REG_LOCK is held.
+                if let Some(existing_meta) = meta_table.get(idx).copied().flatten() {
+                    if ct_eq(&existing_meta.patch_uid, &patch.meta.patch_uid) {
+                        return Err(Errno::EEXIST);
+                    }
                 }
             }
         }
@@ -1716,17 +1718,28 @@ fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
             )
             .is_ok()
         {
+            // Publish a provisional target reservation visible to `is_target_registered`
+            // BEFORE revalidating under the kernel's probe lock. Either a concurrent
+            // `install_int3_kprobe` observes our reservation and fails with EBUSY, or
+            // our `validate_target` below observes the armed kprobe and unwinds cleanly.
+            slot.target.store(patch.target, Ordering::SeqCst);
+            if let Err(e) = ops.validate_target(patch.target) {
+                slot.target.store(0, Ordering::Release);
+                slot.state.store(PatchState::Empty as u8, Ordering::Release);
+                return Err(e);
+            }
+
             let id = match NEXT_PATCH_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             {
                 Ok(prev) => prev,
                 Err(_) => {
+                    slot.target.store(0, Ordering::Release);
                     slot.state.store(PatchState::Empty as u8, Ordering::Release);
                     return Err(Errno::EOVERFLOW);
                 }
             };
             slot.id.store(id, Ordering::Release);
-            slot.target.store(patch.target, Ordering::Release);
             slot.handler.store(patch.handler, Ordering::Release);
             slot.exec_addr.store(patch.exec_addr, Ordering::Release);
             slot.exec_len.store(patch.exec_len, Ordering::Release);
@@ -1737,12 +1750,14 @@ fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
             slot.advance_epoch
                 .store(u8::from(patch.advance_epoch), Ordering::Release);
             slot.bp_armed.store(0, Ordering::Release);
-            meta_table[slot_index] = Some(patch.meta);
+            {
+                let mut meta_table = PATCH_META_TABLE.lock();
+                meta_table[slot_index] = Some(patch.meta);
+            }
             slot.state
                 .store(PatchState::Registered as u8, Ordering::Release);
-            // Release both registration locks BEFORE logging or invoking the
+            // Release registration lock BEFORE logging or invoking the
             // audit subsystem (prevents lock-order inversion with AUDIT_RING).
-            drop(meta_table);
             drop(_guard);
             klog!(
                 Info,

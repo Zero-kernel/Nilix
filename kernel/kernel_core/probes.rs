@@ -435,10 +435,9 @@ unsafe fn patch_code_byte_atomic(alias_va: u64, byte: u8) {
         // for instruction prefetch pipelines per Intel SDM Vol. 3A §8.1.3).
         core::arch::asm!(
             "push rbx",
-            "xor eax, eax",
             "cpuid",
             "pop rbx",
-            out("eax") _,
+            inout("eax") 0u32 => _,
             out("ecx") _,
             out("edx") _,
             options(preserves_flags)

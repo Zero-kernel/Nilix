@@ -141,10 +141,9 @@ impl livepatch::KernelOps for KernelLivepatchOps {
         unsafe {
             core::arch::asm!(
                 "push rbx",
-                "xor eax, eax",
                 "cpuid",
                 "pop rbx",
-                out("eax") _,
+                inout("eax") 0u32 => _,
                 out("ecx") _,
                 out("edx") _,
                 options(preserves_flags)
