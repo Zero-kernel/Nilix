@@ -717,15 +717,21 @@ impl LruCore {
         let max_scan = self
             .inactive_nodes
             .saturating_add(self.active_nodes)
-            .saturating_mul(2)
+            .saturating_mul(3)
             .max(target);
         let mut scanned = 0usize;
         while evicted < target && scanned < max_scan {
             let idx = self.inactive_tail;
             if idx == LRU_NONE {
-                if self.active_nodes == 0 || self.shrink_active_list(nodes, target.max(4)) == 0 {
+                if self.active_nodes == 0 {
                     break;
                 }
+                let (aged_scanned, _demoted) =
+                    self.shrink_active_list_counted(nodes, target.max(4));
+                if aged_scanned == 0 {
+                    break;
+                }
+                scanned = scanned.saturating_add(aged_scanned);
                 continue;
             }
             scanned += 1;
@@ -1252,6 +1258,7 @@ static COMPACT_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static COMPACT_TARGET_ORDER: AtomicU32 = AtomicU32::new(0);
 static LAST_KSWAPD_MS: AtomicU64 = AtomicU64::new(0);
 static KSWAPD_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
+static KSWAPD_CACHE_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Raise a lock-free compaction wakeup hint for `kcompactd0` after a high-order
 /// (e.g. order-9 / 2 MiB) buddy allocation failure.
@@ -1313,14 +1320,25 @@ pub fn clear_kswapd_wakeup_hook() {
     KSWAPD_WAKEUP_HOOK.store(0, Ordering::Release);
 }
 
+/// Register the active `kswapd0` cache-only proactive trim wakeup callback.
+pub fn register_kswapd_cache_wakeup_hook(hook: KswapdWakeupHook) {
+    KSWAPD_CACHE_WAKEUP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Clear the `kswapd0` cache-only wakeup callback (e.g., on `kswapd` shutdown).
+pub fn clear_kswapd_cache_wakeup_hook() {
+    KSWAPD_CACHE_WAKEUP_HOOK.store(0, Ordering::Release);
+}
+
 /// Return `true` when the background `kswapd0` kernel thread is active.
 #[inline]
 pub fn kswapd_is_active() -> bool {
     KSWAPD_WAKEUP_HOOK.load(Ordering::Acquire) != 0
 }
 
-/// Wake the background `kswapd0` kernel thread if registered (lock-free,
-/// nonblocking, safe from allocator slow paths and process-context ticks).
+/// Wake the background `kswapd0` kernel thread for physical-memory pressure
+/// if registered (lock-free, nonblocking, safe from allocator slow paths and
+/// process-context ticks).
 #[inline]
 pub fn wakeup_kswapd() -> bool {
     let addr = KSWAPD_WAKEUP_HOOK.load(Ordering::Acquire);
@@ -1328,6 +1346,21 @@ pub fn wakeup_kswapd() -> bool {
         return false;
     }
     // SAFETY: `addr` was published by `register_kswapd_wakeup_hook` from a valid `fn()`.
+    let hook: KswapdWakeupHook = unsafe { core::mem::transmute(addr) };
+    hook();
+    true
+}
+
+/// Wake `kswapd0` solely for proactive page-cache trimming without latching
+/// physical-pressure reclaim (so free memory in `[low, high)` does not start
+/// anonymous swap or `memory.low` breach fallback).
+#[inline]
+pub fn wakeup_kswapd_for_cache_trim() -> bool {
+    let addr = KSWAPD_CACHE_WAKEUP_HOOK.load(Ordering::Acquire);
+    if addr == 0 {
+        return false;
+    }
+    // SAFETY: `addr` was published by `register_kswapd_cache_wakeup_hook` from a valid `fn()`.
     let hook: KswapdWakeupHook = unsafe { core::mem::transmute(addr) };
     hook();
     true
@@ -1799,5 +1832,27 @@ mod tests {
         assert!(!should_breach_low_protection_for_direct_reclaim(64, 64, 8));
         // No pages skipped for memory.low -> no redundant second pass.
         assert!(!should_breach_low_protection_for_direct_reclaim(0, 64, 0));
+    }
+
+    #[test]
+    fn evict_cold_evicts_all_referenced_active_pages_after_second_chance() {
+        let mut lru = ActiveInactiveLru::new(16);
+        for i in 0..8u64 {
+            let phys = 0x50_0000 + i * 0x1000;
+            lru.add_new_page(phys, LruPageKind::File);
+            // 1st hit marks referenced on Inactive, 2nd promotes to Active,
+            // 3rd marks referenced on Active.
+            assert!(lru.mark_accessed(phys));
+            assert!(lru.mark_accessed(phys));
+            assert!(lru.mark_accessed(phys));
+        }
+        assert_eq!(lru.inactive_len(), 0);
+        assert_eq!(lru.active_len(), 8);
+
+        // Must clear Active reference bits, demote to Inactive, and evict all 8
+        // instead of aborting with 0 after the first aging pass.
+        assert_eq!(lru.evict_cold(8), 8);
+        assert_eq!(lru.active_len(), 0);
+        assert_eq!(lru.inactive_len(), 0);
     }
 }
