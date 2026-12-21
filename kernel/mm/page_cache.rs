@@ -3636,9 +3636,16 @@ impl GlobalPageCache {
         let mut promoted = 0usize;
         let mut low_protected_skipped = 0usize;
         let resident = self.nr_pages.load(Ordering::Relaxed) as usize;
+        // Interleaved global reclaim can perform up to 1 Inactive pass + 2 Active
+        // passes + 1 final Active rescan for late Inactive promotions (< 4 * resident).
+        let default_scan_multiplier = if allow_active_demote && owner_cgroup_ids.is_none() {
+            4
+        } else {
+            3
+        };
         let mut max_scan = match max_scan_budget {
             Some(budget) => budget,
-            None => resident.saturating_mul(3).max(4),
+            None => resident.saturating_mul(default_scan_multiplier).max(4),
         };
         if nr_to_reclaim == 0 || max_scan == 0 || resident == 0 {
             return ShrinkOutcome {
@@ -7931,5 +7938,113 @@ mod tests {
         assert_eq!(ref_cache.active_inactive_counts(), (2, 0));
         assert_eq!(ref_cache.shrink_nonblocking(1), (1, false));
         ref_cache.retire_inode(0x7002);
+    }
+
+    #[test]
+    fn page_cache_interleaved_default_scan_budget_covers_final_active_rescan() {
+        // Exact regression for P2 review finding:
+        // 256 slots filled with:
+        // - 127 referenced Active pages under `memory.min`
+        // - 128 once-hit (`referenced = true`) Inactive pages under `memory.min`
+        // - 1 unprotected once-hit (`referenced = true`) Inactive page at head
+        // Default interleaved scan budget (4 * resident) must cover the final
+        // Active rescan so hard-cap admission reclaims the promoted unprotected page.
+        fn mock_min_prot(cg_id: u64) -> MemcgProtection {
+            if cg_id == 901 {
+                MemcgProtection::Min
+            } else {
+                MemcgProtection::None
+            }
+        }
+        fn noop_breach(_cg_id: u64) {}
+
+        let cache = GlobalPageCache::new_with_explicit_cap(256);
+        cache.register_memcg_protection_hooks(mock_min_prot, noop_breach);
+        let mut next_pfn = 0x70_0000u64;
+
+        // 127 referenced Active pages under memory.min.
+        for i in 0..127u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                0x8001,
+                i,
+                901,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert protected active");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+            assert!(cache.find_get_page(0x8001, i).is_some());
+            assert!(cache.find_get_page(0x8001, i).is_some());
+            assert!(cache.find_get_page(0x8001, i).is_some());
+        }
+
+        // 128 once-hit Inactive pages under memory.min.
+        for i in 0..128u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                0x8002,
+                i,
+                901,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert protected inactive");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+            assert!(cache.find_get_page(0x8002, i).is_some());
+        }
+
+        // 1 unprotected once-hit Inactive page at head.
+        let free_pfn = next_pfn;
+        next_pfn += 1;
+        let free_page = find_or_create_page_in(
+            &cache,
+            0x8003,
+            0,
+            902,
+            |_, _| true,
+            noop_uncharge,
+            || Some(free_pfn),
+        )
+        .expect("insert unprotected once-hit inactive");
+        free_page.set_state(PageState::Uptodate);
+        drop(free_page);
+        assert!(cache.find_get_page(0x8003, 0).is_some());
+
+        assert_eq!(cache.active_inactive_counts(), (127, 129));
+        assert_eq!(cache.stats().nr_pages, 256);
+
+        // Hard-cap admission MUST reclaim the promoted unprotected page (0x8003, 0).
+        let admitted = find_or_create_page_in(
+            &cache,
+            0x8004,
+            0,
+            902,
+            |_, _| true,
+            noop_uncharge,
+            || {
+                let p = next_pfn;
+                next_pfn += 1;
+                Some(p)
+            },
+        )
+        .expect("admission must reach promoted unprotected page within default interleaved budget");
+        admitted.set_state(PageState::Uptodate);
+        drop(admitted);
+        assert!(cache.find_get_page(0x8003, 0).is_none());
+        assert_eq!(cache.stats().nr_pages, 256);
+
+        cache.retire_inode(0x8001);
+        cache.retire_inode(0x8002);
+        cache.retire_inode(0x8004);
+        assert_eq!(cache.stats().nr_pages, 0);
     }
 }
