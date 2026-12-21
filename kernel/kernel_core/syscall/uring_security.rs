@@ -14517,6 +14517,15 @@ impl BpfMapState {
             }
         }
         let mut entries = self.entries.lock();
+        if self.is_array_like() {
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]) as usize;
+            if let Some((k, v)) = entries.as_slice().get(idx) {
+                if k.as_slice() == key {
+                    out.copy_from_slice(v.as_slice());
+                    return true;
+                }
+            }
+        }
         if let Some(pos) = entries
             .as_slice()
             .iter()
@@ -14603,9 +14612,11 @@ impl BpfMapState {
                 if entries.is_empty() {
                     return Ok(None);
                 }
-                key_out.copy_from_slice(entries.as_slice()[0].0.as_slice());
-                val_out.copy_from_slice(entries.as_slice()[0].1.as_slice());
-                let removed = entries.remove_retaining_capacity(0);
+                // O(1) tail pop avoids shifting the whole hash backing on every step.
+                let last = entries.len() - 1;
+                key_out.copy_from_slice(entries.as_slice()[last].0.as_slice());
+                val_out.copy_from_slice(entries.as_slice()[last].1.as_slice());
+                let removed = entries.remove_retaining_capacity(last);
                 let retired_cap = entries.take_empty_capacity();
                 (removed, retired_cap)
             };
@@ -14633,8 +14644,21 @@ impl BpfMapState {
             }
             let kbytes = cursor.to_ne_bytes();
             key_out.copy_from_slice(&kbytes);
-            if !self.lookup_full_copy(&kbytes, val_out) {
-                return Ok(None);
+            let entries = self.entries.lock();
+            if let Some((k, v)) = entries.as_slice().get(cursor as usize) {
+                if k.as_slice() == kbytes {
+                    val_out.copy_from_slice(v.as_slice());
+                    return Ok(Some(cursor.saturating_add(1)));
+                }
+            }
+            if let Some((_, v)) = entries
+                .as_slice()
+                .iter()
+                .find(|(k, _)| k.as_slice() == kbytes)
+            {
+                val_out.copy_from_slice(v.as_slice());
+            } else {
+                val_out.fill(0);
             }
             return Ok(Some(cursor.saturating_add(1)));
         }
@@ -15342,6 +15366,24 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
             }
         }
         let mut entries = self.entries.lock();
+        if self.is_array_like() {
+            let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]) as usize;
+            if let Some((k, v)) = entries.as_slice().get(idx) {
+                if k.as_slice() == key {
+                    if self.is_percpu() {
+                        let ncpus = self.num_cpus.max(1) as usize;
+                        let cpu_idx = (cpu_id as usize) % ncpus;
+                        let stride = bpf_percpu_stride(self.value_size);
+                        let off = cpu_idx * stride;
+                        let vsz = self.value_size as usize;
+                        out.copy_from_slice(&v.as_slice()[off..off + vsz]);
+                    } else {
+                        out.copy_from_slice(v.as_slice());
+                    }
+                    return true;
+                }
+            }
+        }
         if let Some(pos) = entries
             .as_slice()
             .iter()
@@ -19200,12 +19242,23 @@ mod uring_wave4_tests {
             lru.lookup_and_delete_full_copy(&3u32.to_ne_bytes(), &mut val_out),
             Err(SyscallError::ENOENT)
         );
-        // Deleting batch step drains remaining key 4, then returns Ok(None).
-        let del_cur = lru
+        // Deleting batch step drains remaining entries in O(1) tail-pop order, then returns Ok(None).
+        assert_eq!(
+            lru.update_copy(&5u32.to_ne_bytes(), &50u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        let del_cur0 = lru
             .batch_lookup_step(0, true, &mut bk, &mut bv)
             .expect("batch delete 0")
+            .expect("popped tail key 5");
+        assert_eq!(del_cur0, 0);
+        assert_eq!(u32::from_ne_bytes(bk), 5);
+        assert_eq!(u32::from_ne_bytes(bv), 50);
+        let del_cur1 = lru
+            .batch_lookup_step(0, true, &mut bk, &mut bv)
+            .expect("batch delete 1")
             .expect("popped key 4");
-        assert_eq!(del_cur, 0);
+        assert_eq!(del_cur1, 0);
         assert_eq!(u32::from_ne_bytes(bk), 4);
         assert_eq!(u32::from_ne_bytes(bv), 40);
         assert_eq!(
@@ -19614,6 +19667,18 @@ mod uring_wave4_tests {
             Ok(Some(2))
         );
         assert_eq!(u32::from_ne_bytes(arr_k), 1);
+        assert_eq!(arr_v, [0u8; 16]);
+        // Populate slot 1 so dense indexed fast path matches both slots 0 and 1.
+        assert_eq!(
+            pc_arr.update_copy_cpu(&1u32.to_ne_bytes(), 0, &123u64.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert_eq!(
+            pc_arr.batch_lookup_step(1, false, &mut arr_k, &mut arr_v),
+            Ok(Some(2))
+        );
+        assert_eq!(u32::from_ne_bytes(arr_k), 1);
+        assert_eq!(u64::from_ne_bytes(arr_v[0..8].try_into().unwrap()), 123);
         assert_eq!(
             pc_arr.batch_lookup_step(2, false, &mut arr_k, &mut arr_v),
             Ok(None)
