@@ -3089,9 +3089,23 @@ impl GlobalPageCache {
         try_ready()
     }
 
+    /// Wait purely on atomic batch-isolation state (without invoking any
+    /// cgroup accounting callback or scanning the LRU) until
+    /// `isolated_in_flight` drops to 0 or the wait budget expires.
+    #[inline]
+    fn wait_for_isolated_progress(&self) {
+        for _ in 0..MAX_IN_FLIGHT_WAIT_ROUNDS {
+            if self.isolated_in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            self.wait_for_isolated_in_flight(false);
+        }
+    }
+
     /// Charge `owner_cgroup_id` for one page-cache entry, reclaiming only
     /// pages owned by that cgroup on `memory.max` refusal and retrying across
-    /// transient concurrent `shrink_matching_batched` isolation.
+    /// transient concurrent `shrink_matching_batched` isolation without
+    /// polling the accounting callback while waiting.
     fn charge_owner_or_reclaim<C>(
         &self,
         inode_id: InodeId,
@@ -3116,10 +3130,11 @@ impl GlobalPageCache {
             if self.shrink_owner(owner_cgroup_id, 1) == 0 {
                 let (in_flight_after, epoch_after) = self.isolated_flight_snapshot();
                 if in_flight_before > 0 || in_flight_after > 0 || epoch_before != epoch_after {
-                    if self.wait_while_isolated_in_flight(false, || {
-                        try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES)
-                    }) {
-                        return CgroupChargeOutcome::Charged;
+                    // Poll ONLY atomic isolation state (never `try_charge_cgroup`,
+                    // which records `memory.events max` and hierarchical PSI on
+                    // every failed charge) until the competing batch settles.
+                    if in_flight_after > 0 {
+                        self.wait_for_isolated_progress();
                     }
                     if let Some(page) = self.find_get_page(inode_id, index) {
                         return CgroupChargeOutcome::Existing(page);
@@ -3128,9 +3143,13 @@ impl GlobalPageCache {
                         competing_rescans += 1;
                         continue;
                     }
-                }
-                if try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES) {
-                    return CgroupChargeOutcome::Charged;
+                    // Final single charge recheck only if competing isolation
+                    // actually made progress during the bounded wait.
+                    if self.isolated_epoch.load(Ordering::Acquire) != epoch_before
+                        && try_charge_cgroup(owner_cgroup_id, PAGE_CACHE_CGROUP_CHARGE_BYTES)
+                    {
+                        return CgroupChargeOutcome::Charged;
+                    }
                 }
                 return CgroupChargeOutcome::Denied;
             }
@@ -10148,6 +10167,99 @@ mod tests {
             assert_eq!(CG_B_BYTES.load(Ordering::Acquire), 0);
             assert_eq!(cache_cg.isolated_in_flight.load(Ordering::Acquire), 0);
         }
+
+        // Charge-callback discipline:
+        // 1) Uncontested `memory.max` denial with 0 owner pages invokes
+        //    `try_charge_cgroup` strictly ONCE (never doubled).
+        // 2) An unrelated stalled `shrink(2)` on Tenant A's pages while
+        //    Tenant B is at `memory.max` with 0 reclaimable owner pages polls
+        //    only atomic isolation state and invokes `try_charge_cgroup` at
+        //    most TWICE (initial + single post-settle recheck), never 65x.
+        let cache_cb = GlobalPageCache::new_with_explicit_cap(32);
+        let uncontested_calls = AtomicUsize::new(0);
+        assert!(find_or_create_page_in(
+            &cache_cb,
+            0x9495,
+            0,
+            8103,
+            |_, _| {
+                // lint-fetch-add: allow (test counter)
+                uncontested_calls.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            noop_uncharge,
+            || Some(0xD5_1000),
+        )
+        .is_none());
+        assert_eq!(uncontested_calls.load(Ordering::Acquire), 1);
+
+        let ka1 = (0x9496u64, 0u64);
+        let mut ka2_idx = 1u64;
+        while core::ptr::eq(
+            cache_cb.index.bucket_for(ka1),
+            cache_cb.index.bucket_for((0x9496u64, ka2_idx)),
+        ) {
+            ka2_idx += 1;
+        }
+        let ka2 = (0x9496u64, ka2_idx);
+        for (i, (ino, pidx)) in [ka1, ka2].into_iter().enumerate() {
+            let p = find_or_create_page_in(
+                &cache_cb,
+                ino,
+                pidx,
+                8101,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xD5_2000 + i as u64),
+            )
+            .expect("insert unrelated A page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        let hold_ka1 = cache_cb.index.bucket_for(ka1).read();
+        let cb_calls = AtomicUsize::new(0);
+        let cb_started = AtomicBool::new(false);
+        let (shrunk_a, denied_b) = std::thread::scope(|s| {
+            let h_s = s.spawn(|| cache_cb.shrink(2));
+            while cache_cb.isolated_in_flight.load(Ordering::Acquire) < 2 {
+                std::thread::yield_now();
+            }
+            let h_b = s.spawn(|| {
+                cb_started.store(true, Ordering::Release);
+                find_or_create_page_in(
+                    &cache_cb,
+                    0x9497,
+                    0,
+                    8103,
+                    |_, _| {
+                        // lint-fetch-add: allow (test counter)
+                        cb_calls.fetch_add(1, Ordering::Relaxed);
+                        false
+                    },
+                    noop_uncharge,
+                    || Some(0xD5_3000),
+                )
+            });
+            while !cb_started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            for _ in 0..8 {
+                std::thread::yield_now();
+            }
+            drop(hold_ka1);
+            (
+                h_s.join().expect("shrink A joined"),
+                h_b.join().expect("B joined"),
+            )
+        });
+        assert_eq!(shrunk_a, 2);
+        assert!(denied_b.is_none());
+        let calls = cb_calls.load(Ordering::Acquire);
+        assert!(
+            calls <= 2,
+            "charge callback must not be polled during in-flight wait: got {calls} calls"
+        );
+        cache_cb.retire_inode(0x9496);
 
         // Case D: Full 2,048-slot cache where every page is clean and
         // `memory.min`-protected, with NO competing reclaimer: admission's own
