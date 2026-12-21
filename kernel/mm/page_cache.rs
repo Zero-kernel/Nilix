@@ -4735,10 +4735,13 @@ impl GlobalPageCache {
                     .record_eviction(evict_inode, evict_index, evict_cgroup);
             }
             lru.reset_sweep();
+            let continuing_quarantine =
+                local_unevictable_rem.is_some() && reclaimed.saturating_add(1) < nr_to_reclaim;
             let (_, rescued_to_circulation) = if !nonblocking
                 && !persist_sweep
                 && max_scan_budget.is_none()
                 && owner_cgroup_ids.is_none()
+                && !continuing_quarantine
                 && lru.unevictable_count > 0
             {
                 lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
@@ -4749,8 +4752,8 @@ impl GlobalPageCache {
             // Refresh local sweep allowances after reclaim progress without
             // throwing away the Inactive-fallback progress when reclaiming a
             // batch from Active past pinned Inactive pages, or throwing away
-            // exhausted ordinary lists when draining owner quarantine victims.
-            if owner_cgroup_ids.is_some() && local_unevictable_rem.is_some() {
+            // exhausted ordinary lists when draining quarantine victims.
+            if local_unevictable_rem.is_some() && rescued_to_circulation == 0 {
                 local_prefer_active = false;
                 local_inactive_rem = Some(0);
                 local_active_rem = Some(0);
@@ -5109,13 +5112,36 @@ impl GlobalPageCache {
                 }
                 if to_recycle_len > 0 {
                     lru.reset_sweep();
-                    let (_, rescued_to_circulation) =
-                        if max_scan_budget.is_none() && lru.unevictable_count > 0 {
-                            lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
-                        } else {
-                            (0, 0)
-                        };
-                    if evicted_from_active && !evicted_from_inactive && rescued_to_circulation == 0
+                    let continuing_quarantine = local_unevictable_rem.is_some()
+                        && reclaimed.saturating_add(to_recycle_len) < nr_to_reclaim;
+                    let (_, rescued_to_circulation) = if max_scan_budget.is_none()
+                        && !continuing_quarantine
+                        && lru.unevictable_count > 0
+                    {
+                        lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
+                    } else {
+                        (0, 0)
+                    };
+                    if local_unevictable_rem.is_some() && rescued_to_circulation == 0 {
+                        // Already exhausted ordinary Inactive/Active lists and
+                        // actively draining `Unevictable`: preserve exhausted
+                        // ordinary lists and remaining quarantine allowance so
+                        // subsequent batches do not rescan dirty/protected
+                        // Inactive pages after every sparse quarantine victim.
+                        local_prefer_active = false;
+                        local_inactive_rem = Some(0);
+                        local_active_rem = Some(0);
+                        local_unevictable_rem = Some(
+                            local_unevictable_rem
+                                .unwrap_or(lru.unevictable_count)
+                                .min(lru.unevictable_count),
+                        );
+                        local_active_cleared_ref = false;
+                        local_active_second_pass = false;
+                        local_pending_active_rescan = false;
+                    } else if evicted_from_active
+                        && !evicted_from_inactive
+                        && rescued_to_circulation == 0
                     {
                         local_prefer_active = true;
                         local_active_rem = Some(lru.active_count);
@@ -10491,6 +10517,52 @@ mod tests {
         assert_eq!(cache_sub.unevictable_count(), 0);
         cache_sub.retire_inode(0x9504);
         cache_sub.retire_inode(0x9505);
+
+        // Global batched reclaim preserving quarantine progress across sparse
+        // unpinned victims: quarantine 90 pinned clean pages, add 1,024 dirty
+        // Inactive pages, then unpin every 9th quarantined page from the tail.
+        // `shrink(10)` must reclaim all 10 clean victims without rescanning
+        // the 1,024 dirty Inactive pages between batches.
+        let cache_batch_q = GlobalPageCache::new_with_explicit_cap(2048);
+        let mut q_pins = alloc::vec::Vec::with_capacity(90);
+        for i in 0..90u64 {
+            let p = find_or_create_page_in(
+                &cache_batch_q,
+                0x9506,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xE5_0000 + i),
+            )
+            .expect("insert quarantined page");
+            p.set_state(PageState::Uptodate);
+            q_pins.push(Some(p));
+        }
+        assert_eq!(cache_batch_q.shrink(1), 0);
+        assert_eq!(cache_batch_q.unevictable_count(), 90);
+        for i in 0..1024u64 {
+            let p = find_or_create_page_in(
+                &cache_batch_q,
+                0x9507,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xE6_0000 + i),
+            )
+            .expect("insert dirty inactive page");
+            p.set_state(PageState::Uptodate);
+            cache_batch_q.mark_dirty(&p);
+            drop(p);
+        }
+        for i in (0..90).step_by(9) {
+            q_pins[i].take();
+        }
+        assert_eq!(cache_batch_q.shrink(10), 10);
+        drop(q_pins);
+        cache_batch_q.retire_inode(0x9506);
+        cache_batch_q.retire_inode(0x9507);
     }
 
     #[test]
