@@ -447,7 +447,7 @@ pub unsafe extern "C" fn switch_to_user(
     _old_ctx: *mut Context,
     _new_ctx: *const Context,
     _next_kstack_top: u64,
-    _post_switch_tail: Option<extern "C" fn()>,
+    _post_switch_tail: Option<extern "C" fn(*const Context) -> *const Context>,
 ) {
     core::arch::naked_asm!(
         // ================= SAVE-HALF (byte-identical semantics to switch_context) =================
@@ -538,7 +538,9 @@ pub unsafe extern "C" fn switch_to_user(
         "xor ebp, ebp",
         "test rcx, rcx",
         "jz 7f",
+        "mov rdi, r12",
         "call rcx",
+        "mov r12, rax",
         "7:",
 
         // ================= ENTER-HALF =================

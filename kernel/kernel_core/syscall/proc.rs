@@ -149,15 +149,22 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
 
     // 调用真正的 fork 实现（包含 COW 支持），复用 syscall 入口已持有的父进程 Arc
     let fork_res = match entry_proc {
-        Some(parent_arc) => crate::fork::sys_fork_with_parent(parent_arc.clone()),
-        None => crate::fork::sys_fork(),
+        Some(parent_arc) => crate::fork::sys_fork_with_parent_ex(parent_arc.clone()),
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let parent_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            crate::fork::sys_fork_with_parent_ex(parent_arc)
+        }
     };
     match fork_res {
-        Ok((_child_pid, parent_view_pid)) => {
+        Ok((_child_pid, parent_view_pid, ptrace_plan)) => {
             // LSM authorization and namespace-local PID translation
             // were completed during fork PREPARE, before parent PTE commit.  The
             // low-level transaction has already published the runnable child;
-            // this syscall tail has no lookup or failure branch.
+            // deliver any parent-side `PTRACE_EVENT_FORK` stop outside all locks.
+            if let Some(parent_pid) = current_pid() {
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+            }
             Ok(parent_view_pid)
         }
         Err(e) => {
@@ -259,7 +266,11 @@ pub(super) const SUPPORTED_CLONE_FLAGS: u64 = BASE_CLONE_FLAGS
     | CLONE_DETACHED;
 
 pub(super) const CLONE_PIDFD: u64 = 0x0000_1000;
+/// Continue tracing the child under the parent's ptrace tracer.
+pub(super) const CLONE_PTRACE: u64 = 0x0000_2000;
 pub(super) const CLONE_PARENT: u64 = 0x0000_8000;
+/// Prevent a tracer from forcing `CLONE_PTRACE` or `PTRACE_EVENT_{FORK,VFORK,CLONE}` on this child.
+pub(super) const CLONE_UNTRACED: u64 = 0x0080_0000;
 /// Reset all caught signal handlers to `SIG_DFL` in the child while preserving `SIG_IGN`.
 pub(super) const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 /// Create the child directly inside the cgroup v2 referenced by `CloneArgs::cgroup`.
@@ -270,8 +281,10 @@ const MAX_SET_TID_DEPTH: usize = crate::pid_namespace::MAX_PID_NS_LEVEL as usize
 
 pub(super) const BASE_CLONE_FLAGS: u64 = CLONE_VM
     | CLONE_PIDFD
+    | CLONE_PTRACE
     | CLONE_VFORK
     | CLONE_PARENT
+    | CLONE_UNTRACED
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
@@ -330,8 +343,10 @@ mod clone_contract_tests {
         ));
         assert!(clone_flags_supported(CLONE_EXIT_SIGCHLD));
         assert!(clone_flags_supported(CLONE_PARENT | CLONE_EXIT_SIGCHLD));
-        // CLONE_PTRACE and unsupported exit signals stay outside the set.
-        for flag in [0x0000_2000, 9] {
+        assert!(clone_flags_supported(CLONE_PTRACE | CLONE_EXIT_SIGCHLD));
+        assert!(clone_flags_supported(CLONE_UNTRACED | CLONE_EXIT_SIGCHLD));
+        // Unsupported flags (e.g. CLONE_IO) and unsupported exit signals stay outside the set.
+        for flag in [0x8000_0000, 9] {
             assert!(!clone_flags_supported(CLONE_VM | flag));
         }
     }
@@ -1421,8 +1436,11 @@ fn sys_clone_with_extra(
                 },
                 exit_signal: (flags & CLONE_CSIGNAL_MASK) as u8,
             };
-            match crate::fork::sys_fork_with_parent_and_tid(parent_arc, tid_config) {
-                Ok((_child_pid, parent_view_pid)) => return Ok(parent_view_pid),
+            match crate::fork::sys_fork_with_parent_and_tid_ex(parent_arc, tid_config, flags) {
+                Ok((_child_pid, parent_view_pid, ptrace_plan)) => {
+                    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                    return Ok(parent_view_pid);
+                }
                 Err(e) => {
                     use crate::fork::ForkError;
                     return Err(match e {
@@ -1643,6 +1661,7 @@ fn sys_clone_with_extra(
                 },
                 exit_signal: (flags & CLONE_CSIGNAL_MASK) as u8,
             },
+            clone_flags: flags,
             stack_top: stack as u64,
             clone_parent: (flags & CLONE_PARENT) != 0,
             clear_sighand: extra.clear_sighand,
@@ -1666,12 +1685,13 @@ fn sys_clone_with_extra(
             new_user_ns: new_user_ns.clone(),
         };
 
-        match crate::fork::sys_fork_with_parent_and_clone_config(parent_arc, clone_config) {
-            Ok((_child_pid, parent_view_pid)) => {
+        match crate::fork::sys_fork_with_parent_and_clone_config_ex(parent_arc, clone_config) {
+            Ok((_child_pid, parent_view_pid, ptrace_plan)) => {
                 if let Some(ref mut guard) = new_mount_table_guard {
                     guard.commit();
                 }
                 drop(new_mount_fs_permit);
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
                 return Ok(parent_view_pid);
             }
             Err(e) => {
@@ -2504,9 +2524,10 @@ fn sys_clone_with_extra(
         // for CLONE_VM, acquire `parent -> child` in canonical order
         // directly (avoiding an extra parent lock for `ptrace_irq_rip_rflags`
         // and an extra child lock/unlock before `parent -> child`).
-        let (parent_overlay, mut child) = if is_shared_space {
+        let (parent_overlay, parent_forced_tf, mut child) = if is_shared_space {
             let parent = parent_arc.lock();
             let overlay = parent.ptrace_irq_rip_rflags.rip_rflags();
+            let forced_tf = parent.ptrace_forced_tf;
             let mut child = child_arc.lock();
             child.tid = child_pid;
             if flags & CLONE_THREAD != 0 {
@@ -2556,9 +2577,12 @@ fn sys_clone_with_extra(
                 child.release_displaced_charge(freed);
             }
             drop(parent);
-            (overlay, child)
+            (overlay, forced_tf, child)
         } else {
-            let overlay = parent_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
+            let (overlay, forced_tf) = {
+                let p = parent_arc.lock();
+                (p.ptrace_irq_rip_rflags.rip_rflags(), p.ptrace_forced_tf)
+            };
             let mut child = child_arc.lock();
             child.tid = child_pid;
             if flags & CLONE_THREAD != 0 {
@@ -2579,7 +2603,7 @@ fn sys_clone_with_extra(
                 child.thread_group.inherit_job_control(&parent_thread_group);
             }
             child.memory_space = child_space;
-            (overlay, child)
+            (overlay, forced_tf, child)
         };
 
         // 从当前 syscall 帧构建子进程上下文
@@ -2614,7 +2638,12 @@ fn sys_clone_with_extra(
             child.context.r14 = frame.r14;
             child.context.r15 = frame.r15;
             child.context.rip = parent_rip;
-            child.context.rflags = parent_rflags;
+            // Clear kernel-forced single-step TF inherited from parent (`TIF_FORCED_TF`).
+            child.context.rflags = if parent_forced_tf {
+                parent_rflags & !0x0100
+            } else {
+                parent_rflags
+            };
             // 用户态段选择子
             child.context.cs = 0x23; // USER_CODE_SELECTOR
             child.context.ss = 0x1b; // USER_DATA_SELECTOR
@@ -3331,6 +3360,30 @@ fn sys_clone_with_extra(
         None
     };
 
+    let ptrace_plan = match super::ptrace::prepare_child_ptrace_auto_attach(
+        &parent_arc,
+        &child_arc,
+        child_pid,
+        flags,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(scheduler_permit);
+            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
+                let _ = cg.detach_task(child_pid as u64);
+            }
+            crate::process::notify_cpuset_task_left(parent_cpuset_id);
+            if let Some(parent) = get_process(parent_pid) {
+                parent.lock().children.retain(|&p| p != child_pid);
+            }
+            cleanup_unscheduled_process(child_pid);
+            return Err(e);
+        }
+    };
+
     let child_fd_count = if share_files {
         0
     } else {
@@ -3340,8 +3393,9 @@ fn sys_clone_with_extra(
     };
     if child_fd_count > 0 {
         // NOTE: This is the ONLY remaining error path after copy_to_user.
-        // On failure, we must manually rollback cgroup/cpuset/pidfd/cleanup.
+        // On failure, we must manually rollback cgroup/cpuset/pidfd/ptrace/cleanup.
         if crate::cgroup::try_charge_fds(parent_cgroup_id, child_fd_count).is_err() {
+            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
@@ -3557,6 +3611,14 @@ fn sys_clone_with_extra(
         flags & CLONE_THREAD != 0
     );
 
+    // Drop the local child Arc before parking in parent-side ptrace event stops
+    // or the CLONE_VFORK wait so an exiting child can be reaped cleanly.
+    drop(child_arc);
+
+    // Deliver parent-side `PTRACE_EVENT_{VFORK,CLONE,FORK}` stop after the child
+    // is runnable and BEFORE the `CLONE_VFORK` wait loop (matching Linux).
+    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+
     // N4: For CLONE_VFORK, suspend the calling parent thread until the child
     // detaches via execve() or completes exit teardown (Linux TASK_KILLABLE).
     if is_vfork {
@@ -3584,6 +3646,8 @@ fn sys_clone_with_extra(
                 crate::wait_kick::halt_blocked_wait(snapshot);
             }
         }
+        // Deliver `PTRACE_EVENT_VFORK_DONE` once the child exits or execs.
+        super::ptrace::deliver_ptrace_vforkdone_event(parent_pid, ptrace_plan);
     }
 
     // Return namespace-local PID to parent (Linux semantics)

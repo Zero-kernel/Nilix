@@ -94,6 +94,9 @@ pub enum ForkError {
 /// isolated namespaces with an independent COW address space and optional stack).
 pub(crate) struct ForkCloneConfig {
     pub tid: ForkChildTidConfig,
+    /// Full raw `clone(2)`/`clone3(2)` flags word (default `SIGCHLD = 17` for `fork()`),
+    /// used to classify `PTRACE_EVENT_{FORK,CLONE}`, `CLONE_PTRACE`, and `CLONE_UNTRACED`.
+    pub clone_flags: u64,
     /// Optional non-zero alternate user stack top (`clone(..., stack)`).
     pub stack_top: u64,
     /// When `CLONE_PARENT` is set, make the child a sibling of the caller
@@ -133,6 +136,7 @@ impl Default for ForkCloneConfig {
     fn default() -> Self {
         Self {
             tid: ForkChildTidConfig::default(),
+            clone_flags: crate::signal::Signal::SIGCHLD.as_u8() as u64,
             stack_top: 0,
             clone_parent: false,
             clear_sighand: false,
@@ -357,6 +361,19 @@ pub(crate) fn sys_fork_with_parent(
     sys_fork_with_parent_and_tid(parent_process, ForkChildTidConfig::default())
 }
 
+pub(crate) fn sys_fork_with_parent_ex(
+    parent_process: ProcessArc,
+) -> Result<
+    (
+        ProcessId,
+        ProcessId,
+        Option<crate::syscall::ptrace::ClonePtracePlan>,
+    ),
+    ForkError,
+> {
+    sys_fork_with_parent_and_clone_config_ex(parent_process, ForkCloneConfig::default())
+}
+
 /// Fork with optional `CLONE_CHILD_SETTID` / `CLONE_CHILD_CLEARTID` setup for
 /// non-`CLONE_VM` `clone(2)` / `clone3(2)` callers (e.g. glibc `fork()`).
 pub(crate) fn sys_fork_with_parent_and_tid(
@@ -367,6 +384,29 @@ pub(crate) fn sys_fork_with_parent_and_tid(
         parent_process,
         ForkCloneConfig {
             tid: tid_config,
+            clone_flags: tid_config.exit_signal as u64,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn sys_fork_with_parent_and_tid_ex(
+    parent_process: ProcessArc,
+    tid_config: ForkChildTidConfig,
+    clone_flags: u64,
+) -> Result<
+    (
+        ProcessId,
+        ProcessId,
+        Option<crate::syscall::ptrace::ClonePtracePlan>,
+    ),
+    ForkError,
+> {
+    sys_fork_with_parent_and_clone_config_ex(
+        parent_process,
+        ForkCloneConfig {
+            tid: tid_config,
+            clone_flags,
             ..Default::default()
         },
     )
@@ -376,8 +416,23 @@ pub(crate) fn sys_fork_with_parent_and_tid(
 /// and child TID publication for non-`CLONE_VM` `clone(2)` / `clone3(2)`.
 pub(crate) fn sys_fork_with_parent_and_clone_config(
     parent_process: ProcessArc,
-    mut clone_config: ForkCloneConfig,
+    clone_config: ForkCloneConfig,
 ) -> Result<(ProcessId, ProcessId), ForkError> {
+    sys_fork_with_parent_and_clone_config_ex(parent_process, clone_config)
+        .map(|(child_pid, parent_view_pid, _plan)| (child_pid, parent_view_pid))
+}
+
+pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
+    parent_process: ProcessArc,
+    mut clone_config: ForkCloneConfig,
+) -> Result<
+    (
+        ProcessId,
+        ProcessId,
+        Option<crate::syscall::ptrace::ClonePtracePlan>,
+    ),
+    ForkError,
+> {
     // On-demand syscall FPU materialization: snapshot live hardware FPU into
     // this task's syscall stack slot BEFORE acquiring any PCB lock so `#NM`
     // lazy FPU) can settle ownership cleanly without lock contention.
@@ -732,8 +787,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     // `PROCESS_TABLE` (one PCB lock at a time) BEFORE making it runnable,
     // reading live `parent.ppid`, respecting `PR_SET_CHILD_SUBREAPER` and PID
     // namespace init, and rolling back on `children.try_push` OOM.
+    let mut actual_parent_pid = parent_pid;
     if clone_config.clone_parent {
-        let reparent_res: Result<(), ForkError> = {
+        let reparent_res: Result<ProcessId, ForkError> = {
             let table = crate::process::PROCESS_TABLE.read();
             let (live_ppid, leaf_ns_id, leaf_init_pid, caller_exit_signal) = {
                 let p = parent_process.lock();
@@ -847,23 +903,53 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
                     child.ppid = final_ppid;
                     child.exit_signal = inherited_exit_signal;
                 }
-                Ok(())
+                Ok(final_ppid)
             } else {
                 Err(ForkError::InvalidCloneParent)
             }
         };
-        if let Err(err) = reparent_res {
+        match reparent_res {
+            Ok(final_ppid) => actual_parent_pid = final_ppid,
+            Err(err) => {
+                if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                    crate::event_fd::close_pidfd(pfd.id);
+                }
+                drop(charge_guard);
+                parent_process.lock().children.retain(|&p| p != child_pid);
+                crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
+                drop(scheduler_permit);
+                cleanup_partial_child(child_pid);
+                return Err(err);
+            }
+        }
+    }
+
+    // Prepare ptrace child auto-attachment (PTRACE_O_TRACEFORK/CLONE or
+    // CLONE_PTRACE) and strip parent-forced TF BEFORE irreversible commits so
+    // any tracer exit-report OOM rolls back cleanly.
+    let ptrace_plan = match crate::syscall::ptrace::prepare_child_ptrace_auto_attach(
+        &parent_process,
+        &child_process,
+        child_pid,
+        clone_config.clone_flags,
+    ) {
+        Ok(plan) => plan,
+        Err(_) => {
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
             drop(charge_guard);
-            parent_process.lock().children.retain(|&p| p != child_pid);
+            if actual_parent_pid == parent_pid {
+                parent_process.lock().children.retain(|&p| p != child_pid);
+            } else if let Some(actual_parent) = get_process(actual_parent_pid) {
+                actual_parent.lock().children.retain(|&p| p != child_pid);
+            }
             crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
-            return Err(err);
+            return Err(ForkError::MemoryAllocationFailed);
         }
-    }
+    };
 
     // All fallible operations (including CLONE_PARENT_SETTID, CLONE_PIDFD, and
     // CLONE_PARENT) have succeeded. Commit pidfd FD/cap, cgroup memory/FD
@@ -886,7 +972,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config(
     charge_guard.commit();
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
     scheduler_permit.commit();
-    Ok((child_pid, parent_view_pid))
+    Ok((child_pid, parent_view_pid, ptrace_plan))
 }
 
 /// A published child already exists here. Credential contention and
@@ -1715,15 +1801,20 @@ fn fork_prepare_child_state(
         child.context.r14 = frame.r14;
         child.context.r15 = frame.r15;
         child.context.rip = parent_rip; // user return RIP
-        child.context.rflags = parent_rflags; // user RFLAGS
-                                              // cs/ss MUST be forced: the parent's saved context.cs is a KERNEL
-                                              // selector (both switch_context and switch_to_user save-halves
-                                              // store the live `mov ax, cs` — i.e. the kernel CS active at
-                                              // save time), so inheriting it routes the child through the
-                                              // scheduler's `next_cs & 3 == 3` check into switch_context, which
-                                              // `ret`s into the USER rsp set above (#PF at RIP=user-stack
-                                              // garbage; observed addr=0x1). Same idiom as the CLONE_VM child
-                                              // path (syscall.rs).
+                                        // Clear kernel-forced single-step TF inherited from parent (`TIF_FORCED_TF`).
+        child.context.rflags = if parent.ptrace_forced_tf {
+            parent_rflags & !0x0100
+        } else {
+            parent_rflags
+        };
+        // cs/ss MUST be forced: the parent's saved context.cs is a KERNEL
+        // selector (both switch_context and switch_to_user save-halves
+        // store the live `mov ax, cs` — i.e. the kernel CS active at
+        // save time), so inheriting it routes the child through the
+        // scheduler's `next_cs & 3 == 3` check into switch_context, which
+        // `ret`s into the USER rsp set above (#PF at RIP=user-stack
+        // garbage; observed addr=0x1). Same idiom as the CLONE_VM child
+        // path (syscall.rs).
         child.context.cs = 0x23; // USER_CODE_SELECTOR
         child.context.ss = 0x1b; // USER_DATA_SELECTOR
     } else {

@@ -88,20 +88,39 @@ fn active_ptrace_xcr0_and_len() -> (u64, usize) {
     }
 }
 
-/// Supported Linux `PTRACE_O_*` option bits (only events actually delivered).
+/// Supported Linux `PTRACE_O_*` option bits (strictly wired event producers).
 pub const PTRACE_O_TRACESYSGOOD: u64 = 0x0000_0001;
+pub const PTRACE_O_TRACEFORK: u64 = 0x0000_0002;
+pub const PTRACE_O_TRACEVFORK: u64 = 0x0000_0004;
+pub const PTRACE_O_TRACECLONE: u64 = 0x0000_0008;
 pub const PTRACE_O_TRACEEXEC: u64 = 0x0000_0010;
+pub const PTRACE_O_TRACEVFORKDONE: u64 = 0x0000_0020;
+pub const PTRACE_O_TRACEEXIT: u64 = 0x0000_0040;
 pub const PTRACE_O_EXITKILL: u64 = 0x0010_0000;
-/// `PTRACE_EVENT_EXEC` wait status event code (`(PTRACE_EVENT_EXEC << 16) | (SIGTRAP << 8) | 0x7f`).
+/// Linux `PTRACE_EVENT_*` wait status event codes (`(event << 16) | (SIGTRAP << 8) | 0x7f`).
+pub const PTRACE_EVENT_FORK: u8 = 1;
+pub const PTRACE_EVENT_VFORK: u8 = 2;
+pub const PTRACE_EVENT_CLONE: u8 = 3;
 pub const PTRACE_EVENT_EXEC: u8 = 4;
-/// `PTRACE_EVENT_STOP` wait status event code (`(PTRACE_EVENT_STOP << 16) | (SIGTRAP << 8) | 0x7f`).
+pub const PTRACE_EVENT_VFORK_DONE: u8 = 5;
+pub const PTRACE_EVENT_EXIT: u8 = 6;
+/// `PTRACE_EVENT_STOP` wait status event code (`(PTRACE_EVENT_STOP << 16) | (sig << 8) | 0x7f`).
 pub const PTRACE_EVENT_STOP: u8 = 128;
 /// Linux `PTRACE_GETEVENTMSG` values for syscall-enter and syscall-exit stops.
 pub const PTRACE_EVENTMSG_SYSCALL_ENTRY: u64 = 1;
 pub const PTRACE_EVENTMSG_SYSCALL_EXIT: u64 = 2;
 
 /// Valid Linux `PTRACE_O_*` option mask limited strictly to wired event producers.
-pub const PTRACE_O_MASK: u64 = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
+/// Unwired `PTRACE_O_TRACESECCOMP` (`0x80`) and `PTRACE_O_SUSPEND_SECCOMP` (`0x200000`)
+/// remain excluded so callers receive `EINVAL`.
+pub const PTRACE_O_MASK: u64 = PTRACE_O_TRACESYSGOOD
+    | PTRACE_O_TRACEFORK
+    | PTRACE_O_TRACEVFORK
+    | PTRACE_O_TRACECLONE
+    | PTRACE_O_TRACEEXEC
+    | PTRACE_O_TRACEVFORKDONE
+    | PTRACE_O_TRACEEXIT
+    | PTRACE_O_EXITKILL;
 
 /// Linux x86-64 ptrace ABI 64-bit Ring-3 segment selectors (`__USER_CS = 0x33`,
 /// `__USER_DS = 0x2b`). GDB/lldb distinguish 64-bit `i386:x86-64` from 32-bit
@@ -3574,6 +3593,649 @@ pub fn handle_ptrace_irq_stop(
     park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::TimerIrq, false)
 }
 
+/// Clone/fork/vfork ptrace plan returned by [`prepare_child_ptrace_auto_attach`]
+/// before scheduler publication and consumed after commit to deliver parent-side
+/// `PTRACE_EVENT_{FORK,VFORK,CLONE,VFORK_DONE}` stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClonePtracePlan {
+    pub event_code: u8,
+    pub child_tracer_view_pid: u64,
+    pub auto_attached: bool,
+    pub tracer_pid: ProcessId,
+    pub tracer_gen: u64,
+}
+
+/// Pure Linux `kernel/fork.c` classification helper for fork/vfork/clone ptrace
+/// events and child auto-attach (`(event_code, auto_attach)`).
+///
+/// - `CLONE_UNTRACED` suppresses both parent event stops and child auto-attach.
+/// - `CLONE_VFORK` maps to `PTRACE_EVENT_VFORK` (`PTRACE_O_TRACEVFORK`).
+/// - `CLONE_THREAD` or exit signal != `SIGCHLD` maps to `PTRACE_EVENT_CLONE`
+///   (`PTRACE_O_TRACECLONE`).
+/// - Otherwise maps to `PTRACE_EVENT_FORK` (`PTRACE_O_TRACEFORK`).
+/// - Auto-attach occurs whenever the classified event is enabled OR `CLONE_PTRACE`
+///   is set (unless suppressed by `CLONE_UNTRACED`).
+#[inline]
+pub(crate) fn classify_clone_ptrace_event(clone_flags: u64, parent_options: u32) -> (u8, bool) {
+    const CLONE_PTRACE: u64 = 0x0000_2000;
+    const CLONE_VFORK: u64 = 0x0000_4000;
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_UNTRACED: u64 = 0x0080_0000;
+    const CLONE_CSIGNAL_MASK: u64 = 0x0000_00ff;
+    const CLONE_EXIT_SIGCHLD: u64 = 17;
+
+    if (clone_flags & CLONE_UNTRACED) != 0 {
+        return (0, false);
+    }
+    let opts = parent_options as u64;
+    let event_code = if (clone_flags & CLONE_VFORK) != 0 {
+        if (opts & PTRACE_O_TRACEVFORK) != 0 {
+            PTRACE_EVENT_VFORK
+        } else {
+            0
+        }
+    } else if (clone_flags & CLONE_THREAD) != 0
+        || (clone_flags & CLONE_CSIGNAL_MASK) != CLONE_EXIT_SIGCHLD
+    {
+        if (opts & PTRACE_O_TRACECLONE) != 0 {
+            PTRACE_EVENT_CLONE
+        } else {
+            0
+        }
+    } else if (opts & PTRACE_O_TRACEFORK) != 0 {
+        PTRACE_EVENT_FORK
+    } else {
+        0
+    };
+    let auto_attach = event_code != 0 || (clone_flags & CLONE_PTRACE) != 0;
+    (event_code, auto_attach)
+}
+
+/// Pre-commit helper called right before scheduler publication of a newly
+/// constructed child PCB.
+///
+/// Acquires at most ONE PCB lock at a time (parent -> tracer -> child -> tracer)
+/// so it strictly obeys canonical lock ordering:
+/// - Strips kernel-forced `RFLAGS.TF` from the child's initial context if the
+///   parent was single-stepped (`parent.ptrace_forced_tf`).
+/// - Pre-captures the child's PID as seen in the tracer's PID namespace.
+/// - When auto-attaching (`PTRACE_O_TRACEFORK`/`VFORK`/`CLONE` or `CLONE_PTRACE`),
+///   reserves a `PtraceExitReport` slot on the tracer, inherits `ptrace_options`
+///   and `ptrace_seized`, arms the child's initial `SIGSTOP` (legacy) or
+///   `PTRACE_EVENT_STOP` (seized) stop, and re-checks tracer liveness after
+///   commit to prevent an orphaned attachment if the tracer exited concurrently.
+pub(crate) fn prepare_child_ptrace_auto_attach(
+    parent_arc: &ProcessArc,
+    child_arc: &ProcessArc,
+    child_pid: ProcessId,
+    clone_flags: u64,
+) -> Result<Option<ClonePtracePlan>, SyscallError> {
+    if crate::process::active_ptrace_count() == 0 {
+        return Ok(None);
+    }
+    let (tracer_pid, tracer_gen, options, seized, priv_attach, parent_forced_tf) = {
+        let p = parent_arc.lock();
+        (
+            p.tracer_pid,
+            p.tracer_generation,
+            p.ptrace_options,
+            p.ptrace_seized,
+            p.ptrace_privileged_attach,
+            p.ptrace_forced_tf,
+        )
+    };
+    if parent_forced_tf {
+        child_arc.lock().context.rflags &= !RFLAGS_TF;
+    }
+    let Some(tracer_pid) = tracer_pid else {
+        return Ok(None);
+    };
+    let (event_code, auto_attach) = classify_clone_ptrace_event(clone_flags, options);
+    let is_vfork = (clone_flags & 0x0000_4000) != 0;
+    if !auto_attach && event_code == 0 && !is_vfork {
+        return Ok(None);
+    }
+
+    let Some(tracer_arc) = get_process(tracer_pid) else {
+        return Ok(None);
+    };
+
+    let (tracer_pid_ns, tracer_tgid, tracer_ruid) = {
+        let mut tracer = tracer_arc.lock();
+        if tracer.generation != tracer_gen
+            || tracer.teardown_done.load(Ordering::Acquire)
+            || matches!(
+                tracer.state,
+                ProcessState::Zombie | ProcessState::Terminated
+            )
+        {
+            return Ok(None);
+        }
+        if auto_attach {
+            crate::process::reserve_ptrace_report_slot_locked(&mut tracer)?;
+            tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_add(1);
+        }
+        let pid_ns = crate::pid_namespace::owning_namespace(&tracer.pid_ns_chain)
+            .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
+        let ruid = tracer
+            .try_credentials_read()
+            .and_then(|c| tracer.user_ns.map_uid_from_ns(c.uid));
+        (pid_ns, tracer.tgid, ruid)
+    };
+
+    let child_tracer_view_pid =
+        crate::pid_namespace::pid_in_namespace(&tracer_pid_ns, child_pid).unwrap_or(0) as u64;
+
+    if auto_attach {
+        {
+            let mut child = child_arc.lock();
+            child.tracer_pid = Some(tracer_pid);
+            child.tracer_generation = tracer_gen;
+            child.ptrace_privileged_attach = priv_attach;
+            child.ptrace_options = options;
+            child.ptrace_seized = seized;
+            child.ptrace_syscall_stop = false;
+            child.ptrace_single_step = false;
+            child.ptrace_forced_tf = false;
+            child.ptrace_disarm_tf = false;
+            child.ptrace_event_flags = 0;
+            child.ptrace_orig_rax = u64::MAX;
+            child.ptrace_syscall_orig_valid = false;
+            child.ptrace_stopped = false;
+            child.ptrace_stop_pending = false;
+            child.ptrace_in_group_stop = false;
+            child.ptrace_in_signal_stop = false;
+            child.ptrace_listening = false;
+            child.ptrace_interrupt_pending = false;
+            child.ptrace_eventmsg = 0;
+            if seized {
+                let stop_sig = Signal::SIGTRAP.as_u8();
+                let child_ns_tid =
+                    crate::pid_namespace::pid_in_owning_namespace(&child.pid_ns_chain)
+                        .unwrap_or(child.pid);
+                let (child_ruid, uid_pending) = match child.try_credentials_read() {
+                    Some(c) => (c.uid, false),
+                    None => (65534, true),
+                };
+                child.ptrace_request_stop_sig = stop_sig;
+                child.ptrace_stop_event_code = PTRACE_EVENT_STOP;
+                child.ptrace_siginfo = make_ptrace_siginfo_with_code(
+                    stop_sig,
+                    ((PTRACE_EVENT_STOP as i32) << 8) | (stop_sig as i32),
+                    child_ns_tid,
+                    child_ruid,
+                );
+                child.ptrace_siginfo_valid = true;
+                child.ptrace_siginfo_uid_pending = uid_pending;
+            } else {
+                let stop_sig = Signal::SIGSTOP.as_u8();
+                let sender_ns_pid = translate_pid_for_tracee_ns(&child.pid_ns_chain, tracer_tgid);
+                let sender_ns_uid = tracer_ruid
+                    .and_then(|kuid| child.user_ns.map_uid_to_ns(kuid))
+                    .unwrap_or(65534);
+                child.ptrace_request_stop_sig = stop_sig;
+                child.ptrace_stop_event_code = 0;
+                child.ptrace_siginfo = make_ptrace_siginfo(stop_sig, sender_ns_pid, sender_ns_uid);
+                child.ptrace_siginfo_valid = true;
+                child.ptrace_siginfo_uid_pending = false;
+            }
+            inc_active_ptrace_count();
+        }
+
+        // Post-commit tracer liveness re-check: if the tracer entered exit
+        // teardown between our pre-check and child installation, its
+        // `detach_ptrace_tracees_on_tracer_exit` pass may have already scanned
+        // `PROCESS_TABLE` before `child.tracer_pid` became visible. Roll back
+        // cleanly (applying `PTRACE_O_EXITKILL` if configured).
+        let tracer_alive = {
+            let mut tracer = tracer_arc.lock();
+            let alive = tracer.generation == tracer_gen
+                && !tracer.teardown_done.load(Ordering::Acquire)
+                && !matches!(
+                    tracer.state,
+                    ProcessState::Zombie | ProcessState::Terminated
+                );
+            if !alive
+                && tracer.generation == tracer_gen
+                && !tracer.teardown_done.load(Ordering::Acquire)
+            {
+                tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_sub(1);
+            }
+            alive
+        };
+        if !tracer_alive {
+            let mut child = child_arc.lock();
+            if child.tracer_pid == Some(tracer_pid) && child.tracer_generation == tracer_gen {
+                child.tracer_pid = None;
+                child.tracer_generation = 0;
+                child.ptrace_privileged_attach = false;
+                child.ptrace_options = 0;
+                child.ptrace_seized = false;
+                child.ptrace_request_stop_sig = 0;
+                child.ptrace_stop_event_code = 0;
+                child.ptrace_siginfo_valid = false;
+                child.ptrace_siginfo_uid_pending = false;
+                dec_active_ptrace_count();
+                if (options as u64 & PTRACE_O_EXITKILL) != 0 {
+                    child.group_fatal = true;
+                    child.term_sig = Signal::SIGKILL.as_u8();
+                    let _ = crate::process::request_process_exit_locked(
+                        &mut child,
+                        128 + 9,
+                        crate::get_ticks(),
+                    );
+                }
+            }
+            return Ok(None);
+        }
+        bump_syscall_slow_event_seq();
+    }
+
+    Ok(Some(ClonePtracePlan {
+        event_code,
+        child_tracer_view_pid,
+        auto_attached: auto_attach,
+        tracer_pid,
+        tracer_gen,
+    }))
+}
+
+/// Undo a pre-commit child ptrace auto-attachment when a subsequent fallible
+/// clone step fails before scheduler publication.
+pub(crate) fn rollback_child_ptrace_auto_attach(
+    child_arc: &ProcessArc,
+    plan: Option<ClonePtracePlan>,
+) {
+    let Some(plan) = plan else {
+        return;
+    };
+    if !plan.auto_attached {
+        return;
+    }
+    let detached = {
+        let mut child = child_arc.lock();
+        if child.tracer_pid == Some(plan.tracer_pid) && child.tracer_generation == plan.tracer_gen {
+            child.tracer_pid = None;
+            child.tracer_generation = 0;
+            child.ptrace_privileged_attach = false;
+            child.ptrace_options = 0;
+            child.ptrace_seized = false;
+            child.ptrace_request_stop_sig = 0;
+            child.ptrace_stop_event_code = 0;
+            child.ptrace_siginfo_valid = false;
+            child.ptrace_siginfo_uid_pending = false;
+            dec_active_ptrace_count();
+            true
+        } else {
+            false
+        }
+    };
+    if detached {
+        if let Some(tracer_arc) = get_process(plan.tracer_pid) {
+            let mut tracer = tracer_arc.lock();
+            if tracer.generation == plan.tracer_gen && !tracer.teardown_done.load(Ordering::Acquire)
+            {
+                tracer.ptrace_attached_count = tracer.ptrace_attached_count.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Deliver a parent-side `PTRACE_EVENT_{FORK,VFORK,CLONE}` stop after the child
+/// has been committed to the scheduler and all transient clone locks/permits
+/// have been released.
+pub(crate) fn deliver_ptrace_clone_event(parent_pid: ProcessId, plan: Option<ClonePtracePlan>) {
+    let Some(plan) = plan else {
+        return;
+    };
+    let event_code = plan.event_code;
+    if event_code == 0 || crate::process::active_ptrace_count() == 0 {
+        return;
+    }
+    let required_opt = match event_code {
+        PTRACE_EVENT_FORK => PTRACE_O_TRACEFORK,
+        PTRACE_EVENT_VFORK => PTRACE_O_TRACEVFORK,
+        PTRACE_EVENT_CLONE => PTRACE_O_TRACECLONE,
+        _ => return,
+    };
+    let (should_stop, ruid, creds_fallback, self_ns_pid) = {
+        let Some(proc_arc) = get_process(parent_pid) else {
+            return;
+        };
+        let proc = proc_arc.lock();
+        if proc.tracer_pid != Some(plan.tracer_pid)
+            || proc.tracer_generation != plan.tracer_gen
+            || (proc.ptrace_options as u64 & required_opt) == 0
+            || proc.pending_kill.load(Ordering::Acquire)
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            (false, 0u32, None, 0usize)
+        } else {
+            let creds_arc = proc.shared_credentials();
+            let maybe_ruid = creds_arc.try_read().map(|c| c.uid);
+            let (ruid, fallback) = match maybe_ruid {
+                Some(u) => (u, None),
+                None => (0u32, Some(creds_arc)),
+            };
+            let ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                .unwrap_or(proc.pid);
+            (true, ruid, fallback, ns_pid)
+        }
+    };
+    if !should_stop {
+        return;
+    }
+    let ruid = match creds_fallback {
+        Some(creds_arc) => creds_arc.begin_authorization().read().uid,
+        None => ruid,
+    };
+    let si = make_ptrace_siginfo_with_code(
+        Signal::SIGTRAP.as_u8(),
+        ((event_code as i32) << 8) | (Signal::SIGTRAP.as_u8() as i32),
+        self_ns_pid,
+        ruid,
+    );
+    let _ = park_tracee_in_ptrace_stop(
+        parent_pid,
+        Signal::SIGTRAP.as_u8(),
+        event_code,
+        plan.child_tracer_view_pid,
+        false,
+        Some(si),
+        false,
+    );
+}
+
+/// Deliver a parent-side `PTRACE_EVENT_VFORK_DONE` stop after a `CLONE_VFORK`
+/// child exits or calls `execve`. Re-reads live `PTRACE_O_TRACEVFORKDONE` on
+/// the parent so tracers enabling it during `PTRACE_EVENT_VFORK` observe the
+/// stop, while using the pre-captured `child_tracer_view_pid`.
+pub(crate) fn deliver_ptrace_vforkdone_event(parent_pid: ProcessId, plan: Option<ClonePtracePlan>) {
+    let Some(plan) = plan else {
+        return;
+    };
+    if crate::process::active_ptrace_count() == 0 {
+        return;
+    }
+    let (should_stop, ruid, creds_fallback, self_ns_pid) = {
+        let Some(proc_arc) = get_process(parent_pid) else {
+            return;
+        };
+        let proc = proc_arc.lock();
+        if proc.tracer_pid != Some(plan.tracer_pid)
+            || proc.tracer_generation != plan.tracer_gen
+            || (proc.ptrace_options as u64 & PTRACE_O_TRACEVFORKDONE) == 0
+            || proc.pending_kill.load(Ordering::Acquire)
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            (false, 0u32, None, 0usize)
+        } else {
+            let creds_arc = proc.shared_credentials();
+            let maybe_ruid = creds_arc.try_read().map(|c| c.uid);
+            let (ruid, fallback) = match maybe_ruid {
+                Some(u) => (u, None),
+                None => (0u32, Some(creds_arc)),
+            };
+            let ns_pid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                .unwrap_or(proc.pid);
+            (true, ruid, fallback, ns_pid)
+        }
+    };
+    if !should_stop {
+        return;
+    }
+    let ruid = match creds_fallback {
+        Some(creds_arc) => creds_arc.begin_authorization().read().uid,
+        None => ruid,
+    };
+    let si = make_ptrace_siginfo_with_code(
+        Signal::SIGTRAP.as_u8(),
+        ((PTRACE_EVENT_VFORK_DONE as i32) << 8) | (Signal::SIGTRAP.as_u8() as i32),
+        self_ns_pid,
+        ruid,
+    );
+    let _ = park_tracee_in_ptrace_stop(
+        parent_pid,
+        Signal::SIGTRAP.as_u8(),
+        PTRACE_EVENT_VFORK_DONE,
+        plan.child_tracer_view_pid,
+        false,
+        Some(si),
+        false,
+    );
+}
+
+/// First-Ring-3-entry ptrace stop hook invoked from `switch_to_user`'s
+/// post-switch tail (in task context with `IF=1` on the child's own kernel
+/// stack) for freshly spawned auto-attached children or tasks killed before
+/// their first user instruction.
+pub fn handle_ptrace_first_user_entry_stop(
+    frame: &mut SyscallFrame,
+    rip: &mut u64,
+    rflags: &mut u64,
+) {
+    let Some(pid) = current_pid() else {
+        return;
+    };
+
+    // Check pre-existing fatal kill (e.g. `PTRACE_O_EXITKILL` before first run)
+    // and resolve any deferred siginfo UID outside the PCB lock.
+    let mut fatal_kill: Option<i32> = None;
+    let mut refresh_creds: Option<Arc<crate::process::SharedCredentials>> = None;
+    if let Some(proc_arc) = get_process(pid) {
+        let mut proc = proc_arc.lock();
+        if proc.pending_kill.load(Ordering::Acquire) {
+            let code = proc.pending_exit_code.load(Ordering::Acquire);
+            fatal_kill = Some(if code != 0 { code } else { 128 + 9 });
+        } else if proc.ptrace_siginfo_uid_pending {
+            if let Some(creds) = proc.shared_credentials().try_read() {
+                proc.ptrace_siginfo[20..24].copy_from_slice(&creds.uid.to_le_bytes());
+                proc.ptrace_siginfo_uid_pending = false;
+            } else {
+                refresh_creds = Some(proc.shared_credentials());
+            }
+        }
+    }
+    if let Some(code) = fatal_kill {
+        crate::process::terminate_self_and_halt(pid, code);
+    }
+    if let Some(creds_arc) = refresh_creds {
+        let ruid = creds_arc.begin_authorization().read().uid;
+        if let Some(proc_arc) = get_process(pid) {
+            let mut proc = proc_arc.lock();
+            if proc.ptrace_siginfo_uid_pending {
+                proc.ptrace_siginfo[20..24].copy_from_slice(&ruid.to_le_bytes());
+                proc.ptrace_siginfo_uid_pending = false;
+            }
+        }
+    }
+
+    match park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::TimerIrq, false) {
+        PtraceTrapOutcome::Fatal(p, code) => {
+            crate::process::terminate_self_and_halt(p, code);
+        }
+        PtraceTrapOutcome::ResumedWithHandler => {
+            let mut fpu_state = if let Some(proc_arc) = get_process(pid) {
+                let proc = proc_arc.lock();
+                if proc.fpu_used {
+                    proc.context.fx.data
+                } else {
+                    let mut buf = [0u8; crate::fpu::FPU_STATE_SIZE];
+                    buf[..FPREGS_BYTES].copy_from_slice(&read_tracee_fpregs(&proc));
+                    buf
+                }
+            } else {
+                [0u8; crate::fpu::FPU_STATE_SIZE]
+            };
+            crate::signal_frame::sanitize_fxsave_for_export(&mut fpu_state);
+            match crate::syscall::deliver_ptrace_handler_on_exception_return(
+                pid as u64, *rip, frame.rsp, *rflags, frame.rax, frame.rbx, frame.rcx, frame.rdx,
+                frame.rsi, frame.rdi, frame.rbp, frame.r8, frame.r9, frame.r10, frame.r11,
+                frame.r12, frame.r13, frame.r14, frame.r15, &fpu_state, None,
+            ) {
+                crate::syscall::ExceptionSignalOutcome::Redirected(redir) => {
+                    frame.rax = 0;
+                    frame.rdi = redir.rdi;
+                    frame.rsi = redir.rsi;
+                    frame.rdx = redir.rdx;
+                    frame.rsp = redir.handler_rsp;
+                    *rip = redir.handler_rip;
+                    *rflags = redir.new_rflags;
+                }
+                crate::syscall::ExceptionSignalOutcome::Fatal(code) => {
+                    crate::process::terminate_group_self_and_halt(pid, code);
+                }
+                crate::syscall::ExceptionSignalOutcome::NotDeliverable => {}
+            }
+        }
+        PtraceTrapOutcome::Resumed | PtraceTrapOutcome::NotHandled => {}
+    }
+
+    // Final pending_kill guard before returning into `switch_to_user`'s IRETQ.
+    let post_fatal = get_process(pid).and_then(|proc_arc| {
+        let proc = proc_arc.lock();
+        if proc.pending_kill.load(Ordering::Acquire) {
+            let code = proc.pending_exit_code.load(Ordering::Acquire);
+            Some(if code != 0 { code } else { 128 + 9 })
+        } else {
+            None
+        }
+    });
+    if let Some(code) = post_fatal {
+        crate::process::terminate_self_and_halt(pid, code);
+    }
+}
+
+/// Pure helper computing the Linux `PTRACE_EVENT_EXIT` wait status encoded for
+/// `PTRACE_GETEVENTMSG`.
+#[inline]
+pub(crate) fn encode_ptrace_exit_eventmsg(exit_code: i32, term_sig: u8, core_dumped: bool) -> u64 {
+    if term_sig != 0 {
+        ((term_sig as u64) & 0x7f) | if core_dumped { 0x80 } else { 0 }
+    } else {
+        ((exit_code as u64) & 0xff) << 8
+    }
+}
+
+/// Deliver `PTRACE_EVENT_EXIT` before `terminate_process(pid, exit_code)` runs
+/// inside `terminate_self_and_halt`.
+///
+/// Runs with interrupts enabled in task context, drops all `Arc<Process>`
+/// handles before parking, and works even on Ring-3 exception deaths where no
+/// `SyscallFrame` is bound on the kernel stack.
+pub(crate) fn maybe_deliver_ptrace_exit_event(pid: ProcessId, exit_code: i32) {
+    if crate::process::active_ptrace_count() == 0 {
+        return;
+    }
+    if current_pid() != Some(pid) {
+        return;
+    }
+
+    // Phase 1: fast eligibility check + credential UID snapshot outside PCB lock if needed.
+    let (eligible, initial_ruid, creds_fallback) = {
+        let Some(proc_arc) = get_process(pid) else {
+            return;
+        };
+        let proc = proc_arc.lock();
+        if proc.tracer_pid.is_none()
+            || (proc.ptrace_options as u64 & PTRACE_O_TRACEEXIT) == 0
+            || (proc.ptrace_event_flags & crate::process::PTRACE_FLAG_EXIT_EVENT_DONE) != 0
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc.exec_handoff.is_some()
+        {
+            (false, 0u32, None)
+        } else {
+            let creds_arc = proc.shared_credentials();
+            let maybe_ruid = creds_arc.try_read().map(|c| c.uid);
+            match maybe_ruid {
+                Some(u) => (true, u, None),
+                None => (true, 0u32, Some(creds_arc)),
+            }
+        }
+    };
+    if !eligible {
+        return;
+    }
+    let ruid = match creds_fallback {
+        Some(creds_arc) => creds_arc.begin_authorization().read().uid,
+        None => initial_ruid,
+    };
+
+    // Phase 2: commit `PTRACE_EVENT_EXIT` stop atomically under PCB lock, then
+    // drop `Arc<Process>` before notifying tracer and parking.
+    let committed = {
+        let Some(proc_arc) = get_process(pid) else {
+            return;
+        };
+        let mut proc = proc_arc.lock();
+        let Some(tpid) = proc.tracer_pid else {
+            return;
+        };
+        if (proc.ptrace_options as u64 & PTRACE_O_TRACEEXIT) == 0
+            || (proc.ptrace_event_flags & crate::process::PTRACE_FLAG_EXIT_EVENT_DONE) != 0
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            || proc.exec_handoff.is_some()
+        {
+            return;
+        }
+        proc.ptrace_event_flags |= crate::process::PTRACE_FLAG_EXIT_EVENT_DONE;
+        let (frame_ptr, owner) = current_syscall_frame_binding();
+        if is_valid_frame_binding(frame_ptr, owner, pid) {
+            proc.saved_frame_ptr = frame_ptr;
+            proc.saved_frame_owner = owner;
+        } else {
+            proc.saved_frame_ptr = 0;
+            proc.saved_frame_owner = 0;
+        }
+        if !crate::process::try_mark_ptrace_stopped_for_exit_locked(&mut proc) {
+            return;
+        }
+        let (saved_term_sig, saved_core_dumped) = (proc.term_sig, proc.core_dumped);
+        let (mut term_sig, mut core_dumped) = (saved_term_sig, saved_core_dumped);
+        if term_sig == 0 {
+            let (grp_sig, grp_dumped) = proc.thread_group.coredump_outcome();
+            if grp_sig != 0 {
+                term_sig = grp_sig as u8;
+                core_dumped = grp_dumped;
+            }
+        }
+        let eventmsg = encode_ptrace_exit_eventmsg(exit_code, term_sig, core_dumped);
+        let self_ns_pid =
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.pid);
+        proc.ptrace_irq_rip_rflags.clear_irq_only();
+        proc.ptrace_in_signal_stop = false;
+        proc.ptrace_in_group_stop = false;
+        proc.ptrace_listening = false;
+        proc.ptrace_stop_sig = Signal::SIGTRAP.as_u8();
+        proc.ptrace_stop_event_code = PTRACE_EVENT_EXIT;
+        proc.ptrace_eventmsg = eventmsg;
+        proc.ptrace_stop_pending = true;
+        proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
+        proc.ptrace_siginfo = make_ptrace_siginfo_with_code(
+            Signal::SIGTRAP.as_u8(),
+            ((PTRACE_EVENT_EXIT as i32) << 8) | (Signal::SIGTRAP.as_u8() as i32),
+            self_ns_pid,
+            ruid,
+        );
+        proc.ptrace_siginfo_valid = true;
+        proc.ptrace_siginfo_uid_pending = false;
+        (tpid, proc.generation, saved_term_sig, saved_core_dumped)
+    };
+    let (tracer_pid, generation, saved_term_sig, saved_core_dumped) = committed;
+    notify_tracer_of_ptrace_event(tracer_pid, pid, Signal::SIGTRAP.as_u8(), PTRACE_EVENT_EXIT);
+    let _ = crate::process::wait_for_ptrace_resume(pid, generation);
+    // Preserve the already-committed exit status (`term_sig`/`core_dumped`)
+    // even if `SIGKILL`/`PTRACE_KILL`/`PTRACE_O_EXITKILL` woke the tracee
+    // while parked in `PTRACE_EVENT_EXIT` (preventing spurious `SIGKILL` or
+    // impossible `SIGKILL | WCOREDUMP` status overwrites, while leaving
+    // `group_fatal` intact for sibling threads).
+    if let Some(proc_arc) = get_process(pid) {
+        let mut proc = proc_arc.lock();
+        proc.term_sig = saved_term_sig;
+        proc.core_dumped = saved_core_dumped;
+    }
+}
+
 /// Linux `ptrace(2)` (syscall 101): process tracing and debugging.
 pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> SyscallResult {
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -4232,9 +4894,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         }
 
         PTRACE_SETOPTIONS => {
-            if (data & !PTRACE_O_MASK) != 0 {
-                return Err(SyscallError::EINVAL);
-            }
+            // Check tracer ownership & stopped state BEFORE validating `data`
+            // so `ESRCH` takes precedence over `EINVAL` (matching Linux `ptrace_check_attach`).
             let mut t = target_arc.lock();
             if t.tracer_pid != Some(caller_pid)
                 || t.tracer_generation != caller_gen
@@ -4242,6 +4903,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 || !t.ptrace_stopped
             {
                 return Err(SyscallError::ESRCH);
+            }
+            if (data & !PTRACE_O_MASK) != 0 {
+                return Err(SyscallError::EINVAL);
             }
             t.ptrace_options = data as u32;
             Ok(0)
@@ -4693,10 +5357,15 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 }
                 let t_pid = t.pid;
                 let t_gen = t.generation;
+                let is_exit_event_stop = t.ptrace_stop_event_code == PTRACE_EVENT_EXIT;
                 // Pre-check that the tracee frame exists before staging any
                 // signal substitution so `set_tracee_single_step` cannot fail
-                // after a requeue commits.
-                if t.ptrace_irq_rip_rflags.is_none() && tracee_saved_frame_mut(&t).is_none() {
+                // after a requeue commits. `PTRACE_EVENT_EXIT` stops on exception
+                // deaths have no `SyscallFrame` and simply resume into teardown.
+                if !is_exit_event_stop
+                    && t.ptrace_irq_rip_rflags.is_none()
+                    && tracee_saved_frame_mut(&t).is_none()
+                {
                     return Err(SyscallError::EIO);
                 }
                 // Stage any non-SIGKILL signal substitution BEFORE committing the
@@ -4704,40 +5373,54 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 // the tracee). If the private RT queue cannot accept the new blocked
                 // instance or preserve an already-occupied `ptrace_injected_sig`,
                 // fail with `EAGAIN` while leaving the stop and earlier payload intact.
-                if let Some(sig) = deliver_sig {
-                    if sig != Signal::SIGKILL {
-                        let edited_signo = i32::from_le_bytes([
-                            t.ptrace_siginfo[0],
-                            t.ptrace_siginfo[1],
-                            t.ptrace_siginfo[2],
-                            t.ptrace_siginfo[3],
-                        ]);
-                        let injected_si = if sig.as_i32() == edited_signo {
-                            ptrace_bytes_to_siginfo(sig, &t.ptrace_siginfo)
-                        } else {
-                            let sender_ns_pid =
-                                translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
-                            let sender_ns_uid = caller_ruid
-                                .and_then(|kuid| t.user_ns.map_uid_to_ns(kuid))
-                                .unwrap_or(65534);
-                            crate::signal::SigInfo {
-                                signo: sig.as_i32(),
-                                errno: 0,
-                                code: crate::signal::SI_USER,
-                                pid: sender_ns_pid as i32,
-                                uid: sender_ns_uid,
-                                value: 0,
-                                addr: 0,
+                if !is_exit_event_stop {
+                    if let Some(sig) = deliver_sig {
+                        if sig != Signal::SIGKILL {
+                            let edited_signo = i32::from_le_bytes([
+                                t.ptrace_siginfo[0],
+                                t.ptrace_siginfo[1],
+                                t.ptrace_siginfo[2],
+                                t.ptrace_siginfo[3],
+                            ]);
+                            let injected_si = if sig.as_i32() == edited_signo {
+                                ptrace_bytes_to_siginfo(sig, &t.ptrace_siginfo)
+                            } else {
+                                let sender_ns_pid =
+                                    translate_pid_for_tracee_ns(&t.pid_ns_chain, caller_tgid);
+                                let sender_ns_uid = caller_ruid
+                                    .and_then(|kuid| t.user_ns.map_uid_to_ns(kuid))
+                                    .unwrap_or(65534);
+                                crate::signal::SigInfo {
+                                    signo: sig.as_i32(),
+                                    errno: 0,
+                                    code: crate::signal::SI_USER,
+                                    pid: sender_ns_pid as i32,
+                                    uid: sender_ns_uid,
+                                    value: 0,
+                                    addr: 0,
+                                }
+                            };
+                            let new_is_blocked =
+                                (t.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0;
+                            t.drain_ptrace_deferred_signal();
+                            if t.ptrace_deferred_sig.is_some() {
+                                return Err(SyscallError::EAGAIN);
                             }
-                        };
-                        let new_is_blocked =
-                            (t.blocked & !crate::signal::uncatchable_mask()) & sig.bit() != 0;
-                        t.drain_ptrace_deferred_signal();
-                        if t.ptrace_deferred_sig.is_some() {
-                            return Err(SyscallError::EAGAIN);
-                        }
-                        if new_is_blocked {
-                            if !t.requeue_ptrace_blocked_signal(sig, injected_si) {
+                            if new_is_blocked {
+                                if !t.requeue_ptrace_blocked_signal(sig, injected_si) {
+                                    if let Some(prev_sig) = t.ptrace_injected_sig {
+                                        let prev_si =
+                                            t.ptrace_injected_siginfo.unwrap_or_else(|| {
+                                                crate::signal::SigInfo::default_for(prev_sig)
+                                            });
+                                        if !t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
+                                            return Err(SyscallError::EAGAIN);
+                                        }
+                                    }
+                                    t.ptrace_injected_sig = Some(sig);
+                                    t.ptrace_injected_siginfo = Some(injected_si);
+                                }
+                            } else {
                                 if let Some(prev_sig) = t.ptrace_injected_sig {
                                     let prev_si = t.ptrace_injected_siginfo.unwrap_or_else(|| {
                                         crate::signal::SigInfo::default_for(prev_sig)
@@ -4749,36 +5432,30 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                                 t.ptrace_injected_sig = Some(sig);
                                 t.ptrace_injected_siginfo = Some(injected_si);
                             }
-                        } else {
-                            if let Some(prev_sig) = t.ptrace_injected_sig {
+                        }
+                    } else {
+                        t.drain_ptrace_deferred_signal();
+                        if let Some(prev_sig) = t.ptrace_injected_sig {
+                            // Resuming an unrelated stop with `data == 0`: keep any
+                            // previously approved deferred signal intact; if blocked,
+                            // opportunistically migrate it into `pending_signals`/`rt_sigqueue`.
+                            if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit()
+                                != 0
+                            {
                                 let prev_si = t.ptrace_injected_siginfo.unwrap_or_else(|| {
                                     crate::signal::SigInfo::default_for(prev_sig)
                                 });
-                                if !t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
-                                    return Err(SyscallError::EAGAIN);
+                                if t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
+                                    t.consume_ptrace_injected();
                                 }
                             }
-                            t.ptrace_injected_sig = Some(sig);
-                            t.ptrace_injected_siginfo = Some(injected_si);
                         }
                     }
+                    set_tracee_single_step(&mut t, is_singlestep)?;
                 } else {
-                    t.drain_ptrace_deferred_signal();
-                    if let Some(prev_sig) = t.ptrace_injected_sig {
-                        // Resuming an unrelated stop with `data == 0`: keep any
-                        // previously approved deferred signal intact; if blocked,
-                        // opportunistically migrate it into `pending_signals`/`rt_sigqueue`.
-                        if (t.blocked & !crate::signal::uncatchable_mask()) & prev_sig.bit() != 0 {
-                            let prev_si = t
-                                .ptrace_injected_siginfo
-                                .unwrap_or_else(|| crate::signal::SigInfo::default_for(prev_sig));
-                            if t.requeue_ptrace_blocked_signal(prev_sig, prev_si) {
-                                t.consume_ptrace_injected();
-                            }
-                        }
-                    }
+                    t.ptrace_single_step = false;
+                    t.ptrace_forced_tf = false;
                 }
-                set_tracee_single_step(&mut t, is_singlestep)?;
                 let had_pending_interrupt = core::mem::take(&mut t.ptrace_interrupt_pending);
                 t.ptrace_stop_pending = false;
                 t.ptrace_stop_sig = 0;
@@ -4792,7 +5469,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_siginfo_valid = false;
                 t.ptrace_siginfo_uid_pending = false;
                 let mut fatal = crate::process::FatalExitPost::None;
-                if deliver_sig == Some(Signal::SIGKILL) {
+                if deliver_sig == Some(Signal::SIGKILL) && !is_exit_event_stop {
                     // SIGKILL is process-wide (group-fatal).
                     t.ptrace_injected_sig = None;
                     t.ptrace_injected_siginfo = None;
@@ -4819,7 +5496,10 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     dec_active_ptrace_count();
                 } else {
                     t.ptrace_syscall_stop = is_syscall;
-                    if had_pending_interrupt && deliver_sig != Some(Signal::SIGKILL) {
+                    if had_pending_interrupt
+                        && !is_exit_event_stop
+                        && deliver_sig != Some(Signal::SIGKILL)
+                    {
                         let stop_sig = if t.stopped && t.ptrace_group_stop_sig != 0 {
                             t.ptrace_group_stop_sig
                         } else {
@@ -6763,11 +7443,18 @@ mod ptrace_tests {
 
     #[test]
     fn ptrace_single_step_options_cow_and_dac_enforced() {
-        // Option mask rejects unwired PTRACE_O_TRACEFORK (0x2).
-        assert_eq!(PTRACE_O_MASK & 0x2, 0);
+        // All wired PTRACE_O_TRACE* event options are accepted; unwired seccomp
+        // ptrace options remain excluded.
         assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACESYSGOOD, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACEFORK, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACEVFORK, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACECLONE, 0);
         assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACEEXEC, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACEVFORKDONE, 0);
+        assert_ne!(PTRACE_O_MASK & PTRACE_O_TRACEEXIT, 0);
         assert_ne!(PTRACE_O_MASK & PTRACE_O_EXITKILL, 0);
+        assert_eq!(PTRACE_O_MASK & 0x0000_0080, 0); // PTRACE_O_TRACESECCOMP
+        assert_eq!(PTRACE_O_MASK & 0x0020_0000, 0); // PTRACE_O_SUSPEND_SECCOMP
 
         // Read-only private CoW retains read-only user PTE after breaking CoW.
         let ro_cow =
@@ -7194,5 +7881,94 @@ mod ptrace_tests {
         assert_eq!(proc.ptrace_deferred_sig, None);
         assert_eq!(proc.ptrace_injected_sig, Some(rt_deferred));
         assert_eq!(proc.ptrace_injected_siginfo, Some(deferred_si));
+    }
+
+    #[test]
+    fn ptrace_event_classification_and_exit_eventmsg_contract() {
+        const CLONE_PTRACE: u64 = 0x0000_2000;
+        const CLONE_VFORK: u64 = 0x0000_4000;
+        const CLONE_THREAD: u64 = 0x0001_0000;
+        const CLONE_UNTRACED: u64 = 0x0080_0000;
+        const SIGCHLD: u64 = 17;
+
+        let all_opts = (PTRACE_O_TRACEFORK
+            | PTRACE_O_TRACEVFORK
+            | PTRACE_O_TRACECLONE
+            | PTRACE_O_TRACEVFORKDONE
+            | PTRACE_O_TRACEEXIT) as u32;
+
+        // Plain fork -> PTRACE_EVENT_FORK + auto-attach.
+        assert_eq!(
+            classify_clone_ptrace_event(SIGCHLD, PTRACE_O_TRACEFORK as u32),
+            (PTRACE_EVENT_FORK, true)
+        );
+        assert_eq!(
+            classify_clone_ptrace_event(SIGCHLD, PTRACE_O_TRACECLONE as u32),
+            (0, false)
+        );
+
+        // vfork -> PTRACE_EVENT_VFORK + auto-attach; TRACEVFORKDONE alone does NOT auto-attach.
+        assert_eq!(
+            classify_clone_ptrace_event(CLONE_VFORK | SIGCHLD, PTRACE_O_TRACEVFORK as u32),
+            (PTRACE_EVENT_VFORK, true)
+        );
+        assert_eq!(
+            classify_clone_ptrace_event(CLONE_VFORK | SIGCHLD, PTRACE_O_TRACEVFORKDONE as u32),
+            (0, false)
+        );
+
+        // Thread clone / non-SIGCHLD clone -> PTRACE_EVENT_CLONE + auto-attach.
+        assert_eq!(
+            classify_clone_ptrace_event(CLONE_THREAD, PTRACE_O_TRACECLONE as u32),
+            (PTRACE_EVENT_CLONE, true)
+        );
+        assert_eq!(
+            classify_clone_ptrace_event(0, PTRACE_O_TRACECLONE as u32),
+            (PTRACE_EVENT_CLONE, true)
+        );
+        assert_eq!(
+            classify_clone_ptrace_event(CLONE_THREAD | SIGCHLD, PTRACE_O_TRACECLONE as u32),
+            (PTRACE_EVENT_CLONE, true)
+        );
+
+        // CLONE_PTRACE auto-attaches even with no PTRACE_O_TRACE* options,
+        // without emitting a parent event stop.
+        assert_eq!(
+            classify_clone_ptrace_event(SIGCHLD | CLONE_PTRACE, 0),
+            (0, true)
+        );
+
+        // CLONE_UNTRACED suppresses both parent event stops and child auto-attach,
+        // even when CLONE_PTRACE and all PTRACE_O_TRACE* options are set.
+        assert_eq!(
+            classify_clone_ptrace_event(SIGCHLD | CLONE_PTRACE | CLONE_UNTRACED, all_opts),
+            (0, false)
+        );
+        assert_eq!(
+            classify_clone_ptrace_event(CLONE_VFORK | SIGCHLD | CLONE_UNTRACED, all_opts),
+            (0, false)
+        );
+
+        // PTRACE_EVENT_EXIT wait status encoding for PTRACE_GETEVENTMSG.
+        assert_eq!(encode_ptrace_exit_eventmsg(0, 0, false), 0);
+        assert_eq!(encode_ptrace_exit_eventmsg(42, 0, false), 42 << 8);
+        assert_eq!(encode_ptrace_exit_eventmsg(0x1ff, 0, false), 0xff << 8);
+        assert_eq!(encode_ptrace_exit_eventmsg(128 + 15, 15, false), 15);
+        assert_eq!(encode_ptrace_exit_eventmsg(128 + 11, 11, true), 11 | 0x80);
+
+        // `try_mark_ptrace_stopped_for_exit_locked` must clear a pre-existing
+        // `pending_kill` that initiated termination so `wait_for_ptrace_resume`
+        // actually parks until the tracer resumes or a fresh SIGKILL arrives.
+        let mut proc = Process::new(77, 1, "exit-tracee".into(), 100);
+        proc.tracer_pid = Some(1);
+        proc.pending_kill.store(true, Ordering::Release);
+        assert!(crate::process::try_mark_ptrace_stopped_for_exit_locked(
+            &mut proc
+        ));
+        assert!(proc.ptrace_stopped);
+        assert!(!proc.pending_kill.load(Ordering::Acquire));
+
+        // Verify PCB size stays within the 3776-byte budget.
+        assert!(core::mem::size_of::<Process>() <= 3776);
     }
 }

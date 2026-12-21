@@ -263,9 +263,9 @@ pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;
 pub use ptrace::{
     handle_ptrace_breakpoint_trap, handle_ptrace_debug_trap, handle_ptrace_fault_trap,
-    handle_ptrace_irq_stop, has_pending_ptrace_wait_stop, proc_mem_open_snapshot, proc_mem_read,
-    proc_mem_write, should_interrupt_blocking_wait, take_current_syscall_iretq, ProcMemSnapshot,
-    PtraceTrapOutcome,
+    handle_ptrace_first_user_entry_stop, handle_ptrace_irq_stop, has_pending_ptrace_wait_stop,
+    proc_mem_open_snapshot, proc_mem_read, proc_mem_write, should_interrupt_blocking_wait,
+    take_current_syscall_iretq, ProcMemSnapshot, PtraceTrapOutcome,
 };
 pub(crate) use ptrace::{
     make_ptrace_siginfo_with_code, maybe_handle_ptrace_stop_in_wait, WaitPtraceAction,
