@@ -156,6 +156,13 @@ impl livepatch::KernelOps for KernelLivepatchOps {
 /// blacklists are populated. Returns `Err(ENOSYS)` (fail-closed) if no
 /// build-time P-256 trust keys were provisioned.
 pub fn init_livepatch_subsystem() -> Result<usize, livepatch::Errno> {
+    if livepatch::trusted_key_count() == 0 {
+        return Err(livepatch::Errno::ENOSYS);
+    }
+    mm::prepare_text_poke_window().map_err(|err| match err {
+        mm::MapError::FrameAllocationFailed => livepatch::Errno::ENOMEM,
+        _ => livepatch::Errno::EINVAL,
+    })?;
     livepatch::init(&KERNEL_LIVEPATCH_OPS)?;
     Ok(livepatch::trusted_key_count())
 }

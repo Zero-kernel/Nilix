@@ -82,6 +82,16 @@ pub const MAX_KPATCH_EXEC_PAGES: usize = 16;
 const _: () = assert!(BPF_JIT_REGION_END <= KPATCH_EXEC_REGION_BASE);
 const _: () = assert!(KPATCH_EXEC_REGION_END <= KSTACK_REGION_BASE);
 
+/// Dedicated 4 KiB high-half temporary `RW+NX` window for atomic kernel `.text`
+/// byte patching (`PML4[511]/PDPT[505]`, disjoint from `KPATCH_EXEC_REGION` and
+/// strictly below `KSTACK_REGION_BASE`). Mapped only for the duration of one
+/// serialized text-poke under `TEXT_POKE_LOCK` and unmapped + TLB-flushed
+/// immediately afterward so kernel `.text` stays `R-X` and its direct-map alias
+/// stays `RO+NX`.
+pub const TEXT_POKE_WINDOW_VA: u64 = 0xffff_fffe_4200_0000;
+const _: () = assert!(KPATCH_EXEC_REGION_END <= TEXT_POKE_WINDOW_VA);
+const _: () = assert!(TEXT_POKE_WINDOW_VA + 4096 <= KSTACK_REGION_BASE);
+
 /// LEAD-KSTACK-WINDOW-1: the per-PID kernel-stack region, PML4[511]
 /// PDPT[506..=507]: `[KSTACK_REGION_BASE, KSTACK_REGION_END)`. The fixed
 /// high-half windows (MMIO, framebuffer, boot and per-CPU stacks, kernel image,
@@ -8513,6 +8523,107 @@ pub fn free_kpatch_exec(addr: usize, len: usize) {
             );
         }
         free_kpatch_va_slots(rec.start_slot, rec.page_count);
+    }
+}
+
+// ============================================================================
+// Temporary W^X-Safe Text-Poke Window for Kernel `.text` Patching
+// ============================================================================
+
+#[cfg(target_os = "none")]
+static TEXT_POKE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Pre-allocate the page-table hierarchy backing [`TEXT_POKE_WINDOW_VA`] while
+/// leaving the leaf PTE unmapped (`!PRESENT`).
+///
+/// Called during livepatch subsystem initialization so subsequent text-pokes
+/// (including emergency rollback) do not need to allocate intermediate tables.
+pub fn prepare_text_poke_window() -> Result<(), MapError> {
+    #[cfg(not(target_os = "none"))]
+    {
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        let _poke_guard = TEXT_POKE_LOCK.lock();
+        interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            let mut frame_alloc = crate::memory::FrameAllocator::new();
+            let poke_va = VirtAddr::new(TEXT_POKE_WINDOW_VA);
+            ensure_pte_level_on_root(
+                root_phys,
+                Page::<Size4KiB>::containing_address(poke_va),
+                &mut frame_alloc,
+            )
+        })
+    }
+}
+
+/// Temporarily map a 4 KiB physical page `phys_page` as `RW+NX` at
+/// [`TEXT_POKE_WINDOW_VA`], execute `f` against that writable window, and
+/// unconditionally unmap the window + flush TLBs before returning.
+///
+/// Kernel `.text` remains strictly `R-X` and its `PML4[273]` direct-map alias
+/// remains strictly `RO+NX` under `CR0.WP`. If page-table setup fails, `f` is
+/// never invoked.
+pub fn with_text_poke_page<T, E>(
+    phys_page: PhysAddr,
+    f: impl FnOnce(VirtAddr) -> Result<T, E>,
+) -> Result<Result<T, E>, MapError> {
+    let phys_u64 = phys_page.as_u64();
+    if (phys_u64 & 0xfff) != 0 || phys_u64 >= direct_map_limit() {
+        return Err(MapError::InvalidRange);
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = f;
+        Err(MapError::InvalidRange)
+    }
+
+    #[cfg(target_os = "none")]
+    {
+        let _poke_guard = TEXT_POKE_LOCK.lock();
+        let can_broadcast_tlb = interrupts::are_enabled();
+        let poke_va = VirtAddr::new(TEXT_POKE_WINDOW_VA);
+        let rw_nx = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+
+        // Establish write access BEFORE running `f` so callers never arm `#BP`
+        // state if preparation fails.
+        interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            let mut frame_alloc = crate::memory::FrameAllocator::new();
+            ensure_pte_level_on_root(
+                root_phys,
+                Page::<Size4KiB>::containing_address(poke_va),
+                &mut frame_alloc,
+            )?;
+            let pte = pte_entry_mut_4k_on_root(root_phys, poke_va)?;
+            pte.set_addr(phys_page, rw_nx);
+            x86_64::instructions::tlb::flush(poke_va);
+            Ok::<(), MapError>(())
+        })?;
+
+        let res = f(poke_va);
+
+        // Always revoke the temporary writable mapping and flush TLBs before
+        // releasing `TEXT_POKE_LOCK` (even if `f` returned `Err`).
+        interrupts::without_interrupts(|| unsafe {
+            let _pt_guard = lock_kernel_pt();
+            let root_phys = edit_root(kpti_root_pair());
+            if let Ok(pte) = pte_entry_mut_4k_on_root(root_phys, poke_va) {
+                pte.set_unused();
+            }
+            x86_64::instructions::tlb::flush(poke_va);
+        });
+        if can_broadcast_tlb {
+            crate::tlb_shootdown::flush_all_address_spaces();
+        }
+
+        Ok(res)
     }
 }
 
