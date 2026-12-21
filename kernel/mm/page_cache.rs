@@ -6848,6 +6848,18 @@ pub fn reclaim_pages_budgeted_with_low(
     out
 }
 
+/// Bounded nonblocking reclaim for proactive page-cache trimming ahead of the
+/// hard cap. Honors `memory.min` and `memory.low` and deliberately skips
+/// `request_background_writeback()` (`WRITEBACK_URGENT`) so fallback writeback
+/// cannot trigger follow-up `PAGE_CACHE.shrink()` ignoring `memory.low` when
+/// physical RAM is healthy.
+pub fn reclaim_pages_for_proactive_trim(nr_to_reclaim: usize, max_scan: usize) -> ShrinkOutcome {
+    if nr_to_reclaim == 0 || max_scan == 0 {
+        return ShrinkOutcome::default();
+    }
+    PAGE_CACHE.shrink_nonblocking_budgeted_with_low(nr_to_reclaim, max_scan, true, false)
+}
+
 /// Reclaim up to `nr_to_reclaim` clean cached pages owned by any cgroup in `cgroup_ids`.
 pub fn reclaim_cgroup_subtree_pages(cgroup_ids: &[u64], nr_to_reclaim: usize) -> usize {
     PAGE_CACHE.shrink_subtree(cgroup_ids, nr_to_reclaim)
