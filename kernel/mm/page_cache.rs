@@ -1059,10 +1059,13 @@ impl LruList {
     }
 
     /// Scan up to `scan_budget` entries from `unevictable_tail`:
-    /// - Still-pinned entries rotate to `unevictable_head`.
-    /// - Newly unpinned entries that are dirty/unreclaimable or outside
-    ///   `owner_cgroup_ids` are rescued to `Inactive` head without resetting
-    ///   the caller's `Inactive` scan cursor.
+    /// - Still-pinned entries and entries outside `owner_cgroup_ids` rotate
+    ///   within `Unevictable` (preserving their original `Active`/`Inactive`
+    ///   classification so an unsuccessful tenant `memory.reclaim` never alters
+    ///   unrelated tenants' eviction order).
+    /// - Newly unpinned, owner-matching dirty/in-flight entries are rescued to
+    ///   the MRU head of their original list without resetting the caller's
+    ///   `Inactive` scan cursor.
     /// - The first newly unpinned, clean, owner-matching entry is detached
     ///   directly as an `Inactive` reclaim candidate (`was_active = false`),
     ///   keeping quarantine rescue O(N) even behind large dirty `Inactive` lists.
@@ -1100,18 +1103,21 @@ impl LruList {
                         .is_some_and(|p| owners.contains(&p.owner_cgroup_id()))
                 })
                 .unwrap_or(true);
+            if !owner_matches {
+                scanned += 1;
+                self.unlink_node(idx);
+                self.link_unevictable_front(idx, from_active);
+                continue;
+            }
             let unreclaimable = self.entries[idx_usize]
                 .entry
                 .as_ref()
                 .is_some_and(PageCacheEntry::is_definitely_unreclaimable_in_lru);
-            if !owner_matches || unreclaimable {
+            if unreclaimable {
                 scanned += 1;
                 self.unlink_node(idx);
                 self.entries[idx_usize].referenced = false;
-                // Place rescued unpinned entries at Inactive tail so the
-                // immediately following scan evaluates and evicts clean pages
-                // even when Inactive holds many protected/dirty entries.
-                self.link_back(idx, false);
+                self.link_front(idx, from_active);
                 self.sync_entry_lru_state(idx_usize);
                 continue;
             }
@@ -1122,6 +1128,51 @@ impl LruList {
             );
         }
         (None, scanned)
+    }
+
+    /// Bounded post-eviction quarantine probe for global reclaim: examines up
+    /// to `max_probe` entries from `unevictable_tail`, rotating still-pinned
+    /// entries to `unevictable_head` and returning newly unpinned pages back
+    /// into normal LRU circulation (clean unpinned pages to `Inactive` tail,
+    /// dirty/in-flight unpinned pages to their original list's head).
+    ///
+    /// Prevents a small working set from thrashing on the sole ordinary
+    /// `Inactive` slot while hundreds of unpinned clean pages sit idle in
+    /// `Unevictable`.
+    fn rescue_unpinned_to_circulation(&mut self, max_probe: usize) -> usize {
+        let limit = max_probe.min(self.unevictable_count);
+        let mut rescued = 0usize;
+        for _ in 0..limit {
+            let idx = self.unevictable_tail;
+            if idx == u64::MAX {
+                break;
+            }
+            let idx_usize = idx as usize;
+            let still_pinned = self.entries[idx_usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_pinned_in_lru);
+            let from_active = self.entries[idx_usize].unevictable_from_active;
+            if still_pinned {
+                self.unlink_node(idx);
+                self.link_unevictable_front(idx, from_active);
+                continue;
+            }
+            let unreclaimable = self.entries[idx_usize]
+                .entry
+                .as_ref()
+                .is_some_and(PageCacheEntry::is_definitely_unreclaimable_in_lru);
+            self.unlink_node(idx);
+            self.entries[idx_usize].referenced = false;
+            if unreclaimable {
+                self.link_front(idx, from_active);
+            } else {
+                self.link_back(idx, false);
+            }
+            self.sync_entry_lru_state(idx_usize);
+            rescued += 1;
+        }
+        rescued
     }
 
     /// Add a newly cached page to the LRU head.
@@ -4289,11 +4340,17 @@ impl GlobalPageCache {
             lru.workingset
                 .record_eviction(evict_inode, evict_index, evict_cgroup);
             lru.reset_sweep();
+            let rescued_to_circulation = if owner_cgroup_ids.is_none() && lru.unevictable_count > 0
+            {
+                lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
+            } else {
+                0
+            };
             self.sync_lru_counts(&lru);
             // Refresh local sweep allowances after reclaim progress without
             // throwing away the Inactive-fallback progress when reclaiming a
             // batch from Active past pinned Inactive pages.
-            if was_active && owner_cgroup_ids.is_none() {
+            if was_active && owner_cgroup_ids.is_none() && rescued_to_circulation == 0 {
                 local_prefer_active = true;
                 local_active_rem = Some(lru.active_count);
                 local_active_cleared_ref = false;
@@ -4615,7 +4672,13 @@ impl GlobalPageCache {
                 }
                 if to_recycle_len > 0 {
                     lru.reset_sweep();
-                    if evicted_from_active && !evicted_from_inactive {
+                    let rescued_to_circulation = if lru.unevictable_count > 0 {
+                        lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
+                    } else {
+                        0
+                    };
+                    if evicted_from_active && !evicted_from_inactive && rescued_to_circulation == 0
+                    {
                         local_prefer_active = true;
                         local_active_rem = Some(lru.active_count);
                         local_active_cleared_ref = false;
@@ -9614,5 +9677,135 @@ mod tests {
         cache2.retire_inode(0x9603);
         cache2.retire_inode(0x9604);
         assert_eq!(cache2.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn page_cache_global_admission_periodically_rescues_unpinned_quarantine_to_prevent_thrashing() {
+        // 256-slot cache: quarantine 255 pinned clean pages onto Unevictable,
+        // drop all pins, then alternate between two ordinary clean pages A and B.
+        // Post-eviction quarantine probing must return unpinned pages to normal
+        // circulation so A and B both stay resident instead of thrashing on the
+        // sole non-quarantined slot.
+        let cache = GlobalPageCache::new_with_explicit_cap(256);
+        let mut pinned = alloc::vec::Vec::with_capacity(255);
+        for i in 0..255u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9701,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x100_0000 + i),
+            )
+            .expect("insert pinned page");
+            p.set_state(PageState::Uptodate);
+            pinned.push(p);
+        }
+        assert_eq!(cache.shrink(1), 0);
+        assert_eq!(cache.unevictable_count(), 255);
+
+        // Drop all pins while the 255 pages remain quarantined in Unevictable.
+        pinned.clear();
+        assert_eq!(cache.unevictable_count(), 255);
+
+        // Insert page A into the sole remaining free slot (256/256).
+        let pa = find_or_create_page_in(
+            &cache,
+            0x9702,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x101_0000),
+        )
+        .expect("insert page A");
+        pa.set_state(PageState::Uptodate);
+        drop(pa);
+
+        // Miss on page B evicts A and probes Unevictable, rescuing cold unpinned
+        // pages into Inactive tail.
+        let pb = find_or_create_page_in(
+            &cache,
+            0x9702,
+            1,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x101_0001),
+        )
+        .expect("insert page B");
+        pb.set_state(PageState::Uptodate);
+        drop(pb);
+        assert!(cache.unevictable_count() < 255);
+
+        // Reload page A: must evict a rescued cold page rather than page B, so
+        // both A and B are now resident simultaneously and subsequent accesses hit.
+        let pa2 = find_or_create_page_in(
+            &cache,
+            0x9702,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x101_0002),
+        )
+        .expect("reload page A");
+        pa2.set_state(PageState::Uptodate);
+        drop(pa2);
+
+        for _ in 0..16 {
+            assert!(cache.find_get_page(0x9702, 0).is_some(), "page A must hit");
+            assert!(cache.find_get_page(0x9702, 1).is_some(), "page B must hit");
+        }
+
+        cache.retire_inode(0x9701);
+        cache.retire_inode(0x9702);
+        assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn page_cache_owner_reclaim_does_not_demote_other_tenants_quarantined_pages() {
+        // Tenant B (cg=7002) has a page promoted to Active, pinned, quarantined
+        // onto Unevictable (with `unevictable_from_active == true`), and then
+        // unpinned. An unsuccessful `shrink_owner(7001, 1)` by unrelated Tenant A
+        // must rotate Tenant B's page within Unevictable without moving it to
+        // Inactive or stripping its Active residency classification.
+        let cache = GlobalPageCache::new_with_explicit_cap(32);
+        let pb = find_or_create_page_in(
+            &cache,
+            0x9801,
+            0,
+            7002,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x102_0000),
+        )
+        .expect("insert tenant B page");
+        pb.set_state(PageState::Uptodate);
+        // Two hits promote Tenant B's page to Active.
+        drop(cache.find_get_page(0x9801, 0).expect("hit 1"));
+        drop(cache.find_get_page(0x9801, 0).expect("hit 2"));
+        assert_eq!(cache.active_inactive_counts(), (1, 0));
+
+        // Quarantine Tenant B's Active page onto Unevictable while pinned by `pb`.
+        assert_eq!(cache.shrink(1), 0);
+        assert_eq!(cache.unevictable_count(), 1);
+        assert_eq!(cache.active_inactive_counts(), (1, 0));
+
+        // Release Tenant B's pin.
+        drop(pb);
+        assert_eq!(cache.unevictable_count(), 1);
+
+        // Tenant A (cg=7001) runs an unsuccessful cgroup reclaim.
+        assert_eq!(cache.shrink_owner(7001, 1), 0);
+
+        // Tenant B's page must remain in Unevictable with Active classification intact.
+        assert_eq!(cache.unevictable_count(), 1);
+        assert_eq!(cache.active_inactive_counts(), (1, 0));
+        assert_eq!(cache.lru.lock().inactive_count, 0);
+
+        cache.retire_inode(0x9801);
+        assert_eq!(cache.stats().nr_pages, 0);
     }
 }
