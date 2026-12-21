@@ -15439,6 +15439,9 @@ impl BpfMapState {
                             } else {
                                 0
                             };
+                            // Allocate `new_seq` before snapshotting/removing `old_seq` so
+                            // any compaction rebuild of `seq_index` completes before victim removal.
+                            let new_seq = entries.alloc_seq();
                             let (old_hash, old_seq, old_next) = {
                                 let slot = &entries.items.as_slice()[evict_pos];
                                 (bpf_hash_key(slot.key.as_slice()), slot.seq, slot.iter_next)
@@ -15452,7 +15455,6 @@ impl BpfMapState {
                             }
                             entries.lru_move_to_tail(evict_pos);
                             entries.iter_move_to_tail(evict_pos);
-                            let new_seq = entries.alloc_seq();
                             let k = key_opt.take().unwrap();
                             let v = val_opt.take().unwrap();
                             let slot = &mut entries.items.as_mut_slice()[evict_pos];
@@ -20339,6 +20341,31 @@ mod uring_wave4_tests {
                 .expect("reader B end"),
             None
         );
+        // Trigger `0x7fff_fff0` compaction during LRU eviction on the last slot and
+        // confirm deleting the replaced slot leaves zero stale references in `seq_index`.
+        {
+            let mut entries = roll_lru.entries.lock();
+            let oldest = entries.items.as_slice()[entries.iter_head as usize].seq;
+            entries.next_seq = oldest.wrapping_add(0x7fff_fff1);
+            if entries.next_seq == 0 {
+                entries.next_seq = 1;
+            }
+        }
+        assert_eq!(
+            roll_lru.update_copy(&5u32.to_ne_bytes(), &50u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert_eq!(roll_lru.delete_key(&5u32.to_ne_bytes()), 0);
+        let mut comp_cur = 0u32;
+        let mut comp_seen = 0usize;
+        while let Some(next_c) = roll_lru
+            .batch_lookup_step(comp_cur, false, &mut bk, &mut bv)
+            .expect("post-compaction batch")
+        {
+            comp_cur = next_c;
+            comp_seen += 1;
+        }
+        assert_eq!(comp_seen, 2);
 
         // 1b. `LRU_HASH` with `max_entries == 1`: evicting the sole entry must retain capacity.
         let lru1 = Arc::try_new(BpfMapState {
