@@ -401,7 +401,7 @@ fn kswapd_debit_sweep_budget(
     *remaining_promo_credit = remaining_promo_credit.saturating_sub(promo_credit);
     *remaining_non_unev_budget = remaining_non_unev_budget
         .saturating_add(unevictable_rescued)
-        .saturating_add(promo_credit);
+        .saturating_add(promo_credit.saturating_mul(2));
     let unev = unevictable_scanned.min(file_scanned);
     let non_unev = file_scanned.saturating_sub(unev);
     let non_unev_debit = non_unev.min(*remaining_non_unev_budget);
@@ -1615,18 +1615,24 @@ mod tests {
         assert_eq!(kswapd_unev_probe_budget(4, true, &mut small_turn), 1);
         assert_eq!(kswapd_unev_probe_budget(64, true, &mut small_turn), 4);
 
-        // Case 7: 256 clean Inactive pages (oldest 160 referenced once, 96
-        // unreferenced clean pages behind them). Across 4 rounds, 160 entries
-        // promote to Active and 96 demote (`file_scanned = 256, file_promoted =
-        // 160`). Bounded promotion credit adds 160 to `non_unev` (leaving 160
-        // remaining) so kswapd reaches the 96 clean tail pages without 100 ms
-        // backoff, while capping total extra credit at `actual_inactive = 256`.
+        // Case 7: 256 clean Inactive pages where all 256 promote to Active
+        // (with the sole unprotected victim at the Active MRU head). Each
+        // promoted page needs 2 additional scans (1 Active->Inactive demotion
+        // + 1 Inactive eviction attempt), capped at `actual_inactive = 256`
+        // credited promotions. After 512 scans (256 promotions + 224 demotions
+        // + 32 protected eviction attempts), 256 budget remains so kswapd
+        // demotes and evicts the victim without 100 ms backoff, yet the sweep
+        // still terminates cleanly once all 256 promotions are credited.
         let (mut non7, mut unev7, mut promo7) = kswapd_initial_sweep_budget(0, 256, 0, 0, 0);
         let d7 = kswapd_debit_sweep_budget(&mut non7, &mut unev7, &mut promo7, 256, 0, 0, 160);
         assert_eq!(d7, 256);
-        assert_eq!((non7, unev7, promo7), (160, 0, 96));
-        let d7b = kswapd_debit_sweep_budget(&mut non7, &mut unev7, &mut promo7, 256, 0, 0, 256);
+        assert_eq!((non7, unev7, promo7), (320, 0, 96));
+        let d7b = kswapd_debit_sweep_budget(&mut non7, &mut unev7, &mut promo7, 256, 0, 0, 96);
         assert_eq!(d7b, 256);
+        assert_eq!((non7, unev7, promo7), (256, 0, 0));
+        // Further concurrent promotions receive 0 extra credit so the sweep ends.
+        let d7c = kswapd_debit_sweep_budget(&mut non7, &mut unev7, &mut promo7, 256, 0, 0, 128);
+        assert_eq!(d7c, 256);
         assert_eq!((non7, unev7, promo7), (0, 0, 0));
     }
 }
