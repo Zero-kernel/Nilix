@@ -303,6 +303,10 @@ struct KswapdBatchOutcome {
     /// candidates (debited strictly against `KswapdSweepBudget::anon` so
     /// repeated huge-anon scans cannot exhaust remaining file sweep work).
     anon_scanned: usize,
+    /// Referenced `InactiveAnon` entries promoted to `ActiveAnon` during this
+    /// round (bounded-credited to `KswapdSweepBudget::anon` for demotion +
+    /// subsequent eviction attempt, symmetric with `file_promoted`).
+    anon_promoted: usize,
     /// Quarantined entries rescued back onto `Inactive` during this round
     /// (credited to `remaining_non_unev_budget` so immediate repeat scans of
     /// newly rescued pages do not consume original `Inactive` sweep progress).
@@ -326,6 +330,7 @@ struct KswapdCycleOutcome {
     file_scanned: u64,
     unevictable_scanned: u64,
     anon_scanned: u64,
+    anon_promoted: u64,
     unevictable_rescued: u64,
     file_promoted: u64,
     lru_stolen: u64,
@@ -351,6 +356,8 @@ enum KswapdSweepStep {
 /// - `anon`: 2 passes over `ActiveAnon` + 1 pass over `InactiveAnon` (when swap active)
 /// - `promo_credit`: capped at pre-sweep `actual_inactive_file` (each promoted
 ///   page grants 2 extra file scans: demotion + subsequent Inactive eviction)
+/// - `anon_promo_credit`: capped at pre-sweep `inactive_anon` (each promoted
+///   anon page grants 2 extra anon scans: demotion + subsequent eviction attempt)
 ///
 /// Each domain is debited strictly against its own remaining share so repeated
 /// scans in one domain (pinned quarantine, protected Inactive, or unswappable
@@ -361,6 +368,7 @@ struct KswapdSweepBudget {
     unev: usize,
     anon: usize,
     promo_credit: usize,
+    anon_promo_credit: usize,
 }
 
 impl KswapdSweepBudget {
@@ -379,6 +387,7 @@ impl KswapdSweepBudget {
             unev: unevictable_file,
             anon: active_anon.saturating_mul(2).saturating_add(inactive_anon),
             promo_credit: actual_inactive_file,
+            anon_promo_credit: inactive_anon,
         }
     }
 
@@ -396,6 +405,7 @@ impl KswapdSweepBudget {
     /// Returns the total forward sweep debit applied (so callers detect
     /// zero-progress contention).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn debit(
         &mut self,
         file_scanned: usize,
@@ -404,6 +414,7 @@ impl KswapdSweepBudget {
         anon_aged_scanned: usize,
         unevictable_rescued: usize,
         file_promoted: usize,
+        anon_promoted: usize,
     ) -> usize {
         let promo_credit = file_promoted.min(self.promo_credit);
         self.promo_credit = self.promo_credit.saturating_sub(promo_credit);
@@ -411,6 +422,10 @@ impl KswapdSweepBudget {
             .file
             .saturating_add(unevictable_rescued)
             .saturating_add(promo_credit.saturating_mul(2));
+
+        let anon_promo = anon_promoted.min(self.anon_promo_credit);
+        self.anon_promo_credit = self.anon_promo_credit.saturating_sub(anon_promo);
+        self.anon = self.anon.saturating_add(anon_promo.saturating_mul(2));
 
         let unev = unevictable_scanned.min(file_scanned);
         let anon_evict = anon_scanned.min(file_scanned.saturating_sub(unev));
@@ -454,10 +469,17 @@ impl KswapdSweepBudget {
             self.file = self.file.min(live_file_cap);
         }
         self.unev = self.unev.min(live_unevictable_file);
-        let live_anon_cap = live_active_anon
-            .saturating_mul(2)
-            .saturating_add(live_inactive_anon);
-        self.anon = self.anon.min(live_anon_cap);
+        if live_active_anon == 0 && live_inactive_anon == 0 {
+            self.anon = 0;
+            self.anon_promo_credit = 0;
+        } else {
+            self.anon_promo_credit = self.anon_promo_credit.min(live_inactive_anon);
+            let live_anon_cap = live_active_anon
+                .saturating_mul(2)
+                .saturating_add(live_inactive_anon)
+                .saturating_add(self.anon_promo_credit.saturating_mul(2));
+            self.anon = self.anon.min(live_anon_cap);
+        }
     }
 
     /// Classify the post-debit action for a non-exhausted zero-freed cycle.
@@ -576,6 +598,7 @@ where
             .unevictable_scanned
             .saturating_add(batch.unevictable_scanned as u64);
         out.anon_scanned = out.anon_scanned.saturating_add(batch.anon_scanned as u64);
+        out.anon_promoted = out.anon_promoted.saturating_add(batch.anon_promoted as u64);
         out.unevictable_rescued = out
             .unevictable_rescued
             .saturating_add(batch.unevictable_rescued as u64);
@@ -964,6 +987,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let mut lru_stolen = 0usize;
                 let mut freed = 0usize;
                 let mut anon_evict_scanned = 0usize;
+                let mut anon_promoted = 0usize;
                 let mut anon_more_work = false;
                 let mut anon_low_skipped = 0usize;
                 let mut anon_cands = [0u64; KSWAPD_ANON_SWAP_BATCH_CAP];
@@ -974,6 +998,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         &mut anon_cands,
                     );
                     anon_evict_scanned = scan.scanned;
+                    anon_promoted = scan.promoted;
                     anon_cand_len = scan.candidates;
                     anon_more_work = !scan.exhausted || scan.promoted > 0;
                     if anon_cand_len > 0 {
@@ -1110,6 +1135,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     file_scanned,
                     unevictable_scanned,
                     anon_scanned: anon_evict_scanned,
+                    anon_promoted,
                     unevictable_rescued: unev_rescued,
                     file_promoted: out.promoted.saturating_add(extra_file_promoted),
                     lru_stolen,
@@ -1186,6 +1212,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 anon_aged_scanned as usize,
                 cycle.unevictable_rescued as usize,
                 cycle.file_promoted as usize,
+                cycle.anon_promoted as usize,
             );
             // Reconcile against live domain counts before checking for zero
             // debit so domains emptied or disabled mid-sweep (e.g.
@@ -1280,6 +1307,7 @@ mod tests {
                     file_scanned: lru + 5,
                     unevictable_scanned: 0,
                     anon_scanned: 0,
+                    anon_promoted: 0,
                     unevictable_rescued: 0,
                     file_promoted: 0,
                     lru_stolen: lru,
@@ -1325,6 +1353,7 @@ mod tests {
                         file_scanned: 12,
                         unevictable_scanned: 0,
                         anon_scanned: 0,
+                        anon_promoted: 0,
                         unevictable_rescued: 0,
                         file_promoted: 0,
                         lru_stolen: 10,
@@ -1338,6 +1367,7 @@ mod tests {
                         file_scanned: 8,
                         unevictable_scanned: 0,
                         anon_scanned: 0,
+                        anon_promoted: 0,
                         unevictable_rescued: 0,
                         file_promoted: 0,
                         lru_stolen: 0,
@@ -1369,6 +1399,7 @@ mod tests {
                     file_scanned: KSWAPD_MAX_SCAN_PER_ROUND - 16,
                     unevictable_scanned: 0,
                     anon_scanned: 0,
+                    anon_promoted: 0,
                     unevictable_rescued: 0,
                     file_promoted: 0,
                     lru_stolen: 0,
@@ -1701,33 +1732,33 @@ mod tests {
             (b1.file, b1.unev, b1.anon, b1.promo_credit),
             (252, 4, 0, 252)
         );
-        assert_eq!(b1.debit(256, 32, 0, 0, 0, 0), 228);
+        assert_eq!(b1.debit(256, 32, 0, 0, 0, 0, 0), 228);
         assert_eq!((b1.file, b1.unev), (28, 0));
-        assert_eq!(b1.debit(64, 8, 0, 0, 0, 0), 28);
+        assert_eq!(b1.debit(64, 8, 0, 0, 0, 0, 0), 28);
         assert!(b1.is_empty());
 
         // Case 2: Empty quarantine + 256 Inactive (revisits to newly quarantined
         // pins get 0 credit, leaving 24 file budget).
         let mut b2 = KswapdSweepBudget::from_snapshot(0, 256, 0, 0, 0);
-        assert_eq!(b2.debit(256, 24, 0, 0, 0, 0), 232);
+        assert_eq!(b2.debit(256, 24, 0, 0, 0, 0, 0), 232);
         assert_eq!((b2.file, b2.unev), (24, 0));
 
         // Case 3: 256 already-quarantined Active pages counted once (256, not 512).
         let mut b3 = KswapdSweepBudget::from_snapshot(0, 0, 256, 0, 0);
         assert_eq!((b3.file, b3.unev), (0, 256));
-        assert_eq!(b3.debit(256, 256, 0, 0, 0, 0), 256);
+        assert_eq!(b3.debit(256, 256, 0, 0, 0, 0, 0), 256);
         assert!(b3.is_empty());
 
         // Case 4: 64 protected Inactive + 192 Unevictable (repeated Inactive
         // scans cannot consume Unevictable share).
         let mut b4 = KswapdSweepBudget::from_snapshot(0, 64, 192, 0, 0);
-        assert_eq!(b4.debit(256, 32, 0, 0, 0, 0), 96);
+        assert_eq!(b4.debit(256, 32, 0, 0, 0, 0, 0), 96);
         assert_eq!((b4.file, b4.unev), (0, 160));
 
         // Case 5: 4 newly unpinned protected quarantine pages rescued to
         // Inactive tail + 252 Inactive pages.
         let mut b5 = KswapdSweepBudget::from_snapshot(0, 252, 4, 0, 0);
-        assert_eq!(b5.debit(256, 4, 0, 0, 4, 0), 256);
+        assert_eq!(b5.debit(256, 4, 0, 0, 4, 0, 0), 256);
         assert_eq!((b5.file, b5.unev), (4, 0));
 
         // Case 6: Tiny 1..=3 file budgets alternate with 1-entry quarantine probes.
@@ -1744,11 +1775,11 @@ mod tests {
         // each promoted page grants 2 extra scans (demotion + eviction attempt),
         // capped at `actual_inactive = 256` promotions.
         let mut b7 = KswapdSweepBudget::from_snapshot(0, 256, 0, 0, 0);
-        assert_eq!(b7.debit(256, 0, 0, 0, 0, 160), 256);
+        assert_eq!(b7.debit(256, 0, 0, 0, 0, 160, 0), 256);
         assert_eq!((b7.file, b7.unev, b7.promo_credit), (320, 0, 96));
-        assert_eq!(b7.debit(256, 0, 0, 0, 0, 96), 256);
+        assert_eq!(b7.debit(256, 0, 0, 0, 0, 96, 0), 256);
         assert_eq!((b7.file, b7.unev, b7.promo_credit), (256, 0, 0));
-        assert_eq!(b7.debit(256, 0, 0, 0, 0, 128), 256);
+        assert_eq!(b7.debit(256, 0, 0, 0, 0, 128, 0), 256);
         assert!(b7.is_empty());
 
         // Case 8: 64 cold huge anon nodes + 1 pinned quarantine + 3 Inactive
@@ -1757,7 +1788,7 @@ mod tests {
         // caps anon at 64 and preserves the 1 remaining file scan for the victim.
         let mut b8 = KswapdSweepBudget::from_snapshot(0, 3, 1, 0, 64);
         assert_eq!((b8.file, b8.unev, b8.anon), (3, 1, 64));
-        assert_eq!(b8.debit(256, 2, 252, 0, 0, 0), 67);
+        assert_eq!(b8.debit(256, 2, 252, 0, 0, 0, 0), 67);
         assert_eq!((b8.file, b8.unev, b8.anon), (1, 0, 0));
         assert!(!b8.is_empty());
 
@@ -1782,7 +1813,7 @@ mod tests {
         // kswapd enters normal 100 ms FullBackoff instead of spinning at 10 ms.
         let mut b10 = KswapdSweepBudget::from_snapshot(0, 256, 64, 0, 0);
         let mut retries = 0u8;
-        let d1 = b10.debit(256, 16, 0, 0, 0, 0);
+        let d1 = b10.debit(256, 16, 0, 0, 0, 0, 0);
         assert_eq!(d1, 256);
         b10.reconcile_live(0, 256, 64, 0, 0);
         assert_eq!((b10.file, b10.unev), (16, 48));
@@ -1791,7 +1822,7 @@ mod tests {
             KswapdSweepStep::ContinueYield
         );
         // External thread invalidates all 64 quarantined pages (`live_unev = 0`).
-        let d2 = b10.debit(256, 0, 0, 0, 0, 0);
+        let d2 = b10.debit(256, 0, 0, 0, 0, 0, 0);
         assert_eq!(d2, 16);
         b10.reconcile_live(0, 256, 0, 0, 0);
         assert!(b10.is_empty());
@@ -1803,7 +1834,7 @@ mod tests {
 
         // Swap disabled mid-sweep also retires stale anon credit immediately.
         let mut b10_swap = KswapdSweepBudget::from_snapshot(0, 64, 0, 0, 128);
-        let ds = b10_swap.debit(64, 0, 0, 0, 0, 0);
+        let ds = b10_swap.debit(64, 0, 0, 0, 0, 0, 0);
         assert_eq!(ds, 64);
         b10_swap.reconcile_live(0, 64, 0, 0, 0);
         assert!(b10_swap.is_empty());
@@ -1817,7 +1848,7 @@ mod tests {
         let mut b11 = KswapdSweepBudget::from_snapshot(0, 0, 16, 0, 0);
         let mut z_retries = 0u8;
         for expected_retry in 1..KSWAPD_MAX_ZERO_DEBIT_RETRIES {
-            let d = b11.debit(64, 0, 0, 0, 0, 0);
+            let d = b11.debit(64, 0, 0, 0, 0, 0, 0);
             assert_eq!(d, 0);
             b11.reconcile_live(0, 256, 16, 0, 0);
             assert_eq!(
@@ -1827,7 +1858,7 @@ mod tests {
             assert_eq!(z_retries, expected_retry);
             assert!(!b11.is_empty());
         }
-        let d_final = b11.debit(64, 0, 0, 0, 0, 0);
+        let d_final = b11.debit(64, 0, 0, 0, 0, 0, 0);
         assert_eq!(d_final, 0);
         b11.reconcile_live(0, 256, 16, 0, 0);
         assert_eq!(
@@ -1836,5 +1867,39 @@ mod tests {
         );
         assert_eq!(z_retries, 0);
         assert!(b11.is_empty());
+
+        // Case 12: 256 referenced InactiveAnon pages with swap enabled: 4 rounds
+        // promote 64 + 48 + 48 + 48 = 208 pages and age 48 of them. Bounded
+        // `anon_promo_credit` preserves credit for the 48 remaining original
+        // pages plus demotion & eviction attempts before entering FullBackoff.
+        let mut b12 = KswapdSweepBudget::from_snapshot(0, 0, 0, 0, 256);
+        assert_eq!((b12.anon, b12.anon_promo_credit), (256, 256));
+        let mut r12 = 0u8;
+        let d12_1 = b12.debit(208, 0, 208, 48, 0, 0, 208);
+        assert_eq!(d12_1, 256);
+        b12.reconcile_live(0, 0, 0, 160, 96);
+        assert_eq!((b12.anon, b12.anon_promo_credit), (416, 48));
+        assert_eq!(
+            b12.classify_post_debit(d12_1, &mut r12),
+            KswapdSweepStep::ContinueYield
+        );
+        // Next cycle promotes the final 48 original pages, ages 64, and scans 192.
+        let d12_2 = b12.debit(192, 0, 192, 64, 0, 0, 48);
+        assert_eq!(d12_2, 256);
+        b12.reconcile_live(0, 0, 0, 144, 112);
+        assert_eq!((b12.anon, b12.anon_promo_credit), (256, 0));
+        assert_eq!(
+            b12.classify_post_debit(d12_2, &mut r12),
+            KswapdSweepStep::ContinueYield
+        );
+        // Final cycle finishes demotion + swap attempts (excess promotions get 0).
+        let d12_3 = b12.debit(192, 0, 192, 64, 0, 0, 128);
+        assert_eq!(d12_3, 256);
+        b12.reconcile_live(0, 0, 0, 80, 176);
+        assert!(b12.is_empty());
+        assert_eq!(
+            b12.classify_post_debit(d12_3, &mut r12),
+            KswapdSweepStep::FullBackoff
+        );
     }
 }
