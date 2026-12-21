@@ -2445,6 +2445,53 @@ pub struct GlobalPageCache {
     memcg_protection_hook: AtomicUsize,
     /// Optional cgroup v2 `memory.low` breach notification callback (`fn(u64)`).
     memcg_low_breach_hook: AtomicUsize,
+    /// Number of LRU candidates currently detached in flight by
+    /// `shrink_matching_batched` before their slots are released or restored.
+    /// Allows concurrent `reserve_admission` callers to distinguish transient
+    /// batch isolation from permanent exhaustion.
+    isolated_in_flight: AtomicUsize,
+}
+
+/// RAII guard tracking candidates detached from `self.lru` during
+/// `shrink_matching_batched` so concurrent `reserve_admission` callers never
+/// misinterpret transient batch isolation as permanent exhaustion.
+struct IsolatedFlightGuard<'a> {
+    cache: &'a GlobalPageCache,
+    remaining: usize,
+}
+
+impl<'a> IsolatedFlightGuard<'a> {
+    #[inline]
+    fn enter(cache: &'a GlobalPageCache, count: usize) -> Self {
+        if count > 0 {
+            cache.isolated_in_flight.fetch_add(count, Ordering::AcqRel);
+        }
+        Self {
+            cache,
+            remaining: count,
+        }
+    }
+
+    #[inline]
+    fn release(&mut self, count: usize) {
+        let n = count.min(self.remaining);
+        if n > 0 {
+            self.remaining -= n;
+            self.cache.isolated_in_flight.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for IsolatedFlightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            self.cache
+                .isolated_in_flight
+                .fetch_sub(self.remaining, Ordering::AcqRel);
+            self.remaining = 0;
+        }
+    }
 }
 
 /// RAII slot reservation acquired after cgroup admission and before frame/Arc
@@ -2563,6 +2610,7 @@ impl GlobalPageCache {
             oom_invalidation_epoch: AtomicU64::new(0),
             memcg_protection_hook: AtomicUsize::new(0),
             memcg_low_breach_hook: AtomicUsize::new(0),
+            isolated_in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -2964,21 +3012,46 @@ impl GlobalPageCache {
     /// slot(s) freed by reclaim before our `try_hold_slot()` CAS runs.
     fn reserve_admission(&self, _charge: &CacheCharge) -> Option<CacheAdmission<'_>> {
         const MAX_RECLAIM_ROUNDS: usize = 32;
+        const MAX_IN_FLIGHT_WAIT_ROUNDS: usize = 64;
+        const IN_FLIGHT_SPIN_ITERS: usize = 256;
         let reclaim_batch = (self.max_pages() as usize / 1024).clamp(1, 32);
-        for _ in 0..MAX_RECLAIM_ROUNDS {
+        let mut reclaim_rounds = 0usize;
+        let mut in_flight_rounds = 0usize;
+        while reclaim_rounds < MAX_RECLAIM_ROUNDS {
             if self.try_hold_slot() {
                 return Some(CacheAdmission {
                     cache: self,
                     committed: false,
                 });
             }
+            let in_flight_before = self.isolated_in_flight.load(Ordering::Acquire);
             if self.shrink_for_admission(reclaim_batch) == 0 {
-                // Re-check once in case a concurrent release freed a slot.
+                // Load `isolated_in_flight` BEFORE re-checking `try_hold_slot()`
+                // so any `release_slots` that happened-before `isolated_in_flight`
+                // dropped to 0 is guaranteed visible to `try_hold_slot()`.
+                let in_flight_after = self.isolated_in_flight.load(Ordering::Acquire);
                 if self.try_hold_slot() {
                     return Some(CacheAdmission {
                         cache: self,
                         committed: false,
                     });
+                }
+                if (in_flight_before > 0 || in_flight_after > 0)
+                    && in_flight_rounds < MAX_IN_FLIGHT_WAIT_ROUNDS
+                {
+                    in_flight_rounds += 1;
+                    for _ in 0..IN_FLIGHT_SPIN_ITERS {
+                        if self.isolated_in_flight.load(Ordering::Acquire) == 0
+                            || self.allocated_slots.load(Ordering::Acquire) < self.max_pages()
+                        {
+                            break;
+                        }
+                        #[cfg(test)]
+                        std::thread::yield_now();
+                        #[cfg(not(test))]
+                        core::hint::spin_loop();
+                    }
+                    continue;
                 }
                 // Never invoke synchronous VFS writeback directly from cache
                 // admission (callers may hold filesystem inode locks such as
@@ -2989,6 +3062,7 @@ impl GlobalPageCache {
                 }
                 return None;
             }
+            reclaim_rounds += 1;
         }
         if self.try_hold_slot() {
             Some(CacheAdmission {
@@ -4612,7 +4686,17 @@ impl GlobalPageCache {
         };
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
-            let want = (nr_to_reclaim - reclaimed).min(ISOLATE_BATCH_CAP);
+            // For speculative hard-cap admission (`speculative_scan_cap_after_first`),
+            // isolate strictly 1 victim before releasing the first slot
+            // (`reclaimed == 0`) so a stall on bucket 1 never withholds the
+            // remaining clean victim(s) from a concurrent `reserve_admission`.
+            // Once the first slot is freed, batch the remaining speculative
+            // victims in one `lru.lock()` hold.
+            let want = if speculative_scan_cap_after_first.is_some() && reclaimed == 0 {
+                1
+            } else {
+                (nr_to_reclaim - reclaimed).min(ISOLATE_BATCH_CAP)
+            };
             let mut isolated: [Option<(u64, Arc<PageCacheEntry>, bool)>; ISOLATE_BATCH_CAP] =
                 [const { None }; ISOLATE_BATCH_CAP];
             let mut isolated_len = 0usize;
@@ -4621,7 +4705,10 @@ impl GlobalPageCache {
             let mut extra_after_first = 0usize;
 
             // Phase 1: Isolate up to `want` candidates in a single `lru.lock()` hold.
-            {
+            // Publish `isolated_in_flight` BEFORE releasing `self.lru.lock()` so
+            // there is zero window where victims are detached yet invisible to
+            // concurrent `reserve_admission`.
+            let mut in_flight = {
                 let mut lru = self.lru.lock();
                 let mut lock_extra = 0usize;
                 while isolated_len < want
@@ -4732,7 +4819,8 @@ impl GlobalPageCache {
                     }
                 }
                 self.sync_lru_counts(&lru);
-            }
+                IsolatedFlightGuard::enter(self, isolated_len)
+            };
 
             if isolated_len == 0 {
                 if phase1_exhausted {
@@ -4772,6 +4860,7 @@ impl GlobalPageCache {
                 if !still_indexed {
                     drop(bucket);
                     drop(page);
+                    in_flight.release(1);
                     to_recycle_stale[to_recycle_stale_len] = detached_idx;
                     to_recycle_stale_len += 1;
                     continue;
@@ -4792,6 +4881,7 @@ impl GlobalPageCache {
                     let mut lru = self.lru.lock();
                     lru.restore_detached_to(detached_idx, page, was_active);
                     self.sync_lru_counts(&lru);
+                    in_flight.release(1);
                     drop(lru);
                     drop(bucket);
                     continue;
@@ -4879,6 +4969,7 @@ impl GlobalPageCache {
                 self.nr_pages
                     .fetch_sub(to_recycle_len as u64, Ordering::Relaxed);
                 self.release_slots(to_recycle_len as u64);
+                in_flight.release(to_recycle_len);
                 reclaimed += to_recycle_len;
                 PAGES_RECLAIMED_TOTAL.fetch_add(to_recycle_len as u64, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                 if was_zero {
@@ -9657,6 +9748,148 @@ mod tests {
         cache_low.retire_inode(0x9402);
         cache_low.retire_inode(0x9403);
         assert_eq!(LOW_CG_BYTES.load(Ordering::Acquire), 0);
+
+        // Concurrent full 2,048-slot cache with 2 clean Inactive victims and
+        // 2,046 pinned pages:
+        // 1) Speculative admission (`reclaim_batch = 2`) isolates only 1 victim
+        //    before releasing its first slot, so a stall on victim 1's bucket
+        //    write lock leaves victim 2 immediately available to CPU B.
+        // 2) A non-admission batch isolator (`shrink(2)`) detaching both clean
+        //    victims publishes `isolated_in_flight > 0` so CPU B's
+        //    `reserve_admission` waits/retries until slots are released instead
+        //    of failing spuriously with `None`.
+        let cache_conc = GlobalPageCache::new_with_explicit_cap(2048);
+        let v1_key = (0x9480u64, 0u64);
+        let mut v2_idx = 1u64;
+        while core::ptr::eq(
+            cache_conc.index.bucket_for(v1_key),
+            cache_conc.index.bucket_for((0x9480u64, v2_idx)),
+        ) {
+            v2_idx += 1;
+        }
+        let v2_key = (0x9480u64, v2_idx);
+        for (idx, (inode, page_idx)) in [v1_key, v2_key].into_iter().enumerate() {
+            let p = find_or_create_page_in(
+                &cache_conc,
+                inode,
+                page_idx,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xD2_0000 + idx as u64),
+            )
+            .expect("insert clean victim");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        let mut conc_pinned = alloc::vec::Vec::with_capacity(2046);
+        for i in 0..2046u64 {
+            let p = find_or_create_page_in(
+                &cache_conc,
+                0x9481,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xD3_0000 + i),
+            )
+            .expect("insert pinned filler");
+            p.set_state(PageState::Uptodate);
+            conc_pinned.push(p);
+        }
+
+        // Case A: CPU A stalls on v1's bucket write lock during `reserve_admission`;
+        // CPU B must still succeed immediately using v2 while v1's bucket is held.
+        let v1_read = cache_conc.index.bucket_for(v1_key).read();
+        let (admit_a, admit_b) = std::thread::scope(|s| {
+            let h_a = s.spawn(|| {
+                find_or_create_page_in(
+                    &cache_conc,
+                    0x9482,
+                    0,
+                    0,
+                    |_, _| true,
+                    noop_uncharge,
+                    || Some(0xD4_0001),
+                )
+            });
+            while cache_conc.isolated_in_flight.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(cache_conc.isolated_in_flight.load(Ordering::Acquire), 1);
+            let res_b = find_or_create_page_in(
+                &cache_conc,
+                0x9483,
+                0,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xD4_0002),
+            );
+            drop(v1_read);
+            let res_a = h_a.join().expect("thread A joined");
+            (res_a, res_b)
+        });
+        let pa = admit_a.expect("CPU A must succeed after bucket unblocks");
+        let pb = admit_b.expect("CPU B must succeed without waiting on CPU A");
+        pa.set_state(PageState::Uptodate);
+        pb.set_state(PageState::Uptodate);
+        assert_eq!(cache_conc.isolated_in_flight.load(Ordering::Acquire), 0);
+
+        // Case B: Drop pa & pb so they are the 2 clean Inactive victims in
+        // distinct buckets, let `shrink(2)` isolate BOTH victims in flight, and
+        // verify concurrent `reserve_admission` retries until slots are released.
+        let k_a = (pa.inode_id, pa.index);
+        let k_b = (pb.inode_id, pb.index);
+        drop(pb);
+        drop(pa);
+        let first_key = if cache_conc.index.bucket_for(k_a).read().contains_key(&k_a) {
+            k_a
+        } else {
+            k_b
+        };
+        let hold_bucket = cache_conc.index.bucket_for(first_key).read();
+        let b_started = AtomicBool::new(false);
+        let (shrunk, admit_c) = std::thread::scope(|s| {
+            let h_shrink = s.spawn(|| cache_conc.shrink(2));
+            while cache_conc.isolated_in_flight.load(Ordering::Acquire) < 2 {
+                std::thread::yield_now();
+            }
+            let h_b = s.spawn(|| {
+                b_started.store(true, Ordering::Release);
+                find_or_create_page_in(
+                    &cache_conc,
+                    0x9484,
+                    0,
+                    0,
+                    |_, _| true,
+                    noop_uncharge,
+                    || Some(0xD4_0003),
+                )
+            });
+            while !b_started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            for _ in 0..8 {
+                std::thread::yield_now();
+            }
+            drop(hold_bucket);
+            let s_res = h_shrink.join().expect("shrink thread joined");
+            let c_res = h_b.join().expect("admission thread joined");
+            (s_res, c_res)
+        });
+        assert_eq!(shrunk, 2);
+        let pc =
+            admit_c.expect("concurrent admission must succeed after in-flight shrink finishes");
+        pc.set_state(PageState::Uptodate);
+        drop(pc);
+        drop(conc_pinned);
+        assert_eq!(cache_conc.isolated_in_flight.load(Ordering::Acquire), 0);
+        cache_conc.retire_inode(0x9480);
+        cache_conc.retire_inode(0x9481);
+        cache_conc.retire_inode(0x9482);
+        cache_conc.retire_inode(0x9483);
+        cache_conc.retire_inode(0x9484);
     }
 
     #[test]
