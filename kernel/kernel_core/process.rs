@@ -9165,6 +9165,9 @@ pub struct Process {
     /// True only when `PTRACE_SINGLESTEP` actually introduced `RFLAGS.TF` (Linux
     /// `TIF_FORCED_TF`), so pre-existing user/`PTRACE_SETREGS` `TF` is preserved.
     pub ptrace_forced_tf: bool,
+    /// Packed per-tracee ptrace event flags (e.g. `PTRACE_FLAG_EXIT_EVENT_DONE`).
+    /// Packed into 1 byte to keep `size_of::<Process>() <= 3776`.
+    pub ptrace_event_flags: u8,
     /// Pending tracee-side safe-point stop signal (`ATTACH` SIGSTOP, `INTERRUPT`/exec SIGTRAP).
     pub ptrace_request_stop_sig: u8,
     /// Pending `PTRACE_EVENT_*` code for the current/requested ptrace stop (`0` = plain stop).
@@ -10466,6 +10469,7 @@ impl Process {
                 ptrace_syscall_stop: _,
                 ptrace_single_step: _,
                 ptrace_forced_tf: _,
+                ptrace_event_flags: _,
                 ptrace_request_stop_sig: _,
                 ptrace_stop_event_code: _,
                 ptrace_orig_rax: _,
@@ -10667,6 +10671,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_syscall_stop).write(false);
         addr_of_mut!((*dst).ptrace_single_step).write(false);
         addr_of_mut!((*dst).ptrace_forced_tf).write(false);
+        addr_of_mut!((*dst).ptrace_event_flags).write(0);
         addr_of_mut!((*dst).ptrace_request_stop_sig).write(0);
         addr_of_mut!((*dst).ptrace_stop_event_code).write(0);
         addr_of_mut!((*dst).ptrace_orig_rax).write(0);
@@ -14089,6 +14094,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_syscall_stop: _,
                 ptrace_single_step: _,
                 ptrace_forced_tf: _,
+                ptrace_event_flags: _,
                 ptrace_request_stop_sig: _,
                 ptrace_stop_event_code: _,
                 ptrace_orig_rax: _,
@@ -14285,6 +14291,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_syscall_stop = false;
         proc.ptrace_single_step = false;
         proc.ptrace_forced_tf = false;
+        proc.ptrace_event_flags = 0;
         proc.ptrace_request_stop_sig = 0;
         proc.ptrace_stop_event_code = 0;
         proc.ptrace_orig_rax = 0;
@@ -20169,6 +20176,7 @@ pub(crate) fn try_mark_job_control_stopped_locked(proc: &mut Process) -> bool {
     if proc.pending_kill.load(Ordering::Acquire)
         || proc.exec_handoff.is_some()
         || proc.thread_group.exec_draining()
+        || (proc.ptrace_event_flags & PTRACE_FLAG_EXIT_EVENT_DONE) != 0
     {
         return false;
     }
@@ -20216,6 +20224,10 @@ fn flush_current_fpu_for_ptrace_stop_locked(proc: &mut Process) {
     let _ = proc;
 }
 
+/// Packed `Process::ptrace_event_flags` bit: `PTRACE_EVENT_EXIT` stop has already
+/// been delivered (or attempted) during this task's termination sequence.
+pub const PTRACE_FLAG_EXIT_EVENT_DONE: u8 = 1 << 0;
+
 /// Mark a tracee as parked in an acknowledged ptrace stop (distinct from
 /// ordinary job-control `stopped` so `SIGCONT` cannot release the tracee).
 pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
@@ -20226,6 +20238,26 @@ pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
         return false;
     }
     flush_current_fpu_for_ptrace_stop_locked(proc);
+    proc.ptrace_stopped = true;
+    true
+}
+
+/// Mark a dying tracee as parked in `PTRACE_EVENT_EXIT` from
+/// `terminate_self_and_halt` before `terminate_process` runs.
+///
+/// Clears any pre-existing `pending_kill` that initiated this termination so
+/// `wait_for_ptrace_resume` parks until the tracer explicitly resumes/detaches
+/// or a fresh `SIGKILL`/`PTRACE_KILL`/`PTRACE_O_EXITKILL` arrives while parked.
+pub(crate) fn try_mark_ptrace_stopped_for_exit_locked(proc: &mut Process) -> bool {
+    if proc.tracer_pid.is_none()
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        || proc.exec_handoff.is_some()
+    {
+        return false;
+    }
+    flush_current_fpu_for_ptrace_stop_locked(proc);
+    proc.pending_kill.store(false, Ordering::Release);
+    proc.stopped = false;
     proc.ptrace_stopped = true;
     true
 }
@@ -25803,6 +25835,7 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     // on a return to user mode), and the halt loop below enables interrupts
     // anyway; the teardown never returns to the interrupted context.
     x86_64::instructions::interrupts::enable();
+    crate::syscall::ptrace::maybe_deliver_ptrace_exit_event(pid, exit_code);
     terminate_process(pid, exit_code);
 
     // Disable interrupts immediately after marking Zombie.

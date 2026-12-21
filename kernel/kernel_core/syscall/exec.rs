@@ -371,6 +371,7 @@ pub(super) fn begin_exec_handoff(
             proc.ptrace_group_stop_sig = 0;
             proc.ptrace_siginfo_valid = false;
             proc.ptrace_siginfo_uid_pending = false;
+            proc.ptrace_event_flags = 0;
             Some(transfer)
         } else {
             None

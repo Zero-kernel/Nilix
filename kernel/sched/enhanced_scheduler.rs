@@ -410,6 +410,43 @@ impl ContextShadow {
             self.buf.get() as *const ArchContext
         }
     }
+
+    /// Stage a Ring-3 register frame (`rax..r15`, `rsp`, `rip`, `rflags`) into
+    /// this CPU's shadow buffer and return a stable pointer for `switch_to_user`.
+    ///
+    /// Must be called with interrupts disabled.
+    #[inline]
+    fn store_user_frame(
+        &self,
+        frame: &kernel_core::syscall::SyscallFrame,
+        rip: u64,
+        rflags: u64,
+    ) -> *const ArchContext {
+        unsafe {
+            let dst = &mut *self.buf.get();
+            dst.rax = frame.rax;
+            dst.rbx = frame.rbx;
+            dst.rcx = frame.rcx;
+            dst.rdx = frame.rdx;
+            dst.rsi = frame.rsi;
+            dst.rdi = frame.rdi;
+            dst.rbp = frame.rbp;
+            dst.rsp = frame.rsp;
+            dst.r8 = frame.r8;
+            dst.r9 = frame.r9;
+            dst.r10 = frame.r10;
+            dst.r11 = frame.r11;
+            dst.r12 = frame.r12;
+            dst.r13 = frame.r13;
+            dst.r14 = frame.r14;
+            dst.r15 = frame.r15;
+            dst.rip = rip;
+            dst.rflags = rflags;
+            dst.cs = arch::USER_CODE_SELECTOR;
+            dst.ss = arch::USER_DATA_SELECTOR;
+            self.buf.get() as *const ArchContext
+        }
+    }
 }
 
 /// Per-CPU 64B-aligned scratch space in static `.bss` for staging the next
@@ -961,10 +998,67 @@ fn finish_pending_prev() -> bool {
 /// active). Immediately releases the outgoing task's `on_cpu` gate and wakes
 /// any blocked parent/reaper instead of stalling until the new child's first
 /// syscall or timer tick.
-extern "C" fn finish_pending_prev_after_user_switch() {
+extern "C" fn finish_pending_prev_after_user_switch(
+    new_ctx: *const ArchContext,
+) -> *const ArchContext {
     if !finish_pending_prev() {
         current_cpu().set_need_resched();
     }
+    new_ctx
+}
+
+/// Post-switch tail for a freshly spawned user task that has a pending initial
+/// ptrace stop (`PTRACE_O_TRACEFORK`/`VFORK`/`CLONE` or `CLONE_PTRACE` auto-attach)
+/// or was already marked `pending_kill` before its first Ring-3 entry.
+///
+/// Copies the initial user register header onto the child's own kernel stack
+/// before enabling interrupts, delivers the initial ptrace stop (allowing full
+/// `PTRACE_GETREGS`/`SETREGS`/`SINGLESTEP`/signal-injection handling), and
+/// stages the final post-resume register header into the CURRENT CPU's shadow
+/// buffer with interrupts disabled before returning to `switch_to_user`.
+extern "C" fn finish_pending_prev_and_ptrace_first_stop(
+    new_ctx: *const ArchContext,
+) -> *const ArchContext {
+    if !finish_pending_prev() {
+        current_cpu().set_need_resched();
+    }
+    // SAFETY: IF=0 and `new_ctx` points to this CPU's `NEXT_CONTEXT_SHADOW`
+    // containing the incoming user task's initial register header.
+    let (mut frame, mut rip, mut rflags) = unsafe {
+        let src = &*new_ctx;
+        let f = kernel_core::syscall::SyscallFrame {
+            r15: src.r15,
+            r14: src.r14,
+            r13: src.r13,
+            r12: src.r12,
+            rbp: src.rbp,
+            rbx: src.rbx,
+            r11: src.r11,
+            r10: src.r10,
+            r9: src.r9,
+            r8: src.r8,
+            rax: src.rax,
+            rcx: src.rcx,
+            rdx: src.rdx,
+            rsi: src.rsi,
+            rdi: src.rdi,
+            rsp: src.rsp,
+        };
+        (f, src.rip, src.rflags)
+    };
+    interrupts::enable();
+    kernel_core::syscall::handle_ptrace_first_user_entry_stop(&mut frame, &mut rip, &mut rflags);
+    interrupts::disable();
+    #[cfg(target_os = "none")]
+    unsafe {
+        use x86_64::registers::control::{Cr0, Cr0Flags};
+        let mut cr0 = Cr0::read();
+        if !cr0.contains(Cr0Flags::TASK_SWITCHED) {
+            cr0.insert(Cr0Flags::TASK_SWITCHED);
+            Cr0::write(cr0);
+        }
+    }
+    next_context_shadow().store_user_frame(&frame, rip, rflags)
 }
 
 /// Per-CPU ready queues - each CPU has its own priority-bucketed queue.
@@ -1359,6 +1453,7 @@ struct PreparedSwitch {
     next_gs_base: u64,
     next_wd_handle: Option<WatchdogHandle>,
     next_kcov_token: usize,
+    next_ptrace_first_stop: bool,
     security_switch_flags: u8,
 }
 
@@ -5176,6 +5271,7 @@ impl Scheduler {
                             next_gs_base: bootstrap.gs_base,
                             next_wd_handle: None,
                             next_kcov_token: 0,
+                            next_ptrace_first_stop: false,
                             security_switch_flags,
                         });
                     }
@@ -5308,6 +5404,7 @@ impl Scheduler {
                                     next_gs_base: bootstrap.gs_base,
                                     next_wd_handle: None,
                                     next_kcov_token: 0,
+                                    next_ptrace_first_stop: false,
                                     security_switch_flags,
                                 });
                             }
@@ -5617,6 +5714,9 @@ impl Scheduler {
         let next_single_mm = next_space != 0 && Arc::strong_count(&next.mm) == 1;
         let next_kstack_top = next.kernel_stack_top.as_u64();
         let next_cs = next.context.cs;
+        let next_ptrace_first_stop = (next_cs & 0x3) == 0x3
+            && (next.pending_kill.load(Ordering::Acquire)
+                || (next.tracer_pid.is_some() && next.ptrace_request_stop_sig != 0));
         let next_fs_base = next.fs_base;
         let next_gs_base = next.gs_base;
         let next_wd_handle = next.watchdog_handle;
@@ -5813,6 +5913,7 @@ impl Scheduler {
             next_gs_base,
             next_wd_handle,
             next_kcov_token,
+            next_ptrace_first_stop,
             security_switch_flags,
         })
     }
@@ -5859,7 +5960,17 @@ impl Scheduler {
         let next_is_user = (prepared.next_cs & 0x3) == 0x3;
         if next_is_user {
             let tail = if prepared.next_kstack_top != 0 {
-                Some(finish_pending_prev_after_user_switch as extern "C" fn())
+                if prepared.next_ptrace_first_stop {
+                    Some(
+                        finish_pending_prev_and_ptrace_first_stop
+                            as extern "C" fn(*const ArchContext) -> *const ArchContext,
+                    )
+                } else {
+                    Some(
+                        finish_pending_prev_after_user_switch
+                            as extern "C" fn(*const ArchContext) -> *const ArchContext,
+                    )
+                }
             } else {
                 None
             };
