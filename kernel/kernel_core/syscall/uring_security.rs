@@ -14334,6 +14334,7 @@ pub struct BpfMapEntries {
     pub iter_head: u32,
     pub iter_tail: u32,
     pub next_seq: u32,
+    pub min_valid_seq: Option<u32>,
     pub batch_hints: [u32; BPF_BATCH_HINT_SLOTS],
     pub batch_hint_cursor: usize,
 }
@@ -14349,6 +14350,7 @@ impl BpfMapEntries {
             iter_head: BPF_HASH_EMPTY,
             iter_tail: BPF_HASH_EMPTY,
             next_seq: 1,
+            min_valid_seq: None,
             batch_hints: [BPF_HASH_EMPTY; BPF_BATCH_HINT_SLOTS],
             batch_hint_cursor: 0,
         }
@@ -14364,6 +14366,7 @@ impl BpfMapEntries {
             iter_head: BPF_HASH_EMPTY,
             iter_tail: BPF_HASH_EMPTY,
             next_seq: 1,
+            min_valid_seq: None,
             batch_hints: [BPF_HASH_EMPTY; BPF_BATCH_HINT_SLOTS],
             batch_hint_cursor: 0,
         }
@@ -14391,8 +14394,9 @@ impl BpfMapEntries {
         if self.iter_head != BPF_HASH_EMPTY {
             let oldest = self.items.as_slice()[self.iter_head as usize].seq;
             if bpf_seq_ring_dist(oldest, self.next_seq) >= 0x7fff_fff0 {
+                let boundary = self.next_seq;
                 let mut cur = self.iter_head;
-                let mut seq = self.next_seq;
+                let mut seq = boundary;
                 while cur != BPF_HASH_EMPTY {
                     let idx = cur as usize;
                     let entry = &mut self.items.as_mut_slice()[idx];
@@ -14401,12 +14405,19 @@ impl BpfMapEntries {
                     cur = entry.iter_next;
                 }
                 self.next_seq = seq;
+                self.min_valid_seq = Some(boundary);
                 self.batch_hints.fill(BPF_HASH_EMPTY);
                 self.rebuild_seq_index();
             }
         }
         let s = self.next_seq;
         self.next_seq = bpf_seq_inc(s);
+        if let Some(min_seq) = self.min_valid_seq {
+            let min_age = bpf_seq_ring_dist(min_seq, self.next_seq);
+            if min_age == 0 || min_age >= 0x8000_0000 {
+                self.min_valid_seq = None;
+            }
+        }
         s
     }
 
@@ -14801,6 +14812,21 @@ impl BpfMapEntries {
     /// scans) and falls back to `BPF_BATCH_HINT_SLOTS` independent validated hints when
     /// `cursor` was deleted before scanning from `iter_head`.
     fn next_hash_batch_pos(&mut self, cursor: u32) -> Result<Option<usize>, SyscallError> {
+        if cursor != 0 {
+            let cursor_age = bpf_seq_ring_dist(cursor, self.next_seq);
+            // Reject future or >2^31-stale cursors as retryable instead of falsely returning EOF.
+            if cursor_age == 0 || cursor_age >= 0x8000_0000 {
+                return Err(SyscallError::EAGAIN);
+            }
+            if let Some(min_seq) = self.min_valid_seq {
+                let min_age = bpf_seq_ring_dist(min_seq, self.next_seq);
+                if min_age == 0 || min_age >= 0x8000_0000 {
+                    self.min_valid_seq = None;
+                } else if cursor_age > min_age {
+                    return Err(SyscallError::EAGAIN);
+                }
+            }
+        }
         if self.iter_head == BPF_HASH_EMPTY {
             self.batch_hints.fill(BPF_HASH_EMPTY);
             return Ok(None);
@@ -14812,10 +14838,6 @@ impl BpfMapEntries {
             return Ok(Some(head));
         }
         let cursor_age = bpf_seq_ring_dist(cursor, self.next_seq);
-        // Reject future or >2^31-stale cursors as retryable instead of falsely returning EOF.
-        if cursor_age == 0 || cursor_age >= 0x8000_0000 {
-            return Err(SyscallError::EAGAIN);
-        }
         if self.iter_tail != BPF_HASH_EMPTY
             && bpf_seq_ring_dist(
                 self.items.as_slice()[self.iter_tail as usize].seq,
@@ -20276,6 +20298,7 @@ mod uring_wave4_tests {
                 iter_head: BPF_HASH_EMPTY,
                 iter_tail: BPF_HASH_EMPTY,
                 next_seq: u32::MAX - 2,
+                min_valid_seq: None,
                 batch_hints: [BPF_HASH_EMPTY; BPF_BATCH_HINT_SLOTS],
                 batch_hint_cursor: 0,
             }),
@@ -20366,7 +20389,9 @@ mod uring_wave4_tests {
             None
         );
         // Trigger `0x7fff_fff0` compaction during LRU eviction on the last slot and
-        // confirm deleting the replaced slot leaves zero stale references in `seq_index`.
+        // confirm both (a) pre-compaction cursors are invalidated with `EAGAIN` before
+        // selecting any victim, and (b) deleting the replaced slot leaves zero stale
+        // references in `seq_index`.
         {
             let mut entries = roll_lru.entries.lock();
             let oldest = entries.items.as_slice()[entries.iter_head as usize].seq;
@@ -20379,6 +20404,14 @@ mod uring_wave4_tests {
             roll_lru.update_copy(&5u32.to_ne_bytes(), &50u32.to_ne_bytes(), BPF_ANY),
             0
         );
+        assert_eq!(
+            roll_lru.batch_lookup_step(ra, true, &mut bk, &mut bv),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(
+            roll_lru.batch_lookup_step(rb, false, &mut bk, &mut bv),
+            Err(SyscallError::EAGAIN)
+        );
         assert_eq!(roll_lru.delete_key(&5u32.to_ne_bytes()), 0);
         let mut comp_cur = 0u32;
         let mut comp_seen = 0usize;
@@ -20390,6 +20423,90 @@ mod uring_wave4_tests {
             comp_seen += 1;
         }
         assert_eq!(comp_seen, 2);
+
+        // Non-evicting hash compaction: keep key A (1) live while advancing `next_seq`
+        // so inserting tail B (2) puts A's age at `0x7fff_fff0`, save B's cursor, then
+        // insert C (3) to trigger compaction. Resuming `LOOKUP_AND_DELETE_BATCH` or
+        // `LOOKUP_BATCH` at the saved pre-compaction cursor must return `EAGAIN` without
+        // deleting A, and restarting from 0 visits A, B, C cleanly.
+        let comp_hash = Arc::try_new(BpfMapState {
+            id: 9012,
+            map_type: BPF_MAP_TYPE_HASH,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 4,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("comp_hash map");
+        assert_eq!(
+            comp_hash.update_copy(&1u32.to_ne_bytes(), &10u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        {
+            let mut entries = comp_hash.entries.lock();
+            let oldest = entries.items.as_slice()[entries.iter_head as usize].seq;
+            // After inserting B, `next_seq` will be `oldest + 0x7fff_fff0`.
+            entries.next_seq = oldest.wrapping_add(0x7fff_ffef);
+        }
+        assert_eq!(
+            comp_hash.update_copy(&2u32.to_ne_bytes(), &20u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        let cur_a = comp_hash
+            .batch_lookup_step(0, false, &mut bk, &mut bv)
+            .expect("comp_hash step A")
+            .expect("comp_hash A");
+        assert_eq!(u32::from_ne_bytes(bk), 1);
+        let saved_b_cur = comp_hash
+            .batch_lookup_step(cur_a, false, &mut bk, &mut bv)
+            .expect("comp_hash step B")
+            .expect("comp_hash B");
+        assert_eq!(u32::from_ne_bytes(bk), 2);
+        // Inserting C triggers `0x7fff_fff0` compaction, renumbering A and B at `next_seq`.
+        assert_eq!(
+            comp_hash.update_copy(&3u32.to_ne_bytes(), &30u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        // Pre-compaction tail cursor is still young in raw distance, yet must be rejected
+        // with `EAGAIN` before deleting any key.
+        assert_eq!(
+            comp_hash.batch_lookup_step(saved_b_cur, true, &mut bk, &mut bv),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(
+            comp_hash.batch_lookup_step(saved_b_cur, false, &mut bk, &mut bv),
+            Err(SyscallError::EAGAIN)
+        );
+        assert!(comp_hash.lookup_copy(&1u32.to_ne_bytes(), &mut bv));
+        assert!(comp_hash.lookup_copy(&2u32.to_ne_bytes(), &mut bv));
+        assert!(comp_hash.lookup_copy(&3u32.to_ne_bytes(), &mut bv));
+        // Restarting from cursor 0 after compaction walks A, B, C cleanly.
+        let mut restart_cur = 0u32;
+        let mut restart_keys = [0u32; 3];
+        for slot in &mut restart_keys {
+            restart_cur = comp_hash
+                .batch_lookup_step(restart_cur, false, &mut bk, &mut bv)
+                .expect("post-compaction restart step")
+                .expect("post-compaction restart item");
+            *slot = u32::from_ne_bytes(bk);
+        }
+        assert_eq!(restart_keys, [1, 2, 3]);
+        assert_eq!(
+            comp_hash
+                .batch_lookup_step(restart_cur, false, &mut bk, &mut bv)
+                .expect("post-compaction restart end"),
+            None
+        );
 
         // 1b. `LRU_HASH` with `max_entries == 1`: evicting the sole entry must retain capacity.
         let lru1 = Arc::try_new(BpfMapState {
