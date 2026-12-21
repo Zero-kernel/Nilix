@@ -559,6 +559,15 @@ impl WorkingsetShadows {
         cur
     }
 
+    #[inline]
+    fn bump_age_by(&mut self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let next = self.nonresident_age.wrapping_add(delta);
+        self.nonresident_age = if next == 0 { 1 } else { next };
+    }
+
     /// Record a shadow entry for a pressure-evicted clean page and advance age.
     fn record_eviction(&mut self, inode_id: InodeId, page_index: PageIndex, owner_cgroup_id: u64) {
         let seq = self.bump_age();
@@ -856,8 +865,6 @@ struct LruList {
     /// allocator sweep (capped at 1 so sustained activity hands off to the live
     /// OOM scan instead of looping indefinitely in `shrink_nonblocking`).
     sweep_restarts: u8,
-    /// Workingset shadow table tracking recently evicted file pages for refault activation.
-    workingset: WorkingsetShadows,
 }
 
 impl LruList {
@@ -884,7 +891,6 @@ impl LruList {
             sweep_exhausted: false,
             sweep_exhausted_epoch: 0,
             sweep_restarts: 0,
-            workingset: WorkingsetShadows::new(),
         }
     }
 
@@ -1130,23 +1136,25 @@ impl LruList {
         (None, scanned)
     }
 
-    /// Bounded post-eviction quarantine probe for global reclaim: examines up
-    /// to `max_probe` entries from `unevictable_tail`, rotating still-pinned
-    /// entries to `unevictable_head` and returning newly unpinned pages back
-    /// into normal LRU circulation (clean unpinned pages to `Inactive` tail,
-    /// dirty/in-flight unpinned pages to their original list's head).
+    /// Bounded quarantine probe: examines up to `max_probe` entries from
+    /// `unevictable_tail`, rotating still-pinned entries to `unevictable_head`
+    /// and returning newly unpinned pages back into normal LRU circulation
+    /// (clean unpinned pages to `Inactive` tail, dirty/in-flight unpinned pages
+    /// to their original list's head).
     ///
-    /// Prevents a small working set from thrashing on the sole ordinary
-    /// `Inactive` slot while hundreds of unpinned clean pages sit idle in
-    /// `Unevictable`.
-    fn rescue_unpinned_to_circulation(&mut self, max_probe: usize) -> usize {
+    /// Returns `(probed, rescued)` where `probed` counts every examined entry
+    /// (including still-pinned entries that rotated) so budgeted callers can
+    /// charge exact scan work.
+    fn rescue_unpinned_to_circulation(&mut self, max_probe: usize) -> (usize, usize) {
         let limit = max_probe.min(self.unevictable_count);
+        let mut probed = 0usize;
         let mut rescued = 0usize;
         for _ in 0..limit {
             let idx = self.unevictable_tail;
             if idx == u64::MAX {
                 break;
             }
+            probed += 1;
             let idx_usize = idx as usize;
             let still_pinned = self.entries[idx_usize]
                 .entry
@@ -1172,22 +1180,26 @@ impl LruList {
             self.sync_entry_lru_state(idx_usize);
             rescued += 1;
         }
-        rescued
+        (probed, rescued)
     }
 
-    /// Add a newly cached page to the LRU head.
-    ///
-    /// Probes the workingset shadow table first: if the same `(inode_id, index, owner_cgroup_id)`
-    /// was recently pressure-evicted within the resident working-set distance,
-    /// promotes it directly onto the `Active` list (`workingset_refault_file` /
-    /// `workingset_activate_file`) to break cache thrashing.
-    ///
-    /// New backing storage is reserved fallibly before mutation. Reusing a
-    /// removed node is allocation-free, which is important when `shrink`
-    /// requeues a dirty or pinned candidate under memory pressure.
+    /// Add a newly cached page to the Inactive LRU head (used by tests and
+    /// callers without workingset refault activation).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn try_push_front(
         &mut self,
         page: Arc<PageCacheEntry>,
+    ) -> Result<Option<u64>, TryReserveError> {
+        self.try_push_front_with_workingset(page, None)
+    }
+
+    /// Add a newly cached page to the LRU head, probing `workingset` (if
+    /// provided) ONLY after slot allocation succeeds so an OOM retry never
+    /// consumes a refault shadow prematurely.
+    fn try_push_front_with_workingset(
+        &mut self,
+        page: Arc<PageCacheEntry>,
+        workingset: Option<&Mutex<WorkingsetShadows>>,
     ) -> Result<Option<u64>, TryReserveError> {
         let idx = if self.free_head != u64::MAX {
             let idx = self.free_head;
@@ -1211,15 +1223,17 @@ impl LruList {
         };
 
         let mut activate = false;
-        if let Some(dist) =
-            self.workingset
-                .take_refault_distance(page.inode_id, page.index, page.owner_cgroup_id())
-        {
-            crate::reclaim::record_workingset_refault_file();
-            let ws_limit = self.active_count.saturating_add(self.inactive_count).max(1) as u64;
-            if dist <= ws_limit {
-                activate = true;
-                crate::reclaim::record_workingset_activate_file();
+        if let Some(ws) = workingset {
+            if let Some(dist) =
+                ws.lock()
+                    .take_refault_distance(page.inode_id, page.index, page.owner_cgroup_id())
+            {
+                crate::reclaim::record_workingset_refault_file();
+                let ws_limit = self.active_count.saturating_add(self.inactive_count).max(1) as u64;
+                if dist <= ws_limit {
+                    activate = true;
+                    crate::reclaim::record_workingset_activate_file();
+                }
             }
         }
 
@@ -1330,7 +1344,6 @@ impl LruList {
             } else {
                 self.entries[idx as usize].referenced = false;
                 self.link_front(idx, false);
-                let _ = self.workingset.bump_age();
                 demoted += 1;
             }
             self.sync_entry_lru_state(idx as usize);
@@ -1527,7 +1540,6 @@ impl LruList {
             } else {
                 self.entries[act_idx as usize].referenced = false;
                 self.link_front(act_idx, false);
-                let _ = self.workingset.bump_age();
             }
             self.sync_entry_lru_state(act_idx as usize);
         }
@@ -2394,6 +2406,11 @@ pub struct GlobalPageCache {
     detached: DetachedPageIndex,
     /// LRU list for reclamation
     lru: Mutex<LruList>,
+    /// Workingset shadow table tracking recently evicted file pages for refault
+    /// activation. Strictly a leaf lock ordered AFTER index buckets and `lru`
+    /// so batched eviction can publish shadows while still serialized by the
+    /// key's index bucket lock without re-acquiring `lru`.
+    workingset: Mutex<WorkingsetShadows>,
     /// Total number of cached pages
     nr_pages: AtomicU64,
     /// Exact resident file-page counts on the Active and Inactive lists for `/proc/vmstat`.
@@ -2527,6 +2544,7 @@ impl GlobalPageCache {
             index: PageCacheIndex::new(),
             detached: DetachedPageIndex::new(),
             lru: Mutex::new(LruList::new(max_pages as usize)),
+            workingset: Mutex::new(WorkingsetShadows::new()),
             nr_pages: AtomicU64::new(0),
             nr_active: AtomicUsize::new(0),
             nr_inactive: AtomicUsize::new(0),
@@ -2768,11 +2786,43 @@ impl GlobalPageCache {
         };
         let res = lru.age_active(nr_to_scan);
         if res.1 > 0 {
+            self.workingset.lock().bump_age_by(res.1 as u64);
             self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
             lru.clear_exhausted();
         }
         self.sync_lru_counts(&lru);
         res
+    }
+
+    /// Periodically probe up to `max_probe` quarantined `Unevictable` entries,
+    /// returning newly unpinned pages back into normal LRU circulation (clean
+    /// pages to `Inactive` tail). Returns `(probed, rescued)` so budgeted
+    /// callers (`kswapd` proactive trim) can charge every examined entry to
+    /// their scan budget and vmstat counters.
+    pub fn probe_unevictable_budgeted(
+        &self,
+        max_probe: usize,
+        nonblocking: bool,
+    ) -> (usize, usize) {
+        if max_probe == 0 || self.nr_unevictable.load(Ordering::Acquire) == 0 {
+            return (0, 0);
+        }
+        let mut lru = if nonblocking {
+            let Some(guard) = self.lru.try_lock() else {
+                return (0, 0);
+            };
+            guard
+        } else {
+            self.lru.lock()
+        };
+        let (probed, rescued) = lru.rescue_unpinned_to_circulation(max_probe);
+        if rescued > 0 {
+            // lint-fetch-add: allow (sweep invalidation epoch)
+            self.sweep_epoch.fetch_add(1, Ordering::Release);
+            lru.clear_exhausted();
+        }
+        self.sync_lru_counts(&lru);
+        (probed, rescued)
     }
 
     #[inline]
@@ -3019,18 +3069,19 @@ impl GlobalPageCache {
                 continue;
             }
 
-            // Lock order remains bucket -> LRU -> pfn_bucket. LRU growth is
-            // fallible and occurs before index publication, so rollback cannot
-            // expose a half-indexed page.
+            // Lock order remains bucket -> LRU -> workingset / pfn_bucket. LRU
+            // growth is fallible and occurs before index publication, so
+            // rollback cannot expose a half-indexed page.
             let mut lru = self.lru.lock();
-            let lru_idx = match lru.try_push_front(page.clone()) {
-                Ok(Some(idx)) => idx,
-                Ok(None) | Err(_) => {
-                    drop(lru);
-                    drop(bucket);
-                    return CacheInsertResult::OutOfMemory(page);
-                }
-            };
+            let lru_idx =
+                match lru.try_push_front_with_workingset(page.clone(), Some(&self.workingset)) {
+                    Ok(Some(idx)) => idx,
+                    Ok(None) | Err(_) => {
+                        drop(lru);
+                        drop(bucket);
+                        return CacheInsertResult::OutOfMemory(page);
+                    }
+                };
 
             let pfn = page.pfn();
             match bucket.try_insert(key, page.clone()) {
@@ -3105,7 +3156,7 @@ impl GlobalPageCache {
         self.index.total_len.fetch_sub(1, Ordering::AcqRel);
         self.index.pfn_remove(page.pfn(), key);
         let lru_page = lru.remove(lru_idx);
-        lru.workingset.erase_page(inode_id, index);
+        self.workingset.lock().erase_page(inode_id, index);
         self.sync_lru_counts(&lru);
         drop(lru);
         drop(bucket);
@@ -3294,8 +3345,7 @@ impl GlobalPageCache {
             }
         }
         self.detached.retire_inode(inode_id);
-        let mut lru = self.lru.lock();
-        lru.workingset.erase_inode(inode_id);
+        self.workingset.lock().erase_inode(inode_id);
     }
 
     /// Mark a page as dirty, recording the current monotonic clock hint.
@@ -3673,7 +3723,7 @@ impl GlobalPageCache {
                             let lru_idx = indexed_arc.lru_index.load(Ordering::Acquire);
                             let lru_arc = lru.remove(lru_idx);
                             debug_assert!(lru_arc.is_some());
-                            lru.workingset.record_eviction(
+                            self.workingset.lock().record_eviction(
                                 indexed_arc.inode_id,
                                 indexed_arc.index,
                                 indexed_arc.owner_cgroup_id(),
@@ -4337,10 +4387,11 @@ impl GlobalPageCache {
             }
             let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
             lru.recycle_detached(detached_idx);
-            lru.workingset
+            self.workingset
+                .lock()
                 .record_eviction(evict_inode, evict_index, evict_cgroup);
             lru.reset_sweep();
-            let rescued_to_circulation = if !nonblocking
+            let (_, rescued_to_circulation) = if !nonblocking
                 && !persist_sweep
                 && max_scan_budget.is_none()
                 && owner_cgroup_ids.is_none()
@@ -4348,7 +4399,7 @@ impl GlobalPageCache {
             {
                 lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
             } else {
-                0
+                (0, 0)
             };
             self.sync_lru_counts(&lru);
             // Refresh local sweep allowances after reclaim progress without
@@ -4586,8 +4637,7 @@ impl GlobalPageCache {
             // hierarchical cgroup uncharges are immediately visible to
             // `query_memcg_protection` (preventing `memory.min`/`memory.low`
             // batch overshoot).
-            let mut to_recycle: [(u64, InodeId, PageIndex, u64); ISOLATE_BATCH_CAP] =
-                [(0, 0, 0, 0); ISOLATE_BATCH_CAP];
+            let mut to_recycle: [u64; ISOLATE_BATCH_CAP] = [0; ISOLATE_BATCH_CAP];
             let mut to_recycle_len = 0usize;
             let mut to_recycle_stale: [u64; ISOLATE_BATCH_CAP] = [0; ISOLATE_BATCH_CAP];
             let mut to_recycle_stale_len = 0usize;
@@ -4640,6 +4690,13 @@ impl GlobalPageCache {
                 if removed.is_some() {
                     self.index.total_len.fetch_sub(1, Ordering::AcqRel);
                     self.index.pfn_remove(evict_pfn, (evict_inode, evict_index));
+                    // Publish the eviction shadow while the key is still
+                    // serialized by its bucket write lock so concurrent
+                    // refaults observe it and `retire_inode` cannot race ahead
+                    // of shadow publication.
+                    self.workingset
+                        .lock()
+                        .record_eviction(evict_inode, evict_index, owner_cg);
                 }
                 drop(bucket);
 
@@ -4652,7 +4709,7 @@ impl GlobalPageCache {
                     self.notify_memcg_low_breach(owner_cg);
                 }
 
-                to_recycle[to_recycle_len] = (detached_idx, evict_inode, evict_index, owner_cg);
+                to_recycle[to_recycle_len] = detached_idx;
                 to_recycle_len += 1;
                 if was_active {
                     evicted_from_active = true;
@@ -4667,20 +4724,16 @@ impl GlobalPageCache {
                 for &idx in to_recycle_stale.iter().take(to_recycle_stale_len) {
                     lru.recycle_detached(idx);
                 }
-                for &(idx, evict_inode, evict_index, evict_cgroup) in
-                    to_recycle.iter().take(to_recycle_len)
-                {
+                for &idx in to_recycle.iter().take(to_recycle_len) {
                     lru.recycle_detached(idx);
-                    lru.workingset
-                        .record_eviction(evict_inode, evict_index, evict_cgroup);
                 }
                 if to_recycle_len > 0 {
                     lru.reset_sweep();
-                    let rescued_to_circulation =
+                    let (_, rescued_to_circulation) =
                         if max_scan_budget.is_none() && lru.unevictable_count > 0 {
                             lru.rescue_unpinned_to_circulation(UNEVICTABLE_RESCUE_PROBE)
                         } else {
-                            0
+                            (0, 0)
                         };
                     if evicted_from_active && !evicted_from_inactive && rescued_to_circulation == 0
                     {
@@ -6617,6 +6670,13 @@ pub fn proactive_trim_remaining() -> usize {
 /// Inactive (`(scanned, demoted)`). Nonblocking so `kswapd`/reclaim never stalls.
 pub fn age_active_pages(nr_to_scan: usize) -> (usize, usize) {
     PAGE_CACHE.age_active(nr_to_scan, true)
+}
+
+/// Probe up to `max_probe` quarantined `Unevictable` pages in the global page
+/// cache, returning `(probed, rescued)` so budgeted callers can charge exact
+/// scan work while gradually returning unpinned pages to normal circulation.
+pub fn probe_unevictable_budgeted(max_probe: usize, nonblocking: bool) -> (usize, usize) {
+    PAGE_CACHE.probe_unevictable_budgeted(max_probe, nonblocking)
 }
 
 /// Register global cgroup v2 `memory.min` / `memory.low` reclaim protection
@@ -9811,6 +9871,159 @@ mod tests {
         assert_eq!(cache.lru.lock().inactive_count, 0);
 
         cache.retire_inode(0x9801);
+        assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn page_cache_proactive_trim_probe_rescues_unpinned_quarantine_within_budget() {
+        // 2048-slot cache: quarantine 1792 pinned clean pages, drop their pins,
+        // then load 128 working-set pages (reaching the 1920 high watermark).
+        // Proactive trim rounds probe up to 16 Unevictable entries per 64-page
+        // batch, charging the probe to the 256-scan budget so unpinned cold
+        // pages re-enter Inactive tail and get evicted ahead of the working set.
+        let cache = GlobalPageCache::new_with_explicit_cap(2048);
+        let mut pinned = alloc::vec::Vec::with_capacity(1792);
+        for i in 0..1792u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9901,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x110_0000 + i),
+            )
+            .expect("insert cold pinned page");
+            p.set_state(PageState::Uptodate);
+            pinned.push(p);
+        }
+        assert_eq!(cache.shrink(1), 0);
+        assert_eq!(cache.unevictable_count(), 1792);
+        pinned.clear();
+
+        // Load 128 ordinary working-set pages -> hits 1920 high watermark.
+        for i in 0..128u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9902,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x111_0000 + i),
+            )
+            .expect("insert working-set page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        assert!(cache.needs_proactive_trim());
+
+        // Simulate two 64-page proactive trim rounds (1920 -> 1792).
+        for _ in 0..2 {
+            let total_budget = 256usize;
+            let (probe_scanned, rescued) = cache.probe_unevictable_budgeted(16, true);
+            assert_eq!(probe_scanned, 16);
+            assert_eq!(rescued, 16);
+            let out = cache.shrink_nonblocking_budgeted_with_low(
+                64,
+                total_budget.saturating_sub(probe_scanned),
+                true,
+                false,
+            );
+            assert_eq!(out.reclaimed, 64);
+            assert!(probe_scanned + out.scanned <= total_budget);
+        }
+        assert_eq!(cache.proactive_trim_remaining(), 0);
+        assert_eq!(cache.unevictable_count(), 1792 - 32);
+
+        // At least 32 working-set pages were spared because 32 cold unpinned
+        // quarantine pages were evicted instead.
+        let mut ws_survivors = 0usize;
+        for i in 0..128u64 {
+            if cache.find_get_page(0x9902, i).is_some() {
+                ws_survivors += 1;
+            }
+        }
+        assert_eq!(ws_survivors, 32);
+
+        cache.retire_inode(0x9901);
+        cache.retire_inode(0x9902);
+        assert_eq!(cache.stats().nr_pages, 0);
+    }
+
+    #[test]
+    fn page_cache_batched_eviction_publishes_workingset_shadow_before_bucket_release_and_retire() {
+        // Batched eviction (`shrink(16)`) publishes workingset shadows while
+        // still holding each key's index bucket write lock, so immediate
+        // refaults activate onto Active and `retire_inode` cleanly erases them.
+        let cache = GlobalPageCache::new_with_explicit_cap(32);
+        for i in 0..16u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9A01,
+                i,
+                55,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x120_0000 + i),
+            )
+            .expect("insert page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        assert_eq!(cache.shrink(16), 16);
+        assert_eq!(cache.stats().nr_pages, 0);
+
+        // Refaulting key (0x9A01, 15) immediately sees the published shadow
+        // and lands on Active (keep 16 resident pages first so ws_limit >= 16).
+        for i in 0..16u64 {
+            let p = find_or_create_page_in(
+                &cache,
+                0x9A02,
+                i,
+                55,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x121_0000 + i),
+            )
+            .expect("insert filler page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+        let refault = find_or_create_page_in(
+            &cache,
+            0x9A01,
+            15,
+            55,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x122_0000),
+        )
+        .expect("refault evicted page");
+        refault.set_state(PageState::Uptodate);
+        drop(refault);
+        assert_eq!(cache.active_inactive_counts().0, 1);
+
+        // Retiring inode 0x9A01 erases remaining shadows (e.g. page 14) so a
+        // subsequent fresh insertion on (0x9A01, 14) lands on Inactive.
+        cache.retire_inode(0x9A01);
+        assert_eq!(cache.active_inactive_counts().0, 0);
+        let fresh = find_or_create_page_in(
+            &cache,
+            0x9A01,
+            14,
+            55,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0x122_0001),
+        )
+        .expect("fresh insert after retire");
+        fresh.set_state(PageState::Uptodate);
+        drop(fresh);
+        assert_eq!(cache.active_inactive_counts().0, 0);
+
+        cache.retire_inode(0x9A01);
+        cache.retire_inode(0x9A02);
         assert_eq!(cache.stats().nr_pages, 0);
     }
 }

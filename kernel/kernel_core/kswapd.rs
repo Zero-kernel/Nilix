@@ -535,14 +535,24 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         },
                         |trim_target| {
                             let (aged_scanned, _) = mm::page_cache::age_active_pages(trim_target);
+                            let total_reclaim_budget = trim_target.saturating_mul(4).clamp(64, 256);
+                            let (probe_scanned, _) = mm::page_cache::probe_unevictable_budgeted(
+                                trim_target.min(16),
+                                true,
+                            );
+                            let reclaim_budget =
+                                total_reclaim_budget.saturating_sub(probe_scanned).max(1);
                             let out = mm::page_cache::reclaim_pages_budgeted_with_low(
                                 trim_target,
-                                trim_target.saturating_mul(4).clamp(64, 256),
+                                reclaim_budget,
                                 true,
                                 false,
                             );
                             mm::reclaim::record_kswapd_scan(
-                                aged_scanned.saturating_add(out.scanned) as u64,
+                                aged_scanned
+                                    .saturating_add(probe_scanned)
+                                    .saturating_add(out.scanned)
+                                    as u64,
                                 out.reclaimed as u64,
                             );
                             KswapdProactiveTrimBatch {
