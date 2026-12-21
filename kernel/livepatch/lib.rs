@@ -1000,11 +1000,20 @@ fn check_no_dependents_locked(table: &'static [PatchSlot], slot_index: usize) ->
 // Topological ordering for batch enable/disable
 // ============================================================================
 
-/// Collect all non-empty patch slots into a (slot_index, id, meta) list.
+#[derive(Clone, Copy, Debug)]
+struct PatchTopoNode {
+    id: u64,
+    meta: PatchMeta,
+    is_enabled: bool,
+    patch_epoch: u64,
+    advance_epoch: bool,
+}
+
+/// Collect all non-empty patch slots into a list of [`PatchTopoNode`] entries.
 ///
 /// Requires `PATCH_REG_LOCK` to be held by the caller.
 /// Returns `EBUSY` if any slot is in a transitional state.
-fn collect_patch_nodes(table: &'static [PatchSlot]) -> Result<Vec<(usize, u64, PatchMeta)>, Errno> {
+fn collect_patch_nodes(table: &'static [PatchSlot]) -> Result<Vec<PatchTopoNode>, Errno> {
     let meta_table = PATCH_META_TABLE.lock();
     let mut nodes = Vec::new();
     for (slot_index, slot) in table.iter().enumerate() {
@@ -1029,24 +1038,23 @@ fn collect_patch_nodes(table: &'static [PatchSlot]) -> Result<Vec<(usize, u64, P
             None => return Err(Errno::EINVAL),
         };
         let id = slot.id.load(Ordering::Acquire);
-        nodes.push((slot_index, id, meta));
+        nodes.push(PatchTopoNode {
+            id,
+            meta,
+            is_enabled: st == PatchState::Enabled,
+            patch_epoch: slot.patch_epoch.load(Ordering::Acquire),
+            advance_epoch: slot.advance_epoch.load(Ordering::Acquire) != 0,
+        });
     }
     Ok(nodes)
 }
 
-/// Build a topological order of all non-empty patches by UID dependency.
-///
-/// Uses Kahn's algorithm.  Returns patch IDs in dependency-first order
-/// (roots first, leaves last).
-///
-/// - Returns `ENOENT` if a dependency UID is not loaded.
-/// - Returns `EINVAL` on dependency cycle.
-/// - Returns `EBUSY` if any patch is in a transitional state.
-fn topo_sort_patch_ids() -> Result<Vec<u64>, Errno> {
-    let table = patch_table();
-    let _guard = PATCH_REG_LOCK.lock();
-
-    let nodes = collect_patch_nodes(table)?;
+/// Pure Kahn topological sort prioritizing epoch-compatible enable order among
+/// ready nodes:
+/// 1. Already-enabled patches (no-op that may unlock dependents),
+/// 2. Non-advancing patches (never raise `MIN_PATCH_EPOCH`),
+/// 3. Advancing patches ordered by lowest `patch_epoch` first.
+fn topo_sort_nodes(nodes: &[PatchTopoNode]) -> Result<Vec<u64>, Errno> {
     let n = nodes.len();
     if n == 0 {
         return Ok(Vec::new());
@@ -1056,24 +1064,37 @@ fn topo_sort_patch_ids() -> Result<Vec<u64>, Errno> {
     let mut indegree = vec![0u16; n];
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
 
-    for (i, (_, _, meta)) in nodes.iter().enumerate() {
-        let dep_count = meta.dep_count as usize;
-        for dep_uid in meta.deps.iter().take(dep_count) {
+    for (i, node) in nodes.iter().enumerate() {
+        let dep_count = node.meta.dep_count as usize;
+        for dep_uid in node.meta.deps.iter().take(dep_count) {
             let dep_idx = nodes
                 .iter()
-                .position(|(_, _, m)| ct_eq(&m.patch_uid, dep_uid))
+                .position(|other| ct_eq(&other.meta.patch_uid, dep_uid))
                 .ok_or(Errno::ENOENT)?;
             dependents[dep_idx].push(i);
             indegree[i] = indegree[i].checked_add(1).ok_or(Errno::EINVAL)?;
         }
     }
 
-    // Kahn's algorithm: repeatedly pick a zero-indegree node.
+    let priority_key = |i: usize| -> (u8, u64, u64) {
+        let node = &nodes[i];
+        if node.is_enabled {
+            (0, 0, node.id)
+        } else if !node.advance_epoch {
+            (1, node.patch_epoch, node.id)
+        } else {
+            (2, node.patch_epoch, node.id)
+        }
+    };
+
+    // Kahn's algorithm: repeatedly pick the highest-priority zero-indegree node.
     let mut processed = vec![false; n];
     let mut order: Vec<usize> = Vec::with_capacity(n);
 
     for _ in 0..n {
-        let next = (0..n).find(|&i| !processed[i] && indegree[i] == 0);
+        let next = (0..n)
+            .filter(|&i| !processed[i] && indegree[i] == 0)
+            .min_by_key(|&i| priority_key(i));
         let i = next.ok_or(Errno::EINVAL)?; // Cycle detected
         processed[i] = true;
         order.push(i);
@@ -1082,8 +1103,26 @@ fn topo_sort_patch_ids() -> Result<Vec<u64>, Errno> {
         }
     }
 
-    let ids: Vec<u64> = order.iter().map(|&idx| nodes[idx].1).collect();
+    let ids: Vec<u64> = order.iter().map(|&idx| nodes[idx].id).collect();
     Ok(ids)
+}
+
+/// Build an epoch-compatible topological order of all non-empty patches by UID
+/// dependency.
+///
+/// Uses Kahn's algorithm.  Returns patch IDs in dependency-first order
+/// (roots first, leaves last), selecting already-enabled and non-advancing
+/// ready patches before advancing patches (lowest advancing epoch first).
+///
+/// - Returns `ENOENT` if a dependency UID is not loaded.
+/// - Returns `EINVAL` on dependency cycle.
+/// - Returns `EBUSY` if any patch is in a transitional state.
+fn topo_sort_patch_ids() -> Result<Vec<u64>, Errno> {
+    let table = patch_table();
+    let _guard = PATCH_REG_LOCK.lock();
+
+    let nodes = collect_patch_nodes(table)?;
+    topo_sort_nodes(&nodes)
 }
 
 /// Enable all loaded patches in topological dependency order.
@@ -3013,6 +3052,58 @@ mod tests {
             check_no_dependents_in_tables(&dep_tbl, &dep_meta, 0),
             Ok(())
         );
+
+        // Epoch-compatible topological sort: even when an epoch-2 advancing patch
+        // occupies slot 0 (after slot reuse) ahead of an independent epoch-1
+        // non-advancing patch in slot 1, the non-advancing patch runs first.
+        let mk_node = |id: u64,
+                       uid_byte: u8,
+                       dep_byte: Option<u8>,
+                       epoch: u64,
+                       advance: bool|
+         -> PatchTopoNode {
+            let mut deps = [[0u8; 32]; MAX_PATCH_DEPS];
+            let dep_count = if let Some(b) = dep_byte {
+                deps[0] = [b; 32];
+                1
+            } else {
+                0
+            };
+            PatchTopoNode {
+                id,
+                meta: PatchMeta {
+                    patch_uid: [uid_byte; 32],
+                    dep_count,
+                    deps,
+                },
+                is_enabled: false,
+                patch_epoch: epoch,
+                advance_epoch: advance,
+            }
+        };
+        let slot_reuse_nodes = [
+            mk_node(3, 0x22, None, 2, true), // slot 0: reused for epoch-2 advancing
+            mk_node(2, 0x11, None, 1, false), // slot 1: independent epoch-1 non-advancing
+        ];
+        assert_eq!(topo_sort_nodes(&slot_reuse_nodes), Ok(vec![2, 3]));
+        let mut floor_sim = 0u64;
+        for &id in &[2u64, 3u64] {
+            let n = slot_reuse_nodes.iter().find(|n| n.id == id).unwrap();
+            assert_eq!(
+                step_projected_epoch_floor(&mut floor_sim, n.patch_epoch, n.advance_epoch),
+                Ok(())
+            );
+        }
+        assert_eq!(floor_sim, 2);
+
+        // Lowest advancing epoch runs before higher advancing epoch, unlocking
+        // its non-advancing epoch-3 child before the epoch-5 advance raises the floor.
+        let multi_adv_nodes = [
+            mk_node(10, 0x50, None, 5, true),
+            mk_node(11, 0x30, Some(0x20), 3, false),
+            mk_node(12, 0x20, None, 2, true),
+        ];
+        assert_eq!(topo_sort_nodes(&multi_adv_nodes), Ok(vec![12, 11, 10]));
     }
 }
 
