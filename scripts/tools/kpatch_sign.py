@@ -221,8 +221,17 @@ def build_patch_image(
 ) -> bytes:
     if len(build_id) != 32:
         raise ValueError("build_id must be 32 bytes")
+    if epoch < 0 or epoch >= (1 << 64):
+        raise ValueError("epoch must fit in u64")
     if len(deps) > 4:
         raise ValueError("at most 4 dependencies are supported")
+    if fmt == "zlp2":
+        if epoch != 0:
+            raise ValueError("--epoch requires --format zlp3")
+        if advance_epoch:
+            raise ValueError("--advance-epoch requires --format zlp3")
+        if any(build_id):
+            raise ValueError("--build-id requires --format zlp3")
 
     flags = 0
     patch_data = bytearray()
@@ -245,8 +254,6 @@ def build_patch_image(
     if rel_target:
         flags |= PATCH_FLAG_REL_TARGET
     if advance_epoch:
-        if fmt != "zlp3":
-            raise ValueError("--advance-epoch requires --format zlp3")
         flags |= PATCH_FLAG_ADVANCE_EPOCH
 
     patch_data_bytes = bytes(patch_data)
@@ -353,9 +360,14 @@ def verify_patch_image(
     if hashlib.sha256(patch_data).digest() != data_sha:
         raise ValueError("patch_data SHA-256 mismatch")
 
-    if expected_build_id is not None and any(expected_build_id):
-        if not is_v3 or build_id != expected_build_id:
-            raise ValueError("kernel_build_id mismatch")
+    if expected_build_id is not None:
+        if len(expected_build_id) != 32:
+            raise ValueError("expected_build_id must be 32 bytes (64 hex chars)")
+        if any(expected_build_id):
+            if not is_v3 or build_id != expected_build_id:
+                raise ValueError("kernel_build_id mismatch")
+        elif is_v3 and any(build_id):
+            raise ValueError("kernel_build_id mismatch: image is bound to a non-zero build ID")
     if epoch < min_epoch:
         raise ValueError(f"patch epoch {epoch} < min_epoch {min_epoch}")
 
@@ -445,6 +457,24 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def paths_alias(a: Path, b: Path) -> bool:
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def parse_build_id_hex(raw: str) -> bytes:
+    clean = raw[2:] if raw.lower().startswith("0x") else raw
+    if len(clean) != 64:
+        raise ValueError(f"build-id must be 64 hex chars (32 bytes), got {len(clean)}")
+    return bytes.fromhex(clean)
+
+
 def cmd_pack_sign(args: argparse.Namespace) -> int:
     if (args.target_addr is None) == (args.target_offset is None):
         raise ValueError("specify exactly one of --target-addr or --target-offset")
@@ -459,14 +489,21 @@ def cmd_pack_sign(args: argparse.Namespace) -> int:
     rel_handler = args.handler_offset is not None
     handler_val = 0
     handler_bytes = b""
-    if args.handler_bin is not None:
-        handler_bytes = Path(args.handler_bin).read_bytes()
+    handler_bin_path = Path(args.handler_bin) if args.handler_bin is not None else None
+    if handler_bin_path is not None:
+        handler_bytes = handler_bin_path.read_bytes()
     else:
         handler_val = int(args.handler_offset if rel_handler else args.handler_addr, 0)
 
-    build_id = bytes.fromhex(args.build_id) if args.build_id else b"\x00" * 32
-    deps = [bytes.fromhex(d) for d in (args.dep or [])]
     priv_path = Path(args.priv)
+    out_path = Path(args.out)
+    if paths_alias(out_path, priv_path):
+        raise ValueError(f"refusing to write patch over signing private key: {out_path}")
+    if handler_bin_path is not None and paths_alias(out_path, handler_bin_path):
+        raise ValueError(f"refusing to write patch over handler input binary: {out_path}")
+
+    build_id = parse_build_id_hex(args.build_id) if args.build_id is not None else b"\x00" * 32
+    deps = [bytes.fromhex(d) for d in (args.dep or [])]
 
     img = build_patch_image(
         fmt=args.format,
@@ -484,10 +521,23 @@ def cmd_pack_sign(args: argparse.Namespace) -> int:
 
     # Self-verify immediately against derived public key before writing output.
     pub_pem = run_openssl(["pkey", "-in", str(priv_path), "-pubout"])
-    info = verify_patch_image(img, [pub_pem], expected_build_id=build_id if any(build_id) else None)
-    out_path = Path(args.out)
+    expected_bid = build_id if args.build_id is not None else None
+    info = verify_patch_image(
+        img, [pub_pem], expected_build_id=expected_bid, min_epoch=args.epoch
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(img)
+    # Re-check immediately before write in case a link appeared, and write via temp+replace.
+    if paths_alias(out_path, priv_path):
+        raise ValueError(f"refusing to write patch over signing private key: {out_path}")
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".kpatch-out-", dir=str(out_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "wb") as f:
+            f.write(img)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     print(f"Signed {info['format']} patch -> {out_path} ({len(img)} bytes, uid={info['patch_uid']})")
     return 0
 
@@ -495,7 +545,7 @@ def cmd_pack_sign(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     pub_pems = parse_pubkey_file_to_spki_pems(Path(args.pub))
     img = Path(args.image).read_bytes()
-    expected_bid = bytes.fromhex(args.build_id) if args.build_id else None
+    expected_bid = parse_build_id_hex(args.build_id) if args.build_id is not None else None
     info = verify_patch_image(img, pub_pems, expected_build_id=expected_bid, min_epoch=args.min_epoch)
     print(
         f"OK: verified {info['format']} patch (uid={info['patch_uid']}, "
@@ -613,6 +663,99 @@ def run_self_test() -> int:
             raise AssertionError("oversized patch unexpectedly verified")
         except ValueError:
             pass
+
+        # Explicit all-zero build_id must reject a ZLP3 image bound to a non-zero build_id,
+        # and malformed build_id lengths must fail closed.
+        try:
+            verify_patch_image(img, pems, expected_build_id=b"\x00" * 32, min_epoch=7)
+            raise AssertionError("all-zero expected_build_id skipped comparison")
+        except ValueError:
+            pass
+        try:
+            verify_patch_image(img, pems, expected_build_id=b"\x00" * 16)
+            raise AssertionError("short expected_build_id unexpectedly accepted")
+        except ValueError:
+            pass
+        zero_bid_img = build_patch_image(
+            fmt="zlp3",
+            target_val=0x120,
+            rel_target=True,
+            handler_val=0,
+            rel_handler=False,
+            handler_bytes=b"\x90\xc3",
+            deps=[],
+            build_id=b"\x00" * 32,
+            epoch=0,
+            advance_epoch=False,
+            priv_pem_path=priv2,
+        )
+        verify_patch_image(zero_bid_img, pems, expected_build_id=b"\x00" * 32, min_epoch=0)
+
+        # ZLP2 must reject non-zero epoch and non-zero build_id before signing.
+        try:
+            build_patch_image(
+                fmt="zlp2",
+                target_val=0x120,
+                rel_target=True,
+                handler_val=0,
+                rel_handler=False,
+                handler_bytes=b"\x90\xc3",
+                deps=[],
+                build_id=b"\x00" * 32,
+                epoch=7,
+                advance_epoch=False,
+                priv_pem_path=priv2,
+            )
+            raise AssertionError("zlp2 unexpectedly accepted non-zero epoch")
+        except ValueError:
+            pass
+        try:
+            build_patch_image(
+                fmt="zlp2",
+                target_val=0x120,
+                rel_target=True,
+                handler_val=0,
+                rel_handler=False,
+                handler_bytes=b"\x90\xc3",
+                deps=[],
+                build_id=build_id,
+                epoch=0,
+                advance_epoch=False,
+                priv_pem_path=priv2,
+            )
+            raise AssertionError("zlp2 unexpectedly accepted non-zero build_id")
+        except ValueError:
+            pass
+
+        # pack-sign must refuse writing over --priv (directly, via symlink, or via hardlink).
+        handler_file = root / "handler.bin"
+        handler_file.write_bytes(b"\x90\xc3")
+        priv_symlink = root / "priv.sym"
+        priv_symlink.symlink_to(priv1)
+        priv_hardlink = root / "priv.hard"
+        os.link(priv1, priv_hardlink)
+        for bad_out in (priv1, priv_symlink, priv_hardlink):
+            try:
+                cmd_pack_sign(
+                    argparse.Namespace(
+                        priv=str(priv1),
+                        out=str(bad_out),
+                        format="zlp3",
+                        target_addr=None,
+                        target_offset="0x120",
+                        handler_addr=None,
+                        handler_offset=None,
+                        handler_bin=str(handler_file),
+                        build_id=None,
+                        epoch=0,
+                        advance_epoch=False,
+                        dep=None,
+                    )
+                )
+                raise AssertionError(f"pack-sign unexpectedly overwrote {bad_out}")
+            except ValueError:
+                pass
+        assert priv1.read_bytes() == orig_priv1
 
     print("kpatch_sign.py self-test: PASS")
     return 0

@@ -835,18 +835,19 @@ fn patch_table_get() -> Option<&'static [PatchSlot]> {
     PATCH_TABLE.get().copied()
 }
 
-fn find_slot_index_by_id(id: u64) -> Option<(usize, &'static PatchSlot)> {
-    for (idx, slot) in patch_table().iter().enumerate() {
+fn find_slot_index_by_id_locked(
+    table: &'static [PatchSlot],
+    id: u64,
+) -> Option<(usize, &'static PatchSlot)> {
+    for (idx, slot) in table.iter().enumerate() {
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
-        if st != PatchState::Empty && slot.id.load(Ordering::Acquire) == id {
+        if !matches!(st, PatchState::Empty | PatchState::Retired)
+            && slot.id.load(Ordering::Acquire) == id
+        {
             return Some((idx, slot));
         }
     }
     None
-}
-
-fn find_slot_by_id(id: u64) -> Option<&'static PatchSlot> {
-    find_slot_index_by_id(id).map(|(_, slot)| slot)
 }
 
 /// Query current state for a loaded patch id.
@@ -854,7 +855,10 @@ pub fn patch_state(id: u64) -> Option<PatchState> {
     if !SUPPORTED {
         return None;
     }
-    find_slot_by_id(id).map(|s| PatchState::from_u8(s.state.load(Ordering::Acquire)))
+    let table = patch_table();
+    let _guard = PATCH_REG_LOCK.lock();
+    find_slot_index_by_id_locked(table, id)
+        .map(|(_, s)| PatchState::from_u8(s.state.load(Ordering::Acquire)))
 }
 
 // ============================================================================
@@ -866,10 +870,8 @@ pub fn patch_state(id: u64) -> Option<PatchState> {
 /// Returns `ENOENT` if a required dependency UID is not loaded at all,
 /// or `EBUSY` if a dependency is loaded but not in `Enabled` state.
 ///
-/// Must be called before transitioning a patch to `Enabled`.
-fn check_dependencies(slot_index: usize) -> Result<(), Errno> {
-    let table = patch_table();
-    let _guard = PATCH_REG_LOCK.lock();
+/// Caller MUST hold `PATCH_REG_LOCK`.
+fn check_dependencies_locked(table: &'static [PatchSlot], slot_index: usize) -> Result<(), Errno> {
     let meta_table = PATCH_META_TABLE.lock();
 
     let meta = match meta_table.get(slot_index).copied().flatten() {
@@ -891,7 +893,7 @@ fn check_dependencies(slot_index: usize) -> Result<(), Errno> {
                 continue;
             }
             let st = PatchState::from_u8(other_slot.state.load(Ordering::Acquire));
-            if st == PatchState::Empty {
+            if matches!(st, PatchState::Empty | PatchState::Retired) {
                 continue;
             }
             // SAFETY: PATCH_REG_LOCK is held.
@@ -923,10 +925,8 @@ fn check_dependencies(slot_index: usize) -> Result<(), Errno> {
 ///
 /// Returns `EBUSY` if any active patch lists this patch's UID as a dependency.
 ///
-/// Must be called before transitioning a patch to `Disabled` or unloading it.
-fn check_no_dependents(slot_index: usize) -> Result<(), Errno> {
-    let table = patch_table();
-    let _guard = PATCH_REG_LOCK.lock();
+/// Caller MUST hold `PATCH_REG_LOCK`.
+fn check_no_dependents_locked(table: &'static [PatchSlot], slot_index: usize) -> Result<(), Errno> {
     let meta_table = PATCH_META_TABLE.lock();
 
     let meta = match meta_table.get(slot_index).copied().flatten() {
@@ -1693,12 +1693,18 @@ pub fn kpatch_register(patch_bytes: &[u8]) -> Result<u64, Errno> {
 /// Returns `ENOENT` if a dependency UID is not loaded, `EBUSY` if not yet enabled.
 pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
     let _ = ops()?;
-    let (slot_index, slot) = find_slot_index_by_id(id).ok_or(Errno::ENOENT)?;
+    let table = patch_table();
 
-    let prev = loop {
+    // Bind slot lookup, ID verification, dependency gate, and transition to
+    // `Enabling` atomically under `PATCH_REG_LOCK` so a concurrent unload+re-register
+    // cannot recycle the slot between ID lookup and state claim.
+    let (slot, prev) = {
+        let _reg = PATCH_REG_LOCK.lock();
+        let (slot_index, slot) = find_slot_index_by_id_locked(table, id).ok_or(Errno::ENOENT)?;
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
         match st {
             PatchState::Registered | PatchState::Disabled => {
+                check_dependencies_locked(table, slot_index)?;
                 if slot
                     .state
                     .compare_exchange(
@@ -1707,28 +1713,20 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     )
-                    .is_ok()
+                    .is_err()
                 {
-                    break st;
+                    return Err(Errno::EBUSY);
                 }
+                (slot, st)
             }
             PatchState::Enabled => return Ok(()),
             PatchState::Enabling | PatchState::Disabling | PatchState::Loading => {
                 return Err(Errno::EBUSY);
             }
-            PatchState::Empty => return Err(Errno::ENOENT),
+            PatchState::Empty | PatchState::Retired => return Err(Errno::ENOENT),
             PatchState::Failed => return Err(Errno::EINVAL),
-            PatchState::Retired => return Err(Errno::ENOENT),
         }
     };
-
-    // Dependency gate — all declared deps must be Enabled.
-    // `slot.bp_armed` is still 0, so no `#BP` can dispatch into this slot yet;
-    // restoring `prev` on pre-arm failure preserves `Registered` cleanly.
-    if let Err(e) = check_dependencies(slot_index) {
-        slot.state.store(prev as u8, Ordering::Release);
-        return Err(e);
-    }
 
     let res = unsafe { install_int3_detour(slot) };
     match res {
@@ -1772,12 +1770,17 @@ pub fn kpatch_enable(id: u64) -> Result<(), Errno> {
 /// Returns `EBUSY` if active dependents exist.
 pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
     let _ = ops()?;
-    let (slot_index, slot) = find_slot_index_by_id(id).ok_or(Errno::ENOENT)?;
+    let table = patch_table();
 
-    let prev = loop {
+    // Bind slot lookup, ID verification, dependent gate, and transition to
+    // `Disabling` atomically under `PATCH_REG_LOCK`.
+    let (slot, prev) = {
+        let _reg = PATCH_REG_LOCK.lock();
+        let (slot_index, slot) = find_slot_index_by_id_locked(table, id).ok_or(Errno::ENOENT)?;
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
         match st {
             PatchState::Enabled => {
+                check_no_dependents_locked(table, slot_index)?;
                 if slot
                     .state
                     .compare_exchange(
@@ -1786,26 +1789,20 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     )
-                    .is_ok()
+                    .is_err()
                 {
-                    break st;
+                    return Err(Errno::EBUSY);
                 }
+                (slot, PatchState::Enabled)
             }
             PatchState::Disabled | PatchState::Registered => return Ok(()),
             PatchState::Enabling | PatchState::Disabling | PatchState::Loading => {
                 return Err(Errno::EBUSY);
             }
-            PatchState::Empty => return Err(Errno::ENOENT),
+            PatchState::Empty | PatchState::Retired => return Err(Errno::ENOENT),
             PatchState::Failed => return Err(Errno::EINVAL),
-            PatchState::Retired => return Err(Errno::ENOENT),
         }
     };
-
-    // Dependent gate — refuse disable while active patches depend on us.
-    if let Err(e) = check_no_dependents(slot_index) {
-        slot.state.store(prev as u8, Ordering::Release);
-        return Err(e);
-    }
 
     let res = unsafe { restore_original_byte(slot) };
     match res {
@@ -1843,47 +1840,52 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
 /// Before unloading, verifies no `Enabled`/`Enabling` patch depends on this one.
 pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     let ops = ops()?;
-    let (slot_index, slot) = find_slot_index_by_id(id).ok_or(Errno::ENOENT)?;
-    let target_addr = slot.target.load(Ordering::Acquire);
+    let table = patch_table();
 
-    // Dependent gate — refuse unload while active patches depend on us.
-    check_no_dependents(slot_index)?;
+    // Bind slot lookup, ID verification, dependent gate, and transition directly
+    // from `Registered` or `Disabled` into `Loading` atomically under `PATCH_REG_LOCK`
+    // so a stale unload cannot race past slot reuse and remove a newer patch.
+    let (slot_index, slot, target_addr, was_never_enabled) = {
+        let _reg = PATCH_REG_LOCK.lock();
+        let (slot_index, slot) = find_slot_index_by_id_locked(table, id).ok_or(Errno::ENOENT)?;
+        let target_addr = slot.target.load(Ordering::Acquire);
+        check_no_dependents_locked(table, slot_index)?;
 
-    // Transition directly from `Registered` or `Disabled` into `Loading` via a
-    // single atomic CAS so no concurrent `kpatch_enable` can slip into a
-    // `Registered -> Disabled -> Loading` window and violate exec quarantine.
-    let was_never_enabled = match PatchState::from_u8(slot.state.load(Ordering::Acquire)) {
-        PatchState::Registered => {
-            if slot
-                .state
-                .compare_exchange(
-                    PatchState::Registered as u8,
-                    PatchState::Loading as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                return Err(Errno::EBUSY);
+        let was_never_enabled = match PatchState::from_u8(slot.state.load(Ordering::Acquire)) {
+            PatchState::Registered => {
+                if slot
+                    .state
+                    .compare_exchange(
+                        PatchState::Registered as u8,
+                        PatchState::Loading as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return Err(Errno::EBUSY);
+                }
+                true
             }
-            true
-        }
-        PatchState::Disabled => {
-            if slot
-                .state
-                .compare_exchange(
-                    PatchState::Disabled as u8,
-                    PatchState::Loading as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                return Err(Errno::EBUSY);
+            PatchState::Disabled => {
+                if slot
+                    .state
+                    .compare_exchange(
+                        PatchState::Disabled as u8,
+                        PatchState::Loading as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return Err(Errno::EBUSY);
+                }
+                false
             }
-            false
-        }
-        _ => return Err(Errno::EBUSY),
+            PatchState::Empty | PatchState::Retired => return Err(Errno::ENOENT),
+            _ => return Err(Errno::EBUSY),
+        };
+        (slot_index, slot, target_addr, was_never_enabled)
     };
 
     let exec_addr = slot.exec_addr.swap(0, Ordering::AcqRel);
