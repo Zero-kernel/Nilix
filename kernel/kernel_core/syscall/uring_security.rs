@@ -7901,20 +7901,9 @@ fn execute_io_uring_sqe(
             }
         }
         IORING_OP_EPOLL_CTL => {
-            if fixed
-                || sqe.ioprio != 0
-                || sqe.op_flags != 0
-                || sqe.buf_index != 0
-                || sqe.personality != 0
-                || sqe.splice_fd_in != 0
-                || sqe.addr3 != 0
-                || sqe.pad2 != 0
-            {
-                Err(SyscallError::EINVAL)
-            } else {
-                let op = i32::try_from(sqe.off).unwrap_or(-1);
-                sys_epoll_ctl(sqe.fd, op, sqe.len as i32, sqe.addr as *const u8, None)
-            }
+            decode_io_uring_epoll_ctl_sqe(sqe, fixed).and_then(|(epfd, op, target_fd, ev_ptr)| {
+                sys_epoll_ctl(epfd, op, target_fd, ev_ptr, None)
+            })
         }
         IORING_OP_MSG_RING => execute_io_uring_msg_ring(sqe, fixed, buf_select, owner_ctx, false),
         IORING_OP_FSETXATTR => {
@@ -8054,6 +8043,32 @@ fn execute_io_uring_sqe(
         // SyscallError discriminants are already negative Linux errnos (e.g. EBADF = -9).
         Err(e) => (e as i32, 0),
     }
+}
+
+/// Decode a Linux `IORING_OP_EPOLL_CTL` SQE into `(epfd, op, target_fd, event_ptr)`.
+///
+/// Per Linux `io_uring/epoll.c` (`io_epoll_ctl_prep`), `sqe.fd` is the epoll fd,
+/// `sqe.len` carries the `EPOLL_CTL_*` operation, `sqe.off` carries the target fd,
+/// and `sqe.addr` points to `struct epoll_event`.
+#[inline]
+fn decode_io_uring_epoll_ctl_sqe(
+    sqe: &IoUringSqe,
+    fixed: bool,
+) -> Result<(i32, i32, i32, *const u8), SyscallError> {
+    if fixed
+        || sqe.ioprio != 0
+        || sqe.op_flags != 0
+        || sqe.buf_index != 0
+        || sqe.personality != 0
+        || sqe.splice_fd_in != 0
+        || sqe.addr3 != 0
+        || sqe.pad2 != 0
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    let op = sqe.len as i32;
+    let target_fd = i32::try_from(sqe.off as i64).unwrap_or(-1);
+    Ok((sqe.fd, op, target_fd, sqe.addr as *const u8))
 }
 
 /// Fast-leaf `io_uring_enter(fd, 0, 0, 0, ...)` (426) via `files_ptr` (zero `PROCESS_TABLE` / `Arc::clone`).
@@ -18412,6 +18427,11 @@ mod uring_wave4_tests {
         crate::probes::set_hosted_text_range_for_test(None);
     }
 
+    /// Serializes host-harness tests that touch global `IO_URING_RINGS` /
+    /// `MSG_RING_PENDING_DRAINS` or allocate large `CoreProcess`-admitted test rings.
+    #[cfg(feature = "host_harness")]
+    static IO_URING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[cfg(feature = "host_harness")]
     fn make_test_io_uring_state(
         ring_id: u64,
@@ -18543,6 +18563,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_async_poll_timeout_link_timeout_and_cancel() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         let state = make_test_io_uring_state(99_001, 16, 32);
 
         // 1. Arm an async POLL_ADD (non-ready synthetic eventfd) and cancel via POLL_REMOVE.
@@ -18743,6 +18764,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_sqpoll_and_iowq_dispatch_nops_and_wakeup_flags() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         let state = make_test_io_uring_state(99_002, 16, 32);
 
         // Verify IORING_SQ_NEED_WAKEUP toggle reflects idle/active SQPOLL state.
@@ -18872,6 +18894,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_iterative_completion_drain_deep_count_timeout_cancel_chain() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         // Reproduces the High-1 stack-overflow vector: 128 chained
         // `[TIMEOUT(IOSQE_IO_LINK, off=1), ASYNC_CANCEL]` pairs followed by a
         // triggering CQE publication. All 128 count-based timeouts become ready
@@ -19370,6 +19393,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_owner_ctx_rejects_cross_mm_pbuf_and_exec_gen_mismatch() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         let proc_a = crate::process::Process::try_new_pcb(
@@ -19499,52 +19523,55 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_cq_overflow_nodrop_preserves_fifo_and_flushes() {
+        let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // Small CQ ring of 4 slots: write 7 CQEs without draining so 3 overflow.
-        let state = make_test_io_uring_state(98_002, 4, 4);
-        for i in 1u64..=7 {
-            assert!(
-                write_cqe_slot(&state, i, i as i32, 0).is_some(),
-                "N-16: IORING_FEAT_NODROP must buffer overflow CQE #{i}"
+        {
+            let state = make_test_io_uring_state(98_002, 4, 4);
+            for i in 1u64..=7 {
+                assert!(
+                    write_cqe_slot(&state, i, i as i32, 0).is_some(),
+                    "N-16: IORING_FEAT_NODROP must buffer overflow CQE #{i}"
+                );
+            }
+            assert_ne!(
+                state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
+                0,
+                "N-16: IORING_SQ_CQ_OVERFLOW flag must be published on overflow"
             );
-        }
-        assert_ne!(
-            state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
-            0,
-            "N-16: IORING_SQ_CQ_OVERFLOW flag must be published on overflow"
-        );
-        assert_eq!(state.cq_overflow.lock().len(), 3);
+            assert_eq!(state.cq_overflow.lock().len(), 3);
 
-        // Simulate SQPOLL setting NEED_WAKEUP while CQ overflow is active;
-        // flushing the overflow queue must clear only CQ_OVERFLOW and leave
-        // NEED_WAKEUP published in both shadow and mapped SQ flags.
-        state.set_sq_need_wakeup(true);
-        assert_eq!(
-            state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
-            Some(IORING_SQ_CQ_OVERFLOW | IORING_SQ_NEED_WAKEUP)
-        );
+            // Simulate SQPOLL setting NEED_WAKEUP while CQ overflow is active;
+            // flushing the overflow queue must clear only CQ_OVERFLOW and leave
+            // NEED_WAKEUP published in both shadow and mapped SQ flags.
+            state.set_sq_need_wakeup(true);
+            assert_eq!(
+                state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
+                Some(IORING_SQ_CQ_OVERFLOW | IORING_SQ_NEED_WAKEUP)
+            );
 
-        // Drain first 4 from CQ ring -> flush_cq_overflow moves the 3 buffered CQEs in FIFO order.
-        for expected in 1u64..=4 {
-            assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+            // Drain first 4 from CQ ring -> flush_cq_overflow moves the 3 buffered CQEs in FIFO order.
+            for expected in 1u64..=4 {
+                assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+            }
+            flush_cq_overflow(&state);
+            assert!(state.cq_overflow.lock().is_empty());
+            assert_eq!(
+                state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
+                0,
+                "N-16: IORING_SQ_CQ_OVERFLOW must clear once overflow queue empties"
+            );
+            assert_eq!(
+                state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
+                Some(IORING_SQ_NEED_WAKEUP),
+                "serialized SQ flag update must preserve IORING_SQ_NEED_WAKEUP when clearing overflow"
+            );
+            for expected in 5u64..=7 {
+                assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
+            }
+            assert_eq!(pop_test_cqe(&state), None);
         }
-        flush_cq_overflow(&state);
-        assert!(state.cq_overflow.lock().is_empty());
-        assert_eq!(
-            state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW,
-            0,
-            "N-16: IORING_SQ_CQ_OVERFLOW must clear once overflow queue empties"
-        );
-        assert_eq!(
-            state.ring_pages.load_u32_acquire(RING_OFF_SQ_FLAGS),
-            Some(IORING_SQ_NEED_WAKEUP),
-            "serialized SQ flag update must preserve IORING_SQ_NEED_WAKEUP when clearing overflow"
-        );
-        for expected in 5u64..=7 {
-            assert_eq!(pop_test_cqe(&state), Some((expected, expected as i32, 0)));
-        }
-        assert_eq!(pop_test_cqe(&state), None);
 
         // Verify `post_msg_ring_cqe` rejects disabled (`IORING_SETUP_R_DISABLED`)
         // target rings with EBADF without altering CQ state, delivers target
@@ -19606,9 +19633,12 @@ mod uring_wave4_tests {
             for i in 0..(OVERFLOW_TEST_RINGS as u64) {
                 let r = make_test_io_uring_state(98_100 + i, 4, 4);
                 let s0 = r.cq_posted_seq.load(Ordering::Acquire);
-                r.async_reqs
-                    .lock()
-                    .try_push(AsyncReqEntry {
+                {
+                    let mut reqs = r.async_reqs.lock();
+                    if let Some(prepared) = reqs.prepare_exact_capacity(1).unwrap() {
+                        reqs.install_prepared(prepared).unwrap();
+                    }
+                    reqs.try_push(AsyncReqEntry {
                         req_id: 77_100 + i,
                         user_data: 0x8000 + i,
                         kind: AsyncReqKind::Timeout {
@@ -19623,10 +19653,7 @@ mod uring_wave4_tests {
                         deferred_chain: None,
                     })
                     .expect("push chained count timeout");
-                IO_URING_RINGS
-                    .lock()
-                    .try_insert(r.id, Arc::downgrade(&r))
-                    .expect("insert test ring");
+                }
                 assert_eq!(post_msg_ring_cqe(&r, 0x9000 + i, i as i32, 0, true), Ok(()));
                 chain_rings.push(r);
             }
@@ -19716,6 +19743,57 @@ mod uring_wave4_tests {
             Err(SyscallError::EBADF)
         );
         drop(target);
+
+        // Verify `IORING_OP_EPOLL_CTL` follows Linux `io_uring/epoll.c`:
+        // `sqe.len` is `EPOLL_CTL_*` op and `sqe.off` is target fd (test target fd > 3
+        // and fd == 2 so a len/off reversal is caught immediately).
+        let epoll_add_fd7 = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 1, // EPOLL_CTL_ADD
+            off: 7, // target fd > 3
+            addr: 0x1000,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            decode_io_uring_epoll_ctl_sqe(&epoll_add_fd7, false),
+            Ok((5, 1, 7, 0x1000 as *const u8))
+        );
+        let epoll_add_fd2 = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 1, // EPOLL_CTL_ADD (must NOT become EPOLL_CTL_DEL on fd 1)
+            off: 2,
+            addr: 0x2000,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            decode_io_uring_epoll_ctl_sqe(&epoll_add_fd2, false),
+            Ok((5, 1, 2, 0x2000 as *const u8))
+        );
+        let epoll_bad_hi = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 1,
+            off: (1u64 << 32) | 7,
+            addr: 0x1000,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            decode_io_uring_epoll_ctl_sqe(&epoll_bad_hi, false),
+            Ok((5, 1, -1, 0x1000 as *const u8))
+        );
+        let epoll_neg_fd = IoUringSqe {
+            opcode: IORING_OP_EPOLL_CTL,
+            fd: 5,
+            len: 2, // EPOLL_CTL_DEL
+            off: u64::MAX,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            decode_io_uring_epoll_ctl_sqe(&epoll_neg_fd, false),
+            Ok((5, 2, -1, core::ptr::null()))
+        );
 
         // Reserved-field & IOSQE_FIXED_FILE validation on the new syscall-backed opcodes.
         let dummy = make_test_io_uring_state(98_099, 4, 4);
