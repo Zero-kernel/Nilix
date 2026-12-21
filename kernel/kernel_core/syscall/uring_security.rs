@@ -2439,7 +2439,27 @@ fn enqueue_msg_ring_drain(target_state: &IoUringState) {
     MSG_RING_PENDING_DRAINS.lock().push(target_state.id);
 }
 
-fn pop_next_msg_ring_drain() -> Option<Arc<IoUringState>> {
+struct MsgRingOverflowScan {
+    active: bool,
+    cursor: u64,
+    batch_ids: [u64; 64],
+    batch_pos: usize,
+    batch_len: usize,
+}
+
+impl MsgRingOverflowScan {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            cursor: 0,
+            batch_ids: [0; 64],
+            batch_pos: 0,
+            batch_len: 0,
+        }
+    }
+}
+
+fn pop_next_msg_ring_drain(scan: &mut MsgRingOverflowScan) -> Option<Arc<IoUringState>> {
     loop {
         let popped_id = MSG_RING_PENDING_DRAINS.lock().pop();
         if let Some(rid) = popped_id {
@@ -2456,55 +2476,60 @@ fn pop_next_msg_ring_drain() -> Option<Arc<IoUringState>> {
             }
             continue;
         }
-        let had_overflow = {
-            let mut q = MSG_RING_PENDING_DRAINS.lock();
-            if q.overflow {
-                q.overflow = false;
-                true
-            } else {
-                false
-            }
-        };
-        if !had_overflow {
-            return None;
-        }
-        let mut cursor = 0u64;
-        loop {
-            let mut batch_ids = [0u64; 64];
-            let mut count = 0usize;
-            {
+
+        while scan.batch_pos < scan.batch_len {
+            let rid = scan.batch_ids[scan.batch_pos];
+            scan.batch_pos += 1;
+            let state = {
                 let rings = IO_URING_RINGS.lock();
-                for (&rid, _) in rings.range((
-                    core::ops::Bound::Excluded(cursor),
-                    core::ops::Bound::Unbounded,
-                )) {
-                    batch_ids[count] = rid;
-                    count += 1;
-                    if count == batch_ids.len() {
-                        break;
-                    }
+                rings.get(&rid).and_then(|w| w.upgrade())
+            };
+            if let Some(state) = state {
+                if !state.closing.load(Ordering::Acquire)
+                    && state.msg_drain_pending.swap(false, Ordering::AcqRel)
+                {
+                    return Some(state);
                 }
             }
-            if count == 0 {
+        }
+
+        if !scan.active {
+            let start_pass = {
+                let mut q = MSG_RING_PENDING_DRAINS.lock();
+                if q.overflow {
+                    q.overflow = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !start_pass {
                 return None;
             }
-            for &rid in &batch_ids[..count] {
-                let state = {
-                    let rings = IO_URING_RINGS.lock();
-                    rings.get(&rid).and_then(|w| w.upgrade())
-                };
-                if let Some(state) = state {
-                    if !state.closing.load(Ordering::Acquire)
-                        && state.msg_drain_pending.swap(false, Ordering::AcqRel)
-                    {
-                        // Re-arm overflow scan so any additional pending rings are also drained.
-                        MSG_RING_PENDING_DRAINS.lock().overflow = true;
-                        return Some(state);
-                    }
+            scan.active = true;
+            scan.cursor = 0;
+        }
+
+        scan.batch_pos = 0;
+        scan.batch_len = 0;
+        {
+            let rings = IO_URING_RINGS.lock();
+            for (&rid, _) in rings.range((
+                core::ops::Bound::Excluded(scan.cursor),
+                core::ops::Bound::Unbounded,
+            )) {
+                scan.batch_ids[scan.batch_len] = rid;
+                scan.batch_len += 1;
+                if scan.batch_len == scan.batch_ids.len() {
+                    break;
                 }
             }
-            cursor = batch_ids[count - 1];
         }
+        if scan.batch_len == 0 {
+            scan.active = false;
+            continue;
+        }
+        scan.cursor = scan.batch_ids[scan.batch_len - 1];
     }
 }
 
@@ -2558,7 +2583,8 @@ fn complete_ready_count_timeouts_no_drain(state: &IoUringState) {
 /// stack space with no fallible workqueue dependency.
 fn drain_ring_completions(state: &IoUringState) {
     if drain_ring_completions_single(state) {
-        while let Some(next_ring) = pop_next_msg_ring_drain() {
+        let mut scan = MsgRingOverflowScan::new();
+        while let Some(next_ring) = pop_next_msg_ring_drain(&mut scan) {
             let _ = drain_ring_completions_single(&next_ring);
         }
     }
@@ -4897,16 +4923,10 @@ fn import_sqe_iovecs(
 /// into `state.pending_iowq` if per-ring `iowq_max_workers` is saturated), or
 /// `Ok(None)` if the opcode does not support remote `io-wq` execution and
 /// should fall back inline.
-fn try_dispatch_iowq_sqe(
-    state: &IoUringState,
-    sqe: &IoUringSqe,
-    from_async_ctx: bool,
-    owner_ctx: Option<&IoUringOwnerCtx>,
-    deferred_chain: Option<DeferredLinkChain>,
-    preimported_iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
-) -> Result<Option<u64>, SyscallError> {
-    if !matches!(
-        sqe.opcode,
+#[inline]
+const fn iowq_dispatch_eligible(opcode: u8) -> bool {
+    matches!(
+        opcode,
         IORING_OP_NOP
             | IORING_OP_READ
             | IORING_OP_WRITE
@@ -4918,7 +4938,18 @@ fn try_dispatch_iowq_sqe(
             | IORING_OP_CLOSE
             | IORING_OP_FILES_UPDATE
             | IORING_OP_FADVISE
-    ) {
+    )
+}
+
+fn try_dispatch_iowq_sqe(
+    state: &IoUringState,
+    sqe: &IoUringSqe,
+    from_async_ctx: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+    deferred_chain: Option<DeferredLinkChain>,
+    preimported_iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
+) -> Result<Option<u64>, SyscallError> {
+    if !iowq_dispatch_eligible(sqe.opcode) {
         return Ok(None);
     }
     let Some(wq) = io_uring_wq() else {
@@ -6344,7 +6375,11 @@ fn submit_sqe_batch_inner(
         }
 
         // Async `io-wq` dispatch when `IOSQE_ASYNC` is set or running on `SQPOLL`/deferred worker.
-        if is_async_flag || from_async_ctx {
+        // Guard on `iowq_dispatch_eligible` BEFORE calling `build_deferred_chain`
+        // so inline async-context ops (such as `IORING_OP_MSG_RING` in a deferred
+        // `TIMEOUT -> MSG_RING -> WRITEV` link chain) never steal and drop the
+        // tail's `preimported_iovecs` snapshot.
+        if (is_async_flag || from_async_ctx) && iowq_dispatch_eligible(sqe.opcode) {
             let deferred = match build_deferred_chain(
                 batch,
                 preimported_iovecs.as_deref_mut(),
@@ -19560,13 +19595,15 @@ mod uring_wave4_tests {
         assert_eq!(pop_test_cqe(&target), Some((0x7777, 0, 0)));
         assert_eq!(pop_test_cqe(&target), None);
 
-        // Verify deferred cross-ring handoff (`defer_drain = true`) hands the
-        // target ring to the outermost `drain_ring_completions` loop without
-        // recursion or workqueue enqueue, even across 6 rings and under queue
-        // overflow fallback.
+        // Verify deferred cross-ring handoff (`defer_drain = true`) hands all
+        // pending targets to the outermost `drain_ring_completions` loop without
+        // recursion or workqueue enqueue, exercising >64 distinct pending rings
+        // (70 rings) so the 64-slot ring buffer genuinely overflows into the
+        // linear cursor-based registry scan.
         {
-            let mut chain_rings = alloc::vec::Vec::new();
-            for i in 0u64..6 {
+            const OVERFLOW_TEST_RINGS: usize = 70;
+            let mut chain_rings = alloc::vec::Vec::with_capacity(OVERFLOW_TEST_RINGS);
+            for i in 0..(OVERFLOW_TEST_RINGS as u64) {
                 let r = make_test_io_uring_state(98_100 + i, 4, 4);
                 let s0 = r.cq_posted_seq.load(Ordering::Acquire);
                 r.async_reqs
@@ -19593,8 +19630,10 @@ mod uring_wave4_tests {
                 assert_eq!(post_msg_ring_cqe(&r, 0x9000 + i, i as i32, 0, true), Ok(()));
                 chain_rings.push(r);
             }
-            // Force overflow-scan path as well and run outermost drain.
-            MSG_RING_PENDING_DRAINS.lock().overflow = true;
+            assert!(
+                MSG_RING_PENDING_DRAINS.lock().overflow,
+                "70 distinct pending rings must overflow the 64-slot fast queue"
+            );
             drain_ring_completions(&target);
             for (idx, r) in chain_rings.iter().enumerate() {
                 let i = idx as u64;
@@ -19603,6 +19642,53 @@ mod uring_wave4_tests {
                 assert_eq!(pop_test_cqe(r), None);
                 IO_URING_RINGS.lock().remove(&r.id);
             }
+        }
+
+        // Verify `MSG_RING` running inline in a deferred link chain preserves
+        // the successor's `preimported_iovecs` snapshot (`IORING_FEAT_SUBMIT_STABLE`).
+        {
+            let link_ring = make_test_io_uring_state(98_200, 4, 4);
+            let batch = [
+                IoUringSqe {
+                    opcode: IORING_OP_MSG_RING,
+                    flags: IOSQE_IO_LINK,
+                    fd: -1, // fails inline with EBADF and cancels successor
+                    addr: IORING_MSG_DATA,
+                    user_data: 0xaa01,
+                    ..IoUringSqe::default()
+                },
+                IoUringSqe {
+                    opcode: IORING_OP_WRITEV,
+                    fd: 0,
+                    user_data: 0xaa02,
+                    ..IoUringSqe::default()
+                },
+            ];
+            let mut saved_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            saved_iov
+                .try_push((0x1000usize, 16usize))
+                .expect("push iov");
+            let mut preimported = [None, Some(saved_iov)];
+            let _ = submit_sqe_batch_inner(
+                &link_ring,
+                &batch,
+                Some(&mut preimported),
+                true,
+                true,
+                None,
+            );
+            assert!(
+                preimported[1].is_some(),
+                "inline MSG_RING must not steal successor preimported_iovecs via build_deferred_chain"
+            );
+            assert_eq!(
+                pop_test_cqe(&link_ring),
+                Some((0xaa01, SyscallError::EBADF as i32, 0))
+            );
+            assert_eq!(
+                pop_test_cqe(&link_ring),
+                Some((0xaa02, IORING_ERR_ECANCELED, 0))
+            );
         }
 
         // Fill target CQ ring + full software overflow queue, then confirm
