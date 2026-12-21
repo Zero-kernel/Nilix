@@ -47,6 +47,34 @@ PATCH_FLAG_REL_TARGET = 1 << 1
 PATCH_FLAG_REL_HANDLER = 1 << 2
 PATCH_FLAG_ADVANCE_EPOCH = 1 << 3
 
+KERNEL_HIGH_HALF_MIN = 0xFFFF800000000000
+U64_MAX = 0xFFFFFFFFFFFFFFFF
+
+
+def is_kernel_canonical_u64(addr: int) -> bool:
+    return KERNEL_HIGH_HALF_MIN <= addr <= U64_MAX
+
+
+def validate_patch_addresses(
+    target_val: int, rel_target: bool, handler_val: int, rel_handler: bool
+) -> None:
+    if not (0 <= target_val <= U64_MAX) or not (0 <= handler_val <= U64_MAX):
+        raise ValueError("target/handler value out of u64 range")
+    if not rel_target and not is_kernel_canonical_u64(target_val):
+        raise ValueError(
+            f"absolute --target-addr 0x{target_val:x} must be a canonical high-half kernel VA"
+        )
+    if handler_val == 0:
+        if rel_handler:
+            raise ValueError("PATCH_FLAG_REL_HANDLER cannot be set when handler_addr == 0")
+    else:
+        if not rel_handler and not is_kernel_canonical_u64(handler_val):
+            raise ValueError(
+                f"absolute --handler-addr 0x{handler_val:x} must be a canonical high-half kernel VA"
+            )
+        if rel_target == rel_handler and target_val == handler_val:
+            raise ValueError("handler must not resolve to the target address itself")
+
 
 def run_openssl(args: list[str], stdin_bytes: bytes | None = None) -> bytes:
     proc = subprocess.run(
@@ -273,10 +301,9 @@ def build_patch_image(
             raise ValueError("--handler-offset cannot be combined with inline handler binary")
         patch_data.extend(handler_bytes)
     else:
-        if rel_target == rel_handler and target_val == handler_val:
-            raise ValueError("handler must not resolve to the target address itself")
         if rel_handler:
             flags |= PATCH_FLAG_REL_HANDLER
+    validate_patch_addresses(target_val, rel_target, handler_val, rel_handler)
     if rel_target:
         flags |= PATCH_FLAG_REL_TARGET
     if advance_epoch:
@@ -367,6 +394,12 @@ def verify_patch_image(
         raise ValueError("invalid version or header_len")
     if res0 != 0 or res1 != 0:
         raise ValueError("non-zero reserved header field")
+    validate_patch_addresses(
+        target,
+        bool(flags & PATCH_FLAG_REL_TARGET),
+        handler,
+        bool(flags & PATCH_FLAG_REL_HANDLER),
+    )
 
     data_sha = header[40:72]
     if is_v3:
@@ -860,6 +893,54 @@ def run_self_test() -> int:
         try:
             parse_pubkey_file_to_spki_pems(p224_pub)
             raise AssertionError("P-224 public key unexpectedly accepted")
+        except ValueError:
+            pass
+
+        # Low-half absolute target/handler addresses must be rejected on sign and verify,
+        # while canonical high-half kernel addresses are accepted.
+        for bad_target, bad_handler, hbytes in (
+            (0x1234, 0, b"\x90\xc3"),
+            (0xFFFFFFFF80100000, 0x5678, b""),
+        ):
+            try:
+                build_patch_image(
+                    fmt="zlp3",
+                    target_val=bad_target,
+                    rel_target=False,
+                    handler_val=bad_handler,
+                    rel_handler=False,
+                    handler_bytes=hbytes,
+                    deps=[],
+                    build_id=build_id,
+                    epoch=1,
+                    advance_epoch=False,
+                    priv_pem_path=priv2,
+                )
+                raise AssertionError(
+                    f"low-half absolute address ({bad_target:#x}, {bad_handler:#x}) accepted"
+                )
+            except ValueError:
+                pass
+        abs_ok = build_patch_image(
+            fmt="zlp3",
+            target_val=0xFFFFFFFF80100000,
+            rel_target=False,
+            handler_val=0xFFFFFFFF80101000,
+            rel_handler=False,
+            handler_bytes=b"",
+            deps=[],
+            build_id=build_id,
+            epoch=1,
+            advance_epoch=False,
+            priv_pem_path=priv2,
+        )
+        verify_patch_image(abs_ok, pems, expected_build_id=build_id)
+        # Craft low-half absolute target directly in header bytes to test verify_patch_image.
+        bad_abs_img = bytearray(abs_ok)
+        bad_abs_img[0x10:0x18] = struct.pack("<Q", 0x1234)
+        try:
+            verify_patch_image(bytes(bad_abs_img), pems, expected_build_id=build_id)
+            raise AssertionError("verify_patch_image unexpectedly accepted low-half target_addr")
         except ValueError:
             pass
 

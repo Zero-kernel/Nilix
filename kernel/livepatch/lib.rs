@@ -1646,6 +1646,35 @@ fn load_patch_from_bytes(patch_bytes: &[u8]) -> Result<LoadedPatch, Errno> {
     })
 }
 
+/// Returns `true` iff adding the redirection `new_target -> new_handler` would
+/// close a cycle (`A -> B -> ... -> A`) across registered patches.
+///
+/// Caller MUST hold `PATCH_REG_LOCK`.
+fn would_create_redirect_cycle(table: &[PatchSlot], new_target: usize, new_handler: usize) -> bool {
+    let mut cur = new_handler;
+    for _ in 0..=table.len() {
+        if cur == new_target {
+            return true;
+        }
+        let mut next: Option<usize> = None;
+        for slot in table.iter() {
+            let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
+            if matches!(st, PatchState::Empty | PatchState::Retired) {
+                continue;
+            }
+            if slot.target.load(Ordering::Acquire) == cur {
+                next = Some(slot.handler.load(Ordering::Acquire));
+                break;
+            }
+        }
+        match next {
+            Some(h) if h != 0 => cur = h,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
     let _ = ops()?;
     let table = patch_table();
@@ -1657,7 +1686,7 @@ fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
     // UID-based dependency lookup stays unambiguous.
     for (idx, slot) in table.iter().enumerate() {
         let st = PatchState::from_u8(slot.state.load(Ordering::Acquire));
-        if st != PatchState::Empty {
+        if !matches!(st, PatchState::Empty | PatchState::Retired) {
             if slot.target.load(Ordering::Acquire) == patch.target {
                 return Err(Errno::EBUSY);
             }
@@ -1668,6 +1697,12 @@ fn register_loaded_patch(patch: &LoadedPatch) -> Result<u64, Errno> {
                 }
             }
         }
+    }
+
+    // Reject multi-patch redirect cycles (e.g. A -> B and B -> A) that would
+    // bounce `#BP` indefinitely across two armed `INT3` sites.
+    if would_create_redirect_cycle(table, patch.target, patch.handler) {
+        return Err(Errno::EINVAL);
     }
 
     for (slot_index, slot) in table.iter().enumerate() {
@@ -2756,6 +2791,32 @@ mod tests {
             dispatch_from_table(&local_tbl, (fake_target + 1) as u64),
             Some(fake_handler as u64)
         );
+
+        // Multi-patch redirect cycle detection: A -> B -> C is allowed, but
+        // closing C -> A or B -> A must be rejected.
+        let cycle_tbl = [PatchSlot::new(), PatchSlot::new(), PatchSlot::new()];
+        let addr_a = 0xffff_ffff_8010_1000usize;
+        let addr_b = 0xffff_ffff_8010_2000usize;
+        let addr_c = 0xffff_ffff_8010_3000usize;
+        cycle_tbl[0].target.store(addr_a, Ordering::Release);
+        cycle_tbl[0].handler.store(addr_b, Ordering::Release);
+        cycle_tbl[0]
+            .state
+            .store(PatchState::Registered as u8, Ordering::Release);
+        assert!(would_create_redirect_cycle(&cycle_tbl, addr_b, addr_a));
+        assert!(would_create_redirect_cycle(&cycle_tbl, addr_c, addr_c));
+        assert!(!would_create_redirect_cycle(&cycle_tbl, addr_b, addr_c));
+        cycle_tbl[1].target.store(addr_b, Ordering::Release);
+        cycle_tbl[1].handler.store(addr_c, Ordering::Release);
+        cycle_tbl[1]
+            .state
+            .store(PatchState::Registered as u8, Ordering::Release);
+        assert!(would_create_redirect_cycle(&cycle_tbl, addr_c, addr_a));
+        assert!(!would_create_redirect_cycle(
+            &cycle_tbl,
+            addr_c,
+            0xffff_ffff_8010_4000
+        ));
     }
 }
 
