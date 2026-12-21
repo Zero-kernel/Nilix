@@ -357,9 +357,9 @@ Read [CONTRIBUTING](CONTRIBUTING.md), [GOVERNANCE](GOVERNANCE.md) and the
 regressions and evidence that matches their risk. Report vulnerabilities privately through
 [SECURITY](SECURITY.md), and use [SUPPORT](SUPPORT.md) for other questions.
 
-## Star History
+## Commit History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=Zero-kernel/Nilix&type=Date)](https://www.star-history.com/#Zero-kernel/Nilix&Date)
+[![GitStock chart for Zero-kernel/Nilix](https://gitstock.org/Zero-kernel/Nilix/stock.svg)](https://gitstock.org/Zero-kernel/Nilix)
 
 ## License
 
