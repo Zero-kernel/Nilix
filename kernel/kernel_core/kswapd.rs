@@ -351,6 +351,31 @@ fn kswapd_initial_sweep_budget(
     (non_unev_budget, unevictable_file)
 }
 
+/// Choose the per-round `Unevictable` quarantine probe budget from the
+/// remaining file scan budget after Active aging:
+/// - For budgets `>= 4`, allocate `min(4, after_age_budget / 4)`.
+/// - For tiny budgets `1..=3` (e.g. `swappiness = 199` with cold unswappable
+///   2 MiB huge anon pages leaving only 1 file scan per round), alternate
+///   between ordinary `Inactive` scans and a 1-entry quarantine probe so
+///   unpinned quarantined pages still make forward progress and get evicted on
+///   the following ordinary scan.
+#[inline]
+fn kswapd_unev_probe_budget(
+    after_age_budget: usize,
+    has_unevictable: bool,
+    small_budget_turn: &mut bool,
+) -> usize {
+    if after_age_budget == 0 || !has_unevictable {
+        return 0;
+    }
+    if after_age_budget >= 4 {
+        return (after_age_budget / 4).min(4);
+    }
+    let probe_now = *small_budget_turn;
+    *small_budget_turn = !probe_now;
+    usize::from(probe_now)
+}
+
 /// Debit one zero-progress cycle's file scans symmetrically across the
 /// non-quarantine and quarantine sweep buckets, capping each bucket's debit at
 /// its own remaining share. Pages rescued from `Unevictable` back to `Inactive`
@@ -556,6 +581,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
     let mut remaining_non_unev_budget: usize = 0;
     let mut remaining_unev_budget: usize = 0;
     let mut anon_stalled_file_fallback = false;
+    let mut unev_small_budget_turn = false;
 
     while KSWAPD_GEN.load(Ordering::Acquire) == gen
         && !kthread_should_stop()
@@ -819,7 +845,11 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 // `evict_budget` and charging it to `file_scanned` so unpinned
                 // cold pages return to `Inactive` tail instead of stranding
                 // behind a replenished working set.
-                let unev_probe_budget = (after_age_budget / 4).min(4);
+                let unev_probe_budget = kswapd_unev_probe_budget(
+                    after_age_budget,
+                    mm::page_cache::unevictable_file_count() > 0,
+                    &mut unev_small_budget_turn,
+                );
                 let (unev_probed, unev_rescued) =
                     mm::page_cache::probe_unevictable_budgeted(unev_probe_budget, true);
                 let evict_budget = after_age_budget.saturating_sub(unev_probed);
@@ -1529,5 +1559,17 @@ mod tests {
         let d5 = kswapd_debit_sweep_budget(&mut non5, &mut unev5, 256, 4, 4);
         assert_eq!(d5, 256);
         assert_eq!((non5, unev5), (4, 0));
+
+        // Case 6: Tiny 1..=3 file budgets (e.g. swappiness = 199 with 63 huge
+        // anon scans leaving 1 file scan) alternate between ordinary Inactive
+        // scans and 1-entry quarantine probes when Unevictable is non-empty.
+        let mut small_turn = false;
+        assert_eq!(kswapd_unev_probe_budget(1, false, &mut small_turn), 0);
+        assert_eq!(kswapd_unev_probe_budget(1, true, &mut small_turn), 0);
+        assert_eq!(kswapd_unev_probe_budget(1, true, &mut small_turn), 1);
+        assert_eq!(kswapd_unev_probe_budget(1, true, &mut small_turn), 0);
+        assert_eq!(kswapd_unev_probe_budget(3, true, &mut small_turn), 1);
+        assert_eq!(kswapd_unev_probe_budget(4, true, &mut small_turn), 1);
+        assert_eq!(kswapd_unev_probe_budget(64, true, &mut small_turn), 4);
     }
 }
