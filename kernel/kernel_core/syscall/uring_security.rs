@@ -14245,6 +14245,26 @@ impl BpfRingBufBacking {
 
 const BPF_HASH_EMPTY: u32 = u32::MAX;
 
+/// Forward distance from `a` to `b` in the non-zero `1..=u32::MAX` sequence ring
+/// (where `u32::MAX` wraps directly to `1`, skipping `0`). Never overflows `u32`.
+#[inline]
+fn bpf_seq_ring_dist(a: u32, b: u32) -> u32 {
+    if b >= a {
+        b - a
+    } else {
+        (u32::MAX - a) + b
+    }
+}
+
+#[inline]
+fn bpf_seq_inc(s: u32) -> u32 {
+    if s == u32::MAX {
+        1
+    } else {
+        s + 1
+    }
+}
+
 /// Fast FNV-1a + SplitMix64 finalizer for O(1) eBPF hash-map indexing.
 #[inline]
 fn bpf_hash_key(key: &[u8]) -> u64 {
@@ -14329,23 +14349,30 @@ impl BpfMapEntries {
         }
     }
 
-    /// Allocate a strictly increasing logical sequence number (`1..u32::MAX`) for
-    /// hash-family batch cursors, compacting live `iter` entries in-place if needed.
+    /// Allocate the next logical sequence number in the non-zero `1..=u32::MAX` ring.
+    /// Ordinary `u32::MAX -> 1` rollover does NOT renumber existing entries, preserving
+    /// every outstanding batch cursor's relative order seamlessly. Only if the oldest
+    /// live entry approaches half the 32-bit ring (~2^31 inserts) are live entries
+    /// compacted starting at `self.next_seq` so no surviving entry can be skipped.
     fn alloc_seq(&mut self) -> u32 {
-        if self.next_seq == u32::MAX {
-            let mut cur = self.iter_head;
-            let mut seq = 1u32;
-            while cur != BPF_HASH_EMPTY {
-                let idx = cur as usize;
-                let entry = &mut self.items.as_mut_slice()[idx];
-                entry.seq = seq;
-                seq = seq.saturating_add(1);
-                cur = entry.iter_next;
+        if self.iter_head != BPF_HASH_EMPTY {
+            let oldest = self.items.as_slice()[self.iter_head as usize].seq;
+            if bpf_seq_ring_dist(oldest, self.next_seq) >= 0x7fff_fff0 {
+                let mut cur = self.iter_head;
+                let mut seq = self.next_seq;
+                while cur != BPF_HASH_EMPTY {
+                    let idx = cur as usize;
+                    let entry = &mut self.items.as_mut_slice()[idx];
+                    entry.seq = seq;
+                    seq = bpf_seq_inc(seq);
+                    cur = entry.iter_next;
+                }
+                self.next_seq = seq;
+                self.batch_hint_pos = BPF_HASH_EMPTY;
             }
-            self.next_seq = seq;
         }
         let s = self.next_seq;
-        self.next_seq = s.saturating_add(1);
+        self.next_seq = bpf_seq_inc(s);
         s
     }
 
@@ -14620,48 +14647,55 @@ impl BpfMapEntries {
         }
     }
 
-    /// Find the first entry in `iter` order with `entry.seq > cursor` in O(1) amortized
-    /// time using `batch_hint_pos`, independent of `swap_remove` relocation or LRU order.
-    fn next_hash_batch_pos(&mut self, cursor: u32) -> Option<usize> {
+    /// Find the first entry in `iter` order strictly newer than `cursor` in the
+    /// `1..=u32::MAX` sequence ring (O(1) amortized via `batch_hint_pos`), preserving
+    /// cursor ordering across `u32::MAX -> 1` rollover, `swap_remove`, and LRU promotions.
+    fn next_hash_batch_pos(&mut self, cursor: u32) -> Result<Option<usize>, SyscallError> {
         if self.iter_head == BPF_HASH_EMPTY {
             self.batch_hint_pos = BPF_HASH_EMPTY;
-            return None;
+            return Ok(None);
         }
         if cursor == 0 {
             let head = self.iter_head as usize;
             self.batch_hint_pos = self.items.as_slice()[head].iter_next;
-            return Some(head);
+            return Ok(Some(head));
         }
-        if self.iter_tail != BPF_HASH_EMPTY
-            && self.items.as_slice()[self.iter_tail as usize].seq <= cursor
-        {
-            self.batch_hint_pos = BPF_HASH_EMPTY;
-            return None;
+        let cursor_age = bpf_seq_ring_dist(cursor, self.next_seq);
+        // Reject future or >2^31-stale cursors as retryable instead of falsely returning EOF.
+        if cursor_age == 0 || cursor_age >= 0x8000_0000 {
+            return Err(SyscallError::EAGAIN);
         }
         let slice = self.items.as_slice();
+        if self.iter_tail != BPF_HASH_EMPTY
+            && bpf_seq_ring_dist(slice[self.iter_tail as usize].seq, self.next_seq) >= cursor_age
+        {
+            self.batch_hint_pos = BPF_HASH_EMPTY;
+            return Ok(None);
+        }
         if self.batch_hint_pos != BPF_HASH_EMPTY && (self.batch_hint_pos as usize) < slice.len() {
             let hint = self.batch_hint_pos as usize;
             let entry = &slice[hint];
-            if entry.seq > cursor
+            if bpf_seq_ring_dist(entry.seq, self.next_seq) < cursor_age
                 && (entry.iter_prev == BPF_HASH_EMPTY
-                    || slice[entry.iter_prev as usize].seq <= cursor)
+                    || bpf_seq_ring_dist(slice[entry.iter_prev as usize].seq, self.next_seq)
+                        >= cursor_age)
             {
                 self.batch_hint_pos = entry.iter_next;
-                return Some(hint);
+                return Ok(Some(hint));
             }
         }
         let mut cur = self.iter_head;
         while cur != BPF_HASH_EMPTY {
             let idx = cur as usize;
             let entry = &slice[idx];
-            if entry.seq > cursor {
+            if bpf_seq_ring_dist(entry.seq, self.next_seq) < cursor_age {
                 self.batch_hint_pos = entry.iter_next;
-                return Some(idx);
+                return Ok(Some(idx));
             }
             cur = entry.iter_next;
         }
         self.batch_hint_pos = BPF_HASH_EMPTY;
-        None
+        Ok(None)
     }
 
     /// O(1) indexed hash-entry removal via swap-remove with deferred drops.
@@ -15111,9 +15145,9 @@ impl BpfMapState {
         }
 
         // Hash-family non-deleting batch lookup: walk `seq`-ordered `iter` chain so
-        // cursor progress stays stable across both LRU promotions and `swap_remove` deletions.
+        // cursor progress stays stable across rollover, LRU promotions, and `swap_remove`.
         let mut entries = self.entries.lock();
-        let Some(pos) = entries.next_hash_batch_pos(cursor) else {
+        let Some(pos) = entries.next_hash_batch_pos(cursor)? else {
             return Ok(None);
         };
         let entry = &entries.items.as_slice()[pos];
@@ -19926,6 +19960,86 @@ mod uring_wave4_tests {
         assert_eq!(iter_hash.delete_key(&20u32.to_ne_bytes()), 0);
         assert_eq!(iter_hash.delete_key(&30u32.to_ne_bytes()), 0);
         assert!(!iter_hash.next_key_copy(None, &mut nk));
+
+        // Verify `u32::MAX -> 1` sequence rollover preserves outstanding batch cursors
+        // on a 3-slot LRU map without skipping surviving keys.
+        let roll_lru = Arc::try_new(BpfMapState {
+            id: 9005,
+            map_type: BPF_MAP_TYPE_LRU_HASH,
+            key_size: 4,
+            value_size: 4,
+            max_entries: 3,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
+            entries: spin::Mutex::new(BpfMapEntries {
+                items: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                hash_index: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                lru_head: BPF_HASH_EMPTY,
+                lru_tail: BPF_HASH_EMPTY,
+                iter_head: BPF_HASH_EMPTY,
+                iter_tail: BPF_HASH_EMPTY,
+                next_seq: u32::MAX - 2,
+                batch_hint_pos: BPF_HASH_EMPTY,
+            }),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: spin::Once::new(),
+            ringbuf_bytes: AtomicU64::new(0),
+        })
+        .expect("roll_lru");
+        assert_eq!(
+            roll_lru.update_copy(&1u32.to_ne_bytes(), &10u32.to_ne_bytes(), BPF_ANY),
+            0
+        ); // seq = MAX - 2
+        assert_eq!(
+            roll_lru.update_copy(&2u32.to_ne_bytes(), &20u32.to_ne_bytes(), BPF_ANY),
+            0
+        ); // seq = MAX - 1
+        assert_eq!(
+            roll_lru.update_copy(&3u32.to_ne_bytes(), &30u32.to_ne_bytes(), BPF_ANY),
+            0
+        ); // seq = MAX, next_seq wraps to 1
+        let r_cur1 = roll_lru
+            .batch_lookup_step(0, false, &mut bk, &mut bv)
+            .expect("roll batch 0")
+            .expect("key 1");
+        assert_eq!(u32::from_ne_bytes(bk), 1);
+        assert_eq!(r_cur1, u32::MAX - 2);
+        // Insert key 4 (evicts key 1, assigns seq = 1, next_seq = 2): resuming from
+        // `r_cur1 = MAX - 2` must visit keys 2, 3, and 4 in order without skipping!
+        assert_eq!(
+            roll_lru.update_copy(&4u32.to_ne_bytes(), &40u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        let r_cur2 = roll_lru
+            .batch_lookup_step(r_cur1, false, &mut bk, &mut bv)
+            .expect("roll batch 1")
+            .expect("key 2");
+        assert_eq!(u32::from_ne_bytes(bk), 2);
+        assert_eq!(u32::from_ne_bytes(bv), 20);
+        let r_cur3 = roll_lru
+            .batch_lookup_step(r_cur2, false, &mut bk, &mut bv)
+            .expect("roll batch 2")
+            .expect("key 3");
+        assert_eq!(u32::from_ne_bytes(bk), 3);
+        assert_eq!(u32::from_ne_bytes(bv), 30);
+        let r_cur4 = roll_lru
+            .batch_lookup_step(r_cur3, false, &mut bk, &mut bv)
+            .expect("roll batch 3")
+            .expect("key 4");
+        assert_eq!(u32::from_ne_bytes(bk), 4);
+        assert_eq!(u32::from_ne_bytes(bv), 40);
+        assert_eq!(r_cur4, 1);
+        assert_eq!(
+            roll_lru
+                .batch_lookup_step(r_cur4, false, &mut bk, &mut bv)
+                .expect("roll batch end"),
+            None
+        );
 
         // 1b. `LRU_HASH` with `max_entries == 1`: evicting the sole entry must retain capacity.
         let lru1 = Arc::try_new(BpfMapState {
