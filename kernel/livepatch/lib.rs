@@ -1077,6 +1077,25 @@ pub fn sys_kpatch_enable_all() -> i64 {
     }
 }
 
+/// Advance a projected anti-rollback floor one step in topological enable order.
+///
+/// Each patch is checked against the floor active at its turn before its own
+/// `advance_epoch` flag raises the floor for subsequent patches.
+#[inline]
+fn step_projected_epoch_floor(
+    projected_floor: &mut u64,
+    patch_epoch: u64,
+    advance_epoch: bool,
+) -> Result<(), Errno> {
+    if patch_epoch < *projected_floor {
+        return Err(Errno::EACCES);
+    }
+    if advance_epoch {
+        *projected_floor = (*projected_floor).max(patch_epoch);
+    }
+    Ok(())
+}
+
 fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
     let ops = ops()?;
     let table = patch_table();
@@ -1087,13 +1106,13 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
 
     let order = topo_sort_patch_ids()?;
 
-    // Preflight state, LSM authorization, and projected anti-rollback floor
-    // before mutating any kernel text or advancing `MIN_PATCH_EPOCH`.
+    // Preflight state, LSM authorization, and sequential anti-rollback floor
+    // in topological order before mutating any kernel text or advancing
+    // `MIN_PATCH_EPOCH`.
     let mut to_enable: Vec<u64> = Vec::new();
     {
         let _reg = PATCH_REG_LOCK.lock();
         let mut projected_floor = MIN_PATCH_EPOCH.load(Ordering::Acquire);
-        let mut epochs: Vec<u64> = Vec::new();
         for &id in order.iter() {
             let Some((_, slot)) = find_slot_index_by_id_locked(table, id) else {
                 return Err(Errno::ENOENT);
@@ -1106,14 +1125,9 @@ fn do_sys_kpatch_enable_all() -> Result<(), Errno> {
                 return Err(Errno::EBUSY);
             }
             let ep = slot.patch_epoch.load(Ordering::Acquire);
-            if slot.advance_epoch.load(Ordering::Acquire) != 0 {
-                projected_floor = projected_floor.max(ep);
-            }
+            let advance = slot.advance_epoch.load(Ordering::Acquire) != 0;
+            step_projected_epoch_floor(&mut projected_floor, ep, advance)?;
             to_enable.push(id);
-            epochs.push(ep);
-        }
-        if epochs.iter().any(|&ep| ep < projected_floor) {
-            return Err(Errno::EACCES);
         }
     }
     for &id in to_enable.iter() {
@@ -2832,6 +2846,23 @@ mod tests {
             addr_c,
             0xffff_ffff_8010_4000
         ));
+
+        // Sequential topological epoch preflight: prerequisite A (epoch 1)
+        // followed by dependent B (epoch 2, advance=true) succeeds from floor 0.
+        let mut floor = 0u64;
+        assert_eq!(step_projected_epoch_floor(&mut floor, 1, false), Ok(()));
+        assert_eq!(floor, 0);
+        assert_eq!(step_projected_epoch_floor(&mut floor, 2, true), Ok(()));
+        assert_eq!(floor, 2);
+
+        // Conversely, advancing to epoch 2 before a subsequent epoch-1 patch fails.
+        let mut floor2 = 0u64;
+        assert_eq!(step_projected_epoch_floor(&mut floor2, 2, true), Ok(()));
+        assert_eq!(floor2, 2);
+        assert_eq!(
+            step_projected_epoch_floor(&mut floor2, 1, false),
+            Err(Errno::EACCES)
+        );
     }
 }
 
