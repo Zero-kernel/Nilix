@@ -939,14 +939,13 @@ fn check_dependencies_locked(table: &'static [PatchSlot], slot_index: usize) -> 
     Ok(())
 }
 
-/// Verify that no `Enabled`/`Enabling` patch depends on the patch at `slot_index`.
-///
-/// Returns `EBUSY` if any active patch lists this patch's UID as a dependency.
-///
-/// Caller MUST hold `PATCH_REG_LOCK`.
-fn check_no_dependents_locked(table: &'static [PatchSlot], slot_index: usize) -> Result<(), Errno> {
-    let meta_table = PATCH_META_TABLE.lock();
-
+/// Verify that no active (`Enabled`/`Enabling`/`Disabling`) patch depends on
+/// `slot_index` in the given tables.
+fn check_no_dependents_in_tables(
+    table: &[PatchSlot],
+    meta_table: &[Option<PatchMeta>],
+    slot_index: usize,
+) -> Result<(), Errno> {
     let meta = match meta_table.get(slot_index).copied().flatten() {
         Some(m) => m,
         None => return Err(Errno::EINVAL),
@@ -959,11 +958,12 @@ fn check_no_dependents_locked(table: &'static [PatchSlot], slot_index: usize) ->
         }
 
         let st = PatchState::from_u8(other_slot.state.load(Ordering::Acquire));
-        if !matches!(st, PatchState::Enabled | PatchState::Enabling) {
+        // Keep prerequisites enabled until every dependent has finished
+        // restoring its original byte, syncing all cores, and moving to `Disabled`.
+        if !st.is_bp_active() {
             continue;
         }
 
-        // SAFETY: PATCH_REG_LOCK is held.
         let other_meta = match meta_table.get(other_idx).copied().flatten() {
             Some(m) => m,
             None => continue,
@@ -978,6 +978,18 @@ fn check_no_dependents_locked(table: &'static [PatchSlot], slot_index: usize) ->
     }
 
     Ok(())
+}
+
+/// Verify that no active (`Enabled`/`Enabling`/`Disabling`) patch depends on
+/// the patch at `slot_index`.
+///
+/// Returns `EBUSY` if any patch whose `#BP` detour may still be armed lists
+/// this patch's UID as a dependency.
+///
+/// Caller MUST hold `PATCH_REG_LOCK`.
+fn check_no_dependents_locked(table: &'static [PatchSlot], slot_index: usize) -> Result<(), Errno> {
+    let meta_table = PATCH_META_TABLE.lock();
+    check_no_dependents_in_tables(table, &*meta_table, slot_index)
 }
 
 // ============================================================================
@@ -1938,8 +1950,8 @@ fn kpatch_enable_inner(id: u64, epoch_policy: EnableEpochPolicy<'_>) -> Result<(
 
 /// Disable a previously enabled patch by id (restores original first byte).
 ///
-/// Before disabling, verifies no `Enabled`/`Enabling` patch depends on this one.
-/// Returns `EBUSY` if active dependents exist.
+/// Before disabling, verifies no active (`Enabled`/`Enabling`/`Disabling`) patch
+/// depends on this one. Returns `EBUSY` if active dependents exist.
 pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
     let _ = ops()?;
     let table = patch_table();
@@ -2009,7 +2021,8 @@ pub fn kpatch_disable(id: u64) -> Result<(), Errno> {
 /// Unload a previously disabled patch by id. Executable memory and
 /// the historical slot index are quarantined rather than reused.
 ///
-/// Before unloading, verifies no `Enabled`/`Enabling` patch depends on this one.
+/// Before unloading, verifies no active (`Enabled`/`Enabling`/`Disabling`) patch
+/// depends on this one.
 pub fn kpatch_unload(id: u64) -> Result<(), Errno> {
     let ops = ops()?;
     let table = patch_table();
@@ -2923,6 +2936,48 @@ mod tests {
         assert_eq!(
             step_projected_epoch_floor(&mut floor2, 1, false),
             Err(Errno::EACCES)
+        );
+
+        // Dependent gating: prerequisite A cannot be disabled while dependent B
+        // is `Enabling`, `Enabled`, or `Disabling` (detour may still be armed).
+        let dep_tbl = [PatchSlot::new(), PatchSlot::new()];
+        let uid_a = [0xAAu8; 32];
+        let uid_b = [0xBBu8; 32];
+        let mut dep_meta = [None, None];
+        dep_meta[0] = Some(PatchMeta {
+            patch_uid: uid_a,
+            dep_count: 0,
+            deps: [[0u8; 32]; MAX_PATCH_DEPS],
+        });
+        let mut b_deps = [[0u8; 32]; MAX_PATCH_DEPS];
+        b_deps[0] = uid_a;
+        dep_meta[1] = Some(PatchMeta {
+            patch_uid: uid_b,
+            dep_count: 1,
+            deps: b_deps,
+        });
+        dep_tbl[0]
+            .state
+            .store(PatchState::Enabled as u8, Ordering::Release);
+        for active_state in [
+            PatchState::Enabling,
+            PatchState::Enabled,
+            PatchState::Disabling,
+        ] {
+            dep_tbl[1]
+                .state
+                .store(active_state as u8, Ordering::Release);
+            assert_eq!(
+                check_no_dependents_in_tables(&dep_tbl, &dep_meta, 0),
+                Err(Errno::EBUSY)
+            );
+        }
+        dep_tbl[1]
+            .state
+            .store(PatchState::Disabled as u8, Ordering::Release);
+        assert_eq!(
+            check_no_dependents_in_tables(&dep_tbl, &dep_meta, 0),
+            Ok(())
         );
     }
 }
