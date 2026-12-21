@@ -956,6 +956,45 @@ impl HrTimerSleepGuard {
         }
     }
 
+    /// Keep `sleep_until_ns` continuously armed across sleep loop iterations
+    /// without flickering `sleep_until_ns` to `0` or cancelling/re-arming an
+    /// already-active hrtimer on the current CPU.
+    pub fn ensure_armed_before_yield(&mut self, deadline_mono_ns: u64, slack_ns: u64) -> bool {
+        if !is_highres_active() {
+            return false;
+        }
+        // Always ensure `sleep_until_ns` is published (e.g. if cleared by a
+        // spurious wakeup) without ever zeroing it first.
+        if let Some(pid) = self.pid {
+            let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                if proc.sleep_until_ns.load(Ordering::Acquire) != deadline_mono_ns {
+                    proc.sleep_until_ns
+                        .store(deadline_mono_ns, Ordering::Release);
+                }
+            });
+        }
+        let cpu = current_cpu_index();
+        if let Some(id) = self.armed {
+            if id.cpu() == cpu && hrtimer_is_active(id) {
+                return true;
+            }
+            self.armed = None;
+            let _ = hrtimer_cancel(id);
+        }
+        let now_mono = crate::time::monotonic_ns();
+        match hrtimer_arm_wakeup_on_cpu(cpu, deadline_mono_ns, slack_ns, now_mono) {
+            Ok(id_opt) => {
+                self.armed = id_opt;
+                true
+            }
+            Err(_) => {
+                self.set_sleep_until_ns(0);
+                false
+            }
+        }
+    }
+
     /// Ensure an active wakeup hrtimer is armed on the CURRENT CPU while local
     /// IRQs are disabled right before `sti; hlt` (handles task migration across
     /// CPUs during `force_reschedule()` or an early firing prior to `hlt`).

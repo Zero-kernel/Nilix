@@ -944,6 +944,7 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
                         let catchup_ms = (hooks.exit_idle)(0);
                         if catchup_ms > 0 {
                             crate::time::on_timer_tick_delta(catchup_ms);
+                            crate::process::note_cpu_idle_ticks(0, catchup_ms);
                         }
                         let _ = crate::hrtimer::reprogram_local_cpu(0, crate::time::monotonic_ns());
                     } else {
@@ -966,8 +967,11 @@ impl<F: FnMut() -> bool> HaltOps for KernelHalt<F> {
             if entered_tickless {
                 if let Some(hooks) = TICKLESS_IDLE_HOOKS.get() {
                     let catchup_ms = (hooks.exit_idle)(self.cpu);
-                    if self.cpu == 0 && catchup_ms > 0 {
-                        crate::time::on_timer_tick_delta(catchup_ms);
+                    if catchup_ms > 0 {
+                        if self.cpu == 0 {
+                            crate::time::on_timer_tick_delta(catchup_ms);
+                        }
+                        crate::process::note_cpu_idle_ticks(self.cpu, catchup_ms);
                     }
                 }
                 let _ = crate::hrtimer::reprogram_local_cpu(self.cpu, crate::time::monotonic_ns());

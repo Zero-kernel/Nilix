@@ -844,9 +844,44 @@ pub(super) fn poll_wait_loop(
                 drop(hr_guard);
                 continue;
             }
+            struct PollFallbackSleepGuard(ProcessId);
+            impl Drop for PollFallbackSleepGuard {
+                fn drop(&mut self) {
+                    let _ = crate::process::with_process_ref(self.0, |proc_arc| {
+                        proc_arc
+                            .lock()
+                            .sleep_until_tick
+                            .store(0, core::sync::atomic::Ordering::Release);
+                    });
+                }
+            }
+            let wake_tick = if key_len > 0 {
+                crate::time::get_ticks().saturating_add(1)
+            } else if let Some(rem_ns) = remaining_ns {
+                let rem_ticks = (rem_ns / 1_000_000)
+                    .saturating_add(u64::from(rem_ns % 1_000_000 != 0))
+                    .max(1);
+                crate::time::get_ticks().saturating_add(rem_ticks)
+            } else {
+                crate::time::get_ticks().saturating_add(10)
+            };
+            let _sleep_guard = PollFallbackSleepGuard(pid);
+            let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                proc_arc
+                    .lock()
+                    .sleep_until_tick
+                    .store(wake_tick, core::sync::atomic::Ordering::Release);
+            });
+            crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
             crate::scheduler_hook::force_reschedule();
-            unsafe {
-                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            if crate::time::get_ticks() < wake_tick
+                && deadline_mono.is_none_or(|dl| crate::time::monotonic_ns() < dl)
+                && !wait_should_abort(pid)
+                && !crate::signal::has_deliverable_signal(pid)
+            {
+                unsafe {
+                    core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+                }
             }
         }
     }

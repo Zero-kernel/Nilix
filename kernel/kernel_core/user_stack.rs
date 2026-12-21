@@ -58,10 +58,11 @@ const AT_SYSINFO_EHDR: u64 = 33;
 
 /// AT_PAGESZ value — matches `elf_loader`'s `PAGE_SIZE` (0x1000).
 const AUXV_PAGE_SIZE: u64 = 4096;
-/// AT_CLKTCK value. The kernel scheduler tick is 1 ms (`TICK_NS = 1_000_000 ns` =>
-/// 1000 Hz). Do NOT regress to the "100 = Linux HZ" assumption — that is not this
-/// kernel's tick rate.
-const AUXV_CLK_TCK: u64 = 1000;
+/// AT_CLKTCK value (`USER_HZ = 100` Hz, matching Linux x86-64 ABI, musl's
+/// hardcoded `sysconf(_SC_CLK_TCK) == 100`, `times(2)`, `/proc/stat`, and
+/// `/proc/[pid]/stat`). Internal kernel ticks remain 1 ms (1000 Hz) and are
+/// scaled by `/ 10` at user `clock_t` boundaries.
+const AUXV_CLK_TCK: u64 = 100;
 /// AT_RANDOM payload size in bytes — musl/glibc consume exactly 16 (stack canary +
 /// pointer-guard seed).
 const AT_RANDOM_LEN: usize = 16;

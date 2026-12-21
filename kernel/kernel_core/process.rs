@@ -9612,9 +9612,14 @@ pub struct Process {
     /// `rseq_addr == 0` indicates no active registration (fast-path zero-cost check).
     /// Cleared on `fork()`/`clone()` child creation and `execve()`.
     pub rseq_addr: u64,
-    pub rseq_len: u32,
+    pub rseq_len: u16,
     pub rseq_sig: u32,
     pub rseq_last_cpu: u32,
+
+    /// Last CPU ID this task was scheduled onto (for `/proc/[pid]/stat` field 39).
+    /// Stored as `u8` (`MAX_CPUS <= 64`) so it packs into existing PCB padding
+    /// without pushing `Arc<Mutex<Process>>` into a larger allocator size class.
+    pub last_cpu: u8,
 
     // ========== F.1: PID Namespace Support ==========
     /// PID namespace membership chain (root -> owning namespace)
@@ -10573,6 +10578,7 @@ impl Process {
                 rseq_len: _,
                 rseq_sig: _,
                 rseq_last_cpu: _,
+                last_cpu: _,
                 pid_ns_chain: _,
                 exit_pid_identity: _,
                 pid_ns_for_children: _,
@@ -10796,6 +10802,7 @@ impl Process {
         addr_of_mut!((*dst).rseq_len).write(0);
         addr_of_mut!((*dst).rseq_sig).write(0);
         addr_of_mut!((*dst).rseq_last_cpu).write(u32::MAX);
+        addr_of_mut!((*dst).last_cpu).write(0);
         // PID namespace - default to root namespace
         addr_of_mut!((*dst).pid_ns_chain).write(AdmittedVec::new(HeapClass::CoreProcess));
         addr_of_mut!((*dst).exit_pid_identity)
@@ -11527,6 +11534,15 @@ impl Process {
     #[inline]
     pub fn is_sleeping_at(&self, now_tick: u64) -> bool {
         self.active_sleep_deadline(now_tick).is_some()
+    }
+
+    /// Returns `true` whenever a sleep deadline guard (`sleep_until_tick` or
+    /// `sleep_until_ns`) is currently armed on this task — including on the
+    /// wakeup tick before the syscall loop drops its RAII sleep guard.
+    #[inline]
+    pub fn is_sleep_armed(&self) -> bool {
+        self.sleep_until_tick.load(Ordering::Acquire) != 0
+            || self.sleep_until_ns.load(Ordering::Acquire) != 0
     }
 
     // ========================================================================
@@ -12994,12 +13010,24 @@ pub fn live_process_count() -> usize {
     LIVE_PROCESS_COUNT.load(Ordering::Acquire)
 }
 
+/// Cumulative count of processes/threads published into `PROCESS_TABLE` since boot
+/// (for `/proc/stat` `processes`).
+static TOTAL_PROCESSES_CREATED: AtomicU64 = AtomicU64::new(0);
+
+/// Read total number of processes/threads created since boot.
+#[inline]
+pub fn total_processes_created() -> u64 {
+    TOTAL_PROCESSES_CREATED.load(Ordering::Relaxed)
+}
+
 /// Caller must hold `PROCESS_TABLE.lock()` and have just transitioned a slot
 /// from `None` to `Some(_)`.
 #[inline]
 pub(crate) fn note_process_table_insert_locked() {
     let next = LIVE_PROCESS_COUNT.load(Ordering::Relaxed).saturating_add(1);
     LIVE_PROCESS_COUNT.store(next, Ordering::Release);
+    // lint-fetch-add: allow (monotonic process creation counter)
+    TOTAL_PROCESSES_CREATED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Monotonic counter incremented ONLY when a `ProcessArc` slot transitions from
@@ -14173,6 +14201,7 @@ fn try_pop_recycled_pcb_for_fork(
                 rseq_len: _,
                 rseq_sig: _,
                 rseq_last_cpu: _,
+                last_cpu: _,
                 pid_ns_chain: _,
                 exit_pid_identity: _,
                 pid_ns_for_children: _,
@@ -14366,6 +14395,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.rseq_len = 0;
         proc.rseq_sig = 0;
         proc.rseq_last_cpu = u32::MAX;
+        proc.last_cpu = 0;
         // pid_ns_chain, exit_pid_identity, namespaces already reset on park
         proc.cgroup_id = 0;
         proc.exec_in_progress = false;
@@ -16122,6 +16152,136 @@ pub fn dump_tasks_for_stall() {
     }
 }
 
+/// Per-CPU time and interrupt counters (1 cache line per CPU, zero false sharing),
+/// maintained in 1 ms kernel ticks (1000 Hz) and exposed via `/proc/stat` and `/proc/uptime`.
+#[repr(C, align(64))]
+struct PerCpuTimeStats {
+    user_ticks: AtomicU64,
+    nice_ticks: AtomicU64,
+    system_ticks: AtomicU64,
+    idle_ticks: AtomicU64,
+    iowait_ticks: AtomicU64,
+    irq_ticks: AtomicU64,
+    softirq_ticks: AtomicU64,
+    interrupts: AtomicU64,
+}
+
+impl PerCpuTimeStats {
+    const fn new() -> Self {
+        Self {
+            user_ticks: AtomicU64::new(0),
+            nice_ticks: AtomicU64::new(0),
+            system_ticks: AtomicU64::new(0),
+            idle_ticks: AtomicU64::new(0),
+            iowait_ticks: AtomicU64::new(0),
+            irq_ticks: AtomicU64::new(0),
+            softirq_ticks: AtomicU64::new(0),
+            interrupts: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Snapshot of one CPU's cumulative time counters (in 1 ms internal kernel ticks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuTimeStats {
+    pub user_ticks: u64,
+    pub nice_ticks: u64,
+    pub system_ticks: u64,
+    pub idle_ticks: u64,
+    pub iowait_ticks: u64,
+    pub irq_ticks: u64,
+    pub softirq_ticks: u64,
+}
+
+static PER_CPU_TIME_STATS: [PerCpuTimeStats; cpu_local::max_cpus()] =
+    [const { PerCpuTimeStats::new() }; cpu_local::max_cpus()];
+
+/// Record `ticks` (1 ms units) of Ring-3 user CPU execution on `cpu`.
+#[inline]
+pub fn note_cpu_user_ticks(cpu: usize, ticks: u64, is_nice: bool) {
+    if ticks == 0 {
+        return;
+    }
+    if let Some(slot) = PER_CPU_TIME_STATS.get(cpu) {
+        let counter = if is_nice {
+            &slot.nice_ticks
+        } else {
+            &slot.user_ticks
+        };
+        // lint-fetch-add: allow (per-CPU statistics counter)
+        counter.fetch_add(ticks, Ordering::Relaxed);
+    }
+}
+
+/// Record `ticks` (1 ms units) of Ring-0 kernel CPU execution on `cpu`.
+#[inline]
+pub fn note_cpu_system_ticks(cpu: usize, ticks: u64) {
+    if ticks == 0 {
+        return;
+    }
+    if let Some(slot) = PER_CPU_TIME_STATS.get(cpu) {
+        // lint-fetch-add: allow (per-CPU statistics counter)
+        slot.system_ticks.fetch_add(ticks, Ordering::Relaxed);
+    }
+}
+
+/// Record `ticks` (1 ms units) of idle/halted time on `cpu`.
+#[inline]
+pub fn note_cpu_idle_ticks(cpu: usize, ticks: u64) {
+    if ticks == 0 {
+        return;
+    }
+    if let Some(slot) = PER_CPU_TIME_STATS.get(cpu) {
+        // lint-fetch-add: allow (per-CPU statistics counter)
+        slot.idle_ticks.fetch_add(ticks, Ordering::Relaxed);
+    }
+}
+
+/// Record one hardware interrupt handled on `cpu` (IRQ-safe, lock-free).
+#[inline]
+pub fn note_cpu_interrupt(cpu: usize) {
+    if let Some(slot) = PER_CPU_TIME_STATS.get(cpu) {
+        // lint-fetch-add: allow (per-CPU statistics counter)
+        slot.interrupts.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Snapshot cumulative per-CPU time counters (in 1 ms internal ticks) for `cpu`.
+#[inline]
+pub fn cpu_time_stats(cpu: usize) -> CpuTimeStats {
+    PER_CPU_TIME_STATS
+        .get(cpu)
+        .map_or(CpuTimeStats::default(), |slot| CpuTimeStats {
+            user_ticks: slot.user_ticks.load(Ordering::Relaxed),
+            nice_ticks: slot.nice_ticks.load(Ordering::Relaxed),
+            system_ticks: slot.system_ticks.load(Ordering::Relaxed),
+            idle_ticks: slot.idle_ticks.load(Ordering::Relaxed),
+            iowait_ticks: slot.iowait_ticks.load(Ordering::Relaxed),
+            irq_ticks: slot.irq_ticks.load(Ordering::Relaxed),
+            softirq_ticks: slot.softirq_ticks.load(Ordering::Relaxed),
+        })
+}
+
+/// Read system-wide cumulative hardware interrupts across all CPUs.
+#[inline]
+pub fn total_interrupts() -> u64 {
+    let mut sum = 0u64;
+    for slot in PER_CPU_TIME_STATS.iter() {
+        sum = sum.saturating_add(slot.interrupts.load(Ordering::Relaxed));
+    }
+    sum
+}
+
+/// Read system-wide cumulative context switches across all CPUs.
+#[inline]
+pub fn total_context_switches() -> u64 {
+    let mut sum = 0u64;
+    for c in CPU_CONTEXT_SWITCHES.iter() {
+        sum = sum.saturating_add(c.load(Ordering::Relaxed));
+    }
+    sum
+}
+
 /// per-CPU scheduler counters kept as pressure-run evidence and read
 /// through `/proc/schedstat`. Statistics only: Relaxed, wrap is harmless.
 static CPU_CONTEXT_SWITCHES: [AtomicU64; cpu_local::max_cpus()] =
@@ -16205,8 +16365,26 @@ pub fn cpu_ipi_counters(cpu: usize) -> (u64, u64) {
     (load(&CPU_IPIS_SENT), load(&CPU_IPIS_HANDLED))
 }
 
-/// The CPUs currently online, as a bit mask (for `/proc/schedstat`).
+#[cfg(any(test, feature = "host_harness"))]
+static TEST_ONLINE_CPU_MASK_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Hosted-test hook to override the online CPU mask observed by `/proc/stat`
+/// and `/proc/schedstat` without mutating global LAPIC registration state.
+/// Pass `0` to clear the override.
+#[cfg(any(test, feature = "host_harness"))]
+pub fn set_test_online_cpu_mask_override(mask: u64) {
+    TEST_ONLINE_CPU_MASK_OVERRIDE.store(mask, Ordering::Release);
+}
+
+/// The CPUs currently online, as a bit mask (for `/proc/schedstat` and `/proc/stat`).
 pub fn sched_online_cpu_mask() -> u64 {
+    #[cfg(any(test, feature = "host_harness"))]
+    {
+        let ov = TEST_ONLINE_CPU_MASK_OVERRIDE.load(Ordering::Acquire);
+        if ov != 0 {
+            return ov;
+        }
+    }
     cpu_local::online_cpu_mask()
 }
 
@@ -28432,14 +28610,15 @@ pub(crate) fn retarget_shared_signals_mask(
             proc.shared_chosen |= accepted;
             remaining &= !accepted;
             retargeted_any = true;
-            let is_sleeping = proc.sleep_until_tick.load(Ordering::Acquire) != 0
-                && !proc.sleep_uninterruptible.load(Ordering::Acquire);
+            let is_sleeping =
+                proc.is_sleep_armed() && !proc.sleep_uninterruptible.load(Ordering::Acquire);
             if (proc.state == ProcessState::Blocked || is_sleeping)
                 && !proc.stopped
                 && !proc.ptrace_stopped
             {
                 if !proc.sleep_uninterruptible.load(Ordering::Acquire) {
                     proc.sleep_until_tick.store(0, Ordering::Release);
+                    proc.sleep_until_ns.store(0, Ordering::Release);
                 }
                 if proc.state == ProcessState::Blocked {
                     proc.enter_ready_at(now_tick);
@@ -33166,6 +33345,63 @@ mod process_hotpath_tests {
         assert_eq!(
             ACTIVE_DEMAND_FILE_REGIONS.load(core::sync::atomic::Ordering::Relaxed),
             before
+        );
+    }
+
+    #[test]
+    fn process_sleep_armed_and_per_cpu_time_stats() {
+        mm::publish_heap_budgets();
+
+        let pcb = Process::try_new_pcb(
+            4200,
+            1,
+            ProcessNameSnapshot::from_parts("sleep-stat", ""),
+            120,
+        )
+        .expect("create pcb");
+        {
+            let mut p = pcb.lock();
+            assert_eq!(p.last_cpu, 0);
+            assert!(!p.is_sleep_armed());
+            p.sleep_until_tick.store(500, Ordering::Release);
+            assert!(p.is_sleep_armed());
+            p.sleep_until_tick.store(0, Ordering::Release);
+            assert!(!p.is_sleep_armed());
+            p.sleep_until_ns.store(1_234_567, Ordering::Release);
+            assert!(p.is_sleep_armed());
+            p.sleep_until_ns.store(0, Ordering::Release);
+            assert!(!p.is_sleep_armed());
+            p.last_cpu = 3;
+            assert_eq!(p.last_cpu, 3);
+        }
+
+        let before0 = cpu_time_stats(0);
+        let before1 = cpu_time_stats(1);
+        let before_intr = total_interrupts();
+        let before_ctxt = total_context_switches();
+
+        note_cpu_user_ticks(0, 30, false);
+        note_cpu_user_ticks(0, 20, true);
+        note_cpu_system_ticks(0, 10);
+        note_cpu_idle_ticks(0, 100);
+        note_cpu_idle_ticks(1, 250);
+        note_cpu_interrupt(0);
+        note_cpu_interrupt(1);
+        note_context_switch(1);
+
+        let after0 = cpu_time_stats(0);
+        let after1 = cpu_time_stats(1);
+        assert_eq!(after0.user_ticks - before0.user_ticks, 30);
+        assert_eq!(after0.nice_ticks - before0.nice_ticks, 20);
+        assert_eq!(after0.system_ticks - before0.system_ticks, 10);
+        assert_eq!(after0.idle_ticks - before0.idle_ticks, 100);
+        assert_eq!(after1.idle_ticks - before1.idle_ticks, 250);
+        assert_eq!(after1.user_ticks, before1.user_ticks);
+        assert!(total_interrupts() >= before_intr + 2);
+        assert!(total_context_switches() >= before_ctxt + 1);
+        assert!(
+            core::mem::size_of::<Process>() <= 3776,
+            "Process PCB size must stay within the 3776-byte 1x boot CoreProcess budget"
         );
     }
 }

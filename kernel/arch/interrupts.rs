@@ -26,7 +26,7 @@ use crate::gdt;
 use crate::ipi;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cpu_local::{current_cpu, CpuLocal, NO_FPU_OWNER};
-use kernel_core::on_scheduler_tick_with_mode;
+use kernel_core::on_scheduler_tick_with_mode_and_delta;
 use kernel_core::process::{current_pid, get_process, try_get_process};
 use mm::tlb_shootdown;
 use x86_64::instructions::interrupts as x86_interrupts;
@@ -4254,6 +4254,7 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
     // Check if this is BSP (CPU 0) or an AP
     // BSP receives PIT IRQ0 via 8259 PIC, APs receive LAPIC timer interrupts
     let cpu_id = cpu_local::current_cpu_id();
+    kernel_core::process::note_cpu_interrupt(cpu_id);
     let is_bsp = cpu_id == 0;
 
     let uses_tsc_deadline = apic::cpu_uses_tsc_deadline(cpu_id);
@@ -4313,7 +4314,7 @@ extern "C" fn timer_hardirq_body(isf: &mut x86_64::structures::idt::InterruptSta
         // 调度器会更新时间片并设置 NEED_RESCHED 标志（如需要）
         // All CPUs need scheduler ticks for time slice management
         let in_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
-        on_scheduler_tick_with_mode(in_user_mode);
+        on_scheduler_tick_with_mode_and_delta(in_user_mode, delta_ticks);
     }
 
     // EOI handling: legacy BSP PIT IRQ0 sends to both PIC and LAPIC;

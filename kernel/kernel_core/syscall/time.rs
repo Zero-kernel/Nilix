@@ -70,24 +70,34 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
     // RAII guard clearing `sleep_until_tick` on every return (deadline or EINTR).
     struct SleepDeadlineGuard {
         pid: Option<ProcessId>,
-        armed: core::cell::Cell<bool>,
+        armed_tick: core::cell::Cell<u64>,
     }
     impl SleepDeadlineGuard {
-        fn arm(&self, deadline_tick: u64) {
-            if let Some(pid) = self.pid {
-                let _ = crate::process::with_process_ref(pid, |proc_arc| {
-                    proc_arc
-                        .lock()
-                        .sleep_until_tick
+        fn ensure_armed(&self, deadline_tick: u64) {
+            let Some(pid) = self.pid else {
+                return;
+            };
+            let now_tick = crate::time::get_ticks();
+            let mut updated = false;
+            let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                let cur = proc
+                    .sleep_until_tick
+                    .load(core::sync::atomic::Ordering::Acquire);
+                if cur == 0 || cur <= now_tick || cur > deadline_tick {
+                    proc.sleep_until_tick
                         .store(deadline_tick, core::sync::atomic::Ordering::Release);
-                });
-                self.armed.set(true);
+                    updated = true;
+                }
+            });
+            if updated {
+                self.armed_tick.set(deadline_tick);
                 crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), deadline_tick);
             }
         }
 
         fn disarm(&self) {
-            if !self.armed.replace(false) {
+            if self.armed_tick.replace(0) == 0 {
                 return;
             }
             if let Some(pid) = self.pid {
@@ -108,26 +118,28 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
 
     let sleep_guard = SleepDeadlineGuard {
         pid: current_pid(),
-        armed: core::cell::Cell::new(false),
+        armed_tick: core::cell::Cell::new(0),
     };
     let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(current_pid());
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {
-        sleep_guard.disarm();
-        hr_guard.disarm();
         crate::scheduler_hook::reschedule_if_needed();
         if let Some(pid) = current_pid() {
             if wait_should_abort(pid) {
                 interrupted = true;
                 break;
             }
-            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                super::ptrace::WaitPtraceAction::None => {}
-                super::ptrace::WaitPtraceAction::ContinueWait => continue,
-                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
-                    super::ptrace::save_ptrace_restart_deadline(pid, 35, deadline_mono);
-                    interrupted = true;
-                    break;
+            if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+                sleep_guard.disarm();
+                hr_guard.disarm();
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::None => {}
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        super::ptrace::save_ptrace_restart_deadline(pid, 35, deadline_mono);
+                        interrupted = true;
+                        break;
+                    }
                 }
             }
             if crate::signal::has_deliverable_signal(pid) {
@@ -143,20 +155,28 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
         let highres = crate::hrtimer::is_highres_active();
         let slack_ns = (rem_ns / 10).min(crate::hrtimer::DEFAULT_TIMER_SLACK_NS);
         if highres {
-            let hr_armed = hr_guard.arm_before_yield(deadline_mono, slack_ns);
+            let hr_armed = hr_guard.ensure_armed_before_yield(deadline_mono, slack_ns);
             if !hr_armed || rem_ns >= NS_PER_MS {
-                let rem_ticks = (rem_ns / NS_PER_MS)
-                    .saturating_add(u64::from(rem_ns % NS_PER_MS != 0))
-                    .max(1);
+                // Floor whole-ms tick hint when hrtimer is armed so `sleep_until_tick`
+                // never overshoots `deadline_mono`; ceil only on non-hrtimer fallback.
+                let rem_ticks = if hr_armed {
+                    rem_ns / NS_PER_MS
+                } else {
+                    (rem_ns / NS_PER_MS)
+                        .saturating_add(u64::from(rem_ns % NS_PER_MS != 0))
+                        .max(1)
+                };
                 let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
-                sleep_guard.arm(wake_tick);
+                sleep_guard.ensure_armed(wake_tick);
+            } else {
+                sleep_guard.disarm();
             }
         } else {
             let rem_ticks = (rem_ns / NS_PER_MS)
                 .saturating_add(u64::from(rem_ns % NS_PER_MS != 0))
                 .max(1);
             let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
-            sleep_guard.arm(wake_tick);
+            sleep_guard.ensure_armed(wake_tick);
         }
         crate::scheduler_hook::force_reschedule();
         if crate::time::monotonic_ns() >= deadline_mono {
@@ -677,24 +697,34 @@ pub(super) fn sys_clock_nanosleep(
 
     struct ClockSleepGuard {
         pid: Option<ProcessId>,
-        armed: core::cell::Cell<bool>,
+        armed_tick: core::cell::Cell<u64>,
     }
     impl ClockSleepGuard {
-        fn arm(&self, wake_tick: u64) {
-            if let Some(pid) = self.pid {
-                let _ = crate::process::with_process_ref(pid, |proc_arc| {
-                    proc_arc
-                        .lock()
-                        .sleep_until_tick
+        fn ensure_armed(&self, wake_tick: u64) {
+            let Some(pid) = self.pid else {
+                return;
+            };
+            let now_tick = crate::time::get_ticks();
+            let mut updated = false;
+            let _ = crate::process::with_process_ref(pid, |proc_arc| {
+                let proc = proc_arc.lock();
+                let cur = proc
+                    .sleep_until_tick
+                    .load(core::sync::atomic::Ordering::Acquire);
+                if cur == 0 || cur <= now_tick || cur > wake_tick {
+                    proc.sleep_until_tick
                         .store(wake_tick, core::sync::atomic::Ordering::Release);
-                });
-                self.armed.set(true);
+                    updated = true;
+                }
+            });
+            if updated {
+                self.armed_tick.set(wake_tick);
                 crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
             }
         }
 
         fn disarm(&self) {
-            if !self.armed.replace(false) {
+            if self.armed_tick.replace(0) == 0 {
                 return;
             }
             if let Some(pid) = self.pid {
@@ -714,28 +744,30 @@ pub(super) fn sys_clock_nanosleep(
     }
     let sleep_guard = ClockSleepGuard {
         pid: current_pid(),
-        armed: core::cell::Cell::new(false),
+        armed_tick: core::cell::Cell::new(0),
     };
     let mut hr_guard = crate::hrtimer::HrTimerSleepGuard::new(current_pid());
     let mut interrupted = false;
     while crate::time::monotonic_ns() < deadline_mono {
-        sleep_guard.disarm();
-        hr_guard.disarm();
         crate::scheduler_hook::reschedule_if_needed();
         if let Some(pid) = current_pid() {
             if wait_should_abort(pid) {
                 interrupted = true;
                 break;
             }
-            match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
-                super::ptrace::WaitPtraceAction::None => {}
-                super::ptrace::WaitPtraceAction::ContinueWait => continue,
-                super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
-                    if !abstime {
-                        super::ptrace::save_ptrace_restart_deadline(pid, 230, deadline_mono);
+            if super::ptrace::has_pending_ptrace_wait_stop(pid) {
+                sleep_guard.disarm();
+                hr_guard.disarm();
+                match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
+                    super::ptrace::WaitPtraceAction::None => {}
+                    super::ptrace::WaitPtraceAction::ContinueWait => continue,
+                    super::ptrace::WaitPtraceAction::AbortToSyscallExit => {
+                        if !abstime {
+                            super::ptrace::save_ptrace_restart_deadline(pid, 230, deadline_mono);
+                        }
+                        interrupted = true;
+                        break;
                     }
-                    interrupted = true;
-                    break;
                 }
             }
             if crate::signal::has_deliverable_signal(pid) {
@@ -754,20 +786,22 @@ pub(super) fn sys_clock_nanosleep(
             // Publish `sleep_until_ns` and arm wakeup hrtimer BEFORE yielding
             // so even the final sub-ms remainder makes SCHED_FIFO ineligible
             // and wakes on schedule if another task runs.
-            let hr_armed = hr_guard.arm_before_yield(deadline_mono, slack_ns);
+            let hr_armed = hr_guard.ensure_armed_before_yield(deadline_mono, slack_ns);
             if !hr_armed || rem_ns >= 1_000_000 {
                 // Also record whole-millisecond tick hint for tick-based trackers
                 // (or fall back to tick wakeup if hrtimer arming failed).
                 let wake_tick = crate::time::get_ticks()
                     .saturating_add((rem_ns / 1_000_000).max(u64::from(!hr_armed)));
-                sleep_guard.arm(wake_tick);
+                sleep_guard.ensure_armed(wake_tick);
+            } else {
+                sleep_guard.disarm();
             }
         } else {
             let rem_ticks = (rem_ns / 1_000_000)
                 .saturating_add(u64::from(rem_ns % 1_000_000 != 0))
                 .max(1);
             let wake_tick = crate::time::get_ticks().saturating_add(rem_ticks);
-            sleep_guard.arm(wake_tick);
+            sleep_guard.ensure_armed(wake_tick);
         }
         crate::scheduler_hook::force_reschedule();
         if crate::time::monotonic_ns() >= deadline_mono {
