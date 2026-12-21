@@ -3649,6 +3649,7 @@ impl GlobalPageCache {
         let mut local_owner_active_cursor: Option<u64> = None;
         let mut local_active_cleared_ref = false;
         let mut local_active_second_pass = false;
+        let mut local_pending_active_rescan = false;
 
         while reclaimed < nr_to_reclaim && scanned < max_scan {
             let remaining_budget = max_scan - scanned;
@@ -3680,6 +3681,7 @@ impl GlobalPageCache {
                         &mut local_owner_active_cursor,
                         &mut local_active_cleared_ref,
                         &mut local_active_second_pass,
+                        &mut local_pending_active_rescan,
                     )
                 };
                 self.sync_lru_counts(&lru);
@@ -3733,6 +3735,7 @@ impl GlobalPageCache {
                         &mut local_owner_active_cursor,
                         &mut local_active_cleared_ref,
                         &mut local_active_second_pass,
+                        &mut local_pending_active_rescan,
                     );
                     self.sync_lru_counts(&lru);
                     res
@@ -3832,6 +3835,7 @@ impl GlobalPageCache {
                 local_active_rem = Some(lru.active_count);
                 local_active_cleared_ref = false;
                 local_active_second_pass = false;
+                local_pending_active_rescan = false;
             } else {
                 local_prefer_active = false;
                 local_inactive_rem = Some(lru.inactive_count);
@@ -3840,6 +3844,7 @@ impl GlobalPageCache {
                 local_owner_active_cursor = None;
                 local_active_cleared_ref = false;
                 local_active_second_pass = false;
+                local_pending_active_rescan = false;
             }
             drop(lru);
             drop(bucket);
@@ -3899,6 +3904,7 @@ impl GlobalPageCache {
         local_owner_active_cursor: &mut Option<u64>,
         local_active_cleared_ref: &mut bool,
         local_active_second_pass: &mut bool,
+        local_pending_active_rescan: &mut bool,
     ) -> (CandidateSelection, usize, usize) {
         let mut total_extra = 0usize;
         let mut total_promoted = 0usize;
@@ -3937,6 +3943,9 @@ impl GlobalPageCache {
                 let _ = cleared_ref;
                 total_extra = total_extra.saturating_add(extra);
                 total_promoted = total_promoted.saturating_add(extra_promoted);
+                if extra_promoted > 0 && local_active_rem.is_some() {
+                    *local_pending_active_rescan = true;
+                }
                 let consumed = extra.saturating_add(usize::from(cand.is_some()));
                 let next_rem = rem_inact.saturating_sub(consumed);
                 *local_inactive_rem = Some(if reached_end { 0 } else { next_rem });
@@ -3984,6 +3993,7 @@ impl GlobalPageCache {
                 if *local_active_cleared_ref && !*local_active_second_pass && lru.active_count > 0 {
                     *local_active_second_pass = true;
                     *local_active_cleared_ref = false;
+                    *local_pending_active_rescan = false;
                     *local_owner_active_cursor = None;
                     *local_active_rem = Some(lru.active_count);
                     continue;
@@ -3991,6 +4001,11 @@ impl GlobalPageCache {
                 *local_active_rem = Some(0);
                 if interleave_active && rem_inact > 0 {
                     *local_prefer_active = false;
+                    continue;
+                }
+                if *local_pending_active_rescan && lru.active_count > 0 {
+                    *local_pending_active_rescan = false;
+                    *local_active_rem = Some(lru.active_count);
                     continue;
                 }
                 return (
@@ -4039,12 +4054,18 @@ impl GlobalPageCache {
                 if *local_active_cleared_ref && !*local_active_second_pass && lru.active_count > 0 {
                     *local_active_second_pass = true;
                     *local_active_cleared_ref = false;
+                    *local_pending_active_rescan = false;
                     *local_owner_active_cursor = None;
                     *local_active_rem = Some(lru.active_count);
                     continue;
                 }
                 if interleave_active && rem_inact > 0 {
                     *local_prefer_active = false;
+                    continue;
+                }
+                if *local_pending_active_rescan && lru.active_count > 0 {
+                    *local_pending_active_rescan = false;
+                    *local_active_rem = Some(lru.active_count);
                     continue;
                 }
                 return (
@@ -7659,5 +7680,121 @@ mod tests {
         assert_eq!(cache.shrink_for_admission(4), 1);
         assert_eq!(SPEC_LOW_BREACHES.load(Ordering::Relaxed), 1);
         assert!(cache.find_get_page(0x4001, 0).is_none());
+    }
+
+    #[test]
+    fn page_cache_interleaved_reclaim_rescans_active_for_later_inactive_promotions() {
+        // Exact regression for P1 review finding:
+        // Full 256-page cache with:
+        // - 1 pinned, unreferenced Active page
+        // - 254 pinned Inactive pages at the tail
+        // - 1 clean Inactive page at the head with 1 hit (`referenced = true`)
+        //
+        // During interleaved reclaim:
+        // - First 64 Inactive skips hand off to Active, which skips the 1 pinned
+        //   Active page and sets `local_active_rem = Some(0)`.
+        // - Later Inactive quanta promote the clean referenced head page to Active.
+        // - Active MUST be rescanned to evict that newly promoted clean page so
+        //   hard-cap admission succeeds instead of spuriously returning `None`.
+        let cache = GlobalPageCache::new_with_explicit_cap(256);
+        let mut next_pfn = 0x40_0000u64;
+        let mut pinned = Vec::with_capacity(255);
+
+        // 1 pinned, unreferenced Active page.
+        let p_act = find_or_create_page_in(
+            &cache,
+            0x5001,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || {
+                let p = next_pfn;
+                next_pfn += 1;
+                Some(p)
+            },
+        )
+        .expect("insert pinned active");
+        p_act.set_state(PageState::Uptodate);
+        assert!(cache.find_get_page(0x5001, 0).is_some());
+        assert!(cache.find_get_page(0x5001, 0).is_some());
+        pinned.push(p_act);
+        assert_eq!(cache.active_inactive_counts(), (1, 0));
+
+        // 254 pinned Inactive pages.
+        for i in 0..254u64 {
+            let pfn = next_pfn;
+            next_pfn += 1;
+            let p = find_or_create_page_in(
+                &cache,
+                0x5002,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(pfn),
+            )
+            .expect("insert pinned inactive");
+            p.set_state(PageState::Uptodate);
+            pinned.push(p);
+        }
+
+        // 1 clean Inactive page at the head with a single hit (`referenced = true`).
+        let clean_pfn = next_pfn;
+        next_pfn += 1;
+        let clean = find_or_create_page_in(
+            &cache,
+            0x5003,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(clean_pfn),
+        )
+        .expect("insert clean inactive head");
+        clean.set_state(PageState::Uptodate);
+        drop(clean);
+        // Single hit marks `referenced = true` on Inactive (moves to head, stays Inactive).
+        assert!(cache.find_get_page(0x5003, 0).is_some());
+        assert_eq!(cache.active_inactive_counts(), (1, 255));
+
+        // Admitting a 257th page at hard cap 256 MUST promote and then evict
+        // the clean page (0x5003, 0) instead of failing with None/ENOMEM.
+        let admitted = find_or_create_page_in(
+            &cache,
+            0x5004,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || {
+                let p = next_pfn;
+                next_pfn += 1;
+                Some(p)
+            },
+        )
+        .expect("admission must rescan Active after later Inactive promotion");
+        admitted.set_state(PageState::Uptodate);
+        assert!(
+            cache.find_get_page(0x5003, 0).is_none(),
+            "promoted clean page must have been evicted"
+        );
+        assert_eq!(cache.stats().nr_pages, 256);
+
+        // Once all 256 pages are pinned (even if all Inactive pages are referenced
+        // and promoted during the scan), shrink must still terminate cleanly with 0.
+        pinned.push(admitted);
+        for i in 0..254u64 {
+            assert!(cache.find_get_page(0x5002, i).is_some());
+        }
+        let exhausted = cache.shrink_matching(1, None, None, false, true, false, false, None);
+        assert_eq!(exhausted.reclaimed, 0);
+        assert!(exhausted.exhausted);
+
+        drop(pinned);
+        cache.retire_inode(0x5001);
+        cache.retire_inode(0x5002);
+        cache.retire_inode(0x5004);
+        assert_eq!(cache.stats().nr_pages, 0);
     }
 }
