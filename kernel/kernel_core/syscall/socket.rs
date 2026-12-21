@@ -2316,7 +2316,234 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
     Ok(0)
 }
 
-/// sys_listen - Mark a TCP socket as listening (syscall 50, R51-1).
+/// Process-scoped `bind(2)` for deferred non-SQPOLL `io_uring` link chains.
+pub(super) fn sys_bind_for_process(
+    process_arc: &ProcessArc,
+    fd: i32,
+    addr_ptr: usize,
+    addrlen: u32,
+    copy_addr: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), SyscallError>,
+) -> SyscallResult {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    enum BindFdKind {
+        Unix(cap::CapId, u64),
+        Netlink(cap::CapId, u64),
+        Packet(cap::CapId, u64),
+        Vsock(super::vsock_sock::ResolvedVsockFd),
+        Inet {
+            cap_id: cap::CapId,
+            socket_id: u64,
+            entry: cap::CapEntry,
+            caller_ns_id: cap::NamespaceId,
+            ctx: lsm::ProcessCtx,
+            can_bind_privileged: bool,
+        },
+    }
+
+    let kind = {
+        let proc = process_arc.lock();
+        let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let any = desc.as_any();
+        if let Some(uf) = any.downcast_ref::<UnixSocketFile>() {
+            BindFdKind::Unix(uf.cap_id_val(), uf.unix_id)
+        } else if let Some(nf) = any.downcast_ref::<NetlinkSocketFile>() {
+            BindFdKind::Netlink(nf.cap_id_val(), nf.netlink_id)
+        } else if let Some(pf) = any.downcast_ref::<PacketSocketFile>() {
+            BindFdKind::Packet(pf.cap_id_val(), pf.packet_id)
+        } else if let Some(vf) = any.downcast_ref::<super::vsock_sock::VsockSocketFile>() {
+            BindFdKind::Vsock(super::vsock_sock::resolve_vsock_from_locked_proc(
+                &proc, vf,
+            )?)
+        } else if let Some(sf) = any.downcast_ref::<SocketFile>() {
+            let cap_id = sf.cap_id_val();
+            let socket_id = sf.socket_id;
+            let entry = proc
+                .capability_lookup(cap_id)
+                .map_err(cap_error_to_syscall)?;
+            match &entry.object {
+                cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+                _ => return Err(SyscallError::ENOTSOCK),
+            }
+            let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+            let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
+            let root_cap =
+                proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_NET_BIND_SERVICE);
+            drop(creds);
+            let can_bind_privileged =
+                root_cap || proc.has_cap_rights(cap::CapRights::NET_BIND_SERVICE);
+            BindFdKind::Inet {
+                cap_id,
+                socket_id,
+                entry,
+                caller_ns_id: proc.net_ns.id(),
+                ctx,
+                can_bind_privileged,
+            }
+        } else {
+            return Err(SyscallError::ENOTSOCK);
+        }
+    };
+
+    match kind {
+        BindFdKind::Unix(cap_id, unix_id) => super::unix_sock::sys_unix_bind_for_process(
+            process_arc,
+            cap_id,
+            unix_id,
+            addr_ptr,
+            addrlen,
+            copy_addr,
+        ),
+        BindFdKind::Netlink(cap_id, netlink_id) => {
+            super::netlink_sock::sys_netlink_bind_for_process(
+                process_arc,
+                cap_id,
+                netlink_id,
+                addr_ptr,
+                addrlen,
+                copy_addr,
+            )
+        }
+        BindFdKind::Packet(cap_id, packet_id) => super::packet_sock::sys_packet_bind_for_process(
+            process_arc,
+            cap_id,
+            packet_id,
+            addr_ptr,
+            addrlen,
+            copy_addr,
+        ),
+        BindFdKind::Vsock(resolved) => super::vsock_sock::sys_vsock_bind_for_process(
+            process_arc,
+            &resolved,
+            addr_ptr,
+            addrlen,
+            copy_addr,
+        ),
+        BindFdKind::Inet {
+            cap_id,
+            socket_id,
+            entry,
+            caller_ns_id,
+            ctx,
+            can_bind_privileged,
+        } => {
+            let socket = net::socket_table()
+                .get(socket_id)
+                .ok_or(SyscallError::EBADF)?;
+            if socket.net_ns_id != caller_ns_id {
+                return Err(SyscallError::EACCES);
+            }
+            if !entry.rights.allows(cap::CapRights::BIND) {
+                return Err(SyscallError::EACCES);
+            }
+            const PRIVILEGED_PORT_LIMIT: u16 = 1024;
+            if socket.domain == net::SocketDomain::Inet6 {
+                if addr_ptr == 0 {
+                    return Err(SyscallError::EFAULT);
+                }
+                if (addrlen as usize) < core::mem::size_of::<SockAddrIn6>() {
+                    return Err(SyscallError::EINVAL);
+                }
+                let mut raw = [0u8; 28];
+                copy_addr(addr_ptr, &mut raw)?;
+                let mut sin6_addr = [0u8; 16];
+                sin6_addr.copy_from_slice(&raw[8..24]);
+                let user_addr6 = SockAddrIn6 {
+                    sin6_family: u16::from_ne_bytes([raw[0], raw[1]]),
+                    sin6_port: u16::from_ne_bytes([raw[2], raw[3]]),
+                    sin6_flowinfo: u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                    sin6_addr,
+                    sin6_scope_id: u32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]),
+                };
+                if user_addr6.sin6_family != AF_INET6 as u16 {
+                    return Err(SyscallError::EAFNOSUPPORT);
+                }
+                let port = user_addr6.port();
+                if port != 0 && port < PRIVILEGED_PORT_LIMIT && !can_bind_privileged {
+                    return Err(SyscallError::EACCES);
+                }
+                let ip6 = net::Ipv6Addr(user_addr6.sin6_addr);
+                let port_opt = if port == 0 { None } else { Some(port) };
+                let map_bind_v6_err = |e: net::SocketError| match e {
+                    net::SocketError::InvalidState => SyscallError::EINVAL,
+                    other => socket_error_to_syscall(other),
+                };
+                if socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp {
+                    net::socket_table()
+                        .bind_udp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
+                        .map_err(map_bind_v6_err)?;
+                } else if socket.ty == net::SocketType::Stream
+                    && socket.proto == net::SocketProtocol::Tcp
+                {
+                    super::uring_security::landlock_check_tcp_for_process(process_arc, port, 1)?;
+                    net::socket_table()
+                        .bind_tcp_v6(&socket, &ctx, cap_id, ip6, port_opt, can_bind_privileged)
+                        .map_err(map_bind_v6_err)?;
+                } else {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                return Ok(0);
+            }
+
+            if addr_ptr == 0 {
+                return Err(SyscallError::EFAULT);
+            }
+            if (addrlen as usize) < core::mem::size_of::<SockAddrIn>() {
+                return Err(SyscallError::EINVAL);
+            }
+            let mut raw = [0u8; 16];
+            copy_addr(addr_ptr, &mut raw)?;
+            let sin_family = u16::from_ne_bytes([raw[0], raw[1]]);
+            if sin_family != AF_INET as u16 {
+                return Err(SyscallError::EAFNOSUPPORT);
+            }
+            let port = u16::from_be_bytes([raw[2], raw[3]]);
+            let ip = net::Ipv4Addr([raw[4], raw[5], raw[6], raw[7]]);
+            if port != 0 && port < PRIVILEGED_PORT_LIMIT && !can_bind_privileged {
+                return Err(SyscallError::EACCES);
+            }
+            if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
+                super::uring_security::landlock_check_tcp_for_process(process_arc, port, 1)?;
+            }
+            let (port_opt, policy) = if port == 0 {
+                (None, net::BindCharge::Ephemeral)
+            } else {
+                (Some(port), net::BindCharge::Explicit)
+            };
+            if socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp {
+                net::socket_table()
+                    .bind_udp(
+                        &socket,
+                        &ctx,
+                        cap_id,
+                        ip,
+                        port_opt,
+                        can_bind_privileged,
+                        policy,
+                    )
+                    .map_err(socket_error_to_syscall)?;
+            } else if socket.ty == net::SocketType::Stream
+                && socket.proto == net::SocketProtocol::Tcp
+            {
+                net::socket_table()
+                    .bind_tcp(
+                        &socket,
+                        &ctx,
+                        cap_id,
+                        ip,
+                        port_opt,
+                        can_bind_privileged,
+                        policy,
+                    )
+                    .map_err(socket_error_to_syscall)?;
+            } else {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            Ok(0)
+        }
+    }
+}
 ///
 /// Transitions a bound TCP socket to LISTEN state, enabling it to accept
 /// incoming connections.
@@ -2542,14 +2769,34 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
     if fd < 0 {
         return Err(SyscallError::EBADF);
     }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return super::vsock_sock::sys_vsock_listen(&vsock, backlog);
-    }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (target, caller_ns_id, ctx, has_root_net_bind_service) =
-        crate::process::with_process_ref(pid, |process_arc| {
-            let proc = process_arc.lock();
-            let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+    let process_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    sys_listen_for_process(&process_arc, fd, backlog)
+}
+
+/// Process-scoped `listen(2)` for deferred non-SQPOLL `io_uring` link chains.
+pub(super) fn sys_listen_for_process(
+    process_arc: &ProcessArc,
+    fd: i32,
+    backlog: i32,
+) -> SyscallResult {
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
+    let (vsock_opt, listen_info) = {
+        let proc = process_arc.lock();
+        let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        if let Some(vf) = desc
+            .as_any()
+            .downcast_ref::<super::vsock_sock::VsockSocketFile>()
+        {
+            (
+                Some(super::vsock_sock::resolve_vsock_from_locked_proc(
+                    &proc, vf,
+                )?),
+                None,
+            )
+        } else {
             let target = resolve_listen_fd_checked(
                 &desc,
                 backlog,
@@ -2567,9 +2814,17 @@ pub(super) fn sys_listen(fd: i32, backlog: i32) -> SyscallResult {
             let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
             drop(creds);
             let caller_ns_id = proc.net_ns.id();
-            Ok::<_, SyscallError>((target, caller_ns_id, ctx, has_root_net_bind_service))
-        })
-        .ok_or(SyscallError::ESRCH)??;
+            (
+                None,
+                Some((target, caller_ns_id, ctx, has_root_net_bind_service)),
+            )
+        }
+    };
+    if let Some(vsock) = vsock_opt {
+        return super::vsock_sock::sys_vsock_listen(&vsock, backlog);
+    }
+    let (target, caller_ns_id, ctx, has_root_net_bind_service) =
+        listen_info.ok_or(SyscallError::ENOTSOCK)?;
 
     execute_listen_target(
         target,

@@ -1404,6 +1404,34 @@ impl IoUringOwnerCtx {
         )
     }
 
+    /// Copy a NUL-terminated C string from the owning process's user address space
+    /// into `out`, capping each read at page boundaries so strings near the end of
+    /// a mapped page never fault on an unmapped following page.
+    ///
+    /// Returns `Ok(Some(len))` for the byte length excluding NUL, or `Ok(None)` if
+    /// no NUL terminator appears within `out.len()` bytes.
+    fn copy_cstr_from_user(
+        &self,
+        remote_addr: usize,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, SyscallError> {
+        if remote_addr == 0 {
+            return Err(SyscallError::EFAULT);
+        }
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let cur = remote_addr.checked_add(pos).ok_or(SyscallError::EFAULT)?;
+            let page_rem = 0x1000 - (cur & 0xfff);
+            let chunk = page_rem.min(out.len() - pos);
+            self.copy_from_user_bytes(cur, &mut out[pos..pos + chunk])?;
+            if let Some(rel_nul) = out[pos..pos + chunk].iter().position(|&b| b == 0) {
+                return Ok(Some(pos + rel_nul));
+            }
+            pos += chunk;
+        }
+        Ok(None)
+    }
+
     fn clone_fd(&self, fd: i32) -> Result<FileDescriptor, SyscallError> {
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
@@ -6518,6 +6546,15 @@ fn submit_sqe_batch_inner(
                         Err(e) => (e as i32, 0),
                     }
                 }
+                IORING_OP_EPOLL_CTL | IORING_OP_FSETXATTR | IORING_OP_SETXATTR
+                | IORING_OP_FGETXATTR | IORING_OP_GETXATTR | IORING_OP_FTRUNCATE
+                | IORING_OP_BIND | IORING_OP_LISTEN => {
+                    if state.sqpoll_enabled {
+                        (SyscallError::EOPNOTSUPP as i32, 0)
+                    } else {
+                        execute_deferred_owner_syscall_sqe(sqe, fixed, owner_ctx)
+                    }
+                }
                 _ => (SyscallError::EOPNOTSUPP as i32, 0),
             }
         } else {
@@ -7219,7 +7256,6 @@ fn validate_msg_ring_sqe(
         || buf_select
         || sqe.buf_index != 0
         || sqe.personality != 0
-        || sqe.addr3 != 0
         || sqe.pad2 != 0
         || (sqe.op_flags & !IORING_MSG_RING_SUPPORTED_FLAGS) != 0
     {
@@ -7227,7 +7263,7 @@ fn validate_msg_ring_sqe(
     }
     match sqe.addr {
         IORING_MSG_DATA => {
-            if sqe.ioprio != 0 || (sqe.op_flags & IORING_MSG_RING_CQE_SKIP) != 0 {
+            if sqe.ioprio != 0 || sqe.addr3 != 0 || (sqe.op_flags & IORING_MSG_RING_CQE_SKIP) != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pass_flags = (sqe.op_flags & IORING_MSG_RING_FLAGS_PASS) != 0;
@@ -8069,6 +8105,314 @@ fn decode_io_uring_epoll_ctl_sqe(
     let op = sqe.len as i32;
     let target_fd = i32::try_from(sqe.off as i64).unwrap_or(-1);
     Ok((sqe.fd, op, target_fd, sqe.addr as *const u8))
+}
+
+/// Execute one of the deferred syscall-backed opcodes (`EPOLL_CTL`, `*XATTR`,
+/// `FTRUNCATE`, `BIND`, `LISTEN`) on a non-SQPOLL ring using the captured
+/// submitter `IoUringOwnerCtx` (rather than `current_pid()`, which is a kthread
+/// when resuming a linked chain after an async predecessor completes).
+fn execute_deferred_owner_syscall_sqe(
+    sqe: &IoUringSqe,
+    fixed: bool,
+    owner_ctx: Option<&IoUringOwnerCtx>,
+) -> (i32, u32) {
+    const AT_EMPTY_PATH_XATTR: i32 = 0x1000;
+    const XATTR_MAX_IO_LEN: usize = 65_536;
+    const XATTR_STACK_BUF_LEN: usize = 512;
+
+    let res: SyscallResult = match sqe.opcode {
+        IORING_OP_EPOLL_CTL => {
+            decode_io_uring_epoll_ctl_sqe(sqe, fixed).and_then(|(epfd, op, target_fd, ev_ptr)| {
+                let owner = owner_ctx.ok_or(SyscallError::ESRCH)?;
+                let proc_arc = owner.verify_live()?;
+                let event_res = match op {
+                    crate::epoll::EPOLL_CTL_ADD | crate::epoll::EPOLL_CTL_MOD => {
+                        let mut raw = [0u8; 12];
+                        owner
+                            .copy_from_user_bytes(ev_ptr as usize, &mut raw)
+                            .map(|()| {
+                                let events = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                                let data = u64::from_ne_bytes([
+                                    raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10],
+                                    raw[11],
+                                ]);
+                                Some((events, data))
+                            })
+                    }
+                    crate::epoll::EPOLL_CTL_DEL => Ok(None),
+                    _ => Err(SyscallError::EINVAL),
+                };
+                sys_epoll_ctl_for_process(&proc_arc, epfd, op, target_fd, event_res)
+            })
+        }
+        IORING_OP_FTRUNCATE => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.addr != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else if sqe.fd < 0 {
+                Err(SyscallError::EBADF)
+            } else if (sqe.off as i64) < 0 {
+                Err(SyscallError::EINVAL)
+            } else {
+                let owner = match owner_ctx {
+                    Some(o) => Ok(o),
+                    None => Err(SyscallError::ESRCH),
+                };
+                owner.and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    if let Some(r) = try_secretmem_ftruncate_for_process(&proc_arc, sqe.fd, sqe.off)
+                    {
+                        r?;
+                        return Ok(0);
+                    }
+                    let cb = get_vfs_process_context_callbacks()?;
+                    (cb.truncate)(&proc_arc, sqe.fd, sqe.off)?;
+                    Ok(0)
+                })
+            }
+        }
+        IORING_OP_BIND => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.len != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                u32::try_from(sqe.off)
+                    .map_err(|_| SyscallError::EINVAL)
+                    .and_then(|addrlen| {
+                        let owner = owner_ctx.ok_or(SyscallError::ESRCH)?;
+                        let proc_arc = owner.verify_live()?;
+                        let mut copy_fn =
+                            |ptr: usize, dst: &mut [u8]| owner.copy_from_user_bytes(ptr, dst);
+                        sys_bind_for_process(
+                            &proc_arc,
+                            sqe.fd,
+                            sqe.addr as usize,
+                            addrlen,
+                            &mut copy_fn,
+                        )
+                    })
+            }
+        }
+        IORING_OP_LISTEN => {
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.addr != 0
+                || sqe.off != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.addr3 != 0
+                || sqe.pad2 != 0
+            {
+                Err(SyscallError::EINVAL)
+            } else {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    sys_listen_for_process(&proc_arc, sqe.fd, sqe.len as i32)
+                })
+            }
+        }
+        IORING_OP_FSETXATTR | IORING_OP_SETXATTR => {
+            let is_fd = sqe.opcode == IORING_OP_FSETXATTR;
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+                || (is_fd && sqe.addr3 != 0)
+            {
+                Err(SyscallError::EINVAL)
+            } else if is_fd && sqe.fd < 0 {
+                Err(SyscallError::EBADF)
+            } else {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    let size = sqe.len as usize;
+                    if size > XATTR_MAX_IO_LEN {
+                        return Err(SyscallError::E2BIG);
+                    }
+                    if size > 0 && sqe.off == 0 {
+                        return Err(SyscallError::EFAULT);
+                    }
+                    let mut name_buf = [0u8; 256];
+                    let name_len = owner
+                        .copy_cstr_from_user(sqe.addr as usize, &mut name_buf)?
+                        .ok_or(SyscallError::ERANGE)?;
+                    if name_len == 0 {
+                        return Err(SyscallError::ERANGE);
+                    }
+                    let name_str = core::str::from_utf8(&name_buf[..name_len])
+                        .map_err(|_| SyscallError::EINVAL)?;
+                    let cb = get_vfs_process_context_callbacks()?;
+                    let mut stack_val = [0u8; XATTR_STACK_BUF_LEN];
+                    let heap_val: mm::AdmittedVec<u8>;
+                    let val_slice: &[u8] = if size == 0 {
+                        &[]
+                    } else if size <= XATTR_STACK_BUF_LEN {
+                        owner.copy_from_user_bytes(sqe.off as usize, &mut stack_val[..size])?;
+                        &stack_val[..size]
+                    } else {
+                        let mut v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, size)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        owner.copy_from_user_bytes(sqe.off as usize, v.as_mut_slice())?;
+                        heap_val = v;
+                        heap_val.as_slice()
+                    };
+                    if is_fd {
+                        (cb.setxattr)(
+                            &proc_arc,
+                            sqe.fd,
+                            None,
+                            AT_EMPTY_PATH_XATTR,
+                            name_str,
+                            val_slice,
+                            sqe.op_flags,
+                        )?;
+                    } else {
+                        let mut path_buf =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4096)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        let path_len = owner
+                            .copy_cstr_from_user(sqe.addr3 as usize, path_buf.as_mut_slice())?
+                            .ok_or(SyscallError::ENAMETOOLONG)?;
+                        let path_str = core::str::from_utf8(&path_buf.as_slice()[..path_len])
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        (cb.setxattr)(
+                            &proc_arc,
+                            AT_FDCWD,
+                            Some(path_str),
+                            0,
+                            name_str,
+                            val_slice,
+                            sqe.op_flags,
+                        )?;
+                    }
+                    Ok(0)
+                })
+            }
+        }
+        IORING_OP_FGETXATTR | IORING_OP_GETXATTR => {
+            let is_fd = sqe.opcode == IORING_OP_FGETXATTR;
+            if fixed
+                || sqe.ioprio != 0
+                || sqe.op_flags != 0
+                || sqe.buf_index != 0
+                || sqe.personality != 0
+                || sqe.splice_fd_in != 0
+                || sqe.pad2 != 0
+                || (is_fd && sqe.addr3 != 0)
+            {
+                Err(SyscallError::EINVAL)
+            } else if is_fd && sqe.fd < 0 {
+                Err(SyscallError::EBADF)
+            } else {
+                owner_ctx.ok_or(SyscallError::ESRCH).and_then(|owner| {
+                    let proc_arc = owner.verify_live()?;
+                    let size = sqe.len as usize;
+                    if size > 0 && sqe.off == 0 {
+                        return Err(SyscallError::EFAULT);
+                    }
+                    let mut name_buf = [0u8; 256];
+                    let name_len = owner
+                        .copy_cstr_from_user(sqe.addr as usize, &mut name_buf)?
+                        .ok_or(SyscallError::ERANGE)?;
+                    if name_len == 0 {
+                        return Err(SyscallError::ERANGE);
+                    }
+                    let name_str = core::str::from_utf8(&name_buf[..name_len])
+                        .map_err(|_| SyscallError::EINVAL)?;
+                    let cb = get_vfs_process_context_callbacks()?;
+                    let path_holder: Option<mm::AdmittedVec<u8>>;
+                    let (dirfd, path_opt, at_flags) = if is_fd {
+                        path_holder = None;
+                        (sqe.fd, None, AT_EMPTY_PATH_XATTR)
+                    } else {
+                        let mut pbuf =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4096)
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        let plen = owner
+                            .copy_cstr_from_user(sqe.addr3 as usize, pbuf.as_mut_slice())?
+                            .ok_or(SyscallError::ENAMETOOLONG)?;
+                        let _ = core::str::from_utf8(&pbuf.as_slice()[..plen])
+                            .map_err(|_| SyscallError::EINVAL)?;
+                        path_holder = Some(pbuf);
+                        (AT_FDCWD, Some(plen), 0)
+                    };
+                    let path_str_opt = match (&path_holder, path_opt) {
+                        (Some(v), Some(plen)) => Some(
+                            core::str::from_utf8(&v.as_slice()[..plen])
+                                .map_err(|_| SyscallError::EINVAL)?,
+                        ),
+                        _ => None,
+                    };
+                    let cap = size.min(XATTR_MAX_IO_LEN);
+                    if size == 0 {
+                        return (cb.getxattr)(
+                            &proc_arc,
+                            dirfd,
+                            path_str_opt,
+                            at_flags,
+                            name_str,
+                            None,
+                        );
+                    }
+                    if cap <= XATTR_STACK_BUF_LEN {
+                        let mut stack_out = [0u8; XATTR_STACK_BUF_LEN];
+                        let n = (cb.getxattr)(
+                            &proc_arc,
+                            dirfd,
+                            path_str_opt,
+                            at_flags,
+                            name_str,
+                            Some(&mut stack_out[..cap]),
+                        )?;
+                        if n > 0 {
+                            owner.copy_to_user_bytes(sqe.off as usize, &stack_out[..n])?;
+                        }
+                        return Ok(n);
+                    }
+                    let mut out_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, cap)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    let n = (cb.getxattr)(
+                        &proc_arc,
+                        dirfd,
+                        path_str_opt,
+                        at_flags,
+                        name_str,
+                        Some(out_buf.as_mut_slice()),
+                    )?;
+                    if n > 0 {
+                        owner.copy_to_user_bytes(sqe.off as usize, &out_buf.as_slice()[..n])?;
+                    }
+                    Ok(n)
+                })
+            }
+        }
+        _ => Err(SyscallError::EOPNOTSUPP),
+    };
+    match res {
+        Ok(v) => (v as i32, 0),
+        Err(e) => (e as i32, 0),
+    }
 }
 
 /// Fast-leaf `io_uring_enter(fd, 0, 0, 0, ...)` (426) via `files_ptr` (zero `PROCESS_TABLE` / `Arc::clone`).
@@ -9197,6 +9541,24 @@ pub(super) fn landlock_check_tcp(port: u16, access: u64) -> Result<(), SyscallEr
     Ok(())
 }
 
+pub(super) fn landlock_check_tcp_for_process(
+    process: &crate::process::ProcessArc,
+    port: u16,
+    access: u64,
+) -> Result<(), SyscallError> {
+    let allowed = {
+        let proc = process.lock();
+        match proc.landlock_domain.as_deref() {
+            Some(dom) => dom.permits_net_port(port, access),
+            None => true,
+        }
+    };
+    if !allowed {
+        return Err(SyscallError::EACCES);
+    }
+    Ok(())
+}
+
 /// Fast-leaf `landlock_create_ruleset(attr, size, flags)` (444) using
 /// `copy_from_user_safe_on_cpu` + single-lock `files_ptr` installation.
 #[inline(never)]
@@ -9997,6 +10359,14 @@ pub(super) fn sys_memfd_secret(flags: u32) -> SyscallResult {
 pub(super) fn try_secretmem_ftruncate(fd: i32, length: u64) -> Option<Result<(), SyscallError>> {
     let pid = current_pid()?;
     let process = get_process(pid)?;
+    try_secretmem_ftruncate_for_process(&process, fd, length)
+}
+
+pub(super) fn try_secretmem_ftruncate_for_process(
+    process: &crate::process::ProcessArc,
+    fd: i32,
+    length: u64,
+) -> Option<Result<(), SyscallError>> {
     let state = {
         let proc = process.lock();
         let desc = proc.get_fd(fd)?;
@@ -19841,6 +20211,203 @@ mod uring_wave4_tests {
             execute_io_uring_sqe(&dummy, &bind_overflow, None),
             (SyscallError::EINVAL as i32, 0)
         );
+
+        // `IORING_MSG_SEND_FD` stores the source slot in `sqe.addr3` per liburing
+        // (`io_uring_prep_msg_ring_fd`), so nonzero `addr3` must still reach
+        // `EOPNOTSUPP`, whereas `IORING_MSG_DATA` rejects nonzero `addr3` with `EINVAL`.
+        let send_fd_slot3 = IoUringSqe {
+            opcode: IORING_OP_MSG_RING,
+            fd: 3,
+            addr: IORING_MSG_SEND_FD,
+            addr3: 3,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            validate_msg_ring_sqe(&send_fd_slot3, false, false),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        let msg_data_addr3 = IoUringSqe {
+            opcode: IORING_OP_MSG_RING,
+            fd: 3,
+            addr: IORING_MSG_DATA,
+            addr3: 3,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            validate_msg_ring_sqe(&msg_data_addr3, false, false),
+            Err(SyscallError::EINVAL)
+        );
+        drop(dummy);
+
+        // Deferred execution (`from_async_ctx = true`) on a non-SQPOLL ring
+        // executes the new syscall-backed opcodes against the captured submitter
+        // `IoUringOwnerCtx`, while SQPOLL rings continue to return `EOPNOTSUPP`.
+        {
+            let proc_arc = crate::process::Process::try_new_pcb(
+                712,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("uring-def", ""),
+                120,
+            )
+            .expect("proc_arc");
+            proc_arc.lock().memory_space = 0x4000;
+            let sm_state = SecretMemState::try_new().expect("secretmem state");
+            let sm_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                .expect("prepare sm fd")
+                .finalize(SecretMemFile {
+                    state: Arc::clone(&sm_state),
+                });
+            let sm_fd = proc_arc.lock().allocate_fd(sm_desc).expect("alloc sm fd");
+            let (mm_ptr, mm_exec_gen) = {
+                let proc = proc_arc.lock();
+                let ptr = Arc::as_ptr(&proc.mm) as usize;
+                let gen = proc.mm.lock().mm_exec_gen;
+                (ptr, gen)
+            };
+            let owner = IoUringOwnerCtx {
+                pid: 712,
+                proc_weak: Arc::downgrade(&proc_arc),
+                mm_ptr,
+                root_phys: 0x4000,
+                mm_exec_gen,
+                user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+            };
+
+            let normal_ring = make_test_io_uring_state(98_301, 4, 4);
+            // Create a non-SQPOLL copy of the ring state (`sqpoll_enabled = false`).
+            let normal_ring_state = Arc::try_new(IoUringState {
+                id: 98_302,
+                sq_entries: 4,
+                cq_entries: 4,
+                sq_array_off: normal_ring.sq_array_off,
+                sqpoll_enabled: false,
+                sq_thread_idle_ms: 0,
+                ring_pages: Arc::clone(&normal_ring.ring_pages),
+                sqe_pages: Arc::clone(&normal_ring.sqe_pages),
+                disabled: AtomicBool::new(false),
+                submit_lock: spin::Mutex::new(()),
+                inflight_sqes: AtomicU32::new(0),
+                registered_files: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                registered_buffers: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                registered_eventfd: spin::Mutex::new(None),
+                eventfd_async: AtomicBool::new(false),
+                provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
+                iowq_max_workers: spin::Mutex::new([4, 4]),
+                owner: None,
+                closing: AtomicBool::new(false),
+                poll_recheck_queued: AtomicBool::new(false),
+                msg_drain_pending: AtomicBool::new(false),
+                cq_posted_seq: AtomicU64::new(0),
+                iowq_inflight: AtomicU32::new(0),
+                pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                pending_deferred_chains: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                completion_drain_state: AtomicU8::new(DRAIN_IDLE),
+                sq_flags_shadow: AtomicU32::new(0),
+                sq_flags_lock: spin::Mutex::new(()),
+                cq_overflow: spin::Mutex::new(mm::AdmittedDeque::new(mm::HeapClass::CoreProcess)),
+                sqpoll_quota_held: false,
+                sqpoll_ctrl: None,
+                sqpoll_handle: spin::Mutex::new(None),
+            })
+            .expect("normal ring");
+            let trunc_sqe = IoUringSqe {
+                opcode: IORING_OP_FTRUNCATE,
+                fd: sm_fd,
+                off: 8192,
+                user_data: 0xd001,
+                ..IoUringSqe::default()
+            };
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[trunc_sqe],
+                None,
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(pop_test_cqe(&normal_ring_state), Some((0xd001, 0, 0)));
+            assert_eq!(sm_state.inner.lock().size, 8192);
+
+            // Deferred BIND/LISTEN/EPOLL_CTL on a non-SQPOLL ring run against
+            // `owner` (returning ENOTSOCK/EBADF for non-socket/invalid fds, NOT EOPNOTSUPP).
+            let bind_non_sock = IoUringSqe {
+                opcode: IORING_OP_BIND,
+                fd: sm_fd,
+                off: 16,
+                user_data: 0xd002,
+                ..IoUringSqe::default()
+            };
+            let listen_non_sock = IoUringSqe {
+                opcode: IORING_OP_LISTEN,
+                fd: sm_fd,
+                len: 8,
+                user_data: 0xd003,
+                ..IoUringSqe::default()
+            };
+            let epoll_bad_fd = IoUringSqe {
+                opcode: IORING_OP_EPOLL_CTL,
+                fd: 99,
+                len: 1, // EPOLL_CTL_ADD
+                off: 7, // target fd > 3
+                user_data: 0xd004,
+                ..IoUringSqe::default()
+            };
+            let _ = submit_sqe_batch_inner(
+                &normal_ring_state,
+                &[bind_non_sock, listen_non_sock, epoll_bad_fd],
+                None,
+                true,
+                false,
+                Some(&owner),
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd002, SyscallError::ENOTSOCK as i32, 0))
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd003, SyscallError::ENOTSOCK as i32, 0))
+            );
+            assert_eq!(
+                pop_test_cqe(&normal_ring_state),
+                Some((0xd004, SyscallError::EBADF as i32, 0))
+            );
+
+            // On an SQPOLL ring (`sqpoll_enabled = true`), all 8 stay EOPNOTSUPP.
+            for op in [
+                IORING_OP_EPOLL_CTL,
+                IORING_OP_FSETXATTR,
+                IORING_OP_SETXATTR,
+                IORING_OP_FGETXATTR,
+                IORING_OP_GETXATTR,
+                IORING_OP_FTRUNCATE,
+                IORING_OP_BIND,
+                IORING_OP_LISTEN,
+            ] {
+                let sqe = IoUringSqe {
+                    opcode: op,
+                    fd: sm_fd,
+                    off: 4096,
+                    user_data: 0xe000 + u64::from(op),
+                    ..IoUringSqe::default()
+                };
+                let _ =
+                    submit_sqe_batch_inner(&normal_ring, &[sqe], None, true, false, Some(&owner));
+                assert_eq!(
+                    pop_test_cqe(&normal_ring),
+                    Some((0xe000 + u64::from(op), SyscallError::EOPNOTSUPP as i32, 0)),
+                    "SQPOLL ring must still reject opcode {} with EOPNOTSUPP",
+                    op
+                );
+            }
+        }
     }
 
     #[cfg(feature = "host_harness")]

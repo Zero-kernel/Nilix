@@ -9929,6 +9929,18 @@ impl Vfs {
     ) -> Result<(ResolvedPath, Stat, OperationContext), FsError> {
         let name = path.unwrap_or("");
         let context = OperationContext::current_for_path(name)?;
+        self.resolve_xattr_or_watch_target_with_context(context, dirfd, path, follow, empty_path)
+    }
+
+    fn resolve_xattr_or_watch_target_with_context(
+        &self,
+        context: OperationContext,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+    ) -> Result<(ResolvedPath, Stat, OperationContext), FsError> {
+        let name = path.unwrap_or("");
         let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)?;
         let final_link = if follow {
             FinalLink::Follow
@@ -10490,6 +10502,45 @@ impl Vfs {
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
+        Self::finish_xattr_set(resolved, stat, context, ns, name, value, flags)
+    }
+
+    pub fn xattr_set_at_for_process(
+        &self,
+        process: &kernel_core::process::ProcessArc,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: i32,
+        name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
+        use crate::xattr::classify_xattr_name;
+
+        let ns = classify_xattr_name(name)?;
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let pid = process.lock().pid;
+        let context = OperationContext::from_process(pid, Arc::clone(process), None)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target_with_context(context, dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        Self::finish_xattr_set(resolved, stat, context, ns, name, value, flags)
+    }
+
+    fn finish_xattr_set(
+        resolved: ResolvedPath,
+        stat: Stat,
+        context: OperationContext,
+        ns: crate::xattr::XattrNamespace,
+        name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
+        use crate::xattr::{store_setxattr, XattrNamespace};
+        use kernel_core::syscall::SyscallError;
+
         if !resolved.mount.fs.supports_in_memory_xattr() {
             return Err(SyscallError::EOPNOTSUPP);
         }
@@ -10599,6 +10650,43 @@ impl Vfs {
         let (resolved, stat, context) = self
             .resolve_xattr_or_watch_target(dirfd, path, follow, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
+        Self::finish_xattr_get(resolved, stat, context, ns, name, dst)
+    }
+
+    pub fn xattr_get_at_for_process(
+        &self,
+        process: &kernel_core::process::ProcessArc,
+        dirfd: i32,
+        path: Option<&str>,
+        at_flags: i32,
+        name: &str,
+        dst: Option<&mut [u8]>,
+    ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        use crate::xattr::classify_xattr_name;
+
+        let ns = classify_xattr_name(name)?;
+        let follow = (at_flags & 0x100) == 0;
+        let empty_path = (at_flags & 0x1000) != 0;
+        let pid = process.lock().pid;
+        let context = OperationContext::from_process(pid, Arc::clone(process), None)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        let (resolved, stat, context) = self
+            .resolve_xattr_or_watch_target_with_context(context, dirfd, path, follow, empty_path)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        Self::finish_xattr_get(resolved, stat, context, ns, name, dst)
+    }
+
+    fn finish_xattr_get(
+        resolved: ResolvedPath,
+        stat: Stat,
+        context: OperationContext,
+        ns: crate::xattr::XattrNamespace,
+        name: &str,
+        dst: Option<&mut [u8]>,
+    ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        use crate::xattr::{store_getxattr, XattrNamespace};
+        use kernel_core::syscall::SyscallError;
+
         if !resolved.mount.fs.supports_in_memory_xattr() {
             return Err(SyscallError::EOPNOTSUPP);
         }
@@ -10832,6 +10920,28 @@ impl Vfs {
         expected_ino: u64,
     ) -> Result<(), FsError> {
         let context = OperationContext::current()?;
+        self.unlink_if_ino_at_with_context(context, dirfd, input, expected_ino)
+    }
+
+    pub fn unlink_if_ino_at_for_process(
+        &self,
+        process: &kernel_core::process::ProcessArc,
+        dirfd: i32,
+        input: &str,
+        expected_ino: u64,
+    ) -> Result<(), FsError> {
+        let pid = process.lock().pid;
+        let context = OperationContext::from_process(pid, Arc::clone(process), None)?;
+        self.unlink_if_ino_at_with_context(context, dirfd, input, expected_ino)
+    }
+
+    fn unlink_if_ino_at_with_context(
+        &self,
+        context: OperationContext,
+        dirfd: i32,
+        input: &str,
+        expected_ino: u64,
+    ) -> Result<(), FsError> {
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let plan_locks = |locks: &mut path::ViewLock<'_>| {
             let base = match base_handle.as_ref() {
@@ -10955,6 +11065,18 @@ impl Vfs {
         self.create_at_with_rdev(dirfd, input, mode, Some(rdev))
     }
 
+    pub fn create_at_for_process(
+        &self,
+        process: &kernel_core::process::ProcessArc,
+        dirfd: i32,
+        input: &str,
+        mode: FileMode,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        let pid = process.lock().pid;
+        let context = OperationContext::from_process(pid, Arc::clone(process), None)?;
+        self.create_at_with_context(context, dirfd, input, mode, None)
+    }
+
     fn create_at_with_rdev(
         &self,
         dirfd: i32,
@@ -10963,6 +11085,17 @@ impl Vfs {
         rdev: Option<u64>,
     ) -> Result<Arc<dyn Inode>, FsError> {
         let context = OperationContext::current_for_path(input)?;
+        self.create_at_with_context(context, dirfd, input, mode, rdev)
+    }
+
+    fn create_at_with_context(
+        &self,
+        context: OperationContext,
+        dirfd: i32,
+        input: &str,
+        mode: FileMode,
+        rdev: Option<u64>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let mode = context.creation_mode(mode);
         let mut force_preflight = false;
