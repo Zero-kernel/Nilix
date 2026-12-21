@@ -312,6 +312,8 @@ pub enum FsError {
     OpNotSupp,
     /// Numerical result out of range (ERANGE).
     Range,
+    /// Value too large for defined data type (EOVERFLOW, e.g. unmapped UID/GID on inode create).
+    Overflow,
 }
 
 impl FsError {
@@ -343,6 +345,7 @@ impl FsError {
             FsError::Interrupted => -4,   // EINTR
             FsError::OpNotSupp => -95,    // EOPNOTSUPP
             FsError::Range => -34,        // ERANGE
+            FsError::Overflow => -75,     // EOVERFLOW
         }
     }
 }
@@ -419,6 +422,7 @@ impl From<FsError> for SyscallError {
             FsError::Interrupted => SyscallError::EINTR,
             FsError::OpNotSupp => SyscallError::EOPNOTSUPP,
             FsError::Range => SyscallError::ERANGE,
+            FsError::Overflow => SyscallError::EOVERFLOW,
             FsError::CrossDev => SyscallError::EXDEV,
             FsError::SymlinkLoop => SyscallError::ELOOP,
             FsError::NotSupported => SyscallError::ENOSYS,

@@ -1494,18 +1494,30 @@ fn sys_clone_with_extra(
         };
 
         let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+            let creds_arc = parent_arc.lock().shared_credentials();
+            let (owner_euid, owner_egid) = {
+                let auth = creds_arc.begin_authorization();
+                let c = auth.read();
+                (c.euid, c.egid)
+            };
+            if p_user_ns_for_children.map_uid_from_ns(owner_euid).is_none()
+                || p_user_ns_for_children.map_gid_from_ns(owner_egid).is_none()
+            {
+                return Err(SyscallError::EPERM);
+            }
             Some(
-                crate::user_namespace::clone_user_namespace(p_user_ns_for_children.clone())
-                    .map_err(|e| match e {
-                        crate::user_namespace::UserNsError::MaxDepthExceeded => {
-                            SyscallError::EUSERS
-                        }
-                        crate::user_namespace::UserNsError::MaxNamespaces
-                        | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    })?,
+                crate::user_namespace::clone_user_namespace_with_owner(
+                    p_user_ns_for_children.clone(),
+                    Some((owner_euid, owner_egid)),
+                )
+                .map_err(|e| match e {
+                    crate::user_namespace::UserNsError::MaxDepthExceeded => SyscallError::EUSERS,
+                    crate::user_namespace::UserNsError::MaxNamespaces
+                    | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
+                        SyscallError::ENOSPC
+                    }
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -2031,7 +2043,24 @@ fn sys_clone_with_extra(
     // Handle CLONE_NEWUSER first so any accompanying CLONE_NEWNS records the
     // newly created user namespace as its owner (matching Linux clone semantics).
     let new_user_ns = if flags & CLONE_NEWUSER != 0 {
-        match crate::user_namespace::clone_user_namespace(parent_user_ns_for_children.clone()) {
+        let (owner_euid, owner_egid) = {
+            let auth = parent_credentials_arc.begin_authorization();
+            let c = auth.read();
+            (c.euid, c.egid)
+        };
+        if parent_user_ns_for_children
+            .map_uid_from_ns(owner_euid)
+            .is_none()
+            || parent_user_ns_for_children
+                .map_gid_from_ns(owner_egid)
+                .is_none()
+        {
+            return Err(SyscallError::EPERM);
+        }
+        match crate::user_namespace::clone_user_namespace_with_owner(
+            parent_user_ns_for_children.clone(),
+            Some((owner_euid, owner_egid)),
+        ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect

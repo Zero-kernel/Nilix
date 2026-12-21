@@ -454,9 +454,10 @@ pub use net_namespace::{
 };
 // User namespace support
 pub use user_namespace::{
-    clone_user_namespace, init as init_user_namespace, print_user_namespace_info,
-    root_user_namespace, user_ns_count, UidGidMapping, UserNamespace, UserNamespaceFd, UserNsError,
-    CLONE_NEWUSER, MAX_MAPPINGS, MAX_USER_NS_LEVEL, ROOT_USER_NAMESPACE,
+    clone_user_namespace, clone_user_namespace_with_owner, init as init_user_namespace,
+    print_user_namespace_info, root_user_namespace, user_ns_count, UidGidMapping, UserNamespace,
+    UserNamespaceFd, UserNsError, CLONE_NEWUSER, MAX_MAPPINGS, MAX_USER_NS_LEVEL,
+    ROOT_USER_NAMESPACE,
 };
 
 // Cgroup v2 support

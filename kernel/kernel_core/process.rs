@@ -22191,6 +22191,25 @@ pub fn current_host_fsuid_mapped() -> Option<u32> {
     user_ns.map_uid_from_ns(creds.fsuid)
 }
 
+/// Returns the host-mapped `(fsuid, fsgid)` of the current process, preserving
+/// `None` for any ID that is unmapped in the process's user namespace (rather
+/// than substituting `65534` or `0`). Returns `None` only when there is no
+/// active current process.
+pub fn current_host_fsuid_fsgid_mapped() -> Option<(Option<u32>, Option<u32>)> {
+    let pid = current_pid()?;
+    let proc_arc = get_process(pid)?;
+    let (creds_arc, user_ns) = {
+        let proc = proc_arc.lock();
+        (proc.shared_credentials(), proc.user_ns.clone())
+    };
+    let auth = creds_arc.begin_authorization();
+    let creds = auth.read();
+    Some((
+        user_ns.map_uid_from_ns(creds.fsuid),
+        user_ns.map_gid_from_ns(creds.fsgid),
+    ))
+}
+
 /// Snapshot of a process's non-reusable signal-delivery identity:
 /// `(tgid, thread_group_id, mm_exec_gen)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

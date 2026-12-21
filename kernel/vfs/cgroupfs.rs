@@ -752,7 +752,10 @@ impl FileSystem for CgroupFs {
             .ok_or(FsError::NotDir)?;
 
         // Require root-ns CAP_SYS_ADMIN / CapRights::ADMIN or delegated subtree owner
-        if !is_privileged_or_delegate(dir.cgroup_id, context.uid) {
+        let Some(mapped_uid) = context.mapped_uid() else {
+            return Err(FsError::PermDenied);
+        };
+        if !is_privileged_or_delegate(dir.cgroup_id, mapped_uid) {
             return Err(FsError::PermDenied);
         }
 
@@ -838,7 +841,10 @@ impl FileSystem for CgroupFs {
         }
 
         // Require root-ns CAP_SYS_ADMIN / CapRights::ADMIN or delegated subtree owner
-        if !is_privileged_or_delegate(dir.cgroup_id, context.uid) {
+        let Some(mapped_uid) = context.mapped_uid() else {
+            return Err(FsError::PermDenied);
+        };
+        if !is_privileged_or_delegate(dir.cgroup_id, mapped_uid) {
             return Err(FsError::PermDenied);
         }
 

@@ -45,11 +45,18 @@ const VIRTIOFS_MAX_WRITE_CHUNK: usize = VIRTIOFS_MAX_FRAME_BYTES - 80;
 
 #[inline]
 fn caller_fuse_creds() -> (u32, u32, u32) {
-    let pid = kernel_core::current_pid().unwrap_or(0);
+    let Some(pid) = kernel_core::current_pid() else {
+        // Kernel context (no active user process).
+        return (0, 0, 0);
+    };
+    // Never impersonate host root `(0, 0)` or `nobody` `(65534, 65534)` for
+    // unmapped child user namespaces; send Linux `FUSE_INVALID_UID` (`u32::MAX`).
     if let Some((uid, gid)) = crate::context::active_operation_creds(pid) {
-        return (uid, gid, pid as u32);
+        return (uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX), pid as u32);
     }
-    let (uid, gid) = kernel_core::process::current_host_fsuid_fsgid().unwrap_or((0, 0));
+    let (uid, gid) = kernel_core::process::current_host_fsuid_fsgid_mapped()
+        .map(|(u, g)| (u.unwrap_or(u32::MAX), g.unwrap_or(u32::MAX)))
+        .unwrap_or((u32::MAX, u32::MAX));
     (uid, gid, pid as u32)
 }
 

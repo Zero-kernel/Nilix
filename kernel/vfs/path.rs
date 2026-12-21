@@ -1531,8 +1531,8 @@ fn rcu_walk_components(
         }
         if euid != 0
             && !crate::manager::permission_bits_allow_strict(
-                euid,
-                egid,
+                Some(euid),
+                Some(egid),
                 groups,
                 cur_dac.perm,
                 cur_dac.uid,
@@ -1951,13 +1951,17 @@ fn try_resolve_rcu_walk_context_inner(
         final_link
     };
 
-    // RCU-walk assumes `(fsuid == 0)` iff caller holds full DAC search caps.
-    // Whenever effective capabilities diverge (e.g. uid==0 with dropped
-    // CAP_DAC_OVERRIDE/CAP_DAC_READ_SEARCH, or non-root holding search caps),
-    // fall back to full `context.permits_dac` evaluation.
+    // RCU-walk requires mapped host `(fsuid, fsgid)` and assumes `(fsuid == 0)`
+    // iff caller holds full DAC search caps. Whenever credentials are unmapped
+    // (new user namespace) or effective capabilities diverge, fall back to full
+    // `context.permits_dac` evaluation.
+    let (Some(fsuid), Some(fsgid)) = (context.fsuid, context.fsgid) else {
+        crate::cache::record_rcu_walk_fallback();
+        return RcuWalkOutcome::Fallback;
+    };
     const CAP_DAC_OVERRIDE: u32 = 1;
     const CAP_DAC_READ_SEARCH: u32 = 2;
-    let fsuid_is_root = context.fsuid == 0;
+    let fsuid_is_root = fsuid == 0;
     if context.has_root_cap(CAP_DAC_OVERRIDE) != fsuid_is_root
         || context.has_root_cap(CAP_DAC_READ_SEARCH) != fsuid_is_root
     {
@@ -1977,8 +1981,8 @@ fn try_resolve_rcu_walk_context_inner(
         input,
         effective_final_link,
         flags.no_symlinks(),
-        context.fsuid,
-        context.fsgid,
+        fsuid,
+        fsgid,
         &context.groups,
         clear_expire,
         parent_out,
@@ -3224,8 +3228,8 @@ fn resolve_from_start_fast_tracked(
         if euid != 0 {
             let dac = current.inode.dac_meta()?;
             if !crate::manager::permission_bits_allow_strict(
-                euid,
-                egid,
+                Some(euid),
+                Some(egid),
                 &[],
                 dac.perm,
                 dac.uid,
@@ -3286,8 +3290,8 @@ fn resolve_from_start_fast_tracked(
                     if current.inode.is_dir() && euid != 0 {
                         let dac = current.inode.dac_meta()?;
                         if !crate::manager::permission_bits_allow_strict(
-                            euid,
-                            egid,
+                            Some(euid),
+                            Some(egid),
                             &[],
                             dac.perm,
                             dac.uid,
@@ -3360,8 +3364,8 @@ pub(crate) fn resolve_parent_abs_root_fast<'a>(
     if euid != 0 {
         let dac = parent.inode.dac_meta()?;
         if !crate::manager::permission_bits_allow_strict(
-            euid,
-            egid,
+            Some(euid),
+            Some(egid),
             &[],
             dac.perm,
             dac.uid,
@@ -4453,7 +4457,7 @@ fn resolve_at_inner(
                         .with_released_if(next.mount.fs.is_userspace_blocking(), || {
                             next.inode.stat()
                         })?;
-                    if sym_stat.uid != context.fsuid && sym_stat.uid != dir_stat.uid {
+                    if Some(sym_stat.uid) != context.fsuid && sym_stat.uid != dir_stat.uid {
                         return Err(FsError::PermDenied);
                     }
                 }

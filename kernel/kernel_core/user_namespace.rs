@@ -290,6 +290,14 @@ pub struct UserNamespace {
     /// for all tasks in this user namespace.
     setgroups_denied: AtomicBool,
 
+    /// Creator's effective UID/GID in `parent` at `unshare(CLONE_NEWUSER)` /
+    /// `clone(CLONE_NEWUSER)` time. Used strictly to authorize single-extent
+    /// self-mapping (`uid_map` / `gid_map`) from inside the newly created
+    /// namespace (matching Linux `user_namespace.owner`/`group` in
+    /// `new_idmap_permitted()`). `None` for root and synthetic test fixtures.
+    owner_parent_uid: Option<u32>,
+    owner_parent_gid: Option<u32>,
+
     _count_permit: Option<NamespaceCountPermit>,
 
     /// Exact heap charge for the namespace Arc allocation.
@@ -325,6 +333,8 @@ impl UserNamespace {
             uid_map_set: AtomicBool::new(true),
             gid_map_set: AtomicBool::new(true),
             setgroups_denied: AtomicBool::new(false),
+            owner_parent_uid: None,
+            owner_parent_gid: None,
             _count_permit: None,
             _arc_heap_charge: None,
         }
@@ -345,14 +355,37 @@ impl UserNamespace {
     /// * `MaxDepthExceeded` - Maximum nesting depth reached
     /// * `MaxNamespaces` - System-wide namespace limit reached
     pub fn new_child(parent: Arc<UserNamespace>) -> Result<Arc<Self>, UserNsError> {
-        Self::new_child_with_context(
+        Self::new_child_with_owner_and_context(
             parent,
+            None,
+            &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
+        )
+    }
+
+    /// Create a new child user namespace recording the creator's parent-namespace
+    /// effective `(uid, gid)` for Linux single-extent self-mapping after
+    /// `unshare(CLONE_NEWUSER)` / `clone(CLONE_NEWUSER)`.
+    pub fn new_child_with_owner(
+        parent: Arc<UserNamespace>,
+        owner_parent_ids: Option<(u32, u32)>,
+    ) -> Result<Arc<Self>, UserNsError> {
+        Self::new_child_with_owner_and_context(
+            parent,
+            owner_parent_ids,
             &NamespaceCreateContext::new(&USER_NS_COUNT, &NEXT_USER_NS_ID, MAX_USER_NS_COUNT),
         )
     }
 
     fn new_child_with_context(
         parent: Arc<UserNamespace>,
+        context: &NamespaceCreateContext,
+    ) -> Result<Arc<Self>, UserNsError> {
+        Self::new_child_with_owner_and_context(parent, None, context)
+    }
+
+    fn new_child_with_owner_and_context(
+        parent: Arc<UserNamespace>,
+        owner_parent_ids: Option<(u32, u32)>,
         context: &NamespaceCreateContext,
     ) -> Result<Arc<Self>, UserNsError> {
         // Check depth limit
@@ -387,6 +420,8 @@ impl UserNamespace {
                 uid_map_set: AtomicBool::new(false),
                 gid_map_set: AtomicBool::new(false),
                 setgroups_denied: AtomicBool::new(parent.is_setgroups_denied()),
+                owner_parent_uid: owner_parent_ids.map(|(uid, _)| uid),
+                owner_parent_gid: owner_parent_ids.map(|(_, gid)| gid),
                 _count_permit: Some(count_permit),
                 _arc_heap_charge: None,
             })
@@ -791,14 +826,31 @@ impl UserNamespace {
         // never bare `euid == 0`.
         let caller_is_namespace_root = has_required_cap;
         let caller_is_host_root = caller_user_ns.is_root() && has_required_cap;
-        self.ensure_parent_mapping_allowed(
+        self.ensure_parent_mapping_allowed_pair(
             mappings,
             kind,
             &caller_user_ns,
             caller_id,
+            caller_euid,
+            caller_egid,
             caller_is_namespace_root,
             caller_is_host_root,
         )
+    }
+
+    /// Translate `ns_id` one hop up into `self`'s parent namespace using `self`'s
+    /// local mapping table (returning `None` if unmapped).
+    fn map_id_to_parent_local(&self, ns_id: u32, kind: MappingKind) -> Option<u32> {
+        let table = match kind {
+            MappingKind::Uid => self.uid_map.read(),
+            MappingKind::Gid => self.gid_map.read(),
+        };
+        for m in table.iter() {
+            if ns_id >= m.ns_id && (ns_id - m.ns_id) < m.count {
+                return m.host_id.checked_add(ns_id - m.ns_id);
+            }
+        }
+        None
     }
 
     /// Validate the namespace-side authorization for a procfs map writer.
@@ -817,13 +869,89 @@ impl UserNamespace {
         caller_is_namespace_root: bool,
         caller_is_host_root: bool,
     ) -> Result<(), UserNsError> {
+        self.ensure_parent_mapping_allowed_pair(
+            mappings,
+            kind,
+            caller_user_ns,
+            caller_id,
+            caller_id,
+            caller_id,
+            caller_is_namespace_root,
+            caller_is_host_root,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_parent_mapping_allowed_pair(
+        &self,
+        mappings: &[UidGidMapping],
+        kind: MappingKind,
+        caller_user_ns: &Arc<UserNamespace>,
+        caller_id: u32,
+        caller_euid: u32,
+        caller_egid: u32,
+        caller_is_namespace_root: bool,
+        caller_is_host_root: bool,
+    ) -> Result<(), UserNsError> {
         if self.is_root() {
             return Err(UserNsError::PermissionDenied);
         }
 
         let parent = self.parent.as_ref().ok_or(UserNsError::PermissionDenied)?;
         if !caller_is_host_root && !Arc::ptr_eq(parent, caller_user_ns) {
-            return Err(UserNsError::PermissionDenied);
+            // Linux `new_idmap_permitted()`: after `unshare(CLONE_NEWUSER)` or
+            // `clone(CLONE_NEWUSER)`, a task inside the newly created namespace
+            // may publish a single-extent mapping of its creator's own parent
+            // UID/GID ONLY if the caller's own effective UID/GID in `parent`
+            // STILL matches the namespace creator's `(owner_parent_uid,
+            // owner_parent_gid)` (preventing another UID/GID added via a
+            // multi-entry map from stealing the creator's parent UID/GID),
+            // enforcing CVE-2014-8989 `setgroups="deny"` for `gid_map` and
+            // parent-range containment.
+            let self_in_target_ns = core::ptr::eq(self as *const Self, Arc::as_ptr(caller_user_ns));
+            if !self_in_target_ns {
+                return Err(UserNsError::PermissionDenied);
+            }
+            let (Some(owner_uid), Some(owner_gid)) = (self.owner_parent_uid, self.owner_parent_gid)
+            else {
+                return Err(UserNsError::PermissionDenied);
+            };
+            // In Nilix, `unshare(CLONE_NEWUSER)` preserves the creator's raw
+            // parent-namespace `(euid, egid)` in `Credentials` until an explicit
+            // `setuid`/`setgid` (whereas `setns` translates credentials and
+            // `set*id` rejects unmapped IDs). Thus a caller's ID matches the
+            // creator iff either its local translation equals the owner's parent
+            // ID, or it is still unmapped in `self` and equals the owner's raw
+            // parent ID. Any ID mapped to a different parent ID (e.g. a second
+            // UID/GID added via a multi-entry map) is strictly rejected.
+            let caller_matches_owner_uid =
+                match self.map_id_to_parent_local(caller_euid, MappingKind::Uid) {
+                    Some(mapped) => mapped == owner_uid,
+                    None => caller_euid == owner_uid,
+                };
+            let caller_matches_owner_gid =
+                match self.map_id_to_parent_local(caller_egid, MappingKind::Gid) {
+                    Some(mapped) => mapped == owner_gid,
+                    None => caller_egid == owner_gid,
+                };
+            if !caller_matches_owner_uid || !caller_matches_owner_gid {
+                return Err(UserNsError::PermissionDenied);
+            }
+            if matches!(kind, MappingKind::Gid) && !self.is_setgroups_denied() {
+                return Err(UserNsError::PermissionDenied);
+            }
+            if mappings.len() != 1 {
+                return Err(UserNsError::PermissionDenied);
+            }
+            let owner_parent_id = match kind {
+                MappingKind::Uid => owner_uid,
+                MappingKind::Gid => owner_gid,
+            };
+            let mapping = &mappings[0];
+            if mapping.count != 1 || mapping.host_id != owner_parent_id {
+                return Err(UserNsError::PermissionDenied);
+            }
+            return self.validate_parent_containment(mappings, kind);
         }
 
         if !caller_is_host_root && !caller_is_namespace_root {
@@ -1044,6 +1172,13 @@ pub fn init() -> Arc<UserNamespace> {
 /// * `MaxNamespaces` - System-wide namespace limit reached
 pub fn clone_user_namespace(parent: Arc<UserNamespace>) -> Result<Arc<UserNamespace>, UserNsError> {
     UserNamespace::new_child(parent)
+}
+
+pub fn clone_user_namespace_with_owner(
+    parent: Arc<UserNamespace>,
+    owner_parent_ids: Option<(u32, u32)>,
+) -> Result<Arc<UserNamespace>, UserNsError> {
+    UserNamespace::new_child_with_owner(parent, owner_parent_ids)
 }
 
 /// Get the root user namespace.
@@ -1499,5 +1634,147 @@ mod tests {
             Ok(())
         );
         assert!(child.gid_map_is_set());
+    }
+
+    #[test]
+    fn self_mapping_inside_child_user_namespace_enforces_owner_single_extent_and_cve_2014_8989() {
+        let root = root_user_namespace();
+        let child =
+            UserNamespace::new_child_with_owner(root.clone(), Some((1000, 1000))).expect("child");
+
+        // Multi-extent or non-owner host_id must be rejected from inside `child`.
+        assert_eq!(
+            child.set_uid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 2000,
+                    count: 1,
+                }],
+                &child,
+                1000,
+                true,
+                false,
+            ),
+            Err(UserNsError::PermissionDenied)
+        );
+        assert_eq!(
+            child.set_uid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 2,
+                }],
+                &child,
+                1000,
+                true,
+                false,
+            ),
+            Err(UserNsError::PermissionDenied)
+        );
+        // Single-extent mapping of creator's own parent UID succeeds from inside `child`.
+        assert_eq!(
+            child.set_uid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &child,
+                1000,
+                false,
+                false,
+            ),
+            Ok(())
+        );
+        // Second write still fails with MappingAlreadySet (single-write invariant).
+        assert_eq!(
+            child.set_uid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &child,
+                1000,
+                false,
+                false,
+            ),
+            Err(UserNsError::MappingAlreadySet)
+        );
+        // CVE-2014-8989: gid_map from inside `child` MUST fail before setgroups="deny".
+        let gid_self_map = alloc::vec![UidGidMapping {
+            ns_id: 0,
+            host_id: 1000,
+            count: 1,
+        }];
+        assert_eq!(
+            child.set_gid_map_from_parent(gid_self_map.clone(), &child, 1000, true, false),
+            Err(UserNsError::PermissionDenied)
+        );
+        assert!(child.set_setgroups_denied());
+        assert_eq!(
+            child.set_gid_map_from_parent(gid_self_map, &child, 1000, false, false),
+            Ok(())
+        );
+        // A sibling/unrelated user_ns still cannot self-map `child`.
+        let sibling =
+            UserNamespace::new_child_with_owner(root.clone(), Some((1000, 1000))).expect("sibling");
+        assert_eq!(
+            sibling.set_uid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &child,
+                1000,
+                true,
+                false,
+            ),
+            Err(UserNsError::PermissionDenied)
+        );
+
+        // P0-1 regression: after parent installs a multi-UID map (`0->0`, `1000->1000`)
+        // on a root-owned child user_ns, a non-creator task (uid=1000 inside the ns)
+        // MUST NOT be able to self-map the creator's parent GID 0 via `gid_map`.
+        let multi = UserNamespace::new_child_with_owner(root.clone(), Some((0, 0))).expect("multi");
+        multi
+            .set_uid_map_from_parent(
+                alloc::vec![
+                    UidGidMapping {
+                        ns_id: 0,
+                        host_id: 0,
+                        count: 1,
+                    },
+                    UidGidMapping {
+                        ns_id: 1000,
+                        host_id: 1000,
+                        count: 1,
+                    },
+                ],
+                &root,
+                0,
+                true,
+                true,
+            )
+            .expect("parent sets multi uid_map");
+        multi.set_setgroups_denied();
+        assert_eq!(
+            multi.ensure_parent_mapping_allowed_pair(
+                &[UidGidMapping {
+                    ns_id: 1000,
+                    host_id: 0,
+                    count: 1,
+                }],
+                MappingKind::Gid,
+                &multi,
+                1000,
+                1000,
+                0,
+                false,
+                false,
+            ),
+            Err(UserNsError::PermissionDenied)
+        );
     }
 }
