@@ -4038,7 +4038,6 @@ impl GlobalPageCache {
                     && reclaimed == 0
                     && !local_unevictable_probed
                     && lru.unevictable_count > 0
-                    && lru.sweep_phase == SweepPhase::Idle
                 {
                     budgeted_probe_reserve
                 } else {
@@ -4048,9 +4047,21 @@ impl GlobalPageCache {
                     self.select_persistent_candidate(&mut lru, remaining_budget)
                 } else if reserve > 0 && remaining_budget <= reserve {
                     local_unevictable_probed = true;
-                    let step = remaining_budget.min(lru.unevictable_count);
+                    let before_unev = lru.unevictable_count;
+                    let mut step = remaining_budget.min(lru.unevictable_count);
+                    if lru.sweep_phase == SweepPhase::Unevictable && lru.sweep_remaining > 0 {
+                        step = step.min(lru.sweep_remaining);
+                    }
                     let (cand, unev_extra) =
                         lru.detach_unevictable_reclaim_candidate(step, owner_cgroup_ids);
+                    if lru.sweep_phase == SweepPhase::Unevictable {
+                        lru.sweep_remaining = lru
+                            .sweep_remaining
+                            .saturating_sub(unev_extra.saturating_add(usize::from(cand.is_some())));
+                        if lru.unevictable_count < before_unev {
+                            self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (epoch counter)
+                        }
+                    }
                     let sel = match cand {
                         Some((idx, page, was_active)) => CandidateSelection::Candidate {
                             idx,
@@ -4134,7 +4145,6 @@ impl GlobalPageCache {
                         && reclaimed == 0
                         && !local_unevictable_probed
                         && lru.unevictable_count > 0
-                        && lru.sweep_phase == SweepPhase::Idle
                     {
                         budgeted_probe_reserve
                     } else {
@@ -4142,9 +4152,22 @@ impl GlobalPageCache {
                     };
                     let (sel, extra, prom) = if reserve > 0 && remaining_budget <= reserve {
                         local_unevictable_probed = true;
-                        let step = remaining_budget.min(lru.unevictable_count);
+                        let before_unev = lru.unevictable_count;
+                        let mut step = remaining_budget.min(lru.unevictable_count);
+                        if lru.sweep_phase == SweepPhase::Unevictable && lru.sweep_remaining > 0 {
+                            step = step.min(lru.sweep_remaining);
+                        }
                         let (cand, unev_extra) =
                             lru.detach_unevictable_reclaim_candidate(step, owner_cgroup_ids);
+                        if lru.sweep_phase == SweepPhase::Unevictable {
+                            lru.sweep_remaining = lru.sweep_remaining.saturating_sub(
+                                unev_extra.saturating_add(usize::from(cand.is_some())),
+                            );
+                            if lru.unevictable_count < before_unev {
+                                // lint-fetch-add: allow (epoch counter)
+                                self.sweep_epoch.fetch_add(1, Ordering::Release);
+                            }
+                        }
                         let sel = match cand {
                             Some((idx, page, was_active)) => CandidateSelection::Candidate {
                                 idx,
@@ -4388,7 +4411,6 @@ impl GlobalPageCache {
                         && isolated_len == 0
                         && !local_unevictable_probed
                         && lru.unevictable_count > 0
-                        && lru.sweep_phase == SweepPhase::Idle
                     {
                         budgeted_probe_reserve
                     } else {
@@ -4396,9 +4418,22 @@ impl GlobalPageCache {
                     };
                     if reserve > 0 && rem_overall <= reserve {
                         local_unevictable_probed = true;
-                        let step = rem_overall.min(lru.unevictable_count);
+                        let before_unev = lru.unevictable_count;
+                        let mut step = rem_overall.min(lru.unevictable_count);
+                        if lru.sweep_phase == SweepPhase::Unevictable && lru.sweep_remaining > 0 {
+                            step = step.min(lru.sweep_remaining);
+                        }
                         let (cand, unev_extra) =
                             lru.detach_unevictable_reclaim_candidate(step, None);
+                        if lru.sweep_phase == SweepPhase::Unevictable {
+                            lru.sweep_remaining = lru.sweep_remaining.saturating_sub(
+                                unev_extra.saturating_add(usize::from(cand.is_some())),
+                            );
+                            if lru.unevictable_count < before_unev {
+                                // lint-fetch-add: allow (epoch counter)
+                                self.sweep_epoch.fetch_add(1, Ordering::Release);
+                            }
+                        }
                         scanned = scanned.saturating_add(unev_extra);
                         lock_extra = lock_extra.saturating_add(unev_extra);
                         if let Some((idx, page, was_active)) = cand {
@@ -9524,5 +9559,60 @@ mod tests {
         cache.retire_inode(0x9601);
         cache.retire_inode(0x9602);
         assert_eq!(cache.stats().nr_pages, 0);
+
+        // Part 2: An unfinished buddy allocator `shrink_nonblocking(32)` sweep
+        // across 256 memory.min-protected Inactive pages leaves `sweep_phase`
+        // non-idle (`SweepPhase::Inactive`). Subsequent 64-scan kswapd pressure
+        // rounds MUST still run the reserved quarantine probe and evict a newly
+        // unpinned clean page in Unevictable.
+        let cache2 = GlobalPageCache::new_with_explicit_cap(300);
+        cache2.register_memcg_protection_hooks(check_min, noop_low_breach);
+
+        let p_quar = find_or_create_page_in(
+            &cache2,
+            0x9603,
+            0,
+            0,
+            |_, _| true,
+            noop_uncharge,
+            || Some(0xF2_0000),
+        )
+        .expect("insert quarantined page");
+        p_quar.set_state(PageState::Uptodate);
+        assert_eq!(cache2.shrink(1), 0);
+        assert_eq!(cache2.unevictable_count(), 1);
+
+        for i in 0..256u64 {
+            let p = find_or_create_page_in(
+                &cache2,
+                0x9604,
+                i,
+                4129,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0xF3_0000 + i),
+            )
+            .expect("insert protected page");
+            p.set_state(PageState::Uptodate);
+            drop(p);
+        }
+
+        // Unpin the quarantined page, then run a partial persistent allocator
+        // sweep (128 of 256 protected Inactive pages) leaving sweep_phase non-idle.
+        drop(p_quar);
+        assert_eq!(cache2.shrink_nonblocking(32), (0, true));
+        assert!(cache2.lru.lock().sweep_phase == SweepPhase::Inactive);
+
+        // Next 64-scan kswapd round must still probe Unevictable and evict the
+        // clean unpinned page while sparing all 256 memory.min pages.
+        let kswapd_out = cache2.shrink_nonblocking_budgeted_with_low(1, 64, false, false);
+        assert_eq!(kswapd_out.reclaimed, 1);
+        assert!(kswapd_out.scanned <= 64);
+        assert!(cache2.find_get_page(0x9603, 0).is_none());
+        assert_eq!(cache2.stats().nr_pages, 256);
+
+        cache2.retire_inode(0x9603);
+        cache2.retire_inode(0x9604);
+        assert_eq!(cache2.stats().nr_pages, 0);
     }
 }
