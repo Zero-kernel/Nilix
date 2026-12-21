@@ -111,11 +111,13 @@ pub const BPF_FUNC_PROBE_READ_USER: i32 = 112;
 pub const BPF_FUNC_PROBE_READ_KERNEL: i32 = 113;
 pub const BPF_FUNC_PROBE_READ_USER_STR: i32 = 114;
 pub const BPF_FUNC_PROBE_READ_KERNEL_STR: i32 = 115;
+pub const BPF_FUNC_KTIME_GET_BOOT_NS: i32 = 125;
 pub const BPF_FUNC_RINGBUF_OUTPUT: i32 = 130;
 pub const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
 pub const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 pub const BPF_FUNC_RINGBUF_DISCARD: i32 = 133;
 pub const BPF_FUNC_RINGBUF_QUERY: i32 = 134;
+pub const BPF_FUNC_KTIME_GET_COARSE_NS: i32 = 160;
 pub const BPF_FUNC_LOOP: i32 = 181;
 
 // BPF map type constants (mirrored from syscall/uring_security.rs)
@@ -1867,6 +1869,8 @@ where
                                 state.cur_mut().regs[0] = RegState::scalar_range(0, 4);
                             }
                             BPF_FUNC_KTIME_GET_NS
+                            | BPF_FUNC_KTIME_GET_BOOT_NS
+                            | BPF_FUNC_KTIME_GET_COARSE_NS
                             | BPF_FUNC_GET_PRANDOM_U32
                             | BPF_FUNC_GET_SMP_PROCESSOR_ID
                             | BPF_FUNC_GET_CURRENT_PID_TGID
@@ -3988,7 +3992,9 @@ fn helper_fn_address(helper_id: i32) -> Option<u64> {
         BPF_FUNC_MAP_UPDATE_ELEM => Some(jit_helper_map_update as *const () as usize as u64),
         BPF_FUNC_MAP_DELETE_ELEM => Some(jit_helper_map_delete as *const () as usize as u64),
         BPF_FUNC_PROBE_READ => Some(jit_helper_probe_read as *const () as usize as u64),
-        BPF_FUNC_KTIME_GET_NS => Some(jit_helper_ktime_get_ns as *const () as usize as u64),
+        BPF_FUNC_KTIME_GET_NS | BPF_FUNC_KTIME_GET_BOOT_NS | BPF_FUNC_KTIME_GET_COARSE_NS => {
+            Some(jit_helper_ktime_get_ns as *const () as usize as u64)
+        }
         BPF_FUNC_GET_PRANDOM_U32 => Some(jit_helper_get_prandom_u32 as *const () as usize as u64),
         BPF_FUNC_GET_SMP_PROCESSOR_ID => {
             Some(jit_helper_get_smp_processor_id as *const () as usize as u64)
@@ -4337,7 +4343,9 @@ fn interpret_ebpf_at(
                         BPF_FUNC_PROBE_READ => jit_helper_probe_read(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
-                        BPF_FUNC_KTIME_GET_NS => jit_helper_ktime_get_ns(
+                        BPF_FUNC_KTIME_GET_NS
+                        | BPF_FUNC_KTIME_GET_BOOT_NS
+                        | BPF_FUNC_KTIME_GET_COARSE_NS => jit_helper_ktime_get_ns(
                             regs[1], regs[2], regs[3], regs[4], regs[5], env_ptr,
                         ),
                         BPF_FUNC_GET_PRANDOM_U32 => jit_helper_get_prandom_u32(
@@ -6087,6 +6095,22 @@ mod tests {
         let ctx = [0u8; BPF_STATIC_CTX_SIZE];
         let mut env = BpfExecEnv::new(&[], 1000, 99, 1000);
         assert_eq!(interpret_ebpf(&verified, &ctx, &mut env), 1056);
+
+        // Verify `BPF_FUNC_KTIME_GET_BOOT_NS` (125) and `BPF_FUNC_KTIME_GET_COARSE_NS` (160)
+        // pass verification, JIT codegen, and interpreter execution.
+        let ktime_ext_raw = [
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_BOOT_NS),
+            insn(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_COARSE_NS),
+            insn(BPF_ALU64 | BPF_ADD | BPF_X, 0, 6, 0, 0),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let verified_ktime =
+            verify_ebpf_program(&ktime_ext_raw, |_| Err(SyscallError::EBADF), None)
+                .expect("ktime_get_boot_ns + ktime_get_coarse_ns must verify");
+        let jit_ktime = jit_compile_x86_64(&verified_ktime).expect("ktime JIT codegen");
+        assert!(jit_ktime.len() > 16);
+        assert_eq!(interpret_ebpf(&verified_ktime, &ctx, &mut env), 2000);
     }
 
     #[test]

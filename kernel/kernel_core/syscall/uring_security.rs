@@ -12852,9 +12852,16 @@ const BPF_MAP_GET_NEXT_ID: i32 = 12;
 const BPF_PROG_GET_FD_BY_ID: i32 = 13;
 const BPF_MAP_GET_FD_BY_ID: i32 = 14;
 const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
+const BPF_PROG_QUERY: i32 = 16;
 const BPF_BTF_LOAD: i32 = 18;
 const BPF_BTF_GET_FD_BY_ID: i32 = 19;
+const BPF_MAP_LOOKUP_AND_DELETE_ELEM: i32 = 21;
+const BPF_MAP_FREEZE: i32 = 22;
 const BPF_BTF_GET_NEXT_ID: i32 = 23;
+const BPF_MAP_LOOKUP_BATCH: i32 = 24;
+const BPF_MAP_LOOKUP_AND_DELETE_BATCH: i32 = 25;
+const BPF_MAP_UPDATE_BATCH: i32 = 26;
+const BPF_MAP_DELETE_BATCH: i32 = 27;
 const BPF_LINK_CREATE: i32 = 28;
 const BPF_LINK_UPDATE: i32 = 29;
 const BPF_LINK_GET_FD_BY_ID: i32 = 30;
@@ -12920,6 +12927,9 @@ const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
 const BPF_F_REPLACE: u32 = 1 << 2;
 const BPF_F_RDONLY: u32 = 1 << 3;
 const BPF_F_WRONLY: u32 = 1 << 4;
+const BPF_F_RDONLY_PROG: u32 = 1 << 7;
+const BPF_F_WRONLY_PROG: u32 = 1 << 8;
+const BPF_F_QUERY_EFFECTIVE: u32 = 1 << 0;
 
 const BPF_MAX_XDP_ATTACHMENTS: usize = 64;
 const BPF_MAX_CGROUP_ATTACHMENTS: usize = 128;
@@ -14250,6 +14260,8 @@ pub struct BpfMapState {
     pub owner_prog_type: AtomicU32,
     /// Network namespace ID in which this map was created (enforced for `DEVMAP`).
     pub owner_net_ns_id: u64,
+    /// Permanently frozen via `BPF_MAP_FREEZE` (blocks all userspace mutations with `EPERM`).
+    pub frozen: AtomicBool,
     pub entries: spin::Mutex<mm::AdmittedVec<(mm::AdmittedVec<u8>, mm::AdmittedVec<u8>)>>,
     pub prog_slots: spin::Mutex<mm::AdmittedVec<Option<Arc<BpfProgState>>>>,
     pub ringbuf: spin::Once<BpfRingBufBacking>,
@@ -14358,6 +14370,23 @@ impl BpfMapState {
         }
     }
 
+    #[inline]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    /// Permanently freeze this map against userspace mutations (`BPF_MAP_FREEZE`),
+    /// serializing against in-flight userspace writers via the map's backing lock.
+    pub fn freeze(&self) {
+        if self.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+            let _slots = self.prog_slots.lock();
+            self.frozen.store(true, Ordering::Release);
+        } else {
+            let _entries = self.entries.lock();
+            self.frozen.store(true, Ordering::Release);
+        }
+    }
+
     /// Update a `BPF_MAP_TYPE_PROG_ARRAY` slot at `index` with `prog`, dropping any
     /// displaced program strictly outside `self.prog_slots.lock()`.
     pub fn update_prog_slot(
@@ -14378,6 +14407,9 @@ impl BpfMapState {
             // drops `uref` 1 -> 0 and drains `prog_slots` (P1-2).
             if self.uref.load(Ordering::Acquire) == 0 {
                 return Err(SyscallError::EBADF);
+            }
+            if self.frozen.load(Ordering::Acquire) {
+                return Err(SyscallError::EPERM);
             }
             let slot = slots
                 .as_mut_slice()
@@ -14406,6 +14438,9 @@ impl BpfMapState {
         }
         let old = {
             let mut slots = self.prog_slots.lock();
+            if self.frozen.load(Ordering::Acquire) {
+                return Err(SyscallError::EPERM);
+            }
             slots
                 .as_mut_slice()
                 .get_mut(index as usize)
@@ -14502,6 +14537,118 @@ impl BpfMapState {
         }
     }
 
+    /// Atomically look up `key`, copy its full stored value into `out`, and
+    /// remove the entry from a hash map (`BPF_MAP_LOOKUP_AND_DELETE_ELEM`).
+    /// Drops removed buffers strictly outside `self.entries.lock()`.
+    fn lookup_and_delete_full_copy(&self, key: &[u8], out: &mut [u8]) -> Result<(), SyscallError> {
+        if !matches!(
+            self.map_type,
+            BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+        ) {
+            return Err(SyscallError::EOPNOTSUPP);
+        }
+        if key.len() != self.key_size as usize || out.len() != self.storage_val_size() {
+            return Err(SyscallError::EINVAL);
+        }
+        let (removed, retired_cap) = {
+            let mut entries = self.entries.lock();
+            if self.frozen.load(Ordering::Acquire) {
+                return Err(SyscallError::EPERM);
+            }
+            let Some(pos) = entries
+                .as_slice()
+                .iter()
+                .position(|(k, _)| k.as_slice() == key)
+            else {
+                return Err(SyscallError::ENOENT);
+            };
+            out.copy_from_slice(entries.as_slice()[pos].1.as_slice());
+            let removed = entries.remove_retaining_capacity(pos);
+            let retired_cap = entries.take_empty_capacity();
+            (removed, retired_cap)
+        };
+        drop(removed);
+        drop(retired_cap);
+        Ok(())
+    }
+
+    /// Fetch the next entry for `BPF_MAP_LOOKUP_BATCH` / `BPF_MAP_LOOKUP_AND_DELETE_BATCH`
+    /// starting at opaque `cursor`, copying `(key_out, val_out)` and returning `Ok(Some(next_cursor))`
+    /// or `Ok(None)` once the map is exhausted.
+    fn batch_lookup_step(
+        &self,
+        cursor: u32,
+        delete: bool,
+        key_out: &mut [u8],
+        val_out: &mut [u8],
+    ) -> Result<Option<u32>, SyscallError> {
+        if self.map_type == BPF_MAP_TYPE_RINGBUF {
+            return Err(SyscallError::EINVAL);
+        }
+        if key_out.len() != self.key_size as usize || val_out.len() != self.storage_val_size() {
+            return Err(SyscallError::EINVAL);
+        }
+        if delete {
+            if !matches!(
+                self.map_type,
+                BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+            ) {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let (removed, retired_cap) = {
+                let mut entries = self.entries.lock();
+                if self.frozen.load(Ordering::Acquire) {
+                    return Err(SyscallError::EPERM);
+                }
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                key_out.copy_from_slice(entries.as_slice()[0].0.as_slice());
+                val_out.copy_from_slice(entries.as_slice()[0].1.as_slice());
+                let removed = entries.remove_retaining_capacity(0);
+                let retired_cap = entries.take_empty_capacity();
+                (removed, retired_cap)
+            };
+            drop(removed);
+            drop(retired_cap);
+            return Ok(Some(0));
+        }
+
+        if self.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+            let mut idx = cursor;
+            while idx < self.max_entries {
+                if let Some(pid) = self.lookup_prog_slot_id(idx) {
+                    key_out.copy_from_slice(&idx.to_ne_bytes());
+                    val_out.copy_from_slice(&pid.to_ne_bytes());
+                    return Ok(Some(idx.saturating_add(1)));
+                }
+                idx = idx.saturating_add(1);
+            }
+            return Ok(None);
+        }
+
+        if self.is_array_like() {
+            if cursor >= self.max_entries {
+                return Ok(None);
+            }
+            let kbytes = cursor.to_ne_bytes();
+            key_out.copy_from_slice(&kbytes);
+            if !self.lookup_full_copy(&kbytes, val_out) {
+                return Ok(None);
+            }
+            return Ok(Some(cursor.saturating_add(1)));
+        }
+
+        // Hash-family non-deleting batch lookup: read in place without mutating LRU order.
+        let entries = self.entries.lock();
+        let Some((k, v)) = entries.as_slice().get(cursor as usize) else {
+            return Ok(None);
+        };
+        key_out.copy_from_slice(k.as_slice());
+        val_out.copy_from_slice(v.as_slice());
+        Ok(Some(cursor.saturating_add(1)))
+    }
+
     /// Update or insert a map entry using detached prepare/publish so zero heap
     /// allocations or deallocations happen while holding `self.entries.lock()`.
     fn update_owned(
@@ -14509,6 +14656,7 @@ impl BpfMapState {
         key_owned: mm::AdmittedVec<u8>,
         val_owned: mm::AdmittedVec<u8>,
         flags: u64,
+        check_frozen: bool,
     ) -> Result<(), SyscallError> {
         if flags > BPF_EXIST
             || key_owned.len() != self.key_size as usize
@@ -14546,67 +14694,71 @@ impl BpfMapState {
             let mut need_cap = 0usize;
             let res = {
                 let mut entries = self.entries.lock();
-                let key_bytes = key_opt.as_ref().unwrap().as_slice();
-                if let Some(pos) = entries
-                    .as_slice()
-                    .iter()
-                    .position(|(k, _)| k.as_slice() == key_bytes)
-                {
-                    if flags == BPF_NOEXIST {
-                        Some(Err(SyscallError::EEXIST))
-                    } else {
-                        let new_val = val_opt.take().unwrap();
-                        if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
-                            if let Some((existing_k, old_v)) =
-                                entries.remove_retaining_capacity(pos)
-                            {
-                                drop_val = Some(old_v);
-                                let _ = entries.push_reserved((existing_k, new_val));
-                            }
-                        } else {
-                            drop_val = Some(core::mem::replace(
-                                &mut entries.as_mut_slice()[pos].1,
-                                new_val,
-                            ));
-                        }
-                        Some(Ok(()))
-                    }
-                } else if flags == BPF_EXIST && !self.is_array_like() {
-                    Some(Err(SyscallError::ENOENT))
-                } else if entries.len() >= self.max_entries as usize {
-                    if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
-                        drop_pair = entries.remove_retaining_capacity(0);
-                        let k = key_opt.take().unwrap();
-                        let v = val_opt.take().unwrap();
-                        let _ = entries.push_reserved((k, v));
-                        Some(Ok(()))
-                    } else {
-                        Some(Err(SyscallError::E2BIG))
-                    }
+                if check_frozen && self.frozen.load(Ordering::Acquire) {
+                    Some(Err(SyscallError::EPERM))
                 } else {
-                    let required = entries.len() + 1;
-                    if entries.capacity() < required {
-                        if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
-                            let prep = prepared.take().unwrap();
-                            match entries.install_prepared_deferred(prep) {
-                                Ok(old) => {
-                                    retired_cap = Some(old);
-                                    let k = key_opt.take().unwrap();
-                                    let v = val_opt.take().unwrap();
-                                    let _ = entries.push_reserved((k, v));
-                                    Some(Ok(()))
-                                }
-                                Err(_) => Some(Err(SyscallError::ENOMEM)),
-                            }
+                    let key_bytes = key_opt.as_ref().unwrap().as_slice();
+                    if let Some(pos) = entries
+                        .as_slice()
+                        .iter()
+                        .position(|(k, _)| k.as_slice() == key_bytes)
+                    {
+                        if flags == BPF_NOEXIST {
+                            Some(Err(SyscallError::EEXIST))
                         } else {
-                            need_cap = required;
-                            None
+                            let new_val = val_opt.take().unwrap();
+                            if self.map_type == BPF_MAP_TYPE_LRU_HASH && pos + 1 < entries.len() {
+                                if let Some((existing_k, old_v)) =
+                                    entries.remove_retaining_capacity(pos)
+                                {
+                                    drop_val = Some(old_v);
+                                    let _ = entries.push_reserved((existing_k, new_val));
+                                }
+                            } else {
+                                drop_val = Some(core::mem::replace(
+                                    &mut entries.as_mut_slice()[pos].1,
+                                    new_val,
+                                ));
+                            }
+                            Some(Ok(()))
+                        }
+                    } else if flags == BPF_EXIST && !self.is_array_like() {
+                        Some(Err(SyscallError::ENOENT))
+                    } else if entries.len() >= self.max_entries as usize {
+                        if self.map_type == BPF_MAP_TYPE_LRU_HASH && !entries.is_empty() {
+                            drop_pair = entries.remove_retaining_capacity(0);
+                            let k = key_opt.take().unwrap();
+                            let v = val_opt.take().unwrap();
+                            let _ = entries.push_reserved((k, v));
+                            Some(Ok(()))
+                        } else {
+                            Some(Err(SyscallError::E2BIG))
                         }
                     } else {
-                        let k = key_opt.take().unwrap();
-                        let v = val_opt.take().unwrap();
-                        let _ = entries.push_reserved((k, v));
-                        Some(Ok(()))
+                        let required = entries.len() + 1;
+                        if entries.capacity() < required {
+                            if prepared.as_ref().is_some_and(|p| p.capacity() >= required) {
+                                let prep = prepared.take().unwrap();
+                                match entries.install_prepared_deferred(prep) {
+                                    Ok(old) => {
+                                        retired_cap = Some(old);
+                                        let k = key_opt.take().unwrap();
+                                        let v = val_opt.take().unwrap();
+                                        let _ = entries.push_reserved((k, v));
+                                        Some(Ok(()))
+                                    }
+                                    Err(_) => Some(Err(SyscallError::ENOMEM)),
+                                }
+                            } else {
+                                need_cap = required;
+                                None
+                            }
+                        } else {
+                            let k = key_opt.take().unwrap();
+                            let v = val_opt.take().unwrap();
+                            let _ = entries.push_reserved((k, v));
+                            Some(Ok(()))
+                        }
                     }
                 }
             };
@@ -14762,7 +14914,7 @@ impl BpfMapState {
 
     /// Delete a key from a `HASH`/`PERCPU_HASH`/`LRU_HASH` map with deferred drops strictly
     /// outside `self.entries.lock()`.
-    fn delete_key_res(&self, key: &[u8]) -> Result<(), SyscallError> {
+    fn delete_key_res(&self, key: &[u8], check_frozen: bool) -> Result<(), SyscallError> {
         if !matches!(
             self.map_type,
             BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
@@ -14772,6 +14924,9 @@ impl BpfMapState {
         }
         let (removed, retired_cap) = {
             let mut entries = self.entries.lock();
+            if check_frozen && self.frozen.load(Ordering::Acquire) {
+                return Err(SyscallError::EPERM);
+            }
             let Some(pos) = entries
                 .as_slice()
                 .iter()
@@ -15245,14 +15400,14 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         else {
             return SyscallError::ENOMEM as i64;
         };
-        match self.update_owned(key_owned, val_owned, flags) {
+        match self.update_owned(key_owned, val_owned, flags, false) {
             Ok(()) => 0,
             Err(e) => e as i64,
         }
     }
 
     fn delete_key(&self, key: &[u8]) -> i64 {
-        match self.delete_key_res(key) {
+        match self.delete_key_res(key, false) {
             Ok(()) => 0,
             Err(e) => e as i64,
         }
@@ -16139,6 +16294,74 @@ fn detach_bpf_link(link_id: u32, target: BpfAttachTarget) -> bool {
     found
 }
 
+/// Query attached BPF programs for `BPF_PROG_QUERY`, returning
+/// `(attach_flags, vec_of_(prog_id, entry_flags))`.
+///
+/// For `CgroupInet` with `BPF_F_QUERY_EFFECTIVE`, walks the cgroup ancestor
+/// hierarchy in the same root-to-leaf order as `eval_cgroup_inet_hooks` and
+/// returns `attach_flags = 0` (matching Linux `cgroup_bpf_prog_query`).
+fn query_bpf_attachments(
+    target: BpfAttachTarget,
+    query_flags: u32,
+) -> Result<(u32, mm::AdmittedVec<(u32, u32)>), SyscallError> {
+    if (query_flags & !BPF_F_QUERY_EFFECTIVE) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut results: mm::AdmittedVec<(u32, u32)> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut out_attach_flags = 0u32;
+    match target {
+        BpfAttachTarget::CgroupInet {
+            cgroup_id,
+            attach_type,
+        } => {
+            if (query_flags & BPF_F_QUERY_EFFECTIVE) != 0 {
+                let mut chain = [0u64; crate::cgroup::MAX_CGROUP_DEPTH as usize + 1];
+                let chain_len = crate::cgroup::cgroup_ancestor_chain_leaf(cgroup_id, &mut chain);
+                let reg = BPF_ATTACHMENTS.read();
+                for &cid in chain[..chain_len].iter().rev() {
+                    let cur_target = BpfAttachTarget::CgroupInet {
+                        cgroup_id: cid,
+                        attach_type,
+                    };
+                    for entry in reg.cgroup.as_slice() {
+                        if entry.target == cur_target {
+                            results
+                                .try_push((entry.prog.id, entry.flags))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                    }
+                }
+            } else {
+                let reg = BPF_ATTACHMENTS.read();
+                for entry in reg.cgroup.as_slice() {
+                    if entry.target == target {
+                        out_attach_flags |= entry.flags;
+                        results
+                            .try_push((entry.prog.id, entry.flags))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+            }
+        }
+        BpfAttachTarget::Xdp { .. } => {
+            if query_flags != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let reg = BPF_ATTACHMENTS.read();
+            for entry in reg.xdp.as_slice() {
+                if entry.target == target {
+                    out_attach_flags |= entry.flags;
+                    results
+                        .try_push((entry.prog.id, entry.flags))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+        }
+        BpfAttachTarget::Tracing { .. } => return Err(SyscallError::EINVAL),
+    }
+    Ok((out_attach_flags, results))
+}
+
 fn update_bpf_link_prog(
     link_id: u32,
     target: BpfAttachTarget,
@@ -16639,7 +16862,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 _ => return Err(SyscallError::EINVAL),
             }
-            if (map_flags & BPF_F_RDONLY) != 0 && (map_flags & BPF_F_WRONLY) != 0 {
+            if ((map_flags & BPF_F_RDONLY) != 0 && (map_flags & BPF_F_WRONLY) != 0)
+                || ((map_flags & BPF_F_RDONLY_PROG) != 0 && (map_flags & BPF_F_WRONLY_PROG) != 0)
+            {
                 return Err(SyscallError::EINVAL);
             }
             let can_read = (map_flags & BPF_F_WRONLY) == 0;
@@ -16712,6 +16937,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 uref: AtomicUsize::new(0),
                 owner_prog_type: AtomicU32::new(0),
                 owner_net_ns_id,
+                frozen: AtomicBool::new(false),
                 entries: spin::Mutex::new(entries),
                 prog_slots: spin::Mutex::new(prog_slots),
                 ringbuf: ringbuf_once,
@@ -16803,7 +17029,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                     return Err(SyscallError::EINVAL);
                 }
             }
-            st.update_owned(key, val, flags)?;
+            st.update_owned(key, val, flags, true)?;
             Ok(0)
         }
         BPF_MAP_DELETE_ELEM => {
@@ -16821,14 +17047,27 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 let mut raw_idx = [0u8; 4];
                 copy_from_user(&mut raw_idx, key_ptr)?;
                 let idx = u32::from_ne_bytes(raw_idx);
-                if idx >= st.max_entries {
+                if st.map_type == BPF_MAP_TYPE_DEVMAP {
+                    if !current_has_root_cap(CAP_NET_ADMIN)?
+                        && !current_has_root_cap(CAP_SYS_ADMIN)?
+                    {
+                        return Err(SyscallError::EPERM);
+                    }
+                    let caller_ns_id = crate::net_namespace::current_or_root_net_ns().id().raw();
+                    if caller_ns_id != st.owner_net_ns_id {
+                        return Err(SyscallError::EPERM);
+                    }
+                    if idx >= st.max_entries {
+                        return Err(SyscallError::EINVAL);
+                    }
+                } else if idx >= st.max_entries || (idx as usize) >= cpu_local::MAX_CPUS {
                     return Err(SyscallError::EINVAL);
                 }
                 let k = mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &raw_idx)
                     .map_err(|_| SyscallError::ENOMEM)?;
                 let v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                st.update_owned(k, v, BPF_ANY)?;
+                st.update_owned(k, v, BPF_ANY, true)?;
                 return Ok(0);
             }
             if !matches!(
@@ -16841,7 +17080,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
                     .map_err(|_| SyscallError::ENOMEM)?;
             copy_from_user(key.as_mut_slice(), key_ptr)?;
-            st.delete_key_res(key.as_slice())?;
+            st.delete_key_res(key.as_slice(), true)?;
             Ok(0)
         }
         BPF_MAP_GET_NEXT_KEY => {
@@ -17025,7 +17264,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let verify_res = crate::ebpf::verify_ebpf_program_with_options(
                 insns.as_slice(),
                 |map_fd| {
-                    let (map_state, can_read, can_write) = get_bpf_map_file_access(map_fd)?;
+                    let (map_state, fd_can_read, fd_can_write) = get_bpf_map_file_access(map_fd)?;
+                    let can_read = fd_can_read && (map_state.map_flags & BPF_F_WRONLY_PROG) == 0;
+                    let can_write = fd_can_write && (map_state.map_flags & BPF_F_RDONLY_PROG) == 0;
                     if map_state.map_type == BPF_MAP_TYPE_DEVMAP
                         && map_state.owner_net_ns_id != prog_net_ns_id
                     {
@@ -17970,6 +18211,445 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             copy_to_user(out_ptr, &next_id.to_ne_bytes())?;
             Ok(0)
         }
+        BPF_MAP_FREEZE => {
+            if attr.raw[4..].iter().any(|&b| b != 0) {
+                return Err(SyscallError::EINVAL);
+            }
+            let map_fd = attr.u32_at(0) as i32;
+            let st = get_bpf_map_state_with_access(map_fd, false, true)?;
+            st.freeze();
+            Ok(0)
+        }
+        BPF_MAP_LOOKUP_AND_DELETE_ELEM => {
+            let map_fd = attr.u32_at(0) as i32;
+            let key_ptr = attr.u64_at(8) as *const u8;
+            let val_ptr = attr.u64_at(16) as *mut u8;
+            let flags = attr.u64_at(24);
+            if flags != 0 || attr.raw[32..].iter().any(|&b| b != 0) {
+                return Err(SyscallError::EINVAL);
+            }
+            let st = get_bpf_map_state_with_access(map_fd, true, true)?;
+            if !matches!(
+                st.map_type,
+                BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+            ) {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            if st.is_frozen() {
+                return Err(SyscallError::EPERM);
+            }
+            let val_len = st.storage_val_size();
+            if val_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            validate_user_ptr_mut(val_ptr, val_len)?;
+            let mut key =
+                mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, st.key_size as usize)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let mut val = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, val_len)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            copy_from_user(key.as_mut_slice(), key_ptr)?;
+            st.lookup_and_delete_full_copy(key.as_slice(), val.as_mut_slice())?;
+            copy_to_user(val_ptr, val.as_slice())?;
+            Ok(0)
+        }
+        BPF_PROG_QUERY => {
+            if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+                return Err(SyscallError::EPERM);
+            }
+            let target_raw = attr.u32_at(0);
+            let attach_type = attr.u32_at(4);
+            let query_flags = attr.u32_at(8);
+            let prog_ids_ptr = attr.u64_at(16) as *mut u8;
+            let in_cnt = attr.u32_at(24) as usize;
+            let prog_attach_flags_ptr = if size >= 40 {
+                attr.u64_at(32) as *mut u8
+            } else {
+                core::ptr::null_mut()
+            };
+            if (query_flags & !BPF_F_QUERY_EFFECTIVE) != 0
+                || attr.raw[28..32].iter().any(|&b| b != 0)
+                || attr.raw[64..].iter().any(|&b| b != 0)
+            {
+                return Err(SyscallError::EINVAL);
+            }
+            if attr.u64_at(40) != 0 || attr.u64_at(48) != 0 {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            if in_cnt > 0 && prog_ids_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let target = match attach_type {
+                BPF_CGROUP_INET_INGRESS | BPF_CGROUP_INET_EGRESS => {
+                    let cb = get_vfs_bpf_callbacks()?;
+                    let cgroup_id = (cb.cgroup_id_from_fd)(target_raw as i32)?;
+                    BpfAttachTarget::CgroupInet {
+                        cgroup_id,
+                        attach_type,
+                    }
+                }
+                BPF_XDP => {
+                    let net_ns_id = validate_xdp_ifindex_in_caller_netns(target_raw)?;
+                    BpfAttachTarget::Xdp {
+                        net_ns_id,
+                        ifindex: target_raw,
+                    }
+                }
+                _ => return Err(SyscallError::EINVAL),
+            };
+            let (out_attach_flags, matches) = query_bpf_attachments(target, query_flags)?;
+            let total_cnt = matches.len();
+            if size >= 16 {
+                let out_flags_ptr = (attr_ptr as usize)
+                    .checked_add(12)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(out_flags_ptr, &out_attach_flags.to_ne_bytes())?;
+            }
+            if size >= 28 {
+                let out_cnt_ptr = (attr_ptr as usize)
+                    .checked_add(24)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(out_cnt_ptr, &(total_cnt as u32).to_ne_bytes())?;
+            }
+            let copy_cnt = in_cnt.min(total_cnt);
+            for (i, &(pid_val, pflags)) in matches.as_slice().iter().take(copy_cnt).enumerate() {
+                let off = i.checked_mul(4).ok_or(SyscallError::EFAULT)?;
+                let dst_id = (prog_ids_ptr as usize)
+                    .checked_add(off)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                copy_to_user(dst_id, &pid_val.to_ne_bytes())?;
+                if !prog_attach_flags_ptr.is_null() {
+                    let dst_fl = (prog_attach_flags_ptr as usize)
+                        .checked_add(off)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    copy_to_user(dst_fl, &pflags.to_ne_bytes())?;
+                }
+            }
+            if in_cnt > 0 && in_cnt < total_cnt {
+                return Err(SyscallError::ENOSPC);
+            }
+            Ok(0)
+        }
+        BPF_MAP_LOOKUP_BATCH | BPF_MAP_LOOKUP_AND_DELETE_BATCH => {
+            let is_delete = cmd == BPF_MAP_LOOKUP_AND_DELETE_BATCH;
+            let in_batch_ptr = attr.u64_at(0) as *const u8;
+            let out_batch_ptr = attr.u64_at(8) as *mut u8;
+            let keys_ptr = attr.u64_at(16) as *mut u8;
+            let values_ptr = attr.u64_at(24) as *mut u8;
+            let req_count = attr.u32_at(32);
+            let map_fd = attr.u32_at(36) as i32;
+            let elem_flags = attr.u64_at(40);
+            let flags = attr.u64_at(48);
+            if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
+                return Err(SyscallError::EINVAL);
+            }
+            let st = get_bpf_map_state_with_access(map_fd, true, is_delete)?;
+            if st.map_type == BPF_MAP_TYPE_RINGBUF {
+                return Err(SyscallError::EINVAL);
+            }
+            if is_delete {
+                if !matches!(
+                    st.map_type,
+                    BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+                ) {
+                    return Err(SyscallError::EOPNOTSUPP);
+                }
+                if st.is_frozen() {
+                    return Err(SyscallError::EPERM);
+                }
+            }
+            let write_count = |cnt: u32| -> Result<(), SyscallError> {
+                if size >= 36 {
+                    let cnt_ptr = (attr_ptr as usize)
+                        .checked_add(32)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    copy_to_user(cnt_ptr, &cnt.to_ne_bytes())?;
+                }
+                Ok(())
+            };
+            if req_count == 0 {
+                write_count(0)?;
+                return Ok(0);
+            }
+            if keys_ptr.is_null() || values_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let ksz = st.key_size as usize;
+            let vsz = st.storage_val_size();
+            let capped_req = req_count.min(BPF_MAX_ENTRIES_CAP);
+            let total_kbytes = (capped_req as usize)
+                .checked_mul(ksz)
+                .ok_or(SyscallError::EFAULT)?;
+            let total_vbytes = (capped_req as usize)
+                .checked_mul(vsz)
+                .ok_or(SyscallError::EFAULT)?;
+            validate_user_ptr_mut(keys_ptr, total_kbytes)?;
+            validate_user_ptr_mut(values_ptr, total_vbytes)?;
+            if !out_batch_ptr.is_null() {
+                validate_user_ptr_mut(out_batch_ptr, 4)?;
+            }
+            if size >= 36 {
+                let cnt_ptr = (attr_ptr as usize)
+                    .checked_add(32)
+                    .ok_or(SyscallError::EFAULT)? as *mut u8;
+                validate_user_ptr_mut(cnt_ptr, 4)?;
+            }
+
+            let mut cursor = if in_batch_ptr.is_null() {
+                0u32
+            } else {
+                let mut raw = [0u8; 4];
+                copy_from_user(&mut raw, in_batch_ptr)?;
+                u32::from_ne_bytes(raw)
+            };
+            let mut key_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut val_buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, vsz)
+                .map_err(|_| SyscallError::ENOMEM)?;
+
+            let mut done = 0u32;
+            let mut reached_end = false;
+            while done < capped_req {
+                match st.batch_lookup_step(
+                    cursor,
+                    is_delete,
+                    key_buf.as_mut_slice(),
+                    val_buf.as_mut_slice(),
+                ) {
+                    Ok(Some(next_cur)) => {
+                        let kdst = (keys_ptr as usize)
+                            .checked_add((done as usize) * ksz)
+                            .ok_or(SyscallError::EFAULT)?
+                            as *mut u8;
+                        let vdst = (values_ptr as usize)
+                            .checked_add((done as usize) * vsz)
+                            .ok_or(SyscallError::EFAULT)?
+                            as *mut u8;
+                        if let Err(e) = copy_to_user(kdst, key_buf.as_slice())
+                            .and_then(|()| copy_to_user(vdst, val_buf.as_slice()))
+                        {
+                            let _ = write_count(done);
+                            return Err(e);
+                        }
+                        done += 1;
+                        cursor = next_cur;
+                    }
+                    Ok(None) => {
+                        reached_end = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = write_count(done);
+                        return Err(e);
+                    }
+                }
+            }
+            if !out_batch_ptr.is_null() {
+                copy_to_user(out_batch_ptr, &cursor.to_ne_bytes())?;
+            }
+            write_count(done)?;
+            if reached_end {
+                Err(SyscallError::ENOENT)
+            } else {
+                Ok(0)
+            }
+        }
+        BPF_MAP_UPDATE_BATCH => {
+            let keys_ptr = attr.u64_at(16) as *const u8;
+            let values_ptr = attr.u64_at(24) as *const u8;
+            let req_count = attr.u32_at(32);
+            let map_fd = attr.u32_at(36) as i32;
+            let elem_flags = attr.u64_at(40);
+            let flags = attr.u64_at(48);
+            if elem_flags > BPF_EXIST || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
+                return Err(SyscallError::EINVAL);
+            }
+            if req_count > BPF_MAX_ENTRIES_CAP {
+                return Err(SyscallError::E2BIG);
+            }
+            let st = get_bpf_map_state_with_access(map_fd, false, true)?;
+            if st.map_type == BPF_MAP_TYPE_RINGBUF {
+                return Err(SyscallError::EINVAL);
+            }
+            if st.is_frozen() {
+                return Err(SyscallError::EPERM);
+            }
+            let write_count = |cnt: u32| -> Result<(), SyscallError> {
+                if size >= 36 {
+                    let cnt_ptr = (attr_ptr as usize)
+                        .checked_add(32)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    copy_to_user(cnt_ptr, &cnt.to_ne_bytes())?;
+                }
+                Ok(())
+            };
+            if req_count == 0 {
+                write_count(0)?;
+                return Ok(0);
+            }
+            if keys_ptr.is_null() || values_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let ksz = st.key_size as usize;
+            let vsz = st.storage_val_size();
+            let mut done = 0u32;
+            while done < req_count {
+                let ksrc = (keys_ptr as usize)
+                    .checked_add((done as usize) * ksz)
+                    .ok_or(SyscallError::EFAULT)? as *const u8;
+                let vsrc = (values_ptr as usize)
+                    .checked_add((done as usize) * vsz)
+                    .ok_or(SyscallError::EFAULT)? as *const u8;
+                let step_res: Result<(), SyscallError> = (|| {
+                    if st.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+                        let mut raw_idx = [0u8; 4];
+                        let mut raw_fd = [0u8; 4];
+                        copy_from_user(&mut raw_idx, ksrc)?;
+                        copy_from_user(&mut raw_fd, vsrc)?;
+                        let idx = u32::from_ne_bytes(raw_idx);
+                        let prog_fd = i32::from_ne_bytes(raw_fd);
+                        let prog = get_bpf_prog_state(prog_fd)?;
+                        return st.update_prog_slot(idx, prog, elem_flags);
+                    }
+                    let mut key = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    let mut val = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, vsz)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    copy_from_user(key.as_mut_slice(), ksrc)?;
+                    copy_from_user(val.as_mut_slice(), vsrc)?;
+                    if st.map_type == BPF_MAP_TYPE_DEVMAP {
+                        if !current_has_root_cap(CAP_NET_ADMIN)?
+                            && !current_has_root_cap(CAP_SYS_ADMIN)?
+                        {
+                            return Err(SyscallError::EPERM);
+                        }
+                        let caller_ns_id =
+                            crate::net_namespace::current_or_root_net_ns().id().raw();
+                        if caller_ns_id != st.owner_net_ns_id {
+                            return Err(SyscallError::EPERM);
+                        }
+                        let target_ifindex =
+                            u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
+                        if target_ifindex != 0 {
+                            let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
+                        }
+                    } else if st.map_type == BPF_MAP_TYPE_CPUMAP {
+                        let cpu_idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
+                        let qsize = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
+                        if cpu_idx >= st.max_entries
+                            || (cpu_idx as usize) >= cpu_local::MAX_CPUS
+                            || qsize > BPF_CPUMAP_MAX_QSIZE
+                        {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                    st.update_owned(key, val, elem_flags, true)
+                })();
+                if let Err(e) = step_res {
+                    let _ = write_count(done);
+                    return Err(e);
+                }
+                done += 1;
+            }
+            write_count(done)?;
+            Ok(0)
+        }
+        BPF_MAP_DELETE_BATCH => {
+            let keys_ptr = attr.u64_at(16) as *const u8;
+            let req_count = attr.u32_at(32);
+            let map_fd = attr.u32_at(36) as i32;
+            let elem_flags = attr.u64_at(40);
+            let flags = attr.u64_at(48);
+            if elem_flags != 0 || flags != 0 || attr.raw[56..].iter().any(|&b| b != 0) {
+                return Err(SyscallError::EINVAL);
+            }
+            if req_count > BPF_MAX_ENTRIES_CAP {
+                return Err(SyscallError::E2BIG);
+            }
+            let st = get_bpf_map_state_with_access(map_fd, false, true)?;
+            if st.is_frozen() {
+                return Err(SyscallError::EPERM);
+            }
+            if !matches!(
+                st.map_type,
+                BPF_MAP_TYPE_HASH
+                    | BPF_MAP_TYPE_PERCPU_HASH
+                    | BPF_MAP_TYPE_LRU_HASH
+                    | BPF_MAP_TYPE_PROG_ARRAY
+                    | BPF_MAP_TYPE_DEVMAP
+                    | BPF_MAP_TYPE_CPUMAP
+            ) {
+                return Err(SyscallError::EINVAL);
+            }
+            let write_count = |cnt: u32| -> Result<(), SyscallError> {
+                if size >= 36 {
+                    let cnt_ptr = (attr_ptr as usize)
+                        .checked_add(32)
+                        .ok_or(SyscallError::EFAULT)? as *mut u8;
+                    copy_to_user(cnt_ptr, &cnt.to_ne_bytes())?;
+                }
+                Ok(())
+            };
+            if req_count == 0 {
+                write_count(0)?;
+                return Ok(0);
+            }
+            if keys_ptr.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            let ksz = st.key_size as usize;
+            let mut key = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut done = 0u32;
+            while done < req_count {
+                let ksrc = (keys_ptr as usize)
+                    .checked_add((done as usize) * ksz)
+                    .ok_or(SyscallError::EFAULT)? as *const u8;
+                let step_res: Result<(), SyscallError> = (|| {
+                    copy_from_user(key.as_mut_slice(), ksrc)?;
+                    if st.map_type == BPF_MAP_TYPE_PROG_ARRAY {
+                        let idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
+                        return st.delete_prog_slot(idx);
+                    }
+                    if matches!(st.map_type, BPF_MAP_TYPE_DEVMAP | BPF_MAP_TYPE_CPUMAP) {
+                        let idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
+                        if st.map_type == BPF_MAP_TYPE_DEVMAP {
+                            if !current_has_root_cap(CAP_NET_ADMIN)?
+                                && !current_has_root_cap(CAP_SYS_ADMIN)?
+                            {
+                                return Err(SyscallError::EPERM);
+                            }
+                            let caller_ns_id =
+                                crate::net_namespace::current_or_root_net_ns().id().raw();
+                            if caller_ns_id != st.owner_net_ns_id {
+                                return Err(SyscallError::EPERM);
+                            }
+                            if idx >= st.max_entries {
+                                return Err(SyscallError::EINVAL);
+                            }
+                        } else if idx >= st.max_entries || (idx as usize) >= cpu_local::MAX_CPUS {
+                            return Err(SyscallError::EINVAL);
+                        }
+                        let k = mm::AdmittedVec::try_copy_from_slice(
+                            mm::HeapClass::CoreProcess,
+                            key.as_slice(),
+                        )
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                        let v = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 4)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        return st.update_owned(k, v, BPF_ANY, true);
+                    }
+                    st.delete_key_res(key.as_slice(), true)
+                })();
+                if let Err(e) = step_res {
+                    let _ = write_count(done);
+                    return Err(e);
+                }
+                done += 1;
+            }
+            write_count(done)?;
+            Ok(0)
+        }
         _ => Err(SyscallError::EOPNOTSUPP),
     }
 }
@@ -18450,6 +19130,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -18477,6 +19158,100 @@ mod uring_wave4_tests {
         assert!(lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
         assert!(lru.lookup_copy(&3u32.to_ne_bytes(), &mut val_out));
         assert_eq!(u32::from_ne_bytes(val_out), 30);
+
+        // 1a. Non-deleting `batch_lookup_step` on `LRU_HASH` walks all entries without
+        // disturbing LRU order (key 1 is older than key 3 after the lookups above),
+        // `lookup_and_delete_full_copy` atomically pops a single key, and `BPF_MAP_FREEZE`
+        // blocks all userspace mutations while keeping reads & in-program runtime writes active.
+        let mut bk = [0u8; 4];
+        let mut bv = [0u8; 4];
+        let c1 = lru
+            .batch_lookup_step(0, false, &mut bk, &mut bv)
+            .expect("batch step 0")
+            .expect("entry 0");
+        assert_eq!(c1, 1);
+        assert_eq!(u32::from_ne_bytes(bk), 1);
+        assert_eq!(u32::from_ne_bytes(bv), 10);
+        let c2 = lru
+            .batch_lookup_step(c1, false, &mut bk, &mut bv)
+            .expect("batch step 1")
+            .expect("entry 1");
+        assert_eq!(c2, 2);
+        assert_eq!(u32::from_ne_bytes(bk), 3);
+        assert_eq!(u32::from_ne_bytes(bv), 30);
+        assert_eq!(
+            lru.batch_lookup_step(c2, false, &mut bk, &mut bv)
+                .expect("batch end"),
+            None
+        );
+        // Inserting key 4 must still evict key 1 (proving batch lookup didn't promote key 1 to MRU).
+        assert_eq!(
+            lru.update_copy(&4u32.to_ne_bytes(), &40u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert!(!lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
+        // `lookup_and_delete_full_copy` pops key 3 and returns ENOENT on repeat.
+        assert_eq!(
+            lru.lookup_and_delete_full_copy(&3u32.to_ne_bytes(), &mut val_out),
+            Ok(())
+        );
+        assert_eq!(u32::from_ne_bytes(val_out), 30);
+        assert_eq!(
+            lru.lookup_and_delete_full_copy(&3u32.to_ne_bytes(), &mut val_out),
+            Err(SyscallError::ENOENT)
+        );
+        // Deleting batch step drains remaining key 4, then returns Ok(None).
+        let del_cur = lru
+            .batch_lookup_step(0, true, &mut bk, &mut bv)
+            .expect("batch delete 0")
+            .expect("popped key 4");
+        assert_eq!(del_cur, 0);
+        assert_eq!(u32::from_ne_bytes(bk), 4);
+        assert_eq!(u32::from_ne_bytes(bv), 40);
+        assert_eq!(
+            lru.batch_lookup_step(0, true, &mut bk, &mut bv)
+                .expect("batch delete empty"),
+            None
+        );
+        // Re-populate key 1, then freeze: userspace updates/deletes/pops fail with EPERM,
+        // while reads and BpfMapRuntime::update_copy remain allowed (Linux semantics).
+        assert_eq!(
+            lru.update_copy(&1u32.to_ne_bytes(), &10u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        lru.freeze();
+        assert!(lru.is_frozen());
+        let fk =
+            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &1u32.to_ne_bytes())
+                .expect("fk");
+        let fv =
+            mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &99u32.to_ne_bytes())
+                .expect("fv");
+        assert_eq!(
+            lru.update_owned(fk, fv, BPF_ANY, true),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            lru.delete_key_res(&1u32.to_ne_bytes(), true),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            lru.lookup_and_delete_full_copy(&1u32.to_ne_bytes(), &mut val_out),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            lru.batch_lookup_step(0, true, &mut bk, &mut bv),
+            Err(SyscallError::EPERM)
+        );
+        assert!(lru.lookup_full_copy(&1u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(u32::from_ne_bytes(val_out), 10);
+        // In-program write via BpfMapRuntime still succeeds on a frozen map (unless BPF_F_RDONLY_PROG).
+        assert_eq!(
+            lru.update_copy(&1u32.to_ne_bytes(), &55u32.to_ne_bytes(), BPF_ANY),
+            0
+        );
+        assert!(lru.lookup_full_copy(&1u32.to_ne_bytes(), &mut val_out));
+        assert_eq!(u32::from_ne_bytes(val_out), 55);
         assert_eq!(lru.delete_key(&1u32.to_ne_bytes()), 0);
         assert!(!lru.lookup_copy(&1u32.to_ne_bytes(), &mut val_out));
 
@@ -18493,6 +19268,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -18571,6 +19347,39 @@ mod uring_wave4_tests {
             bpf_map_effective_access(BPF_F_WRONLY, BPF_F_RDONLY),
             Err(SyscallError::EACCES)
         );
+        // `BPF_F_RDONLY_PROG` rejects `bpf_map_update_elem` at verify time while permitting lookup.
+        let ro_prog_update: [[u8; 8]; 10] = [
+            [0x62, 0x0a, 0xfc, 0xff, 0, 0, 0, 0], // *(u32*)(r10 - 4) = 0
+            [0x62, 0x0a, 0xf8, 0xff, 1, 0, 0, 0], // *(u32*)(r10 - 8) = 1
+            [0x18, 0x11, 0, 0, 0, 0, 0, 0],       // r1 = map_fd(0)
+            [0x00, 0x00, 0, 0, 0, 0, 0, 0],
+            [0xbf, 0xa2, 0, 0, 0, 0, 0, 0],
+            [0x07, 0x02, 0, 0, 0xfc, 0xff, 0xff, 0xff],
+            [0xbf, 0xa3, 0, 0, 0, 0, 0, 0],
+            [0x07, 0x03, 0, 0, 0xf8, 0xff, 0xff, 0xff],
+            [0xb7, 0x04, 0, 0, 0, 0, 0, 0],
+            [0x85, 0x00, 0, 0, 2, 0, 0, 0], // call bpf_map_update_elem
+        ];
+        assert_eq!(
+            crate::ebpf::verify_ebpf_program_with_options(
+                &ro_prog_update,
+                |_| {
+                    Ok(crate::ebpf::BpfMapMeta {
+                        map_idx: 0,
+                        map_type: BPF_MAP_TYPE_ARRAY,
+                        key_size: 4,
+                        value_size: 4,
+                        can_read: (BPF_F_RDONLY_PROG & BPF_F_WRONLY_PROG) == 0,
+                        can_write: (BPF_F_RDONLY_PROG & BPF_F_RDONLY_PROG) == 0,
+                    })
+                },
+                None,
+                false,
+                false,
+            )
+            .err(),
+            Some(SyscallError::EACCES)
+        );
         // Pinned prog/link `BPF_OBJ_GET` flag rules.
         assert_eq!(validate_bpf_obj_get_non_map_flags(false, 0), Ok(()));
         assert_eq!(
@@ -18604,6 +19413,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -18721,6 +19531,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -18762,6 +19573,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -18779,6 +19591,33 @@ mod uring_wave4_tests {
         assert_eq!(u64::from_ne_bytes(zero_slot), 0);
         assert!(pc_arr.lookup_copy_cpu(&0u32.to_ne_bytes(), 1, &mut zero_slot));
         assert_eq!(u64::from_ne_bytes(zero_slot), 99);
+        // `lookup_and_delete_full_copy` & deleting batch are unsupported on array maps;
+        // non-deleting `batch_lookup_step` walks every array index `0..max_entries`.
+        let mut arr_k = [0u8; 4];
+        let mut arr_v = [0u8; 16];
+        assert_eq!(
+            pc_arr.lookup_and_delete_full_copy(&0u32.to_ne_bytes(), &mut arr_v),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(
+            pc_arr.batch_lookup_step(0, true, &mut arr_k, &mut arr_v),
+            Err(SyscallError::EOPNOTSUPP)
+        );
+        assert_eq!(
+            pc_arr.batch_lookup_step(0, false, &mut arr_k, &mut arr_v),
+            Ok(Some(1))
+        );
+        assert_eq!(u32::from_ne_bytes(arr_k), 0);
+        assert_eq!(u64::from_ne_bytes(arr_v[8..16].try_into().unwrap()), 99);
+        assert_eq!(
+            pc_arr.batch_lookup_step(1, false, &mut arr_k, &mut arr_v),
+            Ok(Some(2))
+        );
+        assert_eq!(u32::from_ne_bytes(arr_k), 1);
+        assert_eq!(
+            pc_arr.batch_lookup_step(2, false, &mut arr_k, &mut arr_v),
+            Ok(None)
+        );
 
         // 2. BPF_MAP_TYPE_PROG_ARRAY: slot update/lookup/delete, prog_type check, and uref cycle break.
         let mut slots = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
@@ -18797,6 +19636,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(slots),
             ringbuf: spin::Once::new(),
@@ -18852,11 +19692,93 @@ mod uring_wave4_tests {
             .expect("insert prog_a");
         assert_eq!(pa.lookup_prog_slot_id(0), Some(7001));
         assert!(pa.lookup_tail_call(0).is_some());
+        // `batch_lookup_step` on `PROG_ARRAY` skips empty slots and returns populated prog IDs.
+        let mut pa_k = [0u8; 4];
+        let mut pa_v = [0u8; 4];
+        assert_eq!(
+            pa.batch_lookup_step(0, false, &mut pa_k, &mut pa_v),
+            Ok(Some(1))
+        );
+        assert_eq!(u32::from_ne_bytes(pa_k), 0);
+        assert_eq!(u32::from_ne_bytes(pa_v), 7001);
+        assert_eq!(
+            pa.batch_lookup_step(1, false, &mut pa_k, &mut pa_v),
+            Ok(None)
+        );
         // Mismatched prog_type rejected.
         assert_eq!(
             pa.update_prog_slot(1, prog_b_wrong, BPF_ANY),
             Err(SyscallError::EINVAL)
         );
+        // Freezing `PROG_ARRAY` rejects subsequent slot updates and deletes with EPERM.
+        pa.freeze();
+        assert_eq!(
+            pa.update_prog_slot(1, Arc::clone(&prog_a), BPF_ANY),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(pa.delete_prog_slot(0), Err(SyscallError::EPERM));
+        // `query_bpf_attachments` supports direct + `BPF_F_QUERY_EFFECTIVE` cgroup queries
+        // and XDP direct queries (while rejecting non-zero query_flags on XDP).
+        {
+            crate::cgroup::init();
+            let root_cg = crate::cgroup::root_cgroup().id();
+            let child_cg =
+                crate::cgroup::create_cgroup(root_cg, crate::cgroup::CgroupControllers::FILES)
+                    .expect("create child cgroup")
+                    .id();
+            let t_root = BpfAttachTarget::CgroupInet {
+                cgroup_id: root_cg,
+                attach_type: BPF_CGROUP_INET_INGRESS,
+            };
+            let t_child = BpfAttachTarget::CgroupInet {
+                cgroup_id: child_cg,
+                attach_type: BPF_CGROUP_INET_INGRESS,
+            };
+            let t_xdp = BpfAttachTarget::Xdp {
+                net_ns_id: 0xfeed_face,
+                ifindex: 77,
+            };
+            attach_bpf_entry(t_root, Arc::clone(&prog_a), Some(9901), BPF_F_ALLOW_MULTI)
+                .expect("attach root cg");
+            attach_bpf_entry(
+                t_child,
+                Arc::clone(&prog_a),
+                Some(9902),
+                BPF_F_ALLOW_OVERRIDE,
+            )
+            .expect("attach child cg");
+            attach_bpf_entry(t_xdp, Arc::clone(&prog_a), Some(9903), 0).expect("attach xdp");
+
+            let (direct_flags, direct_list) =
+                query_bpf_attachments(t_child, 0).expect("direct child query");
+            assert_eq!(direct_flags, BPF_F_ALLOW_OVERRIDE);
+            assert_eq!(direct_list.as_slice(), &[(7001, BPF_F_ALLOW_OVERRIDE)]);
+
+            let (eff_flags, eff_list) = query_bpf_attachments(t_child, BPF_F_QUERY_EFFECTIVE)
+                .expect("effective child query");
+            assert_eq!(eff_flags, 0);
+            assert_eq!(
+                eff_list.as_slice(),
+                &[(7001, BPF_F_ALLOW_MULTI), (7001, BPF_F_ALLOW_OVERRIDE)]
+            );
+
+            let (xdp_flags, xdp_list) = query_bpf_attachments(t_xdp, 0).expect("xdp query");
+            assert_eq!(xdp_flags, 0);
+            assert_eq!(xdp_list.as_slice(), &[(7001, 0)]);
+            assert_eq!(
+                query_bpf_attachments(t_xdp, BPF_F_QUERY_EFFECTIVE).err(),
+                Some(SyscallError::EINVAL)
+            );
+            assert_eq!(
+                query_bpf_attachments(t_child, 0x10).err(),
+                Some(SyscallError::EINVAL)
+            );
+
+            assert!(detach_bpf_link(9901, t_root));
+            assert!(detach_bpf_link(9902, t_child));
+            assert!(detach_bpf_link(9903, t_xdp));
+            let _ = crate::cgroup::delete_cgroup(child_cg);
+        }
         // Dropping last BpfMapFile drops uref 1 -> 0, clears prog_slots, and rejects
         // subsequent `update_prog_slot` with EBADF (P1-2 TOCTOU prevention).
         drop(map_fd_handle);
@@ -18882,6 +19804,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(0),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: rb_once,
@@ -18975,6 +19898,7 @@ mod uring_wave4_tests {
             uref: AtomicUsize::new(1),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             entries: spin::Mutex::new(init_entries),
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             ringbuf: spin::Once::new(),
@@ -19931,6 +20855,7 @@ mod uring_wave4_tests {
             prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             owner_prog_type: AtomicU32::new(0),
             owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
             ringbuf: spin::Once::new(),
             ringbuf_bytes: AtomicU64::new(0),
         })
@@ -20071,6 +20996,7 @@ mod uring_wave4_tests {
                 prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
                 owner_prog_type: AtomicU32::new(0),
                 owner_net_ns_id: 0,
+                frozen: AtomicBool::new(false),
                 ringbuf: spin::Once::new(),
                 ringbuf_bytes: AtomicU64::new(0),
             })
