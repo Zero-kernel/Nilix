@@ -523,6 +523,19 @@ pub fn monotonic_ns() -> u64 {
     enforce_monotonic(raw)
 }
 
+/// Current boot-time uptime in nanoseconds (`CLOCK_BOOTTIME` / `bpf_ktime_get_boot_ns`).
+#[inline]
+pub fn boottime_ns() -> u64 {
+    monotonic_ns()
+}
+
+/// Coarse tick-granularity monotonic uptime in nanoseconds (`CLOCK_MONOTONIC_COARSE` /
+/// `bpf_ktime_get_coarse_ns`), updated on timer ticks at 1 ms resolution without TSC/HPET reads.
+#[inline]
+pub fn monotonic_coarse_ns() -> u64 {
+    get_ticks().saturating_mul(1_000_000)
+}
+
 /// Current wall-clock Unix epoch time in nanoseconds (`CLOCK_REALTIME`).
 #[inline]
 pub fn realtime_ns() -> u64 {

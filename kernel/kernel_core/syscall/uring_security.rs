@@ -18878,6 +18878,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 core::ptr::null_mut()
             };
             if (query_flags & !BPF_F_QUERY_EFFECTIVE) != 0
+                || ((query_flags & BPF_F_QUERY_EFFECTIVE) != 0 && !prog_attach_flags_ptr.is_null())
                 || attr.raw[28..32].iter().any(|&b| b != 0)
                 || attr.raw[64..].iter().any(|&b| b != 0)
             {
