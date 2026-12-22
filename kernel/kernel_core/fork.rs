@@ -1241,6 +1241,22 @@ impl InlineSharedRanges {
     }
 
     #[inline]
+    fn insert_vdso(&mut self, range: (usize, usize)) -> Result<(), ForkError> {
+        // mmap_regions yields sorted starts. The extra vDSO pair can be
+        // below an existing mapping and is the only out-of-order entry.
+        let at = self
+            .as_slice()
+            .partition_point(|&(start, _)| start < range.0);
+        self.try_push(range)?;
+        let all = match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        };
+        all[at..].rotate_right(1);
+        Ok(())
+    }
+
+    #[inline]
     fn try_push(&mut self, range: (usize, usize)) -> Result<(), ForkError> {
         match self {
             Self::Inline { buf, len } => {
@@ -2215,7 +2231,7 @@ fn fork_prepare_child_state(
                 .checked_add(2 * 0x1000)
                 .ok_or(ForkError::MemoryAllocationFailed)?;
             shared_ranges
-                .try_push((parent_mm.vvar_va, vdso_pair_end))
+                .insert_vdso((parent_mm.vvar_va, vdso_pair_end))
                 .map_err(|_| ForkError::MemoryAllocationFailed)?;
         }
         let child_set_tid_plan = prepare_child_set_tid_plan(
@@ -3140,6 +3156,17 @@ pub unsafe fn copy_page_table_cow_with_shared(
     child_page_table: usize,
     shared_ranges: &[(usize, usize)],
 ) -> Result<usize, ForkError> {
+    // This public helper also accepts unsorted caller-provided ranges.
+    // Normalize them before acquiring the page-table lock.
+    let mut sorted;
+    let shared_ranges = if shared_ranges.windows(2).any(|w| w[0].0 > w[1].0) {
+        sorted = mm::AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, shared_ranges)
+            .map_err(|_| ForkError::MemoryAllocationFailed)?;
+        sorted.as_mut_slice().sort_unstable();
+        sorted.as_slice()
+    } else {
+        shared_ranges
+    };
     let mut table_pool = CowTableFramePool::new();
     copy_page_table_cow_with_shared_and_pool(
         parent_page_table,
@@ -3326,16 +3353,17 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
         // acquisition per leaf and avoids redundant GLOBAL_LRU access-promotion locks.
         let mut rmap_batch = [mm::rmap::RmapCloneItem::default(); 32];
         let mut rmap_batch_len = 0usize;
+        // The ledger preserves the ascending page-table traversal order.
+        let mut files = file_ranges;
         plan.leaf_updates.for_each(|leaf| {
             if !leaf.mmio
                 && leaf
                     .original_flags
                     .contains(PageTableFlags::USER_ACCESSIBLE)
             {
-                let in_file_vma = !file_ranges.is_empty()
-                    && file_ranges
-                        .iter()
-                        .any(|&(s, e)| leaf.virt_addr >= s && leaf.virt_addr < e);
+                let in_file_vma =
+                    first_fork_overlap(&mut files, leaf.virt_addr, leaf.virt_addr + 1, false)
+                        .is_some();
                 let mut extra_flags = 0u8;
                 if leaf.shared {
                     extra_flags |= mm::rmap::RMAP_FLAG_SHARED;
@@ -8347,6 +8375,44 @@ const RAW_PTE_UFFD_WP: u64 = mm::page_table::PTE_UFFD_WP.bits();
 const RAW_PTE_SWAP_WP: u64 = mm::page_table::PTE_SWAP_WP.bits();
 const RAW_PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
+// #443: the clone walk visits user addresses in increasing order. Keep
+// each cursor on the first range that might still intersect the next
+// leaf. Only skip_lazy_ranges encodes a backing flag in the end address.
+#[inline]
+fn first_fork_overlap(
+    ranges: &mut &[(usize, usize)],
+    base: usize,
+    end: usize,
+    tagged: bool,
+) -> Option<(usize, usize)> {
+    while let Some((&(start, raw_end), rest)) = ranges.split_first() {
+        if start >= end {
+            break;
+        }
+        if raw_end & !usize::from(tagged) > base {
+            return Some((start, raw_end));
+        }
+        *ranges = rest;
+    }
+    None
+}
+
+/// Only pass the intersecting window to a child table. Do not consume
+/// the last matching range here, since it may span adjacent subtrees.
+#[inline]
+fn fork_range_window<'a>(
+    ranges: &mut &'a [(usize, usize)],
+    base: usize,
+    end: usize,
+    tagged: bool,
+) -> &'a [(usize, usize)] {
+    if first_fork_overlap(ranges, base, end, tagged).is_none() {
+        return &[];
+    }
+    let len = ranges.partition_point(|&(start, _)| start < end);
+    &ranges[..len]
+}
+
 /// Specialized leaf-level (PT, level 1) COW clone using 8x-u64 cache-line
 /// zero-skipping and direct raw-u64 PTE flag manipulation.
 ///
@@ -8360,10 +8426,10 @@ fn clone_leaf_pt(
     child: &mut PageTable,
     plan: &mut CowClonePlan,
     virt_base: usize,
-    shared_ranges: &[(usize, usize)],
-    mmio_ranges: &[(usize, usize)],
-    skip_ranges: &[(usize, usize)],
-    skip_lazy_ranges: &[(usize, usize)],
+    mut shared_ranges: &[(usize, usize)],
+    mut mmio_ranges: &[(usize, usize)],
+    mut skip_ranges: &[(usize, usize)],
+    mut skip_lazy_ranges: &[(usize, usize)],
 ) -> Result<(), ForkError> {
     const _: () = assert!(core::mem::size_of::<PageTableEntry>() == 8);
     const _: () = assert!(core::mem::size_of::<PageTable>() == 512 * 8);
@@ -8400,9 +8466,8 @@ fn clone_leaf_pt(
                     if has_skip {
                         let entry_base = virt_base | (idx << 12);
                         let leaf_end = entry_base.saturating_add(0x1000);
-                        if skip_ranges
-                            .iter()
-                            .any(|&(start, end)| entry_base < end && leaf_end > start)
+                        if first_fork_overlap(&mut skip_ranges, entry_base, leaf_end, false)
+                            .is_some()
                         {
                             continue;
                         }
@@ -8434,15 +8499,10 @@ fn clone_leaf_pt(
                 let leaf_end = entry_base
                     .checked_add(0x1000)
                     .ok_or(ForkError::PageTableCopyFailed)?;
-                if skip_ranges
-                    .iter()
-                    .any(|&(start, end)| entry_base < end && leaf_end > start)
-                {
+                if first_fork_overlap(&mut skip_ranges, entry_base, leaf_end, false).is_some() {
                     if has_skip_lazy {
-                        if let Some(&(_, raw_end)) =
-                            skip_lazy_ranges.iter().find(|&&(start, raw_end)| {
-                                entry_base < (raw_end & !1) && leaf_end > start
-                            })
+                        if let Some((_, raw_end)) =
+                            first_fork_overlap(&mut skip_lazy_ranges, entry_base, leaf_end, true)
                         {
                             if (raw_end & 1) != 0 {
                                 plan.skipped_private_file_pages =
@@ -8461,13 +8521,10 @@ fn clone_leaf_pt(
                     .checked_add(0x1000)
                     .ok_or(ForkError::PageTableCopyFailed)?;
                 let is_shared = has_shared
-                    && shared_ranges
-                        .iter()
-                        .any(|&(start, end)| entry_base < end && leaf_end > start);
+                    && first_fork_overlap(&mut shared_ranges, entry_base, leaf_end, false)
+                        .is_some();
                 let is_mmio = has_mmio
-                    && mmio_ranges
-                        .iter()
-                        .any(|&(start, end)| entry_base < end && leaf_end > start);
+                    && first_fork_overlap(&mut mmio_ranges, entry_base, leaf_end, false).is_some();
                 (is_shared, is_mmio)
             } else {
                 (false, false)
@@ -8543,10 +8600,10 @@ fn clone_child_level(
     plan: &mut CowClonePlan,
     level: u8,
     virt_base: usize,
-    shared_ranges: &[(usize, usize)],
-    mmio_ranges: &[(usize, usize)],
-    skip_ranges: &[(usize, usize)],
-    skip_lazy_ranges: &[(usize, usize)],
+    mut shared_ranges: &[(usize, usize)],
+    mut mmio_ranges: &[(usize, usize)],
+    mut skip_ranges: &[(usize, usize)],
+    mut skip_lazy_ranges: &[(usize, usize)],
 ) -> Result<(), ForkError> {
     if level == 1 {
         return clone_leaf_pt(
@@ -8605,22 +8662,22 @@ fn clone_child_level(
             }
 
             let entry_base = virt_base | (idx << shift);
+            let span_end = entry_base
+                .checked_add(1usize << shift)
+                .ok_or(ForkError::PageTableCopyFailed)?;
+            let shared_ranges = fork_range_window(&mut shared_ranges, entry_base, span_end, false);
+            let mmio_ranges = fork_range_window(&mut mmio_ranges, entry_base, span_end, false);
+            let skip_ranges = fork_range_window(&mut skip_ranges, entry_base, span_end, false);
+            let skip_lazy_ranges =
+                fork_range_window(&mut skip_lazy_ranges, entry_base, span_end, true);
             if (raw & RAW_PTE_HUGE) != 0 {
                 if level != 2 {
                     return Err(ForkError::PageTableCopyFailed);
                 }
                 let entry = &mut parent[idx];
-                let leaf_len = 1usize << shift;
-                let leaf_end = entry_base
-                    .checked_add(leaf_len)
-                    .ok_or(ForkError::PageTableCopyFailed)?;
-                if !skip_ranges.is_empty()
-                    && skip_ranges
-                        .iter()
-                        .any(|&(start, end)| entry_base < end && leaf_end > start)
-                {
-                    // Guard against partial 2 MiB overlap: only skip when `skip_ranges`
-                    // covers the entire 2 MiB span; otherwise fail closed.
+                let leaf_end = span_end;
+                if !skip_ranges.is_empty() {
+                    // A partial 2 MiB exclusion still requires a split.
                     let mut covered = entry_base;
                     for &(start, end) in skip_ranges {
                         if start <= covered && end > covered {
@@ -8650,10 +8707,7 @@ fn clone_child_level(
                     }
                     continue;
                 }
-                let shared = !shared_ranges.is_empty()
-                    && shared_ranges
-                        .iter()
-                        .any(|&(start, end)| entry_base < end && leaf_end > start);
+                let shared = !shared_ranges.is_empty();
                 let (planned, child_flags) = plan.record_leaf(entry, entry_base, shared, true)?;
                 child[idx].set_addr(planned.phys_addr, child_flags);
             } else {
@@ -8676,52 +8730,15 @@ fn clone_child_level(
                     unsafe { phys_to_virt_table(PhysAddr::new(raw & RAW_PTE_ADDR_MASK)) };
                 let child_next = unsafe { phys_to_virt_table(frame.start_address()) };
                 if level == 2 {
-                    let pd_end = entry_base.saturating_add(1usize << 21);
-                    let leaf_shared = if shared_ranges.is_empty()
-                        || !shared_ranges
-                            .iter()
-                            .any(|&(start, end)| entry_base < end && pd_end > start)
-                    {
-                        &[]
-                    } else {
-                        shared_ranges
-                    };
-                    let leaf_mmio = if mmio_ranges.is_empty()
-                        || !mmio_ranges
-                            .iter()
-                            .any(|&(start, end)| entry_base < end && pd_end > start)
-                    {
-                        &[]
-                    } else {
-                        mmio_ranges
-                    };
-                    let leaf_skip = if skip_ranges.is_empty()
-                        || !skip_ranges
-                            .iter()
-                            .any(|&(start, end)| entry_base < end && pd_end > start)
-                    {
-                        &[]
-                    } else {
-                        skip_ranges
-                    };
-                    let leaf_skip_lazy = if skip_lazy_ranges.is_empty()
-                        || !skip_lazy_ranges
-                            .iter()
-                            .any(|&(start, raw_end)| entry_base < (raw_end & !1) && pd_end > start)
-                    {
-                        &[]
-                    } else {
-                        skip_lazy_ranges
-                    };
                     clone_leaf_pt(
                         parent_next,
                         child_next,
                         plan,
                         entry_base,
-                        leaf_shared,
-                        leaf_mmio,
-                        leaf_skip,
-                        leaf_skip_lazy,
+                        shared_ranges,
+                        mmio_ranges,
+                        skip_ranges,
+                        skip_lazy_ranges,
                     )?;
                 } else {
                     clone_child_level(
@@ -10487,6 +10504,38 @@ mod tests {
         assert_eq!(leaves.get(prefix - 1).ref_delta, 99);
         assert_eq!(leaves.get(prefix).ref_delta, 0);
         assert_eq!(leaves.get(total_leaves - 1).ref_delta, total_leaves as u32);
+    }
+
+    #[test]
+    fn cow_ranges_clip_partial_tables_and_preserve_tagged_endpoints() {
+        let mut sorted = InlineSharedRanges::new();
+        sorted.try_push((0x1000, 0x3000)).unwrap();
+        sorted.try_push((0x400000, 0x801000)).unwrap();
+        sorted.insert_vdso((0x200000, 0x202000)).unwrap();
+        let mut cursor = sorted.as_slice();
+        let mut tagged = &[(0x1000, 0x3001), (0x3000, 0x4000)][..];
+        assert_eq!(
+            first_fork_overlap(&mut tagged, 0x2000, 0x3000, true),
+            Some((0x1000, 0x3001))
+        );
+        assert_eq!(
+            first_fork_overlap(&mut tagged, 0x3000, 0x4000, true),
+            Some((0x3000, 0x4000))
+        );
+        for base in (0..0xc00000).step_by(0x200000) {
+            let mut window = fork_range_window(&mut cursor, base, base + 0x200000, false);
+            for va in (base..base + 0x200000).step_by(0x1000) {
+                let reference = sorted
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .find(|&(start, end)| va < end && va + 0x1000 > start);
+                assert_eq!(
+                    first_fork_overlap(&mut window, va, va + 0x1000, false),
+                    reference
+                );
+            }
+        }
     }
 
     #[test]
