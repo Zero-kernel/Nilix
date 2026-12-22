@@ -8212,8 +8212,7 @@ pub(super) fn sys_setsid() -> SyscallResult {
             return Err(SyscallError::ESRCH);
         };
         let tg = &caller_arc.lock().thread_group;
-        tg.set_sid(caller_tgid);
-        tg.set_pgid(caller_tgid);
+        tg.set_job(crate::process::JobGroup::new_session(caller_tgid));
         tg.set_has_ctty(false);
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -8259,37 +8258,27 @@ pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
     if pid < 0 || pgid < 0 {
         return Err(SyscallError::EINVAL);
     }
-    let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-    // Fast path for self (`pid == 0 && pgid == 0`): no PROCESS_TABLE scan needed.
-    if pid == 0 && pgid == 0 {
-        return crate::process::with_process_ref(caller, |arc| -> SyscallResult {
-            let p = arc.lock();
-            if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
-                return Err(SyscallError::ESRCH);
-            }
-            let tgid = p.tgid;
-            if tgid == p.thread_group.sid() {
-                return Err(SyscallError::EPERM);
-            }
-            if p.thread_group.pgid() != tgid {
-                p.thread_group.set_pgid(tgid);
-            }
-            Ok(0)
-        })
-        .ok_or(SyscallError::ESRCH)?;
-    }
-    let (caller_tgid, caller_sid, owning_ns) = {
+    setpgid_for_caller(current_pid().ok_or(SyscallError::ESRCH)?, pid, pgid)
+}
+
+fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
+    // Group creation and joins must agree on a single generation, even
+    // for setpgid(0, 0) if members of the old group outlive the leader.
+    let (caller_tgid, caller_job, owning_ns) = {
         let arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
         let p = arc.lock();
         (
             p.tgid,
-            p.thread_group.sid(),
+            p.thread_group.job(),
             crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
         )
     };
+    let caller_sid = caller_job.sid;
 
     let target_global = if pid == 0 {
-        caller_tgid
+        // The leader can already be a zombie while this thread is live.
+        // Resolve self through its own PCB, retaining the shared TGID.
+        caller
     } else {
         match &owning_ns {
             Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pid as ProcessId)
@@ -8327,23 +8316,23 @@ pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
         }
     };
 
-    let pgid_in_session = if new_pgid == target_tgid {
-        true
+    let current = target_group.job();
+    let mut existing = None;
+    if current.pgid == new_pgid {
+        existing = Some(current);
     } else {
-        let mut found = false;
-        for slot in table.iter() {
-            let Some(arc) = slot else { continue };
+        for arc in table.iter().flatten() {
             let p = arc.lock();
             if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
                 continue;
             }
-            if p.thread_group.sid() == caller_sid && p.thread_group.pgid() == new_pgid {
-                found = true;
+            let job = p.thread_group.job();
+            if job.pgid == new_pgid && job.same_session(caller_job) {
+                existing = Some(job);
                 break;
             }
         }
-        found
-    };
+    }
 
     validate_setpgid_rules(
         caller_tgid,
@@ -8353,10 +8342,15 @@ pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
         target_sid,
         target_execed,
         new_pgid,
-        pgid_in_session,
+        existing.is_some(),
     )?;
 
-    target_group.set_pgid(new_pgid);
+    // Preserve ESRCH / EACCES precedence above. Equal numbers alone
+    // cannot authorize a join after the session leader's PID is reused.
+    if !current.same_session(caller_job) {
+        return Err(SyscallError::EPERM);
+    }
+    target_group.set_job(existing.unwrap_or_else(|| current.new_group(new_pgid)));
     Ok(0)
 }
 
@@ -8758,6 +8752,63 @@ mod waitid_oracle_tests {
         );
         // Moving un-exec'd child into existing PGID in same session succeeds.
         assert!(validate_setpgid_rules(10, 1, 20, 10, 1, false, 10, true).is_ok());
+
+        // setpgid(0, 0) from a surviving worker must not look up the
+        // zombie leader as its target. Repeating it preserves the job.
+        use crate::process::{JobGroup, Process, ProcessNameSnapshot, PROCESS_TABLE};
+        mm::publish_heap_budgets();
+        let leader = 918;
+        let worker = 919;
+        let name = || ProcessNameSnapshot::from_parts("jc-worker", "");
+        let main = Process::try_new_pcb(leader, 1, name(), 120).unwrap();
+        let thread = Process::try_new_pcb(worker, 0, name(), 120).unwrap();
+        let session = JobGroup::new_session(1);
+        let group = {
+            let mut p = main.lock();
+            p.state = ProcessState::Zombie;
+            p.thread_group.set_job(session);
+            Arc::clone(&p.thread_group)
+        };
+        {
+            let mut p = thread.lock();
+            p.tgid = leader;
+            p.thread_group = Arc::clone(&group);
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            while table.len() <= worker {
+                table.try_push(None).expect("grow table");
+            }
+            assert!(table[leader].is_none() && table[worker].is_none());
+            *table.get_mut(leader).unwrap() = Some(main);
+            *table.get_mut(worker).unwrap() = Some(thread);
+        }
+        assert_eq!(setpgid_for_caller(worker, 0, 0), Ok(0));
+        let created = group.job();
+        assert!(created.same_session(session));
+        assert_eq!(created.pgid, leader);
+        assert_eq!(setpgid_for_caller(worker, 0, 0), Ok(0));
+        assert_eq!(group.job(), created);
+        // Model a selected worker being reaped between the signal's
+        // locked transition and propagation. The sole survivor still
+        // needs the resume, even though members() is now one.
+        let (main, thread) = {
+            let mut table = PROCESS_TABLE.lock();
+            (
+                table[leader].as_ref().unwrap().clone(),
+                table.get_mut(worker).unwrap().take().unwrap(),
+            )
+        };
+        {
+            let mut p = main.lock();
+            p.state = ProcessState::Stopped;
+            p.stopped = true;
+        }
+        assert_eq!(group.members(), 1);
+        crate::process::propagate_pinned_job_control(&thread, &group, true);
+        assert!(!main.lock().stopped);
+        *PROCESS_TABLE.lock().get_mut(leader).unwrap() = None;
+        drop((main, thread));
     }
 
     #[test]
@@ -8809,11 +8860,12 @@ mod waitid_oracle_tests {
         // Exercise console_tty transitions using an isolated high session ID.
         let sid_a = 880_001;
         let sid_b = 880_002;
-        let _ = crate::process::console_tty_release_session(sid_a);
-        let _ = crate::process::console_tty_release_session(sid_b);
+        let a = crate::process::JobGroup::new_session(sid_a);
+        let b = crate::process::JobGroup::new_session(sid_b);
+        let group = a.new_group(880_010);
 
         // Steal (privileged) establishes sid_a as owner with fg_pgid = sid_a.
-        assert!(crate::process::console_tty_attach(sid_a, sid_a, true, true).is_ok());
+        assert!(crate::process::console_tty_attach(a, true, true).is_ok());
         assert_eq!(
             crate::process::console_tty_get_fg_pgid(sid_a, true),
             Ok(sid_a)
@@ -8824,7 +8876,7 @@ mod waitid_oracle_tests {
         );
         // Unprivileged foreign session cannot steal.
         assert_eq!(
-            crate::process::console_tty_attach(sid_b, sid_b, true, false),
+            crate::process::console_tty_attach(b, true, false),
             Err(SyscallError::EPERM)
         );
         assert_eq!(
@@ -8832,15 +8884,18 @@ mod waitid_oracle_tests {
             Err(SyscallError::ENOTTY)
         );
         // Foreground PGID update succeeds for owning session.
-        assert!(crate::process::console_tty_set_fg_pgid(sid_a, true, 880_010).is_ok());
+        assert!(crate::process::console_tty_set_fg_pgid(a, true, group).is_ok());
         assert_eq!(
             crate::process::console_tty_get_fg_pgid(sid_a, true),
             Ok(880_010)
         );
+        let recycled = crate::process::JobGroup::new_session(sid_a).new_group(880_010);
         assert_eq!(
-            crate::process::console_tty_release_session(sid_a),
-            Some(880_010)
+            crate::process::console_tty_set_fg_pgid(a, true, recycled),
+            Err(SyscallError::EPERM)
         );
+        assert_eq!(crate::process::console_tty_release_session(recycled), None);
+        assert_eq!(crate::process::console_tty_release_session(a), Some(group));
         assert_eq!(
             crate::process::console_tty_get_sid(sid_a, true),
             Err(SyscallError::ENOTTY)

@@ -16,6 +16,7 @@
 //!   under `HeapClass::Vfs` before publication and released on drop.
 
 use crate::poll::PollStatus;
+use crate::process::JobGroup;
 use crate::process::ProcessId;
 use crate::signal::Signal;
 use crate::syscall::SyscallError;
@@ -391,13 +392,13 @@ impl PendingSignals {
         }
     }
 
-    fn deliver(&self, pgid: ProcessId) {
-        if pgid == 0 || self.count == 0 {
+    fn deliver(&self, job: JobGroup) {
+        if job.pgid == 0 || self.count == 0 {
             return;
         }
         for i in 0..self.count {
             if let Some(sig) = self.signals[i] {
-                crate::tty::deliver_signal_to_pgid(pgid, sig);
+                crate::tty::deliver_signal_to_job(job, sig);
             }
         }
     }
@@ -829,7 +830,7 @@ struct PtyState {
     slave_open_count: usize,
     slave_ever_opened: bool,
     session_sid: Option<ProcessId>,
-    fg_pgid: ProcessId,
+    foreground: JobGroup,
     winsize: WinSize,
     owner_uid: u32,
     owner_gid: u32,
@@ -1001,18 +1002,18 @@ impl PtyPair {
     /// Update `struct winsize` (`TIOCSWINSZ`). Delivers `SIGWINCH` to the
     /// foreground process group outside the lock if any window dimension changed.
     pub fn set_winsize(&self, next: WinSize) {
-        let notify_pgid = {
+        let notify_job = {
             let mut st = self.inner.lock();
             let changed = st.winsize != next;
             st.winsize = next;
-            if changed && st.fg_pgid != 0 {
-                st.fg_pgid
+            if changed {
+                st.foreground
             } else {
-                0
+                JobGroup::default()
             }
         };
-        if notify_pgid != 0 {
-            crate::tty::deliver_signal_to_pgid(notify_pgid, Signal::SIGWINCH);
+        if notify_job.pgid != 0 {
+            crate::tty::deliver_signal_to_job(notify_job, Signal::SIGWINCH);
         }
     }
 
@@ -1211,7 +1212,7 @@ impl PtyPair {
     /// Enforce POSIX background job control (`SIGTTIN`/`SIGTTOU`) for reads or
     /// mutating ioctls on this PTY slave.
     pub fn check_slave_job_control(&self, is_read: bool) -> Result<(), SyscallError> {
-        check_tty_job_control(is_read, self.generation, || self.fg_pgid())
+        check_tty_job_control(is_read, self.generation, || self.inner.lock().foreground)
     }
 
     /// Enforce POSIX background write job control (`SIGTTOU` when `TOSTOP` is set),
@@ -1220,7 +1221,7 @@ impl PtyPair {
         check_tty_job_control_with_guard(
             false,
             self.generation,
-            || self.fg_pgid(),
+            || self.inner.lock().foreground,
             || self.has_tostop(),
         )
     }
@@ -1228,13 +1229,13 @@ impl PtyPair {
     /// Controlling-terminal `TIOCSCTTY` attach on a PTY slave.
     /// Returns `Ok(Some(old_sid))` if an existing session was stolen so the caller
     /// can clear `old_sid`'s `ThreadGroup::ctty` outside the PTY lock.
-    pub fn attach_session(
+    pub(crate) fn attach_session(
         &self,
-        sid: ProcessId,
-        pgid: ProcessId,
+        job: JobGroup,
         steal: bool,
         is_privileged: bool,
     ) -> Result<Option<ProcessId>, SyscallError> {
+        let sid = job.sid;
         let mut st = self.inner.lock();
         if st.master_open_count == 0 || st.hungup {
             return Err(SyscallError::EIO);
@@ -1242,16 +1243,16 @@ impl PtyPair {
         match st.session_sid {
             None => {
                 st.session_sid = Some(sid);
-                st.fg_pgid = pgid;
+                st.foreground = job;
                 let _ =
                     ACTIVE_PTY_SESSIONS
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
                 Ok(None)
             }
-            Some(owner) if owner == sid => Ok(None),
+            Some(_) if st.foreground.same_session(job) => Ok(None),
             Some(old_sid) if steal && is_privileged => {
                 st.session_sid = Some(sid);
-                st.fg_pgid = pgid;
+                st.foreground = job;
                 Ok(Some(old_sid))
             }
             Some(_) => Err(SyscallError::EPERM),
@@ -1260,14 +1261,15 @@ impl PtyPair {
 
     /// Auto-attach on first slave open without `O_NOCTTY` when the caller is a
     /// session leader with no controlling terminal and the PTY has no session.
-    pub fn try_auto_attach_session(&self, sid: ProcessId, pgid: ProcessId) -> bool {
+    fn try_auto_attach_session(&self, job: JobGroup) -> bool {
+        let sid = job.sid;
         let mut st = self.inner.lock();
         if st.master_open_count == 0 || st.hungup {
             return false;
         }
         if st.session_sid.is_none() {
             st.session_sid = Some(sid);
-            st.fg_pgid = pgid;
+            st.foreground = job;
             let _ = ACTIVE_PTY_SESSIONS
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
             true
@@ -1278,16 +1280,16 @@ impl PtyPair {
 
     /// Detach controlling session (`TIOCNOTTY` or session leader exit).
     /// Returns former `fg_pgid` if the caller owned this PTY session.
-    pub fn detach_session(&self, sid: ProcessId) -> Option<ProcessId> {
+    pub(crate) fn detach_session(&self, owner: JobGroup) -> Option<JobGroup> {
         let mut st = self.inner.lock();
-        if st.session_sid == Some(sid) {
-            let old_fg = st.fg_pgid;
+        if st.foreground.same_session(owner) {
+            let old_fg = st.foreground;
             st.session_sid = None;
-            st.fg_pgid = 0;
+            st.foreground = JobGroup::default();
             let _ = ACTIVE_PTY_SESSIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 Some(v.saturating_sub(1))
             });
-            return (old_fg != 0).then_some(old_fg);
+            return Some(old_fg);
         }
         None
     }
@@ -1300,20 +1302,23 @@ impl PtyPair {
     /// Query foreground process group (`TIOCGPGRP`).
     pub fn fg_pgid(&self) -> (Option<ProcessId>, ProcessId) {
         let st = self.inner.lock();
-        (st.session_sid, st.fg_pgid)
+        (st.session_sid, st.foreground.pgid)
     }
 
     /// Update foreground process group (`TIOCSPGRP`) for `expected_sid`.
-    pub fn set_fg_pgid(
+    pub(crate) fn set_fg_pgid(
         &self,
-        expected_sid: ProcessId,
-        new_fg_pgid: ProcessId,
+        caller: JobGroup,
+        target: JobGroup,
     ) -> Result<(), SyscallError> {
         let mut st = self.inner.lock();
-        if st.session_sid != Some(expected_sid) {
+        if !st.foreground.same_session(caller) {
             return Err(SyscallError::ENOTTY);
         }
-        st.fg_pgid = new_fg_pgid;
+        if !caller.same_session(target) {
+            return Err(SyscallError::EPERM);
+        }
+        st.foreground = target;
         Ok(())
     }
 
@@ -1591,14 +1596,30 @@ impl PtyPair {
         loop {
             let wait_epoch = self.master_tx_wait.wake_epoch();
             let seq = self.master_tx_seq.load(Ordering::SeqCst);
-            let (consumed, pending_sigs, fg_pgid, echoed, committed_canon, flushed, slave_hup) = {
+            let (consumed, pending_sigs, foreground, echoed, committed_canon, flushed, slave_hup) = {
                 let mut st = self.inner.lock();
                 if st.slave_ever_opened && st.slave_open_count == 0 {
-                    (0, PendingSignals::default(), 0, false, false, false, true)
+                    (
+                        0,
+                        PendingSignals::default(),
+                        JobGroup::default(),
+                        false,
+                        false,
+                        false,
+                        true,
+                    )
                 } else {
                     let (n, sigs, did_echo, did_commit, did_flush) =
                         st.discipline.process_master_input(data);
-                    (n, sigs, st.fg_pgid, did_echo, did_commit, did_flush, false)
+                    (
+                        n,
+                        sigs,
+                        st.foreground,
+                        did_echo,
+                        did_commit,
+                        did_flush,
+                        false,
+                    )
                 }
             };
 
@@ -1616,7 +1637,7 @@ impl PtyPair {
                 self.wake_slave_rx();
             }
             if consumed > 0 {
-                pending_sigs.deliver(fg_pgid);
+                pending_sigs.deliver(foreground);
                 return Ok(consumed);
             }
 
@@ -1746,10 +1767,10 @@ impl PtyEndpoint {
 impl Drop for PtyEndpoint {
     fn drop(&mut self) {
         let gen = self.pair.generation;
-        let (reclaim_slot, detached_sid, hangup_fg_pgid) = {
+        let (reclaim_slot, detached_sid, hangup_job) = {
             let mut st = self.pair.inner.lock();
             let mut detached_sid: Option<ProcessId> = None;
-            let mut hup_pgid = 0usize;
+            let mut hup_job = JobGroup::default();
             if self.is_master {
                 st.master_open_count = st.master_open_count.saturating_sub(1);
                 if st.master_open_count == 0 {
@@ -1758,8 +1779,8 @@ impl Drop for PtyEndpoint {
                     st.discipline.master_output_stopped = false;
                     if let Some(sid) = st.session_sid.take() {
                         detached_sid = Some(sid);
-                        hup_pgid = st.fg_pgid;
-                        st.fg_pgid = 0;
+                        hup_job = st.foreground;
+                        st.foreground = JobGroup::default();
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -1782,7 +1803,7 @@ impl Drop for PtyEndpoint {
                     if detached_sid.is_none() {
                         detached_sid = Some(sid);
                     }
-                    st.fg_pgid = 0;
+                    st.foreground = JobGroup::default();
                     let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                         Ordering::AcqRel,
                         Ordering::Acquire,
@@ -1790,7 +1811,7 @@ impl Drop for PtyEndpoint {
                     );
                 }
             }
-            (both_closed, detached_sid, hup_pgid)
+            (both_closed, detached_sid, hup_job)
         };
 
         // Wake peer readers/writers and poll/epoll waiters strictly outside locks.
@@ -1824,9 +1845,9 @@ impl Drop for PtyEndpoint {
         if let Some(sid) = detached_sid {
             crate::process::clear_session_ctty(sid, gen);
         }
-        if hangup_fg_pgid != 0 {
-            crate::tty::deliver_signal_to_pgid(hangup_fg_pgid, Signal::SIGHUP);
-            crate::tty::deliver_signal_to_pgid(hangup_fg_pgid, Signal::SIGCONT);
+        if hangup_job.pgid != 0 {
+            crate::tty::deliver_signal_to_job(hangup_job, Signal::SIGHUP);
+            crate::tty::deliver_signal_to_job(hangup_job, Signal::SIGCONT);
         }
     }
 }
@@ -1875,7 +1896,7 @@ pub fn allocate_pty(owner_uid: u32, owner_gid: u32) -> Result<PtyEndpoint, Sysca
         slave_open_count: 0,
         slave_ever_opened: false,
         session_sid: None,
-        fg_pgid: 0,
+        foreground: JobGroup::default(),
         winsize: WinSize::DEFAULT,
         owner_uid,
         owner_gid,
@@ -2096,19 +2117,19 @@ pub(crate) fn maybe_auto_attach_ctty_by_ref(ep: PtyEndpointRef) {
     let Some(proc_arc) = crate::process::get_process(pid) else {
         return;
     };
-    let (tgid, sid, pgid, has_ctty) = {
+    let (tgid, sid, job, has_ctty) = {
         let p = proc_arc.lock();
         (
             p.tgid,
             p.thread_group.sid(),
-            p.thread_group.pgid(),
+            p.thread_group.job(),
             p.thread_group.has_ctty(),
         )
     };
     if tgid != sid || has_ctty {
         return;
     }
-    if pair.try_auto_attach_session(sid, pgid) {
+    if pair.try_auto_attach_session(job) {
         if let Err(existing) = proc_arc
             .lock()
             .thread_group
@@ -2116,7 +2137,7 @@ pub(crate) fn maybe_auto_attach_ctty_by_ref(ep: PtyEndpointRef) {
         {
             // Only detach if a sibling thread bound a DIFFERENT controlling terminal.
             if existing != ep.generation {
-                let _ = pair.detach_session(sid);
+                let _ = pair.detach_session(job);
             }
         }
     }
@@ -2125,7 +2146,8 @@ pub(crate) fn maybe_auto_attach_ctty_by_ref(ep: PtyEndpointRef) {
 /// Release any PTY controlling-terminal ownership held by exiting session leader `sid`.
 /// Clears `ThreadGroup::ctty` on remaining session members and sends `SIGHUP` + `SIGCONT`
 /// to the former foreground process group strictly outside all PTY locks.
-pub fn release_session_ctty(sid: ProcessId) {
+pub(crate) fn release_session_ctty(owner: JobGroup) {
+    let sid = owner.sid;
     if ACTIVE_PTY_SESSIONS.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -2149,10 +2171,10 @@ pub fn release_session_ctty(sid: ProcessId) {
                 let gen = pair.generation;
                 let (was_owner, old_fg) = {
                     let mut st = pair.inner.lock();
-                    if st.session_sid == Some(sid) {
-                        let fg = st.fg_pgid;
+                    if st.foreground.same_session(owner) {
+                        let fg = st.foreground;
                         st.session_sid = None;
-                        st.fg_pgid = 0;
+                        st.foreground = JobGroup::default();
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -2160,14 +2182,14 @@ pub fn release_session_ctty(sid: ProcessId) {
                         );
                         (true, fg)
                     } else {
-                        (false, 0)
+                        (false, JobGroup::default())
                     }
                 };
                 if was_owner {
                     crate::process::clear_session_ctty(sid, gen);
-                    if old_fg != 0 {
-                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
-                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+                    if old_fg.pgid != 0 {
+                        crate::tty::deliver_signal_to_job(old_fg, Signal::SIGHUP);
+                        crate::tty::deliver_signal_to_job(old_fg, Signal::SIGCONT);
                     }
                 }
             }
@@ -2180,7 +2202,8 @@ pub fn release_session_ctty(sid: ProcessId) {
 /// `EIO`, and `poll`/`epoll` report `POLLHUP`), flushes queues, wakes waiters,
 /// detaches the controlling session, and sends `SIGHUP` + `SIGCONT` to the former
 /// foreground process group strictly outside PTY locks.
-pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
+pub(crate) fn vhangup_session_ctty(owner: JobGroup) -> bool {
+    let sid = owner.sid;
     if ACTIVE_PTY_SESSIONS.load(Ordering::Acquire) == 0 {
         return false;
     }
@@ -2205,11 +2228,11 @@ pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
                 let gen = pair.generation;
                 let (was_owner, old_fg) = {
                     let mut st = pair.inner.lock();
-                    if st.session_sid == Some(sid) {
-                        let fg = st.fg_pgid;
+                    if st.foreground.same_session(owner) {
+                        let fg = st.foreground;
                         st.hungup = true;
                         st.session_sid = None;
-                        st.fg_pgid = 0;
+                        st.foreground = JobGroup::default();
                         st.discipline.flush_input();
                         st.discipline.flush_output();
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
@@ -2219,16 +2242,16 @@ pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
                         );
                         (true, fg)
                     } else {
-                        (false, 0)
+                        (false, JobGroup::default())
                     }
                 };
                 if was_owner {
                     hung_any = true;
                     pair.wake_all_endpoints();
                     crate::process::clear_session_ctty(sid, gen);
-                    if old_fg != 0 {
-                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGHUP);
-                        crate::tty::deliver_signal_to_pgid(old_fg, Signal::SIGCONT);
+                    if old_fg.pgid != 0 {
+                        crate::tty::deliver_signal_to_job(old_fg, Signal::SIGHUP);
+                        crate::tty::deliver_signal_to_job(old_fg, Signal::SIGCONT);
                     }
                 }
             }
@@ -2243,14 +2266,14 @@ pub fn vhangup_session_ctty(sid: ProcessId) -> bool {
 ///
 /// Lock discipline: MUST be called with NO `PtyPair::inner` or `CONSOLE_TTY`
 /// lock held. Acquires only `current_process.lock()` briefly, drops it, then
-/// optionally checks `is_orphaned_pgrp` / calls `deliver_signal_to_pgid`.
-pub fn check_tty_job_control<F>(
+/// optionally checks `is_orphaned_pgrp` / calls `deliver_signal_to_job`.
+pub(crate) fn check_tty_job_control<F>(
     is_read: bool,
     tty_ctty_id: u64,
     fetch_owner: F,
 ) -> Result<(), SyscallError>
 where
-    F: FnMut() -> (Option<ProcessId>, ProcessId),
+    F: FnMut() -> JobGroup,
 {
     check_tty_job_control_with_guard(is_read, tty_ctty_id, fetch_owner, || true)
 }
@@ -2258,14 +2281,14 @@ where
 /// Core POSIX job-control enforcement loop that rechecks `still_enforced()` on
 /// every retry (so background writes resumed via `SIGCONT` after `TOSTOP` was
 /// cleared proceed immediately instead of re-stopping).
-pub fn check_tty_job_control_with_guard<F, G>(
+pub(crate) fn check_tty_job_control_with_guard<F, G>(
     is_read: bool,
     tty_ctty_id: u64,
     mut fetch_owner: F,
     mut still_enforced: G,
 ) -> Result<(), SyscallError>
 where
-    F: FnMut() -> (Option<ProcessId>, ProcessId),
+    F: FnMut() -> JobGroup,
     G: FnMut() -> bool,
 {
     loop {
@@ -2278,35 +2301,28 @@ where
         let Some(proc_arc) = crate::process::get_process(pid) else {
             return Ok(());
         };
-        let (tty_sid, fg_pgid) = fetch_owner();
+        let foreground = fetch_owner();
         let sig = if is_read {
             Signal::SIGTTIN
         } else {
             Signal::SIGTTOU
         };
-        let (sid, pgid, is_ctty, ignored_or_blocked, is_caught) = {
+        let (job, is_ctty, ignored_or_blocked, is_caught) = {
             let proc = proc_arc.lock();
             let ctty_raw = proc.thread_group.ctty_raw();
-            let sid = proc.thread_group.sid();
-            let pgid = proc.thread_group.pgid();
+            let job = proc.thread_group.job();
             let action = proc.sigactions.get((sig.as_u8() - 1) as usize);
             let ignored = action.handler == crate::signal::SIG_IGN;
             let caught = action.handler != crate::signal::SIG_DFL
                 && action.handler != crate::signal::SIG_IGN;
             let blocked = (proc.blocked & sig.bit()) != 0;
-            (
-                sid,
-                pgid,
-                ctty_raw == tty_ctty_id,
-                ignored || blocked,
-                caught,
-            )
+            (job, ctty_raw == tty_ctty_id, ignored || blocked, caught)
         };
-        if !is_ctty || tty_sid != Some(sid) || fg_pgid == 0 || pgid == fg_pgid {
+        if !is_ctty || !foreground.same_session(job) || job == foreground {
             return Ok(());
         }
         if is_read {
-            if ignored_or_blocked || crate::process::is_orphaned_pgrp(pgid, sid) {
+            if ignored_or_blocked || crate::process::is_orphaned_pgrp(job.pgid, job.sid) {
                 return Err(SyscallError::EIO);
             }
         } else {
@@ -2314,11 +2330,11 @@ where
             if ignored_or_blocked {
                 return Ok(());
             }
-            if crate::process::is_orphaned_pgrp(pgid, sid) {
+            if crate::process::is_orphaned_pgrp(job.pgid, job.sid) {
                 return Err(SyscallError::EIO);
             }
         }
-        crate::tty::deliver_signal_to_pgid(pgid, sig);
+        crate::tty::deliver_signal_to_job(job, sig);
         // If another thread in our group was selected to apply the job-control
         // stop and marked us `stopped`, park here with `defer_fatal = true` so
         // SIGKILL still unwinds the caller's cloned FileHandle before exit.
@@ -2391,12 +2407,11 @@ pub fn console_write_needs_job_control() -> bool {
     let Some(proc_arc) = crate::process::get_process(pid) else {
         return false;
     };
-    let (tty_sid, fg_pgid) = crate::process::console_tty_owner();
+    let foreground = crate::process::console_tty_owner();
     let proc = proc_arc.lock();
     let is_ctty = proc.thread_group.ctty_raw() == crate::process::ThreadGroup::CTTY_CONSOLE;
-    let sid = proc.thread_group.sid();
-    let pgid = proc.thread_group.pgid();
-    if !is_ctty || tty_sid != Some(sid) || fg_pgid == 0 || pgid == fg_pgid {
+    let job = proc.thread_group.job();
+    if !is_ctty || !foreground.same_session(job) || job == foreground {
         return false;
     }
     let sig = Signal::SIGTTOU;
@@ -2675,7 +2690,10 @@ mod tests {
         pair.set_locked(false);
         let slave = open_slave(master.index(), gen).expect("open slave");
 
-        assert_eq!(pair.attach_session(100, 100, false, false), Ok(None));
+        assert_eq!(
+            pair.attach_session(JobGroup::new_session(100), false, false),
+            Ok(None)
+        );
         assert_eq!(
             open_slave_by_generation(gen, 200).err(),
             Some(SyscallError::ENXIO)
@@ -2684,7 +2702,10 @@ mod tests {
         drop(tty_ok);
 
         // Steal from session 100 to session 200 -> session 100 immediately denied.
-        assert_eq!(pair.attach_session(200, 200, true, true), Ok(Some(100)));
+        assert_eq!(
+            pair.attach_session(JobGroup::new_session(200), true, true),
+            Ok(Some(100))
+        );
         assert_eq!(
             open_slave_by_generation(gen, 100).err(),
             Some(SyscallError::ENXIO)
@@ -2695,7 +2716,7 @@ mod tests {
         assert!(before_drop >= 1);
         drop(master);
         assert_eq!(
-            pair.attach_session(300, 300, false, false),
+            pair.attach_session(JobGroup::new_session(300), false, false),
             Err(SyscallError::EIO)
         );
         drop(slave);
@@ -2720,7 +2741,8 @@ mod tests {
         let pair = get_pty_by_generation(gen).expect("pair");
         pair.set_locked(false);
         let slave = open_slave(master.index(), gen).expect("open slave");
-        assert_eq!(pair.attach_session(4242, 4242, false, false), Ok(None));
+        let owner = JobGroup::new_session(4242);
+        assert_eq!(pair.attach_session(owner, false, false), Ok(None));
 
         // Before vhangup, slave is writable and not hungup.
         let st_before = pair.poll_status(false);
@@ -2728,7 +2750,7 @@ mod tests {
         assert!(!st_before.hup);
 
         // vhangup revokes the controlling PTY for session 4242.
-        assert!(vhangup_session_ctty(4242));
+        assert!(vhangup_session_ctty(owner));
         assert_eq!(pair.session_sid(), None);
 
         // Slave now reports POLLHUP, read returns EOF (0), write returns EIO, and re-open fails EIO.
@@ -2861,17 +2883,10 @@ mod tests {
             120,
         )
         .expect("bg pcb");
-        {
-            let fg = &fg_proc.lock().thread_group;
-            fg.set_pgid(sid);
-            fg.set_sid(sid);
-        }
-        {
-            let bg = &bg_proc.lock().thread_group;
-            bg.set_pgid(bg_pid);
-            bg.set_sid(sid);
-        }
-        assert_eq!(pair.attach_session(sid, sid, false, false), Ok(None));
+        let foreground = fg_proc.lock().thread_group.job();
+        let background = foreground.new_group(bg_pid);
+        bg_proc.lock().thread_group.set_job(background);
+        assert_eq!(pair.attach_session(foreground, false, false), Ok(None));
         assert!(fg_proc.lock().thread_group.try_claim_ctty_pty(gen).is_ok());
         assert!(bg_proc.lock().thread_group.try_claim_ctty_pty(gen).is_ok());
 
@@ -2914,9 +2929,72 @@ mod tests {
         assert_eq!(pair.check_slave_job_control(false), Err(SyscallError::EIO));
 
         // Moving bg_pid into foreground allows both read and write immediately.
-        assert_eq!(pair.set_fg_pgid(sid, bg_pid), Ok(()));
+        assert_eq!(pair.set_fg_pgid(foreground, background), Ok(()));
         assert_eq!(pair.check_slave_job_control(true), Ok(()));
         assert_eq!(pair.check_slave_job_control(false), Ok(()));
+
+        // Hold all signals pending so even the positive control never
+        // executes a default action or needs a live scheduler.
+        let watched = Signal::SIGINT.bit() | Signal::SIGWINCH.bit() | Signal::SIGHUP.bit();
+        let old_id = {
+            let mut p = bg_proc.lock();
+            p.blocked |= watched;
+            p.thread_group.id()
+        };
+        assert_eq!(pair.write_master(&[3], true), Ok(1));
+        assert_ne!(bg_proc.lock().pending_bits() & Signal::SIGINT.bit(), 0);
+
+        // Recreating the same numbered group in the same session must
+        // not inherit the old terminal binding, even for the same task.
+        let next = foreground.new_group(bg_pid);
+        bg_proc.lock().thread_group.set_job(next);
+        assert!(matches!(
+            crate::signal::send_tty_signal_deferred(bg_pid, Signal::SIGWINCH, old_id, background),
+            Err(crate::signal::SignalError::NoSuchProcess)
+        ));
+        pair.set_winsize(WinSize {
+            ws_row: 25,
+            ..WinSize::DEFAULT
+        });
+        assert_eq!(bg_proc.lock().pending_bits() & Signal::SIGWINCH.bit(), 0);
+
+        // Replace the PCB at the very same numeric slot. A process pin
+        // remains necessary even for a new member of the original job.
+        let replacement = crate::process::Process::try_new_pcb(
+            bg_pid,
+            sid,
+            crate::process::ProcessNameSnapshot::from_parts("jc-reused", ""),
+            120,
+        )
+        .unwrap();
+        {
+            let mut p = replacement.lock();
+            p.blocked |= watched;
+            p.thread_group.set_job(background);
+        }
+        *crate::process::PROCESS_TABLE
+            .lock()
+            .get_mut(bg_pid)
+            .unwrap() = Some(replacement.clone());
+        assert!(matches!(
+            crate::signal::send_tty_signal_deferred(bg_pid, Signal::SIGWINCH, old_id, background),
+            Err(crate::signal::SignalError::NoSuchProcess)
+        ));
+        let foreign = JobGroup::new_session(sid).new_group(bg_pid);
+        replacement.lock().thread_group.set_job(foreign);
+        assert_eq!(
+            pair.set_fg_pgid(foreground, foreign),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(crate::process::job_in_session(bg_pid, foreground), None);
+        assert_eq!(pair.write_master(&[3], true), Ok(1));
+        pair.set_winsize(WinSize {
+            ws_row: 26,
+            ..WinSize::DEFAULT
+        });
+        let former = pair.detach_session(foreground).unwrap();
+        crate::tty::deliver_signal_to_job(former, Signal::SIGHUP);
+        assert_eq!(replacement.lock().pending_bits() & watched, 0);
 
         crate::process::set_current_pid(prev_cur);
         {

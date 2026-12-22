@@ -2370,6 +2370,8 @@ pub fn send_signal_queueinfo_to_group(
 /// `ITIMER_REAL`, and POSIX timers).
 #[derive(Clone, Copy, Debug)]
 struct SignalTargetPin {
+    /// Non-reusable job generation authorized by the controlling terminal.
+    expected_job: Option<u64>,
     /// Expected `ThreadGroup::id()` (shared by all threads in one process lifetime).
     expected_group_id: Option<u64>,
     /// Expected task `Process::generation` (for thread-directed timers).
@@ -2552,6 +2554,31 @@ pub fn send_signal_kernel_deferred(
     send_process_signal_pinned_opts(pid, signal, false, None, false, None, None, true)
 }
 
+/// A terminal may address a job without user credential checks only
+/// while both the process and job still match the captured identities.
+pub(crate) fn send_tty_signal_deferred(
+    tgid: ProcessId,
+    signal: Signal,
+    process_id: u64,
+    job: process::JobGroup,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(
+        tgid,
+        signal,
+        false,
+        None,
+        false,
+        None,
+        Some(SignalTargetPin {
+            expected_job: Some(job.generation()),
+            expected_group_id: Some(process_id),
+            expected_generation: None,
+            expected_mm_exec_gen: None,
+        }),
+        true,
+    )
+}
+
 /// Kernel-authoritative process-directed signal with explicit `SigInfo`
 /// (e.g. `ITIMER_REAL` / POSIX `timer_create(SIGEV_SIGNAL)` with `SI_TIMER`).
 pub fn send_signal_kernel_with_info(
@@ -2580,6 +2607,7 @@ pub fn send_signal_kernel_for_identity(
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(expected_group_id),
             expected_generation: None,
             expected_mm_exec_gen,
@@ -2606,6 +2634,7 @@ pub fn send_signal_kernel_with_info_for_identity_deferred(
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(expected_group_id),
             expected_generation: None,
             expected_mm_exec_gen,
@@ -2632,6 +2661,7 @@ pub fn send_signal_kernel_with_info_for_identity(
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(expected_group_id),
             expected_generation: None,
             expected_mm_exec_gen,
@@ -2671,6 +2701,7 @@ pub fn send_signal_kernel_with_info_for_identity_rlimit(
         true,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(expected_group_id),
             expected_generation: None,
             expected_mm_exec_gen,
@@ -2699,6 +2730,7 @@ pub fn send_signal_kernel_thread_with_info_for_identity(
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(expected_group_id),
             expected_generation: Some(expected_generation),
             expected_mm_exec_gen,
@@ -2728,6 +2760,7 @@ pub fn send_signal_kernel_thread_with_info_for_identity_rlimit(
         true,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(expected_group_id),
             expected_generation: Some(expected_generation),
             expected_mm_exec_gen,
@@ -3270,7 +3303,7 @@ fn send_signal_inner_with_arc(
     let mut needs_kick = false;
     // A stop applied here (false) or a SIGCONT (true) is
     // carried to the rest of the thread group after the lock is released.
-    let mut group_job_control: Option<bool> = None;
+    let mut group_job_control = None;
     // Notify parent of job-control stop (Some(true)) or continue (Some(false)).
     let mut job_control_notify_stopped: Option<bool> = None;
     // G7 (review D3): a process-directed signal the selected member
@@ -3297,6 +3330,11 @@ fn send_signal_inner_with_arc(
             }
         }
         if let Some(pin) = target_pin {
+            if let Some(job) = pin.expected_job {
+                if proc.thread_group.job().generation() != job {
+                    return Err(SignalError::NoSuchProcess);
+                }
+            }
             if let Some(exp_group_id) = pin.expected_group_id {
                 if proc.thread_group.id() != exp_group_id {
                     return Err(SignalError::NoSuchProcess);
@@ -3609,7 +3647,9 @@ fn send_signal_inner_with_arc(
                     // a later stop and cannot be stranded again.
                     if process::try_mark_job_control_stopped_locked(&mut proc) {
                         proc.thread_group.record_stop_event(signal.as_u8());
-                        group_job_control = Some(false);
+                        if proc.thread_group.members() > 1 {
+                            group_job_control = Some((false, Arc::clone(&proc.thread_group)));
+                        }
                         job_control_notify_stopped = Some(true);
                         if process::current_pid() == Some(pid) {
                             needs_reschedule = true;
@@ -3633,7 +3673,9 @@ fn send_signal_inner_with_arc(
                 proc.thread_group.record_continue_event();
                 job_control_notify_stopped = Some(false);
             }
-            group_job_control = Some(true);
+            if proc.thread_group.members() > 1 {
+                group_job_control = Some((true, Arc::clone(&proc.thread_group)));
+            }
         }
         // G7 (review D3): the selection read this member's mask without its
         // lock held; if the queued signal is still waiting and this member now
@@ -3665,13 +3707,13 @@ fn send_signal_inner_with_arc(
 
     // Stop or continue the other members before a self-stop
     // below parks this task. No lock is held here.
-    if let Some(resume) = group_job_control {
-        needs_kick |= process::propagate_group_job_control(pid, resume);
+    if let Some((resume, group)) = group_job_control {
+        needs_kick |= process::propagate_pinned_job_control(&process_arc, &group, resume);
     }
 
     // Notify parent of WUNTRACED / WCONTINUED transition (respects SA_NOCLDSTOP).
     if let Some(stopped) = job_control_notify_stopped {
-        process::notify_parent_of_job_control_event(pid, stopped, signal.as_u8());
+        process::notify_job_parent_if_current(pid, Some(&process_arc), stopped, signal.as_u8());
     }
 
     // Cross-CPU-safe fatal signal termination.
@@ -4036,6 +4078,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(group_id.wrapping_add(1)),
             expected_generation: None,
             expected_mm_exec_gen: Some(mm_exec_gen),
@@ -4056,6 +4099,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(group_id),
             expected_generation: Some(task_gen.wrapping_add(1)),
             expected_mm_exec_gen: Some(mm_exec_gen),
@@ -4076,6 +4120,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(group_id),
             expected_generation: None,
             expected_mm_exec_gen: Some(mm_exec_gen),
@@ -4103,6 +4148,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(group_id),
             expected_generation: None,
             expected_mm_exec_gen: Some(mm_exec_gen),
@@ -4122,6 +4168,7 @@ fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
         false,
         None,
         Some(SignalTargetPin {
+            expected_job: None,
             expected_group_id: Some(group_id),
             expected_generation: None,
             expected_mm_exec_gen: None,

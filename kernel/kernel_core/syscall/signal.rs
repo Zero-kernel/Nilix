@@ -782,29 +782,6 @@ pub(super) fn sys_kill(pid: i32, sig: i32, entry_proc: Option<&ProcessArc>) -> S
     }
 }
 
-/// Kernel-authoritative signal broadcast to all live processes in global `pgid`
-/// (used by controlling-terminal hangup on `TIOCNOTTY`).
-pub(super) fn send_signal_to_pgid_kernel(pgid: ProcessId, signal: crate::signal::Signal) {
-    let mut targets: Vec<ProcessId> = Vec::new();
-    {
-        let table = crate::process::PROCESS_TABLE.lock();
-        for (slot_pid, slot) in table.iter().enumerate() {
-            let Some(arc) = slot else { continue };
-            let p = arc.lock();
-            if p.tgid == slot_pid
-                && !matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
-                && p.thread_group.pgid() == pgid
-                && targets.try_reserve(1).is_ok()
-            {
-                targets.push(slot_pid);
-            }
-        }
-    }
-    for tgid in targets {
-        let _ = crate::signal::send_signal_kernel(tgid, signal);
-    }
-}
-
 /// tkill(2). musl's raise() uses it with the caller's own tid.
 pub(super) fn sys_tkill(tid: i32, sig: i32) -> SyscallResult {
     if tid <= 0 {

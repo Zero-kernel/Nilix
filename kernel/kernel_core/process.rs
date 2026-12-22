@@ -620,19 +620,18 @@ pub fn console_input_allowed() -> bool {
     if ring0_debug_shell_owns_console {
         return false;
     }
+    let fg = console_tty_owner();
     let caller = current_pid().and_then(get_process).map(|proc| {
         let p = proc.lock();
+        let job = p.thread_group.job();
         (
             p.tgid,
-            p.thread_group.sid(),
-            p.thread_group.pgid(),
-            p.thread_group.has_console_ctty(),
+            job.sid,
+            job.pgid,
+            p.thread_group.has_console_ctty() && job == fg,
         )
     });
-    let tty_owner = {
-        let tty = CONSOLE_TTY.lock();
-        (tty.session_sid, tty.fg_pgid)
-    };
+    let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
     console_owner_allows(false, caller, tty_owner)
 }
 
@@ -7607,6 +7606,53 @@ impl FdState {
     }
 }
 
+/// A job-control identity is copied on fork and join. Neither leader
+/// exit nor later PID reuse can turn an old foreground into another job.
+/// Both generations come from the same checked, non-recycling ID space
+/// already used for thread-group lifetimes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobGroup {
+    pub(crate) sid: ProcessId,
+    pub(crate) pgid: ProcessId,
+    session: u64,
+    generation: u64,
+}
+
+impl JobGroup {
+    const NONE: Self = Self {
+        sid: 0,
+        pgid: 0,
+        session: 0,
+        generation: 0,
+    };
+
+    pub(crate) fn new_session(leader: ProcessId) -> Self {
+        let generation = next_thread_group_id();
+        Self {
+            sid: leader,
+            pgid: leader,
+            session: generation,
+            generation,
+        }
+    }
+
+    pub(crate) fn new_group(self, pgid: ProcessId) -> Self {
+        Self {
+            pgid,
+            generation: next_thread_group_id(),
+            ..self
+        }
+    }
+
+    pub(crate) fn same_session(self, other: Self) -> bool {
+        self.sid != 0 && self.sid == other.sid && self.session == other.session
+    }
+
+    pub(crate) fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
 static NEXT_THREAD_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_MM_EXEC_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -7769,10 +7815,9 @@ pub struct ThreadGroup {
     /// G8 (review D3): members inside a group-wide wait for children; a
     /// report scans for sleeping members only while this is non-zero.
     child_waiters: core::sync::atomic::AtomicU32,
-    /// Process group ID (global leader PID; 0 only before birth binding).
-    pgid: core::sync::atomic::AtomicU32,
-    /// Session ID (global session leader PID; 0 only before birth binding).
-    sid: core::sync::atomic::AtomicU32,
+    /// A leaf lock: only copy or replace the complete job snapshot here.
+    /// Never acquire a PCB, table or terminal lock while holding this lock.
+    job: Mutex<JobGroup>,
     /// True once this process has called `execve(2)` (POSIX `setpgid` EACCES gate).
     has_execed: AtomicBool,
     /// Controlling terminal binding: `0` = none, `1` = console, `>= 2` = PTY generation.
@@ -7844,8 +7889,7 @@ impl ThreadGroup {
             live: core::sync::atomic::AtomicU32::new(1),
             child_events: AtomicU64::new(0),
             child_waiters: core::sync::atomic::AtomicU32::new(0),
-            pgid: core::sync::atomic::AtomicU32::new(0),
-            sid: core::sync::atomic::AtomicU32::new(0),
+            job: Mutex::new(JobGroup::NONE),
             has_execed: AtomicBool::new(false),
             ctty: AtomicU64::new(0),
             job_wait_state: core::sync::atomic::AtomicU16::new(0),
@@ -7884,8 +7928,7 @@ impl ThreadGroup {
         self.live.store(1, Ordering::Release);
         self.child_events.store(0, Ordering::Release);
         self.child_waiters.store(0, Ordering::Release);
-        self.pgid.store(0, Ordering::Release);
-        self.sid.store(0, Ordering::Release);
+        with_irq_safe_lock(&self.job, |job| *job = JobGroup::NONE);
         self.has_execed.store(false, Ordering::Release);
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
@@ -8334,52 +8377,50 @@ impl ThreadGroup {
     /// Initialize default PGID/SID to `tgid` if not yet bound (boot/init/standalone PCB).
     #[inline]
     pub(crate) fn init_job_control(&self, tgid: ProcessId) {
-        let tgid32 = tgid.min(u32::MAX as usize) as u32;
-        let _ = self
-            .pgid
-            .compare_exchange(0, tgid32, Ordering::AcqRel, Ordering::Acquire);
-        let _ = self
-            .sid
-            .compare_exchange(0, tgid32, Ordering::AcqRel, Ordering::Acquire);
+        with_irq_safe_lock(&self.job, |job| {
+            if job.pgid == 0 {
+                *job = JobGroup::new_session(tgid);
+            }
+        });
     }
 
-    /// POSIX `fork(2)`: inherit parent's PGID, SID, and controlling-terminal
-    /// attachment; child starts with `has_execed == false` and no pending wait events.
+    /// Snapshot the parent before locking the child, even on a shared TG.
     pub(crate) fn inherit_job_control(&self, parent: &ThreadGroup) {
-        self.pgid.store(
-            parent.pgid().min(u32::MAX as usize) as u32,
-            Ordering::Release,
-        );
-        self.sid.store(
-            parent.sid().min(u32::MAX as usize) as u32,
-            Ordering::Release,
-        );
+        let inherited = parent.job();
+        with_irq_safe_lock(&self.job, |job| *job = inherited);
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         self.has_execed.store(false, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
     }
 
     #[inline]
-    pub fn pgid(&self) -> ProcessId {
-        self.pgid.load(Ordering::Acquire) as ProcessId
+    pub(crate) fn job(&self) -> JobGroup {
+        with_irq_safe_lock(&self.job, |job| *job)
     }
 
-    #[inline]
-    pub fn set_pgid(&self, pgid: ProcessId) {
-        self.pgid
-            .store(pgid.min(u32::MAX as usize) as u32, Ordering::Release);
+    pub(crate) fn set_job(&self, next: JobGroup) {
+        with_irq_safe_lock(&self.job, |job| *job = next);
         bump_syscall_slow_event_seq();
     }
 
     #[inline]
-    pub fn sid(&self) -> ProcessId {
-        self.sid.load(Ordering::Acquire) as ProcessId
+    pub fn pgid(&self) -> ProcessId {
+        self.job().pgid
     }
 
     #[inline]
+    pub fn sid(&self) -> ProcessId {
+        self.job().sid
+    }
+
+    #[cfg(test)]
+    pub fn set_pgid(&self, pgid: ProcessId) {
+        self.set_job(self.job().new_group(pgid));
+    }
+
+    #[cfg(test)]
     pub fn set_sid(&self, sid: ProcessId) {
-        self.sid
-            .store(sid.min(u32::MAX as usize) as u32, Ordering::Release);
+        self.set_job(JobGroup::new_session(sid).new_group(self.pgid()));
     }
 
     #[inline]
@@ -10926,7 +10967,7 @@ impl Process {
         thread_group.init_job_control(pid);
         if pid == 1 {
             thread_group.set_has_ctty(true);
-            console_tty_init_root_session(1);
+            console_tty_init_root_session(thread_group.job());
         }
         addr_of_mut!((*dst).thread_group).write(thread_group);
         addr_of_mut!((*dst).group_fatal).write(false);
@@ -26847,8 +26888,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // if the exiting process was the controlling session leader.
             own_group.clear_job_wait_events();
             if tgid == own_group.sid() {
-                console_tty_release_session(tgid);
-                crate::pty::release_session_ctty(tgid);
+                console_tty_release_session(own_group.job());
+                crate::pty::release_session_ctty(own_group.job());
             }
             if let Some(info) = acct_exit_info.as_ref() {
                 crate::acct::record_process_exit(info);
@@ -27952,152 +27993,119 @@ pub fn wake_vfork_parent(vfork_parent_pid: ProcessId, child_pid: ProcessId) {
 // Console Controlling Terminal State & Parent Job-Control Notification
 // ============================================================================
 
-/// Console controlling terminal ownership (`TIOCSCTTY`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCNOTTY`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConsoleTtyState {
-    /// Owning session leader global PID (`None` if detached).
-    pub(crate) session_sid: Option<ProcessId>,
-    /// Current foreground process group global PGID (`0` if none).
-    pub(crate) fg_pgid: ProcessId,
-}
-
-impl ConsoleTtyState {
-    const fn new() -> Self {
-        Self {
-            session_sid: None,
-            fg_pgid: 0,
-        }
-    }
-}
-
-static CONSOLE_TTY: Mutex<ConsoleTtyState> = Mutex::new(ConsoleTtyState::new());
-/// Lock-free mirror of `CONSOLE_TTY.session_sid` (`0` = `None`) so routine
-/// process exits avoid acquiring the global `CONSOLE_TTY` spinlock.
+/// Console ownership and deferred input use the same job snapshot.
+/// The IRQ path only sets latch bits. Handoff clears pending bits under
+/// this lock so a drain can never pair old input with a new foreground.
+static CONSOLE_TTY: Mutex<JobGroup> = Mutex::new(JobGroup::NONE);
 static CONSOLE_TTY_SESSION_SID: AtomicUsize = AtomicUsize::new(0);
 
-/// Seed PID 1's initial session as the default console controlling terminal if
-/// no session owns it yet.
-pub(crate) fn console_tty_init_root_session(sid: ProcessId) {
-    let mut tty = CONSOLE_TTY.lock();
-    if tty.session_sid.is_none() {
-        tty.session_sid = Some(sid);
-        tty.fg_pgid = sid;
-        CONSOLE_TTY_SESSION_SID.store(sid, Ordering::Release);
+fn publish_console_job(tty: &mut JobGroup, job: JobGroup) {
+    if *tty != job {
+        crate::tty::take_latched_signals();
+        *tty = job;
+        CONSOLE_TTY_SESSION_SID.store(job.sid, Ordering::Release);
     }
 }
 
-/// Release the console controlling terminal when its owning session leader exits.
-pub(crate) fn console_tty_release_session(sid: ProcessId) -> Option<ProcessId> {
-    if CONSOLE_TTY_SESSION_SID.load(Ordering::Acquire) != sid {
+fn console_tty_init_root_session(job: JobGroup) {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if tty.sid == 0 {
+            publish_console_job(tty, job);
+        }
+    });
+}
+
+pub(crate) fn console_tty_release_session(owner: JobGroup) -> Option<JobGroup> {
+    if CONSOLE_TTY_SESSION_SID.load(Ordering::Acquire) != owner.sid {
         return None;
     }
-    let mut tty = CONSOLE_TTY.lock();
-    if tty.session_sid == Some(sid) {
-        let old_fg = tty.fg_pgid;
-        tty.session_sid = None;
-        tty.fg_pgid = 0;
-        CONSOLE_TTY_SESSION_SID.store(0, Ordering::Release);
-        return (old_fg != 0).then_some(old_fg);
-    }
-    None
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if !tty.same_session(owner) {
+            return None;
+        }
+        let old = *tty;
+        publish_console_job(tty, JobGroup::NONE);
+        Some(old)
+    })
 }
 
-/// Pure `TIOCSCTTY` transition helper.
 pub(crate) fn console_tty_attach(
-    sid: ProcessId,
-    pgid: ProcessId,
+    job: JobGroup,
     steal: bool,
     is_privileged: bool,
 ) -> Result<(), crate::syscall::SyscallError> {
-    let mut tty = CONSOLE_TTY.lock();
-    match tty.session_sid {
-        None => {
-            tty.session_sid = Some(sid);
-            tty.fg_pgid = pgid;
-            CONSOLE_TTY_SESSION_SID.store(sid, Ordering::Release);
-            Ok(())
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if tty.same_session(job) {
+            return Ok(());
         }
-        Some(owner) if owner == sid => Ok(()),
-        Some(_) if steal && is_privileged => {
-            tty.session_sid = Some(sid);
-            tty.fg_pgid = pgid;
-            CONSOLE_TTY_SESSION_SID.store(sid, Ordering::Release);
-            Ok(())
+        if tty.sid != 0 && !(steal && is_privileged) {
+            return Err(crate::syscall::SyscallError::EPERM);
         }
-        Some(_) => Err(crate::syscall::SyscallError::EPERM),
-    }
+        publish_console_job(tty, job);
+        Ok(())
+    })
 }
 
-/// Query foreground PGID for a caller attached to the console controlling terminal.
 pub(crate) fn console_tty_get_fg_pgid(
     caller_sid: ProcessId,
     has_ctty: bool,
 ) -> Result<ProcessId, crate::syscall::SyscallError> {
-    if !has_ctty {
+    let fg = console_tty_owner();
+    if !has_ctty || fg.sid == 0 || fg.sid != caller_sid {
         return Err(crate::syscall::SyscallError::ENOTTY);
     }
-    let tty = CONSOLE_TTY.lock();
-    if tty.session_sid != Some(caller_sid) {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    Ok(tty.fg_pgid)
+    Ok(fg.pgid)
 }
 
-/// Update foreground PGID for a caller attached to the console controlling terminal.
 pub(crate) fn console_tty_set_fg_pgid(
-    caller_sid: ProcessId,
+    caller: JobGroup,
     has_ctty: bool,
-    new_fg_pgid: ProcessId,
+    target: JobGroup,
 ) -> Result<(), crate::syscall::SyscallError> {
-    if !has_ctty {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    let mut tty = CONSOLE_TTY.lock();
-    if tty.session_sid != Some(caller_sid) {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    tty.fg_pgid = new_fg_pgid;
-    Ok(())
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if !has_ctty || !tty.same_session(caller) {
+            return Err(crate::syscall::SyscallError::ENOTTY);
+        }
+        if !tty.same_session(target) {
+            return Err(crate::syscall::SyscallError::EPERM);
+        }
+        publish_console_job(tty, target);
+        Ok(())
+    })
 }
 
-/// Query owning session ID for a caller attached to the console controlling terminal.
 pub(crate) fn console_tty_get_sid(
     caller_sid: ProcessId,
     has_ctty: bool,
 ) -> Result<ProcessId, crate::syscall::SyscallError> {
-    if !has_ctty {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    let tty = CONSOLE_TTY.lock();
-    if tty.session_sid != Some(caller_sid) {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    Ok(caller_sid)
+    console_tty_get_fg_pgid(caller_sid, has_ctty).map(|_| caller_sid)
 }
 
-/// Snapshot `(session_sid, fg_pgid)` of the console controlling terminal for
-/// POSIX job-control checks outside `CONSOLE_TTY` lock.
-#[inline]
-pub(crate) fn console_tty_owner() -> (Option<ProcessId>, ProcessId) {
-    let tty = CONSOLE_TTY.lock();
-    (tty.session_sid, tty.fg_pgid)
+pub(crate) fn console_tty_owner() -> JobGroup {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| *tty)
 }
 
-/// Check whether at least one live (non-zombie, non-terminated) process in
-/// session `sid` currently belongs to process group `pgid`.
-pub(crate) fn pgid_exists_in_session(pgid: ProcessId, sid: ProcessId) -> bool {
-    let table = PROCESS_TABLE.lock();
-    for slot in table.iter() {
-        let Some(arc) = slot else { continue };
+pub(crate) fn console_tty_take_signals() -> (JobGroup, u64) {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        (*tty, crate::tty::take_latched_signals())
+    })
+}
+
+/// TIOCSPGRP resolves to the existing job while the table is stable. A
+/// concurrent exit can make this snapshot empty, never retarget it.
+pub(crate) fn job_in_session(pgid: ProcessId, caller: JobGroup) -> Option<JobGroup> {
+    let table = PROCESS_TABLE.read();
+    for arc in table.iter().flatten() {
         let proc = arc.lock();
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
             continue;
         }
-        if proc.thread_group.sid() == sid && proc.thread_group.pgid() == pgid {
-            return true;
+        let job = proc.thread_group.job();
+        if job.pgid == pgid && job.same_session(caller) {
+            return Some(job);
         }
     }
-    false
+    None
 }
 
 /// POSIX orphaned process group check: a process group `pgid` in session `sid`
@@ -28164,11 +28172,25 @@ pub(crate) fn notify_parent_of_job_control_event(
     stopped: bool,
     event_sig: u8,
 ) {
+    notify_job_parent_if_current(child_pid, None, stopped, event_sig);
+}
+
+/// The selected task can be reaped after signal delivery drops its PCB
+/// lock. Do not resolve a replacement task's parent on its behalf.
+pub(crate) fn notify_job_parent_if_current(
+    child_pid: ProcessId,
+    expected: Option<&ProcessArc>,
+    stopped: bool,
+    event_sig: u8,
+) {
     let (leader_pid, parent_pid, parent_arc, child_host_uid, child_pid_ns_chain) = {
         let table = PROCESS_TABLE.lock();
         let Some(child_arc) = table.get(child_pid).and_then(Option::as_ref) else {
             return;
         };
+        if expected.is_some_and(|original| !Arc::ptr_eq(original, child_arc)) {
+            return;
+        }
         let (tgid, mut ppid, mut child_user_ns, mut child_creds) = {
             let child = child_arc.lock();
             (
@@ -28220,9 +28242,9 @@ pub(crate) fn notify_parent_of_job_control_event(
         }
         let parent_user_ns = Arc::clone(&parent.user_ns);
         let parent_pid_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain);
-        Some((parent_user_ns, parent_pid_ns))
+        Some((parent_user_ns, parent_pid_ns, parent.thread_group.id()))
     });
-    if let Some((parent_user_ns, parent_pid_ns)) = sigchld_target {
+    if let Some((parent_user_ns, parent_pid_ns, parent_id)) = sigchld_target {
         let view_pid = match parent_pid_ns {
             Some(ns) => child_pid_ns_chain.pid_in(ns.id().raw()).unwrap_or(0),
             None => leader_pid,
@@ -28247,10 +28269,12 @@ pub(crate) fn notify_parent_of_job_control_event(
         };
         let siginfo =
             crate::signal::SigInfo::sigchld(si_code, view_pid as i32, view_uid, si_status);
-        let _ = crate::signal::send_signal_kernel_with_info(
+        let _ = crate::signal::send_signal_kernel_with_info_for_identity(
             parent_pid,
             crate::signal::Signal::SIGCHLD,
             siginfo,
+            parent_id,
+            None,
         );
     }
 
@@ -28955,19 +28979,29 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
         }
         Arc::clone(&proc.thread_group)
     };
-    drop(process);
+    propagate_pinned_job_control(&process, &group, resume)
+}
 
+/// Carry the already authorized transition to siblings even if the
+/// selected PID no longer names the same process.
+pub(crate) fn propagate_pinned_job_control(
+    selected: &ProcessArc,
+    group: &Arc<ThreadGroup>,
+    resume: bool,
+) -> bool {
+    // Check membership only while the selected PCB is still locked at
+    // the call site. A sole survivor here can be a different member.
     let table = PROCESS_TABLE.read();
     let mut kick = false;
     for (member, slot) in table.iter().enumerate() {
-        if member == pid {
-            continue;
-        }
         let Some(arc) = slot else {
             continue;
         };
+        if Arc::ptr_eq(arc, selected) {
+            continue;
+        }
         let mut proc = arc.lock();
-        if !Arc::ptr_eq(&proc.thread_group, &group)
+        if !Arc::ptr_eq(&proc.thread_group, group)
             || matches!(
                 proc.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
