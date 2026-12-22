@@ -224,6 +224,13 @@ fn runtime_max_futex_buckets_per_space() -> usize {
     (runtime_max_futex_buckets_global() / 4).max(MAX_FUTEX_BUCKETS_PER_SPACE)
 }
 
+/// Leave at least one full address-space share of the slot count for
+/// other host UIDs. The independent global and byte limits still apply.
+#[inline]
+fn runtime_max_futex_buckets_per_uid() -> usize {
+    runtime_max_futex_buckets_global() - runtime_max_futex_buckets_per_space()
+}
+
 const _: () = assert!(FUTEX_HEAP_BUDGET_BYTES < mm::memory::HEAP_SIZE_BYTES);
 const _: () = assert!(FUTEX_BUCKET_CHARGE_BYTES >= FUTEX_BUCKET_RAW_BYTES);
 const _: () = assert!(MAX_FUTEX_BUCKETS_PER_SPACE > 0);
@@ -392,6 +399,9 @@ fn try_new_futex_arc<T>(value: T) -> Result<Arc<T, FutexArcAllocator>, FutexErro
 
 /// 单个 futex 地址的等待状态
 struct FutexBucket {
+    // Only table candidates hold a slot. Tombstoning detaches it for
+    // release outside the futex locks even if stale Arcs survive.
+    uid_slot: Option<mm::heap_admission::FutexBucketSlot>,
     /// 等待队列（Arc 包装，避免持有桶锁时阻塞导致死锁）。PI waiters and the plain
     /// waiters that called FUTEX_WAIT on this address sleep here.
     queue: FutexQueueRef,
@@ -436,6 +446,7 @@ struct FutexBucket {
 impl FutexBucket {
     fn new(queue: FutexQueueRef, space_pin: Option<FutexSpacePin>) -> Self {
         FutexBucket {
+            uid_slot: None,
             queue,
             waiter_count: 0,
             waiters: AdmittedDeque::new(HeapClass::Futex),
@@ -5953,6 +5964,7 @@ fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
         if shard.len.load(Ordering::Acquire) == 0 {
             continue;
         }
+        let uid_slot;
         let (queue, removed, retired, retired_records) = {
             let mut table = shard.map.lock();
             let Some(key) = table
@@ -5977,6 +5989,7 @@ fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
                     .get(&key)
                     .expect("RF180-47 selected futex bucket disappeared under table lock");
                 let mut bucket = bucket.lock();
+                uid_slot = bucket.uid_slot.take();
                 bucket.unlinked = true;
                 bucket.waiters.clear_retaining_capacity();
                 (bucket.queue.clone(), bucket.waiters.take_empty_capacity())
@@ -5989,6 +6002,7 @@ fn unlink_first_dead_space_bucket() -> Option<FutexQueueRef> {
             let retired = table.take_empty_capacity();
             (queue, removed, retired, retired_records)
         };
+        drop(uid_slot);
         drop(retired_records);
         drop(retired);
         drop(removed);
@@ -6279,6 +6293,11 @@ fn get_or_create_bucket_with_permit_inner(
         return Err(FutexError::TooManyBuckets);
     }
 
+    // Existing keys returned above are shared without another charge.
+    // An unpublished candidate owns its reservation through all retries.
+    let uid_slot =
+        mm::heap_admission::FutexBucketSlot::try_reserve(runtime_max_futex_buckets_per_uid())
+            .ok_or(FutexError::TooManyBuckets)?;
     let queue_val = if prealloc_waiters {
         WaitQueue::try_new_with_capacity(HeapClass::Futex, 4)
             .map_err(|_| FutexError::TooManyBuckets)?
@@ -6292,6 +6311,7 @@ fn get_or_create_bucket_with_permit_inner(
         None
     };
     let mut bucket = FutexBucket::new(queue, space_pin.cloned());
+    bucket.uid_slot = Some(uid_slot);
     if initial_waiters.is_some() {
         let mut retired = None;
         install_waiter_list_backing(&mut bucket.waiters, &mut initial_waiters, &mut retired);
@@ -6349,6 +6369,7 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
     // took bucket-then-table with the table re-checked separately, leaving the stale-Arc
     // revival gap the audit found.)
     let shard = &FUTEX_TABLE[futex_shard_index(key)];
+    let mut uid_slot = None;
     let mut removed = None;
     let mut retired = None;
     {
@@ -6366,6 +6387,7 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
                     && b.pi_owner.is_none()
                     && b.pi_waiters.is_empty()
                 {
+                    uid_slot = b.uid_slot.take();
                     b.unlinked = true; // tombstone published atomically with the removal below
                     drop(b);
                     removed = table.remove_retaining_capacity(&key);
@@ -6378,6 +6400,7 @@ fn cleanup_empty_bucket(key: FutexKey, bucket: &FutexBucketRef) {
             }
         }
     }
+    drop(uid_slot);
     drop(retired);
     drop(removed);
 }
@@ -6410,6 +6433,7 @@ pub fn futex_drop_space(space: usize) -> usize {
                 None => Bound::Included((space, 0)),
             };
             let mut deferred = FutexDeferredWakes::new();
+            let mut uid_slot = None;
             let (advance_to, removed, retired, retired_records, retired_pi) = {
                 let mut table = shard.map.lock();
                 let Some((key, bucket)) = table
@@ -6453,6 +6477,7 @@ pub fn futex_drop_space(space: usize) -> usize {
                         // The tombstone is published with the removal below, as
                         // in cleanup_empty_bucket; a pending fixup or an owner
                         // with no waiter left goes with the bucket.
+                        uid_slot = b.uid_slot.take();
                         b.unlinked = true;
                         b.pi_owner = None;
                         (
@@ -6496,6 +6521,7 @@ pub fn futex_drop_space(space: usize) -> usize {
             if let Some(key) = advance_to {
                 after = Some(key);
             }
+            drop(uid_slot);
             drop(retired_records);
             drop(retired_pi);
             drop(retired);
@@ -7582,6 +7608,68 @@ mod tests {
     }
 
     #[test]
+    fn futex_parity_uid_slots_span_spaces_and_return_at_unlink() {
+        use mm::heap_admission::{set_current_owner, FutexBucketSlot, HeapOwner};
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Futex);
+        let limit = runtime_max_futex_buckets_per_uid();
+        assert_eq!(
+            limit + runtime_max_futex_buckets_per_space(),
+            runtime_max_futex_buckets_global()
+        );
+        let owner = HeapOwner::try_new_for_uid(54151).unwrap();
+        let sibling = HeapOwner::try_new_for_uid(54151).unwrap();
+        set_current_owner(Some(owner.clone()));
+        // Leave two slots for table publication without filling the byte
+        // ledger. The holders model other spaces of this same host UID.
+        let mut held = Vec::new();
+        held.try_reserve_exact(limit - 2).unwrap();
+        for _ in 0..limit - 2 {
+            held.push(FutexBucketSlot::try_reserve(limit).unwrap());
+        }
+        let a = (0x1804_7120, 0x1000);
+        let b = (0x1804_7121, 0x1000);
+        let c = (0x1804_7122, 0x1000);
+        let d = (0x1804_7123, 0x1000);
+        let stale = get_or_create_bucket(a).unwrap();
+        set_current_owner(Some(sibling.clone()));
+        drop(get_or_create_bucket(b).unwrap());
+        assert!(matches!(
+            get_or_create_bucket(c),
+            Err(FutexError::TooManyBuckets)
+        ));
+        assert!(Arc::ptr_eq(&stale, &get_or_create_bucket(a).unwrap()));
+        // Rebinding the creator moves byte charges, not published slots.
+        // A lookup under the new UID must still reuse the original bucket.
+        owner.try_rebind_host_uid(54152).unwrap();
+        assert!(FutexBucketSlot::try_reserve(limit).is_none());
+        set_current_owner(Some(owner));
+        assert!(Arc::ptr_eq(&stale, &get_or_create_bucket(a).unwrap()));
+        drop(get_or_create_bucket(d).unwrap());
+        cleanup_global_test_bucket(a);
+        assert!(stale.lock().unlinked);
+        set_current_owner(Some(sibling));
+        drop(get_or_create_bucket(c).unwrap());
+        assert!(FutexBucketSlot::try_reserve(limit).is_none());
+        assert_eq!(futex_drop_space(b.0), 0);
+        // Allocation failure must also return the candidate slot.
+        FAIL_NEXT_FUTEX_ARC_ALLOCATION.store(true, Ordering::Release);
+        assert!(matches!(
+            get_or_create_bucket(b),
+            Err(FutexError::TooManyBuckets)
+        ));
+        drop(get_or_create_bucket(b).unwrap());
+        set_current_owner(None);
+        drop(held);
+        drop(stale);
+        for key in [b, c, d] {
+            cleanup_global_test_bucket(key);
+        }
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
+    }
+
+    #[test]
     fn futex_global_bucket_cap_is_enforced_and_reclaimed() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -7592,9 +7680,16 @@ mod tests {
             let group = index / MAX_FUTEX_BUCKETS_PER_SPACE;
             let slot = index % MAX_FUTEX_BUCKETS_PER_SPACE;
             let key = (base_tgid + group, 0x1000 + slot);
+            // Exercise the distinct global ceiling with independent UIDs.
+            if slot == 0 {
+                mm::heap_admission::set_current_owner(Some(
+                    mm::heap_admission::HeapOwner::try_new_for_uid(54000 + group as u32).unwrap(),
+                ));
+            }
             drop(get_or_create_bucket(key).expect("RF180-47 admitted global bucket"));
         }
 
+        mm::heap_admission::set_current_owner(None);
         let rejected_group = MAX_FUTEX_BUCKETS_GLOBAL / MAX_FUTEX_BUCKETS_PER_SPACE + 1;
         assert!(matches!(
             get_or_create_bucket((base_tgid + rejected_group, 0x4000)),

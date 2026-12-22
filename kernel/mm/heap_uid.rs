@@ -36,7 +36,7 @@
 //! existing UIDs can still acquire owners.
 
 use super::{HeapAdmissionError, HeapClass, NsBudgetSnapshot, NsByteBudget, HEAP_CLASS_COUNT};
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const UID_NON_EXEC_BYTES: usize = 768 * 1024;
 pub const UID_HEAP_BYTES: usize = super::OWNER_HEAP_BYTES + 128 * 1024;
@@ -120,6 +120,9 @@ fn runtime_uid_class_limit(class: HeapClass) -> usize {
 }
 
 struct Budget {
+    // Bucket count is independent of byte admission. A UID can own
+    // multiple private address spaces and multiple shared memory keys.
+    futex_slots: AtomicU64,
     total: NsByteBudget,
     non_exec: NsByteBudget,
     blocking_io: NsByteBudget,
@@ -132,6 +135,7 @@ impl Budget {
     /// paths pass explicit runtime limits via `try_charge_with_limit`.
     const fn new() -> Self {
         Self {
+            futex_slots: AtomicU64::new(0),
             total: NsByteBudget::new(0),
             non_exec: NsByteBudget::new(0),
             blocking_io: NsByteBudget::new(0),
@@ -265,6 +269,7 @@ impl Drop for UidLease {
             assert_eq!(uid, self.uid);
             assert!(count > 0);
             ids[self.slot()] = if count == 1 {
+                assert_eq!(BUDGETS[self.slot()].futex_slots.load(Ordering::Acquire), 0);
                 assert_eq!(
                     self.snapshot().used_bytes,
                     0,
@@ -275,5 +280,38 @@ impl Drop for UidLease {
                 Some((uid, count - 1))
             };
         });
+    }
+}
+
+/// One futex table slot charged to its creator's real host UID. A
+/// shared bucket can outlive its original waiters. Pin this UID until
+/// unlink, independent of task exit, later setuid or address-space reuse.
+pub struct FutexBucketSlot(UidLease);
+
+impl FutexBucketSlot {
+    /// Reserve before taking a futex shard or bucket lock. Contexts
+    /// without a task owner share the existing taskless principal.
+    pub fn try_reserve(limit: usize) -> Option<Self> {
+        let lease = UidLease::acquire(super::current_host_uid().unwrap_or(65534)).ok()?;
+        BUDGETS[lease.slot()]
+            .futex_slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n < limit as u64 {
+                    n.checked_add(1)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        Some(Self(lease))
+    }
+}
+
+impl Drop for FutexBucketSlot {
+    fn drop(&mut self) {
+        BUDGETS[self.0.slot()]
+            .futex_slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .expect("futex UID slot released twice");
     }
 }
