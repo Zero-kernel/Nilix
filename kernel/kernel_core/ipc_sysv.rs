@@ -925,10 +925,12 @@ fn recycle_or_drop_sysv<T: SysvRecyclable>(
     drop(leftover);
 }
 
-/// `SEM_UNDO` ledger keyed by `(tgid, semid, sem_num) -> semadj`.
-/// Fast-path atomic skips any lock acquisition on process exit when unused.
-static SEM_UNDO_ACTIVE: AtomicUsize = AtomicUsize::new(0);
-static SEM_UNDO_TABLE: Mutex<AdmittedMap<(usize, i32, u16), i32>> =
+/// One detachable ledger per thread group. Exit takes ownership without
+/// reserving memory or shifting the global sorted array once per adjustment.
+type SemUndoLedger = AdmittedMap<(i32, u16), i32>;
+/// Only a fast-path hint. Writers publish it under the table lock.
+static SEM_UNDO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SEM_UNDO_TABLE: Mutex<AdmittedMap<usize, SemUndoLedger>> =
     Mutex::new(AdmittedMap::new(HeapClass::CoreProcess));
 
 pub fn sem_get(
@@ -1247,6 +1249,63 @@ pub fn try_sem_op_single_nonblock(
     )
 }
 
+/// Called under the array lock. `staged` contains one net delta per
+/// semaphore. Finish all fallible work before publishing any adjustment.
+fn commit_sem_undo(tgid: usize, semid: i32, staged: &mut [(u16, i32)]) -> Result<(), SyscallError> {
+    let mut table = SEM_UNDO_TABLE.lock();
+    let existing = table.get(&tgid);
+    let mut new_keys = 0;
+    for (num, delta) in staged.iter_mut() {
+        let old = existing.and_then(|ledger| ledger.get(&(semid, *num)));
+        let next = old.copied().unwrap_or(0).saturating_add(*delta);
+        if !(-SEM_VMX..=SEM_VMX).contains(&next) {
+            return Err(SyscallError::ERANGE);
+        }
+        new_keys += usize::from(next != 0 && old.is_none());
+        *delta = next;
+    }
+
+    if existing.is_none() {
+        if new_keys == 0 {
+            return Ok(());
+        }
+        let mut ledger = SemUndoLedger::new(HeapClass::CoreProcess);
+        ledger
+            .try_reserve(new_keys)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        table.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+        table
+            .insert_unique_reserved(tgid, ledger)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    } else if new_keys != 0 {
+        table
+            .get_mut(&tgid)
+            .expect("existing ledger")
+            .try_reserve(new_keys)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    let ledger = table.get_mut(&tgid).expect("reserved ledger");
+    for &(num, next) in staged.iter() {
+        let key = (semid, num);
+        if next == 0 {
+            // A later addition in this batch still needs the reservation.
+            ledger.remove_retaining_capacity(&key);
+        } else if let Some(value) = ledger.get_mut(&key) {
+            *value = next;
+        } else {
+            ledger
+                .insert_unique_reserved(key, next)
+                .expect("reserved distinct undo key");
+        }
+    }
+    if ledger.is_empty() {
+        table.remove(&tgid);
+    }
+    SEM_UNDO_ACTIVE.store(!table.is_empty(), Ordering::Release);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sem_timedop(
     ipc_ns_id: u64,
@@ -1279,16 +1338,11 @@ pub fn sem_timedop(
         mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
     let mut heap_staged_undo: mm::AdmittedVec<(u16, i32)> =
         mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
-    let mut heap_final_vals: mm::AdmittedVec<(u16, i32, bool)> =
-        mm::AdmittedVec::new(mm::HeapClass::BlockingIo);
     if ops.len() > INLINE_OPS {
         heap_touched
             .try_reserve_exact(ops.len())
             .map_err(|_| SyscallError::ENOMEM)?;
         heap_staged_undo
-            .try_reserve_exact(ops.len())
-            .map_err(|_| SyscallError::ENOMEM)?;
-        heap_final_vals
             .try_reserve_exact(ops.len())
             .map_err(|_| SyscallError::ENOMEM)?;
     }
@@ -1395,9 +1449,7 @@ pub fn sem_timedop(
                 // Stage and validate ALL SEM_UNDO deltas atomically BEFORE
                 // mutating SEM_UNDO_TABLE or semaphore values.
                 let mut inline_undo: [(u16, i32); INLINE_OPS] = [(0, 0); INLINE_OPS];
-                let mut inline_final: [(u16, i32, bool); INLINE_OPS] = [(0, 0, false); INLINE_OPS];
                 heap_staged_undo.clear_retaining_capacity();
-                heap_final_vals.clear_retaining_capacity();
                 let mut staged_len = 0usize;
                 for op in ops {
                     if (op.sem_flg & SEM_UNDO) != 0 && op.sem_op != 0 {
@@ -1425,58 +1477,12 @@ pub fn sem_timedop(
                     }
                 }
                 if staged_len > 0 {
-                    let mut undo = SEM_UNDO_TABLE.lock();
-                    let staged_slice: &[(u16, i32)] = if ops.len() <= INLINE_OPS {
-                        &inline_undo[..staged_len]
+                    let staged = if ops.len() <= INLINE_OPS {
+                        &mut inline_undo[..staged_len]
                     } else {
-                        heap_staged_undo.as_slice()
+                        heap_staged_undo.as_mut_slice()
                     };
-                    let mut new_keys = 0usize;
-                    for (i, &(sem_num, delta)) in staged_slice.iter().enumerate() {
-                        let key = (tgid, semid, sem_num);
-                        let cur_opt = undo.get(&key).copied();
-                        let cur = cur_opt.unwrap_or(0);
-                        let next_adj = cur.saturating_add(delta);
-                        if !(-SEM_VMX..=SEM_VMX).contains(&next_adj) {
-                            return Err(SyscallError::ERANGE);
-                        }
-                        let existed = cur_opt.is_some();
-                        if !existed && next_adj != 0 {
-                            new_keys += 1;
-                        }
-                        if ops.len() <= INLINE_OPS {
-                            inline_final[i] = (sem_num, next_adj, existed);
-                        } else {
-                            let _ = heap_final_vals.push_reserved((sem_num, next_adj, existed));
-                        }
-                    }
-                    if new_keys > 0 {
-                        undo.try_reserve(new_keys)
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                    }
-                    let final_slice: &[(u16, i32, bool)] = if ops.len() <= INLINE_OPS {
-                        &inline_final[..staged_len]
-                    } else {
-                        heap_final_vals.as_slice()
-                    };
-                    // All validations and reservations succeeded: commit atomically.
-                    for &(sem_num, next_adj, existed) in final_slice {
-                        let key = (tgid, semid, sem_num);
-                        if next_adj == 0 {
-                            if undo.remove(&key).is_some() {
-                                SEM_UNDO_ACTIVE.fetch_sub(1, Ordering::Release);
-                            }
-                        } else {
-                            let _ = undo.try_insert(key, next_adj);
-                            if !existed {
-                                let _ = SEM_UNDO_ACTIVE.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Relaxed,
-                                    |v| v.checked_add(1),
-                                );
-                            }
-                        }
-                    }
+                    commit_sem_undo(tgid, semid, staged)?;
                 }
 
                 let touched_slice: &[(u16, i32)] = if ops.len() <= INLINE_OPS {
@@ -1571,7 +1577,7 @@ pub fn sem_timedop(
 /// Apply and clear all `SEM_UNDO` adjustments when a thread group exits.
 #[inline]
 pub fn exit_sem_undo(tgid: usize) {
-    if SEM_UNDO_ACTIVE.load(Ordering::Relaxed) == 0 {
+    if !SEM_UNDO_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     exit_sem_undo_slow(tgid);
@@ -1579,29 +1585,18 @@ pub fn exit_sem_undo(tgid: usize) {
 
 #[inline(never)]
 fn exit_sem_undo_slow(tgid: usize) {
-    let mut entries: AdmittedVec<(i32, u16, i32)> = AdmittedVec::new(HeapClass::CoreProcess);
-    {
-        let mut undo = SEM_UNDO_TABLE.lock();
-        let mut to_remove: AdmittedVec<(usize, i32, u16)> =
-            AdmittedVec::new(HeapClass::CoreProcess);
-        for (&(owner_tgid, semid, sem_num), &adj) in undo.iter() {
-            if owner_tgid == tgid {
-                let _ = to_remove.try_push((owner_tgid, semid, sem_num));
-                let _ = entries.try_push((semid, sem_num, adj));
-            }
-        }
-        let mut removed = 0usize;
-        for &k in to_remove.as_slice() {
-            if undo.remove(&k).is_some() {
-                removed += 1;
-            }
-        }
-        if removed > 0 {
-            SEM_UNDO_ACTIVE.fetch_sub(removed, Ordering::Release);
-        }
-    }
-    for &(semid, sem_num, adj) in entries.as_slice() {
-        if let Some(arr) = SEM_TABLE.read().get(&semid).cloned() {
+    let entries = {
+        let mut table = SEM_UNDO_TABLE.lock();
+        let Some(entries) = table.remove(&tgid) else {
+            return;
+        };
+        SEM_UNDO_ACTIVE.store(!table.is_empty(), Ordering::Release);
+        entries
+    };
+    // No ledger lock while acquiring array locks or waking waiters.
+    for (&(semid, sem_num), &adj) in entries.iter() {
+        let array = SEM_TABLE.read().get(&semid).cloned();
+        if let Some(arr) = array {
             let woke = {
                 let mut inner = arr.inner.lock();
                 if !inner.removed && (sem_num as usize) < inner.sems.len() {
@@ -1620,25 +1615,15 @@ fn exit_sem_undo_slow(tgid: usize) {
 }
 
 fn clear_sem_undo_entries(semid: i32, sem_num_filter: Option<u16>) {
-    if SEM_UNDO_ACTIVE.load(Ordering::Relaxed) == 0 {
+    if !SEM_UNDO_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let mut undo = SEM_UNDO_TABLE.lock();
-    let mut to_remove: AdmittedVec<(usize, i32, u16)> = AdmittedVec::new(HeapClass::CoreProcess);
-    for (&(t, sid, snum), _) in undo.iter() {
-        if sid == semid && sem_num_filter.is_none_or(|f| f == snum) {
-            let _ = to_remove.try_push((t, sid, snum));
-        }
+    let mut table = SEM_UNDO_TABLE.lock();
+    for ledger in table.values_mut() {
+        ledger.retain(|&(sid, num), _| sid != semid || sem_num_filter.is_some_and(|f| f != num));
     }
-    let mut removed = 0usize;
-    for &k in to_remove.as_slice() {
-        if undo.remove(&k).is_some() {
-            removed += 1;
-        }
-    }
-    if removed > 0 {
-        SEM_UNDO_ACTIVE.fetch_sub(removed, Ordering::Release);
-    }
+    table.retain(|_, ledger| !ledger.is_empty());
+    SEM_UNDO_ACTIVE.store(!table.is_empty(), Ordering::Release);
 }
 
 pub fn sem_ctl_stat(
@@ -1735,30 +1720,11 @@ pub fn sem_ctl_rmid(
     };
     if Arc::strong_count(&arr) > 1 {
         arr.wait_q.wake_all();
-    } else if recycle_ok && SEM_UNDO_ACTIVE.load(Ordering::Relaxed) == 0 {
+    } else if recycle_ok && !SEM_UNDO_ACTIVE.load(Ordering::Acquire) {
         recycle_or_drop_sysv(&SEM_RECYCLE_POOL, arr);
         return Ok(());
     }
-    // Purge any SEM_UNDO entries targeting this removed semid.
-    if SEM_UNDO_ACTIVE.load(Ordering::Relaxed) != 0 {
-        let mut undo = SEM_UNDO_TABLE.lock();
-        let mut to_remove: AdmittedVec<(usize, i32, u16)> =
-            AdmittedVec::new(HeapClass::CoreProcess);
-        for (&(t, sid, snum), _) in undo.iter() {
-            if sid == semid {
-                let _ = to_remove.try_push((t, sid, snum));
-            }
-        }
-        let mut removed = 0usize;
-        for &k in to_remove.as_slice() {
-            if undo.remove(&k).is_some() {
-                removed += 1;
-            }
-        }
-        if removed > 0 {
-            SEM_UNDO_ACTIVE.fetch_sub(removed, Ordering::Release);
-        }
-    }
+    clear_sem_undo_entries(semid, None);
     Ok(())
 }
 
@@ -3952,8 +3918,48 @@ mod tests {
             None
         );
 
-        // Clean up semaphore set.
+        // The first owner cancels its only key before adding a different
+        // one in the same transaction. The second owner's ledger survives.
+        let apply =
+            |owner, ops: &[Sembuf]| sem_timedop(ns, semid, ops, None, owner, 1000, 1000, false);
+        apply(42, &batch_undo).unwrap();
+        apply(43, &batch_undo).unwrap();
+        apply(
+            42,
+            &[
+                Sembuf {
+                    sem_num: 0,
+                    sem_op: -1,
+                    sem_flg: SEM_UNDO,
+                },
+                Sembuf {
+                    sem_num: 1,
+                    sem_op: 2,
+                    sem_flg: SEM_UNDO,
+                },
+            ],
+        )
+        .unwrap();
+        let values = || sem_ctl_getall(ns, semid, 1000, 1000, false).unwrap();
+        assert_eq!(values().as_slice(), &[2, 5]);
+        assert_eq!(
+            commit_sem_undo(42, semid, &mut [(0, 1), (1, -SEM_VMX)]),
+            Err(SyscallError::ERANGE)
+        );
+        exit_sem_undo(42);
+        exit_sem_undo(42);
+        assert_eq!(values().as_slice(), &[2, 3]);
+        exit_sem_undo(43);
+        assert_eq!(values().as_slice(), &[1, 3]);
+
+        apply(42, &batch_undo).unwrap();
+        apply(43, &batch_undo).unwrap();
+        sem_ctl_single(ns, semid, 0, SETVAL, 7, 42, 1000, 1000, false).unwrap();
+        exit_sem_undo(42);
+        assert_eq!(values().as_slice(), &[7, 3]);
+        apply(43, &batch_undo).unwrap();
         sem_ctl_rmid(ns, semid, 1000, false).expect("rmid");
+        assert!(!SEM_UNDO_TABLE.lock().contains_key(&43));
     }
 
     #[test]
