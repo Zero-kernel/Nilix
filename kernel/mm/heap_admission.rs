@@ -8,7 +8,7 @@
 //! * reservations are acquired before allocation or externally visible work;
 //! * reservations convert to committed charges without changing aggregate use;
 //! * both states are released by RAII on every error and lifetime end;
-//! * owner, blocking-I/O-owner, global and per-class limits are enforced with checked lock-free CAS loops;
+//! * limits use checked CAS loops, with a per-owner gate for UID transfers;
 //! * no bookkeeping path allocates from the heap it protects.
 //!
 //! The ledger is deliberately conservative.  It accounts requested allocator
@@ -580,10 +580,23 @@ pub fn runtime_owner_blocking_io_bytes() -> usize {
     }
 }
 
+/// Transient charge contention is distinct from admission failure.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UidTransferError {
+    Busy,
+    Admission(HeapAdmissionError),
+}
+
+impl From<HeapAdmissionError> for UidTransferError {
+    fn from(error: HeapAdmissionError) -> Self {
+        Self::Admission(error)
+    }
+}
+
 /// Stable allocation identity, independent of reusable PIDs and CPU migration.
 /// Reservations retain this Arc until the actual allocation is released.
 pub struct HeapOwner {
-    uid: Option<uid::UidLease>,
+    uid: spin::RwLock<Option<uid::UidLease>>,
     total: NsByteBudget,
     non_exec: NsByteBudget,
     classes: [AtomicU64; HEAP_CLASS_COUNT],
@@ -614,11 +627,11 @@ impl HeapOwner {
     }
 
     pub fn host_uid(&self) -> Option<u32> {
-        self.uid.as_ref().map(uid::UidLease::uid)
+        uid::without_interrupts(|| self.uid.read().as_ref().map(uid::UidLease::uid))
     }
 
     pub fn uid_snapshot(&self) -> Option<NsBudgetSnapshot> {
-        self.uid.as_ref().map(uid::UidLease::snapshot)
+        uid::without_interrupts(|| self.uid.read().as_ref().map(uid::UidLease::snapshot))
     }
 
     fn try_new_with_uid(uid: Option<uid::UidLease>) -> Result<Arc<Self>, HeapAdmissionError> {
@@ -630,7 +643,7 @@ impl HeapOwner {
         let charge = try_reserve_owned(HeapClass::CoreProcess, arc_charge_bytes::<Self>()?, None)?
             .commit()?;
         Arc::try_new(Self {
-            uid,
+            uid: spin::RwLock::new(uid),
             total: NsByteBudget::new(OWNER_HEAP_BYTES),
             non_exec: NsByteBudget::new(OWNER_NON_EXEC_BYTES),
             classes: [const { AtomicU64::new(0) }; HEAP_CLASS_COUNT],
@@ -649,7 +662,87 @@ impl HeapOwner {
         self.total.snapshot().used_bytes == 0
     }
 
+    /// Move this same owner, including all pending and committed capacity,
+    /// into the real host UID's aggregate. No allocation, owner replacement,
+    /// class reset, or registry acquisition while holding the write guard.
+    /// The caller serializes credential mutation and publishes only on success.
+    pub fn try_rebind_host_uid(&self, host_uid: u32) -> Result<(), UidTransferError> {
+        if self.host_uid() == Some(host_uid) {
+            return Ok(());
+        }
+        let mut target = uid::UidLease::acquire(host_uid)?;
+        let result = uid::without_interrupts(|| {
+            // Exclude new readers, then bound the IRQ-off wait for existing
+            // reservations. A plain write() can starve under continuous load.
+            let mut guard = self
+                .uid
+                .try_upgradeable_read()
+                .ok_or(UidTransferError::Busy)?;
+            let mut retries = 64;
+            let mut domain = loop {
+                match guard.try_upgrade() {
+                    Ok(write) => break write,
+                    Err(read) if retries > 0 => {
+                        guard = read;
+                        retries -= 1;
+                        core::hint::spin_loop();
+                    }
+                    Err(_) => return Err(UidTransferError::Busy),
+                }
+            };
+            let source = domain.as_mut().ok_or(HeapAdmissionError::CorruptState)?;
+            if source.uid() == host_uid {
+                return Ok(());
+            }
+            // Local class counters represent reservations and committed
+            // allocations alike. Commit only changes the global counters.
+            let usage = |class: HeapClass| {
+                let (committed, reserved) =
+                    unpack(self.classes[class.index()].load(Ordering::Acquire));
+                committed as usize + reserved as usize
+            };
+            for (index, class) in HeapClass::ALL.into_iter().enumerate() {
+                let bytes = usage(class);
+                if bytes == 0 {
+                    continue;
+                }
+                if let Err(error) = target.reserve(class, bytes) {
+                    for &prev in &HeapClass::ALL[..index] {
+                        let bytes = usage(prev);
+                        if bytes != 0 {
+                            target.release(prev, bytes);
+                        }
+                    }
+                    return Err(error.into());
+                }
+            }
+            for class in HeapClass::ALL {
+                let bytes = usage(class);
+                if bytes != 0 {
+                    source.release(class, bytes);
+                }
+            }
+            core::mem::swap(source, &mut target);
+            Ok(())
+        });
+        drop(target);
+        result
+    }
+
+    #[inline]
     fn reserve(&self, class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
+        uid::without_interrupts(|| {
+            let domain = self.uid.read();
+            self.reserve_in_domain(class, bytes, domain.as_ref())
+        })
+    }
+
+    fn reserve_in_domain(
+        &self,
+        class: HeapClass,
+        bytes: usize,
+        domain: Option<&uid::UidLease>,
+    ) -> Result<(), HeapAdmissionError> {
         let scale = admission_scale();
         let (total_limit, non_exec_limit, blocking_io_limit, class_limit) = if scale >= 2 {
             let admitted = runtime_admitted_heap_bytes();
@@ -709,7 +802,7 @@ impl HeapOwner {
             self.release_total(class, bytes);
             return Err(HeapAdmissionError::BlockingIoOwnerLimit);
         }
-        if let Some(uid) = &self.uid {
+        if let Some(uid) = domain {
             if let Err(error) = uid.reserve(class, bytes) {
                 self.release_local(class, bytes);
                 return Err(error);
@@ -726,10 +819,13 @@ impl HeapOwner {
     }
 
     fn release(&self, class: HeapClass, bytes: usize) {
-        self.release_local(class, bytes);
-        if let Some(uid) = &self.uid {
-            uid.release(class, bytes);
-        }
+        uid::without_interrupts(|| {
+            let domain = self.uid.read();
+            self.release_local(class, bytes);
+            if let Some(uid) = domain.as_ref() {
+                uid.release(class, bytes);
+            }
+        });
     }
 
     fn release_local(&self, class: HeapClass, bytes: usize) {
@@ -809,7 +905,7 @@ pub fn set_current_owner(owner: Option<Arc<HeapOwner>>) {
     drop(old);
 }
 
-/// Stable host principal for process construction. Namespace UID mappings do
+/// Current real host principal for process construction. Namespace UID mappings do
 /// not change it, and fork/clone must not derive it from a namespace-local UID.
 pub fn current_host_uid() -> Option<u32> {
     current_owner().and_then(|owner| owner.host_uid())

@@ -64,7 +64,44 @@ fn uid_class_and_io_limits_roll_back_every_ledger() {
         assert_eq!(snapshot(), full);
         assert_eq!(c.snapshot().used_bytes, 0);
         assert_eq!(c.uid_snapshot().unwrap().used_bytes, UID_BLOCKING_IO_BYTES);
+        // Migrating the earlier CoreProcess class succeeds first. The
+        // full destination I/O domain must roll that prefix back too.
+        let source = HeapOwner::try_new_for_uid(41008).unwrap();
+        let moving = HeapOwner::try_new_for_uid(41008).unwrap();
+        let charge = try_reserve_owned(HeapClass::CoreProcess, 128, Some(moving.clone()))
+            .unwrap()
+            .commit()
+            .unwrap();
+        let pending = try_reserve_owned(HeapClass::BlockingIo, 256, Some(moving.clone())).unwrap();
+        let ledgers = snapshot();
+        let reader = moving.uid.read();
+        assert_eq!(
+            moving.try_rebind_host_uid(41003),
+            Err(UidTransferError::Busy)
+        );
+        drop(reader);
+        assert_eq!(
+            moving.try_rebind_host_uid(41003),
+            Err(UidTransferError::Admission(
+                HeapAdmissionError::BlockingIoUidLimit
+            ))
+        );
+        assert_eq!(moving.host_uid(), Some(41008));
+        assert_eq!(source.uid_snapshot().unwrap().used_bytes, 384);
+        assert_eq!(c.uid_snapshot().unwrap().used_bytes, UID_BLOCKING_IO_BYTES);
+        assert_eq!(snapshot(), ledgers);
         drop((io_a, io_b));
+        moving.try_rebind_host_uid(41003).unwrap();
+        moving.try_rebind_host_uid(41003).unwrap();
+        assert_eq!(source.uid_snapshot().unwrap().used_bytes, 0);
+        assert_eq!(c.uid_snapshot().unwrap().used_bytes, 384);
+        assert_eq!(moving.snapshot().used_bytes, 384);
+        drop(moving);
+        drop(pending.commit().unwrap());
+        assert_eq!(c.uid_snapshot().unwrap().used_bytes, 128);
+        drop(charge);
+        assert_eq!(c.uid_snapshot().unwrap().used_bytes, 0);
+        drop(source);
         let half = HeapClass::RamFs.limit_bytes() / 16 * 7;
         let fs_a = try_reserve_owned(HeapClass::RamFs, half, Some(a)).unwrap();
         let fs_b = try_reserve_owned(HeapClass::RamFs, half, Some(b)).unwrap();
@@ -94,6 +131,31 @@ fn concurrent_groups_cannot_overdraw_a_uid_budget() {
     let _serial = TEST_LEDGER_LOCK.lock();
     publish();
     let before = snapshot();
+    {
+        let a = HeapOwner::try_new_for_uid(41009).unwrap();
+        let b = HeapOwner::try_new_for_uid(41010).unwrap();
+        let moving = HeapOwner::try_new_for_uid(41009).unwrap();
+        let worker = moving.clone();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..128 {
+                let held = try_reserve_owned(HeapClass::Pipe, 1024, Some(worker.clone())).unwrap();
+                let charge = held.commit().unwrap();
+                std::thread::yield_now();
+                drop(charge);
+            }
+        });
+        for i in 0..128 {
+            match moving.try_rebind_host_uid(41009 + (i % 2)) {
+                Ok(()) | Err(UidTransferError::Busy) => {}
+                Err(error) => panic!("unexpected transfer error {error:?}"),
+            }
+        }
+        thread.join().unwrap();
+        assert_eq!(a.uid_snapshot().unwrap().used_bytes, 0);
+        assert_eq!(b.uid_snapshot().unwrap().used_bytes, 0);
+        assert!(moving.is_empty());
+    }
+    assert_eq!(snapshot(), before);
     let barrier = Arc::new(std::sync::Barrier::new(9));
     let admitted = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let mut threads = std::vec::Vec::new();
@@ -144,6 +206,13 @@ fn uid_registry_is_bounded_and_reuses_only_unpinned_slots() {
         HeapOwner::try_new_for_uid(99000),
         Err(HeapAdmissionError::UidDomainLimit)
     ));
+    assert_eq!(
+        owners[0].try_rebind_host_uid(99000),
+        Err(UidTransferError::Admission(
+            HeapAdmissionError::UidDomainLimit
+        ))
+    );
+    assert_eq!(owners[0].host_uid(), Some(42000));
     let retained = try_reserve_owned(HeapClass::Vfs, 4096, Some(owners.pop().unwrap())).unwrap();
     assert!(matches!(
         HeapOwner::try_new_for_uid(99000),
