@@ -125,6 +125,9 @@ pub struct IpcNamespace {
     /// Next available IPC key within this namespace
     next_key: AtomicU64,
 
+    // One-based slot, reserved before the first possible IPC publication.
+    // Empty namespaces and the permanent root do not need retirement.
+    retire_slot: AtomicU32,
     _count_permit: Option<NamespaceCountPermit>,
 
     /// Exact heap charge for the namespace Arc allocation.
@@ -150,6 +153,7 @@ impl IpcNamespace {
             level: 0,
             refcount: AtomicU32::new(1),
             next_key: AtomicU64::new(1),
+            retire_slot: AtomicU32::new(0),
             _count_permit: None,
             _arc_heap_charge: None,
         }
@@ -194,6 +198,7 @@ impl IpcNamespace {
                 level: parent.level.saturating_add(1),
                 refcount: AtomicU32::new(1),
                 next_key: AtomicU64::new(1),
+                retire_slot: AtomicU32::new(0),
                 _count_permit: Some(count_permit),
                 _arc_heap_charge: None,
             })
@@ -272,6 +277,110 @@ impl IpcNamespace {
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
             .map_err(|_| IpcNsError::KeyOverflow)
     }
+}
+
+// A namespace may be dropped under PCB, file-table or namespace locks.
+// Reserve a durable retirement slot before creating an object, so final
+// Arc destruction only publishes an ID. Zero is root and reserved for an
+// empty slot. reserve_id cannot issue u64::MAX (checked successor).
+const CLAIMED: u64 = u64::MAX;
+const SLOTS: usize = MAX_IPC_NS_COUNT as usize;
+static RETIREMENTS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+static PENDING: AtomicU32 = AtomicU32::new(0);
+
+impl IpcNamespace {
+    pub(crate) fn prepare_ipc_objects(&self) -> Result<(), IpcNsError> {
+        if self.is_root() || self.retire_slot.load(Ordering::Acquire) != 0 {
+            return Ok(());
+        }
+        let start = self.id.raw() as usize % SLOTS;
+        for offset in 0..SLOTS {
+            let index = (start + offset) % SLOTS;
+            let slot = &RETIREMENTS[index];
+            if slot.load(Ordering::Relaxed) != 0
+                || slot
+                    .compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_err()
+            {
+                continue;
+            }
+            if self
+                .retire_slot
+                .compare_exchange(0, (index + 1) as u32, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                // Another creator reserved the namespace's durable slot.
+                slot.store(0, Ordering::Release);
+            }
+            return Ok(());
+        }
+        if self.retire_slot.load(Ordering::Acquire) != 0 {
+            return Ok(());
+        }
+        Err(IpcNsError::MaxNamespaces)
+    }
+}
+
+impl Drop for IpcNamespace {
+    fn drop(&mut self) {
+        let slot = *self.retire_slot.get_mut();
+        if slot != 0 {
+            // At most one count per occupied slot. lint-fetch-add: allow
+            PENDING.fetch_add(1, Ordering::AcqRel);
+            RETIREMENTS[slot as usize - 1].store(self.id.raw(), Ordering::Release);
+            crate::scheduler_hook::notify_deferred_work(
+                crate::scheduler_hook::DEFERRED_BIT_IPC_RETIREMENT,
+            );
+        }
+    }
+}
+
+struct RetirementWorker {
+    slot: usize,
+    job: Option<crate::ipc_sysv::NamespaceCleanup>,
+}
+
+static WORKER: spin::Mutex<Option<RetirementWorker>> =
+    spin::Mutex::new(Some(RetirementWorker { slot: 0, job: None }));
+
+/// Called from the process-context deferred drain, never in hard IRQ or inline
+/// softirq context. The global cursor is handed off by value. No worker
+/// lock is held while touching IPC, releasing backing or waking waiters.
+pub(crate) fn drain_ipc_retirements() -> bool {
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some(mut worker) = WORKER.lock().take() else {
+        return false;
+    };
+    if worker.job.is_none() {
+        for _ in 0..SLOTS {
+            let id = RETIREMENTS[worker.slot].load(Ordering::Acquire);
+            if id != 0 && id != CLAIMED {
+                worker.job = Some(crate::ipc_sysv::NamespaceCleanup::new(id));
+                break;
+            }
+            worker.slot = (worker.slot + 1) % SLOTS;
+        }
+    }
+    let did_work = worker.job.is_some();
+    if let Some(job) = worker.job.as_mut() {
+        if job.step() {
+            worker.job = None;
+            PENDING.fetch_sub(1, Ordering::AcqRel);
+            RETIREMENTS[worker.slot].store(0, Ordering::Release);
+            worker.slot = (worker.slot + 1) % SLOTS;
+        }
+    }
+    *WORKER.lock() = Some(worker);
+    // Re-arm after handing back the cursor. A concurrent consumer may
+    // have claimed another producer's bit while we owned the worker.
+    if PENDING.load(Ordering::Acquire) != 0 {
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_IPC_RETIREMENT,
+        );
+    }
+    did_work
 }
 
 // ============================================================================

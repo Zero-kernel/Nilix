@@ -3831,9 +3831,234 @@ impl PosixMq {
     }
 }
 
+/// Cleanup of one namespace after its last strong reference. Keep only
+/// numeric cursors across scheduler turns. SysV IDs are never reused.
+/// Capture an upper bound per table to exclude unrelated later inserts.
+pub(crate) struct NamespaceCleanup {
+    ns: u64,
+    phase: CleanupPhase,
+    after: i32,
+    through: Option<i32>,
+}
+
+#[derive(Clone, Copy)]
+enum CleanupPhase {
+    Shm,
+    Sem,
+    Msg,
+    Mq,
+}
+
+const CLEANUP_BATCH: usize = 16;
+
+impl NamespaceCleanup {
+    pub(crate) fn new(ns: u64) -> Self {
+        debug_assert_ne!(ns, 0);
+        Self {
+            ns,
+            phase: CleanupPhase::Shm,
+            after: 0,
+            through: None,
+        }
+    }
+
+    fn sysv_batch<T>(
+        &mut self,
+        registry: &RwLock<AdmittedMap<i32, Arc<T>>>,
+        belongs: impl Fn(&T) -> bool,
+        remove: impl Fn(i32),
+    ) -> bool {
+        use core::ops::Bound::{Excluded, Included};
+        let mut batch = [const { None }; CLEANUP_BATCH];
+        let mut visited = 0;
+        let table = registry.read();
+        let end = *self
+            .through
+            .get_or_insert_with(|| table.keys().next_back().copied().unwrap_or(0));
+        if self.after >= end {
+            return true;
+        }
+        for (&id, entry) in table
+            .range((Excluded(self.after), Included(end)))
+            .take(CLEANUP_BATCH)
+        {
+            if belongs(entry) {
+                // Keep the object alive until after RMID has released the
+                // registry and key locks. Existing waiters see removal.
+                batch[visited] = Some((id, Arc::clone(entry)));
+            }
+            self.after = id;
+            visited += 1;
+        }
+        drop(table);
+        for (id, pin) in batch.into_iter().flatten() {
+            remove(id);
+            drop(pin);
+        }
+        visited < CLEANUP_BATCH || self.after == end
+    }
+
+    /// Return true only when every table has completed. RMID revalidates
+    /// both the ID and namespace, including concurrent last SHM detach.
+    pub(crate) fn step(&mut self) -> bool {
+        let ns = self.ns;
+        let (done, next) = match self.phase {
+            CleanupPhase::Shm => (
+                self.sysv_batch(
+                    &SHM_TABLE,
+                    |seg| seg.inner.lock().ipc_ns_id == ns,
+                    |id| {
+                        let _ = shm_rmid(ns, id, 0, true);
+                    },
+                ),
+                CleanupPhase::Sem,
+            ),
+            CleanupPhase::Sem => (
+                self.sysv_batch(
+                    &SEM_TABLE,
+                    |arr| arr.inner.lock().ipc_ns_id == ns,
+                    |id| {
+                        let _ = sem_ctl_rmid(ns, id, 0, true);
+                    },
+                ),
+                CleanupPhase::Msg,
+            ),
+            CleanupPhase::Msg => (
+                self.sysv_batch(
+                    &MSG_TABLE,
+                    |queue| queue.inner.lock().ipc_ns_id == ns,
+                    |id| {
+                        let _ = msg_ctl_rmid(ns, id, 0, true);
+                    },
+                ),
+                CleanupPhase::Mq,
+            ),
+            CleanupPhase::Mq => return unlink_namespace_mqs(ns),
+        };
+        if done {
+            self.phase = next;
+            self.after = 0;
+            self.through = None;
+        }
+        false
+    }
+}
+
+/// Names are bounded by MQ_MAX_QUEUES. Remove at most one batch of
+/// names, retaining the ID for any inherited or transferred handles.
+/// Last close follows the existing unlinked queue release path.
+fn unlink_namespace_mqs(ns: u64) -> bool {
+    let mut retired = [const { None }; CLEANUP_BATCH];
+    let mut count = 0;
+    let mut more = false;
+    {
+        let mut table = MQ_TABLE.write();
+        let mut names = MQ_NAMES.write();
+        names.retain(|(owner, _), &id| {
+            if *owner != ns {
+                return true;
+            }
+            if count == CLEANUP_BATCH {
+                more = true;
+                return true;
+            }
+            if let Some(mq) = table.get(&id) {
+                let mut inner = mq.inner.lock();
+                debug_assert_eq!(inner.ipc_ns_id, ns);
+                inner.unlinked = true;
+                let reap = mq.open_handles.load(Ordering::Acquire) == 0;
+                drop(inner);
+                if reap {
+                    retired[count] = table.remove(&id);
+                }
+            }
+            count += 1;
+            false
+        });
+    }
+    for mq in retired.into_iter().flatten() {
+        if crate::epoll::has_active_watches() {
+            crate::epoll::detach_watches_for_wait_key(WaitKey::PosixMq(mq.id()));
+        }
+        drop(mq);
+    }
+    !more
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_final_drop_retires_objects_and_preserves_active_handles() {
+        use crate::ipc_namespace::{drain_ipc_retirements, IpcNamespace, ROOT_IPC_NAMESPACE};
+        let child = IpcNamespace::new_child(Arc::clone(&ROOT_IPC_NAMESPACE)).unwrap();
+        child.prepare_ipc_objects().unwrap();
+        child.prepare_ipc_objects().unwrap();
+        let pin = Arc::clone(&child);
+        let ns = child.id().raw();
+        let other = 0x5e03;
+        let key = 17004;
+        let flags = IPC_CREAT | 0o600;
+        let shm = shm_get(ns, key, 4096, flags, 20, 1000, 1000, false).unwrap();
+        let unused = shm_get(ns, IPC_PRIVATE, 4096, flags, 20, 1000, 1000, false).unwrap();
+        let (_, pages, attached) =
+            shm_prepare_attach(ns, shm, true, false, 20, 1000, 1000, false).unwrap();
+        let sem = sem_get(ns, key, 1, flags, 1000, 1000, false).unwrap();
+        let msg = msg_get(ns, key, flags, 1000, 1000, false).unwrap();
+        let sibling = msg_get(other, key, flags, 1000, 1000, false).unwrap();
+        let open = |name| {
+            mq_open_arc(
+                ns,
+                name,
+                O_CREAT_MQ | O_RDWR_MQ,
+                0o600,
+                0,
+                None,
+                1000,
+                1000,
+                false,
+            )
+            .unwrap()
+        };
+        let (held, mq) = open("namespace_held");
+        let (closed, closed_mq) = open("namespace_closed");
+        mq_release_handle_arc(closed, Some(closed_mq));
+        drop(child);
+        // A namespace FD, child or ongoing syscall can still hold the Arc.
+        let bit = crate::scheduler_hook::DEFERRED_BIT_IPC_RETIREMENT;
+        assert_eq!(cpu_local::deferred_work_bits_raw() & bit, 0);
+        assert!(SEM_TABLE.read().contains_key(&sem));
+        assert!(get_mq(closed).is_some());
+        drop(pin);
+        // No table lock or teardown in the last Arc's destructor.
+        assert!(MSG_TABLE.read().contains_key(&msg));
+        let mut steps = 0;
+        while cpu_local::claim_deferred_work_bits(bit) & bit != 0 {
+            assert!(drain_ipc_retirements());
+            steps += 1;
+            assert!(steps < 5000);
+        }
+        assert!(steps >= 4);
+        assert!(!SHM_KEYS.read().contains_key(&(ns, key)));
+        assert!(!SHM_TABLE.read().contains_key(&unused));
+        assert!(SHM_TABLE.read().get(&shm).unwrap().inner.lock().marked_rmid);
+        drop(attached);
+        drop(pages);
+        assert!(!SHM_TABLE.read().contains_key(&shm));
+        assert!(!SEM_TABLE.read().contains_key(&sem));
+        assert!(!SEM_KEYS.read().contains_key(&(ns, key)));
+        assert!(!MSG_TABLE.read().contains_key(&msg));
+        assert!(!MSG_KEYS.read().contains_key(&(ns, key)));
+        assert_eq!(MSG_KEYS.read().get(&(other, key)), Some(&sibling));
+        msg_ctl_rmid(other, sibling, 1000, false).unwrap();
+        assert!(MQ_NAMES.read().keys().all(|(owner, _)| *owner != ns));
+        assert!(get_mq(closed).is_none());
+        assert!(mq.inner.lock().unlinked);
+        assert!(get_mq(held).is_some());
+        mq_release_handle_arc(held, Some(mq));
+        assert!(get_mq(held).is_none());
+    }
 
     #[test]
     fn sem_op_batch_nonblock_atomic_commit_and_rollback() {

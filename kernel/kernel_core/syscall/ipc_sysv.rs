@@ -57,6 +57,8 @@ struct CallerIpcAuth {
     pid: usize,
     tgid: usize,
     ipc_ns_id: u64,
+    // Keep the namespace live through publication, including user copies.
+    ipc_ns: Arc<crate::ipc_namespace::IpcNamespace>,
     /// Host-mapped effective UID/GID (common identity space across user_ns).
     euid: u32,
     egid: u32,
@@ -88,6 +90,7 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
             pid,
             tgid: proc.tgid,
             ipc_ns_id: proc.ipc_ns.id().raw(),
+            ipc_ns: Arc::clone(&proc.ipc_ns),
             euid: host_euid,
             egid: host_egid,
             umask: proc.fs.umask() as u32,
@@ -156,6 +159,11 @@ pub(super) fn sys_shmget(key: i32, size: usize, shmflg: i32) -> SyscallResult {
     let auth = current_ipc_auth()?;
     lsm::hook_ipc_shm(&auth.lsm_ctx, key as u64, size, cap::CapRights::RW)
         .map_err(lsm_error_to_syscall)?;
+    if key == ipc_sysv::IPC_PRIVATE || shmflg & ipc_sysv::IPC_CREAT != 0 {
+        auth.ipc_ns
+            .prepare_ipc_objects()
+            .map_err(|_| SyscallError::ENOSPC)?;
+    }
     let id = ipc_sysv::shm_get(
         auth.ipc_ns_id,
         key,
@@ -325,6 +333,11 @@ pub(super) fn sys_shmdt(shmaddr: usize) -> SyscallResult {
 /// semget(64) - get a System V semaphore set identifier.
 pub(super) fn sys_semget(key: i32, nsems: i32, semflg: i32) -> SyscallResult {
     let auth = current_ipc_auth()?;
+    if key == ipc_sysv::IPC_PRIVATE || semflg & ipc_sysv::IPC_CREAT != 0 {
+        auth.ipc_ns
+            .prepare_ipc_objects()
+            .map_err(|_| SyscallError::ENOSPC)?;
+    }
     let id = ipc_sysv::sem_get(
         auth.ipc_ns_id,
         key,
@@ -525,6 +538,11 @@ pub(super) fn sys_msgget(key: i32, msgflg: i32) -> SyscallResult {
     let auth = current_ipc_auth()?;
     let ipc_ctx = lsm::IpcCtx::new(key as u64, 0);
     lsm::hook_ipc_send(&auth.lsm_ctx, &ipc_ctx).map_err(lsm_error_to_syscall)?;
+    if key == ipc_sysv::IPC_PRIVATE || msgflg & ipc_sysv::IPC_CREAT != 0 {
+        auth.ipc_ns
+            .prepare_ipc_objects()
+            .map_err(|_| SyscallError::ENOSPC)?;
+    }
     let id = ipc_sysv::msg_get(
         auth.ipc_ns_id,
         key,
@@ -732,6 +750,11 @@ pub(super) fn sys_mq_open(
     let nonblock = (oflag_u32 & O_NONBLOCK_MQ) != 0;
     let cloexec = (oflag_u32 & O_CLOEXEC_MQ) != 0;
 
+    if oflag_u32 & O_CREAT_MQ != 0 {
+        auth.ipc_ns
+            .prepare_ipc_objects()
+            .map_err(|_| SyscallError::ENOSPC)?;
+    }
     let proc_arc = get_process(auth.pid).ok_or(SyscallError::ESRCH)?;
     let descriptor = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -1035,6 +1058,10 @@ pub(super) fn sys_mq_open_fast_on_cpu(
     mode: u32,
     attr: *const u8,
 ) -> Option<SyscallResult> {
+    // Child namespace creation needs a strong pin and a retirement slot.
+    if ipc_ns_id != 0 && (oflag as u32 & O_CREAT_MQ != 0) {
+        return None;
+    }
     if files_ptr == 0 || fs_ptr == 0 || name.is_null() {
         return None;
     }
@@ -1402,6 +1429,10 @@ pub(super) fn sys_semget_fast_on_cpu(
     nsems: i32,
     semflg: i32,
 ) -> Option<SyscallResult> {
+    // Child namespace creation needs a strong pin and a retirement slot.
+    if ipc_ns_id != 0 && (key == ipc_sysv::IPC_PRIVATE || semflg & ipc_sysv::IPC_CREAT != 0) {
+        return None;
+    }
     Some(
         ipc_sysv::sem_get(ipc_ns_id, key, nsems, semflg, euid, egid, has_cap_ipc_owner)
             .map(|id| id as usize),
@@ -1505,6 +1536,10 @@ pub(super) fn sys_msgget_fast_on_cpu(
     key: i32,
     msgflg: i32,
 ) -> Option<SyscallResult> {
+    // Child namespace creation needs a strong pin and a retirement slot.
+    if ipc_ns_id != 0 && (key == ipc_sysv::IPC_PRIVATE || msgflg & ipc_sysv::IPC_CREAT != 0) {
+        return None;
+    }
     Some(
         ipc_sysv::msg_get(ipc_ns_id, key, msgflg, euid, egid, has_cap_ipc_owner)
             .map(|id| id as usize),
