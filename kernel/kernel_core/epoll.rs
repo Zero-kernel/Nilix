@@ -236,42 +236,103 @@ pub fn poll_status_to_epoll_bits(st: &PollStatus) -> u32 {
     out
 }
 
-/// Deduplication set of nested epoll IDs already proven non-ready during one
-/// `has_ready_events` traversal, preventing exponential `O(b^d)` re-probing on
-/// diamond/bipartite nested-epoll DAGs. Uses a 64-entry stack inline buffer
-/// and spills fallibly to heap only if >64 distinct nested epolls are visited.
-struct VisitedNotReadyEpolls {
-    inline: [u64; 64],
-    inline_len: usize,
-    overflow: AdmittedVec<u64>,
+/// A fresh memo per readiness pass. Aliases at the same remaining depth
+/// share both readiness and the epoch sampled before the first probe. Later
+/// notifications belong to the next scan and cannot consume an unseen edge.
+pub(crate) struct EpollProbeScan {
+    inline: [Option<((u64, usize), (u64, bool))>; 8],
+    overflow: AdmittedMap<(u64, usize), (u64, bool)>,
+    pid: Option<ProcessId>,
+    probes: usize,
+    error: Option<SyscallError>,
 }
 
-impl VisitedNotReadyEpolls {
-    #[inline]
-    fn new() -> Self {
+impl EpollProbeScan {
+    pub(crate) fn new(pid: Option<ProcessId>) -> Self {
         Self {
-            inline: [0u64; 64],
-            inline_len: 0,
-            overflow: AdmittedVec::new(HeapClass::BlockingIo),
+            inline: [None; 8],
+            overflow: AdmittedMap::new(HeapClass::BlockingIo),
+            pid,
+            probes: 0,
+            error: None,
         }
     }
 
-    #[inline]
-    fn contains(&self, id: u64) -> bool {
-        self.inline[..self.inline_len].contains(&id) || self.overflow.as_slice().contains(&id)
+    /// Called only in the lock-free part of a scan. Standalone probes from
+    /// non-syscall contexts leave pid unset and never schedule.
+    pub(crate) fn step(&mut self) -> Result<(), SyscallError> {
+        self.probes = self.probes.wrapping_add(1);
+        if self.probes % 64 == 0 {
+            if let Some(pid) = self.pid {
+                crate::cond_resched();
+                if crate::process::wait_should_abort(pid) {
+                    self.error = Some(SyscallError::EINTR);
+                }
+            }
+        }
+        self.error.map_or(Ok(()), Err)
     }
 
-    #[inline]
-    fn insert(&mut self, id: u64) {
-        if self.contains(id) {
-            return;
+    fn observation(&self, key: (u64, usize)) -> Option<(u64, bool)> {
+        self.inline
+            .iter()
+            .flatten()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .or_else(|| self.overflow.get(&key).copied())
+    }
+
+    fn watch_epoch(&self, target: &EpollTarget, depth: usize, wait: WaitKey) -> u64 {
+        if let EpollTarget::Epoll { epoll_id } = target {
+            if let Some(child_depth) = depth.checked_sub(1) {
+                if let Some((epoch, _)) = self.observation((*epoll_id, child_depth)) {
+                    return epoch;
+                }
+            }
         }
-        if self.inline_len < self.inline.len() {
-            self.inline[self.inline_len] = id;
-            self.inline_len += 1;
-        } else if self.overflow.try_reserve(1).is_ok() {
-            let _ = self.overflow.push_reserved(id);
+        wait_key::current_epoch(wait)
+    }
+
+    fn ready(&mut self, ep: &EpollInstance, depth: usize, epoch: u64) -> bool {
+        let key = (ep.id, depth);
+        if let Some((_, ready)) = self.observation(key) {
+            return ready;
         }
+        let ready = ep.has_ready_events_visited(depth, self);
+        if self.error.is_none() {
+            let value = (epoch, ready);
+            if let Some(slot) = self
+                .inline
+                .iter_mut()
+                .find(|slot| slot.is_none_or(|(k, _)| k == key))
+            {
+                *slot = Some((key, value));
+            } else if self.overflow.try_insert(key, value).is_err() && self.pid.is_some() {
+                self.error = Some(SyscallError::ENOMEM);
+            }
+        }
+        ready
+    }
+
+    fn probe(&mut self, target: &EpollTarget, epoch: u64) -> Result<u32, SyscallError> {
+        let bits = probe_epoll_target_visited(target, EPOLL_MAX_DEPTH, Some((self, epoch)));
+        self.error.map_or(Ok(bits), Err)
+    }
+
+    pub(crate) fn poll(&mut self, ep: &EpollInstance) -> Result<PollStatus, SyscallError> {
+        let closed = ep.inner.lock().closed;
+        let epoch = wait_key::current_epoch(WaitKey::Epoll(ep.id));
+        let readable = closed || self.ready(ep, EPOLL_MAX_DEPTH, epoch);
+        self.error.map_or(
+            Ok(PollStatus {
+                readable,
+                writable: false,
+                hup: closed,
+                err: false,
+                rdhup: false,
+            }),
+            Err,
+        )
     }
 }
 
@@ -283,7 +344,7 @@ pub fn probe_epoll_target(target: &EpollTarget, depth_remaining: usize) -> u32 {
 fn probe_epoll_target_visited(
     target: &EpollTarget,
     depth_remaining: usize,
-    visited_not_ready: Option<&mut VisitedNotReadyEpolls>,
+    scan: Option<(&mut EpollProbeScan, u64)>,
 ) -> u32 {
     match target {
         EpollTarget::Console { readable, writable } => {
@@ -380,22 +441,11 @@ fn probe_epoll_target_visited(
             if depth_remaining == 0 {
                 return 0;
             }
-            if let Some(ref visited) = visited_not_ready {
-                if visited.contains(*epoll_id) {
-                    return 0;
-                }
-            }
             match get_epoll_instance(*epoll_id) {
                 None => EPOLLERR | EPOLLHUP,
                 Some(child) => {
-                    let ready = match visited_not_ready {
-                        Some(visited) => {
-                            let r = child.has_ready_events_visited(depth_remaining - 1, visited);
-                            if !r {
-                                visited.insert(*epoll_id);
-                            }
-                            r
-                        }
+                    let ready = match scan {
+                        Some((scan, epoch)) => scan.ready(&child, depth_remaining - 1, epoch),
                         None => child.has_ready_events(depth_remaining - 1),
                     };
                     if ready {
@@ -548,15 +598,11 @@ impl EpollInstance {
     /// one active watch is currently ready (non-consuming, used by `poll`/`select`
     /// and outer nested `epoll`).
     pub fn has_ready_events(&self, depth_remaining: usize) -> bool {
-        let mut visited = VisitedNotReadyEpolls::new();
+        let mut visited = EpollProbeScan::new(None);
         self.has_ready_events_visited(depth_remaining, &mut visited)
     }
 
-    fn has_ready_events_visited(
-        &self,
-        depth_remaining: usize,
-        visited_not_ready: &mut VisitedNotReadyEpolls,
-    ) -> bool {
+    fn has_ready_events_visited(&self, depth_remaining: usize, scan: &mut EpollProbeScan) -> bool {
         struct ProbeItem {
             wait_key: WaitKey,
             target: EpollTarget,
@@ -574,6 +620,9 @@ impl EpollInstance {
                 return false;
             }
             if items.try_reserve_exact(inner.watches.len()).is_err() {
+                if scan.pid.is_some() {
+                    scan.error = Some(SyscallError::ENOMEM);
+                }
                 return false;
             }
             for w in inner.watches.as_slice() {
@@ -590,12 +639,15 @@ impl EpollInstance {
         }
 
         for item in items.as_slice() {
+            if scan.step().is_err() {
+                return false;
+            }
             if item.oneshot_disabled {
                 continue;
             }
-            let cur_epoch = wait_key::current_epoch(item.wait_key);
+            let cur_epoch = scan.watch_epoch(&item.target, depth_remaining, item.wait_key);
             let computed =
-                probe_epoll_target_visited(&item.target, depth_remaining, Some(visited_not_ready));
+                probe_epoll_target_visited(&item.target, depth_remaining, Some((scan, cur_epoch)));
             let masked = mask_epoll_events(item.events, computed);
             if masked == 0 {
                 continue;
@@ -615,23 +667,9 @@ impl EpollInstance {
 
     /// Poll status for `poll(2)` / `select(2)` when called directly on an epoll fd.
     pub fn poll_readiness(&self) -> PollStatus {
-        let closed = self.inner.lock().closed;
-        if closed {
-            return PollStatus {
-                readable: true,
-                writable: false,
-                hup: true,
-                err: false,
-                rdhup: false,
-            };
-        }
-        PollStatus {
-            readable: self.has_ready_events(EPOLL_MAX_DEPTH),
-            writable: false,
-            hup: false,
-            err: false,
-            rdhup: false,
-        }
+        EpollProbeScan::new(None)
+            .poll(self)
+            .expect("standalone readiness cannot abort")
     }
 
     /// Collect up to `max_events` ready events, atomically claiming `EPOLLONESHOT`
@@ -648,6 +686,19 @@ impl EpollInstance {
         &self,
         max_events: usize,
         out: &mut [ReadyEpollEvent],
+        commit_fn: F,
+    ) -> Result<usize, SyscallError>
+    where
+        F: FnOnce(&[ReadyEpollEvent]) -> Result<(), SyscallError>,
+    {
+        self.collect_ready_events_mode(max_events, out, false, commit_fn)
+    }
+
+    pub(crate) fn collect_ready_events_mode<F>(
+        &self,
+        max_events: usize,
+        out: &mut [ReadyEpollEvent],
+        leaf: bool,
         commit_fn: F,
     ) -> Result<usize, SyscallError>
     where
@@ -741,7 +792,10 @@ impl EpollInstance {
                 events,
                 data,
             } => {
-                let computed = probe_epoll_target(&target, EPOLL_MAX_DEPTH);
+                if leaf && matches!(target, EpollTarget::Epoll { .. }) {
+                    return Err(SyscallError::EAGAIN);
+                }
+                let computed = EpollProbeScan::new(crate::current_pid()).probe(&target, 0)?;
                 drop(target);
                 let masked = mask_epoll_events(events, computed);
                 if masked == 0 {
@@ -754,6 +808,8 @@ impl EpollInstance {
                 commit_fn(&out[..1])?;
                 return Ok(1);
             }
+            // Fall back before claiming any event or copying to user memory.
+            FastOrGeneral::General if leaf => Err(SyscallError::EAGAIN),
             FastOrGeneral::General => self.collect_ready_events_slow(cap, out, commit_fn),
         }
     }
@@ -880,6 +936,7 @@ impl EpollInstance {
 
         // Lock-free probe pass starting at round-robin cursor.
         let total = snaps.len();
+        let mut scan = EpollProbeScan::new(crate::current_pid());
 
         // Single-watch level-triggered fast path: no `EPOLLET` edge state, no
         // `EPOLLONESHOT` disarm/rollback, and `rr_cursor` is trivially 0 for a
@@ -890,7 +947,7 @@ impl EpollInstance {
                 && (s.events & (EPOLLET | EPOLLONESHOT)) == 0
                 && s.last_ready_bits == 0
             {
-                let computed = probe_epoll_target(&s.target, EPOLL_MAX_DEPTH);
+                let computed = scan.probe(&s.target, 0)?;
                 let masked = mask_epoll_events(s.events, computed);
                 let data = s.data;
                 drop(snaps);
@@ -923,6 +980,7 @@ impl EpollInstance {
         };
 
         for step in 0..total {
+            scan.step()?;
             let idx = (start_cursor + step) % total;
             let s = snaps.get(idx);
             if s.oneshot_disabled {
@@ -932,8 +990,8 @@ impl EpollInstance {
             // Sample epoch STRICTLY BEFORE probing target (Dekker-ordered
             // against notify_wait_key's epoch bump so concurrent events are
             // never masked as stale).
-            let pre_epoch = wait_key::current_epoch(s.wait_key);
-            let computed = probe_epoll_target(&s.target, EPOLL_MAX_DEPTH);
+            let pre_epoch = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
+            let computed = scan.probe(&s.target, pre_epoch)?;
             let masked = mask_epoll_events(s.events, computed);
 
             if masked == 0 {
@@ -2448,6 +2506,27 @@ mod tests {
             .unwrap()
             .has_ready_events(EPOLL_MAX_DEPTH));
 
+        // Repeated aliases share the observation for this pass. A new scan
+        // must probe again, and a different depth has an independent entry.
+        let root = grid[0][0].as_ref().unwrap();
+        let mut scan = EpollProbeScan::new(None);
+        assert!(!scan.poll(root).unwrap().readable);
+        let probes = scan.probes;
+        assert!(probes > 0);
+        let key = WaitKey::Epoll(root.id);
+        let target = EpollTarget::Epoll { epoll_id: root.id };
+        let first = wait_key::current_epoch(key);
+        wait_key::notify_wait_key_direct(key);
+        assert_ne!(wait_key::current_epoch(key), first);
+        assert_eq!(scan.watch_epoch(&target, EPOLL_MAX_DEPTH + 1, key), first);
+        assert!(!scan.poll(root).unwrap().readable);
+        assert_eq!(scan.probes, probes);
+        assert!(!scan.ready(root, EPOLL_MAX_DEPTH - 1, wait_key::current_epoch(key)));
+        assert!(scan.probes > probes);
+        let mut again = EpollProbeScan::new(None);
+        assert!(!again.poll(root).unwrap().readable);
+        assert!(again.probes > 0);
+        assert_ne!(again.watch_epoch(&target, EPOLL_MAX_DEPTH + 1, key), first);
         // Adding a 6th layer (depth 6 > EPOLL_MAX_DEPTH = 5) must return ELOOP.
         let extra_top = create_epoll_instance().expect("extra_top");
         let extra_bot = create_epoll_instance().expect("extra_bot");
