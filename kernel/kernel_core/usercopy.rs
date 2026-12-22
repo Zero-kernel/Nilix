@@ -969,25 +969,31 @@ impl UserCopyScope {
     /// Fast zero-CLI usercopy scope for small copies (`<= 256` bytes) and scalar ops.
     #[inline(always)]
     fn enter_fast(buffer_start: usize, len: usize, nofault: bool) -> Option<Self> {
-        let cpu_id = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
-        let pid = crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0);
-        Self::enter_fast_on_cpu(cpu_id, pid, buffer_start, len, nofault)
+        Self::enter_fast_for_pid(None, buffer_start, len, nofault)
     }
 
-    /// Pre-resolved `(cpu_id, pid)` variant of [`Self::enter_fast`] for hot
-    /// Tier-1 leaf syscalls that already have `cpu` and `pid` in registers.
+    /// Check the tracked address space and bind the fault slot with the
+    /// same CPU sample. The check itself must be non-blocking.
     #[inline(always)]
-    fn enter_fast_on_cpu(
-        cpu_id: usize,
-        pid: usize,
+    fn active_binding(
+        check_cr3: impl FnOnce(usize) -> bool,
+    ) -> Option<(usize, &'static UserCopyState)> {
+        let cpu = current_cpu_id();
+        check_cr3(cpu).then(|| (cpu, percpu_usercopy_slot(cpu)))
+    }
+
+    /// The caller's PID survives a blocking fault-in. Its CPU may change
+    /// between copies or retries. Sample the executing CPU for both CR3 and
+    /// the fault slot at each scope boundary. No sleep is allowed until drop.
+    #[inline(always)]
+    fn enter_fast_for_pid(
+        pid: Option<usize>,
         buffer_start: usize,
         len: usize,
         nofault: bool,
     ) -> Option<Self> {
-        if !ensure_user_address_space_active(cpu_id) {
-            return None;
-        }
-        let slot = percpu_usercopy_slot(cpu_id);
+        let (cpu_id, slot) = Self::active_binding(ensure_user_address_space_active)?;
+        let pid = pid.unwrap_or_else(|| crate::process::current_pid_on_cpu(cpu_id).unwrap_or(0));
         let smap_active = smap_enabled_cached();
 
         let mut did_stac = false;
@@ -1712,12 +1718,11 @@ pub fn read_user_u32_atomic_nofault(src: UserAddr) -> Result<u32, ()> {
     read_user_u32_atomic_inner(src, true)
 }
 
-/// Return true if it is safe for a Ring-0 usercopy slow path to synchronously
-/// fault in swapped or demand-paged ELF pages for `pid` (outside SMAP/usercopy
-/// scopes, with interrupts enabled).
+/// Read the executing CPU's retry metadata only outside SMAP and usercopy
+/// scopes with interrupts enabled. Consume it before the next blocking call.
 #[inline]
-fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
-    let slot = percpu_usercopy_slot(cpu_id);
+fn fault_in_usercopy_slot(pid: usize) -> Option<&'static UserCopyState> {
+    let slot = percpu_usercopy_slot(current_cpu_id());
     if pid == 0
         || (!slot.oom_reclaim_needed.load(Ordering::Acquire)
             && !crate::swap::has_active_swap()
@@ -1725,18 +1730,18 @@ fn can_fault_in_from_usercopy(cpu_id: usize, pid: usize) -> bool {
             && !crate::elf_loader::has_active_demand_elf()
             && !crate::process::has_active_demand_file())
     {
-        return false;
+        return None;
     }
     if slot.active.load(Ordering::Relaxed) || slot.smap_depth.load(Ordering::Relaxed) != 0 {
-        return false;
+        return None;
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
-        x86_64::instructions::interrupts::are_enabled()
+        x86_64::instructions::interrupts::are_enabled().then_some(slot)
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     {
-        false
+        None
     }
 }
 
@@ -1777,11 +1782,10 @@ fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) 
 }
 
 #[inline]
-fn retry_last_usercopy_fault(cpu_id: usize, pid: usize, is_write: bool) -> bool {
-    if !can_fault_in_from_usercopy(cpu_id, pid) {
+fn retry_last_usercopy_fault(pid: usize, is_write: bool) -> bool {
+    let Some(slot) = fault_in_usercopy_slot(pid) else {
         return false;
-    }
-    let slot = percpu_usercopy_slot(cpu_id);
+    };
     if slot.oom_reclaim_needed.swap(false, Ordering::AcqRel) {
         let _ = slot.last_fault_addr.swap(0, Ordering::Relaxed);
         return crate::fork::reclaim_for_page_fault();
@@ -1817,9 +1821,8 @@ fn read_user_u32_atomic_inner(src: UserAddr, nofault: bool) -> Result<u32, ()> {
         return Ok(v);
     }
     if !nofault {
-        let cpu_id = current_cpu_id();
         let pid = current_pid_raw();
-        if can_fault_in_from_usercopy(cpu_id, pid)
+        if fault_in_usercopy_slot(pid).is_some()
             && try_fault_in_user_range(pid, addr, core::mem::size_of::<u32>(), false) > 0
         {
             return attempt();
@@ -1858,9 +1861,8 @@ pub fn read_user_u64_atomic(src: UserAddr) -> Result<u64, ()> {
     if let Ok(v) = attempt() {
         return Ok(v);
     }
-    let cpu_id = current_cpu_id();
     let pid = current_pid_raw();
-    if can_fault_in_from_usercopy(cpu_id, pid)
+    if fault_in_usercopy_slot(pid).is_some()
         && try_fault_in_user_range(pid, addr, core::mem::size_of::<u64>(), false) > 0
     {
         return attempt();
@@ -1919,9 +1921,8 @@ fn compare_exchange_user_u32_inner(
         return Ok(v);
     }
     if !nofault {
-        let cpu_id = current_cpu_id();
         let pid = current_pid_raw();
-        if can_fault_in_from_usercopy(cpu_id, pid)
+        if fault_in_usercopy_slot(pid).is_some()
             && try_fault_in_user_range(pid, addr, core::mem::size_of::<u32>(), true) > 0
         {
             return attempt();
@@ -1954,10 +1955,8 @@ pub fn write_user_u32_atomic(dst: UserAddr, value: u32) -> Result<(), ()> {
     if attempt().is_ok() {
         return Ok(());
     }
-    let cpu_id = current_cpu_id();
     let pid = current_pid_raw();
-    if can_fault_in_from_usercopy(cpu_id, pid) && try_fault_in_user_range(pid, addr, len, true) > 0
-    {
+    if fault_in_usercopy_slot(pid).is_some() && try_fault_in_user_range(pid, addr, len, true) > 0 {
         return attempt();
     }
     Err(())
@@ -2023,20 +2022,19 @@ pub fn copy_from_user_safe(dst: &mut [u8], src: *const u8) -> Result<(), ()> {
     copy_from_user_safe_on_cpu(cpu_id, pid, dst, src)
 }
 
-/// Pre-resolved `(cpu_id, pid)` variant of [`copy_from_user_safe`] for hot
-/// Tier-1 leaf syscalls, skipping redundant per-CPU ID and current-PID loads
-/// and using direct PC-relative calls to the exception-tabled assembly helpers.
+/// Variant of [`copy_from_user_safe`] with a pre-resolved PID. The CPU hint
+/// is retained for compatibility and never selects per-CPU state.
 #[inline]
 pub fn copy_from_user_safe_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     dst: &mut [u8],
     src: *const u8,
 ) -> Result<(), ()> {
-    if copy_from_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+    if copy_from_user_safe_once(pid, dst, src).is_ok() {
         return Ok(());
     }
-    if can_fault_in_from_usercopy(cpu_id, pid) {
+    if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
             let swapped = try_fault_in_user_range(pid, src as usize, dst.len(), false);
@@ -2044,8 +2042,7 @@ pub fn copy_from_user_safe_on_cpu(
                 break;
             }
             swapped_total += swapped;
-            let retry_cpu = current_cpu_id();
-            if copy_from_user_safe_on_cpu_once(retry_cpu, pid, dst, src).is_ok() {
+            if copy_from_user_safe_once(pid, dst, src).is_ok() {
                 return Ok(());
             }
         }
@@ -2054,12 +2051,7 @@ pub fn copy_from_user_safe_on_cpu(
 }
 
 #[inline]
-fn copy_from_user_safe_on_cpu_once(
-    cpu_id: usize,
-    pid: usize,
-    dst: &mut [u8],
-    src: *const u8,
-) -> Result<(), ()> {
+fn copy_from_user_safe_once(pid: usize, dst: &mut [u8], src: *const u8) -> Result<(), ()> {
     let len = dst.len();
     if len == 0 {
         return Ok(());
@@ -2074,8 +2066,7 @@ fn copy_from_user_safe_on_cpu_once(
     // Zero-CLI fast paths for small copies (<= 512 bytes), avoiding
     // `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
-        let _scope =
-            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, src_base, len, false).ok_or(())?;
+        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), src_base, len, false).ok_or(())?;
         match len {
             1 => {
                 if unsafe { call_get_u8(dst.as_mut_ptr(), src_base as *const u8) } != 0 {
@@ -2129,7 +2120,7 @@ fn copy_from_user_safe_on_cpu_once(
         let user_chunk_start = src_base.wrapping_add(offset);
 
         let _scope =
-            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, user_chunk_start, chunk_len, false)
+            UserCopyScope::enter_fast_for_pid(Some(pid), user_chunk_start, chunk_len, false)
                 .ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
@@ -2166,19 +2157,19 @@ pub fn copy_from_user_uninit(
     copy_from_user_uninit_on_cpu(cpu_id, pid, dst, src)
 }
 
-/// Pre-resolved `(cpu_id, pid)` variant of [`copy_from_user_uninit`] for hot
-/// Tier-1 leaf syscalls, skipping redundant per-CPU ID and current-PID loads.
+/// Variant of [`copy_from_user_uninit`] with a pre-resolved PID. The CPU hint
+/// is retained for compatibility and never selects per-CPU state.
 #[inline]
 pub fn copy_from_user_uninit_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     dst: &mut [core::mem::MaybeUninit<u8>],
     src: *const u8,
 ) -> Result<(), ()> {
-    if copy_from_user_uninit_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+    if copy_from_user_uninit_once(pid, dst, src).is_ok() {
         return Ok(());
     }
-    if can_fault_in_from_usercopy(cpu_id, pid) {
+    if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
             let swapped = try_fault_in_user_range(pid, src as usize, dst.len(), false);
@@ -2186,8 +2177,7 @@ pub fn copy_from_user_uninit_on_cpu(
                 break;
             }
             swapped_total += swapped;
-            let retry_cpu = current_cpu_id();
-            if copy_from_user_uninit_on_cpu_once(retry_cpu, pid, dst, src).is_ok() {
+            if copy_from_user_uninit_once(pid, dst, src).is_ok() {
                 return Ok(());
             }
         }
@@ -2196,8 +2186,7 @@ pub fn copy_from_user_uninit_on_cpu(
 }
 
 #[inline]
-fn copy_from_user_uninit_on_cpu_once(
-    cpu_id: usize,
+fn copy_from_user_uninit_once(
     pid: usize,
     dst: &mut [core::mem::MaybeUninit<u8>],
     src: *const u8,
@@ -2214,8 +2203,7 @@ fn copy_from_user_uninit_on_cpu_once(
 
     let dst_ptr = dst.as_mut_ptr().cast::<u8>();
     if len <= USERCOPY_SMALL_FAST_MAX {
-        let _scope =
-            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, src_base, len, false).ok_or(())?;
+        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), src_base, len, false).ok_or(())?;
         match len {
             1 => {
                 if unsafe { __zero_os_usercopy_get_u8(dst_ptr, src_base as *const u8) } != 0 {
@@ -2260,7 +2248,7 @@ fn copy_from_user_uninit_on_cpu_once(
         let user_chunk_start = src_base.wrapping_add(offset);
 
         let _scope =
-            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, user_chunk_start, chunk_len, false)
+            UserCopyScope::enter_fast_for_pid(Some(pid), user_chunk_start, chunk_len, false)
                 .ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
@@ -2292,7 +2280,7 @@ fn copy_from_user_uninit_on_cpu_once(
 /// - `Err(())` on invalid address range or user page fault (`EFAULT`)
 #[inline]
 pub fn check_empty_path_and_copy_to_user_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     path: *const u8,
     dst: *mut u8,
@@ -2302,7 +2290,7 @@ pub fn check_empty_path_and_copy_to_user_on_cpu(
     if !validate_user_range(path_addr, 1) {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, path_addr, 1, false).ok_or(())?;
+    let scope = UserCopyScope::enter_fast_for_pid(Some(pid), path_addr, 1, false).ok_or(())?;
     let mut first = 0u8;
     if unsafe { call_get_u8(&mut first, path_addr as *const u8) } != 0 {
         return Err(());
@@ -2359,19 +2347,19 @@ pub fn copy_to_user_safe(dst: *mut u8, src: &[u8]) -> Result<(), ()> {
     copy_to_user_safe_on_cpu(cpu_id, pid, dst, src)
 }
 
-/// Pre-resolved `(cpu_id, pid)` variant of [`copy_to_user_safe`] for hot Tier-1
-/// leaf syscalls, skipping redundant per-CPU ID and current-PID loads.
+/// Variant of [`copy_to_user_safe`] with a pre-resolved PID. The CPU hint
+/// is retained for compatibility and never selects per-CPU state.
 #[inline]
 pub fn copy_to_user_safe_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     dst: *mut u8,
     src: &[u8],
 ) -> Result<(), ()> {
-    if copy_to_user_safe_on_cpu_once(cpu_id, pid, dst, src).is_ok() {
+    if copy_to_user_safe_once(pid, dst, src).is_ok() {
         return Ok(());
     }
-    if can_fault_in_from_usercopy(cpu_id, pid) {
+    if fault_in_usercopy_slot(pid).is_some() {
         let mut swapped_total = 0usize;
         while swapped_total < 1024 {
             let swapped = try_fault_in_user_range(pid, dst as usize, src.len(), true);
@@ -2379,8 +2367,7 @@ pub fn copy_to_user_safe_on_cpu(
                 break;
             }
             swapped_total += swapped;
-            let retry_cpu = current_cpu_id();
-            if copy_to_user_safe_on_cpu_once(retry_cpu, pid, dst, src).is_ok() {
+            if copy_to_user_safe_once(pid, dst, src).is_ok() {
                 return Ok(());
             }
         }
@@ -2389,12 +2376,7 @@ pub fn copy_to_user_safe_on_cpu(
 }
 
 #[inline]
-fn copy_to_user_safe_on_cpu_once(
-    cpu_id: usize,
-    pid: usize,
-    dst: *mut u8,
-    src: &[u8],
-) -> Result<(), ()> {
+fn copy_to_user_safe_once(pid: usize, dst: *mut u8, src: &[u8]) -> Result<(), ()> {
     let len = src.len();
     if len == 0 {
         return Ok(());
@@ -2409,8 +2391,7 @@ fn copy_to_user_safe_on_cpu_once(
     // Perf Phase 6/8: Zero-CLI fast paths for small copies (<= 256 bytes),
     // avoiding `pushfq`/`cli`/`sti`, `CpuLocal` indirection, and `rep movsb` startup.
     if len <= USERCOPY_SMALL_FAST_MAX {
-        let _scope =
-            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, dst_base, len, false).ok_or(())?;
+        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, len, false).ok_or(())?;
         match len {
             1 => {
                 if unsafe { call_put_u8(dst_base as *mut u8, src[0]) } != 0 {
@@ -2497,7 +2478,7 @@ fn copy_to_user_safe_on_cpu_once(
         let user_chunk_start = dst_base.wrapping_add(offset);
 
         let _scope =
-            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, user_chunk_start, chunk_len, false)
+            UserCopyScope::enter_fast_for_pid(Some(pid), user_chunk_start, chunk_len, false)
                 .ok_or(())?;
 
         // SAFETY: user range validated in [MMAP_MIN_ADDR, USER_SPACE_TOP);
@@ -2524,7 +2505,7 @@ fn copy_to_user_safe_on_cpu_once(
 /// length-dispatch overhead.
 #[inline(always)]
 pub fn copy_to_user_u64x2_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     dst: *mut u8,
     w0: u64,
@@ -2534,24 +2515,21 @@ pub fn copy_to_user_u64x2_on_cpu(
     if !validate_user_range(dst_base, 16) {
         return Err(());
     }
-    let attempt = |exec_cpu: usize| -> Result<(), ()> {
-        let _scope =
-            UserCopyScope::enter_fast_on_cpu(exec_cpu, pid, dst_base, 16, false).ok_or(())?;
+    let attempt = || -> Result<(), ()> {
+        let _scope = UserCopyScope::enter_fast_for_pid(Some(pid), dst_base, 16, false).ok_or(())?;
         if unsafe { call_put_u64x2(dst_base as *mut u64, w0, w1) } != 0 {
             return Err(());
         }
         Ok(())
     };
-    if attempt(cpu_id).is_ok() {
+    if attempt().is_ok() {
         return Ok(());
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..2 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
+        if !retry_last_usercopy_fault(pid, true) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if attempt(cur_cpu).is_ok() {
+        if attempt().is_ok() {
             return Ok(());
         }
     }
@@ -2564,7 +2542,7 @@ pub fn copy_to_user_u64x2_on_cpu(
 /// attribution stays exact for non-contiguous destination pointers.
 #[inline]
 pub fn copy_to_user_u32_triple_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     first_dst: *mut u32,
     first_val: u32,
@@ -2582,9 +2560,8 @@ pub fn copy_to_user_u32_triple_on_cpu(
     {
         return Err(());
     }
-    let attempt = |exec_cpu: usize| -> Result<(), ()> {
-        let scope =
-            UserCopyScope::enter_fast_on_cpu(exec_cpu, pid, first_addr, 4, false).ok_or(())?;
+    let attempt = || -> Result<(), ()> {
+        let scope = UserCopyScope::enter_fast_for_pid(Some(pid), first_addr, 4, false).ok_or(())?;
         if unsafe { call_put_u32(first_addr as *mut u32, first_val) } != 0 {
             return Err(());
         }
@@ -2598,16 +2575,14 @@ pub fn copy_to_user_u32_triple_on_cpu(
         }
         Ok(())
     };
-    if attempt(cpu_id).is_ok() {
+    if attempt().is_ok() {
         return Ok(());
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..6 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
+        if !retry_last_usercopy_fault(pid, true) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if attempt(cur_cpu).is_ok() {
+        if attempt().is_ok() {
             return Ok(());
         }
     }
@@ -2619,21 +2594,19 @@ pub fn copy_to_user_u32_triple_on_cpu(
 /// segment for exact `#PF` attribution. Intended for `<= 4096` total bytes.
 #[inline]
 pub fn copy_to_user_iov_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     iovs: &[(usize, usize)],
     src: &[u8],
 ) -> Result<(), ()> {
-    if copy_to_user_iov_on_cpu_once(cpu_id, pid, iovs, src).is_ok() {
+    if copy_to_user_iov_once(pid, iovs, src).is_ok() {
         return Ok(());
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
+        if !retry_last_usercopy_fault(pid, true) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if copy_to_user_iov_on_cpu_once(cur_cpu, pid, iovs, src).is_ok() {
+        if copy_to_user_iov_once(pid, iovs, src).is_ok() {
             return Ok(());
         }
     }
@@ -2641,12 +2614,7 @@ pub fn copy_to_user_iov_on_cpu(
 }
 
 #[inline]
-fn copy_to_user_iov_on_cpu_once(
-    cpu_id: usize,
-    pid: usize,
-    iovs: &[(usize, usize)],
-    src: &[u8],
-) -> Result<(), ()> {
+fn copy_to_user_iov_once(pid: usize, iovs: &[(usize, usize)], src: &[u8]) -> Result<(), ()> {
     let total = src.len();
     if total == 0 {
         return Ok(());
@@ -2683,7 +2651,7 @@ fn copy_to_user_iov_on_cpu_once(
     if c_len != usize::MAX {
         let (first_base, first_len) = coalesced[0];
         let scope =
-            UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+            UserCopyScope::enter_fast_for_pid(Some(pid), first_base, first_len, false).ok_or(())?;
         let mut off = 0usize;
         for (idx, &(base, take)) in coalesced[..c_len].iter().enumerate() {
             if idx != 0 {
@@ -2723,7 +2691,7 @@ fn copy_to_user_iov_on_cpu_once(
         return Ok(());
     };
     let scope =
-        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+        UserCopyScope::enter_fast_for_pid(Some(pid), first_base, first_len, false).ok_or(())?;
     let mut off = 0usize;
     let mut is_first = true;
     for &(base, len) in iovs {
@@ -2756,21 +2724,19 @@ fn copy_to_user_iov_on_cpu_once(
 /// per-CPU fault range per segment. Returns total bytes copied (`<= dst.len()`).
 #[inline]
 pub fn copy_from_user_iov_uninit_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     dst: &mut [core::mem::MaybeUninit<u8>],
     iovs: &[(usize, usize)],
 ) -> Result<usize, ()> {
-    if let Ok(n) = copy_from_user_iov_uninit_on_cpu_once(cpu_id, pid, dst, iovs) {
+    if let Ok(n) = copy_from_user_iov_uninit_once(pid, dst, iovs) {
         return Ok(n);
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
+        if !retry_last_usercopy_fault(pid, false) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if let Ok(n) = copy_from_user_iov_uninit_on_cpu_once(cur_cpu, pid, dst, iovs) {
+        if let Ok(n) = copy_from_user_iov_uninit_once(pid, dst, iovs) {
             return Ok(n);
         }
     }
@@ -2778,8 +2744,7 @@ pub fn copy_from_user_iov_uninit_on_cpu(
 }
 
 #[inline]
-fn copy_from_user_iov_uninit_on_cpu_once(
-    cpu_id: usize,
+fn copy_from_user_iov_uninit_once(
     pid: usize,
     dst: &mut [core::mem::MaybeUninit<u8>],
     iovs: &[(usize, usize)],
@@ -2804,7 +2769,7 @@ fn copy_from_user_iov_uninit_on_cpu_once(
         return Ok(0);
     };
     let scope =
-        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_base, first_len, false).ok_or(())?;
+        UserCopyScope::enter_fast_for_pid(Some(pid), first_base, first_len, false).ok_or(())?;
     let dst_ptr = dst.as_mut_ptr().cast::<u8>();
     let mut off = 0usize;
     let mut is_first = true;
@@ -2833,31 +2798,25 @@ fn copy_from_user_iov_uninit_on_cpu_once(
 /// (`cli; stac; ...; clac; sti`), eliminating redundant SMAP transitions for syscalls
 /// returning both a payload buffer and metadata (`mq_timedreceive`, `getsockname`, `recvfrom`).
 pub fn copy_to_user_segs_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     segs: &[(*mut u8, &[u8])],
 ) -> Result<(), ()> {
-    if copy_to_user_segs_on_cpu_once(cpu_id, pid, segs).is_ok() {
+    if copy_to_user_segs_once(pid, segs).is_ok() {
         return Ok(());
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
+        if !retry_last_usercopy_fault(pid, true) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if copy_to_user_segs_on_cpu_once(cur_cpu, pid, segs).is_ok() {
+        if copy_to_user_segs_once(pid, segs).is_ok() {
             return Ok(());
         }
     }
     Err(())
 }
 
-fn copy_to_user_segs_on_cpu_once(
-    cpu_id: usize,
-    pid: usize,
-    segs: &[(*mut u8, &[u8])],
-) -> Result<(), ()> {
+fn copy_to_user_segs_once(pid: usize, segs: &[(*mut u8, &[u8])]) -> Result<(), ()> {
     let mut first_nonempty: Option<(usize, usize)> = None;
     for &(dst, src) in segs {
         if src.is_empty() {
@@ -2875,7 +2834,7 @@ fn copy_to_user_segs_on_cpu_once(
         return Ok(());
     };
     let scope =
-        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, first_addr, first_len, false).ok_or(())?;
+        UserCopyScope::enter_fast_for_pid(Some(pid), first_addr, first_len, false).ok_or(())?;
     let mut is_first = true;
     for &(dst, src) in segs {
         if src.is_empty() {
@@ -2902,29 +2861,26 @@ fn copy_to_user_segs_on_cpu_once(
 /// window on single-segment `vmsplice` / `pwritev` calls (`<= dst.len()`).
 /// Returns `Ok(Some(len))` on success, `Ok(None)` if `len > dst.len()`, or `Err(())` on fault.
 pub fn copy_from_user_single_iov_uninit_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     iov_ptr: *const u8,
     dst: &mut [core::mem::MaybeUninit<u8>],
 ) -> Result<Option<usize>, ()> {
-    if let Ok(v) = copy_from_user_single_iov_uninit_on_cpu_once(cpu_id, pid, iov_ptr, dst) {
+    if let Ok(v) = copy_from_user_single_iov_uninit_once(pid, iov_ptr, dst) {
         return Ok(v);
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
+        if !retry_last_usercopy_fault(pid, false) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if let Ok(v) = copy_from_user_single_iov_uninit_on_cpu_once(cur_cpu, pid, iov_ptr, dst) {
+        if let Ok(v) = copy_from_user_single_iov_uninit_once(pid, iov_ptr, dst) {
             return Ok(v);
         }
     }
     Err(())
 }
 
-fn copy_from_user_single_iov_uninit_on_cpu_once(
-    cpu_id: usize,
+fn copy_from_user_single_iov_uninit_once(
     pid: usize,
     iov_ptr: *const u8,
     dst: &mut [core::mem::MaybeUninit<u8>],
@@ -2933,7 +2889,7 @@ fn copy_from_user_single_iov_uninit_on_cpu_once(
     if !validate_user_range(iov_addr, 16) {
         return Err(());
     }
-    let scope = UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, 16, false).ok_or(())?;
+    let scope = UserCopyScope::enter_fast_for_pid(Some(pid), iov_addr, 16, false).ok_or(())?;
     let mut raw_iov = [0u8; 16];
     if unsafe { call_copy_small(raw_iov.as_mut_ptr(), iov_addr as *const u8, 16) } != 0 {
         return Err(());
@@ -2967,32 +2923,27 @@ fn copy_from_user_single_iov_uninit_on_cpu_once(
 /// buffer. Returns `Ok(Some(total))` on success, `Ok(None)` if any segment has
 /// negative `isize` length or total exceeds `dst.len()`, or `Err(())` on fault.
 pub fn copy_from_user_iov_array_uninit_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     iov_ptr: *const u8,
     iovcnt: usize,
     dst: &mut [core::mem::MaybeUninit<u8>],
 ) -> Result<Option<usize>, ()> {
-    if let Ok(v) = copy_from_user_iov_array_uninit_on_cpu_once(cpu_id, pid, iov_ptr, iovcnt, dst) {
+    if let Ok(v) = copy_from_user_iov_array_uninit_once(pid, iov_ptr, iovcnt, dst) {
         return Ok(v);
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..64 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
+        if !retry_last_usercopy_fault(pid, false) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if let Ok(v) =
-            copy_from_user_iov_array_uninit_on_cpu_once(cur_cpu, pid, iov_ptr, iovcnt, dst)
-        {
+        if let Ok(v) = copy_from_user_iov_array_uninit_once(pid, iov_ptr, iovcnt, dst) {
             return Ok(v);
         }
     }
     Err(())
 }
 
-fn copy_from_user_iov_array_uninit_on_cpu_once(
-    cpu_id: usize,
+fn copy_from_user_iov_array_uninit_once(
     pid: usize,
     iov_ptr: *const u8,
     iovcnt: usize,
@@ -3007,7 +2958,7 @@ fn copy_from_user_iov_array_uninit_on_cpu_once(
         return Err(());
     }
     let scope =
-        UserCopyScope::enter_fast_on_cpu(cpu_id, pid, iov_addr, iov_bytes, false).ok_or(())?;
+        UserCopyScope::enter_fast_for_pid(Some(pid), iov_addr, iov_bytes, false).ok_or(())?;
     let mut raw_iovs = [core::mem::MaybeUninit::<u8>::uninit(); 8 * 16];
     if unsafe {
         call_copy_small(
@@ -3086,10 +3037,10 @@ pub fn copy_to_user_u32_triple(
     )
 }
 
-/// Pre-resolved `(cpu_id, pid)` variant of [`copy_to_user_u32_pair`].
+/// Variant of [`copy_to_user_u32_pair`] with a pre-resolved PID.
 #[inline]
 pub fn copy_to_user_u32_pair_on_cpu(
-    cpu_id: usize,
+    _cpu_hint: usize,
     pid: usize,
     first_dst: *mut u32,
     first_val: u32,
@@ -3101,9 +3052,8 @@ pub fn copy_to_user_u32_pair_on_cpu(
     if !validate_user_range(first_addr, 4) || !validate_user_range(second_addr, 4) {
         return Err(());
     }
-    let attempt = |exec_cpu: usize| -> Result<(), ()> {
-        let scope =
-            UserCopyScope::enter_fast_on_cpu(exec_cpu, pid, first_addr, 4, false).ok_or(())?;
+    let attempt = || -> Result<(), ()> {
+        let scope = UserCopyScope::enter_fast_for_pid(Some(pid), first_addr, 4, false).ok_or(())?;
         if unsafe { call_put_u32(first_addr as *mut u32, first_val) } != 0 {
             return Err(());
         }
@@ -3113,16 +3063,14 @@ pub fn copy_to_user_u32_pair_on_cpu(
         }
         Ok(())
     };
-    if attempt(cpu_id).is_ok() {
+    if attempt().is_ok() {
         return Ok(());
     }
-    let mut cur_cpu = cpu_id;
     for _ in 0..4 {
-        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
+        if !retry_last_usercopy_fault(pid, true) {
             break;
         }
-        cur_cpu = current_cpu_id();
-        if attempt(cur_cpu).is_ok() {
+        if attempt().is_ok() {
             return Ok(());
         }
     }
@@ -3183,8 +3131,7 @@ pub fn copy_from_user_u64_opt_triple(
     }
     let pid = current_pid_raw();
     for _ in 0..6 {
-        let cur_cpu = current_cpu_id();
-        if !retry_last_usercopy_fault(cur_cpu, pid, false) {
+        if !retry_last_usercopy_fault(pid, false) {
             break;
         }
         if let Ok(v) = attempt() {
@@ -3239,8 +3186,7 @@ pub fn copy_to_user_u64_opt_triple(
     }
     let pid = current_pid_raw();
     for _ in 0..6 {
-        let cur_cpu = current_cpu_id();
-        if !retry_last_usercopy_fault(cur_cpu, pid, true) {
+        if !retry_last_usercopy_fault(pid, true) {
             break;
         }
         if attempt().is_ok() {
@@ -3566,9 +3512,8 @@ pub fn copy_user_cstring_into_uninit<'a>(
             }
             Ok(None) => return Ok(None),
             Err(()) => {
-                let cpu_id = current_cpu_id();
                 let pid = current_pid_raw();
-                if !retry_last_usercopy_fault(cpu_id, pid, false) {
+                if !retry_last_usercopy_fault(pid, false) {
                     return Err(());
                 }
             }
@@ -3664,9 +3609,8 @@ pub fn copy_user_cstring_into(src: *const u8, dst: &mut [u8]) -> Result<Option<u
         match copy_user_cstring_into_once(src, dst) {
             Ok(v) => return Ok(v),
             Err(()) => {
-                let cpu_id = current_cpu_id();
                 let pid = current_pid_raw();
-                if !retry_last_usercopy_fault(cpu_id, pid, false) {
+                if !retry_last_usercopy_fault(pid, false) {
                     return Err(());
                 }
             }
@@ -3738,9 +3682,8 @@ pub fn copy_user_cstring_checked(src: *const u8) -> Result<alloc::vec::Vec<u8>, 
         match copy_user_cstring_once(src) {
             Ok(v) => return Ok(v),
             Err(CopyCstringError::Fault) => {
-                let cpu_id = current_cpu_id();
                 let pid = current_pid_raw();
-                if !retry_last_usercopy_fault(cpu_id, pid, false) {
+                if !retry_last_usercopy_fault(pid, false) {
                     return Err(CopyCstringError::Fault);
                 }
             }
@@ -4464,6 +4407,18 @@ mod robust_usercopy_tests {
         assert!(!nofault_access_ip(
             __zero_os_usercopy_copy_bytes as *const () as usize
         ));
+    }
+
+    #[test]
+    fn usercopy_scope_binds_cr3_and_fault_state_to_the_running_cpu() {
+        let here = current_cpu_id();
+        let previous = (here + 1) % USERCOPY_MAX_CPUS;
+        // A tracked user CR3 on the previous CPU cannot authorize a fresh copy.
+        assert!(UserCopyScope::active_binding(|cpu| cpu == previous).is_none());
+        let (cpu, slot) = UserCopyScope::active_binding(|cpu| cpu == here).unwrap();
+        assert_eq!(cpu, here);
+        assert!(core::ptr::eq(slot, percpu_usercopy_slot(here)));
+        assert!(!core::ptr::eq(slot, percpu_usercopy_slot(previous)));
     }
 
     #[test]

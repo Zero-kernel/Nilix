@@ -558,9 +558,6 @@ pub fn init() {
 ///
 /// 在返回前检查 NEED_RESCHED 标志，如果需要则执行调度。
 /// 这是 NEED_RESCHED 的主要消费点，确保时间片到期后能在返回用户态前触发调度。
-/// Cold error-completion helper for fast-leaf syscalls that have already
-/// executed and returned `Err(err)`. Routes through errno-aware auditing and
-/// the normal syscall return tail WITHOUT re-executing the handler.
 /// Mask uninitialized caller argument registers beyond a syscall's actual arity
 /// before audit staging so logs never carry garbage registers and trailing-zero
 /// compaction can keep 0/1-arg syscalls inside 2 inner SHA-256 blocks.
@@ -591,24 +588,21 @@ fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn finish_fast_leaf_err(
-    cpu: usize,
+fn audit_fast_leaf_err(
     syscall_num: u64,
     args: [u64; 6],
-    slot: crate::process::FastLeafSlot,
+    tgid: u64,
+    euid_egid: u64,
     err: SyscallError,
-) -> i64 {
+) {
     let errno = err.as_i64() as i32;
     let outcome = match err {
         SyscallError::EPERM | SyscallError::EACCES => AuditOutcome::Denied,
         _ => AuditOutcome::Error,
     };
-    let tgid = slot.tgid();
-    let euid_egid = slot.euid_egid();
     if audit::is_active() {
         let clean_args = mask_audited_syscall_args(syscall_num, args);
-        let _ = audit::emit_syscall_fast_on_cpu(
-            cpu,
+        let _ = audit::emit_syscall_fast(
             syscall_num,
             &clean_args,
             false,
@@ -620,37 +614,6 @@ fn finish_fast_leaf_err(
             crate::time::get_ticks(),
         );
     }
-    let ret = err.as_i64();
-    if crate::process::syscall_slow_event_seq() != slot.event_seq {
-        increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
-        let restart_nr = if ret == SyscallError::ERESTARTNOINTR.as_i64() {
-            Some((syscall_num, true))
-        } else if ret == SyscallError::EINTR.as_i64() && should_restart_syscall(syscall_num, &args)
-        {
-            Some((syscall_num, false))
-        } else {
-            None
-        };
-        return finish_syscall_tail_raw(ret, false, restart_nr, None, false, slot.event_seq);
-    }
-    let exit_idle = (cpu_local::syscall_fast_blockers()
-        & (cpu_local::SYSCALL_BLOCKER_DEFERRED_MASK
-            | cpu_local::SYSCALL_BLOCKER_PORT_UNCHARGE
-            | cpu_local::SYSCALL_BLOCKER_NOT_GS_IDENTITY))
-        == 0
-        // SAFETY: `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` verified above guarantees
-        // `IdentityMethod::GsBase` is permanently active on this CPU.
-        && unsafe { cpu_local::try_current_cpu_id_and_data_gs_unchecked() }.is_some_and(|(_, p)| {
-            !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
-                && p.sched_pending_flags
-                    .load(core::sync::atomic::Ordering::Acquire)
-                    == 0
-        });
-    if !exit_idle {
-        crate::scheduler_hook::reschedule_if_needed_syscall_return();
-    }
-    trace::increment_syscall_entry_and_exit_on_cpu(cpu);
-    ret
 }
 
 /// Ultra-compact Tier-0 inline fast path for the 13 zero-call register-only leaf
@@ -991,10 +954,9 @@ fn validate_short_user_cstr_on_cpu(
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn emit_tier1_audit(cpu: usize, syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64) {
+fn emit_tier1_audit(syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64) {
     let clean_args = mask_audited_syscall_args(syscall_num, *args);
-    let _ = audit::emit_syscall_fast_on_cpu(
-        cpu,
+    let _ = audit::emit_syscall_fast(
         syscall_num,
         &clean_args,
         false,
@@ -1224,7 +1186,22 @@ const TIER1_BITMAP: [u64; 8] = {
     bm
 };
 
-/// Tier-1 out-of-line fast path for non-blocking usercopy, FD, VFS, MM, pipe,
+/// Read CPU and task together in a non-sleeping region. A caller must reacquire
+/// this pair after a handler that can block, even if it returned `None`.
+#[inline(always)]
+fn current_syscall_caller() -> Option<(usize, ProcessId)> {
+    resolve_syscall_caller(crate::process::current_pid_on_cpu)
+}
+
+#[inline(always)]
+fn resolve_syscall_caller(
+    pid_on_cpu: impl FnOnce(usize) -> Option<ProcessId>,
+) -> Option<(usize, ProcessId)> {
+    let cpu = current_cpu_id();
+    pid_on_cpu(cpu).map(|pid| (cpu, pid))
+}
+
+/// Tier-1 out-of-line fast path for usercopy, FD, VFS, MM, pipe,
 /// poll/select/epoll, socket-meta, and timerfd leaf syscalls on clean cached tasks.
 ///
 /// Explicitly `#[inline(never)]` so slow syscalls entering `syscall_dispatcher_full`
@@ -1233,7 +1210,6 @@ const TIER1_BITMAP: [u64; 8] = {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn try_dispatch_tier1_leaf(
-    cpu: usize,
     syscall_num: u64,
     arg0: u64,
     arg1: u64,
@@ -1251,8 +1227,17 @@ fn try_dispatch_tier1_leaf(
     if (cpu_local::syscall_fast_blockers() & cpu_local::SYSCALL_BLOCKER_ENTRY_MASK) != 0 {
         return None;
     }
-    let pid = crate::process::current_pid_on_cpu(cpu)?;
+    let (cpu, pid) = current_syscall_caller()?;
     let slot = crate::process::try_borrow_fast_leaf_slot_on_cpu(cpu, pid)?;
+    // Usercopy fault-in and some handlers can yield and migrate. Snapshot the
+    // caller before any side effect, while this CPU still owns the cache slot.
+    // Never re-read a possibly replaced slot or replay a completed syscall.
+    let tgid = slot.tgid();
+    let euid_egid = slot.euid_egid();
+    let event_seq = slot.event_seq;
+    if !slot.verify_seqlock() {
+        return None;
+    }
     let args = [arg0, arg1, arg2, arg3, arg4, arg5];
     let result: SyscallResult = match syscall_num {
         157 if arg0 == 16 => {
@@ -1614,7 +1599,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         3 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             if !slot.verify_seqlock() {
@@ -1711,7 +1696,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             let creds = slot.creds();
             let net_ns_id = slot.net_ns_id();
             if !slot.verify_seqlock() {
@@ -1900,7 +1885,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         233 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             let net_ns_id = slot.net_ns_id();
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
@@ -2020,7 +2005,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2030,7 +2014,7 @@ fn try_dispatch_tier1_leaf(
                 syscall_num == 4,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2060,7 +2044,6 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             let files_ptr = slot.files_table_ptr();
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2072,7 +2055,7 @@ fn try_dispatch_tier1_leaf(
                 (arg3 as i32 & 0x100) == 0,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2083,7 +2066,6 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             let files_ptr = slot.files_table_ptr();
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2095,7 +2077,7 @@ fn try_dispatch_tier1_leaf(
                 arg4 as *mut u8,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2105,7 +2087,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2119,7 +2100,7 @@ fn try_dispatch_tier1_leaf(
                 egid,
                 euid,
                 egid,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2131,7 +2112,6 @@ fn try_dispatch_tier1_leaf(
             }
             let files_ptr = slot.files_table_ptr();
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2153,7 +2133,7 @@ fn try_dispatch_tier1_leaf(
                 check_gid,
                 euid,
                 egid,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2163,7 +2143,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2173,7 +2152,7 @@ fn try_dispatch_tier1_leaf(
                 arg2 as usize,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2184,7 +2163,6 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             let files_ptr = slot.files_table_ptr();
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2196,7 +2174,7 @@ fn try_dispatch_tier1_leaf(
                 arg3 as usize,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2206,7 +2184,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2215,7 +2192,7 @@ fn try_dispatch_tier1_leaf(
                 arg1 as *mut u8,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2226,7 +2203,6 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             let files_ptr = slot.files_table_ptr();
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2238,7 +2214,7 @@ fn try_dispatch_tier1_leaf(
                 arg3 as i32,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2248,7 +2224,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2257,7 +2232,7 @@ fn try_dispatch_tier1_leaf(
                 Some(false),
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2267,7 +2242,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2277,7 +2251,7 @@ fn try_dispatch_tier1_leaf(
                 must_dir,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2287,7 +2261,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() || !slot.fsuid_eq_euid() || !slot.fsgid_eq_egid() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2297,7 +2270,7 @@ fn try_dispatch_tier1_leaf(
                 false,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2310,7 +2283,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() || !slot.fsuid_eq_euid() || !slot.fsgid_eq_egid() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2320,7 +2292,7 @@ fn try_dispatch_tier1_leaf(
                 (arg4 as i32 & 0x400) != 0,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2330,7 +2302,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2340,7 +2311,7 @@ fn try_dispatch_tier1_leaf(
                 false,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2350,7 +2321,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2360,7 +2330,7 @@ fn try_dispatch_tier1_leaf(
                 false,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2373,7 +2343,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2383,7 +2352,7 @@ fn try_dispatch_tier1_leaf(
                 arg4 == 1,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2393,7 +2362,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
                 return None;
@@ -2405,7 +2373,7 @@ fn try_dispatch_tier1_leaf(
                 umask,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2415,7 +2383,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
                 return None;
@@ -2427,7 +2394,7 @@ fn try_dispatch_tier1_leaf(
                 umask,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2437,7 +2404,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2446,7 +2412,7 @@ fn try_dispatch_tier1_leaf(
                 Some(true),
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -2456,8 +2422,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2467,7 +2431,7 @@ fn try_dispatch_tier1_leaf(
                 false,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(Ok(v)) => {
                     let _ = audit::emit_syscall_fast(
@@ -2491,8 +2455,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2502,7 +2464,7 @@ fn try_dispatch_tier1_leaf(
                 false,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(Ok(v)) => {
                     let _ = audit::emit_syscall_fast(
@@ -2526,8 +2488,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -2537,7 +2497,7 @@ fn try_dispatch_tier1_leaf(
                 (arg3 as i32 & 0x100) != 0,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(Ok(v)) => {
                     let _ = audit::emit_syscall_fast(
@@ -2565,7 +2525,6 @@ fn try_dispatch_tier1_leaf(
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
@@ -2589,7 +2548,7 @@ fn try_dispatch_tier1_leaf(
                 uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
                 nofile,
             ) {
                 Some(r) => r,
@@ -2606,7 +2565,6 @@ fn try_dispatch_tier1_leaf(
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
@@ -2626,7 +2584,7 @@ fn try_dispatch_tier1_leaf(
                 uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
                 nofile,
             ) {
                 Some(r) => r,
@@ -2646,7 +2604,6 @@ fn try_dispatch_tier1_leaf(
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             let fs_ptr = slot.fs_ctx_ptr();
             if fs_ptr == 0 || !slot.verify_seqlock() {
@@ -2671,7 +2628,7 @@ fn try_dispatch_tier1_leaf(
                 uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
                 nofile,
             ) {
                 Some(r) => r,
@@ -2686,7 +2643,6 @@ fn try_dispatch_tier1_leaf(
             let cap_ptr = slot.cap_table_ptr();
             let cgroup_id = slot.cgroup_id();
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let nofile = slot.rlim_nofile_cur();
             if !slot.verify_seqlock() {
                 return None;
@@ -2704,7 +2660,7 @@ fn try_dispatch_tier1_leaf(
                 uid_gid,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
                 nofile,
             ) {
                 Some(r) => r,
@@ -2822,8 +2778,6 @@ fn try_dispatch_tier1_leaf(
             let ns_tid = slot.ns_tid();
             let ns_tgid = slot.ns_tgid();
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             let tg_ptr = slot.thread_group_ptr();
             if !slot.verify_seqlock() {
                 return None;
@@ -2837,7 +2791,7 @@ fn try_dispatch_tier1_leaf(
                 && (arg0 as u64) == ns_tgid
             {
                 if audit::is_active() {
-                    emit_tier1_audit(cpu, 62, &args, tgid, euid_egid);
+                    emit_tier1_audit(62, &args, tgid, euid_egid);
                 }
                 Ok(0)
             } else {
@@ -2924,7 +2878,6 @@ fn try_dispatch_tier1_leaf(
         }
         118 => {
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let suid_sgid = slot.suid_sgid();
             if !slot.verify_seqlock() {
                 return None;
@@ -2948,7 +2901,6 @@ fn try_dispatch_tier1_leaf(
         }
         120 => {
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let suid_sgid = slot.suid_sgid();
             if !slot.verify_seqlock() {
                 return None;
@@ -3056,8 +3008,6 @@ fn try_dispatch_tier1_leaf(
             let packed = slot.rlim_nofile_packed();
             let cur_cached = packed as u32;
             let max_cached = (packed >> 32) as u32;
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if cur_cached == u32::MAX || max_cached == u32::MAX || !slot.verify_seqlock() {
                 return None;
             }
@@ -3069,7 +3019,7 @@ fn try_dispatch_tier1_leaf(
             let new_max = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
             if new_cur == cur_cached as u64 && new_max == max_cached as u64 {
                 if audit::is_active() {
-                    emit_tier1_audit(cpu, 302, &args, tgid, euid_egid);
+                    emit_tier1_audit(302, &args, tgid, euid_egid);
                 }
                 Ok(0)
             } else {
@@ -3207,7 +3157,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         436 if (arg2 as u32) == 0 || (arg2 as u32) == 4 => {
-            let tgid = slot.tgid() as usize;
+            let tgid = tgid as usize;
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             if !slot.verify_seqlock() {
@@ -3230,7 +3180,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -3239,7 +3188,7 @@ fn try_dispatch_tier1_leaf(
                 arg1 as *const u8,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -3249,7 +3198,6 @@ fn try_dispatch_tier1_leaf(
             if !slot.root_abs_fast() {
                 return None;
             }
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -3258,7 +3206,7 @@ fn try_dispatch_tier1_leaf(
                 arg1 as *const u8,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -3269,7 +3217,6 @@ fn try_dispatch_tier1_leaf(
                 return None;
             }
             let files_ptr = slot.files_table_ptr();
-            let euid_egid = slot.euid_egid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -3280,7 +3227,7 @@ fn try_dispatch_tier1_leaf(
                 arg2 as *const u8,
                 euid_egid as u32,
                 (euid_egid >> 32) as u32,
-                slot.event_seq,
+                event_seq,
             ) {
                 Some(r) => r,
                 None => return None,
@@ -3388,14 +3335,12 @@ fn try_dispatch_tier1_leaf(
         }
         // Scheduling queries, time, pidfd_open, epoll_pwait2, ioprio, kcmp, personality, sysfs
         142 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
             match sys_sched_setparam(arg0 as i32, arg1 as *const i32) {
                 Ok(v) => {
-                    emit_tier1_audit(cpu, 142, &args, tgid, euid_egid);
+                    emit_tier1_audit(142, &args, tgid, euid_egid);
                     Ok(v)
                 }
                 Err(e) => Err(e),
@@ -3412,14 +3357,12 @@ fn try_dispatch_tier1_leaf(
             }
         }
         144 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
             match sys_sched_setscheduler(arg0 as i32, arg1 as i32, arg2 as *const i32) {
                 Ok(v) => {
-                    emit_tier1_audit(cpu, 144, &args, tgid, euid_egid);
+                    emit_tier1_audit(144, &args, tgid, euid_egid);
                     Ok(v)
                 }
                 Err(e) => Err(e),
@@ -3439,8 +3382,6 @@ fn try_dispatch_tier1_leaf(
         147 => sys_sched_get_priority_min(arg0 as i32),
         148 => sys_sched_rr_get_interval(arg0 as i32, arg1 as *mut u8),
         314 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -3454,7 +3395,7 @@ fn try_dispatch_tier1_leaf(
             };
             match res {
                 Ok(v) => {
-                    emit_tier1_audit(cpu, 314, &args, tgid, euid_egid);
+                    emit_tier1_audit(314, &args, tgid, euid_egid);
                     Ok(v)
                 }
                 Err(e) => Err(e),
@@ -3520,8 +3461,7 @@ fn try_dispatch_tier1_leaf(
         }
         424 => {
             let files_ptr = slot.files_table_ptr();
-            let tgid = slot.tgid() as ProcessId;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -3536,7 +3476,7 @@ fn try_dispatch_tier1_leaf(
                 arg3 as u32,
             ) {
                 Some(Ok(v)) => {
-                    emit_tier1_audit(cpu, 424, &args, tgid as u64, euid_egid);
+                    emit_tier1_audit(424, &args, tgid as u64, euid_egid);
                     Ok(v)
                 }
                 Some(Err(e)) => Err(e),
@@ -3547,8 +3487,7 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let nofile = slot.rlim_nofile_cur();
-            let tgid = slot.tgid() as ProcessId;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -3564,7 +3503,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
             ) {
                 Some(Ok(v)) => {
-                    emit_tier1_audit(cpu, 438, &args, tgid as u64, euid_egid);
+                    emit_tier1_audit(438, &args, tgid as u64, euid_egid);
                     Ok(v)
                 }
                 Some(Err(e)) => Err(e),
@@ -3576,7 +3515,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_cur();
-            let euid_egid = slot.euid_egid();
             let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
@@ -3684,7 +3622,6 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -3712,7 +3649,6 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -3737,8 +3673,7 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let tgid = slot.tgid() as usize;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as usize;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -3772,8 +3707,7 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let tgid = slot.tgid() as usize;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as usize;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -3801,7 +3735,6 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -3825,8 +3758,7 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let tgid = slot.tgid() as usize;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as usize;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -3855,8 +3787,7 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let tgid = slot.tgid() as usize;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as usize;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -3886,7 +3817,6 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -4002,7 +3932,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let fs_ptr = slot.fs_ctx_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_packed() as u32;
-            let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -4038,7 +3967,7 @@ fn try_dispatch_tier1_leaf(
             let Some(ipc_ns_id) = slot.ipc_ns_id() else {
                 return None;
             };
-            let euid = slot.euid_egid() as u32;
+            let euid = euid_egid as u32;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -4097,7 +4026,7 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let tg_ptr = slot.thread_group_ptr();
             let proc_ptr = slot.proc_mutex_ptr();
-            let tgid = slot.tgid() as usize;
+            let tgid = tgid as usize;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -4133,8 +4062,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         248 => {
-            let tgid = slot.tgid() as ProcessId;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as ProcessId;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -4163,8 +4091,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         249 => {
-            let tgid = slot.tgid() as ProcessId;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as ProcessId;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -4191,8 +4118,7 @@ fn try_dispatch_tier1_leaf(
             }
         }
         250 => {
-            let tgid = slot.tgid() as ProcessId;
-            let euid_egid = slot.euid_egid();
+            let tgid = tgid as ProcessId;
             let (cap_eff, _, _) = slot.caps();
             if !slot.verify_seqlock() {
                 return None;
@@ -4482,9 +4408,8 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let caller_ns_id = cap::NamespaceId::new(slot.net_ns_id());
@@ -4510,9 +4435,8 @@ fn try_dispatch_tier1_leaf(
             if !slot.is_root_user_ns() {
                 return None;
             }
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             let uid_gid = slot.uid_gid();
-            let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             let has_root_net_bind_service =
                 (cap_eff & (1u64 << crate::process::CAP_NET_BIND_SERVICE)) != 0;
@@ -4573,7 +4497,6 @@ fn try_dispatch_tier1_leaf(
         }
         76 => {
             if slot.root_abs_fast() {
-                let euid_egid = slot.euid_egid();
                 if !slot.verify_seqlock() {
                     return None;
                 }
@@ -4582,7 +4505,7 @@ fn try_dispatch_tier1_leaf(
                     arg1 as i64,
                     euid_egid as u32,
                     (euid_egid >> 32) as u32,
-                    slot.event_seq,
+                    event_seq,
                 ) {
                     Some(r) => r,
                     None => sys_truncate(arg0 as *const u8, arg1 as i64),
@@ -4594,7 +4517,6 @@ fn try_dispatch_tier1_leaf(
         80 => {
             if slot.root_abs_fast() {
                 let fs_ptr = slot.fs_ctx_ptr();
-                let euid_egid = slot.euid_egid();
                 if !slot.verify_seqlock() {
                     return None;
                 }
@@ -4603,7 +4525,7 @@ fn try_dispatch_tier1_leaf(
                     fs_ptr,
                     euid_egid as u32,
                     (euid_egid >> 32) as u32,
-                    slot.event_seq,
+                    event_seq,
                 ) {
                     Some(r) => r,
                     None => sys_chdir(arg0 as *const u8),
@@ -4616,7 +4538,6 @@ fn try_dispatch_tier1_leaf(
             if slot.root_abs_fast() {
                 let files_ptr = slot.files_table_ptr();
                 let fs_ptr = slot.fs_ctx_ptr();
-                let euid_egid = slot.euid_egid();
                 if !slot.verify_seqlock() {
                     return None;
                 }
@@ -4636,7 +4557,6 @@ fn try_dispatch_tier1_leaf(
         }
         136 => {
             if slot.is_root_user_ns() {
-                let euid_egid = slot.euid_egid();
                 if !slot.verify_seqlock() {
                     return None;
                 }
@@ -4647,7 +4567,7 @@ fn try_dispatch_tier1_leaf(
                     arg1 as *mut u8,
                     euid_egid as u32,
                     (euid_egid >> 32) as u32,
-                    slot.event_seq,
+                    event_seq,
                 ) {
                     Some(r) => r,
                     None => sys_ustat(arg0 as u32, arg1 as *mut u8),
@@ -4663,7 +4583,6 @@ fn try_dispatch_tier1_leaf(
                 let files_ptr = slot.files_table_ptr();
                 let cap_ptr = slot.cap_table_ptr();
                 let rlim_nofile_cur = slot.rlim_nofile_cur();
-                let euid_egid = slot.euid_egid();
                 let cgroup_id = slot.cgroup_id();
                 if !slot.verify_seqlock() {
                     return None;
@@ -4686,7 +4605,6 @@ fn try_dispatch_tier1_leaf(
             if slot.root_abs_fast() {
                 let files_ptr = slot.files_table_ptr();
                 let uid_gid = slot.uid_gid();
-                let euid_egid = slot.euid_egid();
                 if !slot.verify_seqlock() {
                     return None;
                 }
@@ -4700,7 +4618,7 @@ fn try_dispatch_tier1_leaf(
                     (uid_gid >> 32) as u32,
                     euid_egid as u32,
                     (euid_egid >> 32) as u32,
-                    slot.event_seq,
+                    event_seq,
                 ) {
                     Some(r) => r,
                     None => sys_faccessat(arg0 as i32, arg1 as *const u8, arg2 as i32),
@@ -4729,7 +4647,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_cur();
-            let euid_egid = slot.euid_egid();
             let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
@@ -4755,7 +4672,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_cur();
-            let euid_egid = slot.euid_egid();
             let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
@@ -4781,7 +4697,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_cur();
-            let euid_egid = slot.euid_egid();
             let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
@@ -4804,7 +4719,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_cur();
-            let euid_egid = slot.euid_egid();
             let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
@@ -4827,7 +4741,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_cur();
-            let euid_egid = slot.euid_egid();
             let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
@@ -4850,7 +4763,6 @@ fn try_dispatch_tier1_leaf(
             let files_ptr = slot.files_table_ptr();
             let cap_ptr = slot.cap_table_ptr();
             let rlim_nofile_cur = slot.rlim_nofile_cur();
-            let euid_egid = slot.euid_egid();
             let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
@@ -4880,14 +4792,14 @@ fn try_dispatch_tier1_leaf(
             None => sys_msync(arg0 as usize, arg1 as usize, arg2 as i32),
         },
         36 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
             sys_getitimer_with_tgid(tgid, arg0 as i32, arg1 as *mut ITimerVal)
         }
         37 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             let tg_ptr = slot.thread_group_ptr();
             if !slot.verify_seqlock() {
                 return None;
@@ -4897,7 +4809,7 @@ fn try_dispatch_tier1_leaf(
             sys_alarm_with_tgid(tgid, group_id, arg0 as u32)
         }
         38 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             let tg_ptr = slot.thread_group_ptr();
             if !slot.verify_seqlock() {
                 return None;
@@ -4913,6 +4825,10 @@ fn try_dispatch_tier1_leaf(
             )
         }
         128 if arg2 != 0 && (arg3 as usize) == LINUX_KERNEL_SIGSET_SIZE && arg0 != 0 => {
+            let blocked_sig_seq = slot.blocked_sig_seq();
+            if !slot.verify_seqlock() {
+                return None;
+            }
             let mut ts = [0u8; 16];
             if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut ts, arg2 as *const u8)
                 .is_err()
@@ -4938,8 +4854,8 @@ fn try_dispatch_tier1_leaf(
                         .is_err()
                         {
                             Err(SyscallError::EFAULT)
-                        } else if slot.blocked_sig_seq() == crate::process::blocked_signal_seq()
-                            && slot.verify_seqlock()
+                        } else if blocked_sig_seq == crate::process::blocked_signal_seq()
+                            && event_seq == crate::process::syscall_slow_event_seq()
                         {
                             // No pending signals (not even blocked ones) in the system since
                             // the slot was populated: zero-lock EAGAIN fast path.
@@ -4991,7 +4907,7 @@ fn try_dispatch_tier1_leaf(
         }
         222 => sys_timer_create(arg0 as i32, arg1 as *const SigEvent, arg2 as *mut i32),
         223 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -5004,21 +4920,21 @@ fn try_dispatch_tier1_leaf(
             )
         }
         224 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
             sys_timer_gettime_on_cpu(cpu, pid, tgid, arg0 as i32, arg1 as *mut ITimerSpec)
         }
         225 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
             sys_timer_getoverrun_with_tgid(tgid, arg0 as i32)
         }
         226 => {
-            let tgid = slot.tgid() as ProcessId;
+            let tgid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -5082,11 +4998,10 @@ fn try_dispatch_tier1_leaf(
         471 => sys_rseq_slice_yield(),
         // Audited DAC / credential / process / signal-probe / admin Tier-1 arms:
         // every `Ok` emits `emit_tier1_audit`, every security-relevant `Err` runs
-        // `finish_fast_leaf_err` (100% audit parity with `syscall_dispatcher_full`).
+        // `audit_fast_leaf_err` (100% audit parity with `syscall_dispatcher_full`).
         91 | 92 | 93 | 94 | 260 | 105 | 106 | 109 | 112 | 113 | 114 | 116 | 117 | 119 | 122
         | 123 | 126 | 141 | 160 | 101 | 155 | 161 | 165 | 166 | 167 | 168 | 170 | 171 | 175
         | 176 | 308 | 313 | 321 => {
-            let euid_egid = slot.euid_egid();
             let uid_gid = slot.uid_gid();
             let suid_sgid = slot.suid_sgid();
             let (cap_eff, _, _) = slot.caps();
@@ -5095,7 +5010,6 @@ fn try_dispatch_tier1_leaf(
             let setgroups_allowed = slot.setgroups_allowed();
             let fsuid_eq_euid = slot.fsuid_eq_euid();
             let fsgid_eq_egid = slot.fsgid_eq_egid();
-            let tgid = slot.tgid();
             let ns_tgid = slot.ns_tgid();
             let ns_pgid = slot.ns_pgid();
             let ns_sid = slot.ns_sid();
@@ -5137,7 +5051,7 @@ fn try_dispatch_tier1_leaf(
                             false,
                             euid,
                             egid,
-                            slot.event_seq,
+                            event_seq,
                         ) {
                             Some(res) => res,
                             None => sys_chown(arg0 as *const u8, arg1 as u32, arg2 as u32),
@@ -5172,7 +5086,7 @@ fn try_dispatch_tier1_leaf(
                             true,
                             euid,
                             egid,
-                            slot.event_seq,
+                            event_seq,
                         ) {
                             Some(res) => res,
                             None => sys_lchown(arg0 as *const u8, arg1 as u32, arg2 as u32),
@@ -5190,7 +5104,7 @@ fn try_dispatch_tier1_leaf(
                             ((arg4 as i32) & 0x100) != 0,
                             euid,
                             egid,
-                            slot.event_seq,
+                            event_seq,
                         ) {
                             Some(res) => res,
                             None => sys_fchownat(
@@ -5475,12 +5389,7 @@ fn try_dispatch_tier1_leaf(
                                         if let Some(cb) = get_vfs_fast_abs_callbacks() {
                                             let follow = (flags & 8) == 0;
                                             match (cb.fast_stat_at)(
-                                                None,
-                                                path_str,
-                                                follow,
-                                                euid,
-                                                egid,
-                                                slot.event_seq,
+                                                None, path_str, follow, euid, egid, event_seq,
                                             ) {
                                                 Err(e) => Err(e),
                                                 Ok(_) => sys_umount2(target_ptr, flags),
@@ -5535,14 +5444,7 @@ fn try_dispatch_tier1_leaf(
                             let Some(cb) = get_vfs_fast_abs_callbacks() else {
                                 return None;
                             };
-                            match (cb.fast_stat_at)(
-                                None,
-                                path_str,
-                                true,
-                                euid,
-                                egid,
-                                slot.event_seq,
-                            ) {
+                            match (cb.fast_stat_at)(None, path_str, true, euid, egid, event_seq) {
                                 Err(e) => Err(e),
                                 Ok(_) => return None,
                             }
@@ -5651,12 +5553,11 @@ fn try_dispatch_tier1_leaf(
                 _ => unreachable!(),
             };
             if r.is_ok() {
-                emit_tier1_audit(cpu, syscall_num, &args, tgid, euid_egid);
+                emit_tier1_audit(syscall_num, &args, tgid, euid_egid);
             }
             r
         }
         169 if (arg0 as u32) != 0xfee1_dead => {
-            let euid_egid = slot.euid_egid();
             let (cap_eff, _, _) = slot.caps();
             let root_ns = slot.is_root_user_ns();
             if !slot.verify_seqlock() {
@@ -5669,18 +5570,14 @@ fn try_dispatch_tier1_leaf(
             }
         }
         272 if arg0 == 0 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
-            emit_tier1_audit(cpu, 272, &args, tgid, euid_egid);
+            emit_tier1_audit(272, &args, tgid, euid_egid);
             Ok(0)
         }
         317 if (arg0 as u32) > 3 => Err(SyscallError::EINVAL),
         317 if (arg0 as u32) == 2 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -5713,14 +5610,12 @@ fn try_dispatch_tier1_leaf(
                 }
             };
             if r.is_ok() && audit::is_active() {
-                emit_tier1_audit(cpu, 317, &args, tgid, euid_egid);
+                emit_tier1_audit(317, &args, tgid, euid_egid);
             }
             r
         }
         // Zero-signal probes (`sig == 0`): can never deliver a signal or terminate self.
         200 if (arg1 as i32) == 0 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             let ns_tid = slot.ns_tid();
             if !slot.verify_seqlock() {
                 return None;
@@ -5731,13 +5626,11 @@ fn try_dispatch_tier1_leaf(
                 sys_tkill(arg0 as i32, 0)
             };
             if r.is_ok() {
-                emit_tier1_audit(cpu, 200, &args, tgid, euid_egid);
+                emit_tier1_audit(200, &args, tgid, euid_egid);
             }
             r
         }
         234 if (arg2 as i32) == 0 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             let ns_tid = slot.ns_tid();
             let ns_tgid = slot.ns_tgid();
             if !slot.verify_seqlock() {
@@ -5753,13 +5646,11 @@ fn try_dispatch_tier1_leaf(
                 sys_tgkill(arg0 as i32, arg1 as i32, 0)
             };
             if r.is_ok() {
-                emit_tier1_audit(cpu, 234, &args, tgid, euid_egid);
+                emit_tier1_audit(234, &args, tgid, euid_egid);
             }
             r
         }
         129 if (arg1 as i32) == 0 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             let ns_tgid = slot.ns_tgid();
             if !slot.verify_seqlock() {
                 return None;
@@ -5782,13 +5673,11 @@ fn try_dispatch_tier1_leaf(
                 sys_rt_sigqueueinfo(arg0 as i32, 0, arg2 as *const u8)
             };
             if r.is_ok() {
-                emit_tier1_audit(cpu, 129, &args, tgid, euid_egid);
+                emit_tier1_audit(129, &args, tgid, euid_egid);
             }
             r
         }
         297 if (arg2 as i32) == 0 => {
-            let euid_egid = slot.euid_egid();
-            let tgid = slot.tgid();
             let ns_tid = slot.ns_tid();
             let ns_tgid = slot.ns_tgid();
             if !slot.verify_seqlock() {
@@ -5817,12 +5706,12 @@ fn try_dispatch_tier1_leaf(
                 sys_rt_tgsigqueueinfo(arg0 as i32, arg1 as i32, 0, arg3 as *const u8)
             };
             if r.is_ok() {
-                emit_tier1_audit(cpu, 297, &args, tgid, euid_egid);
+                emit_tier1_audit(297, &args, tgid, euid_egid);
             }
             r
         }
         // Non-audited admin/mount/compat validation & stub Tier-1 arms
-        // (any `EPERM`/`EACCES` still triggers `finish_fast_leaf_err` auditing).
+        // (any `EPERM`/`EACCES` still triggers `audit_fast_leaf_err` auditing).
         103 => {
             let (cap_eff, _, _) = slot.caps();
             let root_ns = slot.is_root_user_ns();
@@ -6100,13 +5989,13 @@ fn try_dispatch_tier1_leaf(
         Err(err) => {
             let errno = err.as_i64() as i32;
             if audit::is_security_relevant_syscall(syscall_num, arg0, arg2, errno) {
-                return Some(finish_fast_leaf_err(cpu, syscall_num, args, slot, err));
+                audit_fast_leaf_err(syscall_num, args, tgid, euid_egid, err);
             }
             err.as_i64()
         }
     };
-    if crate::process::syscall_slow_event_seq() != slot.event_seq {
-        increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
+    if crate::process::syscall_slow_event_seq() != event_seq {
+        increment_counter(TraceCounter::SyscallEntry, 1);
         let restart_nr = if ret == SyscallError::ERESTARTNOINTR.as_i64() {
             Some((syscall_num, true))
         } else if ret == SyscallError::EINTR.as_i64() && should_restart_syscall(syscall_num, &args)
@@ -6116,12 +6005,7 @@ fn try_dispatch_tier1_leaf(
             None
         };
         return Some(finish_syscall_tail_raw(
-            ret,
-            false,
-            restart_nr,
-            None,
-            false,
-            slot.event_seq,
+            ret, false, restart_nr, None, false, event_seq,
         ));
     }
     let exit_idle = (cpu_local::syscall_fast_blockers()
@@ -6140,7 +6024,7 @@ fn try_dispatch_tier1_leaf(
     if !exit_idle {
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
     }
-    trace::increment_syscall_entry_and_exit_on_cpu(cpu);
+    trace::increment_syscall_entry_and_exit_on_cpu(current_cpu_id());
     Some(ret)
 }
 
@@ -6174,31 +6058,29 @@ pub extern "C" fn syscall_dispatcher_tier1_or_full(
     arg4: u64,
     arg5: u64,
 ) -> i64 {
-    let cpu = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(current_cpu_id);
     #[cfg(not(feature = "kcov"))]
-    if let Some(ret) = try_dispatch_tier1_leaf(cpu, syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
-    {
+    if let Some(ret) = try_dispatch_tier1_leaf(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5) {
         return ret;
     }
     #[cfg(not(feature = "kcov"))]
     if syscall_num == 15 {
-        if let Some(pid) = crate::process::current_pid_on_cpu(cpu) {
+        if let Some((cpu, pid)) = current_syscall_caller() {
             if let Some((rax, clean_post_seq)) = try_dispatch_rt_sigreturn_fast(cpu, pid) {
                 if let Some(post_seq) = clean_post_seq {
                     if crate::process::syscall_slow_event_seq() == post_seq {
                         if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
                             crate::scheduler_hook::reschedule_if_needed_syscall_return();
                         }
-                        trace::increment_syscall_entry_and_exit_on_cpu(cpu);
+                        trace::increment_syscall_entry_and_exit_on_cpu(current_cpu_id());
                         return rax;
                     }
                 }
-                increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
+                increment_counter(TraceCounter::SyscallEntry, 1);
                 return finish_syscall_tail_raw(rax, false, None, None, false, 0);
             }
         }
     } else if syscall_num == 62 {
-        if let Some(pid) = crate::process::current_pid_on_cpu(cpu) {
+        if let Some((cpu, pid)) = current_syscall_caller() {
             let args = [arg0, arg1, arg2, arg3, arg4, arg5];
             if let Some(ret) = try_dispatch_kill_self_handler_fast(cpu, pid, &args) {
                 return ret;
@@ -6206,15 +6088,33 @@ pub extern "C" fn syscall_dispatcher_tier1_or_full(
         }
     }
 
-    // Count every syscall entry (per-CPU, lock-free, IRQ-safe)
-    increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
-    syscall_dispatcher_full(cpu, syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
+    syscall_dispatcher_full(syscall_num, arg0, arg1, arg2, arg3, arg4, arg5)
+}
+
+#[cold]
+fn deny_missing_syscall_context(entry_proc: Option<ProcessArc>, entry_event_seq: u64) -> i64 {
+    increment_counter(TraceCounter::SyscallDenied, 1);
+    let _ = audit::emit_lsm_denial(
+        get_audit_subject(),
+        AuditObject::None,
+        "syscall_context",
+        audit::AuditLsmReason::Internal,
+        SyscallError::EPERM as i32,
+        crate::time::get_ticks(),
+    );
+    finish_syscall_tail_raw(
+        SyscallError::EPERM.as_i64(),
+        false,
+        None,
+        entry_proc,
+        false,
+        entry_event_seq,
+    )
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn syscall_dispatcher_full(
-    cpu: usize,
     mut syscall_num: u64,
     mut arg0: u64,
     mut arg1: u64,
@@ -6231,7 +6131,6 @@ fn syscall_dispatcher_full(
     // on EINTR indefinitely.
     let mut args = [arg0, arg1, arg2, arg3, arg4, arg5];
     let mut exec_handoff = false;
-    let mut entry_pid: Option<ProcessId> = None;
     let mut entry_tgid: ProcessId = 0;
     let mut entry_creds: Option<crate::process::CredentialIds> = None;
     let mut fast_ns_id: Option<Result<usize, ()>> = None;
@@ -6245,8 +6144,14 @@ fn syscall_dispatcher_full(
     // clean single-threaded cached hit has no custom signal handlers, no ptrace,
     // and is not exec/sigreturn, so clean-tail syscalls never consult
     // `frame_owner_pid` or `saved_frame_ptr`.
-    let verdict = if let Some(pid) = crate::process::current_pid_on_cpu(cpu) {
-        entry_pid = Some(pid);
+    // A fast path may have faulted in pages before deciding to fall back.
+    // Bind the security checks and cache lookup to the task running here.
+    let Some((cpu, pid)) = current_syscall_caller() else {
+        increment_counter(TraceCounter::SyscallEntry, 1);
+        return deny_missing_syscall_context(None, 0);
+    };
+    increment_counter_on_cpu(cpu, TraceCounter::SyscallEntry, 1);
+    let verdict = {
         if let Some(crate::process::SyscallEntryState::Ready {
             proc_arc,
             exec_handoff: handoff,
@@ -6417,8 +6322,6 @@ fn syscall_dispatcher_full(
                 prepared_verdict
             }
         }
-    } else {
-        seccomp::SeccompVerdict::kill(0)
     };
 
     match verdict.action {
@@ -6427,12 +6330,6 @@ fn syscall_dispatcher_full(
             // Kill offending thread (Kill / SECCOMP_RET_KILL_THREAD) or entire
             // thread group (KillProcess / SECCOMP_RET_KILL_PROCESS) with SIGSYS
             // semantics and NEVER return.
-            let pid = match entry_pid {
-                Some(pid) => pid,
-                None => {
-                    panic!("seccomp Kill without a current process");
-                }
-            };
 
             if let Some(creds) = entry_creds {
                 seccomp::notify_violation(
@@ -6456,12 +6353,6 @@ fn syscall_dispatcher_full(
         }
         seccomp::SeccompAction::Trap(trap_data) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
-            let pid = match entry_pid {
-                Some(pid) => pid,
-                None => {
-                    panic!("seccomp Trap without a current process");
-                }
-            };
 
             if let Some(creds) = entry_creds {
                 seccomp::notify_violation(
@@ -6477,10 +6368,6 @@ fn syscall_dispatcher_full(
             return signal::deliver_seccomp_trap_signal(pid, entry_proc, trap_data, syscall_num);
         }
         seccomp::SeccompAction::UserNotif => {
-            let pid = match entry_pid {
-                Some(pid) => pid,
-                None => panic!("seccomp UserNotif without a current process"),
-            };
             // Drop cached ProcessArc before blocking on supervisor notification.
             drop(entry_proc.take());
             match crate::seccomp_notif::handle_seccomp_user_notif(
@@ -6524,16 +6411,14 @@ fn syscall_dispatcher_full(
             // with -ENOSYS (-38).
             increment_counter(TraceCounter::SyscallDenied, 1);
             if let Some(creds) = entry_creds {
-                if let Some(pid) = entry_pid {
-                    seccomp::notify_violation(
-                        pid as u32,
-                        creds.uid,
-                        creds.gid,
-                        syscall_num,
-                        &verdict,
-                        crate::time::get_ticks(),
-                    );
-                }
+                seccomp::notify_violation(
+                    pid as u32,
+                    creds.uid,
+                    creds.gid,
+                    syscall_num,
+                    &verdict,
+                    crate::time::get_ticks(),
+                );
             }
             return finish_syscall_tail_raw(
                 SyscallError::ENOSYS.as_i64(),
@@ -6548,16 +6433,14 @@ fn syscall_dispatcher_full(
             increment_counter(TraceCounter::SyscallDenied, 1);
             // Return the error code - audit the violation
             if let Some(creds) = entry_creds {
-                if let Some(pid) = entry_pid {
-                    seccomp::notify_violation(
-                        pid as u32,
-                        creds.uid,
-                        creds.gid,
-                        syscall_num,
-                        &verdict,
-                        crate::time::get_ticks(),
-                    );
-                }
+                seccomp::notify_violation(
+                    pid as u32,
+                    creds.uid,
+                    creds.gid,
+                    syscall_num,
+                    &verdict,
+                    crate::time::get_ticks(),
+                );
             }
             let ret = -(e as i64);
             return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
@@ -6565,16 +6448,14 @@ fn syscall_dispatcher_full(
         seccomp::SeccompAction::Log => {
             // Log the violation but continue
             if let Some(creds) = entry_creds {
-                if let Some(pid) = entry_pid {
-                    seccomp::notify_violation(
-                        pid as u32,
-                        creds.uid,
-                        creds.gid,
-                        syscall_num,
-                        &verdict,
-                        crate::time::get_ticks(),
-                    );
-                }
+                seccomp::notify_violation(
+                    pid as u32,
+                    creds.uid,
+                    creds.gid,
+                    syscall_num,
+                    &verdict,
+                    crate::time::get_ticks(),
+                );
             }
             // Fall through to dispatch
         }
@@ -6586,23 +6467,10 @@ fn syscall_dispatcher_full(
     // Fail closed if security context credentials could not be snapshotted.
     // Defer materializing the 96-byte
     // `lsm::SyscallCtx` when LSM is in permissive-noop mode.
-    let (audit_pid, audit_creds) = match (entry_pid, entry_creds) {
-        (Some(pid), Some(creds)) => (pid, creds),
-        _ => {
-            increment_counter(TraceCounter::SyscallDenied, 1);
-            let subject = get_audit_subject();
-            let _ = audit::emit_lsm_denial(
-                subject,
-                AuditObject::None,
-                "syscall_context",
-                audit::AuditLsmReason::Internal,
-                SyscallError::EPERM as i32,
-                crate::time::get_ticks(),
-            );
-            let ret = SyscallError::EPERM.as_i64();
-            return finish_syscall_tail_raw(ret, false, None, entry_proc, false, entry_event_seq);
-        }
+    let Some(audit_creds) = entry_creds else {
+        return deny_missing_syscall_context(entry_proc, entry_event_seq);
     };
+    let audit_pid = pid;
     let lsm_ctx = if !exec_handoff && !lsm::is_permissive_noop() {
         let lsm_ctx = lsm::SyscallCtx::from_snapshot(
             audit_pid,
@@ -7946,32 +7814,17 @@ fn audit_syscall_exit(
             syscall_num,
             24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
         );
-        if let Some(cpu) = cpu_local::try_current_cpu_id_gs_fast() {
-            let _ = audit::emit_syscall_fast_on_cpu(
-                cpu,
-                syscall_num,
-                args,
-                zero_arg,
-                outcome,
-                errno,
-                audit_pid as u32,
-                audit_creds.euid,
-                audit_creds.egid,
-                crate::time::get_ticks(),
-            );
-        } else {
-            let _ = audit::emit_syscall_fast(
-                syscall_num,
-                args,
-                zero_arg,
-                outcome,
-                errno,
-                audit_pid as u32,
-                audit_creds.euid,
-                audit_creds.egid,
-                crate::time::get_ticks(),
-            );
-        }
+        let _ = audit::emit_syscall_fast(
+            syscall_num,
+            args,
+            zero_arg,
+            outcome,
+            errno,
+            audit_pid as u32,
+            audit_creds.euid,
+            audit_creds.egid,
+            crate::time::get_ticks(),
+        );
     }
 
     // LSM hook: notify security policy of syscall exit
@@ -8372,6 +8225,22 @@ mod dispatch_parity_tests {
     use alloc::string::String;
     use alloc::vec::Vec;
     use seccomp::syscall_table::{DispatchStatus, DispatchedSyscall, SYSCALL_TABLE};
+
+    #[test]
+    fn syscall_fallback_uses_only_the_running_cpu_for_caller_lookup() {
+        let here = current_cpu_id();
+        let previous = (here + 1) % cpu_local::MAX_CPUS;
+        // The prior CPU may be idle or already executing another task.
+        for old_owner in [None, Some(73)] {
+            let lookup = |cpu| if cpu == previous { old_owner } else { Some(42) };
+            assert_eq!(resolve_syscall_caller(lookup), Some((here, 42)));
+        }
+        // No current task must never be replaced with the previous owner.
+        assert_eq!(
+            resolve_syscall_caller(|cpu| (cpu == previous).then_some(73)),
+            None
+        );
+    }
 
     /// `(number, handler)` for every `Sc::<Variant> => handler(...)` arm of the
     /// exhaustive `syscall_dispatcher` match, parsed from `mod.rs` and resolved
