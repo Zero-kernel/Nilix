@@ -2220,6 +2220,13 @@ pub(crate) enum PtraceSignalDecision {
     Fatal(i32),
 }
 
+/// A blocked RT injection may still occupy the slot when its queue is full.
+/// Leave it there for a later return rather than starting another stop.
+pub(super) fn deliverable_injection(proc: &crate::process::Process) -> Option<Signal> {
+    proc.ptrace_injected_sig
+        .filter(|&sig| (proc.blocked & !crate::signal::uncatchable_mask()) & sig.bit() == 0)
+}
+
 /// Deliver a ptrace signal-delivery-stop on `pid` BEFORE applying the
 /// intercepted signal's disposition, then report the tracer's resume decision.
 pub(crate) fn deliver_ptrace_signal_stop(
@@ -2233,7 +2240,7 @@ pub(crate) fn deliver_ptrace_signal_stop(
         PendingStopPark::Committed(None) => {
             if let Some(proc_arc) = get_process(pid) {
                 let proc = proc_arc.lock();
-                if let Some(deliver_sig) = proc.ptrace_injected_sig {
+                if let Some(deliver_sig) = deliverable_injection(&proc) {
                     return PtraceSignalDecision::Deliver(deliver_sig);
                 }
             }
@@ -8125,6 +8132,10 @@ mod ptrace_tests {
         proc.blocked |= rt_deferred.bit();
         proc.ptrace_injected_sig = Some(rt_deferred);
         proc.ptrace_injected_siginfo = Some(deferred_si);
+        assert_eq!(deliverable_injection(&proc), None);
+        proc.blocked &= !rt_deferred.bit();
+        assert_eq!(deliverable_injection(&proc), Some(rt_deferred));
+        proc.blocked |= rt_deferred.bit();
         proc.stage_ptrace_restored_signal(Signal::SIGTERM, term_si);
         assert_eq!(proc.ptrace_injected_sig, Some(Signal::SIGTERM));
         assert_eq!(proc.ptrace_injected_siginfo, Some(term_si));
