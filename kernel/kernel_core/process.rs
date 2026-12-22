@@ -32595,11 +32595,39 @@ mod process_arc_freelist_tests {
     }
 }
 
+// One in-flight group gets a bounded chance to return pages. Keep only a
+// numeric identity. Holding its Arc here would delay the very teardown we need.
+#[derive(Clone, Copy)]
+struct OomExitGrace {
+    group_id: u64,
+    since_ns: u64,
+}
+
+impl OomExitGrace {
+    const TIMEOUT_NS: u64 = 250_000_000;
+
+    fn active(&self, now_ns: u64) -> bool {
+        now_ns.saturating_sub(self.since_ns) < Self::TIMEOUT_NS
+    }
+}
+
+static OOM_EXIT_GRACE: spin::Mutex<Option<OomExitGrace>> = spin::Mutex::new(None);
+
 /// Return the highest-scoring currently observable OOM victim without allocating.
-/// Every lock in this recovery scan is nonblocking: a contended table, PCB, mm,
-/// or credential object is deferred to a later allocator-failure poll.
-pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
-    let table = PROCESS_TABLE.try_lock()?;
+/// A failed try-lock does not establish that all candidates are protected.
+pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
+    use mm::oom_killer::{OomExitState, OomSelection};
+    let Some(table) = PROCESS_TABLE.try_read() else {
+        return OomSelection::Contended;
+    };
+    let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
+        return OomSelection::Contended;
+    };
+    let now = crate::time::monotonic_ns();
+    // Track the lifetime of the whole group. Completion of its first
+    // exiting thread must not restart the deadline for another member.
+    let mut saw_group = false;
+    let mut contended = false;
     let mut best_unprotected: Option<mm::OomProcessInfo> = None;
     let mut best_unprotected_score = i64::MIN;
     let mut best_low_protected: Option<(mm::OomProcessInfo, crate::cgroup::CgroupId)> = None;
@@ -32608,11 +32636,44 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
     let mut best_min_protected_score = i64::MIN;
 
     for process in table.iter().flatten() {
-        let proc = match process.try_lock() {
-            Some(proc) => proc,
-            None => continue,
+        let Some(proc) = process.try_lock() else {
+            contended = true;
+            continue;
         };
+        let group_id = proc.thread_group.id();
+        if let Some(exit) = grace.filter(|g| g.group_id == group_id) {
+            if !proc.teardown_done.load(Ordering::Acquire) {
+                saw_group = true;
+                if exit.active(now) {
+                    return OomSelection::VictimPending { tgid: proc.tgid };
+                }
+            }
+            continue;
+        }
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            continue;
+        }
+        // A normal worker's close/exit may block while siblings continue
+        // using this mm. Skip that worker, without excluding the group.
+        let group_dying = proc.group_fatal || proc.thread_group.exiting.load(Ordering::Acquire);
+        let exit = OomExitState::classify(
+            proc.needs_exit_progress(),
+            group_dying,
+            proc.thread_group.live(),
+            proc.group_live,
+        );
+        if exit != OomExitState::Eligible {
+            if grace.is_none()
+                && exit == OomExitState::GroupExiting
+                && proc.memory_space != 0
+                && !proc.is_kthread
+            {
+                *grace = Some(OomExitGrace {
+                    group_id,
+                    since_ns: now,
+                });
+                return OomSelection::VictimPending { tgid: proc.tgid };
+            }
             continue;
         }
 
@@ -32623,7 +32684,10 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         let rss_pages = {
             let mm_state = match proc.mm.try_lock() {
                 Some(mm_state) => mm_state,
-                None => continue,
+                None => {
+                    contended = true;
+                    continue;
+                }
             };
             oom_resident_pages(&mm_state)
         };
@@ -32631,7 +32695,10 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         let (uid, gid) = {
             let creds = match proc.credentials.try_read() {
                 Some(creds) => creds,
-                None => continue,
+                None => {
+                    contended = true;
+                    continue;
+                }
             };
             (creds.uid, creds.gid)
         };
@@ -32672,13 +32739,28 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         }
     }
 
-    if best_unprotected.is_some() {
-        best_unprotected
+    if !saw_group {
+        // Never infer a pending identity from a contended PCB. A vanished
+        // group can only be forgotten after a complete scan. Retain an
+        // expired timestamp across contention without blocking other groups.
+        if !contended {
+            *grace = None;
+        } else if grace.is_some_and(|g| g.active(now)) {
+            return OomSelection::Contended;
+        }
+    }
+    drop(grace);
+    if let Some(candidate) = best_unprotected {
+        OomSelection::Candidate(candidate)
     } else if let Some((candidate, cgroup_id)) = best_low_protected {
         crate::cgroup::record_memory_low_event(cgroup_id);
-        Some(candidate)
+        OomSelection::Candidate(candidate)
+    } else if let Some(candidate) = best_min_protected {
+        OomSelection::Candidate(candidate)
+    } else if contended {
+        OomSelection::Contended
     } else {
-        best_min_protected
+        OomSelection::NoVictim
     }
 }
 
@@ -32694,17 +32776,29 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
         Some(proc) => proc,
         None => return false,
     };
-    if proc.pid != pid || proc.generation != generation {
+    if proc.pid != pid
+        || proc.generation != generation
+        || proc.needs_exit_progress()
+        || proc.group_fatal
+        || proc.thread_group.exiting.load(Ordering::Acquire)
+    {
         return false;
     }
-
+    let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
+        return false;
+    };
     let victim_cgroup_id = proc.cgroup_id;
     let post = request_process_exit_locked(&mut proc, exit_code, crate::get_ticks());
     // The threads share the victim's memory, so killing one
     // frees nothing; its teardown ends the whole group.
     if post != FatalExitPost::None {
         proc.group_fatal = true;
+        *grace = Some(OomExitGrace {
+            group_id: proc.thread_group.id(),
+            since_ns: crate::time::monotonic_ns(),
+        });
     }
+    drop(grace);
     drop(proc);
     let killed = finish_process_exit_request(post);
     if killed {
