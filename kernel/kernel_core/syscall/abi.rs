@@ -1091,7 +1091,7 @@ impl UnixSocketFile {
         }
     }
 
-    pub(super) fn new_detached_with_sock(
+    pub(crate) fn new_detached_with_sock(
         unix_id: u64,
         cached_sock: alloc::sync::Weak<crate::unix_socket::UnixSocketState>,
     ) -> Self {
@@ -1226,12 +1226,23 @@ impl crate::process::FileOps for UnixSocketFile {
     }
 }
 
+impl UnixSocketFile {
+    /// Consume this descriptor's logical reference once. IDs start at 1
+    /// and never wrap, so Drop is inert after an iterative SCM_RIGHTS drain.
+    pub(crate) fn release_for_close(&mut self) -> Option<u64> {
+        let id = core::mem::take(&mut self.unix_id);
+        if id == 0 {
+            return None;
+        }
+        let sock = crate::unix_socket::get_unix_socket(id)?;
+        (sock.decrement_refcount() == 0).then_some(id)
+    }
+}
+
 impl Drop for UnixSocketFile {
     fn drop(&mut self) {
-        if let Some(sock) = crate::unix_socket::get_unix_socket(self.unix_id) {
-            if sock.decrement_refcount() == 0 {
-                crate::unix_socket::close_unix_socket(self.unix_id);
-            }
+        if let Some(id) = self.release_for_close() {
+            crate::unix_socket::close_unix_socket(id);
         }
     }
 }
