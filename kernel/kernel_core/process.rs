@@ -30062,12 +30062,6 @@ fn handle_namespace_init_death(
         if membership.ns.is_init(dying_pid) {
             // mark_shutting_down latches once: only the first init-death cascades.
             if membership.ns.mark_shutting_down() {
-                // Mark the whole descendant subtree shutting-down up
-                // front so a member joining a nested namespace mid-cascade is never
-                // adopted as a reaper by reparent_orphans (which skips is_shutting_down
-                // namespaces).
-                membership.ns.mark_descendants_shutting_down();
-
                 // Gate to prevent leaking namespace IDs + PIDs.
                 kprintln!(
                     "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
@@ -30075,40 +30069,13 @@ fn handle_namespace_init_death(
                     dying_pid
                 );
 
-                // Fallible enumeration — an OOM here must not panic and
-                // abandon teardown; log and skip the cascade (logged leak) instead.
-                let victims = match crate::pid_namespace::get_cascade_kill_pids_fallible(
-                    &membership.ns,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        klog_force!(
-                            "R171-S: cascade enumeration OOM for ns {} (init {}); members left un-cascaded (logged leak)",
-                            membership.ns.id().raw(),
-                            dying_pid
-                        );
-                        break;
-                    }
-                };
-
-                if !victims.is_empty() {
-                    // Gate namespace cascade logging.
-                    kprintln!(
-                        "[PID NS] Sending SIGKILL to {} processes in namespace {}",
-                        victims.len(),
-                        membership.ns.id().raw()
-                    );
-
-                    for victim_pid in victims {
-                        if victim_pid == dying_pid {
-                            continue;
-                        }
-                        // Deferred, no-return-free kill for EVERY victim
-                        // (including the current task, which is merely deferred — never
-                        // self-halted from inside this teardown).
+                // The latch excludes further publications in the whole
+                // subtree. Post deferred exits only after releasing map locks.
+                membership
+                    .ns
+                    .for_each_shutdown_victim(dying_pid, |victim_pid| {
                         force_remote_kill(victim_pid, sigkill_code, &membership.ns);
-                    }
-                }
+                    });
             }
             // Only one namespace can have this process as init
             // (processes are init only in their owning namespace)
@@ -30137,15 +30104,23 @@ fn force_remote_kill(
     };
     let post = {
         let mut proc = arc.lock();
-        // The namespace member list contains reusable numeric PIDs. Revalidate
-        // membership against the resolved PCB under the same guard that posts
-        // the fatal request, so PID recycling cannot kill an unrelated task.
-        if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
-            return;
-        }
-        request_process_exit_locked(&mut proc, exit_code, crate::get_ticks())
+        request_namespace_exit_locked(&mut proc, shutting_namespace, exit_code, crate::get_ticks())
     };
     let _ = finish_process_exit_request(post);
+}
+
+/// A detached task's PID may already refer to a different process. Match
+/// membership under the guard that posts the exit to the resolved PCB.
+pub(crate) fn request_namespace_exit_locked(
+    proc: &mut Process,
+    shutting_namespace: &crate::pid_namespace::PidNamespaceArc,
+    exit_code: i32,
+    now: u64,
+) -> FatalExitPost {
+    if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
+        return FatalExitPost::None;
+    }
+    request_process_exit_locked(proc, exit_code, now)
 }
 
 /// G8: claim zombie `pid` for one waiter; false when another waiter of
