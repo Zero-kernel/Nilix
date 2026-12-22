@@ -1406,6 +1406,10 @@ pub fn register_cgroup_port_hooks() {
 pub(super) struct KernelNetNsDeviceHooks;
 
 impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
+    fn ns_quota_uid(&self, ns_id: u64) -> Option<u32> {
+        crate::net_namespace::net_ns_quota_uid(ns_id)
+    }
+
     fn ns_owns_device(&self, ns_id: u64, device_index: u32) -> bool {
         crate::net_namespace::net_ns_owns_device(ns_id, device_index)
     }
