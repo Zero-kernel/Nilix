@@ -8963,6 +8963,7 @@ mod extended_syscall_tests {
     #[test]
     fn inotify_efault_rollback_preserves_events() {
         use crate::fs_notify;
+        fs_notify::check_notification_overflow_and_rollback();
         let id = fs_notify::create_inotify(fs_notify::IN_NONBLOCK).expect("create inotify");
         let inst = fs_notify::get_inotify(id).expect("lookup inotify");
         let wd = inst
@@ -8970,7 +8971,12 @@ mod extended_syscall_tests {
             .expect("watch");
         fs_notify::emit_vfs_event(99, 300, None, fs_notify::IN_ATTRIB, 0, None);
         assert_eq!(
-            inst.read_with_commit(64, |_| Err(SyscallError::EFAULT)),
+            inst.read_with_commit(64, |_| {
+                // An emitter can enqueue during copyout. Rollback must
+                // keep its reserved slot and put the old event first.
+                fs_notify::emit_vfs_event(99, 300, None, fs_notify::IN_ATTRIB, 42, None);
+                Err(SyscallError::EFAULT)
+            }),
             Err(SyscallError::EFAULT)
         );
         // Event must still be queued after EFAULT rollback.
@@ -8981,8 +8987,10 @@ mod extended_syscall_tests {
                 Ok(())
             })
             .expect("retry after rollback");
-        assert_eq!(n, fs_notify::INOTIFY_EVENT_HDR_SIZE);
+        assert_eq!(n, 2 * fs_notify::INOTIFY_EVENT_HDR_SIZE);
         assert_eq!(i32::from_ne_bytes(out[0..4].try_into().unwrap()), wd);
+        assert_eq!(u32::from_ne_bytes(out[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_ne_bytes(out[24..28].try_into().unwrap()), 42);
 
         // Destroying inode (99, 300) must retire the watch with IN_IGNORED even
         // though IN_DELETE_SELF was NOT selected.

@@ -590,7 +590,13 @@ impl<T> PreparedAdmittedDequeCapacity<T> {
     /// This is the primitive WaitQueue uses for its snapshot/allocate/recheck
     /// transaction.
     pub fn try_new(class: HeapClass, target: usize) -> Result<Self, AdmittedAllocError> {
-        let mut reservation = reserve_vec::<T>(class, target)?;
+        Self::with_reservation(target, reserve_vec::<T>(class, target)?)
+    }
+
+    fn with_reservation(
+        target: usize,
+        mut reservation: HeapReservation,
+    ) -> Result<Self, AdmittedAllocError> {
         let mut values = VecDeque::new();
         values
             .try_reserve_exact(target)
@@ -784,6 +790,35 @@ impl<T> AdmittedDeque<T> {
             _values: old_values,
             _charge: old_charge,
         })
+    }
+
+    /// Grow retained backing on behalf of its original owner, even when
+    /// an unrelated producer is running on the current CPU.
+    pub fn try_reserve_for(
+        &mut self,
+        additional: usize,
+        owner: &HeapCharge,
+    ) -> Result<(), AdmittedAllocError> {
+        if self.class != owner.class() {
+            return Err(AdmittedAllocError::CapacityInvariant);
+        }
+        let required = self
+            .len()
+            .checked_add(additional)
+            .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
+        if required <= self.capacity() {
+            return Ok(());
+        }
+        let prepare = |target| {
+            let reservation = owner.try_reserve_more(vec_charge_bytes::<T>(target)?)?;
+            PreparedAdmittedDequeCapacity::with_reservation(target, reservation)
+        };
+        let preferred = growth_target(self.capacity(), required)?;
+        let prepared = match prepare(preferred) {
+            Err(_) if preferred != required => prepare(required)?,
+            result => result?,
+        };
+        self.install_prepared(prepared)
     }
 
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AdmittedAllocError> {
@@ -1718,6 +1753,21 @@ impl AdmittedString {
         self.value.truncate(new_len);
     }
 
+    /// Copy a retained name using the principal of the receiving object.
+    pub fn try_from_str_for(owner: &HeapCharge, value: &str) -> Result<Self, AdmittedAllocError> {
+        let mut reservation = owner.try_reserve_more(vec_charge_bytes::<u8>(value.len())?)?;
+        let mut copy = String::new();
+        copy.try_reserve_exact(value.len())
+            .map_err(|_| AdmittedAllocError::AllocationFailed)?;
+        reservation.resize(vec_charge_bytes::<u8>(copy.capacity())?)?;
+        copy.push_str(value);
+        Ok(Self {
+            value: copy,
+            charge: Some(reservation.commit()?),
+            class: owner.class(),
+        })
+    }
+
     pub fn try_from_str(class: HeapClass, value: &str) -> Result<Self, AdmittedAllocError> {
         let mut out = Self::new(class);
         out.try_push_str(value)?;
@@ -1864,6 +1914,34 @@ mod tests {
         let _guard = crate::heap_admission::TEST_LEDGER_LOCK.lock();
         crate::heap_admission::publish();
         let before = crate::heap_admission::class_snapshot(HeapClass::Scheduler);
+
+        // A retained queue and event name must charge the receiving owner
+        // even when grown by a producer with no current heap owner.
+        let owner = crate::heap_admission::HeapOwner::try_new().unwrap();
+        let anchor = crate::heap_admission::try_reserve_owned(
+            HeapClass::CoreProcess,
+            64,
+            Some(owner.clone()),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+        let mut owned = AdmittedDeque::<usize>::new(HeapClass::CoreProcess);
+        owned.try_reserve_for(2, &anchor).unwrap();
+        assert_eq!(owned.charge_owner_key(), anchor.owner_key());
+        let initial = owner.snapshot().used_bytes;
+        let name = AdmittedString::try_from_str_for(&anchor, "created.txt").unwrap();
+        assert!(owner.snapshot().used_bytes > initial);
+        drop(name);
+        assert_eq!(owner.snapshot().used_bytes, initial);
+        owned
+            .try_reserve_for(owned.capacity() + 1, &anchor)
+            .unwrap();
+        assert!(owner.snapshot().used_bytes > initial);
+        assert!(owned.try_reserve_for(usize::MAX, &anchor).is_err());
+        assert_eq!(owned.charge_owner_key(), anchor.owner_key());
+        drop((owned, anchor));
+        assert!(owner.is_empty());
 
         let mut queue = AdmittedDeque::new(HeapClass::Scheduler);
         queue.try_push_back(7usize).expect("initial queue backing");

@@ -297,11 +297,112 @@ impl InotifyEvent {
     }
 }
 
+/// The listener owns all retained backing. Keep one overflow slot and
+/// reserve the positions of events staged for copyout until commit, so
+/// failure can restore the original prefix without allocating on the reader.
+struct NotificationQueue<T> {
+    events: AdmittedDeque<T>,
+    reading: usize,
+    overflowed: bool,
+}
+
+impl<T> NotificationQueue<T> {
+    fn new(owner: &HeapCharge) -> Result<Self, SyscallError> {
+        let mut events = AdmittedDeque::new(HeapClass::CoreProcess);
+        events
+            .try_reserve_for(1, owner)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(Self {
+            events,
+            reading: 0,
+            overflowed: false,
+        })
+    }
+
+    fn publish(
+        &mut self,
+        owner: &HeapCharge,
+        limit: usize,
+        event: impl FnOnce() -> Option<T>,
+        overflow: impl FnOnce() -> T,
+    ) -> bool {
+        let next = if self.events.len() + self.reading < limit
+            && self.events.try_reserve_for(self.reading + 2, owner).is_ok()
+        {
+            event()
+        } else {
+            None
+        };
+        let item = match next {
+            Some(event) => event,
+            None if self.overflowed => return false,
+            None => {
+                self.overflowed = true;
+                overflow()
+            }
+        };
+        assert!(
+            self.events.push_back_reserved(item).is_ok(),
+            "reserved notification slot"
+        );
+        true
+    }
+
+    fn stage(&mut self) -> Option<T> {
+        let event = self.events.pop_front_retaining_capacity()?;
+        self.reading += 1;
+        Some(event)
+    }
+
+    fn restore(&mut self, event: T) {
+        assert!(
+            self.events.push_front_reserved(event).is_ok(),
+            "reserved read rollback slot"
+        );
+        self.reading -= 1;
+    }
+
+    fn commit(&mut self, count: usize, delivered_overflow: bool) {
+        self.reading -= count;
+        if delivered_overflow {
+            self.overflowed = false;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_notification_overflow_and_rollback() {
+    let charge = try_reserve_heap(HeapClass::CoreProcess, 64)
+        .unwrap()
+        .commit()
+        .unwrap();
+    let mut queue = NotificationQueue::new(&charge).unwrap();
+    let initial = queue.events.capacity();
+    let limit = initial + 1;
+    assert!(queue.publish(&charge, limit, || Some(1), || 0));
+    let first = queue.stage().unwrap();
+    // A failed name allocation generates a single recoverable overflow.
+    assert!(queue.publish(&charge, limit, || None, || 0));
+    let marker = queue.stage().unwrap();
+    assert_eq!(marker, 0);
+    queue.restore(marker);
+    assert!(!queue.publish(&charge, limit, || None, || 0));
+    for _ in 2..limit {
+        assert!(queue.publish(&charge, limit, || Some(2), || 0));
+    }
+    assert!(queue.events.capacity() > initial);
+    assert_eq!(queue.stage(), Some(0));
+    queue.commit(1, true);
+    queue.restore(first);
+    assert_eq!(queue.events.front(), Some(&1));
+    assert!(queue.publish(&charge, limit, || None, || 0));
+    assert_eq!(queue.events.back(), Some(&0));
+}
+
 struct InotifyInner {
     next_wd: i32,
     watches: AdmittedMap<i32, InotifyWatch>,
-    queue: AdmittedDeque<InotifyEvent>,
-    overflowed: bool,
+    queue: NotificationQueue<InotifyEvent>,
     closed: bool,
 }
 
@@ -312,7 +413,7 @@ pub struct InotifyInstance {
     rx_seq: AtomicU64,
     rx_wait: net::WaitQueue,
     inner: Mutex<InotifyInner>,
-    _arc_charge: HeapCharge,
+    arc_charge: HeapCharge,
 }
 
 static NEXT_INOTIFY_ID: AtomicU64 = AtomicU64::new(1);
@@ -338,11 +439,10 @@ pub fn create_inotify(flags: u32) -> Result<u64, SyscallError> {
         inner: Mutex::new(InotifyInner {
             next_wd: 1,
             watches: AdmittedMap::new(HeapClass::CoreProcess),
-            queue: AdmittedDeque::new(HeapClass::CoreProcess),
-            overflowed: false,
+            queue: NotificationQueue::new(&charge)?,
             closed: false,
         }),
-        _arc_charge: charge,
+        arc_charge: charge,
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
@@ -369,7 +469,7 @@ pub fn close_inotify(id: u64) {
             inner.closed = true;
             let count = inner.watches.len();
             inner.watches.clear();
-            inner.queue.clear_retaining_capacity();
+            inner.queue.events.clear_retaining_capacity();
             count
         };
         if removed_watches > 0 {
@@ -423,7 +523,7 @@ impl InotifyInstance {
     pub fn poll_status(&self) -> PollStatus {
         let inner = self.inner.lock();
         PollStatus {
-            readable: !inner.queue.is_empty(),
+            readable: !inner.queue.events.is_empty(),
             writable: false,
             hup: inner.closed,
             err: false,
@@ -496,7 +596,7 @@ impl InotifyInstance {
                 return Err(SyscallError::EINVAL);
             }
             FS_NOTIFY_ACTIVE_WATCHES.fetch_sub(1, Ordering::Release);
-            Self::push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
+            self.push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
             true
         };
         if wake {
@@ -512,36 +612,37 @@ impl InotifyInstance {
     }
 
     fn push_event_locked(
+        &self,
         inner: &mut InotifyInner,
         wd: i32,
         mask: u32,
         cookie: u32,
         name: Option<&str>,
     ) {
-        if inner.queue.len() >= inotify_max_queued_events() {
-            if !inner.overflowed {
-                inner.overflowed = true;
-                let _ = inner.queue.try_push_back(InotifyEvent {
-                    wd: -1,
-                    mask: IN_Q_OVERFLOW,
-                    cookie: 0,
-                    name: None,
-                });
-            }
-            return;
-        }
-        let name_str = match name {
-            Some(s) if !s.is_empty() => {
-                AdmittedString::try_from_str(HeapClass::CoreProcess, s).ok()
-            }
-            _ => None,
-        };
-        let _ = inner.queue.try_push_back(InotifyEvent {
-            wd,
-            mask,
-            cookie,
-            name: name_str,
-        });
+        inner.queue.publish(
+            &self.arc_charge,
+            inotify_max_queued_events(),
+            || {
+                let name = match name {
+                    Some(s) if !s.is_empty() => {
+                        Some(AdmittedString::try_from_str_for(&self.arc_charge, s).ok()?)
+                    }
+                    _ => None,
+                };
+                Some(InotifyEvent {
+                    wd,
+                    mask,
+                    cookie,
+                    name,
+                })
+            },
+            || InotifyEvent {
+                wd: -1,
+                mask: IN_Q_OVERFLOW,
+                cookie: 0,
+                name: None,
+            },
+        );
     }
 
     fn handle_fs_event(
@@ -577,12 +678,12 @@ impl InotifyInstance {
             }
             for &(wd, is_parent, oneshot) in matches.iter().take(match_cnt) {
                 let ev_name = if is_parent { name } else { None };
-                Self::push_event_locked(&mut inner, wd, mask, cookie, ev_name);
+                self.push_event_locked(&mut inner, wd, mask, cookie, ev_name);
                 fired = true;
                 if oneshot {
                     if inner.watches.remove(&wd).is_some() {
                         removed_oneshot += 1;
-                        Self::push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
+                        self.push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
                     }
                 }
             }
@@ -620,9 +721,9 @@ impl InotifyInstance {
                 if inner.watches.remove(&wd).is_some() {
                     removed_count += 1;
                     if wants_delete_self {
-                        Self::push_event_locked(&mut inner, wd, IN_DELETE_SELF, 0, None);
+                        self.push_event_locked(&mut inner, wd, IN_DELETE_SELF, 0, None);
                     }
-                    Self::push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
+                    self.push_event_locked(&mut inner, wd, IN_IGNORED, 0, None);
                     fired = true;
                 }
             }
@@ -666,7 +767,7 @@ impl InotifyInstance {
             let mut total_bytes = 0usize;
             {
                 let mut inner = self.inner.lock();
-                if let Some(front) = inner.queue.front() {
+                if let Some(front) = inner.queue.events.front() {
                     let first_len = front.wire_len();
                     if max_len < first_len {
                         return Err(SyscallError::EINVAL);
@@ -678,7 +779,7 @@ impl InotifyInstance {
                         continue;
                     }
                     let budget = wire.len();
-                    while let Some(ev) = inner.queue.front() {
+                    while let Some(ev) = inner.queue.events.front() {
                         let ev_len = ev.wire_len();
                         if total_bytes + ev_len > budget {
                             break;
@@ -686,13 +787,10 @@ impl InotifyInstance {
                         if drained.try_reserve(1).is_err() {
                             break;
                         }
-                        if let Some(popped) = inner.queue.pop_front_retaining_capacity() {
+                        if let Some(popped) = inner.queue.stage() {
                             let _ = drained.try_push(popped);
                             total_bytes += ev_len;
                         }
-                    }
-                    if inner.queue.is_empty() {
-                        inner.overflowed = false;
                     }
                 } else if inner.closed {
                     return Ok(0);
@@ -708,10 +806,15 @@ impl InotifyInstance {
                     // Roll back drained events to front of queue in original order.
                     let mut inner = self.inner.lock();
                     while let Some(ev) = drained.pop() {
-                        let _ = inner.queue.try_push_front(ev);
+                        inner.queue.restore(ev);
                     }
                     return Err(err);
                 }
+                let delivered_overflow = drained.iter().any(|event| event.mask == IN_Q_OVERFLOW);
+                self.inner
+                    .lock()
+                    .queue
+                    .commit(drained.len(), delivered_overflow);
                 return Ok(total_bytes);
             }
 
@@ -806,8 +909,7 @@ impl FanotifyEvent {
 
 struct FanotifyInner {
     marks: AdmittedMap<FanotifyMarkKey, FanotifyMark>,
-    queue: AdmittedDeque<FanotifyEvent>,
-    overflowed: bool,
+    queue: NotificationQueue<FanotifyEvent>,
     closed: bool,
 }
 
@@ -823,7 +925,7 @@ pub struct FanotifyInstance {
     rx_seq: AtomicU64,
     rx_wait: net::WaitQueue,
     inner: Mutex<FanotifyInner>,
-    _arc_charge: HeapCharge,
+    arc_charge: HeapCharge,
 }
 
 static NEXT_FANOTIFY_ID: AtomicU64 = AtomicU64::new(1);
@@ -859,11 +961,10 @@ pub fn create_fanotify(
         rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
         inner: Mutex::new(FanotifyInner {
             marks: AdmittedMap::new(HeapClass::CoreProcess),
-            queue: AdmittedDeque::new(HeapClass::CoreProcess),
-            overflowed: false,
+            queue: NotificationQueue::new(&charge)?,
             closed: false,
         }),
-        _arc_charge: charge,
+        arc_charge: charge,
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
@@ -890,7 +991,7 @@ pub fn close_fanotify(id: u64) {
             inner.closed = true;
             let count = inner.marks.len();
             inner.marks.clear();
-            inner.queue.clear_retaining_capacity();
+            inner.queue.events.clear_retaining_capacity();
             count
         };
         if removed_marks > 0 {
@@ -949,7 +1050,7 @@ impl FanotifyInstance {
     pub fn poll_status(&self) -> PollStatus {
         let inner = self.inner.lock();
         PollStatus {
-            readable: !inner.queue.is_empty(),
+            readable: !inner.queue.events.is_empty(),
             writable: false,
             hup: inner.closed,
             err: false,
@@ -1132,31 +1233,26 @@ impl FanotifyInstance {
                 }
             }
             if matched {
-                if inner.queue.len() >= FANOTIFY_MAX_EVENTS {
-                    if !inner.overflowed {
-                        inner.overflowed = true;
-                        let _ = inner.queue.try_push_back(FanotifyEvent {
-                            mask: FAN_Q_OVERFLOW,
-                            pid: 0,
-                            fs_id: 0,
-                            ino: 0,
-                            object: None,
-                        });
-                        fired = true;
-                    }
-                } else if inner
-                    .queue
-                    .try_push_back(FanotifyEvent {
-                        mask: fan_mask,
-                        pid,
-                        fs_id,
-                        ino: target_ino,
-                        object: if fid_mode { None } else { object.cloned() },
-                    })
-                    .is_ok()
-                {
-                    fired = true;
-                }
+                fired = inner.queue.publish(
+                    &self.arc_charge,
+                    FANOTIFY_MAX_EVENTS,
+                    || {
+                        Some(FanotifyEvent {
+                            mask: fan_mask,
+                            pid,
+                            fs_id,
+                            ino: target_ino,
+                            object: if fid_mode { None } else { object.cloned() },
+                        })
+                    },
+                    || FanotifyEvent {
+                        mask: FAN_Q_OVERFLOW,
+                        pid: 0,
+                        fs_id: 0,
+                        ino: 0,
+                        object: None,
+                    },
+                );
             }
         }
         if fired {
@@ -1194,13 +1290,13 @@ impl FanotifyInstance {
             let mut total_bytes = 0usize;
             {
                 let mut inner = self.inner.lock();
-                if let Some(front) = inner.queue.front() {
+                if let Some(front) = inner.queue.events.front() {
                     let first_len = front.wire_len(fid_mode);
                     if max_len < first_len {
                         return Err(SyscallError::EINVAL);
                     }
                     let budget = wire.len();
-                    while let Some(ev) = inner.queue.front() {
+                    while let Some(ev) = inner.queue.events.front() {
                         let ev_len = ev.wire_len(fid_mode);
                         if total_bytes + ev_len > budget || drained.len() >= 64 {
                             break;
@@ -1208,13 +1304,10 @@ impl FanotifyInstance {
                         if drained.try_reserve(1).is_err() {
                             break;
                         }
-                        if let Some(popped) = inner.queue.pop_front_retaining_capacity() {
+                        if let Some(popped) = inner.queue.stage() {
                             let _ = drained.try_push(popped);
                             total_bytes += ev_len;
                         }
-                    }
-                    if inner.queue.is_empty() {
-                        inner.overflowed = false;
                     }
                 } else if inner.closed {
                     return Ok(0);
@@ -1275,7 +1368,7 @@ impl FanotifyInstance {
                     if ready_count == 0 {
                         let mut inner = self.inner.lock();
                         while let Some(ev) = drained.pop() {
-                            let _ = inner.queue.try_push_front(ev);
+                            inner.queue.restore(ev);
                         }
                         return Err(first_err.unwrap_or(SyscallError::EMFILE));
                     }
@@ -1286,7 +1379,7 @@ impl FanotifyInstance {
                         let mut inner = self.inner.lock();
                         while drained.len() > ready_count {
                             if let Some(ev) = drained.pop() {
-                                let _ = inner.queue.try_push_front(ev);
+                                inner.queue.restore(ev);
                             }
                         }
                     }
@@ -1314,11 +1407,16 @@ impl FanotifyInstance {
                     drop(staged_fds);
                     let mut inner = self.inner.lock();
                     while let Some(ev) = drained.pop() {
-                        let _ = inner.queue.try_push_front(ev);
+                        inner.queue.restore(ev);
                     }
                     return Err(err);
                 }
 
+                let delivered_overflow = drained.iter().any(|event| event.mask == FAN_Q_OVERFLOW);
+                self.inner
+                    .lock()
+                    .queue
+                    .commit(drained.len(), delivered_overflow);
                 // Copyout succeeded: publish all reserved FDs into the process.
                 while let Some(entry) = staged_fds.pop() {
                     if let Some((reservation, desc)) = entry {
