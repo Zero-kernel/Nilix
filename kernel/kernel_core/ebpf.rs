@@ -660,6 +660,19 @@ fn refine_scalar_branch(
     }
 }
 
+/// Let other tasks run during a long verification, and end it if the caller is being
+/// killed.
+fn verifier_checkpoint() -> Result<(), SyscallError> {
+    #[cfg(target_os = "none")]
+    {
+        crate::scheduler_hook::cond_resched();
+        if crate::process::current_pid().is_some_and(crate::process::wait_should_abort) {
+            return Err(SyscallError::EINTR);
+        }
+    }
+    Ok(())
+}
+
 /// Statically verify an eBPF program, resolving `BPF_PSEUDO_MAP_FD` and `BPF_PSEUDO_FUNC`
 /// references and discovering `BPF_PSEUDO_CALL` subprograms.
 ///
@@ -862,9 +875,10 @@ where
             .push_reserved(None::<usize>)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
-    // A loop may revisit one PC with many different register ranges. Bound
-    // comparison work independently of instruction count.
-    let mut comparisons_left = BPF_MAX_VERIFIER_STATES * 16;
+    // A loop may revisit one PC with many different register ranges, and each new
+    // state is compared with all of them. The limits on steps and memory bound that
+    // work, but it can take long, so it needs checkpoints too.
+    let mut comparisons = 0usize;
 
     dfs_stack
         .try_push(DfsEntry::Enter(VerifierState::entry()?))
@@ -885,7 +899,10 @@ where
         let head = heads.get_mut(state.cur().pc).ok_or(SyscallError::EACCES)?;
         let mut cursor = *head;
         while let Some(idx) = cursor {
-            comparisons_left = comparisons_left.checked_sub(1).ok_or(SyscallError::E2BIG)?;
+            comparisons += 1;
+            if comparisons % 1024 == 0 {
+                verifier_checkpoint()?;
+            }
             let visit = &visits.as_slice()[idx];
             if state.acquired_refs == visit.state.acquired_refs
                 && state.frames.as_slice() == visit.state.frames.as_slice()
@@ -913,12 +930,8 @@ where
 
         loop {
             steps += 1;
-            #[cfg(target_os = "none")]
             if steps % 256 == 0 {
-                crate::scheduler_hook::cond_resched();
-                if crate::process::current_pid().is_some_and(crate::process::wait_should_abort) {
-                    return Err(SyscallError::EINTR);
-                }
+                verifier_checkpoint()?;
             }
             if steps > BPF_MAX_VERIFIER_STATES {
                 verify_log_write(&mut log, "ebpf: verifier state complexity limit exceeded\n");
@@ -6357,6 +6370,22 @@ mod tests {
             assert!(verify_socket_cbpf(&[invalid, cbpf(0x16, 0, 0, 0)]).is_err());
         }
         assert!(verify_socket_cbpf(&[cbpf(0x00, 0, 0, 0)]).is_err());
+
+        // A filter of the maximum length with a branch in every third instruction.
+        // Following each of its paths would never end.
+        let mut long = alloc::vec::Vec::new();
+        while long.len() + 3 < CBPF_MAX_INSNS {
+            long.push(cbpf(0x80, 0, 0, 0)); // ld len
+            long.push(cbpf(0x25, 0, 1, long.len() as u32)); // jgt #k, +0, +1
+            long.push(cbpf(0x07, 0, 0, 0)); // tax
+        }
+        long.push(cbpf(0x87, 0, 0, 0)); // txa
+        long.push(cbpf(0x16, 0, 0, 0)); // ret a
+        let long = verify_socket_cbpf(&long).expect("a long filter must verify");
+        let mut ctx_long = [0u8; BPF_STATIC_CTX_SIZE];
+        ctx_long[0..4].copy_from_slice(&1000u32.to_ne_bytes());
+        let mut env = BpfExecEnv::new(&[], 0, 1, 0);
+        assert_eq!(interpret_ebpf(&long, &ctx_long, &mut env), 1000);
 
         let mut ctx_pass = [0u8; BPF_STATIC_CTX_SIZE];
         ctx_pass[0..4].copy_from_slice(&4u32.to_ne_bytes());
