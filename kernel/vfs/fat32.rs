@@ -15,7 +15,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use block::{BlockDevice, BlockError, DurabilityGuarantee};
 use kernel_core::process::FileDescriptor;
@@ -208,6 +208,31 @@ struct Fat32State {
     dir_cache: Option<(u32, Vec<ParsedDirEntry>)>,
 }
 
+impl Fat32State {
+    // Reserve the entire publication before creating a new inode. The
+    // exclusive state guard prevents a concurrent insert using this space.
+    fn reserve_inode(
+        &mut self,
+        ino: u64,
+        loc: &DirEntryLoc,
+        cluster: Option<u32>,
+    ) -> Result<(), FsError> {
+        if !self.metas.contains_key(&ino) {
+            self.metas.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        if !self.loc_to_ino.contains_key(loc) {
+            self.loc_to_ino.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        if !self.inodes.contains_key(&ino) {
+            self.inodes.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        if cluster.is_some_and(|c| !self.dir_info.contains_key(&c)) {
+            self.dir_info.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        Ok(())
+    }
+}
+
 /// Mounted FAT32 (`vfat`) filesystem instance.
 pub struct Fat32Fs {
     fs_id: u64,
@@ -223,6 +248,9 @@ pub struct Fat32Fs {
 
 /// An open or referenced FAT32 file or directory inode.
 pub struct Fat32Inode {
+    // Arc::try_new drops its argument on allocation failure. The destructor
+    // must not enter the filesystem until publication has succeeded.
+    published: AtomicBool,
     fs: Weak<Fat32Fs>,
     fs_id: u64,
     ino: u64,
@@ -1121,6 +1149,7 @@ impl Fat32Fs {
         .map_err(|_| FsError::NoMem)?;
 
         let root = Arc::try_new(Fat32Inode {
+            published: AtomicBool::new(true),
             fs: Arc::downgrade(&fs),
             fs_id,
             ino: ROOT_INO,
@@ -1732,8 +1761,14 @@ impl Fat32Fs {
         }
 
         let is_dir = (entry.attr & ATTR_DIRECTORY) != 0;
+        st.reserve_inode(
+            ino,
+            &loc,
+            (is_dir && entry.first_cluster != 0).then_some(entry.first_cluster),
+        )?;
         let weak_fs = self.self_ref.lock().clone().ok_or(FsError::Io)?;
         let inode = Arc::try_new(Fat32Inode {
+            published: AtomicBool::new(false),
             fs: weak_fs,
             fs_id: self.fs_id,
             ino,
@@ -1781,6 +1816,7 @@ impl Fat32Fs {
                 )
                 .map_err(|_| FsError::NoMem)?;
         }
+        inode.published.store(true, Ordering::Release);
         Ok(inode)
     }
 
@@ -1821,8 +1857,10 @@ impl Fat32Fs {
             } else {
                 make_slot_ino(info.parent_cluster, info.short_slot)
             };
+            st.reserve_inode(ino, &loc, None)?;
             let weak_fs = self.self_ref.lock().clone().ok_or(FsError::Io)?;
             let inode = Arc::try_new(Fat32Inode {
+                published: AtomicBool::new(false),
                 fs: weak_fs,
                 fs_id: self.fs_id,
                 ino,
@@ -1851,6 +1889,7 @@ impl Fat32Fs {
             st.inodes
                 .try_insert(ino, Arc::downgrade(&inode))
                 .map_err(|_| FsError::NoMem)?;
+            inode.published.store(true, Ordering::Release);
             return Ok(inode);
         }
         // Fallback: inspect `..` inside `target_cluster` to find its grandparent,
@@ -2257,35 +2296,30 @@ impl FileSystem for Fat32Fs {
         if meta.is_root {
             return Ok(None);
         }
+        // Complete all fallible work before acquiring the parent Arc.
+        // A failed directory read or name copy must not drop the final
+        // reference while the filesystem state lock is held.
+        let name = if meta.unlinked {
+            None
+        } else {
+            let parent_entries = self.scan_directory(meta.parent_cluster)?;
+            parent_entries
+                .iter()
+                .find(|e| e.short_slot == meta.short_slot && e.first_cluster == meta.first_cluster)
+                .or_else(|| {
+                    parent_entries.iter().find(|e| {
+                        (e.attr & ATTR_DIRECTORY) != 0 && e.first_cluster == meta.first_cluster
+                    })
+                })
+                .map(|entry| try_clone_str(&entry.name))
+                .transpose()?
+        };
         let parent_inode =
             self.resolve_dir_inode_by_cluster_locked(&mut st, meta.parent_cluster)?;
-        if meta.unlinked {
-            return Ok(Some(DirectoryParent {
-                inode: parent_inode,
-                name: String::new(),
-                attached: false,
-            }));
-        }
-        let parent_entries = self.scan_directory(meta.parent_cluster)?;
-        if let Some(entry) = parent_entries
-            .iter()
-            .find(|e| e.short_slot == meta.short_slot && e.first_cluster == meta.first_cluster)
-            .or_else(|| {
-                parent_entries.iter().find(|e| {
-                    (e.attr & ATTR_DIRECTORY) != 0 && e.first_cluster == meta.first_cluster
-                })
-            })
-        {
-            return Ok(Some(DirectoryParent {
-                inode: parent_inode,
-                name: try_clone_str(&entry.name)?,
-                attached: true,
-            }));
-        }
         Ok(Some(DirectoryParent {
             inode: parent_inode,
-            name: String::new(),
-            attached: false,
+            attached: name.is_some(),
+            name: name.unwrap_or_default(),
         }))
     }
 
@@ -2462,7 +2496,10 @@ impl FileSystem for Fat32Fs {
 
         // If an Arc<Fat32Inode> is still open, defer freeing its cluster chain
         // until the last handle drops (POSIX open-then-unlink semantics).
-        let still_live = st.inodes.get(&live_ino).and_then(|w| w.upgrade()).is_some();
+        let still_live = st
+            .inodes
+            .get(&live_ino)
+            .is_some_and(|w| w.strong_count() > 0);
         if still_live {
             if let Some(meta) = st.metas.get_mut(&live_ino) {
                 meta.unlinked = true;
@@ -2699,7 +2736,10 @@ impl FileSystem for Fat32Fs {
             if dst_is_dir && dst_first_cluster != 0 {
                 st.dir_info.remove(&dst_first_cluster);
             }
-            let dst_live = st.inodes.get(&dst_ino).and_then(|w| w.upgrade()).is_some();
+            let dst_live = st
+                .inodes
+                .get(&dst_ino)
+                .is_some_and(|w| w.strong_count() > 0);
             if dst_live {
                 if let Some(meta) = st.metas.get_mut(&dst_ino) {
                     meta.unlinked = true;
@@ -2816,7 +2856,7 @@ impl FileSystem for Fat32Fs {
 
 impl Drop for Fat32Inode {
     fn drop(&mut self) {
-        if self.ino == ROOT_INO {
+        if self.ino == ROOT_INO || !self.published.load(Ordering::Acquire) {
             return;
         }
         if let Some(fs) = self.fs.upgrade() {
@@ -3363,6 +3403,21 @@ mod tests {
             .expect("create");
         assert_eq!(file.write_at(0, b"payload-1234").expect("write"), 12);
         let orig_ino = file.ino();
+
+        // An allocation failure drops an unpublished value inline under
+        // the state lock. It must leave the live inode's metadata intact.
+        {
+            let st = fs.state.lock();
+            drop(Fat32Inode {
+                published: AtomicBool::new(false),
+                fs: Arc::downgrade(&fs),
+                fs_id: fs.fs_id,
+                ino: orig_ino,
+                is_dir: false,
+            });
+            assert!(st.metas.contains_key(&orig_ino));
+            assert_eq!(st.inodes.get(&orig_ino).unwrap().strong_count(), 1);
+        }
 
         // Cross-directory rename preserves inode identity and content.
         fs.rename(
