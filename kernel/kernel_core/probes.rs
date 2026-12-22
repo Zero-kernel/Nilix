@@ -375,7 +375,15 @@ pub fn init_probe_subsystem() {
     crate::syscall::register_syscall_kprobe_symbols();
 
     // Connect `/sys/kernel/tracing/kprobe_events` & `uprobe_events` to live `int3` patching.
-    trace::probes::set_kprobe_patch_hooks(on_tracefs_kprobe_install, on_tracefs_kprobe_remove);
+    trace::probes::set_kprobe_patch_hooks(
+        on_tracefs_kprobe_install,
+        on_tracefs_kprobe_remove,
+        |op| {
+            static TRACEFS_KPROBE_ADMIN: ProbeAdmin = ProbeAdmin::new();
+            let _guard = TRACEFS_KPROBE_ADMIN.acquire();
+            op()
+        },
+    );
     trace::probes::set_uprobe_patch_hooks(on_tracefs_uprobe_install, on_tracefs_uprobe_remove);
 }
 
@@ -417,8 +425,9 @@ fn on_tracefs_uprobe_install(
     Ok(())
 }
 
-fn on_tracefs_uprobe_remove(name: &str) {
-    let _ = remove_int3_uprobe_by_name(name);
+fn on_tracefs_uprobe_remove(_name: &str) {
+    // Paired with the software-only install above. No live slot belongs
+    // to this entry. Never wait for perf teardown under the tracefs lock.
 }
 
 // ============================================================================
@@ -1087,7 +1096,11 @@ pub fn install_int3_kprobe(
 }
 
 #[inline(never)]
-fn disarm_kprobe_slot(slot: &KprobeInt3Slot) -> Result<(), SyscallError> {
+fn disarm_kprobe_slot(
+    slot: &KprobeInt3Slot,
+    admin: spin::MutexGuard<'_, ()>,
+) -> Result<(), SyscallError> {
+    let slot_id = slot.id.load(Ordering::Acquire);
     let was_irq = save_and_disable_irq();
     let ok = {
         let _step = slot.step_lock.lock();
@@ -1112,6 +1125,10 @@ fn disarm_kprobe_slot(slot: &KprobeInt3Slot) -> Result<(), SyscallError> {
         return Err(SyscallError::ENOENT);
     }
 
+    // The disarming slot reserves its address against both livepatch and
+    // new installs. No other remover can claim it. Drop the spinlock before
+    // a handler drain can yield to a task that needs this same lock.
+    drop(admin);
     // Cross-CPU serializing IPI ensures every remote CPU observes `orig_byte`
     // and flushes any prefetched `0xCC` before we drain & retire the slot.
     sync_all_cores_icache();
@@ -1129,6 +1146,12 @@ fn disarm_kprobe_slot(slot: &KprobeInt3Slot) -> Result<(), SyscallError> {
     // pre-restore `0xCC` right before `SLOT_DISARMING -> SLOT_EMPTY`.
     sync_all_cores_icache();
 
+    let _admin = KPROBE_ADMIN_LOCK.lock();
+    if slot.state.load(Ordering::Acquire) != SLOT_DISARMING
+        || slot.id.load(Ordering::Acquire) != slot_id
+    {
+        return Err(SyscallError::ENOENT);
+    }
     let was_irq2 = save_and_disable_irq();
     {
         let _step = slot.step_lock.lock();
@@ -1156,12 +1179,12 @@ pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
     if slot_id == 0 {
         return Err(SyscallError::ENOENT);
     }
-    let _admin = KPROBE_ADMIN_LOCK.lock();
+    let admin = KPROBE_ADMIN_LOCK.lock();
     for slot in KPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) == SLOT_ARMED
             && slot.id.load(Ordering::Acquire) == slot_id
         {
-            return disarm_kprobe_slot(slot);
+            return disarm_kprobe_slot(slot, admin);
         }
     }
     Err(SyscallError::ENOENT)
@@ -1169,7 +1192,7 @@ pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
 
 /// Remove and unpatch a tracefs-owned (`perf_event_id == 0`) `int3` kprobe by name (P1-7).
 pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
-    let _admin = KPROBE_ADMIN_LOCK.lock();
+    let admin = KPROBE_ADMIN_LOCK.lock();
     for slot in KPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) != SLOT_ARMED
             || slot.perf_event_id.load(Ordering::Acquire) != 0
@@ -1182,7 +1205,7 @@ pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
             nlen <= nbuf.len() && &nbuf[..nlen] == name.as_bytes()
         };
         if matches {
-            return disarm_kprobe_slot(slot);
+            return disarm_kprobe_slot(slot, admin);
         }
     }
     Err(SyscallError::ENOENT)
@@ -1497,7 +1520,75 @@ impl PendingUprobeStep {
     }
 }
 
-static UPROBE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
+/// Serialize process-context operations across fork retries, PTE changes and
+/// handler drains. Trap paths use only the IRQ-safe per-slot locks. Contenders
+/// sleep rather than spinning on a descheduled owner.
+struct ProbeAdmin {
+    state: AtomicU8,
+    wait: net::WaitQueue,
+}
+
+struct ProbeAdminGuard<'a>(&'a ProbeAdmin);
+
+impl ProbeAdmin {
+    const FREE: u8 = 0;
+    const OWNED: u8 = 1;
+    const CONTENDED: u8 = 2;
+
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::FREE),
+            wait: net::WaitQueue::new_const(),
+        }
+    }
+
+    fn acquire(&self) -> ProbeAdminGuard<'_> {
+        if self
+            .state
+            .compare_exchange(
+                Self::FREE,
+                Self::OWNED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            return ProbeAdminGuard(self);
+        }
+        loop {
+            // Snapshot before publishing contention. An unlock either lets
+            // us acquire via swap or advances the epoch before we park.
+            let epoch = self.wait.wake_epoch();
+            if let Some(guard) = self.acquire_or_mark_contended() {
+                return guard;
+            }
+            if !matches!(
+                crate::syscall::wait_queue_uninterruptible_since(&self.wait, epoch, None),
+                net::WaitOutcome::Woken
+            ) {
+                crate::scheduler_hook::cond_resched();
+            }
+        }
+    }
+
+    fn acquire_or_mark_contended(&self) -> Option<ProbeAdminGuard<'_>> {
+        if self.state.swap(Self::CONTENDED, Ordering::AcqRel) == Self::FREE {
+            Some(ProbeAdminGuard(self))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ProbeAdminGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.state.swap(ProbeAdmin::FREE, Ordering::Release) == ProbeAdmin::CONTENDED {
+            self.0.wait.wake_all();
+        }
+    }
+}
+
+static UPROBE_ADMIN: ProbeAdmin = ProbeAdmin::new();
 static ACTIVE_INT3_UPROBES: AtomicUsize = AtomicUsize::new(0);
 static PENDING_UPROBE_STEP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_UPROBE_STEP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1718,7 +1809,7 @@ pub fn install_int3_uprobe(
         return Err(SyscallError::EINVAL);
     }
     let (tgid, mm_root_phys) = resolve_target_tgid_and_root(target_pid);
-    let _admin = UPROBE_ADMIN_LOCK.lock();
+    let _admin = UPROBE_ADMIN.acquire();
 
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) != SLOT_EMPTY
@@ -1951,7 +2042,7 @@ pub fn remove_int3_uprobe(slot_id: u64) -> Result<(), SyscallError> {
     if slot_id == 0 {
         return Err(SyscallError::ENOENT);
     }
-    let _admin = UPROBE_ADMIN_LOCK.lock();
+    let _admin = UPROBE_ADMIN.acquire();
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) == SLOT_ARMED
             && slot.id.load(Ordering::Acquire) == slot_id
@@ -1964,7 +2055,7 @@ pub fn remove_int3_uprobe(slot_id: u64) -> Result<(), SyscallError> {
 
 /// Remove and unpatch tracefs-owned (`perf_event_id == 0`) `int3` uprobes by name (P1-7).
 pub fn remove_int3_uprobe_by_name(name: &str) -> Result<(), SyscallError> {
-    let _admin = UPROBE_ADMIN_LOCK.lock();
+    let _admin = UPROBE_ADMIN.acquire();
     let mut removed = false;
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) != SLOT_ARMED
@@ -2062,7 +2153,7 @@ pub fn cleanup_uprobes_for_tgid(tgid: ProcessId) {
     if !has_active_int3_uprobes() {
         return;
     }
-    let _admin = UPROBE_ADMIN_LOCK.lock();
+    let _admin = UPROBE_ADMIN.acquire();
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) == SLOT_ARMED
             && slot.tgid.load(Ordering::Acquire) == tgid as u64
@@ -2097,7 +2188,7 @@ pub fn cleanup_uprobes_for_exec(
     if !has_active_int3_uprobes() {
         return;
     }
-    let _admin = UPROBE_ADMIN_LOCK.lock();
+    let _admin = UPROBE_ADMIN.acquire();
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) == SLOT_ARMED
             && slot.tgid.load(Ordering::Acquire) == tgid as u64
@@ -2164,7 +2255,7 @@ pub fn cleanup_uprobes_for_range(
     if !has_active_int3_uprobes() || end <= start {
         return;
     }
-    let _admin = UPROBE_ADMIN_LOCK.lock();
+    let _admin = UPROBE_ADMIN.acquire();
     for slot in UPROBE_SLOTS.iter() {
         if slot.state.load(Ordering::Acquire) == SLOT_ARMED
             && slot.matches_as(tgid as u64, mm_root_phys)
@@ -2190,7 +2281,7 @@ pub fn reclaim_parent_uprobe_cow_for_as(parent_tgid: ProcessId, parent_mm_root_p
     let mut entries: [(usize, u64, u64); MAX_INT3_UPROBES] = [(0, 0, 0); MAX_INT3_UPROBES];
     let mut count = 0usize;
     {
-        let _admin = UPROBE_ADMIN_LOCK.lock();
+        let _admin = UPROBE_ADMIN.acquire();
         for (idx, slot) in UPROBE_SLOTS.iter().enumerate() {
             let st = slot.state.load(Ordering::Acquire);
             if (st == SLOT_ARMED || st == SLOT_DISARMING)
@@ -2693,6 +2784,23 @@ mod tests {
     #[test]
     fn kprobe_and_uprobe_int3_patch_singlestep_restore_and_cleanup() {
         let _test_guard = HOSTED_PROBE_TEST_LOCK.lock();
+        // Unlock between announcing contention and actually parking. The
+        // epoch-aware wait must complete even before wait hooks are installed.
+        let gate = ProbeAdmin::new();
+        let guard = gate.acquire();
+        let epoch = gate.wait.wake_epoch();
+        assert!(gate.acquire_or_mark_contended().is_none());
+        drop(guard);
+        assert!(matches!(
+            crate::syscall::wait_queue_uninterruptible_since(&gate.wait, epoch, None),
+            net::WaitOutcome::Woken
+        ));
+        let slow = gate.acquire_or_mark_contended().expect("owner released");
+        assert!(gate.acquire_or_mark_contended().is_none());
+        drop(slow);
+        drop(gate.acquire());
+        assert_eq!(gate.state.load(Ordering::Acquire), ProbeAdmin::FREE);
+
         // Test-only simulated executable text buffer.
         let mut code_buf = [0x90u8; 40]; // NOP sled
         code_buf[4] = 0x55; // push rbp
