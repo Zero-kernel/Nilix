@@ -85,13 +85,12 @@ impl ExecDrainGuard {
 /// rewrites. Siblings ran their clear-tid writes and robust-list walks before
 /// their reap, while the old address space was still live.
 ///
-/// exec step 2: with `via_handoff` the leader runs an exec a non-leader
-/// handed it. That thread already holds the drain claim, which this guard now
-/// owns and releases even if the group is already down to this task.
+/// The leader adopts a non-leader's claim before preflight. Carry it through
+/// the drain even if the group is already down to this task.
 pub(super) fn drain_thread_group_for_exec(
     process: &crate::process::ProcessArc,
     pid: ProcessId,
-    via_handoff: bool,
+    handoff_guard: Option<ExecDrainGuard>,
 ) -> Result<Option<ExecDrainGuard>, SyscallError> {
     use crate::process::{
         address_space_foreign_sharers, request_exit_group_atomic, tgid_reap_in_flight,
@@ -106,8 +105,8 @@ pub(super) fn drain_thread_group_for_exec(
             Arc::clone(&proc.files),
         )
     };
-    let guard = if via_handoff {
-        ExecDrainGuard(Arc::clone(&group))
+    let guard = if let Some(guard) = handoff_guard {
+        guard
     } else {
         if group.members() <= 1 {
             return Ok(None);
@@ -178,6 +177,11 @@ pub(super) fn claim_exec_drain(
     loop {
         if group.try_begin_exec_drain() {
             return Ok(ExecDrainGuard(Arc::clone(group)));
+        }
+        // TSYNC may still be validating sibling state. Refuse this attempt
+        // before publishing a snapshot or requesting any sibling exits.
+        if group.is_seccomp_installing() {
+            return Err(SyscallError::EBUSY);
         }
         if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
@@ -798,7 +802,16 @@ pub(super) fn exec_from_bytes(
     // (Codex Fix A): enforce the current-task-only contract. The body below
     // switches the running CPU's CR3 and uses lsm_current_process_ctx(); a caller
     // passing a non-running process would corrupt the live address space.
-    let process_pid = process.lock().pid;
+    // A taken handoff transfers the claim before any fallible preflight.
+    // Every early return must reopen the group to seccomp installation.
+    let via_handoff = matches!(entry, ExecEntry::Handoff { .. });
+    let (process_pid, handoff_guard) = {
+        let proc = process.lock();
+        (
+            proc.pid,
+            via_handoff.then(|| ExecDrainGuard(Arc::clone(&proc.thread_group))),
+        )
+    };
     let is_current = current_pid() == Some(process_pid);
     debug_assert!(is_current, "exec_from_bytes must run on the current task");
     if !is_current {
@@ -831,7 +844,6 @@ pub(super) fn exec_from_bytes(
     // exec step 2 (review F4): a handed-over exec was already checked
     // by the exec'ing thread for this image and the group's shared
     // credentials; the hook runs once per exec, as on Linux.
-    let via_handoff = matches!(entry, ExecEntry::Handoff { .. });
     if !via_handoff {
         // A missing subject fails closed, never skips.
         let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
@@ -962,7 +974,7 @@ pub(super) fn exec_from_bytes(
     // (exec step 1): a group leader ends every other member first,
     // as Linux de_thread does. The guard keeps the group closed to new threads
     // until this function returns; it drops after the exec guards below.
-    let _exec_drain = drain_thread_group_for_exec(&process, process_pid, via_handoff)?;
+    let _exec_drain = drain_thread_group_for_exec(&process, process_pid, handoff_guard)?;
 
     // Refuse exec while other threads share this address space.
     // Calling exec in a multithreaded process would free the page tables while
