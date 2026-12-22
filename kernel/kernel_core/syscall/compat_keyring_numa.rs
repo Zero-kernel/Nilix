@@ -2282,6 +2282,43 @@ struct KernelKey {
     expiry_ns: Option<u64>,
 }
 
+// #446: a root or child enters the worklist at most once. The summary
+// selects a nonempty word in O(1), without allocating or putting a
+// KEYRING_MAX_KEYS-element stack of indices on the kernel stack.
+const KEY_WORDS: usize = KEYRING_MAX_KEYS.div_ceil(64);
+const _: () = assert!(KEY_WORDS <= 64);
+#[derive(Default)]
+struct KeyWorklist {
+    reachable: [u64; KEY_WORDS],
+    pending: [u64; KEY_WORDS],
+    nonempty: u64,
+}
+
+impl KeyWorklist {
+    fn mark(&mut self, index: usize) {
+        let word = index / 64;
+        let bit = 1u64 << (index % 64);
+        if self.reachable[word] & bit == 0 {
+            self.reachable[word] |= bit;
+            self.pending[word] |= bit;
+            self.nonempty |= 1u64 << word;
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        if self.nonempty == 0 {
+            return None;
+        }
+        let word = self.nonempty.trailing_zeros() as usize;
+        let bit = self.pending[word].trailing_zeros() as usize;
+        self.pending[word] &= self.pending[word] - 1;
+        if self.pending[word] == 0 {
+            self.nonempty &= !(1u64 << word);
+        }
+        Some(word * 64 + bit)
+    }
+}
+
 struct KeyringStore {
     keys: mm::AdmittedVec<KernelKey>,
     /// Special per-owner keyring bindings: `(user_ns_id, spec, owner_key) -> serial`.
@@ -2296,15 +2333,22 @@ impl KeyringStore {
         }
     }
 
+    // Serial allocation is checked, monotonic and performed under the
+    // store lock. Insertion appends and every deletion preserves order.
+    fn index_of(&self, serial: i32) -> Option<usize> {
+        self.keys
+            .as_slice()
+            .binary_search_by_key(&serial, |key| key.serial)
+            .ok()
+    }
+
     fn find_key(&self, serial: i32) -> Option<&KernelKey> {
-        self.keys.as_slice().iter().find(|k| k.serial == serial)
+        self.index_of(serial).map(|i| &self.keys.as_slice()[i])
     }
 
     fn find_key_mut(&mut self, serial: i32) -> Option<&mut KernelKey> {
-        self.keys
-            .as_mut_slice()
-            .iter_mut()
-            .find(|k| k.serial == serial)
+        let i = self.index_of(serial)?;
+        Some(&mut self.keys.as_mut_slice()[i])
     }
 
     fn is_expired(key: &KernelKey) -> bool {
@@ -2320,84 +2364,48 @@ impl KeyringStore {
     /// ring links / special-ring entries so repeated key rotation or process exit
     /// cannot exhaust per-UID or global keyring quotas.
     fn gc_dead_keys(&mut self) {
-        let mut i = 0usize;
-        while i < self.keys.len() {
-            if Self::is_dead(&self.keys.as_slice()[i]) {
-                let dead_serial = self.keys.as_slice()[i].serial;
-                let _ = self.keys.remove(i);
-                for k in self.keys.as_mut_slice() {
-                    if let Some(lp) = k.links.as_slice().iter().position(|&s| s == dead_serial) {
-                        let _ = k.links.remove(lp);
-                    }
-                }
-                let mut j = 0usize;
-                while j < self.special_rings.len() {
-                    if self.special_rings.as_slice()[j].3 == dead_serial {
-                        let _ = self.special_rings.remove(j);
-                    } else {
-                        j += 1;
-                    }
-                }
-            } else {
-                i += 1;
-            }
-        }
-
-        // Sweep non-root keys that are no longer reachable from any root keyring
-        // or special-ring binding (e.g. after KEYCTL_UNLINK, KEYCTL_CLEAR, or
-        // process exit revoking its thread/process/session keyrings).
-        let n = self.keys.len();
-        if n == 0 || n > KEYRING_MAX_KEYS {
+        self.keys.retain(|k| !Self::is_dead(k));
+        let mut work = KeyWorklist::default();
+        let keys = self.keys.as_slice();
+        if keys.len() > KEYRING_MAX_KEYS {
             return;
         }
-        let mut marked = [0u64; KEYRING_MAX_KEYS / 64];
-        let keys_slice = self.keys.as_slice();
-        for (idx, k) in keys_slice.iter().enumerate() {
-            if k.is_root
-                || self
-                    .special_rings
-                    .as_slice()
-                    .iter()
-                    .any(|&(_, _, _, s)| s == k.serial)
-            {
-                marked[idx / 64] |= 1u64 << (idx % 64);
+        for (index, key) in keys.iter().enumerate() {
+            if key.is_root {
+                work.mark(index);
             }
         }
-        // Bounded fixed-point reachability traversal over keyring links.
-        loop {
-            let mut changed = false;
-            for idx in 0..n {
-                if (marked[idx / 64] & (1u64 << (idx % 64))) == 0 {
-                    continue;
-                }
-                for &child_serial in keys_slice[idx].links.as_slice() {
-                    if let Some(child_idx) =
-                        keys_slice.iter().position(|k| k.serial == child_serial)
-                    {
-                        let word = child_idx / 64;
-                        let bit = 1u64 << (child_idx % 64);
-                        if (marked[word] & bit) == 0 {
-                            marked[word] |= bit;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
+        self.special_rings.retain(|&(_, _, _, serial)| {
+            let Ok(index) = keys.binary_search_by_key(&serial, |k| k.serial) else {
+                return false;
+            };
+            work.mark(index);
+            true
+        });
+
+        // A marked key's live links are marked during the same pass that
+        // discards dangling links. Unreachable rings are dropped wholesale.
+        while let Some(index) = work.pop() {
+            let mut links = core::mem::replace(
+                &mut self.keys.as_mut_slice()[index].links,
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            );
+            links.retain(|&serial| {
+                let Some(child) = self.index_of(serial) else {
+                    return false;
+                };
+                work.mark(child);
+                true
+            });
+            self.keys.as_mut_slice()[index].links = links;
         }
-        let mut idx = 0usize;
-        let mut orig_idx = 0usize;
-        while idx < self.keys.len() {
-            let reachable = (marked[orig_idx / 64] & (1u64 << (orig_idx % 64))) != 0;
-            orig_idx += 1;
-            if !reachable {
-                let _ = self.keys.remove(idx);
-            } else {
-                idx += 1;
-            }
-        }
+
+        let mut index = 0;
+        self.keys.retain(|_| {
+            let keep = work.reachable[index / 64] & (1u64 << (index % 64)) != 0;
+            index += 1;
+            keep
+        });
     }
 
     fn count_keys_for_host_uid(&self, host_uid: u32) -> usize {
@@ -3989,6 +3997,35 @@ mod numa_policy_tests {
             store.find_key(last_serial).is_none(),
             "N-8: unreachable unlinked keys must be reclaimed by gc_dead_keys"
         );
+        // A reverse-ordered chain with a cycle is traversed only once.
+        // Revoking its middle ring prunes the incoming link and releases
+        // the newly unreachable tail without discarding the root.
+        let mut rings = [0; 3];
+        for serial in &mut rings {
+            *serial = store.create_keyring(0, 1000, 1000, 1000, "chain").unwrap();
+            store.find_key_mut(*serial).unwrap().is_root = false;
+        }
+        for (parent, child) in [
+            (root_ring, rings[2]),
+            (rings[2], rings[1]),
+            (rings[1], rings[0]),
+            (rings[0], rings[2]),
+        ] {
+            store
+                .find_key_mut(parent)
+                .unwrap()
+                .links
+                .try_push(child)
+                .unwrap();
+        }
+        store.gc_dead_keys();
+        assert!(rings.iter().all(|&s| store.find_key(s).is_some()));
+        store.find_key_mut(rings[1]).unwrap().revoked = true;
+        store.gc_dead_keys();
+        assert!(store.find_key(rings[2]).unwrap().links.is_empty());
+        assert!(store.find_key(rings[0]).is_none());
+        assert!(store.find_key(rings[1]).is_none());
+
         // Host UID 1000 can allocate again after GC.
         assert!(store.check_quota(owner.host_uid).is_ok());
 

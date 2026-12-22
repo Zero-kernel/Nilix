@@ -307,6 +307,31 @@ extern "C" fn iommu_probe_irq(_frame: &mut InterruptStackFrameValue) {
 //   `arch_prctl(ARCH_SET_GS)` and `CR4.FSGSBASE == 0` on BSP and every AP.
 // - Kernel `&SYSCALL_PERCPU[cpu]` is always in canonical high-half (bit 63 == 1).
 
+// Check the final CPL3 frame before the KPTI copy, CR3 restore or
+// swapgs. Hard IRQs may still use the entry-stack alias, so abandon it
+// for the task's private RSP0 before fatal teardown. All GPRs are saved.
+macro_rules! check_user_iret {
+    ($error_bytes:literal) => {
+        concat!(
+            "mov rdi, [rsp + {gpr_bytes} + ",
+            $error_bytes,
+            "]\n",
+            "mov rsi, [rsp + {gpr_bytes} + ",
+            $error_bytes,
+            " + 24]\n",
+            "mov rax, rdi\n",
+            "or rax, rsi\n",
+            "shr rax, 47\n",
+            "jz 97f\n",
+            "mov rsp, qword ptr gs:[{percpu_kernel_rsp0}]\n",
+            "and rsp, -16\n",
+            "cld\n",
+            "call {bad_return}\n",
+            "97:"
+        )
+    };
+}
+
 macro_rules! define_idt_stub_no_err {
     ($(#[$meta:meta])* $stub:ident, $body:ident) => {
         $(#[$meta])*
@@ -373,6 +398,7 @@ macro_rules! define_idt_stub_no_err {
                 "test al, 3",
                 "jz 2f",
                 "cli",
+                check_user_iret!(0),
                 // KPTI: copy the 20-qword frame into this address space's private
                 // entry-stack slot (direct-map alias) before switching CR3.
                 "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
@@ -414,6 +440,7 @@ macro_rules! define_idt_stub_no_err {
                 "pop rbx",
                 "pop rax",
                 "iretq",
+                bad_return = sym crate::syscall::syscall_bad_return,
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
@@ -497,6 +524,7 @@ macro_rules! define_idt_stub_err {
                 "test al, 3",
                 "jz 2f",
                 "cli",
+                check_user_iret!(8),
                 // KPTI: copy the 21-qword frame into this address space's private
                 // entry-stack slot (direct-map alias) before switching CR3.
                 "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
@@ -540,6 +568,7 @@ macro_rules! define_idt_stub_err {
                 // Discard CPU-pushed error code before IRETQ.
                 "add rsp, 8",
                 "iretq",
+                bad_return = sym crate::syscall::syscall_bad_return,
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_ERR_FRAME_QWORDS,
@@ -847,6 +876,7 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "test al, 3",
                 "jz 2f",
                 "cli",
+                check_user_iret!(8),
                 // KPTI: copy the 21-qword frame into this address space's private
                 // entry-stack slot (direct-map alias) before switching CR3.
                 "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
@@ -889,6 +919,7 @@ macro_rules! define_idt_stub_err_with_gprs {
                 "pop rax",
                 "add rsp, 8",
                 "iretq",
+                bad_return = sym crate::syscall::syscall_bad_return,
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_ERR_FRAME_QWORDS,
@@ -1040,6 +1071,7 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "test al, 3",
                 "jz 16f",
                 "cli",
+                check_user_iret!(0),
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
                 "jz 161f",
@@ -1088,6 +1120,7 @@ macro_rules! define_paranoid_idt_stub_no_err_with_gprs {
                 "pop rbx",
                 "pop rax",
                 "iretq",
+                bad_return = sym crate::syscall::syscall_bad_return,
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
                 frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
@@ -1193,6 +1226,8 @@ macro_rules! define_hw_irq_stub {
                 "mov rax, [rsp + {gpr_bytes} + 8]",
                 "test al, 3",
                 "jz 2f",
+                "cli",
+                check_user_iret!(0),
                 "mov rax, qword ptr gs:[{percpu_kpti_user_cr3}]",
                 "test rax, rax",
                 "jz 3f",
@@ -1223,6 +1258,8 @@ macro_rules! define_hw_irq_stub {
                 "pop rbx",
                 "pop rax",
                 "iretq",
+                percpu_kernel_rsp0 = const crate::syscall::PERCPU_KERNEL_RSP0_OFFSET,
+                bad_return = sym crate::syscall::syscall_bad_return,
                 gpr_bytes = const IRQ_GPR_FRAME_BYTES,
                 frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
                 kpti_tramp_va_base = const kernel_core::KPTI_USER_ENTRY_STACK_VA_BASE,
@@ -1335,6 +1372,7 @@ unsafe extern "C" fn reschedule_ipi_stub() -> ! {
         "call {user_exit_body}",
         "mov rsp, rbp",
         "cli",
+        check_user_iret!(0),
         "mov rdi, qword ptr gs:[{percpu_kpti_entry_kern_top}]",
         "test rdi, rdi",
         "jz 16f",
@@ -1377,6 +1415,7 @@ unsafe extern "C" fn reschedule_ipi_stub() -> ! {
         "pop rbx",
         "pop rax",
         "iretq",
+        bad_return = sym crate::syscall::syscall_bad_return,
         gpr_bytes = const IRQ_GPR_FRAME_BYTES,
         frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
         frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
@@ -1983,12 +2022,7 @@ extern "C" fn debug_handler(
                 // Sanitize return RIP/RSP/RFLAGS before returning to Ring 3,
                 // preserving `RFLAGS.RF` (bit 16) locally for hardware exec
                 // breakpoint resumption without weakening `RFLAGS_USER_MASK`.
-                if rip < 0x0000_8000_0000_0000 {
-                    stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
-                }
-                if frame.rsp < 0x0000_8000_0000_0000 {
-                    stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
-                }
+                set_ptrace_return(stack_frame, rip, frame.rsp);
                 let rf_bit = rflags & (1u64 << 16);
                 stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                     (rflags & crate::syscall::RFLAGS_USER_MASK) | rf_bit | 0x202,
@@ -2011,8 +2045,16 @@ extern "C" fn debug_handler(
     check_pending_kill_on_exception_return(stack_frame);
 }
 
+fn set_ptrace_return(frame: &mut InterruptStackFrameValue, rip: u64, rsp: u64) {
+    if (rip | rsp) >= kernel_core::USER_SPACE_TOP as u64 {
+        crate::syscall::syscall_bad_return(rip, rsp);
+    }
+    frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+    frame.stack_pointer = x86_64::VirtAddr::new(rsp);
+}
+
 /// #NMI - Non-Maskable Interrupt (不可屏蔽中断)
-extern "C" fn nmi_handler(_stack_frame: &mut InterruptStackFrameValue) {
+extern "C" fn nmi_handler(stack_frame: &mut InterruptStackFrameValue) {
     // NMI delivery does not reliably clear RFLAGS.IF and bypasses
     // the ordinary IRQ nesting counter. Account it explicitly so KCOV's
     // task-context admission rejects every NMI before a CPU pin or mutex probe.
@@ -2026,7 +2068,16 @@ extern "C" fn nmi_handler(_stack_frame: &mut InterruptStackFrameValue) {
             x86_64::instructions::hlt();
         }
     }
-    // NMI：可能是硬件错误，静默处理
+    // NMI cannot sleep or abandon its IST stack. Complete IRET with a
+    // canonical frame and let the reserved guard page fault in user mode.
+    if stack_frame.code_segment.0 & 3 != 0
+        && (stack_frame.instruction_pointer.as_u64() | stack_frame.stack_pointer.as_u64())
+            >= kernel_core::USER_SPACE_TOP as u64
+    {
+        stack_frame.instruction_pointer =
+            x86_64::VirtAddr::new(kernel_core::USER_SPACE_TOP as u64 - 4096);
+        stack_frame.stack_pointer = x86_64::VirtAddr::zero();
+    }
     cpu_local::nmi_exit();
 }
 
@@ -2243,12 +2294,7 @@ extern "C" fn breakpoint_handler(
                     gprs.r13 = frame.r13;
                     gprs.r14 = frame.r14;
                     gprs.r15 = frame.r15;
-                    if rip < 0x0000_8000_0000_0000 {
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
-                    }
-                    if frame.rsp < 0x0000_8000_0000_0000 {
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
-                    }
+                    set_ptrace_return(stack_frame, rip, frame.rsp);
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
@@ -3424,12 +3470,7 @@ extern "C" fn page_fault_handler(
                     gprs.r13 = pf_frame.r13;
                     gprs.r14 = pf_frame.r14;
                     gprs.r15 = pf_frame.r15;
-                    if pf_rip < 0x0000_8000_0000_0000 {
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(pf_rip);
-                    }
-                    if pf_frame.rsp < 0x0000_8000_0000_0000 {
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(pf_frame.rsp);
-                    }
+                    set_ptrace_return(stack_frame, pf_rip, pf_frame.rsp);
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (pf_rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
@@ -4043,6 +4084,7 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "call {user_exit_body}",
         "mov rsp, rbp",
         "cli",
+        check_user_iret!(0),
         // KPTI: copy the (possibly signal-modified) 20-qword frame into this
         // address space's private entry-stack slot (via its direct-map alias)
         // before switching CR3 back to user mode. `rsp` remains on the task
@@ -4095,6 +4137,7 @@ unsafe extern "C" fn timer_interrupt_stub() -> ! {
         "pop rbx",
         "pop rax",
         "iretq",
+        bad_return = sym crate::syscall::syscall_bad_return,
         gpr_bytes = const IRQ_GPR_FRAME_BYTES,
         frame_bytes = const IRQ_NO_ERR_FRAME_BYTES,
         frame_qwords = const IRQ_NO_ERR_FRAME_QWORDS,
@@ -4593,12 +4636,7 @@ extern "C" fn timer_irq_exit_user(
                     gpr.r13 = frame.r13;
                     gpr.r14 = frame.r14;
                     gpr.r15 = frame.r15;
-                    if rip < 0x0000_8000_0000_0000 {
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
-                    }
-                    if frame.rsp < 0x0000_8000_0000_0000 {
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
-                    }
+                    set_ptrace_return(stack_frame, rip, frame.rsp);
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );

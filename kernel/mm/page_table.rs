@@ -3384,6 +3384,47 @@ impl PageTableManager {
         }
     }
 
+    /// Classify one span of a user range under the caller's PT lock.
+    /// The returned exclusive end skips an entire absent subtree. A live
+    /// table always stops at its 2 MiB boundary, even when the first PTE is
+    /// empty: later entries can contain swap slots or PROT_NONE frames.
+    /// Callers must re-probe after releasing the lock. This is a walk hint
+    /// for existing user mappings, never authority to install a mapping.
+    pub fn user_pt_span(&self, start: usize, end: usize) -> (UserPtSpan, usize) {
+        if start >= end || start >= USER_HALF_END as usize {
+            return (UserPtSpan::Skip, end);
+        }
+        let offset = self.mapper.phys_offset().as_u64();
+        let mut table = self.mapper.level_4_table();
+        let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        for shift in [39, 30, 21] {
+            let next = (((start >> shift) + 1) << shift).min(end);
+            let entry = &table[(start >> shift) & 0x1ff];
+            let flags = entry.flags();
+            if !flags.contains(user) {
+                return (UserPtSpan::Skip, next);
+            }
+            if flags.contains(PageTableFlags::HUGE_PAGE) {
+                return if shift == 21 {
+                    (UserPtSpan::Huge2M, next)
+                } else {
+                    (UserPtSpan::Skip, next)
+                };
+            }
+            let phys = entry.addr().as_u64();
+            if !page_table_frame_address_valid(phys) {
+                return (UserPtSpan::Skip, next);
+            }
+            if shift == 21 {
+                return (UserPtSpan::Table, next);
+            }
+            // SAFETY: the AS PT lock pins this reachable, present child
+            // table. No reference escapes the read-only walk.
+            table = unsafe { &*(offset.wrapping_add(phys) as *const PageTable) };
+        }
+        unreachable!()
+    }
+
     /// Inspect the active leaf translation for a user-half virtual address,
     /// distinguishing 4 KiB PTE leaves from 2 MiB PDE huge-page leaves.
     pub fn inspect_user_leaf(&self, addr: VirtAddr) -> Option<UserLeafEntry> {
@@ -5881,6 +5922,17 @@ pub enum UnmapError {
     InvalidRange,
     /// A kernel-owned (supervisor) lower-half translation.
     KernelOwned,
+}
+
+/// Subtree visible to user leaf walkers at a given virtual address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserPtSpan {
+    /// Absent, inaccessible or unsupported subtree.
+    Skip,
+    /// A user PDE mapping a 2 MiB frame.
+    Huge2M,
+    /// A user PDE pointing to a 4 KiB-leaf page table.
+    Table,
 }
 
 /// Leaf entry kind returned by [`PageTableManager::inspect_user_leaf`].
@@ -9219,6 +9271,29 @@ mod tests {
         );
         assert_eq!(sup_err, Err((0, Ok(MapError::KernelOwned))));
         assert_eq!(sup_called, 0);
+    }
+
+    #[test]
+    fn user_pt_span_skips_only_absent_subtrees_and_clips_at_end() {
+        use UserPtSpan::*;
+        let mut arena = HostedPtArena::new();
+        let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        arena.tables[1][0].set_addr(PhysAddr::new(0x2000), user);
+        arena.tables[2][0].set_addr(PhysAddr::new(0x3000), user);
+        arena.tables[3][1].set_addr(PhysAddr::new(0x4000), user);
+        arena.tables[4][511].set_addr(PhysAddr::new(0x12_0000), PageTableFlags::NO_EXECUTE);
+        arena.tables[3][2].set_addr(PhysAddr::new(0x20_0000), user | PageTableFlags::HUGE_PAGE);
+        arena.tables[3][3].set_addr(PhysAddr::new(0x5000), PageTableFlags::PRESENT);
+        let mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let end = USER_HALF_END as usize;
+        assert_eq!(mgr.user_pt_span(0x1000, end), (Skip, 1 << 21));
+        assert_eq!(mgr.user_pt_span(1 << 21, end), (Table, 2 << 21));
+        assert_eq!(mgr.user_pt_span(1 << 21, 0x201000), (Table, 0x201000));
+        assert_eq!(mgr.user_pt_span(2 << 21, end), (Huge2M, 3 << 21));
+        assert_eq!(mgr.user_pt_span(3 << 21, end), (Skip, 4 << 21));
+        assert_eq!(mgr.user_pt_span(1 << 30, end), (Skip, 2 << 30));
+        assert_eq!(mgr.user_pt_span(1 << 39, end), (Skip, 2 << 39));
+        assert_eq!(mgr.user_pt_span(end - 4096, end), (Skip, end));
     }
 
     #[test]
