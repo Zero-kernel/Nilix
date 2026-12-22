@@ -2703,9 +2703,12 @@ impl CgroupNode {
     ///
     /// Walks the ancestor chain upward; stops at the first match.
     pub fn is_delegated_to(&self, uid: u32) -> bool {
-        if self.delegate_uid() == Some(uid) {
-            return true;
-        }
+        self.delegate_uid() == Some(uid) || self.is_delegated_by_ancestor(uid)
+    }
+
+    /// Resource controls describe the grant from the parent. A delegation
+    /// on this node permits managing descendants, not changing that grant.
+    pub fn is_delegated_by_ancestor(&self, uid: u32) -> bool {
         // Bound the ancestor walk by MAX_CGROUP_DEPTH — the backstop
         // every other cgroup ancestor walk uses — so a corrupted/cyclic parent
         // chain cannot spin forever. The hierarchy is depth-capped at create time
@@ -10997,6 +11000,10 @@ mod cgroup_limit_tests {
         // while leaving `strict`, `loose`, and root undelegated (root-owned).
         delegate_cgroup(strict_a.id(), Some(1000), true).expect("delegate strict_a");
         delegate_cgroup(loose_b.id(), Some(1000), true).expect("delegate loose_b");
+        assert!(strict_a.is_delegated_to(1000));
+        assert!(!strict_a.is_delegated_by_ancestor(1000));
+        assert!(strict_a1.is_delegated_by_ancestor(1000));
+        assert!(!strict_a1.is_delegated_by_ancestor(1001));
 
         // Migrating across disjoint delegated subtrees must be denied because
         // their LCA (root) is NOT delegated to UID 1000.

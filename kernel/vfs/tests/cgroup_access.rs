@@ -114,6 +114,29 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
 
     // Real host UID 65534 remains a valid delegate, inherited by descendants.
     cgroup::delegate_cgroup(parent.id(), Some(65534), true).unwrap();
+    for (name, value) in [
+        ("memory.max", "max"),
+        ("cpu.weight", "200"),
+        ("cgroup.freeze", "0"),
+        ("cpuset.cpus", "0"),
+    ] {
+        let control = fs.lookup(&parent_dir, name).unwrap();
+        assert_eq!(control.stat().unwrap().uid, 0, "{name}");
+        assert_eq!(
+            control.write_at(0, value.as_bytes()),
+            Err(FsError::PermDenied),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        fs.lookup(&parent_dir, "cgroup.procs")
+            .unwrap()
+            .stat()
+            .unwrap()
+            .uid,
+        65534
+    );
+    assert_eq!(memory_max.stat().unwrap().uid, 65534);
     for inode in &controls {
         assert_ne!(inode.stat().unwrap().mode.perm & 0o444, 0);
         assert!(open(&fs, inode).is_ok());
