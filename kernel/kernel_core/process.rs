@@ -22205,6 +22205,42 @@ mod credential_gate_tests {
     }
 
     #[test]
+    fn host_operations_require_initial_namespace_and_specific_authority() {
+        use cap::CapRights;
+        use HostOperation::*;
+        let mut creds = Credentials::with_ids(0, 0, 0, 7);
+        for (op, bit, right) in [
+            (EnableFips, CAP_SYS_ADMIN, CapRights::ADMIN),
+            (ReadAudit, CAP_AUDIT_READ, CapRights::AUDIT_READ),
+            (ConfigureAudit, CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+            (ReadTrace, CAP_SYS_ADMIN, CapRights::TRACE_READ),
+            (SetForeignAffinity, CAP_SYS_NICE, CapRights::ADMIN),
+        ] {
+            // A uid-zero task with a full bounding set can drop its effective
+            // rights. Possession of an unrelated bit must not restore access.
+            for effective in [0, 1 << CAP_SETUID] {
+                creds.cap_effective = effective;
+                assert!(authorize_host_operation(op, 42, true, &creds, |_| false).is_none());
+            }
+            let native = |requested| right.allows(requested);
+            assert!(authorize_host_operation(op, 42, true, &creds, native).is_some());
+            assert!(authorize_host_operation(op, 42, false, &creds, native).is_none());
+            creds.cap_effective = 1 << bit;
+            assert!(authorize_host_operation(op, 42, false, &creds, |_| false).is_none());
+            let allowed = authorize_host_operation(op, 42, true, &creds, |_| false).unwrap();
+            assert_eq!(allowed.subject, audit::AuditSubject::new(42, 0, 7, None));
+            assert!(!allowed.unredacted_args);
+        }
+        creds.cap_effective = (1 << CAP_AUDIT_READ) | (1 << CAP_AUDIT_CONTROL);
+        let read =
+            |c: &Credentials| authorize_host_operation(ReadAudit, 42, true, c, |_| false).unwrap();
+        assert!(read(&creds).unredacted_args);
+        creds.euid = 1000;
+        assert!(!read(&creds).unredacted_args);
+        assert_eq!(read(&creds).subject.uid, 1000);
+    }
+
+    #[test]
     fn credential_writer_claim_blocks_ordinary_reader_barging() {
         let identity = test_identity();
         let reader = identity.try_read().expect("initial ordinary reader");
@@ -22646,11 +22682,70 @@ pub fn current_has_root_cap_or_admin(cap_bit: u32) -> bool {
     has_cap || proc.has_cap_rights(cap::CapRights::ADMIN)
 }
 
-/// 判断当前进程是否为 host root（host-mapped euid == 0）。
-///
-/// Host-global privilege gates (audit, FIPS, trace, cgroup governance,
-/// network device moves) MUST use this function instead of checking
-/// `euid == 0`, which only proves namespace-level root.
+/// Operations whose authority is scoped to the initial user namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostOperation {
+    EnableFips,
+    ReadAudit,
+    ConfigureAudit,
+    ReadTrace,
+    SetForeignAffinity,
+}
+
+pub(crate) struct HostAuthorization {
+    pub(crate) subject: audit::AuditSubject,
+    pub(crate) unredacted_args: bool,
+}
+
+fn authorize_host_operation(
+    op: HostOperation,
+    pid: ProcessId,
+    initial_ns: bool,
+    creds: &Credentials,
+    has_right: impl FnOnce(cap::CapRights) -> bool,
+) -> Option<HostAuthorization> {
+    use cap::CapRights;
+    if !initial_ns {
+        return None;
+    }
+    let (bit, right) = match op {
+        HostOperation::EnableFips => (CAP_SYS_ADMIN, CapRights::ADMIN),
+        HostOperation::ReadAudit => (CAP_AUDIT_READ, CapRights::AUDIT_READ),
+        HostOperation::ConfigureAudit => (CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+        HostOperation::ReadTrace => (CAP_SYS_ADMIN, CapRights::TRACE_READ),
+        HostOperation::SetForeignAffinity => (CAP_SYS_NICE, CapRights::ADMIN),
+    };
+    if !creds.has_cap(bit) && !has_right(right) {
+        return None;
+    }
+    // A read grant alone only permits redacted arguments. Keep the existing
+    // root-only restriction on full records and require audit control too.
+    Some(HostAuthorization {
+        subject: audit::AuditSubject::new(pid as u32, creds.euid, creds.egid, None),
+        unredacted_args: op == HostOperation::ReadAudit
+            && creds.euid == 0
+            && creds.has_cap(CAP_AUDIT_CONTROL),
+    })
+}
+
+/// Take one snapshot for permission, actor and redaction. Drop the PCB and
+/// credential guards before invoking any audit hook or copying to userspace.
+pub(crate) fn current_host_authorization(op: HostOperation) -> Option<HostAuthorization> {
+    let pid = current_pid()?;
+    let process = get_process(pid)?;
+    let proc = process.lock();
+    let creds = proc.try_credentials_read()?;
+    authorize_host_operation(op, pid, proc.user_ns.is_root(), &creds, |right| {
+        proc.has_cap_rights(right)
+    })
+}
+
+pub fn current_host_operation_allowed(op: HostOperation) -> bool {
+    current_host_authorization(op).is_some()
+}
+
+/// Identity test only. A host-mapped euid of zero does not imply that any
+/// effective capability survived a privilege drop.
 #[inline]
 pub fn current_is_host_root() -> bool {
     current_host_euid() == Some(0)

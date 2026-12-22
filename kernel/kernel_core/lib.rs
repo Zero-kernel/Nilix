@@ -180,7 +180,7 @@ pub use process::{
     current_in_host_supplementary_group,
     current_ipc_ns,       // IPC namespace
     current_ipc_ns_id,    // IPC namespace ID for partitioning
-    current_is_host_root, // Host root check for global gates
+    current_is_host_root, // Host identity check
     current_mount_ns,     // Mount namespace
     current_net_ns,       // Network namespace
     current_net_ns_id,    // Network namespace ID for partitioning
@@ -583,20 +583,11 @@ pub fn init() {
     scheduler_hook::register_timer_callback(syscall::check_socket_timeouts)
         .expect("socket timeout timer callback slots exhausted");
 
-    // Register audit snapshot authorizer
-    // Use host-mapped root check for host-global gate
+    // Both registrations use the same initial-namespace read policy.
     audit::register_snapshot_authorizer(|| {
-        // First check: host root always allowed
-        if current_is_host_root() {
-            return Ok(());
-        }
-
-        // Second check: CAP_AUDIT_READ capability
-        if current_has_cap_rights(cap::CapRights::AUDIT_READ) {
-            return Ok(());
-        }
-
-        Err(audit::AuditError::AccessDenied)
+        process::current_host_operation_allowed(process::HostOperation::ReadAudit)
+            .then_some(())
+            .ok_or(audit::AuditError::AccessDenied)
     });
 
     // Register OOM killer callbacks (must be after mm initialization)
