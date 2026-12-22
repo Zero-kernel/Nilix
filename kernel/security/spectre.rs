@@ -49,8 +49,22 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Once;
 use x86_64::registers::model_specific::Msr;
 
-#[cfg(feature = "retpoline")]
-compile_error!("retpoline is unsupported: no verified compiler transformation and final-ELF coverage oracle are configured");
+#[cfg(all(feature = "retpoline", not(all(target_os = "none", nilix_retpoline))))]
+compile_error!(
+    "retpoline feature requires verified compiler codegen (-Z retpoline and --cfg nilix_retpoline)"
+);
+
+/// Returns `true` when this bare-metal kernel build was compiled with verified
+/// compiler retpoline codegen (`-Z retpoline --cfg nilix_retpoline`) and the
+/// `retpoline` feature enabled.
+#[inline]
+pub const fn is_retpoline_compiled() -> bool {
+    cfg!(all(
+        feature = "retpoline",
+        target_os = "none",
+        nilix_retpoline
+    ))
+}
 
 /// Boot policy is authoritative on every CPU and switch path.
 /// Default false prevents AP startup from silently enabling mitigations before
@@ -219,7 +233,8 @@ pub struct MitigationStatus {
     pub stibp_supported: bool,
     /// STIBP currently enabled
     pub stibp_enabled: bool,
-    /// Compiler retpoline verified in the final linked kernel (currently unsupported)
+    /// Compiler retpoline compiled into the bare-metal kernel (`-Z retpoline`)
+    /// and verified by the final-ELF indirect-branch coverage oracle.
     pub retpoline_compiler: bool,
     /// Retpoline required (no hardware mitigation)
     pub retpoline_required: bool,
@@ -371,7 +386,7 @@ pub fn detect() -> MitigationStatus {
         ibpb_supported: ibrs_ibpb,
         stibp_supported: stibp,
         stibp_enabled: false,
-        retpoline_compiler: false,
+        retpoline_compiler: is_retpoline_compiled(),
         retpoline_required: !enhanced_ibrs,
         ssbd_supported: ssbd,
         ssbd_enabled: false,
@@ -1398,5 +1413,16 @@ mod status_tests {
         assert!(!rsb_stuffing_required_from_arch_cap(Some(
             ARCH_CAP_IBRS_ALL | ARCH_CAP_RDCL_NO
         )));
+    }
+
+    #[test]
+    fn compiler_retpoline_satisfies_spectre_v2_hardening() {
+        let mut status = MitigationStatus::empty();
+        assert!(!status.hardened());
+        assert!(!is_retpoline_compiled());
+        status.retpoline_required = true;
+        status.retpoline_compiler = true;
+        assert!(status.hardened());
+        assert_eq!(status.summary(), "Branch protection active");
     }
 }

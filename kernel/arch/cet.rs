@@ -69,7 +69,11 @@ pub fn probe_cet_capabilities() -> CetCapabilities {
         shadow_stack: ss,
         ibt,
         cr4_cet_enabled: CR4_CET_ACTIVE.load(Ordering::Acquire),
-        retpoline_active: true,
+        retpoline_active: cfg!(all(
+            feature = "retpoline",
+            target_os = "none",
+            nilix_retpoline
+        )),
     }
 }
 
@@ -131,6 +135,13 @@ mod tests {
         assert!(encode_shadow_stack_restore_token(0x7fff_0000, 0).is_none());
 
         let caps = probe_cet_capabilities();
-        assert!(caps.retpoline_active);
+        assert_eq!(
+            caps.retpoline_active,
+            cfg!(all(
+                feature = "retpoline",
+                target_os = "none",
+                nilix_retpoline
+            ))
+        );
     }
 }

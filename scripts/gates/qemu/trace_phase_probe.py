@@ -169,9 +169,9 @@ def main() -> int:
                            CARGO_TARGET_DIR=str(ROOT / "kernel-target/trace-phase-probe"),
                            RUSTFLAGS=f"-C link-arg=-T{ROOT}/kernel/kernel.ld -C link-arg=-nostdlib "
                                      "-C link-arg=-static -C link-arg=-pie -C relocation-model=pie "
-                                     "-C code-model=kernel -C panic=abort")
+                                     "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline")
         build = ["cargo", "build", "--release", "--target", "x86_64-unknown-none",
-                 "-Z", "build-std=core,alloc,compiler_builtins", "--features", "trace_phase_probe"]
+                 "-Z", "build-std=core,alloc,compiler_builtins", "--features", "retpoline,trace_phase_probe"]
         with (case_dir / "kernel-build.log").open("wb") as log:
             result["build_status"] = subprocess.run(build, cwd=ROOT / "kernel", env=environment,
                                                     stdout=log, stderr=subprocess.STDOUT).returncode

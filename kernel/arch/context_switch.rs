@@ -539,7 +539,20 @@ pub unsafe extern "C" fn switch_to_user(
         "test rcx, rcx",
         "jz 7f",
         "mov rdi, r12",
-        "call rcx",
+        // Inline retpoline call to `post_switch_tail` (rcx) so this hand-written
+        // stub emits zero unmitigated indirect `call` instructions.
+        "call 71f",
+        "jmp 73f",
+        "71:",
+        "call 72f",
+        "70:",
+        "pause",
+        "lfence",
+        "jmp 70b",
+        "72:",
+        "mov qword ptr [rsp], rcx",
+        "ret",
+        "73:",
         "mov r12, rax",
         "7:",
 

@@ -7,8 +7,10 @@ license = "Apache-2.0"
 # 移除内核内部 workspace 配置，避免与顶层 workspace 冲突
 
 [features]
-mitigation_probe = ["kernel_core/mitigation_probe", "musl_test"]
+mitigation_probe = ["kernel_core/mitigation_probe", "musl_test", "retpoline"]
 default = []
+# Enable verified compiler retpoline codegen (-Z retpoline --cfg nilix_retpoline)
+retpoline = ["security/retpoline", "arch/retpoline"]
 # Enable interactive shell instead of hello test program
 shell = []
 # Enable syscall test program

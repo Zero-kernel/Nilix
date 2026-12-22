@@ -595,15 +595,6 @@ impl SecurityTest for SpectreStatusTest {
         "Check Spectre/Meltdown mitigation effectiveness"
     }
 
-    // STRICT-Q D3: TCG `qemu64` exposes no IBRS/STIBP/SSBD. Capable
-    // hardware still runs the check and reports its pass or failure.
-    fn scope(&self) -> TestScope {
-        TestScope::OutOfScope {
-            milestone: "N6",
-            reason: "no hardware Spectre mitigation on the emulated CPU; mitigation hardware is N6",
-        }
-    }
-
     fn run(&self, _ctx: &TestContext) -> TestResult {
         let status = spectre::current_cpu_status();
 
@@ -686,18 +677,12 @@ impl SecurityTest for SpectreV2RetpolineTest {
         "Verify retpoline mitigation for indirect calls"
     }
 
-    // STRICT-Q D3: retpoline and CET belong to N6.
-    fn scope(&self) -> TestScope {
-        TestScope::OutOfScope {
-            milestone: "N6",
-            reason: "compiler retpoline and its final-ELF proof are N6",
-        }
-    }
-
     fn run(&self, _ctx: &TestContext) -> TestResult {
-        TestResult::Deferred(
-            "Compiler retpoline is unsupported; no complete final-ELF transformation proof",
-        )
+        let status = spectre::current_cpu_status();
+        if (status.enhanced_ibrs && status.ibrs_enabled) || status.retpoline_compiler {
+            return TestResult::Pass;
+        }
+        TestResult::Fail("Neither eIBRS nor compiler retpoline is active")
     }
 }
 

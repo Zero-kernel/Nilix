@@ -163,6 +163,7 @@ case "$group" in
     build)
         gate build -- make build
         check usercopy -- python3 kernel/tests/usercopy_exception_table_test.py --runtime --kernel-elf esp/kernel.elf
+        check retpoline-elf -- python3 scripts/tools/retpoline_elf_oracle.py esp/kernel.elf
         ;;
     runtime)
         # The CI job downloads the normal ESP built by the build group. Local
@@ -244,9 +245,12 @@ PY
             if cargo check --manifest-path kernel/security/Cargo.toml --target x86_64-unknown-linux-gnu --features retpoline,mm/host_harness,cpu_local/host_harness --locked > "$1" 2>&1; then
                 echo "unsupported retpoline unexpectedly compiled"; exit 1
             fi
-            grep -F "retpoline is unsupported: no verified compiler transformation" "$1"
+            grep -F "retpoline feature requires verified compiler codegen" "$1"
         ' -- "$out/retpoline-negative.log"
         gate build -- make build-mitigation-probe
+        check retpoline-elf -- python3 scripts/tools/retpoline_elf_oracle.py \
+            kernel-target/mitigation/x86_64-unknown-none/release/kernel \
+            --json-out "$out/retpoline-oracle.json"
         check_guest runtime -- python3 scripts/gates/qemu/mitigation_check.py --runtime --smp 4 --timeout "$mitigation_timeout" \
             --kernel-elf kernel-target/mitigation/x86_64-unknown-none/release/kernel \
             --esp kernel-target/mitigation/esp --build-command-json kernel-target/mitigation/build-command.json \
