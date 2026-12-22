@@ -1832,8 +1832,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // multi-megabyte surfaces bypass the bounded kernel heap.
     drivers::drm_virtio_gpu::register_page_allocator(
         drivers::drm_virtio_gpu::DrmPageAllocatorHooks {
+            try_charge: |bytes| {
+                // Keep this hard charge armed for the entire backing lifetime.
+                // Its saved ancestry allows final PRIME release under a device
+                // lock without looking up the creator or taking cgroup locks.
+                let id = kernel_core::process::current_cgroup_id()?;
+                let receipt = kernel_core::cgroup::FaultMemoryCharge::try_new(id, bytes).ok()?;
+                drivers::drm_virtio_gpu::DrmMemoryCharge::try_new(receipt)
+            },
             alloc_zeroed_page: || {
-                let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
+                let frame = mm::buddy_allocator::alloc_physical_pages_no_oom(1)?;
                 let phys = frame.start_address().as_u64();
                 let va = mm::page_table::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
                 // SAFETY: freshly allocated exclusive 4 KiB physical page in direct phys map.
@@ -1852,12 +1860,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         },
     );
 
-    // Scale DRM live dumb-buffer quota to 50% of managed physical RAM on multi-GiB guests.
-    if let Some(stats) = mm::buddy_allocator::get_allocator_stats() {
-        let managed_bytes =
-            (stats.total_pages.saturating_sub(stats.reserved_pages) as u64).saturating_mul(4096);
-        drivers::drm_virtio_gpu::set_runtime_max_live_dumb_bytes(managed_bytes / 2);
-    }
+    // Do not let the hosted default override a small guest's physical limit.
+    let managed_bytes = mm::buddy_allocator::get_allocator_stats().map_or(0, |stats| {
+        (stats.total_pages.saturating_sub(stats.reserved_pages) as u64).saturating_mul(4096)
+    });
+    drivers::drm_virtio_gpu::set_runtime_max_live_dumb_bytes(managed_bytes / 2);
 
     // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
     let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
