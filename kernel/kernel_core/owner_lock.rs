@@ -24,6 +24,18 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const NO_OWNER: usize = usize::MAX;
 
+/// A remote owner may be waiting on a PT lock held across a shootdown.
+/// While IRQs are masked, acknowledge local requests without taking locks.
+/// AP admission publishes the per-CPU mailbox storage before the online bit.
+#[inline]
+pub(crate) fn spin_wait_for_owner() {
+    #[cfg(target_os = "none")]
+    if !x86_64::instructions::interrupts::are_enabled() && cpu_local::num_online_cpus() > 1 {
+        mm::tlb_shootdown::drain_local_mailbox_if_pending();
+    }
+    core::hint::spin_loop();
+}
+
 /// Start of the kernel half. A user GS base is always below the user-half
 /// top (`validate_user_segment_base`); every `SYSCALL_PERCPU` slot is above.
 #[cfg(target_os = "none")]
@@ -145,7 +157,7 @@ impl<T: ?Sized> OwnerCpuMutex<T> {
                 return OwnerCpuMutexGuard { lock: self };
             }
             while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
+                spin_wait_for_owner();
             }
         }
     }
@@ -351,7 +363,7 @@ impl<T: ?Sized> OwnerCpuRwLock<T> {
 
         loop {
             while self.writer_active.load(Ordering::Acquire) {
-                core::hint::spin_loop();
+                spin_wait_for_owner();
             }
             // Dekker store-load ordering: SeqCst increment before SeqCst load of
             // writer_active. Bounded by active read depth; paired 1:1 with Drop.
@@ -363,7 +375,7 @@ impl<T: ?Sized> OwnerCpuRwLock<T> {
                 return OwnerCpuRwReadGuard { lock: self, cpu };
             }
             self.readers[cpu].count.fetch_sub(1, Ordering::Release);
-            core::hint::spin_loop();
+            spin_wait_for_owner();
         }
     }
 
@@ -413,7 +425,7 @@ impl<T: ?Sized> OwnerCpuRwLock<T> {
             let cpu = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             while self.readers[cpu].count.load(Ordering::SeqCst) != 0 {
-                core::hint::spin_loop();
+                spin_wait_for_owner();
             }
         }
         OwnerCpuRwWriteGuard {

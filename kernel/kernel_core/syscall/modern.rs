@@ -442,46 +442,57 @@ pub(super) fn rseq_on_syscall_return(pid: ProcessId) {
     }
 }
 
+/// A deferred SIGSEGV for the task returning from an IRQ. Carry only the
+/// task ID so both the PCB and the address space are released on error
+/// before the IRQ-enabled return path may terminate the current task.
+#[derive(Debug)]
+pub struct IrqRseqFault(pub(super) ProcessId);
+
+impl IrqRseqFault {
+    /// Consume the fault before any scheduling in the IRQ-enabled exit path.
+    pub fn into_current_target(self, current: Option<ProcessId>) -> Option<ProcessId> {
+        current.filter(|&pid| pid == self.0)
+    }
+}
+
 /// Non-blocking IRQ-return `rseq(2)` hook for pure Ring-3 threads that
 /// migrated CPUs on timer preemption without issuing a syscall or receiving a
 /// signal.
 ///
 /// Uses an all-`try_lock` call graph (safe in IRQ context) and short-circuits
 /// with a single relaxed atomic load when no thread has registered `rseq`.
-/// Returns `Some(new_rip)` if an active critical section was aborted.
-pub fn try_rseq_on_irq_return(pid: ProcessId, mut user_rip: u64) -> Option<u64> {
+/// Returns `Ok(Some(new_rip))` if an active critical section was aborted.
+/// An invalid rseq area requires SIGSEGV once the caller restores IRQs.
+pub fn try_rseq_on_irq_return(
+    pid: ProcessId,
+    mut user_rip: u64,
+) -> Result<Option<u64>, IrqRseqFault> {
     if !ANY_RSEQ_REGISTERED.load(Ordering::Relaxed) {
-        return None;
+        return Ok(None);
     }
-    let proc_arc = match crate::process::try_get_process(pid) {
-        Some(Some(arc)) => arc,
-        _ => return None,
+    let Some(Some(proc_arc)) = crate::process::try_get_process(pid) else {
+        return Ok(None);
     };
     let cur_cpu = current_rseq_cpu_id();
     let (rseq_addr, rseq_sig) = {
-        let proc = proc_arc.try_lock()?;
+        let Some(proc) = proc_arc.try_lock() else {
+            return Ok(None);
+        };
         if proc.rseq_addr == 0
             || proc.rseq_last_cpu == cur_cpu
             || proc.exec_in_progress
             || proc.pending_kill.load(Ordering::Acquire)
         {
-            return None;
+            return Ok(None);
         }
         (proc.rseq_addr, proc.rseq_sig)
     };
-    match rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut user_rip) {
-        Ok(aborted) => {
-            if let Some(mut proc) = proc_arc.try_lock() {
-                proc.rseq_last_cpu = cur_cpu;
-            }
-            aborted.then_some(user_rip)
-        }
-        Err(()) => {
-            let _ = crate::signal::send_signal_kernel(pid, crate::signal::Signal::SIGSEGV);
-            crate::request_resched_from_irq();
-            None
-        }
+    let aborted = rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut user_rip)
+        .map_err(|()| IrqRseqFault(pid))?;
+    if let Some(mut proc) = proc_arc.try_lock() {
+        proc.rseq_last_cpu = cur_cpu;
     }
+    Ok(aborted.then_some(user_rip))
 }
 
 #[cfg(test)]
@@ -557,6 +568,14 @@ mod modern_syscall_tests {
             validate_and_apply_membarrier(1 << 20, 0, &mut state),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn irq_rseq_fault_targets_only_the_interrupted_task() {
+        assert!(!core::mem::needs_drop::<IrqRseqFault>());
+        assert_eq!(IrqRseqFault(7).into_current_target(Some(7)), Some(7));
+        assert_eq!(IrqRseqFault(7).into_current_target(Some(8)), None);
+        assert_eq!(IrqRseqFault(7).into_current_target(None), None);
     }
 
     #[test]

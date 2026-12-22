@@ -4422,6 +4422,7 @@ extern "C" fn timer_irq_exit_user(
         }
     }
 
+    let mut rseq_update = Ok(None);
     let mut irq_signal_post: Option<(
         kernel_core::process::ProcessId,
         bool,
@@ -4490,7 +4491,7 @@ extern "C" fn timer_irq_exit_user(
                     }
 
                     // Try to deliver (all-try_lock call graph, FIX A).
-                    if let Some(redir) = kernel_core::syscall::try_deliver_signal_on_irq_return(
+                    let delivery = kernel_core::syscall::try_deliver_signal_on_irq_return(
                         pid as u64,
                         rip,
                         rsp,
@@ -4511,7 +4512,8 @@ extern "C" fn timer_irq_exit_user(
                         r14,
                         r15,
                         &fpu_state.0,
-                    ) {
+                    );
+                    if let Ok(Some(redir)) = delivery {
                         // Delivery succeeded — redirect the interrupted context and
                         // install x86-64 signal-handler ABI args (rdi/rsi/rdx).
                         gpr.rax = 0;
@@ -4540,12 +4542,10 @@ extern "C" fn timer_irq_exit_user(
                         // Do NOT call request_resched_from_irq — we just redirected the return.
                         // Fall through to irq_restore_fpu and IRETQ.
                     } else {
-                        // Delivery deferred — refresh rseq on CPU migration if active, then reschedule.
-                        if let Some(new_rip) =
-                            kernel_core::syscall::try_rseq_on_irq_return(pid, rip)
-                        {
-                            stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
-                        }
+                        // Only deferred delivery needs a migration check. A
+                        // failed signal-time fixup already owes one SIGSEGV.
+                        rseq_update = delivery
+                            .and_then(|_| kernel_core::syscall::try_rseq_on_irq_return(pid, rip));
                         kernel_core::request_resched_from_irq();
                     }
                 } else {
@@ -4560,16 +4560,18 @@ extern "C" fn timer_irq_exit_user(
             // and abort any active rseq critical section on cross-CPU migration.
             if !retry_pending_exit {
                 if let Some(pid) = kernel_core::process::current_pid() {
-                    if let Some(new_rip) = kernel_core::syscall::try_rseq_on_irq_return(
+                    rseq_update = kernel_core::syscall::try_rseq_on_irq_return(
                         pid,
                         stack_frame.instruction_pointer.as_u64(),
-                    ) {
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
-                    }
+                    );
                 }
             }
             kernel_core::request_resched_from_irq();
         }
+    }
+
+    if let Ok(Some(new_rip)) = rseq_update {
+        stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
     }
 
     // VT-d fault progress: a syscall-free Ring-3 workload must not starve
@@ -4584,6 +4586,17 @@ extern "C" fn timer_irq_exit_user(
         debug_assert!(!x86_interrupts::are_enabled());
         x86_interrupts::enable();
         debug_assert!(x86_interrupts::are_enabled());
+        // Back on the task stack with kernel GS/CR3. The IRQ hooks have
+        // dropped all PCB and MM references. Send before any callback or
+        // schedule, as a fatal default action may never return.
+        if let Err(fault) = rseq_update {
+            if let Some(pid) = fault.into_current_target(current_pid()) {
+                let _ = kernel_core::signal::send_signal_kernel(
+                    pid,
+                    kernel_core::signal::Signal::SIGSEGV,
+                );
+            }
+        }
         kernel_core::drain_requested_soft_progress();
         if let Some((sig_pid, retarget_shared, promote_frame)) = irq_signal_post {
             kernel_core::syscall::finish_irq_signal_delivery(

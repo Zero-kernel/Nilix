@@ -261,7 +261,7 @@ pub use memory::{
 pub(crate) use memory::{
     release_contiguous_2m_huge_span, split_huge_pages_in_range, split_huge_pages_in_range_gen,
 };
-pub use modern::try_rseq_on_irq_return;
+pub use modern::{try_rseq_on_irq_return, IrqRseqFault};
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;
 pub use ptrace::{
