@@ -27,7 +27,7 @@ use crate::memory::{
 
 #[path = "heap_uid.rs"]
 mod uid;
-pub use uid::{UID_BLOCKING_IO_BYTES, UID_HEAP_BYTES, UID_NON_EXEC_BYTES};
+pub use uid::{FutexBucketSlot, UID_BLOCKING_IO_BYTES, UID_HEAP_BYTES, UID_NON_EXEC_BYTES};
 
 /// Space left to boot-only and not-yet-migrated kernel internals in the normal
 /// arena.  It is separate from the physically isolated emergency arena.
