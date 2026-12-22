@@ -729,12 +729,12 @@ const fn build_default_uts_bytes() -> [u8; 390] {
         }
     }
     let mut out = [0u8; 390];
-    put_field(&mut out, 0, b"Zero-OS");
-    put_field(&mut out, 65, b"zero-node");
-    put_field(&mut out, 130, b"0.6.5");
-    put_field(&mut out, 195, b"Security Foundation Phase A");
+    put_field(&mut out, 0, crate::uts_namespace::NILIX_UTS_SYSNAME);
+    put_field(&mut out, 65, crate::uts_namespace::NILIX_UTS_NODENAME);
+    put_field(&mut out, 130, crate::uts_namespace::NILIX_UTS_RELEASE);
+    put_field(&mut out, 195, crate::uts_namespace::NILIX_UTS_VERSION);
     put_field(&mut out, 260, b"x86_64");
-    put_field(&mut out, 325, b"(none)");
+    put_field(&mut out, 325, crate::uts_namespace::NILIX_UTS_DOMAINNAME);
     out
 }
 

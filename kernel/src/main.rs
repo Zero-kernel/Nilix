@@ -505,7 +505,7 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     }
 
     klog_always!("==============================");
-    klog_always!("  Zero-OS Microkernel v0.1");
+    klog_always!("  Zero-OS Microkernel v1.6.0");
     klog_always!("==============================");
     klog_always!();
 

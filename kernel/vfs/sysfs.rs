@@ -708,10 +708,10 @@ impl SysFsInode {
                         let _ = writeln!(out, "Linux");
                     }
                     KernelAttr::OsRelease => {
-                        let _ = writeln!(out, "6.6.0-nilix");
+                        let _ = writeln!(out, "6.12.0-nilix");
                     }
                     KernelAttr::Version => {
-                        let _ = writeln!(out, "#1 SMP Nilix Microkernel");
+                        let _ = writeln!(out, "#1 SMP PREEMPT_DYNAMIC Nilix 1.6.0");
                     }
                     KernelAttr::AuditSink => {
                         if let Some(st) = kernel_core::durable_audit_sink_stats() {
