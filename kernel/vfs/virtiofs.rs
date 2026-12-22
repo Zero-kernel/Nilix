@@ -145,14 +145,15 @@ impl VirtioFsCore {
         if nodeid == FUSE_ROOT_ID || nlookup == 0 {
             return;
         }
-        let (uid, gid, pid) = caller_fuse_creds();
-        let frame = {
-            let mut sess = self.session.lock();
-            sess.build_forget_request(nodeid, uid, gid, pid, nlookup)
-        };
-        if let Ok(req_frame) = frame {
-            let _ = self.transport.submit_fuse_forget(&req_frame);
-        }
+        let creds = caller_fuse_creds();
+        let header =
+            self.session
+                .lock()
+                .detached_header(drivers::virtio_fs::FUSE_FORGET, nodeid, creds, 48);
+        let mut frame = [0u8; 48];
+        frame[..40].copy_from_slice(&header.encode());
+        frame[40..].copy_from_slice(&nlookup.to_le_bytes());
+        let _ = self.transport.submit_fuse_forget(&frame);
     }
 
     fn fuse_open_with_opcode(
@@ -173,10 +174,16 @@ impl VirtioFsCore {
     }
 
     fn fuse_release_with_opcode(&self, opcode: u32, nodeid: u64, fh: u64, open_flags: u32) {
-        let mut body = [0u8; 24];
-        body[0..8].copy_from_slice(&fh.to_le_bytes());
-        body[8..12].copy_from_slice(&open_flags.to_le_bytes());
-        let _ = self.round_trip_fuse(opcode, nodeid, &body);
+        let creds = caller_fuse_creds();
+        let header = self
+            .session
+            .lock()
+            .detached_header(opcode, nodeid, creds, 64);
+        let mut frame = [0u8; 64];
+        frame[..40].copy_from_slice(&header.encode());
+        frame[40..48].copy_from_slice(&fh.to_le_bytes());
+        frame[48..52].copy_from_slice(&open_flags.to_le_bytes());
+        let _ = self.transport.submit_fuse_release(&frame);
     }
 
     fn fuse_fsync_with_opcode(&self, opcode: u32, nodeid: u64, fh: u64) -> Result<(), FsError> {
@@ -835,6 +842,15 @@ impl Inode for VirtioFsOpenDirInode {
     }
 }
 
+/// Loop devices can also be bound without a mount handle. Never put a
+/// daemon-backed operation under a synchronous block caller's spinlock.
+pub(crate) fn is_virtiofs_inode(inode: &dyn Inode) -> bool {
+    let node = inode.as_any();
+    node.is::<VirtioFsInode>()
+        || node.is::<VirtioFsOpenInode>()
+        || node.is::<VirtioFsOpenDirInode>()
+}
+
 /// Execute per-handle `FUSE_FSYNC` / `FUSE_FSYNCDIR` directly for `fsync(2)` on
 /// an open VirtIO-FS file or directory without falling through to filesystem-wide
 /// `FUSE_SYNCFS` (which requires FUSE 7.34+).
@@ -1065,6 +1081,11 @@ impl VirtioFs {
 }
 
 impl FileSystem for VirtioFs {
+    // VFS must release topology and mount guards before contacting virtiofsd.
+    fn is_userspace_blocking(&self) -> bool {
+        true
+    }
+
     fn fs_id(&self) -> u64 {
         self.fs_id
     }
@@ -1537,6 +1558,8 @@ mod tests {
         register_virtio_fs_transport(mock.clone());
         let fs = VirtioFs::try_new("hostshare").expect("mount virtiofs with live transport");
         assert_eq!(fs.fs_type(), "virtiofs");
+        assert!(fs.is_userspace_blocking());
+        assert!(is_virtiofs_inode(fs.root_inode().as_ref()));
         assert_eq!(fs.tag(), "hostshare");
         assert_eq!(fs.core.session.lock().negotiated_major, 7);
         assert_eq!(fs.core.session.lock().negotiated_minor, 31);

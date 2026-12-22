@@ -211,6 +211,29 @@ impl VirtioFsSession {
         Ok((unique, frame))
     }
 
+    /// Allocate a wire ID without a reply waiter or heap allocation on Drop.
+    pub fn detached_header(
+        &mut self,
+        opcode: u32,
+        nodeid: u64,
+        creds: (u32, u32, u32),
+        len: u32,
+    ) -> FuseInHeader {
+        let unique = self.next_unique;
+        self.next_unique = self.next_unique.saturating_add(1);
+        let (uid, gid, pid) = creds;
+        FuseInHeader {
+            len,
+            opcode,
+            unique,
+            nodeid,
+            uid,
+            gid,
+            pid,
+            padding: 0,
+        }
+    }
+
     /// Build a one-way `FUSE_FORGET` request (`FuseInHeader || fuse_forget_in`)
     /// without allocating an in-flight response slot (FUSE_FORGET has no reply).
     pub fn build_forget_request(
@@ -221,18 +244,7 @@ impl VirtioFsSession {
         pid: u32,
         nlookup: u64,
     ) -> Result<Vec<u8>, ()> {
-        let unique = self.next_unique;
-        self.next_unique = self.next_unique.saturating_add(1);
-        let hdr = FuseInHeader {
-            len: 48,
-            opcode: FUSE_FORGET,
-            unique,
-            nodeid,
-            uid,
-            gid,
-            pid,
-            padding: 0,
-        };
+        let hdr = self.detached_header(FUSE_FORGET, nodeid, (uid, gid, pid), 48);
         let mut frame = Vec::new();
         frame.try_reserve_exact(48).map_err(|_| ())?;
         frame.extend_from_slice(&hdr.encode());
@@ -323,6 +335,11 @@ pub trait VirtioFsTransport: Send + Sync {
     /// Submit one serialized FUSE request (`FuseInHeader || body`) and return the
     /// complete serialized FUSE response (`FuseOutHeader || body`).
     fn submit_fuse_request(&self, req_frame: &[u8]) -> Result<Vec<u8>, ()>;
+    /// Drop does not consume a RELEASE response. PCI can retain the reply
+    /// buffer until completion and let the closing task return immediately.
+    fn submit_fuse_release(&self, req_frame: &[u8]) -> Result<(), ()> {
+        self.submit_fuse_request(req_frame).map(|_| ())
+    }
     /// Submit a one-way `FUSE_FORGET` frame (no reply expected, transmitted on the
     /// VirtIO-FS hiprio queue per VirtIO Spec §5.11.6).
     fn submit_fuse_forget(&self, _req_frame: &[u8]) -> Result<(), ()> {
