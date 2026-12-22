@@ -977,12 +977,23 @@ fn set_frame_binding_inner(frame_ptr: u64, owner_pid: u64) {
     }
 }
 
+/// Hardware debug register state stored in `SyscallPerCpu::dr_dirty`:
+/// - `0` (`DR_STATE_CLEAN`): hardware `DR0..DR3`, `DR6`, `DR7` are zero.
+/// - `1` (`DR_STATE_DIRTY_SCRUB`): hardware DRs need scrubbing on the next
+///   syscall entry or context switch-out.
+/// - `2` (`DR_STATE_USER_ACTIVE`): current Ring-3 task has validated ptrace
+///   hardware breakpoints/watchpoints armed in `DR0..DR3`/`DR7`; kept armed
+///   across syscalls and scrubbed automatically on context switch-out (`!= 0`).
+pub const DR_STATE_CLEAN: u64 = 0;
+pub const DR_STATE_DIRTY_SCRUB: u64 = 1;
+pub const DR_STATE_USER_ACTIVE: u64 = 2;
+
 /// Mark this CPU's hardware debug registers (`DR0..DR3`, `DR6`, `DR7`) dirty so
 /// the next syscall entry or context switch scrubs them to zero.
 ///
-/// Called from the `#DB` exception handler (the only hardware event by which
-/// Ring-3 execution can cause `DR6` to become non-zero) and any future code that
-/// programs hardware breakpoints.
+/// Only transitions `DR_STATE_CLEAN (0) -> DR_STATE_DIRTY_SCRUB (1)` so active
+/// user ptrace watchpoints (`DR_STATE_USER_ACTIVE == 2`) are not prematurely
+/// scrubbed on unrelated syscalls (context switch-out still scrubs any `!= 0`).
 #[inline]
 pub fn mark_debug_regs_dirty() {
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -990,8 +1001,75 @@ pub fn mark_debug_regs_dirty() {
         if cpu_id < SYSCALL_MAX_CPUS {
             // SAFETY: single-writer per CPU with interrupts disabled.
             unsafe {
-                SYSCALL_PERCPU[cpu_id].dr_dirty = 1;
+                if SYSCALL_PERCPU[cpu_id].dr_dirty == DR_STATE_CLEAN {
+                    SYSCALL_PERCPU[cpu_id].dr_dirty = DR_STATE_DIRTY_SCRUB;
+                }
             }
+        }
+    });
+}
+
+/// Apply (`Some`) or scrub (`None`) the current CPU's hardware debug registers
+/// (`DR0..DR3`, `DR6`, `DR7`) for the running Ring-3 task.
+///
+/// Disarms `DR7` before writing `DR0..DR3` so no transient half-updated
+/// breakpoint can fire, and sets `dr_dirty = DR_STATE_USER_ACTIVE (2)` when
+/// armed so context switch-out (`cmp gs:[percpu_dr_dirty], 0`) unconditionally
+/// scrubs hardware DRs before switching to another task.
+pub fn apply_user_debug_regs(regs: Option<kernel_core::process::ActiveDebugRegs>) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu_id = cpu_local::current_cpu_id();
+        if cpu_id >= SYSCALL_MAX_CPUS {
+            return;
+        }
+        #[cfg(target_os = "none")]
+        unsafe {
+            match regs {
+                Some(active) => {
+                    let zero = 0u64;
+                    asm!(
+                        "mov dr7, {zero}",
+                        "mov dr0, {d0}",
+                        "mov dr1, {d1}",
+                        "mov dr2, {d2}",
+                        "mov dr3, {d3}",
+                        "mov dr6, {zero}",
+                        "mov dr7, {d7}",
+                        zero = in(reg) zero,
+                        d0 = in(reg) active.dr[0],
+                        d1 = in(reg) active.dr[1],
+                        d2 = in(reg) active.dr[2],
+                        d3 = in(reg) active.dr[3],
+                        d7 = in(reg) active.dr7,
+                        options(nostack),
+                    );
+                    SYSCALL_PERCPU[cpu_id].dr_dirty = DR_STATE_USER_ACTIVE;
+                }
+                None => {
+                    if SYSCALL_PERCPU[cpu_id].dr_dirty != DR_STATE_CLEAN {
+                        asm!(
+                            "xor eax, eax",
+                            "mov dr7, rax",
+                            "mov dr0, rax",
+                            "mov dr1, rax",
+                            "mov dr2, rax",
+                            "mov dr3, rax",
+                            "mov dr6, rax",
+                            out("rax") _,
+                            options(nostack),
+                        );
+                        SYSCALL_PERCPU[cpu_id].dr_dirty = DR_STATE_CLEAN;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        unsafe {
+            SYSCALL_PERCPU[cpu_id].dr_dirty = if regs.is_some() {
+                DR_STATE_USER_ACTIVE
+            } else {
+                DR_STATE_CLEAN
+            };
         }
     });
 }
@@ -1071,6 +1149,7 @@ pub fn register_frame_callback() {
     // The FS/GS staging writer used by arch_prctl (W3) and exec TLS reset (W4)
     // in kernel_core (which cannot depend on arch directly).
     kernel_core::syscall::register_stage_pending_tls_bases_callback(stage_pending_tls_bases);
+    kernel_core::syscall::register_sync_current_debug_regs_callback(apply_user_debug_regs);
 }
 
 /// Initialize per-CPU syscall metadata and kernel GS base.
@@ -1204,15 +1283,15 @@ unsafe fn scrub_debug_regs_if_dirty() {
         off = const PERCPU_DR_DIRTY_OFFSET,
         options(nostack, readonly, preserves_flags),
     );
-    if dirty != 0 {
+    if dirty == DR_STATE_DIRTY_SCRUB {
         asm!(
             "xor eax, eax",
+            "mov dr7, rax",
             "mov dr0, rax",
             "mov dr1, rax",
             "mov dr2, rax",
             "mov dr3, rax",
             "mov dr6, rax",
-            "mov dr7, rax",
             "mov qword ptr gs:[{off}], rax",
             off = const PERCPU_DR_DIRTY_OFFSET,
             out("rax") _,
@@ -1542,8 +1621,8 @@ unsafe extern "C" fn syscall_iretq_trampoline(
 #[no_mangle]
 extern "C" fn syscall_get_kernel_rsp0_preserve() -> u64 {
     core::arch::naked_asm!(
-        "cmp qword ptr gs:[{percpu_dr_dirty}], 0",
-        "jne 2f",
+        "cmp qword ptr gs:[{percpu_dr_dirty}], 1",
+        "je 2f",
         "mov rax, qword ptr gs:[{percpu_kernel_rsp0}]",
         "test rax, rax",
         "jz 2f",

@@ -229,6 +229,7 @@ pub const MAX_QUEUED_RT_SIGNALS: usize = 1024;
 /// Linux x86-64 `SIGTRAP` `si_code` values for hardware/software traps.
 pub const TRAP_BRKPT: i32 = 1;
 pub const TRAP_TRACE: i32 = 2;
+pub const TRAP_HWBKPT: i32 = 4;
 
 /// Linux x86-64 `SIGSEGV` / `SIGBUS` `si_code` values for memory faults.
 pub const SEGV_MAPERR: i32 = 1;
@@ -449,7 +450,9 @@ impl SigInfo {
         };
         let errno = rd_i32(4);
         let code = rd_i32(8);
-        if sig == Signal::SIGTRAP.0 as i32 && (code == TRAP_BRKPT || code == TRAP_TRACE) {
+        if sig == Signal::SIGTRAP.0 as i32
+            && (code == TRAP_BRKPT || code == TRAP_TRACE || code == TRAP_HWBKPT)
+        {
             Self {
                 signo: sig,
                 errno,

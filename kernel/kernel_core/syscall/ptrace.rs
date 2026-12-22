@@ -16,7 +16,7 @@ use crate::process::{
     try_mark_job_control_stopped_locked, wait_should_abort, Process, ProcessArc, ProcessId,
     ProcessState,
 };
-use crate::signal::{Signal, TRAP_TRACE};
+use crate::signal::{Signal, TRAP_HWBKPT, TRAP_TRACE};
 use crate::usercopy::MMAP_MIN_ADDR;
 use alloc::sync::Arc;
 use core::mem::size_of;
@@ -140,7 +140,177 @@ const CAP_SYS_PTRACE_BIT: u64 = 1u64 << 19;
 /// Exact Linux x86-64 `struct user_regs_struct` (27 × u64 = 216 bytes).
 const USER_REGS_COUNT: usize = 27;
 const USER_REGS_BYTES: usize = USER_REGS_COUNT * 8;
-const USER_STRUCT_MAX_BYTES: u64 = 912;
+const USER_DEBUGREG_OFFSET: u64 = 848; // offsetof(struct user, u_debugreg) on Linux x86-64
+const USER_DEBUGREG_COUNT: u64 = 8;
+const USER_DEBUGREG_END: u64 = USER_DEBUGREG_OFFSET + USER_DEBUGREG_COUNT * 8; // 912
+const USER_STRUCT_MAX_BYTES: u64 = USER_DEBUGREG_END;
+const USER_DEBUG_SPACE_TOP: u64 = 0x0000_8000_0000_0000;
+const RFLAGS_RF: u64 = 1 << 16;
+const DR6_BS: u64 = 1 << 14;
+const DR7_GD: u64 = 1 << 13;
+const DR7_RESERVED_1: u64 = 1 << 10;
+
+#[inline]
+const fn debugreg_len_bytes(len_bits: u64) -> u64 {
+    match len_bits & 0x3 {
+        0b00 => 1,
+        0b01 => 2,
+        0b10 => 8, // Intel SDM Vol. 3B Table 18-1: 8-byte watchpoint in 64-bit mode
+        _ => 4,
+    }
+}
+
+/// Validate a Ring-3 hardware breakpoint/watchpoint address and slot control
+/// fields against canonical user-space bounds (`[addr, addr + len) <= USER_DEBUG_SPACE_TOP`).
+fn validate_debug_addr_and_slot(
+    addr: u64,
+    enabled: bool,
+    rw: u64,
+    len_bits: u64,
+) -> Result<(), SyscallError> {
+    if addr >= USER_DEBUG_SPACE_TOP {
+        return Err(SyscallError::EIO);
+    }
+    if enabled {
+        if rw == 0b10 {
+            // I/O port breakpoints require CR4.DE and are forbidden for Ring 3.
+            return Err(SyscallError::EIO);
+        }
+        if rw == 0b00 && (len_bits & 0x3) != 0b00 {
+            // Intel SDM: instruction execution breakpoints require LEN == 00 (1 byte).
+            return Err(SyscallError::EIO);
+        }
+        let len = debugreg_len_bytes(len_bits);
+        let end = addr.checked_add(len).ok_or(SyscallError::EIO)?;
+        if end > USER_DEBUG_SPACE_TOP {
+            return Err(SyscallError::EIO);
+        }
+    }
+    Ok(())
+}
+
+/// Validate and normalize a user-supplied `DR7` control value:
+/// - Rejects upper 32 bits (`>= 2^32`) and `GD` (bit 13).
+/// - Rejects I/O breakpoints (`RW == 10`) and invalid exec lengths (`RW == 00, LEN != 00`)
+///   on any enabled slot.
+/// - Normalizes global enables (`G0..G3`) to local enables (`L0..L3`) and strips
+///   `LE`/`GE`/reserved bits, preserving `RW`/`LEN` fields and setting architectural bit 10
+///   whenever any slot is enabled.
+fn sanitize_dr7(raw: u64) -> Result<u64, SyscallError> {
+    if (raw >> 32) != 0 || (raw & DR7_GD) != 0 {
+        return Err(SyscallError::EIO);
+    }
+    let mut clean: u64 = 0;
+    let mut any_enabled = false;
+    for i in 0..4usize {
+        let local = (raw >> (i * 2)) & 1;
+        let global = (raw >> (i * 2 + 1)) & 1;
+        let enabled = (local | global) != 0;
+        let rw = (raw >> (16 + i * 4)) & 0x3;
+        let len_bits = (raw >> (18 + i * 4)) & 0x3;
+        if enabled {
+            if rw == 0b10 {
+                return Err(SyscallError::EIO);
+            }
+            if rw == 0b00 && len_bits != 0 {
+                return Err(SyscallError::EIO);
+            }
+            clean |= 1u64 << (i * 2); // normalize G_i -> L_i
+            any_enabled = true;
+        }
+        clean |= (rw << (16 + i * 4)) | (len_bits << (18 + i * 4));
+    }
+    if any_enabled {
+        clean |= DR7_RESERVED_1;
+    }
+    Ok(clean)
+}
+
+fn peek_tracee_debugreg(t: &Process, dr_idx: usize) -> Result<u64, SyscallError> {
+    if dr_idx == 4 || dr_idx == 5 || dr_idx >= 8 {
+        return Err(SyscallError::EIO);
+    }
+    let Some(dr) = t.debug_regs.as_deref() else {
+        return Ok(0);
+    };
+    match dr_idx {
+        0..=3 => Ok(dr.dr[dr_idx]),
+        6 => Ok(dr.dr6),
+        7 => Ok(dr.dr7),
+        _ => Err(SyscallError::EIO),
+    }
+}
+
+fn poke_tracee_debugreg(t: &mut Process, dr_idx: usize, data: u64) -> Result<(), SyscallError> {
+    if dr_idx == 4 || dr_idx == 5 || dr_idx >= 8 {
+        return Err(SyscallError::EIO);
+    }
+    let mut next = t.debug_regs.as_deref().copied().unwrap_or_default();
+    match dr_idx {
+        0..=3 => {
+            let enabled = ((next.dr7 >> (dr_idx * 2)) & 0x3) != 0;
+            let rw = (next.dr7 >> (16 + dr_idx * 4)) & 0x3;
+            let len_bits = (next.dr7 >> (18 + dr_idx * 4)) & 0x3;
+            validate_debug_addr_and_slot(data, enabled, rw, len_bits)?;
+            next.dr[dr_idx] = data;
+        }
+        6 => {
+            if data > u32::MAX as u64 {
+                return Err(SyscallError::EIO);
+            }
+            next.dr6 = data;
+        }
+        7 => {
+            let clean_dr7 = sanitize_dr7(data)?;
+            for i in 0..4usize {
+                if ((clean_dr7 >> (i * 2)) & 0x3) != 0 {
+                    let rw = (clean_dr7 >> (16 + i * 4)) & 0x3;
+                    let len_bits = (clean_dr7 >> (18 + i * 4)) & 0x3;
+                    validate_debug_addr_and_slot(next.dr[i], true, rw, len_bits)?;
+                }
+            }
+            next.dr7 = clean_dr7;
+        }
+        _ => return Err(SyscallError::EIO),
+    }
+    if next == crate::process::DebugRegs::default() {
+        t.debug_regs = None;
+    } else if let Some(slot) = t.debug_regs.as_deref_mut() {
+        *slot = next;
+    } else {
+        let boxed = alloc::boxed::Box::try_new(next).map_err(|_| SyscallError::ENOMEM)?;
+        t.debug_regs = Some(boxed);
+    }
+    Ok(())
+}
+
+/// Filter hardware `DR6` status bits against enabled `DR7` slots (Intel SDM §18.2.3),
+/// update `dr.dr6`, and return `Some((bp_addr, is_exec_bp))` if any enabled hardware
+/// breakpoint/watchpoint fired.
+fn classify_hw_debug_hit(dr: &mut crate::process::DebugRegs, raw_dr6: u64) -> Option<(u64, bool)> {
+    let mut enabled_mask = 0u64;
+    for i in 0..4usize {
+        if ((dr.dr7 >> (i * 2)) & 0x3) != 0 {
+            enabled_mask |= 1u64 << i;
+        }
+    }
+    let matched_mask = (raw_dr6 & 0x0f) & enabled_mask;
+    dr.dr6 = (raw_dr6 & DR6_BS) | matched_mask;
+    if matched_mask == 0 {
+        return None;
+    }
+    let slot = matched_mask.trailing_zeros() as usize;
+    let mut any_exec = false;
+    for i in 0..4usize {
+        if (matched_mask & (1u64 << i)) != 0 {
+            let rw = (dr.dr7 >> (16 + i * 4)) & 0x3;
+            if rw == 0b00 {
+                any_exec = true;
+            }
+        }
+    }
+    Some((dr.dr[slot], any_exec))
+}
 
 /// Linux `PTRACE_GETREGS` / `PTRACE_SETREGS` wire representation (`[u64; 27]`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -2187,14 +2357,15 @@ fn park_tracee_in_ptrace_stop(
         // this CPU even when the tracer resumed us before `switch_context` ran,
         // and clear the finished stop's event message unless a new stop is armed.
         if let Some(proc_arc) = get_process(pid) {
-            let (fs_base, gs_base) = {
+            let (fs_base, gs_base, active_dr) = {
                 let mut proc = proc_arc.lock();
                 if !proc.ptrace_stopped && proc.ptrace_request_stop_sig == 0 {
                     proc.ptrace_eventmsg = 0;
                 }
-                (proc.fs_base, proc.gs_base)
+                (proc.fs_base, proc.gs_base, proc.active_debug_regs())
             };
             stage_pending_tls_bases(fs_base, gs_base);
+            sync_current_debug_regs(active_dr);
         }
     }
     PendingStopPark::Committed(fatal)
@@ -2292,14 +2463,15 @@ fn park_pending_ptrace_request_stop(
     let fatal = crate::process::wait_for_ptrace_resume(pid, generation);
     if fatal.is_none() {
         if let Some(proc_arc) = get_process(pid) {
-            let (fs_base, gs_base) = {
+            let (fs_base, gs_base, active_dr) = {
                 let mut proc = proc_arc.lock();
                 if !proc.ptrace_stopped && proc.ptrace_request_stop_sig == 0 {
                     proc.ptrace_eventmsg = 0;
                 }
-                (proc.fs_base, proc.gs_base)
+                (proc.fs_base, proc.gs_base, proc.active_debug_regs())
             };
             stage_pending_tls_bases(fs_base, gs_base);
+            sync_current_debug_regs(active_dr);
         }
     }
     PendingStopPark::Committed(fatal)
@@ -3043,6 +3215,9 @@ pub(crate) fn maybe_ptrace_syscall_exit_stop(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ring3TrapKind {
     DebugSingleStep,
+    HardwareBreakpoint {
+        bp_addr: u64,
+    },
     Breakpoint,
     Fault {
         sig: Signal,
@@ -3119,6 +3294,23 @@ fn park_ring3_interrupt_stop(
                     0u8,
                     Some(make_ptrace_trap_siginfo(TRAP_TRACE, *rip)),
                     !was_kernel_single_step,
+                    None,
+                )
+            }
+            Ring3TrapKind::HardwareBreakpoint { bp_addr } => {
+                // If PTRACE_SINGLESTEP was simultaneously active over this
+                // instruction, clear kernel-forced TF so resume doesn't keep
+                // stepping unexpectedly.
+                proc.ptrace_single_step = false;
+                if proc.ptrace_forced_tf {
+                    proc.ptrace_forced_tf = false;
+                    *rflags &= !RFLAGS_TF;
+                }
+                (
+                    Signal::SIGTRAP.as_u8(),
+                    0u8,
+                    Some(make_ptrace_trap_siginfo(TRAP_HWBKPT, bp_addr)),
+                    false,
                     None,
                 )
             }
@@ -3458,7 +3650,7 @@ fn finish_ring3_injected_signal(
         PostAction::None | PostAction::Handler => {}
     }
 
-    let (fs_base, gs_base, new_rip_rflags) = {
+    let (fs_base, gs_base, active_dr, new_rip_rflags) = {
         let Some(proc_arc) = get_process(pid) else {
             return PtraceTrapOutcome::Resumed;
         };
@@ -3466,13 +3658,14 @@ fn finish_ring3_injected_signal(
         proc.saved_frame_ptr = prev_frame_ptr;
         proc.saved_frame_owner = prev_frame_owner;
         let rr = proc.ptrace_irq_rip_rflags.take_irq();
-        (proc.fs_base, proc.gs_base, rr)
+        (proc.fs_base, proc.gs_base, proc.active_debug_regs(), rr)
     };
     if let Some((new_rip, new_rflags)) = new_rip_rflags {
         *rip = new_rip;
         *rflags = new_rflags;
     }
     stage_pending_tls_bases(fs_base, gs_base);
+    sync_current_debug_regs(active_dr);
     if matches!(action, PostAction::Handler) {
         PtraceTrapOutcome::ResumedWithHandler
     } else {
@@ -3480,26 +3673,71 @@ fn finish_ring3_injected_signal(
     }
 }
 
-/// Handle a Ring-3 `#DB` single-step trap on a traced task while preserving
-/// user `RCX` and `R11` independently of hardware `RIP` and `RFLAGS`.
+/// Handle a Ring-3 `#DB` trap (hardware breakpoint/watchpoint `DR0..DR3` or
+/// `PTRACE_SINGLESTEP` `RFLAGS.TF`) on a traced task while preserving user
+/// `RCX` and `R11` independently of hardware `RIP` and `RFLAGS`.
 ///
 /// Caller (`debug_handler`) MUST enable interrupts before invoking so blocking
 /// `PROCESS_TABLE`/`Process`/`sigactions` locks never spin with `IF == 0`.
 pub fn handle_ptrace_debug_trap(
+    raw_dr6: u64,
     frame: &mut SyscallFrame,
     rip: &mut u64,
     rflags: &mut u64,
 ) -> PtraceTrapOutcome {
-    if (*rflags & RFLAGS_TF) != 0 {
-        if let Some(pid) = current_pid() {
-            if let Some(proc_arc) = get_process(pid) {
-                let mut proc = proc_arc.lock();
-                if proc.tracer_pid.is_none() && core::mem::take(&mut proc.ptrace_disarm_tf) {
-                    *rflags &= !RFLAGS_TF;
-                    return PtraceTrapOutcome::Resumed;
+    let mut hw_bp_hit: Option<u64> = None;
+    let mut resync_dr: Option<Option<crate::process::ActiveDebugRegs>> = None;
+    let mut handled_stale = false;
+    let mut has_singlestep = false;
+    if let Some(pid) = current_pid() {
+        if let Some(proc_arc) = get_process(pid) {
+            let mut proc = proc_arc.lock();
+            if (*rflags & RFLAGS_TF) != 0 && core::mem::take(&mut proc.ptrace_disarm_tf) {
+                *rflags &= !RFLAGS_TF;
+                handled_stale = true;
+            }
+            if proc.tracer_pid.is_some() {
+                if let Some(dr) = proc.debug_regs.as_deref_mut() {
+                    if let Some((bp_addr, is_exec_bp)) = classify_hw_debug_hit(dr, raw_dr6) {
+                        if is_exec_bp {
+                            *rflags |= RFLAGS_RF;
+                        }
+                        hw_bp_hit = Some(bp_addr);
+                    }
                 }
             }
+            if hw_bp_hit.is_none() && (raw_dr6 & 0x0f) != 0 {
+                // Stale hardware breakpoint/watchpoint fired (e.g., prior tracer
+                // exited/detached while tracee was running, even if another tracer
+                // subsequently attached via PTRACE_SEIZE, or hardware reported a
+                // disabled/stale DR slot). Resync HW DRs to the PCB's active set
+                // and set RFLAGS.RF so Ring 3 cannot livelock on `#DB`.
+                resync_dr = Some(if proc.tracer_pid.is_some() {
+                    proc.active_debug_regs()
+                } else {
+                    None
+                });
+                *rflags |= RFLAGS_RF;
+                handled_stale = true;
+            }
+            has_singlestep = proc.tracer_pid.is_some()
+                && (proc.ptrace_single_step || (*rflags & RFLAGS_TF) != 0);
         }
+    }
+    if let Some(active) = resync_dr {
+        sync_current_debug_regs(active);
+    }
+    if let Some(bp_addr) = hw_bp_hit {
+        return park_ring3_interrupt_stop(
+            frame,
+            rip,
+            rflags,
+            Ring3TrapKind::HardwareBreakpoint { bp_addr },
+            false,
+        );
+    }
+    if handled_stale && !has_singlestep {
+        return PtraceTrapOutcome::Resumed;
     }
     park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::DebugSingleStep, false)
 }
@@ -5272,11 +5510,16 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 {
                     return Err(SyscallError::ESRCH);
                 }
-                let idx = (addr / 8) as usize;
-                if idx < USER_REGS_COUNT {
-                    read_tracee_regs(&t)?.words[idx]
+                if addr >= USER_DEBUGREG_OFFSET && addr < USER_DEBUGREG_END {
+                    let dr_idx = ((addr - USER_DEBUGREG_OFFSET) / 8) as usize;
+                    peek_tracee_debugreg(&t, dr_idx)?
                 } else {
-                    0
+                    let idx = (addr / 8) as usize;
+                    if idx < USER_REGS_COUNT {
+                        read_tracee_regs(&t)?.words[idx]
+                    } else {
+                        0
+                    }
                 }
             };
             copy_to_user(data as *mut u8, &word.to_le_bytes())?;
@@ -5284,10 +5527,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         }
 
         PTRACE_POKEUSER => {
-            if (addr & 0x7) != 0 || addr >= USER_REGS_BYTES as u64 {
+            if (addr & 0x7) != 0 {
                 return Err(SyscallError::EIO);
             }
-            let idx = (addr / 8) as usize;
+            let is_gpr = addr < USER_REGS_BYTES as u64;
+            let is_debugreg = addr >= USER_DEBUGREG_OFFSET && addr < USER_DEBUGREG_END;
+            if !is_gpr && !is_debugreg {
+                return Err(SyscallError::EIO);
+            }
             let mut t = target_arc.lock();
             if t.tracer_pid != Some(caller_pid)
                 || t.tracer_generation != caller_gen
@@ -5296,9 +5543,15 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             {
                 return Err(SyscallError::ESRCH);
             }
-            let mut regs = read_tracee_regs(&t)?;
-            regs.words[idx] = data;
-            write_tracee_regs(&mut t, &regs)?;
+            if is_debugreg {
+                let dr_idx = ((addr - USER_DEBUGREG_OFFSET) / 8) as usize;
+                poke_tracee_debugreg(&mut t, dr_idx, data)?;
+            } else {
+                let idx = (addr / 8) as usize;
+                let mut regs = read_tracee_regs(&t)?;
+                regs.words[idx] = data;
+                write_tracee_regs(&mut t, &regs)?;
+            }
             Ok(0)
         }
 
@@ -5493,6 +5746,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     t.ptrace_single_step = false;
                     t.ptrace_forced_tf = false;
                     t.ptrace_group_stop_sig = 0;
+                    t.debug_regs = None;
                     dec_active_ptrace_count();
                 } else {
                     t.ptrace_syscall_stop = is_syscall;
@@ -7970,5 +8224,138 @@ mod ptrace_tests {
 
         // Verify PCB size stays within the 3776-byte budget.
         assert!(core::mem::size_of::<Process>() <= 3776);
+    }
+
+    #[test]
+    fn ptrace_debugreg_peek_poke_validation_and_atomicity() {
+        let mut proc = Process::new(88, 1, "dr-tracee".into(), 100);
+        assert!(proc.debug_regs.is_none());
+        assert_eq!(proc.active_debug_regs(), None);
+        assert_eq!(peek_tracee_debugreg(&proc, 0), Ok(0));
+        assert_eq!(peek_tracee_debugreg(&proc, 6), Ok(0));
+        assert_eq!(peek_tracee_debugreg(&proc, 7), Ok(0));
+
+        // DR4 and DR5 are reserved and must always return EIO.
+        assert_eq!(peek_tracee_debugreg(&proc, 4), Err(SyscallError::EIO));
+        assert_eq!(peek_tracee_debugreg(&proc, 5), Err(SyscallError::EIO));
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 4, 0),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 5, 0),
+            Err(SyscallError::EIO)
+        );
+
+        // Reject kernel-half and non-canonical addresses in DR0..DR3.
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 0, USER_DEBUG_SPACE_TOP),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 0, 0xffff_8000_0000_1000),
+            Err(SyscallError::EIO)
+        );
+        assert!(proc.debug_regs.is_none());
+
+        // Write valid watchpoint address to DR0, then arm 8-byte RW watchpoint via DR7
+        // using G0 (bit 1) + LE/GE (bits 8..9): G0 normalizes to L0, LE/GE stripped, bit 10 set.
+        let wp_addr = 0x0000_0000_0040_2000u64;
+        assert_eq!(poke_tracee_debugreg(&mut proc, 0, wp_addr), Ok(()));
+        // Slot 0: G0=1 (bit 1), LE|GE=0x300, RW0=11 (read/write, bits 16..17), LEN0=10 (8B, bits 18..19).
+        let raw_dr7 = (1u64 << 1) | 0x300 | (0b11 << 16) | (0b10 << 18);
+        assert_eq!(poke_tracee_debugreg(&mut proc, 7, raw_dr7), Ok(()));
+        let expected_dr7 = (1u64 << 0) | DR7_RESERVED_1 | (0b11 << 16) | (0b10 << 18);
+        assert_eq!(peek_tracee_debugreg(&proc, 7), Ok(expected_dr7));
+        let active = proc.active_debug_regs().expect("active watchpoint");
+        assert_eq!(active.dr[0], wp_addr);
+        assert_eq!(active.dr7, expected_dr7);
+
+        // Order-independent range wrap check:
+        // 1) With DR7 armed for 8 bytes on slot 0, poking USER_DEBUG_SPACE_TOP - 4 fails atomically.
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 0, USER_DEBUG_SPACE_TOP - 4),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(peek_tracee_debugreg(&proc, 0), Ok(wp_addr));
+        // 2) Setting DR1 = USER_DEBUG_SPACE_TOP - 2 while disabled succeeds, then enabling 4-byte
+        //    watchpoint on slot 1 via DR7 fails atomically without disturbing slot 0.
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 1, USER_DEBUG_SPACE_TOP - 2),
+            Ok(())
+        );
+        let bad_wrap_dr7 = expected_dr7 | (1u64 << 2) | (0b01 << 20) | (0b11 << 22);
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 7, bad_wrap_dr7),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(peek_tracee_debugreg(&proc, 7), Ok(expected_dr7));
+
+        // Reject GD (bit 13), upper 32 bits, I/O breakpoint (RW=10), and exec with LEN!=00.
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 7, expected_dr7 | DR7_GD),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 7, expected_dr7 | (1u64 << 32)),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 7, (1u64 << 0) | (0b10 << 16)),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 7, (1u64 << 0) | (0b00 << 16) | (0b11 << 18)),
+            Err(SyscallError::EIO)
+        );
+
+        // Reject DR6 > u32::MAX; accept valid u32 virtual DR6.
+        assert_eq!(
+            poke_tracee_debugreg(&mut proc, 6, (u32::MAX as u64) + 1),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(poke_tracee_debugreg(&mut proc, 6, 0x01), Ok(()));
+        assert_eq!(peek_tracee_debugreg(&proc, 6), Ok(0x01));
+
+        // Clearing all registers to 0 drops the lazily allocated Box.
+        assert_eq!(poke_tracee_debugreg(&mut proc, 7, 0), Ok(()));
+        assert_eq!(poke_tracee_debugreg(&mut proc, 6, 0), Ok(()));
+        assert_eq!(poke_tracee_debugreg(&mut proc, 0, 0), Ok(()));
+        assert_eq!(poke_tracee_debugreg(&mut proc, 1, 0), Ok(()));
+        assert!(proc.debug_regs.is_none());
+    }
+
+    #[test]
+    fn ptrace_debug_hit_filters_disabled_slots_and_sets_rf_only_for_exec() {
+        let mut dr = crate::process::DebugRegs::default();
+        dr.dr[0] = 0x401000;
+        dr.dr[1] = 0x602000;
+        // Enable slot 0 as exec breakpoint (L0=1, RW0=00, LEN0=00); leave slot 1 disabled.
+        dr.dr7 = sanitize_dr7(1u64 << 0).unwrap();
+
+        // Hardware reports B1 (disabled slot 1) only -> must be filtered out (None).
+        assert_eq!(classify_hw_debug_hit(&mut dr, 1u64 << 1), None);
+        assert_eq!(dr.dr6, 0);
+
+        // Hardware reports B0 (enabled exec slot 0) + B1 (disabled) + BS -> returns exec hit.
+        assert_eq!(
+            classify_hw_debug_hit(&mut dr, (1u64 << 0) | (1u64 << 1) | DR6_BS),
+            Some((0x401000, true))
+        );
+        assert_eq!(dr.dr6, (1u64 << 0) | DR6_BS);
+
+        // Enable slot 1 as 4-byte write watchpoint (L1=1, RW1=01, LEN1=11) -> non-exec hit.
+        dr.dr7 = sanitize_dr7((1u64 << 2) | (0b01 << 20) | (0b11 << 22)).unwrap();
+        assert_eq!(
+            classify_hw_debug_hit(&mut dr, 1u64 << 1),
+            Some((0x602000, false))
+        );
+        assert_eq!(dr.dr6, 1u64 << 1);
+
+        // Verify TRAP_HWBKPT siginfo wire round-trip preserves si_addr.
+        let si_bytes = make_ptrace_trap_siginfo(TRAP_HWBKPT, 0x602000);
+        let parsed = crate::signal::SigInfo::from_wire_bytes(Signal::SIGTRAP.as_i32(), &si_bytes);
+        assert_eq!(parsed.code, TRAP_HWBKPT);
+        assert_eq!(parsed.addr, 0x602000);
     }
 }

@@ -5237,8 +5237,9 @@ where
                     let mut child = child_proc.lock();
                     let is_ptraced_by_me = child.tracer_pid == Some(pid)
                         && child.tracer_generation == parent_generation;
-                    let is_ptrace_exited_for_me =
-                        child.ptrace_exit_tracer == Some((pid, parent_generation));
+                    let is_ptrace_exited_for_me = child
+                        .ptrace_exit_tracer
+                        .is_some_and(|(tp, tg)| tp == pid && tg.get() == parent_generation);
                     // G8 (review D2): an entry whose child now has another
                     // parent (or whose pid was reused) is stale unless traced by us.
                     if child.ppid != pid && !is_ptraced_by_me && !is_ptrace_exited_for_me {
@@ -5859,7 +5860,7 @@ where
                 let ptrace_exit_owner = if ptrace_active {
                     child
                         .ptrace_exit_tracer
-                        .filter(|&(tp, tg)| members.iter().any(|&(m, g)| m == tp && g == tg))
+                        .filter(|&(tp, tg)| members.iter().any(|&(m, g)| m == tp && g == tg.get()))
                 } else {
                     None
                 };
