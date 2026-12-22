@@ -2961,10 +2961,6 @@ pub struct SocketState {
     opt_tcp_user_mss: AtomicU32,
     /// Canonical host UID of socket creator (`u32::MAX` = unmapped/unknown)
     owner_host_uid: AtomicU32,
-    /// Socket option: SO_BINDTODEVICE bound interface index (0 = unbound)
-    opt_bind_ifindex: AtomicU32,
-    /// Socket option: SO_BINDTODEVICE bound interface name `(buf, len)` (inline, 0 heap)
-    opt_bind_ifname: Mutex<([u8; 16], u8)>,
     /// Socket option: SO_ERROR (positive Linux errno, cleared on read)
     opt_pending_error: AtomicI32,
     /// Socket option: SO_RCVTIMEO in microseconds (0 = disabled)
@@ -3106,8 +3102,6 @@ impl SocketState {
             opt_tcp_window_clamp: AtomicU32::new(0),
             opt_tcp_user_mss: AtomicU32::new(0),
             owner_host_uid: AtomicU32::new(u32::MAX),
-            opt_bind_ifindex: AtomicU32::new(0),
-            opt_bind_ifname: Mutex::new(([0u8; 16], 0)),
             opt_pending_error: AtomicI32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
@@ -3573,30 +3567,24 @@ impl SocketState {
         self.opt_tcp_user_mss.store(mss, Ordering::Relaxed);
     }
 
-    /// `SO_BINDTODEVICE` bound interface index (`0` = unbound).
+    /// There is no interface constraint until both receive demultiplexing
+    /// and egress routing enforce it. Never report a display-only binding.
     #[inline]
     pub fn bind_ifindex(&self) -> u32 {
-        self.opt_bind_ifindex.load(Ordering::Acquire)
+        0
     }
 
-    /// Get bound device name (`([u8; 16], len)` where `len == 0` means unbound).
     pub fn bind_device(&self) -> ([u8; 16], usize) {
-        let g = self.opt_bind_ifname.lock();
-        (g.0, g.1 as usize)
+        ([0; 16], 0)
     }
 
-    /// Set or clear `SO_BINDTODEVICE` (`ifindex == 0` clears binding).
-    pub fn set_bind_device(&self, ifindex: u32, name: &[u8]) {
-        let mut g = self.opt_bind_ifname.lock();
-        g.0 = [0u8; 16];
-        if ifindex == 0 || name.is_empty() {
-            g.1 = 0;
-            self.opt_bind_ifindex.store(0, Ordering::Release);
+    /// Clearing the option is idempotent. A nonempty request must fail
+    /// until this socket can enforce device selection for every packet.
+    pub fn set_bind_device(&self, ifindex: u32, name: &[u8]) -> Result<(), SocketError> {
+        if ifindex == 0 && name.is_empty() {
+            Ok(())
         } else {
-            let n = name.len().min(15);
-            g.0[..n].copy_from_slice(&name[..n]);
-            g.1 = n as u8;
-            self.opt_bind_ifindex.store(ifindex, Ordering::Release);
+            Err(SocketError::InvalidProtocol)
         }
     }
 
@@ -27770,11 +27758,15 @@ mod tests {
         assert_eq!(sock.tcp_defer_accept(), 5);
         sock.set_tcp_window_clamp(32768);
         assert_eq!(sock.tcp_window_clamp(), 32768);
-        sock.set_bind_device(2, b"eth0");
-        assert_eq!(sock.bind_ifindex(), 2);
-        let (name_buf, name_len) = sock.bind_device();
-        assert_eq!(&name_buf[..name_len], b"eth0");
-        sock.set_bind_device(0, b"");
+        for (index, name) in [(1, b"lo".as_slice()), (2, b"eth0".as_slice())] {
+            assert_eq!(
+                sock.set_bind_device(index, name),
+                Err(SocketError::InvalidProtocol)
+            );
+            assert_eq!(sock.bind_ifindex(), 0);
+            assert_eq!(sock.bind_device(), ([0; 16], 0));
+        }
+        sock.set_bind_device(0, b"").expect("clear unbound device");
         assert_eq!(sock.bind_ifindex(), 0);
         assert_eq!(sock.bind_device().1, 0);
 
