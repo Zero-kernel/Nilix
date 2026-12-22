@@ -7871,7 +7871,9 @@ const COW_MAX_TARGETED_FLUSH_PAGES: usize = 8;
 const COW_LEAF_CHUNK_LEN: usize = 1024;
 
 struct ChunkedLeafUpdates {
-    chunks: Vec<Vec<LeafUpdate>>,
+    // Both the directory and each chunk stay charged until rollback or
+    // commit has finished consuming the corresponding leaf records.
+    chunks: mm::AdmittedVec<mm::AdmittedVec<LeafUpdate>>,
     len: usize,
 }
 
@@ -7885,14 +7887,22 @@ impl ChunkedLeafUpdates {
             if self.chunks.try_reserve(1).is_err() {
                 return Err(ForkError::MemoryAllocationFailed);
             }
-            let mut chunk = Vec::new();
-            if chunk.try_reserve_exact(COW_LEAF_CHUNK_LEN).is_err() {
-                return Err(ForkError::MemoryAllocationFailed);
-            }
-            chunk.push(item);
-            self.chunks.push(chunk);
+            let mut chunk = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            chunk
+                .try_reserve_exact(COW_LEAF_CHUNK_LEN)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            chunk
+                .push_reserved(item)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            self.chunks
+                .push_reserved(chunk)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
         } else {
-            self.chunks.last_mut().unwrap().push(item);
+            self.chunks
+                .last_mut()
+                .ok_or(ForkError::MemoryAllocationFailed)?
+                .push_reserved(item)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
         }
         self.len += 1;
         Ok(())
@@ -8006,20 +8016,26 @@ impl InlineLeafUpdates {
                     *len += 1;
                     return Ok(());
                 }
-                let mut first = Vec::new();
+                let mut first = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
                 if first.try_reserve_exact(COW_LEAF_CHUNK_LEN).is_err() {
                     return Err(ForkError::MemoryAllocationFailed);
                 }
-                let mut chunks = Vec::new();
+                let mut chunks = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
                 if chunks.try_reserve(4).is_err() {
                     return Err(ForkError::MemoryAllocationFailed);
                 }
                 let existing =
                     unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<LeafUpdate>(), *len) };
-                first.extend_from_slice(existing);
-                first.push(item);
+                first
+                    .try_extend_from_slice(existing)
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                first
+                    .push_reserved(item)
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
                 let new_len = first.len();
-                chunks.push(first);
+                chunks
+                    .push_reserved(first)
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
                 *self = Self::Heap(ChunkedLeafUpdates {
                     chunks,
                     len: new_len,
@@ -10414,6 +10430,11 @@ mod tests {
         assert_eq!(leaves.len(), total_leaves);
         if let InlineLeafUpdates::Heap(ref chunked) = leaves {
             assert_eq!(chunked.chunks.len(), 3);
+            assert_eq!(chunked.chunks.class(), mm::HeapClass::CoreProcess);
+            for chunk in &chunked.chunks {
+                assert_eq!(chunk.class(), mm::HeapClass::CoreProcess);
+                assert_eq!(chunk.capacity(), COW_LEAF_CHUNK_LEN);
+            }
             assert_eq!(chunked.chunks[0].len(), COW_LEAF_CHUNK_LEN);
             assert_eq!(chunked.chunks[1].len(), COW_LEAF_CHUNK_LEN);
             assert_eq!(chunked.chunks[2].len(), 137);
