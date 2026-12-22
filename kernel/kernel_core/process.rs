@@ -7653,6 +7653,68 @@ impl JobGroup {
     }
 }
 
+/// Keep the per-thread-group PCB charge within the original eight-byte
+/// job-control budget. One slot per possible live process, never indexed
+/// by a recyclable PID. A terminal only retains a value snapshot. No
+/// reference to the slot escapes a leaf lock, even on PCB recycle.
+const JOB_BANK_COUNT: usize = PROCESS_ARC_CHARGE_SLOTS / 64;
+const _: () = assert!(JOB_BANK_COUNT * 64 == PROCESS_ARC_CHARGE_SLOTS);
+
+struct JobBank {
+    occupied: u64,
+    jobs: [JobGroup; 64],
+}
+
+static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
+    Mutex::new(JobBank {
+        occupied: 0,
+        jobs: [JobGroup::NONE; 64],
+    })
+}; JOB_BANK_COUNT];
+
+#[derive(Debug)]
+struct JobSlot(u16);
+
+impl JobSlot {
+    fn try_new(id: u64) -> Result<Self, mm::HeapAdmissionError> {
+        let first = id as usize % JOB_BANK_COUNT;
+        for offset in 0..JOB_BANK_COUNT {
+            let bank = (first + offset) % JOB_BANK_COUNT;
+            let slot = with_irq_safe_lock(&JOB_BANKS[bank], |state| {
+                let bit = state.occupied.trailing_ones() as usize;
+                if bit == 64 {
+                    return None;
+                }
+                state.occupied |= 1u64 << bit;
+                Some(Self((bank * 64 + bit) as u16))
+            });
+            if let Some(slot) = slot {
+                return Ok(slot);
+            }
+        }
+        Err(mm::HeapAdmissionError::ClassLimit)
+    }
+
+    #[inline]
+    fn with_job<R>(&self, f: impl FnOnce(&mut JobGroup) -> R) -> R {
+        let index = self.0 as usize;
+        with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
+            f(&mut state.jobs[index % 64])
+        })
+    }
+}
+
+impl Drop for JobSlot {
+    fn drop(&mut self) {
+        let index = self.0 as usize;
+        with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
+            let bit = index % 64;
+            state.jobs[bit] = JobGroup::NONE;
+            state.occupied &= !(1u64 << bit);
+        });
+    }
+}
+
 static NEXT_THREAD_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_MM_EXEC_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -7817,7 +7879,7 @@ pub struct ThreadGroup {
     child_waiters: core::sync::atomic::AtomicU32,
     /// A leaf lock: only copy or replace the complete job snapshot here.
     /// Never acquire a PCB, table or terminal lock while holding this lock.
-    job: Mutex<JobGroup>,
+    job: JobSlot,
     /// True once this process has called `execve(2)` (POSIX `setpgid` EACCES gate).
     has_execed: AtomicBool,
     /// Controlling terminal binding: `0` = none, `1` = console, `>= 2` = PTY generation.
@@ -7870,14 +7932,11 @@ impl ThreadGroup {
     }
 
     fn try_new_for_uid(host_uid: u32) -> Result<Self, mm::HeapAdmissionError> {
-        Ok(Self::with_heap_owner(
-            mm::heap_admission::HeapOwner::try_new_for_uid(host_uid)?,
-        ))
-    }
-
-    fn with_heap_owner(heap_owner: Arc<mm::heap_admission::HeapOwner>) -> Self {
-        Self {
-            id: AtomicU64::new(next_thread_group_id()),
+        let heap_owner = mm::heap_admission::HeapOwner::try_new_for_uid(host_uid)?;
+        let id = next_thread_group_id();
+        let job = JobSlot::try_new(id)?;
+        Ok(Self {
+            id: AtomicU64::new(id),
             heap_owner,
             exiting: AtomicBool::new(false),
             exec_draining: AtomicBool::new(false),
@@ -7889,7 +7948,7 @@ impl ThreadGroup {
             live: core::sync::atomic::AtomicU32::new(1),
             child_events: AtomicU64::new(0),
             child_waiters: core::sync::atomic::AtomicU32::new(0),
-            job: Mutex::new(JobGroup::NONE),
+            job,
             has_execed: AtomicBool::new(false),
             ctty: AtomicU64::new(0),
             job_wait_state: core::sync::atomic::AtomicU16::new(0),
@@ -7905,7 +7964,7 @@ impl ThreadGroup {
             itimer_debt_ms: core::sync::atomic::AtomicU32::new(0),
             cpu_itimer_slot: core::sync::atomic::AtomicU8::new(CPU_ITIMER_SLOT_NONE),
             itimer_pending_sigs: core::sync::atomic::AtomicU8::new(0),
-        }
+        })
     }
 
     /// Globally unique monotonic ID for this thread-group lifetime.
@@ -7928,7 +7987,7 @@ impl ThreadGroup {
         self.live.store(1, Ordering::Release);
         self.child_events.store(0, Ordering::Release);
         self.child_waiters.store(0, Ordering::Release);
-        with_irq_safe_lock(&self.job, |job| *job = JobGroup::NONE);
+        self.job.with_job(|job| *job = JobGroup::NONE);
         self.has_execed.store(false, Ordering::Release);
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
@@ -8377,7 +8436,7 @@ impl ThreadGroup {
     /// Initialize default PGID/SID to `tgid` if not yet bound (boot/init/standalone PCB).
     #[inline]
     pub(crate) fn init_job_control(&self, tgid: ProcessId) {
-        with_irq_safe_lock(&self.job, |job| {
+        self.job.with_job(|job| {
             if job.pgid == 0 {
                 *job = JobGroup::new_session(tgid);
             }
@@ -8387,7 +8446,7 @@ impl ThreadGroup {
     /// Snapshot the parent before locking the child, even on a shared TG.
     pub(crate) fn inherit_job_control(&self, parent: &ThreadGroup) {
         let inherited = parent.job();
-        with_irq_safe_lock(&self.job, |job| *job = inherited);
+        self.job.with_job(|job| *job = inherited);
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         self.has_execed.store(false, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
@@ -8395,11 +8454,11 @@ impl ThreadGroup {
 
     #[inline]
     pub(crate) fn job(&self) -> JobGroup {
-        with_irq_safe_lock(&self.job, |job| *job)
+        self.job.with_job(|job| *job)
     }
 
     pub(crate) fn set_job(&self, next: JobGroup) {
-        with_irq_safe_lock(&self.job, |job| *job = next);
+        self.job.with_job(|job| *job = next);
         bump_syscall_slow_event_seq();
     }
 
@@ -24197,6 +24256,17 @@ mod thread_group_tests {
         assert!(group.transfer_notified_parent_locked(1));
         assert!(!group.transfer_notified_parent_locked(1));
         assert_eq!(group.notified_parent_pid(), Some(1));
+
+        // PCB recycle retains the slot, never its old job identity.
+        group.init_job_control(30);
+        let former = group.job();
+        let slot = group.job.0;
+        group.reset_for_recycle();
+        assert_eq!(group.job.0, slot);
+        assert_eq!(group.job(), JobGroup::NONE);
+        group.init_job_control(30);
+        assert_ne!(former, group.job());
+        assert!(!former.same_session(group.job()));
     }
 
     #[test]
