@@ -799,7 +799,9 @@ impl Inode for ConsoleDevInode {
         if !kernel_core::process::console_input_allowed() {
             return Err(FsError::NotPermitted);
         }
-        drivers::keyboard_read_with_commit(buf, commit)
+        drivers::keyboard::try_begin_read(None)
+            .ok_or(FsError::Again)?
+            .read_buf_with_commit(buf, commit)
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -925,7 +927,9 @@ impl Inode for TtyDevInode {
         if !kernel_core::process::console_input_allowed() {
             return Err(FsError::NotPermitted);
         }
-        drivers::keyboard_read_with_commit(buf, commit)
+        drivers::keyboard::try_begin_read(None)
+            .ok_or(FsError::Again)?
+            .read_buf_with_commit(buf, commit)
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
