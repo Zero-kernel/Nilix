@@ -152,11 +152,11 @@ def main():
             "CARGO_TARGET_DIR": str(root / "kernel-target/shared-fault-reentry-probe"),
             "RUSTFLAGS": f"-C link-arg=-T{root}/kernel/kernel.ld -C link-arg=-nostdlib "
                          "-C link-arg=-static -C link-arg=-pie -C relocation-model=pie "
-                         "-C code-model=kernel -C panic=abort",
+                         "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline",
         })
         build = ["cargo", "build", "--release", "--target", "x86_64-unknown-none",
                  "-Z", "build-std=core,alloc,compiler_builtins",
-                 "--features", "shared_fault_reentry_probe"]
+                 "--features", "retpoline,shared_fault_reentry_probe"]
         built = (command("guest-build", ["musl-gcc", "-static", f"-DST_K2_REENTRY_LOCK={lock_arg}",
                                          "-o", str(guest), "shared_fault_reentry_probe.c"],
                          root / "userspace") == 0

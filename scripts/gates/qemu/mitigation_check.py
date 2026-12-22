@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove full KPTI dual-root isolation; compiler retpoline stays unsupported."""
+"""Prove full KPTI dual-root isolation and final-ELF compiler retpoline coverage."""
 import argparse
 from dataclasses import dataclass, replace
 import hashlib
@@ -21,9 +21,11 @@ MAX_PAIR_REPEATS = 4096
 
 try:
     from qemu_fuzz_smoke import source_identity
+    from scripts.tools import retpoline_elf_oracle
 except ModuleNotFoundError:  # direct execution from the repository root
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from scripts.gates.qemu.qemu_fuzz_smoke import source_identity
+    from scripts.tools import retpoline_elf_oracle
 
 TOOLCHAIN = "nightly-2025-12-08"
 PHYSICAL = 0x000FFFFFFFFFF000
@@ -1084,8 +1086,8 @@ def main():
     args.artifacts.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=args.artifacts.resolve()))
     result = {"status": 2, "static": "not-run", "dynamic": "not-run",
-              "full_isolation": False, "compiler_retpoline": "unsupported",
-              "scope": "full KPTI dual-root isolation; no speculative-side-channel or physical-hardware qualification"}
+              "full_isolation": False, "compiler_retpoline": "not-run",
+              "scope": "full KPTI dual-root isolation and final-ELF compiler retpoline coverage"}
     write_json(output / "command.json", sys.argv)
     active_stage = "static"
     try:
@@ -1119,6 +1121,13 @@ def main():
         write_json(output / "generated-scope.json", scope)
         write_json(output / "sites.json", sites)
         write_json(output / "mutations.json", verify_mutations(symbols))
+        try:
+            retpoline_report = retpoline_elf_oracle.verify_elf(captured_elf, objdump)
+        except retpoline_elf_oracle.OracleError as error:
+            result["compiler_retpoline"] = "fail"
+            raise ProofFailure(f"retpoline ELF oracle failed: {error}") from error
+        write_json(output / "retpoline-oracle.json", retpoline_report)
+        result["compiler_retpoline"] = "verified"
         result.update(static="pass", status=0)
         if args.runtime:
             active_stage = "dynamic"
@@ -1151,7 +1160,7 @@ def main():
         write_json(output / "artifacts.sha256.json", {str(path.relative_to(output)): digest(path)
                    for path in sorted(output.rglob("*")) if path.is_file()})
         full_iso = str(result["full_isolation"]).lower()
-        print(f"MITIGATION-PROOF status={result['status']} static={result['static']} dynamic={result['dynamic']} full_isolation={full_iso} retpoline=unsupported artifacts={output}")
+        print(f"MITIGATION-PROOF status={result['status']} static={result['static']} dynamic={result['dynamic']} full_isolation={full_iso} retpoline={result['compiler_retpoline']} artifacts={output}")
         if "error" in result:
             print(result["error"])
     return result["status"]

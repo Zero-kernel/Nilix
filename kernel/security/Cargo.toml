@@ -9,9 +9,12 @@ description = "Security hardening module for Zero-OS kernel"
 path = "lib.rs"
 
 [features]
-# Enabling this reserved feature fails compilation until compiler codegen and
-# a final linked-ELF coverage oracle are implemented. It cannot report protection.
+# Enables compiler retpoline reporting; requires verified `-Z retpoline` and
+# `--cfg nilix_retpoline` codegen (fail-closed compile_error! otherwise).
 retpoline = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nilix_retpoline)'] }
 
 [dependencies]
 spin = "0.9"

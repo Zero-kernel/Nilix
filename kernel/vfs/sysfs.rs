@@ -728,17 +728,23 @@ impl SysFsInode {
                         }
                     }
                     KernelAttr::CetStatus => {
+                        let retpoline = u8::from(security::spectre::is_retpoline_compiled());
                         if let Some(hooks) = kernel_core::platform_sysfs_hooks() {
                             let (ss, ibt, cr4) = (hooks.cet_summary)();
                             let _ = writeln!(
                                 out,
-                                "shadow_stack={} ibt={} cr4_cet={} retpoline=1",
+                                "shadow_stack={} ibt={} cr4_cet={} retpoline={}",
                                 u8::from(ss),
                                 u8::from(ibt),
-                                u8::from(cr4)
+                                u8::from(cr4),
+                                retpoline
                             );
                         } else {
-                            let _ = writeln!(out, "shadow_stack=0 ibt=0 cr4_cet=0 retpoline=1");
+                            let _ = writeln!(
+                                out,
+                                "shadow_stack=0 ibt=0 cr4_cet=0 retpoline={}",
+                                retpoline
+                            );
                         }
                     }
                 }

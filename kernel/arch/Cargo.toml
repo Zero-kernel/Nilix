@@ -13,6 +13,11 @@ namespace_probe = ["kernel_core/namespace_probe"]
 syscall_test = ["kernel_core/syscall_test"]
 # Address-bearing fault diagnostics for dedicated CI guest images only.
 ci_fault_diagnostics = []
+# Verified compiler retpoline codegen (-Z retpoline --cfg nilix_retpoline).
+retpoline = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nilix_retpoline)'] }
 
 [dependencies]
 kernel_core = { path = "../kernel_core" }

@@ -63,9 +63,3 @@ RUNTIME scheduler_load_balancing covered covered_by:ring3-mm
 RUNTIME cpu_affinity_enforcement covered covered_by:ring3-mm
 RUNTIME rapid_signal_migration covered covered_by:ring3-mm
 RUNTIME namespace_teardown_storm covered covered_by:ring3-mm
-
-# D3: Spectre hardware mitigations and retpoline are N6.
-SECURITY spectre_mitigation_status out_of_scope out_of_scope:N6
-SECURITY spectre_v2_retpoline out_of_scope out_of_scope:N6
-SECURITY-BOOT spectre_mitigation_status out_of_scope out_of_scope:N6
-SECURITY-BOOT spectre_v2_retpoline out_of_scope out_of_scope:N6

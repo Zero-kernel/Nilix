@@ -9,6 +9,8 @@ rustflags = [
     "-C", "relocation-model=static",
     "-C", "code-model=kernel",
     "-C", "panic=abort",
+    "-Z", "retpoline",
+    "--cfg", "nilix_retpoline",
 ]
 
 [unstable]
