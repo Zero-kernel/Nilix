@@ -11,7 +11,6 @@
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use spin::Mutex;
 
 /// Linux `AF_VSOCK` address family constant.
@@ -184,12 +183,11 @@ impl VsockConnection {
     }
 
     /// Build a `VIRTIO_VSOCK_OP_RW` packet for up to available peer credit.
-    /// Fallibly reserves the payload buffer before charging `tx_cnt` so OOM never
-    /// panics or corrupts flow-control accounting.
-    pub fn build_send_packet(
+    /// Borrow the caller's staged bytes through synchronous transmission.
+    pub fn build_send_packet<'a>(
         &mut self,
-        payload: &[u8],
-    ) -> Result<(VirtioVsockHdr, Vec<u8>), VsockSendError> {
+        payload: &'a [u8],
+    ) -> Result<(VirtioVsockHdr, &'a [u8]), VsockSendError> {
         if self.state != VsockConnState::Connected {
             return Err(VsockSendError::NotConnected);
         }
@@ -198,10 +196,7 @@ impl VsockConnection {
             return Err(VsockSendError::NoCredit);
         }
         let n = payload.len().min(credit);
-        let mut out = Vec::new();
-        out.try_reserve_exact(n)
-            .map_err(|_| VsockSendError::NoMem)?;
-        out.extend_from_slice(&payload[..n]);
+        let out = &payload[..n];
         self.tx_cnt = self.tx_cnt.wrapping_add(n as u32);
         let hdr = VirtioVsockHdr {
             src_cid: self.local_cid,
@@ -237,6 +232,17 @@ impl VsockConnection {
         hdr: &VirtioVsockHdr,
         payload: &[u8],
     ) -> Result<(), VsockRxError> {
+        self.on_rx_packet_with_reserve(hdr, payload, |_, _| Err(VsockRxError::NoMem))
+    }
+
+    /// Validate the packet and credit window before asking the owning endpoint
+    /// to supply admitted capacity. Control packets never need this callback.
+    pub fn on_rx_packet_with_reserve(
+        &mut self,
+        hdr: &VirtioVsockHdr,
+        payload: &[u8],
+        reserve: impl FnOnce(&mut VecDeque<u8>, usize) -> Result<(), VsockRxError>,
+    ) -> Result<(), VsockRxError> {
         if hdr.sock_type != VIRTIO_VSOCK_TYPE_STREAM {
             return Err(VsockRxError::Unsupported);
         }
@@ -264,9 +270,13 @@ impl VsockConnection {
                 if payload.len() > max_free {
                     return Err(VsockRxError::Overflow);
                 }
-                self.rx_queue
-                    .try_reserve(payload.len())
-                    .map_err(|_| VsockRxError::NoMem)?;
+                let required = self.rx_queue.len() + payload.len();
+                if required > self.rx_queue.capacity() {
+                    reserve(&mut self.rx_queue, required)?;
+                    if required > self.rx_queue.capacity() {
+                        return Err(VsockRxError::NoMem);
+                    }
+                }
                 self.rx_queue.extend(payload.iter().copied());
                 self.peer_buf_alloc = hdr.buf_alloc;
                 self.peer_fwd_cnt = hdr.fwd_cnt;
@@ -514,7 +524,20 @@ mod tests {
             fwd_cnt: 16,
             ..resp
         };
-        client.on_rx_packet(&rx_hdr, b"hello").unwrap();
+        let credit = client.peer_free_credit();
+        assert_eq!(
+            client.on_rx_packet_with_reserve(&rx_hdr, b"hello", |_, _| Err(VsockRxError::NoMem)),
+            Err(VsockRxError::NoMem)
+        );
+        assert_eq!(client.rx_available(), 0);
+        assert_eq!(client.peer_free_credit(), credit);
+        client
+            .on_rx_packet_with_reserve(&rx_hdr, b"hello", |queue, required| {
+                queue
+                    .try_reserve_exact(required)
+                    .map_err(|_| VsockRxError::NoMem)
+            })
+            .unwrap();
         assert_eq!(client.peer_free_credit(), 16);
         let mut buf = [0u8; 8];
         assert_eq!(client.read_rx(&mut buf), 5);

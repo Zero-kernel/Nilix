@@ -106,7 +106,13 @@ pub struct RetiredAdmittedVecCapacity<T> {
 impl<T> PreparedAdmittedVecCapacity<T> {
     /// Prepare exact detached capacity without borrowing a live collection.
     pub fn try_new(class: HeapClass, target: usize) -> Result<Self, AdmittedAllocError> {
-        let mut reservation = reserve_vec::<T>(class, target)?;
+        Self::with_reservation(target, reserve_vec::<T>(class, target)?)
+    }
+
+    fn with_reservation(
+        target: usize,
+        mut reservation: HeapReservation,
+    ) -> Result<Self, AdmittedAllocError> {
         let mut values = Vec::new();
         values
             .try_reserve_exact(target)
@@ -302,6 +308,35 @@ impl<T> AdmittedVec<T> {
             _charge: old_charge,
             _class: self.class,
         })
+    }
+
+    /// Grow retained backing on behalf of its original owner, even when
+    /// an unrelated producer is running on the current CPU.
+    pub fn try_reserve_for(
+        &mut self,
+        additional: usize,
+        owner: &HeapCharge,
+    ) -> Result<(), AdmittedAllocError> {
+        if self.class != owner.class() {
+            return Err(AdmittedAllocError::CapacityInvariant);
+        }
+        let required = self
+            .len()
+            .checked_add(additional)
+            .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
+        if required <= self.capacity() {
+            return Ok(());
+        }
+        let prepare = |target| {
+            let reservation = owner.try_reserve_more(vec_charge_bytes::<T>(target)?)?;
+            PreparedAdmittedVecCapacity::with_reservation(target, reservation)
+        };
+        let preferred = growth_target(self.capacity(), required)?;
+        let prepared = match prepare(preferred) {
+            Err(_) if preferred != required => prepare(required)?,
+            result => result?,
+        };
+        self.install_prepared(prepared)
     }
 
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AdmittedAllocError> {
