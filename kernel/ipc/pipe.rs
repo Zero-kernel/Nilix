@@ -1627,6 +1627,7 @@ impl Pipe {
             Err(error) => {
                 inner.finish_read_transaction(count, false);
                 drop(inner);
+                self.notify_wait_key();
                 if self.read_wait.wake_one().is_some() {
                     kernel_core::flush_wake_kicks_or_preempt();
                 }
@@ -1707,6 +1708,7 @@ impl Pipe {
                             // have observed the temporary reservation and
                             // gone to sleep.
                             drop(inner);
+                            self.notify_wait_key();
                             if self.read_wait.wake_one().is_some() {
                                 kernel_core::flush_wake_kicks_or_preempt();
                             }
@@ -1780,6 +1782,7 @@ impl Pipe {
                         Err(error) => {
                             inner.finish_read_transaction(count, false);
                             drop(inner);
+                            self.notify_wait_key();
                             if self.read_wait.wake_one().is_some() {
                                 kernel_core::flush_wake_kicks_or_preempt();
                             }
@@ -1887,8 +1890,9 @@ impl Pipe {
                                     && !inner.read_inflight
                                     && self.writers.load(Ordering::Acquire) == 0;
                                 drop(inner);
+                                // A zero-length commit also releases the read reservation.
+                                self.notify_wait_key();
                                 if actual > 0 {
-                                    self.notify_wait_key();
                                     let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
                                     if eof_now {
                                         if self.read_wait.wake_all_after_seqcst() > 0 {
@@ -1914,6 +1918,7 @@ impl Pipe {
                             Err(error) => {
                                 inner.finish_read_transaction(0, false);
                                 drop(inner);
+                                self.notify_wait_key();
                                 if self.read_wait.wake_one().is_some() {
                                     kernel_core::flush_wake_kicks_or_preempt();
                                 }
@@ -1955,8 +1960,9 @@ impl Pipe {
                                 && !inner.read_inflight
                                 && self.writers.load(Ordering::Acquire) == 0;
                             drop(inner);
+                            // A zero-length commit also releases the read reservation.
+                            self.notify_wait_key();
                             if actual > 0 {
-                                self.notify_wait_key();
                                 let mut woke = self.write_wait.wake_all_after_seqcst() > 0;
                                 if eof_now {
                                     if self.read_wait.wake_all_after_seqcst() > 0 {
@@ -1982,6 +1988,7 @@ impl Pipe {
                         Err(error) => {
                             inner.finish_read_transaction(0, false);
                             drop(inner);
+                            self.notify_wait_key();
                             if self.read_wait.wake_one().is_some() {
                                 kernel_core::flush_wake_kicks_or_preempt();
                             }

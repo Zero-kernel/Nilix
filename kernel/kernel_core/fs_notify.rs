@@ -746,9 +746,19 @@ impl InotifyInstance {
     /// Read one or more queued `inotify_event` records into caller's user buffer
     /// via `commit_fn`, pre-allocating the wire buffer before popping events and
     /// rolling back on EFAULT so no events are ever lost.
-    pub fn read_with_commit<F>(
+    pub fn read_with_commit<F>(&self, max_len: usize, commit_fn: F) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&[u8]) -> Result<(), SyscallError>,
+    {
+        self.read_with_commit_mode(max_len, false, commit_fn)
+    }
+
+    /// A shared io-wq worker must never park on an empty event queue.
+    /// Override blocking for this attempt only, preserving shared file flags.
+    pub(crate) fn read_with_commit_mode<F>(
         &self,
         max_len: usize,
+        nowait: bool,
         mut commit_fn: F,
     ) -> Result<usize, SyscallError>
     where
@@ -760,7 +770,7 @@ impl InotifyInstance {
         let capped_len = max_len.min(MAX_READ_WIRE_BYTES);
         let mut wire = AdmittedVec::try_zeroed(HeapClass::CoreProcess, capped_len)
             .map_err(|_| SyscallError::ENOMEM)?;
-        let nonblock = self.is_nonblock();
+        let nonblock = nowait || self.is_nonblock();
         loop {
             let wait_epoch = self.rx_wait.wake_epoch();
             let mut drained: AdmittedVec<InotifyEvent> = AdmittedVec::new(HeapClass::CoreProcess);
@@ -785,6 +795,9 @@ impl InotifyInstance {
                             break;
                         }
                         if drained.try_reserve(1).is_err() {
+                            if drained.is_empty() {
+                                return Err(SyscallError::ENOMEM);
+                            }
                             break;
                         }
                         if let Some(popped) = inner.queue.stage() {
@@ -808,6 +821,9 @@ impl InotifyInstance {
                     while let Some(ev) = drained.pop() {
                         inner.queue.restore(ev);
                     }
+                    drop(inner);
+                    self.rx_wait.wake_one();
+                    wait_key::notify_wait_key(WaitKey::Inotify(self.id));
                     return Err(err);
                 }
                 let delivered_overflow = drained.iter().any(|event| event.mask == IN_Q_OVERFLOW);
@@ -1267,9 +1283,19 @@ impl FanotifyInstance {
         fired
     }
 
-    pub fn read_with_commit<F>(
+    pub fn read_with_commit<F>(&self, max_len: usize, commit_fn: F) -> Result<usize, SyscallError>
+    where
+        F: FnMut(&[u8]) -> Result<(), SyscallError>,
+    {
+        self.read_with_commit_mode(max_len, false, commit_fn)
+    }
+
+    /// A shared io-wq worker must never park on an empty event queue.
+    /// Override blocking for this attempt only, preserving shared file flags.
+    pub(crate) fn read_with_commit_mode<F>(
         &self,
         max_len: usize,
+        nowait: bool,
         mut commit_fn: F,
     ) -> Result<usize, SyscallError>
     where
@@ -1282,7 +1308,7 @@ impl FanotifyInstance {
         let capped_len = max_len.min(MAX_READ_WIRE_BYTES);
         let mut wire = AdmittedVec::try_zeroed(HeapClass::CoreProcess, capped_len)
             .map_err(|_| SyscallError::ENOMEM)?;
-        let nonblock = self.is_nonblock();
+        let nonblock = nowait || self.is_nonblock();
         let cloexec = (self.event_f_flags & O_CLOEXEC_FLAG) != 0;
         loop {
             let wait_epoch = self.rx_wait.wake_epoch();
@@ -1302,6 +1328,9 @@ impl FanotifyInstance {
                             break;
                         }
                         if drained.try_reserve(1).is_err() {
+                            if drained.is_empty() {
+                                return Err(SyscallError::ENOMEM);
+                            }
                             break;
                         }
                         if let Some(popped) = inner.queue.stage() {
@@ -1370,6 +1399,9 @@ impl FanotifyInstance {
                         while let Some(ev) = drained.pop() {
                             inner.queue.restore(ev);
                         }
+                        drop(inner);
+                        self.rx_wait.wake_one();
+                        wait_key::notify_wait_key(WaitKey::Fanotify(self.id));
                         return Err(first_err.unwrap_or(SyscallError::EMFILE));
                     }
                     // If later events couldn't open FDs (e.g. EMFILE), push the
@@ -1382,6 +1414,9 @@ impl FanotifyInstance {
                                 inner.queue.restore(ev);
                             }
                         }
+                        drop(inner);
+                        self.rx_wait.wake_one();
+                        wait_key::notify_wait_key(WaitKey::Fanotify(self.id));
                     }
                 } else {
                     ready_count = drained.len();
@@ -1409,6 +1444,9 @@ impl FanotifyInstance {
                     while let Some(ev) = drained.pop() {
                         inner.queue.restore(ev);
                     }
+                    drop(inner);
+                    self.rx_wait.wake_one();
+                    wait_key::notify_wait_key(WaitKey::Fanotify(self.id));
                     return Err(err);
                 }
 

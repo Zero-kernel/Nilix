@@ -1589,6 +1589,8 @@ enum AsyncReqKind {
         /// Generation bumped each time a delayed timer callback starts running,
         /// synchronizing `work_id` publication with callback startup.
         timer_gen: u32,
+        // After expiration, the in-flight attempt owns both completions.
+        claimed_by_worker: bool,
     },
     IoWq {
         fd: i32,
@@ -1597,6 +1599,16 @@ enum AsyncReqKind {
         /// Set to `true` once a worker commits to executing this request so
         /// late cancellations return `-EALREADY` instead of discarding results.
         running: bool,
+        wait_key: Option<crate::wait_key::WaitKey>,
+        notify_pending: bool,
+        waiting: bool,
+        cancel_if_blocked: bool,
+        timer_expired: bool,
+        // An already elapsed LINK_TIMEOUT has no entry of its own.
+        immediate_timeout: Option<u64>,
+        // The worker temporarily removes its job from the global table.
+        // Keep the exec identity visible to cancellation during that gap.
+        submitter: Option<(crate::process::ProcessId, usize, u64)>,
     },
 }
 
@@ -1659,6 +1671,7 @@ struct IoWqJob {
     iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
     owner: Option<IoUringOwnerCtx>,
     slot_acquired: bool,
+    subscription: Option<IoWqSubscription>,
 }
 
 static NEXT_ASYNC_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -1796,7 +1809,6 @@ fn unregister_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
 /// file locks whenever an underlying readiness source transitions while at least
 /// one async `IORING_OP_POLL_ADD` is armed.
 fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
-    let wq = io_uring_ctrl_wq();
     let mut last_rid: u64 = 0;
     loop {
         let mut ring_ids = [0u64; 16];
@@ -1833,7 +1845,12 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                 let mut reqs = state.async_reqs.lock();
                 for req in reqs.as_mut_slice() {
                     match req.kind {
-                        AsyncReqKind::Poll {
+                        AsyncReqKind::IoWq {
+                            wait_key: Some(wk),
+                            ref mut notify_pending,
+                            ..
+                        }
+                        | AsyncReqKind::Poll {
                             wait_key: Some(wk),
                             ref mut notify_pending,
                             ..
@@ -1867,7 +1884,7 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                 .is_ok()
             {
                 let mut queued = false;
-                if let Some(wq) = wq {
+                if let Some(wq) = io_uring_ctrl_wq() {
                     queued = wq
                         .queue_work(io_uring_poll_recheck_work, rid as usize)
                         .is_ok();
@@ -1955,6 +1972,7 @@ fn io_uring_timeout_work(req_id_arg: usize) {
                 AsyncReqKind::Timeout {
                     deadline_ns,
                     timer_gen,
+                    claimed_by_worker: false,
                     ..
                 } => Some((deadline_ns, timer_gen)),
                 _ => None,
@@ -2908,6 +2926,7 @@ fn finalize_removed_async_req_inner(
 /// and emitting `IORING_CQE_F_MORE` CQEs for ready multishot polls only on
 /// per-key readiness notifications.
 fn check_async_polls(state: &IoUringState) -> usize {
+    resume_ready_iowq_jobs(state);
     let mut completed = 0usize;
     let mut cursor_req_id: u64 = 0;
     loop {
@@ -3694,10 +3713,50 @@ fn check_async_timeouts_at_inner(
             let mut idx = 0usize;
             while idx < reqs.len() {
                 let is_expired = match reqs.as_slice()[idx].kind {
-                    AsyncReqKind::Timeout { deadline_ns, .. } => now_ns >= deadline_ns,
+                    AsyncReqKind::Timeout {
+                        deadline_ns,
+                        claimed_by_worker: false,
+                        ..
+                    } => now_ns >= deadline_ns,
                     _ => false,
                 };
                 if is_expired {
+                    // A stream attempt may still return zero-progress EAGAIN.
+                    // Leave its expired timer attached until the worker can
+                    // distinguish that case from a committed prefix.
+                    if let AsyncReqKind::Timeout {
+                        linked_target_id: Some(target),
+                        ..
+                    } = reqs.as_slice()[idx].kind
+                    {
+                        if let Some(parent) =
+                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == target)
+                        {
+                            if let AsyncReqKind::IoWq {
+                                running: true,
+                                wait_key: Some(_),
+                                ref mut cancel_if_blocked,
+                                ref mut timer_expired,
+                                ..
+                            } = parent.kind
+                            {
+                                *cancel_if_blocked = true;
+                                *timer_expired = true;
+                                if let AsyncReqKind::Timeout {
+                                    ref mut claimed_by_worker,
+                                    ..
+                                } = reqs.as_mut_slice()[idx].kind
+                                {
+                                    *claimed_by_worker = true;
+                                }
+                                if Some(reqs.as_slice()[idx].req_id) == executing_req_id {
+                                    reqs.as_mut_slice()[idx].work_id = None;
+                                }
+                                idx += 1;
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(mut t_entry) = reqs.remove(idx) {
                         if Some(t_entry.req_id) == executing_req_id {
                             t_entry.work_id = None;
@@ -3715,7 +3774,12 @@ fn check_async_timeouts_at_inner(
                                     // request that has already committed to executing I/O; let its
                                     // in-progress shot finish cleanly (stopping after this shot).
                                     match reqs.as_mut_slice()[pos].kind {
-                                        AsyncReqKind::IoWq { running: true, .. } => {
+                                        AsyncReqKind::IoWq {
+                                            running: true,
+                                            ref mut cancel_if_blocked,
+                                            ..
+                                        } => {
+                                            *cancel_if_blocked = true;
                                             reqs.as_mut_slice()[pos].linked_timeout_id = None;
                                             timeout_res = IORING_ERR_ECANCELED;
                                             None
@@ -3852,13 +3916,22 @@ pub(super) fn cancel_io_uring_for_exec(
 
         // Cancel all matching async requests on this ring, waiting briefly for
         // any nonblocking in-flight multishot shot to exit before exec returns.
-        for _attempt in 0..64 {
+        // Only an actual scheduling retry consumes the retry budget. Bound
+        // the sweep by the existing request generation, independently of
+        // concurrent submissions from other owners.
+        let before = NEXT_ASYNC_REQ_ID.load(Ordering::Acquire);
+        let mut retries = 64;
+        loop {
             let mut removed_one: Option<AsyncReqEntry> = None;
             let mut saw_in_progress = false;
             {
                 let mut reqs = state.async_reqs.lock();
                 let mut idx = 0usize;
                 while idx < reqs.len() {
+                    if reqs.as_slice()[idx].req_id >= before {
+                        idx += 1;
+                        continue;
+                    }
                     let matches = ring_owned_by_exec
                         || match reqs.as_slice()[idx].kind {
                             AsyncReqKind::MultishotAccept { ref owner, .. }
@@ -3868,15 +3941,12 @@ pub(super) fn cancel_io_uring_for_exec(
                                         && owner.mm_ptr == old_mm_ptr
                                         && owner.mm_exec_gen == old_mm_exec_gen)
                             }
-                            AsyncReqKind::IoWq { .. } => {
-                                let req_id = reqs.as_slice()[idx].req_id;
-                                IO_URING_WQ_JOBS.lock().get(&req_id).is_some_and(|j| {
-                                    j.owner.as_ref().is_some_and(|o| {
-                                        o.pid == pid
-                                            || (old_mm_ptr != 0
-                                                && o.mm_ptr == old_mm_ptr
-                                                && o.mm_exec_gen == old_mm_exec_gen)
-                                    })
+                            AsyncReqKind::IoWq { submitter, .. } => {
+                                submitter.is_some_and(|(owner, mm, gen)| {
+                                    owner == pid
+                                        || (old_mm_ptr != 0
+                                            && mm == old_mm_ptr
+                                            && gen == old_mm_exec_gen)
                                 })
                             }
                             _ => false,
@@ -3886,6 +3956,10 @@ pub(super) fn cancel_io_uring_for_exec(
                         continue;
                     }
                     let in_progress = match reqs.as_mut_slice()[idx].kind {
+                        AsyncReqKind::Timeout {
+                            claimed_by_worker: true,
+                            ..
+                        } => true,
                         AsyncReqKind::MultishotAccept {
                             shot_in_progress,
                             ref mut cancel_pending,
@@ -3902,7 +3976,14 @@ pub(super) fn cancel_io_uring_for_exec(
                             *notify_pending = true;
                             true
                         }
-                        AsyncReqKind::IoWq { running: true, .. } => true,
+                        AsyncReqKind::IoWq {
+                            running: true,
+                            ref mut cancel_if_blocked,
+                            ..
+                        } => {
+                            *cancel_if_blocked = true;
+                            true
+                        }
                         _ => false,
                     };
                     if in_progress {
@@ -3933,9 +4014,10 @@ pub(super) fn cancel_io_uring_for_exec(
                 finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
                 continue;
             }
-            if !saw_in_progress {
+            if !saw_in_progress || retries == 0 {
                 break;
             }
+            retries -= 1;
             crate::scheduler_hook::force_reschedule();
         }
     }
@@ -3953,7 +4035,12 @@ fn next_async_timeout_deadline(state: &IoUringState) -> Option<u64> {
     let reqs = state.async_reqs.lock();
     let mut earliest: Option<u64> = None;
     for req in reqs.as_slice() {
-        if let AsyncReqKind::Timeout { deadline_ns, .. } = req.kind {
+        if let AsyncReqKind::Timeout {
+            deadline_ns,
+            claimed_by_worker: false,
+            ..
+        } = req.kind
+        {
             earliest = Some(match earliest {
                 Some(cur) => cur.min(deadline_ns),
                 None => deadline_ns,
@@ -4051,6 +4138,10 @@ fn cancel_async_reqs(state: &IoUringState, sqe: &IoUringSqe) -> SyscallResult {
                     || matches!(
                         reqs.as_slice()[idx].kind,
                         AsyncReqKind::IoWq { running: true, .. }
+                            | AsyncReqKind::Timeout {
+                                claimed_by_worker: true,
+                                ..
+                            }
                     )
                 {
                     saw_running = true;
@@ -4198,6 +4289,7 @@ fn arm_async_timeout(
                     target_events,
                     linked_target_id,
                     timer_gen: 0,
+                    claimed_by_worker: false,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -4878,7 +4970,18 @@ fn pump_pending_iowq_jobs(state: &IoUringState) {
             Ok(wid) => {
                 let mut reqs = state.async_reqs.lock();
                 if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
-                    entry.work_id = Some(wid);
+                    // A stream may already be parked or on its next attempt.
+                    // Cancellation removes the unique job, so late callbacks
+                    // safely return without synchronously joining a stale ID.
+                    if !matches!(
+                        entry.kind,
+                        AsyncReqKind::IoWq {
+                            wait_key: Some(_),
+                            ..
+                        }
+                    ) {
+                        entry.work_id = Some(wid);
+                    }
                 }
             }
             Err(_) => {
@@ -5042,6 +5145,8 @@ fn try_dispatch_iowq_sqe(
         return Ok(None);
     };
 
+    let subscription = IoWqSubscription::arm(state.id, sqe, file.as_ref())?;
+    let wait_key = subscription.as_ref().map(|s| s.key);
     let picked_buf = if buf_select {
         Some((
             sqe.buf_index,
@@ -5097,6 +5202,7 @@ fn try_dispatch_iowq_sqe(
         iovecs,
         owner: owner_ctx.cloned(),
         slot_acquired,
+        subscription,
     };
     let insert_job_res: Result<(), IoWqJob> = {
         let mut jobs = IO_URING_WQ_JOBS.lock();
@@ -5135,6 +5241,13 @@ fn try_dispatch_iowq_sqe(
                     fixed,
                     opcode: sqe.opcode,
                     running: false,
+                    wait_key,
+                    notify_pending: false,
+                    waiting: false,
+                    cancel_if_blocked: false,
+                    timer_expired: false,
+                    immediate_timeout: None,
+                    submitter: owner_ctx.map(|o| (o.pid, o.mm_ptr, o.mm_exec_gen)),
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -5169,7 +5282,18 @@ fn try_dispatch_iowq_sqe(
             Ok(wid) => {
                 let mut reqs = state.async_reqs.lock();
                 if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
-                    entry.work_id = Some(wid);
+                    // A stream may already be parked or on its next attempt.
+                    // Cancellation removes the unique job, so late callbacks
+                    // safely return without synchronously joining a stale ID.
+                    if !matches!(
+                        entry.kind,
+                        AsyncReqKind::IoWq {
+                            wait_key: Some(_),
+                            ..
+                        }
+                    ) {
+                        entry.work_id = Some(wid);
+                    }
                 }
             }
             Err(_) => {
@@ -5242,7 +5366,219 @@ fn try_dispatch_iowq_sqe(
     Ok(Some(req_id))
 }
 
-fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
+/// An event-driven stream request owns one subscription from submission
+/// through completion, including cancellation and errors before publication.
+/// Register before the first nonblocking attempt so a concurrent readiness
+/// transition can be latched while the worker still owns the job.
+struct IoWqSubscription {
+    ring_id: u64,
+    key: crate::wait_key::WaitKey,
+}
+
+impl IoWqSubscription {
+    fn arm(
+        ring_id: u64,
+        sqe: &IoUringSqe,
+        desc: Option<&FileDescriptor>,
+    ) -> Result<Option<Self>, SyscallError> {
+        use crate::wait_key::WaitKey;
+        let Some(desc) = desc else { return Ok(None) };
+        let read = matches!(
+            sqe.opcode,
+            IORING_OP_READ | IORING_OP_READ_FIXED | IORING_OP_READV
+        );
+        let write = matches!(
+            sqe.opcode,
+            IORING_OP_WRITE | IORING_OP_WRITE_FIXED | IORING_OP_WRITEV
+        );
+        if sqe.off != u64::MAX || !(read || write) {
+            return Ok(None);
+        }
+        let key = if let Some(id) = desc.pipe_id() {
+            WaitKey::Pipe(id)
+        } else if !read {
+            return Ok(None);
+        } else if let Some(file) = desc.as_any().downcast_ref::<super::InotifyFile>() {
+            WaitKey::Inotify(file.inotify_id)
+        } else if let Some(file) = desc.as_any().downcast_ref::<super::FanotifyFile>() {
+            WaitKey::Fanotify(file.fanotify_id)
+        } else if let Some(file) = desc
+            .as_any()
+            .downcast_ref::<crate::userfaultfd::UserfaultfdFile>()
+        {
+            WaitKey::Userfaultfd(file.state.id)
+        } else {
+            return Ok(None);
+        };
+        // Worker startup itself emits wait-key notifications. Initialize
+        // the control queue before making this subscription visible.
+        let _ = io_uring_ctrl_wq();
+        if !register_uring_poll_sub(key, ring_id) {
+            return Err(SyscallError::ENOMEM);
+        }
+        crate::wait_key::inc_active_io_uring_polls();
+        Ok(Some(Self { ring_id, key }))
+    }
+}
+
+impl Drop for IoWqSubscription {
+    fn drop(&mut self) {
+        unregister_uring_poll_sub(self.key, self.ring_id);
+        crate::wait_key::dec_active_io_uring_polls();
+    }
+}
+
+impl IoWqJob {
+    /// Only an empty/full blocking stream is retryable. Never replay a
+    /// successful prefix or an error returned by the user copy itself.
+    fn read_once(
+        &self,
+        desc: &FileDescriptor,
+        direct: &crate::poll::OwnedDirectRw,
+        buf: &mut [u8],
+        blocked: &mut bool,
+        copy: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        use crate::wait_key::WaitKey;
+        let Some(sub) = &self.subscription else {
+            return direct.read_with_commit(buf, copy);
+        };
+        let nonblock = desc.status_flags()? & O_NONBLOCK_U32 != 0;
+        let mut copying = false;
+        let mut commit = |bytes: &[u8]| {
+            copying = true;
+            copy(bytes)
+        };
+        let result = match sub.key {
+            WaitKey::Pipe(_) => {
+                if desc.pipe_is_read_end() != Some(true) {
+                    return Err(SyscallError::EBADF);
+                }
+                desc.pipe_read_with_partial_commit_opt_nonblock(buf, true, &mut |bytes| {
+                    commit(bytes)?;
+                    Ok(bytes.len())
+                })
+            }
+            WaitKey::Inotify(id) => crate::fs_notify::get_inotify(id)
+                .ok_or(SyscallError::EBADF)?
+                .read_with_commit_mode(buf.len(), true, &mut commit),
+            WaitKey::Fanotify(id) => crate::fs_notify::get_fanotify(id)
+                .ok_or(SyscallError::EBADF)?
+                .read_with_commit_mode(buf.len(), true, &mut commit),
+            WaitKey::Userfaultfd(_) => desc
+                .as_any()
+                .downcast_ref::<crate::userfaultfd::UserfaultfdFile>()
+                .ok_or(SyscallError::EBADF)?
+                .state
+                .read_events_mode(buf, true, &mut commit),
+            _ => return Err(SyscallError::EINVAL),
+        };
+        *blocked = !copying && !nonblock && matches!(result, Err(SyscallError::EAGAIN));
+        result
+    }
+
+    fn write_once(
+        &self,
+        desc: &FileDescriptor,
+        direct: &crate::poll::OwnedDirectRw,
+        buf: &[u8],
+        blocked: &mut bool,
+    ) -> Result<usize, SyscallError> {
+        if self.subscription.is_none() {
+            return direct.write(buf);
+        }
+        if desc.pipe_is_read_end() != Some(false) {
+            return Err(SyscallError::EBADF);
+        }
+        let nonblock = desc.status_flags()? & O_NONBLOCK_U32 != 0;
+        let result = desc.pipe_write_opt_nonblock(buf, true);
+        *blocked = !nonblock && matches!(result, Err(SyscallError::EAGAIN));
+        result
+    }
+}
+
+/// Publish the entire job before clearing running. Cancellation then owns
+/// either the parked job (including buffers and subscription) or nothing.
+/// The worker slot is released separately, after publication.
+fn park_iowq_job(
+    state: &IoUringState,
+    req_id: u64,
+    mut job: IoWqJob,
+) -> Result<(), (IoWqJob, i32)> {
+    let mut reqs = state.async_reqs.lock();
+    let Some(entry) = reqs.as_mut_slice().iter_mut().find(|e| e.req_id == req_id) else {
+        return Err((job, IORING_ERR_ECANCELED));
+    };
+    let AsyncReqKind::IoWq {
+        ref mut running,
+        ref mut waiting,
+        cancel_if_blocked,
+        ..
+    } = entry.kind
+    else {
+        return Err((job, IORING_ERR_ECANCELED));
+    };
+    if !*running
+        || !job.slot_acquired
+        || cancel_if_blocked
+        || state.closing.load(Ordering::Acquire)
+        || state.disabled.load(Ordering::Acquire)
+    {
+        return Err((job, IORING_ERR_ECANCELED));
+    }
+    let mut jobs = IO_URING_WQ_JOBS.lock();
+    if jobs.try_reserve(1).is_err() {
+        return Err((job, SyscallError::ENOMEM as i32));
+    }
+    job.slot_acquired = false;
+    if let Err((_, mut job)) = jobs.insert_unique_reserved(req_id, job) {
+        job.slot_acquired = true;
+        return Err((job, SyscallError::ENOMEM as i32));
+    }
+    *running = false;
+    *waiting = true;
+    entry.work_id = None;
+    Ok(())
+}
+
+/// Move notified sleepers to the normal FIFO once. A notification during
+/// the attempt is retained until the worker parks. Queue admission failure
+/// completes the affected request outside both locks.
+fn resume_ready_iowq_jobs(state: &IoUringState) {
+    let mut queued = false;
+    loop {
+        let failed = {
+            let mut reqs = state.async_reqs.lock();
+            let mut failure = None;
+            for (idx, req) in reqs.as_mut_slice().iter_mut().enumerate() {
+                if let AsyncReqKind::IoWq {
+                    ref mut waiting,
+                    notify_pending: true,
+                    running: false,
+                    ..
+                } = req.kind
+                {
+                    if *waiting {
+                        if state.pending_iowq.lock().try_push(req.req_id).is_err() {
+                            failure = Some(idx);
+                            break;
+                        }
+                        *waiting = false;
+                        queued = true;
+                    }
+                }
+            }
+            failure.and_then(|idx| reqs.remove(idx))
+        };
+        let Some(entry) = failed else { break };
+        finalize_removed_async_req(state, entry, SyscallError::ENOMEM as i32, 0);
+    }
+    if queued {
+        pump_pending_iowq_jobs(state);
+    }
+}
+
+fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool) -> (i32, u32) {
     let sqe = &job.sqe;
     let owner_ref = job.owner.as_ref().or(state.owner.as_ref());
     match sqe.opcode {
@@ -5295,7 +5631,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
                 return (SyscallError::ENOMEM as i32, 0);
             };
             let res = if sqe.off == u64::MAX {
-                direct.read_with_commit(tmp.as_mut_slice(), &mut |chunk| {
+                job.read_once(desc, &direct, tmp.as_mut_slice(), blocked, &mut |chunk| {
                     owner.copy_to_user_bytes(dst_addr, chunk)
                 })
             } else if (sqe.off as i64) < 0 {
@@ -5338,7 +5674,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
                 return (e as i32, 0);
             }
             let res = if sqe.off == u64::MAX {
-                direct.write(tmp.as_slice())
+                job.write_once(desc, &direct, tmp.as_slice(), blocked)
             } else if (sqe.off as i64) < 0 {
                 Err(SyscallError::EINVAL)
             } else {
@@ -5392,7 +5728,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
                     );
                 };
                 let step = if cur_off == u64::MAX {
-                    direct.read_with_commit(tmp.as_mut_slice(), &mut |chunk| {
+                    job.read_once(desc, &direct, tmp.as_mut_slice(), blocked, &mut |chunk| {
                         owner.copy_to_user_bytes(base, chunk)
                     })
                 } else if (cur_off as i64) < 0 {
@@ -5468,7 +5804,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob) -> (i32, u32) {
                     return (if total > 0 { total as i32 } else { e as i32 }, 0);
                 }
                 let step = if cur_off == u64::MAX {
-                    direct.write(tmp.as_slice())
+                    job.write_once(desc, &direct, tmp.as_slice(), blocked)
                 } else if (cur_off as i64) < 0 {
                     Err(SyscallError::EINVAL)
                 } else {
@@ -5665,10 +6001,14 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
         let mut reqs = state.async_reqs.lock();
         if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
             if let AsyncReqKind::IoWq {
-                ref mut running, ..
+                ref mut running,
+                ref mut notify_pending,
+                ..
             } = entry.kind
             {
                 *running = true;
+                // Events after this point survive an empty attempt.
+                *notify_pending = false;
             }
             true
         } else {
@@ -5688,7 +6028,24 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
         return;
     }
 
-    let (res, cqe_flags) = execute_iowq_job_body(&state, &job);
+    let mut blocked = false;
+    let (mut res, cqe_flags) = execute_iowq_job_body(&state, &job, &mut blocked);
+    // A partial vector's positive result is final, even if its next element
+    // would block. Only a zero-progress EAGAIN is safe to retry.
+    if blocked && res == SyscallError::EAGAIN as i32 {
+        match park_iowq_job(&state, req_id, job) {
+            Ok(()) => {
+                state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
+                resume_ready_iowq_jobs(&state);
+                pump_pending_iowq_jobs(&state);
+                return;
+            }
+            Err((recovered, error)) => {
+                job = recovered;
+                res = error;
+            }
+        }
+    }
     if res < 0 {
         if let Some((bgid, buf)) = job.picked_buf.take() {
             restore_provided_or_pbuf_ring(&state, bgid, buf);
@@ -5699,12 +6056,35 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
 
     // Atomically claim completion in `state.async_reqs` so a racing cancel or
     // linked timeout can never double-post a CQE for the same `req_id`.
-    let claimed = {
+    let timeout_won = blocked && res == IORING_ERR_ECANCELED;
+    let (claimed, expired) = {
         let mut reqs = state.async_reqs.lock();
-        reqs.as_slice()
+        let mut claimed = reqs
+            .as_slice()
             .iter()
             .position(|r| r.req_id == req_id)
-            .and_then(|pos| reqs.remove(pos))
+            .and_then(|pos| reqs.remove(pos));
+        // Claim both CQEs together so a concurrent scan cannot misreport
+        // the linked timeout as canceled after its target lost the race.
+        let expired = if timeout_won
+            && claimed.as_ref().is_some_and(|e| {
+                matches!(
+                    e.kind,
+                    AsyncReqKind::IoWq {
+                        timer_expired: true,
+                        ..
+                    }
+                )
+            }) {
+            claimed
+                .as_mut()
+                .and_then(|entry| entry.linked_timeout_id.take())
+                .and_then(|lt| reqs.as_slice().iter().position(|r| r.req_id == lt))
+                .and_then(|pos| reqs.remove(pos))
+        } else {
+            None
+        };
+        (claimed, expired)
     };
     let had_slot = job.slot_acquired;
     drop(job);
@@ -5714,6 +6094,26 @@ fn io_uring_iowq_run_job(req_id_arg: usize) {
     }
     if let Some(entry) = claimed {
         publish_cqe(&state, entry.user_data, res, cqe_flags, true);
+        if let Some(timer) = expired {
+            finalize_removed_async_req(&state, timer, IORING_ERR_ETIME, 0);
+        }
+        if let AsyncReqKind::IoWq {
+            immediate_timeout: Some(data),
+            ..
+        } = entry.kind
+        {
+            publish_cqe(
+                &state,
+                data,
+                if timeout_won {
+                    IORING_ERR_ETIME
+                } else {
+                    IORING_ERR_ECANCELED
+                },
+                0,
+                true,
+            );
+        }
         if let Some(lt_id) = entry.linked_timeout_id {
             cancel_linked_timeout(&state, lt_id);
         }
@@ -6410,17 +6810,26 @@ fn submit_sqe_batch_inner(
                         Ok(TimeoutArmOutcome::ImmediateTimeout) => {
                             // Zero/already-elapsed linked timeout: cancel target if still live
                             // and NOT already committed to running I/O on `io-wq`.
+                            let mut deferred = false;
                             let target_entry = {
                                 let mut reqs = state.async_reqs.lock();
                                 reqs.as_slice()
                                     .iter()
                                     .position(|r| r.req_id == target_id)
                                     .and_then(|pos| {
-                                        if matches!(
-                                            reqs.as_slice()[pos].kind,
-                                            AsyncReqKind::IoWq { running: true, .. }
-                                        ) {
-                                            reqs.as_mut_slice()[pos].linked_timeout_id = None;
+                                        if let AsyncReqKind::IoWq {
+                                            running: true,
+                                            ref mut cancel_if_blocked,
+                                            wait_key,
+                                            ref mut immediate_timeout,
+                                            ..
+                                        } = reqs.as_mut_slice()[pos].kind
+                                        {
+                                            if wait_key.is_some() && immediate_timeout.is_none() {
+                                                *cancel_if_blocked = true;
+                                                *immediate_timeout = Some(sqe.user_data);
+                                                deferred = true;
+                                            }
                                             return None;
                                         }
                                         reqs.remove(pos)
@@ -6438,7 +6847,7 @@ fn submit_sqe_batch_inner(
                                 if is_link && !is_hardlink {
                                     link_broken = true;
                                 }
-                            } else {
+                            } else if !deferred {
                                 // Target already completed or is actively executing I/O.
                                 publish_cqe(
                                     state,
@@ -21719,6 +22128,7 @@ mod uring_wave4_tests {
                     target_events: 2,
                     linked_target_id: None,
                     timer_gen: 0,
+                    claimed_by_worker: false,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -21772,6 +22182,7 @@ mod uring_wave4_tests {
                     target_events: 0,
                     linked_target_id: Some(linked_poll_id),
                     timer_gen: 0,
+                    claimed_by_worker: false,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -21852,9 +22263,174 @@ mod uring_wave4_tests {
     }
 
     #[cfg(feature = "host_harness")]
+    fn check_iowq_stream_wait_and_cancel() {
+        let state = make_test_io_uring_state(99_102, 8, 128);
+        state.iowq_max_workers.lock()[0] = 1;
+        let proc = crate::process::Process::try_new_pcb(
+            717,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("uring-wait", ""),
+            120,
+        )
+        .expect("owner");
+        let owner = {
+            let p = proc.lock();
+            let mm_exec_gen = p.mm.lock().mm_exec_gen;
+            IoUringOwnerCtx {
+                pid: 717,
+                proc_weak: Arc::downgrade(&proc),
+                mm_ptr: Arc::as_ptr(&p.mm) as usize,
+                root_phys: p.memory_space as u64,
+                mm_exec_gen,
+                user_ns: Arc::clone(&p.user_ns),
+            }
+        };
+        let id = crate::fs_notify::create_inotify(0).unwrap();
+        let inst = crate::fs_notify::get_inotify(id).unwrap();
+        let fd = FileDescriptor::try_new(InotifyFile::new_detached(id), mm::HeapClass::CoreProcess)
+            .expect("notification file");
+        assert!(state.registered_files.lock().try_push(Some(fd)).is_ok());
+        let read = IoUringSqe {
+            opcode: IORING_OP_READ,
+            flags: IOSQE_FIXED_FILE | IOSQE_ASYNC,
+            fd: 0,
+            off: u64::MAX,
+            addr: 0,
+            len: 32,
+            user_data: 0x7331,
+            ..IoUringSqe::default()
+        };
+        let dispatch = |sqe: &IoUringSqe| {
+            try_dispatch_iowq_sqe(&state, sqe, false, Some(&owner), &mut None, None)
+                .expect("submit")
+                .expect("queued")
+        };
+        let wq = io_uring_wq().unwrap();
+        let first = dispatch(&read);
+        dispatch(&IoUringSqe {
+            opcode: IORING_OP_NOP,
+            user_data: 0x7332,
+            ..IoUringSqe::default()
+        });
+        wq.run_pending_inline(8);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), Some((0x7332, 0, 0)));
+        assert_eq!(pop_test_cqe(&state), None);
+        assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 0);
+        assert!(!inst.is_nonblock());
+        let cancel = IoUringSqe {
+            opcode: IORING_OP_ASYNC_CANCEL,
+            addr: read.user_data,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(cancel_async_reqs(&state, &cancel), Ok(0));
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((read.user_data, IORING_ERR_ECANCELED, 0))
+        );
+        assert!(IO_URING_WQ_JOBS.lock().get(&first).is_none());
+
+        inst.set_nonblock(true);
+        dispatch(&read);
+        wq.run_pending_inline(8);
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((read.user_data, SyscallError::EAGAIN as i32, 0))
+        );
+        inst.set_nonblock(false);
+        let wd = inst
+            .add_watch(0x717, 7, crate::fs_notify::IN_MODIFY)
+            .unwrap();
+        dispatch(&read);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), None);
+        inst.rm_watch(wd).unwrap();
+        let ctrl = io_uring_ctrl_wq().unwrap();
+        assert!(ctrl.run_pending_inline(8) > 0);
+        assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 1);
+        check_async_polls(&state);
+        wq.run_pending_inline(8);
+        // Null copyout must roll back the event and complete exactly once.
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((read.user_data, SyscallError::EFAULT as i32, 0))
+        );
+        assert_eq!(pop_test_cqe(&state), None);
+        assert_eq!(inst.read_with_commit_mode(32, true, |_| Ok(())), Ok(16));
+        // Model expiration while the worker is between claim and its
+        // empty read. Both completions must remain owned by the worker.
+        let target = dispatch(&read);
+        let timeout_id = next_async_req_id().unwrap();
+        {
+            let mut reqs = state.async_reqs.lock();
+            let target_entry = &mut reqs.as_mut_slice()[0];
+            target_entry.linked_timeout_id = Some(timeout_id);
+            if let AsyncReqKind::IoWq {
+                ref mut running, ..
+            } = target_entry.kind
+            {
+                *running = true;
+            }
+            reqs.try_push(AsyncReqEntry {
+                req_id: timeout_id,
+                user_data: 0x7333,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: 2,
+                    start_cq_seq: 0,
+                    target_events: 0,
+                    linked_target_id: Some(target),
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .unwrap();
+            state.inflight_sqes.store(2, Ordering::Release);
+        }
+        assert_eq!(check_async_timeouts_at(&state, 3), 0);
+        for opcode in [IORING_OP_TIMEOUT_REMOVE, IORING_OP_ASYNC_CANCEL] {
+            let late = IoUringSqe {
+                opcode,
+                addr: 0x7333,
+                ..IoUringSqe::default()
+            };
+            assert_eq!(
+                cancel_async_reqs(&state, &late),
+                Err(SyscallError::EALREADY)
+            );
+        }
+        assert_eq!(pop_test_cqe(&state), None);
+        wq.run_pending_inline(8);
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((read.user_data, IORING_ERR_ECANCELED, 0))
+        );
+        assert_eq!(pop_test_cqe(&state), Some((0x7333, IORING_ERR_ETIME, 0)));
+        // The retry ceiling on waiting for an active worker must never
+        // truncate cleanup of already parked requests.
+        for _ in 0..65 {
+            dispatch(&read);
+            wq.run_pending_inline(8);
+        }
+        assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 65);
+        cancel_io_uring_for_exec(owner.pid, owner.mm_ptr, owner.mm_exec_gen);
+        assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 0);
+        assert_eq!(state.inflight_sqes.load(Ordering::Acquire), 0);
+        assert!(state.pending_iowq.lock().is_empty());
+        assert!(state.async_reqs.lock().is_empty());
+        assert!(IO_URING_POLL_SUBS
+            .lock()
+            .get(&crate::wait_key::WaitKey::Inotify(id))
+            .is_none());
+    }
+
+    #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_sqpoll_and_iowq_dispatch_nops_and_wakeup_flags() {
         let _test_guard = IO_URING_TEST_LOCK.lock();
+        check_iowq_stream_wait_and_cancel();
         let state = make_test_io_uring_state(99_002, 16, 32);
 
         // Verify IORING_SQ_NEED_WAKEUP toggle reflects idle/active SQPOLL state.
@@ -22047,6 +22623,7 @@ mod uring_wave4_tests {
                         target_events: 1,
                         linked_target_id: None,
                         timer_gen: 0,
+                        claimed_by_worker: false,
                     },
                     linked_timeout_id: None,
                     work_id: None,
@@ -22709,6 +23286,7 @@ mod uring_wave4_tests {
                     target_events: 1,
                     linked_target_id: None,
                     timer_gen: 0,
+                    claimed_by_worker: false,
                 },
                 linked_timeout_id: None,
                 work_id: None,
@@ -22745,6 +23323,7 @@ mod uring_wave4_tests {
                             target_events: 1,
                             linked_target_id: None,
                             timer_gen: 0,
+                            claimed_by_worker: false,
                         },
                         linked_timeout_id: None,
                         work_id: None,
