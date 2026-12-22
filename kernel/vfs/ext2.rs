@@ -767,7 +767,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
-            dirty_inodes: Mutex::new(Vec::new()),
+            dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
             nojournal: false,
@@ -6593,7 +6593,7 @@ pub fn run_ext2_inode_cache_self_test() {
         pending_checkpoint_count: AtomicUsize::new(0),
         last_sync_ms: AtomicU64::new(0),
         dirty_pages_total: AtomicUsize::new(0),
-        dirty_inodes: Mutex::new(Vec::new()),
+        dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
         group_desc_size: size_of::<Ext2GroupDesc>(),
         nobarrier: false,
         nojournal: false,
@@ -8793,9 +8793,11 @@ pub struct Ext2Fs {
     last_sync_ms: AtomicU64,
     /// Total buffered dirty 4 KiB pages currently held across all inodes.
     dirty_pages_total: AtomicUsize,
-    /// Leaf-locked strong pins for linked inodes carrying buffered dirty writes,
-    /// preserving close()+open() read coherence until sync/writeback/unlink.
-    dirty_inodes: Mutex<Vec<DirtyInodeEntry>>,
+    /// Leaf-locked FIFO queue of strong pins for linked inodes carrying
+    /// buffered dirty writes (mirrors Linux `b_dirty` / `redirty_tail`),
+    /// preserving close()+open() read coherence and exact FIFO fairness
+    /// across partial writeback passes without `swap_remove` cursor drift.
+    dirty_inodes: Mutex<alloc::collections::VecDeque<DirtyInodeEntry>>,
     /// On-disk block group descriptor stride (32 bytes for ext2/ext3, 64 bytes for ext4 64bit).
     group_desc_size: usize,
     /// Skip per-transaction hardware flush barriers (`-o nobarrier` / `barrier=0`).
@@ -8970,7 +8972,7 @@ impl Ext2Fs {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
-            dirty_inodes: Mutex::new(Vec::new()),
+            dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size,
             nobarrier: opts.nobarrier,
             nojournal: opts.nojournal,
@@ -17588,7 +17590,7 @@ impl Ext2Fs {
         }
         dirty.try_reserve(1).map_err(|_| FsError::NoMem)?;
         // lint-fallible: PREALLOCATED(try_reserve(1) on previous line)
-        dirty.push(DirtyInodeEntry {
+        dirty.push_back(DirtyInodeEntry {
             inode: inode.clone(),
             claiming_unlink: false,
         });
@@ -17596,15 +17598,15 @@ impl Ext2Fs {
     }
 
     /// Remove a specific inode instance from `dirty_inodes` by its unique
-    /// `cache_id` (never by raw `ino`), so a stale snapshot from an unlinked
-    /// generation can never unregister a newly allocated inode reusing `ino`.
+    /// `cache_id` (never by raw `ino`), preserving FIFO order of remaining
+    /// entries so writeback never reorders unattempted head inodes.
     pub(super) fn unregister_dirty_inode(&self, cache_id: u64) {
         let mut dirty = self.dirty_inodes.lock();
         if let Some(pos) = dirty
             .iter()
             .position(|existing| existing.inode.cache_id == cache_id)
         {
-            dirty.swap_remove(pos);
+            dirty.remove(pos);
         }
     }
 
@@ -19004,59 +19006,160 @@ impl FileSystem for Ext2Fs {
         {
             return 0;
         }
-        let mut snapshot: [Option<Arc<Ext2Inode>>; DIRTY_INODE_FLUSH_BATCH] =
-            [const { None }; DIRTY_INODE_FLUSH_BATCH];
-        let mut count = 0usize;
-        {
-            let dirty_guard = if nonblocking {
-                let Some(g) = self.dirty_inodes.try_lock() else {
-                    mm::page_cache::note_external_dirty_pages();
-                    return 0;
-                };
-                g
-            } else {
-                self.dirty_inodes.lock()
-            };
-            for entry in dirty_guard.iter().take(DIRTY_INODE_FLUSH_BATCH) {
-                if entry.claiming_unlink {
-                    continue;
-                }
-                snapshot[count] = Some(entry.inode.clone());
-                count += 1;
-            }
-        }
-
         let mut flushed_pages = 0usize;
-        for slot in snapshot.iter_mut().take(count) {
-            if flushed_pages >= target_pages {
+        let mut lap_limit: Option<usize> = None;
+        let mut visited_entries = 0usize;
+        let mut fs_lock_contended = false;
+
+        loop {
+            if flushed_pages >= target_pages
+                || fs_lock_contended
+                || self.dirty_pages_total.load(Ordering::Acquire) == 0
+            {
                 break;
             }
-            let Some(inode) = slot.take() else {
-                continue;
-            };
-            let Some(_write_guard) = inode.write_lock.try_lock() else {
-                continue;
-            };
-            if nonblocking {
-                // Probe inner locks non-blockingly as defense-in-depth (background
-                // writeback already runs strictly from top-level IF=1 context with
-                // zero locks held).
-                if inode.raw.try_write().is_none()
-                    || self.meta_lock.try_lock().is_none()
-                    || self.journal.try_lock().is_none()
-                    || self.meta_cache.try_lock().is_none()
-                {
-                    continue;
+            let mut snapshot: [Option<Arc<Ext2Inode>>; DIRTY_INODE_FLUSH_BATCH] =
+                [const { None }; DIRTY_INODE_FLUSH_BATCH];
+            let mut count = 0usize;
+            let mut claimed_rotated = 0usize;
+            {
+                let mut dirty_guard = if nonblocking {
+                    let Some(g) = self.dirty_inodes.try_lock() else {
+                        mm::page_cache::note_external_dirty_pages();
+                        return flushed_pages;
+                    };
+                    g
+                } else {
+                    self.dirty_inodes.lock()
+                };
+                let len = dirty_guard.len();
+                if len == 0 {
+                    break;
+                }
+                let budget_total = *lap_limit.get_or_insert(len);
+                let remaining_entries = budget_total.saturating_sub(visited_entries).min(len);
+                if remaining_entries == 0 {
+                    break;
+                }
+                // Snapshot from the FIFO head in exact arrival order while rotating
+                // `claiming_unlink` entries directly to the back (zero allocation).
+                // Unattempted snapshot entries remain untouched at the front if
+                // `target_pages` cuts this batch short.
+                let mut examined = 0usize;
+                let mut scan_idx = 0usize;
+                while examined < remaining_entries && count < DIRTY_INODE_FLUSH_BATCH {
+                    if scan_idx >= dirty_guard.len() {
+                        break;
+                    }
+                    examined += 1;
+                    if dirty_guard[scan_idx].claiming_unlink {
+                        if let Some(entry) = dirty_guard.remove(scan_idx) {
+                            dirty_guard.push_back(entry);
+                            claimed_rotated += 1;
+                        }
+                        continue;
+                    }
+                    snapshot[count] = Some(dirty_guard[scan_idx].inode.clone());
+                    count += 1;
+                    scan_idx += 1;
                 }
             }
-            let before = self.dirty_pages_total.load(Ordering::Acquire);
-            if before == 0 {
-                break;
+
+            if count == 0 {
+                visited_entries = visited_entries.saturating_add(claimed_rotated);
+                if claimed_rotated == 0 {
+                    break;
+                }
+                continue;
             }
-            if let Ok(true) = inode.flush_dirty_holding_write_lock(self) {
-                let after = self.dirty_pages_total.load(Ordering::Acquire);
-                let delta = before.saturating_sub(after).max(1);
-                flushed_pages = flushed_pages.saturating_add(delta);
+
+            let mut requeue_tail = [0u64; DIRTY_INODE_FLUSH_BATCH];
+            let mut requeue_len = 0usize;
+            let mut attempted = 0usize;
+
+            for slot in snapshot.iter_mut().take(count) {
+                if flushed_pages >= target_pages {
+                    break;
+                }
+                let Some(inode) = slot.take() else {
+                    continue;
+                };
+                let Some(_write_guard) = inode.write_lock.try_lock() else {
+                    attempted += 1;
+                    requeue_tail[requeue_len] = inode.cache_id;
+                    requeue_len += 1;
+                    continue;
+                };
+                if nonblocking {
+                    // Probe inner locks non-blockingly as defense-in-depth (background
+                    // writeback already runs strictly from top-level IF=1 context with
+                    // zero locks held). Per-inode `raw` contention only skips/rotates
+                    // this inode, while filesystem-wide lock contention aborts this
+                    // nonblocking pass without demoting the unattempted inode.
+                    if inode.raw.try_write().is_none() {
+                        attempted += 1;
+                        requeue_tail[requeue_len] = inode.cache_id;
+                        requeue_len += 1;
+                        continue;
+                    }
+                    if self.meta_lock.try_lock().is_none()
+                        || self.journal.try_lock().is_none()
+                        || self.meta_cache.try_lock().is_none()
+                    {
+                        fs_lock_contended = true;
+                        break;
+                    }
+                }
+                let before = self.dirty_pages_total.load(Ordering::Acquire);
+                if before == 0 {
+                    break;
+                }
+                attempted += 1;
+                match inode.flush_dirty_holding_write_lock(self) {
+                    Ok(flushed_tx) => {
+                        let after = self.dirty_pages_total.load(Ordering::Acquire);
+                        let delta = before.saturating_sub(after);
+                        if flushed_tx || delta > 0 {
+                            flushed_pages = flushed_pages.saturating_add(delta.max(1));
+                        }
+                        // Both `Ok(true)` and `Ok(false)` have already called
+                        // `unregister_dirty_inode(self.cache_id)` under `write_lock`;
+                        // any subsequent write appends to the tail via `register_dirty_inode`.
+                    }
+                    Err(_) => {
+                        // Recoverable errors (e.g. NoSpace/NoMem) may leave buffered
+                        // pages dirty; rotate to the back (`redirty_tail`) so this
+                        // inode cannot pin the FIFO head.
+                        requeue_tail[requeue_len] = inode.cache_id;
+                        requeue_len += 1;
+                    }
+                }
+            }
+
+            if requeue_len > 0 {
+                let mut dirty_guard = if nonblocking {
+                    self.dirty_inodes.try_lock()
+                } else {
+                    Some(self.dirty_inodes.lock())
+                };
+                if let Some(ref mut dirty) = dirty_guard {
+                    for &cid in &requeue_tail[..requeue_len] {
+                        if let Some(pos) = dirty.iter().position(|e| e.inode.cache_id == cid) {
+                            if let Some(entry) = dirty.remove(pos) {
+                                dirty.push_back(entry);
+                            }
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            visited_entries = visited_entries
+                .saturating_add(claimed_rotated)
+                .saturating_add(attempted);
+            if claimed_rotated == 0 && attempted == 0 {
+                break;
             }
         }
         // Re-arm the external dirty hint if any dirty pages remain buffered
@@ -25317,7 +25420,7 @@ mod barrier_tests {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
-            dirty_inodes: Mutex::new(Vec::new()),
+            dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
             nojournal: false,
@@ -29268,5 +29371,125 @@ mod ext2_fastpath_tests {
             .lookup(&final_fs.root_inode(), "sparse_ind.bin")
             .unwrap();
         assert_eq!(ff.stat().unwrap().blocks, 10 * 8);
+    }
+
+    #[test]
+    fn ext2_writeback_dirty_rotates_past_contended_head_inodes() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        assert!(fs.buffered_writeback_enabled());
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+
+        // Create 4 buffered dirty files on the 32-inode synthetic ext3 image.
+        let mut files = Vec::with_capacity(4);
+        let page = [0x5Au8; 4096];
+        for idx in 0..4usize {
+            let name = alloc::format!("wb_{idx}.bin");
+            let file = fs
+                .create(&root, &name, FileMode::regular(0o644), &ctx)
+                .expect("create buffered file");
+            let ext2_inode = fs.load_inode(file.ino() as u32).expect("load ext2 inode");
+            assert_eq!(ext2_inode.write_buffered_at(0, &page).unwrap(), 4096);
+            files.push(ext2_inode);
+        }
+        assert!(fs.dirty_pages_total.load(Ordering::Acquire) >= 4);
+
+        // Build a dirty_inodes prefix of `DIRTY_INODE_FLUSH_BATCH` unlink-claimed
+        // entries followed by 2 write_lock-contended inodes ahead of the 2
+        // flushable tail inodes. Previously `writeback_dirty` always snapshotted
+        // indices `0..32`, skipped every head entry, and returned 0 forever.
+        let head_busy: Vec<Arc<Ext2Inode>> = {
+            let mut dirty = fs.dirty_inodes.lock();
+            assert_eq!(dirty.len(), 4);
+            let busy0 = dirty[0].inode.clone();
+            let busy1 = dirty[1].inode.clone();
+            let orig = core::mem::take(&mut *dirty);
+            dirty.reserve(DIRTY_INODE_FLUSH_BATCH + orig.len());
+            for _ in 0..DIRTY_INODE_FLUSH_BATCH {
+                dirty.push_back(DirtyInodeEntry {
+                    inode: busy0.clone(),
+                    claiming_unlink: true,
+                });
+            }
+            dirty.extend(orig);
+            alloc::vec![busy0, busy1]
+        };
+        let _guard0 = head_busy[0].write_lock.lock();
+        let _guard1 = head_busy[1].write_lock.lock();
+
+        let flushed = FileSystem::writeback_dirty(&*fs, 4, false);
+        assert!(
+            flushed >= 2,
+            "writeback_dirty must rotate past {DIRTY_INODE_FLUSH_BATCH} claimed + 2 contended head inodes and flush tail files, got {flushed}"
+        );
+
+        // Clean up synthetic claiming_unlink entries before shutdown sync.
+        {
+            let mut dirty = fs.dirty_inodes.lock();
+            dirty.retain(|e| !e.claiming_unlink);
+        }
+        drop(_guard0);
+        drop(_guard1);
+        drop((head_busy, files, root));
+        FileSystem::shutdown_sync(&*fs).unwrap();
+    }
+
+    #[test]
+    fn ext2_writeback_dirty_partial_target_preserves_unattempted_fifo_head() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        assert!(fs.buffered_writeback_enabled());
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+
+        // Create 5 dirty files (`f0`..`f4`), each with 1 buffered dirty page.
+        let mut files = Vec::with_capacity(5);
+        let page = [0x3Cu8; 4096];
+        for idx in 0..5usize {
+            let name = alloc::format!("fifo_{idx}.bin");
+            let f = fs
+                .create(&root, &name, FileMode::regular(0o644), &ctx)
+                .expect("create fifo file");
+            let inode = fs.load_inode(f.ino() as u32).expect("load fifo inode");
+            assert_eq!(inode.write_buffered_at(0, &page).unwrap(), 4096);
+            files.push(inode);
+        }
+
+        // Pass 1 with target_pages=2 must flush only `f0` and `f1`, leaving
+        // unattempted `f2`, `f3`, `f4` untouched at the front of `dirty_inodes`.
+        assert_eq!(FileSystem::writeback_dirty(&*fs, 2, false), 2);
+        {
+            let dirty = fs.dirty_inodes.lock();
+            let remaining: Vec<u64> = dirty.iter().map(|e| e.inode.cache_id).collect();
+            assert_eq!(
+                remaining,
+                alloc::vec![files[2].cache_id, files[3].cache_id, files[4].cache_id]
+            );
+        }
+
+        // Re-dirtying `f0` appends it to the tail, strictly behind `f2`..`f4`.
+        assert_eq!(files[0].write_buffered_at(0, &page).unwrap(), 4096);
+        assert_eq!(FileSystem::writeback_dirty(&*fs, 2, false), 2);
+        {
+            let dirty = fs.dirty_inodes.lock();
+            let remaining: Vec<u64> = dirty.iter().map(|e| e.inode.cache_id).collect();
+            assert_eq!(remaining, alloc::vec![files[4].cache_id, files[0].cache_id]);
+        }
+
+        // Final pass flushes `f4` and the re-dirtied `f0` with zero starvation.
+        assert_eq!(FileSystem::writeback_dirty(&*fs, 4, false), 2);
+        assert!(fs.dirty_inodes.lock().is_empty());
+
+        drop((files, root));
+        FileSystem::shutdown_sync(&*fs).unwrap();
     }
 }
