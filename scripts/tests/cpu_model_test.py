@@ -55,12 +55,12 @@ LAUNCHERS = {
     'scripts/gates/stress/stress_test.sh': 1,
     'scripts/iso/build_release_images.py': 1,
     'scripts/iso/smoke_boot_release_iso.py': 1,
-    'userspace/nilix-syz-fuzzer/src/executor.rs': 1,
 }
 
 # Models other than the standard one, where they are deliberate.
 OTHER_MODELS = {
     V3_FILE: {V3},
+    'userspace/nilix-syz-fuzzer/src/executor.rs': {V3},
     # The runtime group's RDPID and LAPIC-path boots. The RDPID boot also needs
     # +movbe: QEMU 8.2's TCG tests MOVBE's CPUID bit before it decodes RDPID.
     'scripts/ci/entrypoint.sh': {STANDARD + ',+rdpid,+movbe', STANDARD.replace('+rdtscp', '-rdtscp')},
@@ -110,6 +110,12 @@ class CpuModelTest(unittest.TestCase):
 
     def test_v3_is_complete_and_cannot_silently_drop_features(self):
         self.assertEqual((ROOT / V3_FILE).read_text().strip(), V3 + ',enforce')
+
+    def test_syz_executor_matches_v3_and_baseline_profiles(self):
+        path = 'userspace/nilix-syz-fuzzer/src/executor.rs'
+        text = (ROOT / path).read_text(encoding='utf-8')
+        self.assertEqual(models_in(path), [STANDARD, V3])
+        self.assertIn(f'"{V3},enforce"', text)
 
     def test_every_launcher_uses_the_standard_model(self):
         for path, count in LAUNCHERS.items():

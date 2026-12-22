@@ -13,7 +13,9 @@ static EXECUTOR: OnceLock<QemuExecutor> = OnceLock::new();
 
 fuzz_target!(|data: &[u8]| {
     let executor = EXECUTOR.get_or_init(|| {
-        configured_executor().unwrap_or_else(|error| panic!("executor setup failed: {error:#}"))
+        configured_executor().unwrap_or_else(|error| {
+            fail_boot(&format!("executor setup failed: {error:#}"));
+        })
     });
     let Ok(program) = parse_fuzzer_input(data) else {
         return;
