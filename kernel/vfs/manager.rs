@@ -3116,6 +3116,12 @@ fn vfs_sync_callback() -> Result<(), SyscallError> {
     Ok(())
 }
 
+/// Persistent round-robin cursor across mounted filesystems for background
+/// dirty-page writeback so a heavily written primary mount cannot starve
+/// secondary mounts when `target_pages` is exhausted.
+static WRITEBACK_FS_CURSOR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 /// Bounded dirty-page writeback hook invoked by `mm::page_cache` under memory
 /// pressure or periodic background thresholds. Uses non-blocking mount/inode
 /// snapshots when `nonblocking == true` so reclaim can never self-deadlock.
@@ -3132,16 +3138,30 @@ fn vfs_writeback_dirty_callback(target_pages: usize, nonblocking: bool) -> usize
         mm::page_cache::note_external_dirty_pages();
         return 0;
     };
+    let fs_len = filesystems.len();
+    if fs_len == 0 {
+        return 0;
+    }
+    let start = WRITEBACK_FS_CURSOR.load(core::sync::atomic::Ordering::Relaxed) % fs_len;
     let mut flushed = 0usize;
-    for filesystem in filesystems.iter() {
+    let mut visited = 0usize;
+    for step in 0..fs_len {
         if flushed >= target_pages {
             // Unvisited mounted filesystems may still hold dirty pages; re-arm
             // the hint so a subsequent background writeback pass visits them.
             mm::page_cache::note_external_dirty_pages();
             break;
         }
+        let idx = (start + step) % fs_len;
+        visited = step + 1;
         let remaining = target_pages - flushed;
-        flushed = flushed.saturating_add(filesystem.writeback_dirty(remaining, nonblocking));
+        flushed = flushed.saturating_add(filesystems[idx].writeback_dirty(remaining, nonblocking));
+    }
+    if visited > 0 {
+        WRITEBACK_FS_CURSOR.store(
+            (start + visited) % fs_len,
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
     flushed
 }

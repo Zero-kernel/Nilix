@@ -1446,13 +1446,15 @@ impl BuddyAllocator {
         &self,
         block_phys: u64,
         span_pages: usize,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize, usize, usize, usize) {
         let start_idx = ((block_phys - self.base_addr.as_u64()) / PAGE_SIZE as u64) as usize;
         let mut free_cnt = 0usize;
         let mut pcp_cnt = 0usize;
         let mut order0_cnt = 0usize;
         let mut unmovable_cnt = 0usize;
+        let mut inspected = 0usize;
         for idx in start_idx..start_idx + span_pages {
+            inspected += 1;
             let st = self.page_state.load(idx);
             if is_free_page_state(st) {
                 free_cnt += 1;
@@ -1461,10 +1463,14 @@ impl BuddyAllocator {
             } else if st == PAGE_ALLOC_ORDER0 {
                 order0_cnt += 1;
             } else {
-                unmovable_cnt += 1;
+                // Any unmovable/reserved/higher-order page disqualifies this
+                // pageblock from coalescing; bail immediately (Linux pageblock
+                // skip analog) instead of scanning the remaining 511/1023 pages.
+                unmovable_cnt = 1;
+                break;
             }
         }
-        (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt)
+        (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt, inspected)
     }
 
     fn collect_span_block_order0(
@@ -1517,9 +1523,9 @@ impl BuddyAllocator {
         for step in 0..to_scan {
             let block_no = (start + step) % total_blocks;
             let block_phys = first_base + (block_no as u64) * span_bytes;
-            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt) =
+            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt, inspected) =
                 self.inspect_span_block(block_phys, span_pages);
-            scanned_pages += span_pages;
+            scanned_pages += inspected;
             free_pages_seen += free_cnt;
             if unmovable_cnt > 0 || order0_cnt == 0 {
                 continue;
@@ -2728,9 +2734,9 @@ impl BuddyZoneSet {
             let span_pages = zone_span_pages[z_idx];
             let span_bytes = (span_pages as u64) * (PAGE_SIZE as u64);
             let block_phys = zone_first[z_idx] + (local_block as u64) * span_bytes;
-            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt) =
+            let (free_cnt, pcp_cnt, order0_cnt, unmovable_cnt, inspected) =
                 z.inspect_span_block(block_phys, span_pages);
-            scanned_pages += span_pages;
+            scanned_pages += inspected;
             free_pages_seen += free_cnt;
             if unmovable_cnt > 0 || order0_cnt == 0 {
                 continue;
@@ -7047,5 +7053,35 @@ mod tests {
             .try_alloc_pages_below(2, cutoff)
             .expect("must find free block below cutoff");
         assert_eq!(got, low_block);
+    }
+
+    #[test]
+    fn compact_scan_early_exits_on_first_unmovable_page() {
+        let base = PhysAddr::new(0x0020_0000); // 2 MiB aligned
+        let size = 4 * 1024 * 1024; // 4 MiB = two 2 MiB pageblocks
+        let block0 = base.as_u64();
+        let block1 = block0 + HUGE_PAGE_2M_SIZE as u64;
+        let mut alloc = BuddyAllocator::new(base, size).expect("init 4 MiB buddy");
+
+        // Allocate an order-1 (unmovable for 4K compaction) block at page 0 of block0.
+        let _unmovable = alloc.try_alloc_pages(1).expect("order-1 in block0");
+        // Make block1 have 1 order-0 page so it is compactable.
+        let (h1, _) = alloc.try_alloc_2m_huge_as_order0().expect("alloc block1");
+        assert_eq!(h1.start_address().as_u64(), block1);
+        for i in 1..HUGE_PAGE_2M_PAGES {
+            alloc
+                .try_free_pages(
+                    PhysFrame::containing_address(PhysAddr::new(block1 + (i as u64) * 4096)),
+                    0,
+                )
+                .expect("free rest of block1");
+        }
+
+        let mut cands = [0u64; 8];
+        let scan = alloc.scan_compactable_2m_block(0, 2, &mut cands);
+        assert_eq!(scan.block_phys, block1);
+        assert_eq!(scan.candidate_count, 1);
+        // Block 0 must bail on page 0 (1 inspected page) rather than scanning all 512 pages.
+        assert_eq!(scan.scanned_pages, 1 + HUGE_PAGE_2M_PAGES);
     }
 }

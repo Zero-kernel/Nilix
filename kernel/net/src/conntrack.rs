@@ -209,6 +209,32 @@ pub struct FlowKey {
 }
 
 impl FlowKey {
+    /// Lowest possible `FlowKey` belonging to `net_ns_id` for O(log N) range seeks.
+    #[inline]
+    fn ns_min(net_ns_id: u64) -> Self {
+        Self {
+            net_ns_id,
+            proto: 0,
+            ip_lo: [0; 4],
+            ip_hi: [0; 4],
+            port_lo: 0,
+            port_hi: 0,
+        }
+    }
+
+    /// Highest possible `FlowKey` belonging to `net_ns_id` for O(log N) range seeks.
+    #[inline]
+    fn ns_max(net_ns_id: u64) -> Self {
+        Self {
+            net_ns_id,
+            proto: u8::MAX,
+            ip_lo: [u8::MAX; 4],
+            ip_hi: [u8::MAX; 4],
+            port_lo: u16::MAX,
+            port_hi: u16::MAX,
+        }
+    }
+
     /// Create a normalized flow key from packet fields.
     ///
     /// Returns the key and the direction (Original if src < dst, Reply otherwise).
@@ -664,6 +690,11 @@ pub struct ConntrackTable {
     entries: RwLock<AdmittedMap<FlowKey, Mutex<ConntrackEntry>>>,
     /// Per-namespace entry counts for fair quota enforcement.
     ns_entry_counts: Mutex<AdmittedMap<u64, usize>>,
+    /// Persistent leaf cursor for `sweep()` (mirrors Linux `nf_conntrack`
+    /// `gc_worker` rotating cursor so consecutive timer sweeps resume past
+    /// already-checked live prefixes instead of re-locking from key 0).
+    /// Strictly leaf-locked: never held while `entries` or `ns_entry_counts` is locked.
+    sweep_cursor: Mutex<Option<FlowKey>>,
     /// At most one absent/expired-flow creator snapshots and prepares detached
     /// entry/count backing at a time. This is an atomic ownership token, not a
     /// spin lock held across allocation.
@@ -687,6 +718,7 @@ impl ConntrackTable {
         Self {
             entries: RwLock::new(AdmittedMap::new(HeapClass::SocketObject)),
             ns_entry_counts: Mutex::new(AdmittedMap::new(HeapClass::SocketObject)),
+            sweep_cursor: Mutex::new(None),
             capacity_preparing: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_ns_publication: AtomicBool::new(false),
@@ -2385,11 +2417,10 @@ impl ConntrackTable {
         // Assured UDP has no durable connection ownership. Prefer ordinary
         // victims, then the oldest UDP stream, so it cannot pin an entire share.
         // Established TCP and unresolved egress transactions remain protected.
+        // `FlowKey` orders by `net_ns_id` first, so `range()` restricts the scan
+        // to `ns` in O(log N + N_ns) instead of locking flows in other namespaces.
         let mut best: Option<(bool, bool, u64, FlowKey)> = None;
-        for (flow_key, entry_lock) in entries.iter() {
-            if flow_key.net_ns_id != ns {
-                continue;
-            }
+        for (flow_key, entry_lock) in entries.range(FlowKey::ns_min(ns)..=FlowKey::ns_max(ns)) {
             let entry = entry_lock.lock();
             let udp_stream = matches!(entry.state, CtProtoState::Udp(_)) && !entry.replaceable();
             if entry.pending_egress.is_some() || (!entry.replaceable() && !udp_stream) {
@@ -2413,30 +2444,76 @@ impl ConntrackTable {
     /// Should be called periodically from timer context.
     /// Returns the number of entries removed.
     pub fn sweep(&self, now_ms: u64, budget: usize) -> usize {
+        let effective_budget = budget.min(CT_SWEEP_BUDGET);
+        if effective_budget == 0 {
+            return 0;
+        }
         // Fallible allocation for timer-context sweep.
         let mut to_remove = AdmittedVec::new(HeapClass::SocketObject);
-        if to_remove
-            .ensure_capacity_for(budget.min(CT_SWEEP_BUDGET))
-            .is_err()
-        {
+        if to_remove.ensure_capacity_for(effective_budget).is_err() {
             return 0;
         }
 
-        // Collect expired keys with read lock
+        let start_after = *self.sweep_cursor.lock();
+        let mut next_cursor: Option<FlowKey> = None;
+
+        // Collect expired keys with read lock, resuming from `start_after`
+        // (O(log N) seek) and wrapping once if needed so live prefixes are not
+        // re-locked from key 0 across consecutive budgeted sweeps.
         {
             let entries = self.entries.read();
-            for (key, entry_lock) in entries.iter() {
-                if to_remove.len() >= budget {
-                    break;
-                }
+            let mut last_seen: Option<FlowKey> = None;
+            let mut hit_budget = false;
+
+            let tail_range = match start_after {
+                Some(prev) => (
+                    core::ops::Bound::Excluded(prev),
+                    core::ops::Bound::Unbounded,
+                ),
+                None => (core::ops::Bound::Unbounded, core::ops::Bound::Unbounded),
+            };
+            for (key, entry_lock) in entries.range(tail_range) {
+                last_seen = Some(*key);
                 let entry = entry_lock.lock();
                 if entry.pending_egress.is_none() && entry.is_expired(now_ms) {
                     if to_remove.push_reserved(*key).is_err() {
+                        hit_budget = true;
+                        break;
+                    }
+                    if to_remove.len() >= effective_budget {
+                        hit_budget = true;
                         break;
                     }
                 }
             }
+
+            if !hit_budget {
+                if let Some(prev) = start_after {
+                    for (key, entry_lock) in entries.range((
+                        core::ops::Bound::Unbounded,
+                        core::ops::Bound::Included(prev),
+                    )) {
+                        last_seen = Some(*key);
+                        let entry = entry_lock.lock();
+                        if entry.pending_egress.is_none() && entry.is_expired(now_ms) {
+                            if to_remove.push_reserved(*key).is_err() {
+                                hit_budget = true;
+                                break;
+                            }
+                            if to_remove.len() >= effective_budget {
+                                hit_budget = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if hit_budget {
+                next_cursor = last_seen;
+            }
         }
+        *self.sweep_cursor.lock() = next_cursor;
 
         // Remove with write lock
         // Only decrement current_entries for entries actually removed.
@@ -2485,42 +2562,36 @@ impl ConntrackTable {
     /// `drain_ns_counters` teardown backstop — the 6th per-ns map that
     /// backstop missed. Returns the number of flows removed.
     pub fn drain_ns(&self, ns_id: u64) -> usize {
-        // Repeated ordered-map removal deletes EVERY flow for this namespace
-        // without intermediate allocation or a read-then-write snapshot window.
-        // The O(table^2) shifts are bounded by CT_MAX_ENTRIES and namespace
-        // teardown is rare. (NOTE: a packet on
-        // a socket that outlives the namespace and still carries this raw ns id
-        // could re-create a flow AFTER this drain; that straggler is bounded and
-        // reclaimed by the now-wired periodic `ct_sweep`, matching the accepted
-        // self-healing residual of the socket-table teardown backstop, R170-7.)
+        // Single-pass in-place `retain` deletes EVERY non-provisional flow for
+        // this namespace in O(N) with zero intermediate allocation (replacing
+        // the prior O(N^2) repeated `iter().find()` + `remove()` loop).
+        // (NOTE: a packet on a socket that outlives the namespace and still
+        // carries this raw ns id could re-create a flow AFTER this drain; that
+        // straggler is bounded and reclaimed by the periodic `ct_sweep`,
+        // matching the accepted self-healing residual of the socket-table
+        // teardown backstop, R170-7.)
         let mut removed: u64 = 0;
+        let mut provisional_remains = false;
         let mut entries = self.entries.write();
         // Keep the namespace-count ledger under the same entries -> counts
-        // lock order used by every other removal path.  Updating it in the
-        // removal loop is essential: deleting the row only after the loop
-        // loses the distinction between live and provisional entries and
-        // strands one charge per removed flow.
+        // lock order used by every other removal path.
         let mut ns_counts = self.ns_entry_counts.lock();
-        loop {
-            let victim = entries
-                .iter()
-                .find(|(key, entry_lock)| {
-                    key.net_ns_id == ns_id && entry_lock.lock().pending_egress.is_none()
-                })
-                .map(|(key, _)| *key);
-            let Some(key) = victim else {
-                break;
-            };
-            if entries.remove(&key).is_some() {
-                removed += 1;
-                Self::dec_ns_entry_count_locked(&mut ns_counts, key.net_ns_id);
+        entries.retain(|key, entry_lock| {
+            if key.net_ns_id != ns_id {
+                return true;
             }
-        }
+            if entry_lock.lock().pending_egress.is_some() {
+                provisional_remains = true;
+                return true;
+            }
+            removed += 1;
+            Self::dec_ns_entry_count_locked(&mut ns_counts, key.net_ns_id);
+            false
+        });
 
         // Preserve the row while an unresolved provisional transaction still
         // owns a flow. Its finalizer/rollback will settle the exact charge; a
         // later teardown drain removes the row once no protected entry remains.
-        let provisional_remains = entries.keys().any(|key| key.net_ns_id == ns_id);
         if !provisional_remains {
             ns_counts.remove(&ns_id);
         }
@@ -4341,5 +4412,61 @@ mod tests {
         assert_eq!(expired.decision, CtDecision::Invalid);
 
         let _ = ct_drain_ns(ns_id);
+    }
+
+    #[test]
+    fn conntrack_sweep_rotates_cursor_and_drain_ns_single_pass_is_exact() {
+        let table = ConntrackTable::new();
+        let ns_live = 710_001u64;
+        let ns_exp = 710_002u64;
+        let dst = Ipv4Addr([10, 99, 0, 2]);
+        let src = Ipv4Addr([10, 99, 0, 1]);
+
+        // Populate live flows in ns_live (smaller FlowKey prefix) and expired
+        // flows in ns_exp (larger FlowKey suffix).
+        for port in 10_000..10_008u16 {
+            let r = table.update_on_packet(
+                ns_live,
+                IPPROTO_UDP,
+                src,
+                dst,
+                port,
+                53,
+                &L4Meta::new(0, 8),
+                50_000,
+            );
+            assert_eq!(r.decision, CtDecision::New);
+        }
+        for port in 20_000..20_006u16 {
+            let r = table.update_on_packet(
+                ns_exp,
+                IPPROTO_UDP,
+                src,
+                dst,
+                port,
+                53,
+                &L4Meta::new(0, 8),
+                1_000,
+            );
+            assert_eq!(r.decision, CtDecision::New);
+        }
+        assert_eq!(table.len(), 14);
+
+        // Budgeted sweep at t=50_000 + 10 expires ns_exp flows in 3 bounded slices
+        // of 2 while advancing `sweep_cursor` past the live prefix.
+        let now = 1_000 + CT_UDP_TIMEOUT_UNREPLIED_MS + 100;
+        assert_eq!(table.sweep(now, 2), 2);
+        assert!(table.sweep_cursor.lock().is_some());
+        assert_eq!(table.sweep(now, 2), 2);
+        assert!(table.sweep_cursor.lock().is_some());
+        assert_eq!(table.sweep(now, 2), 2);
+        assert_eq!(table.sweep(now, 2), 0);
+        assert!(table.sweep_cursor.lock().is_none());
+        assert_eq!(table.len(), 8);
+
+        // Single-pass `drain_ns` must remove all 8 ns_live flows and keep counts exact.
+        assert_eq!(table.drain_ns(ns_live), 8);
+        assert_eq!(table.len(), 0);
+        assert!(table.ns_entry_counts.lock().get(&ns_live).is_none());
     }
 }

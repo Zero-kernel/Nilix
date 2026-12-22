@@ -112,6 +112,34 @@ struct NatTuple {
     dst_port: u16,
 }
 
+impl NatTuple {
+    /// Lowest possible `NatTuple` belonging to `ns_id` for O(log N) range seeks.
+    #[inline]
+    const fn ns_min(ns_id: u64) -> Self {
+        Self {
+            ns_id,
+            proto: 0,
+            src_ip: [0; 4],
+            dst_ip: [0; 4],
+            src_port: 0,
+            dst_port: 0,
+        }
+    }
+
+    /// Highest possible `NatTuple` belonging to `ns_id` for O(log N) range seeks.
+    #[inline]
+    const fn ns_max(ns_id: u64) -> Self {
+        Self {
+            ns_id,
+            proto: u8::MAX,
+            src_ip: [u8::MAX; 4],
+            dst_ip: [u8::MAX; 4],
+            src_port: u16::MAX,
+            dst_port: u16::MAX,
+        }
+    }
+}
+
 /// Active bidirectional NAT translation binding.
 #[derive(Debug, Clone, Copy)]
 pub struct NatBinding {
@@ -145,6 +173,8 @@ struct NatState {
     by_orig: AdmittedMap<NatTuple, NatBinding>,
     /// Reverse lookup: expected reply 5-tuple -> active binding.
     by_reply: AdmittedMap<NatTuple, NatBinding>,
+    /// O(1) maintained count of active bindings belonging to non-root namespaces (`ns_id != 0`).
+    non_root_binding_count: usize,
     next_ephemeral_port: u16,
 }
 
@@ -154,8 +184,19 @@ impl NatState {
             ns_configs: AdmittedMap::new(HeapClass::NetnsConfig),
             by_orig: AdmittedMap::new(HeapClass::NetnsConfig),
             by_reply: AdmittedMap::new(HeapClass::NetnsConfig),
+            non_root_binding_count: 0,
             next_ephemeral_port: NAT_PORT_MIN,
         }
+    }
+
+    #[inline]
+    fn remove_binding_pair(&mut self, orig: &NatTuple, reply: &NatTuple) -> bool {
+        let removed_orig = self.by_orig.remove(orig).is_some();
+        let removed_reply = self.by_reply.remove(reply).is_some();
+        if removed_orig && orig.ns_id != 0 {
+            self.non_root_binding_count = self.non_root_binding_count.saturating_sub(1);
+        }
+        removed_orig || removed_reply
     }
 
     fn ensure_ns_config(&mut self, ns_id: u64) -> Result<&mut NsNatConfig, NatError> {
@@ -252,18 +293,16 @@ impl NatState {
     /// Evict the oldest binding belonging to `ns_id` (if any) to enforce per-ns quota.
     fn evict_oldest_for_ns(&mut self, ns_id: u64) -> bool {
         let mut oldest: Option<(NatTuple, NatTuple, u64)> = None;
-        for (k, b) in self.by_orig.iter() {
-            if k.ns_id != ns_id {
-                continue;
-            }
+        for (k, b) in self
+            .by_orig
+            .range(NatTuple::ns_min(ns_id)..=NatTuple::ns_max(ns_id))
+        {
             if oldest.map_or(true, |(_, _, ts)| b.last_seen_ms < ts) {
                 oldest = Some((*k, b.reply, b.last_seen_ms));
             }
         }
         if let Some((orig_k, reply_k, _)) = oldest {
-            self.by_orig.remove(&orig_k);
-            self.by_reply.remove(&reply_k);
-            true
+            self.remove_binding_pair(&orig_k, &reply_k)
         } else {
             false
         }
@@ -272,18 +311,13 @@ impl NatState {
     /// Evict the oldest binding belonging to any non-root namespace.
     fn evict_oldest_non_root(&mut self) -> bool {
         let mut oldest: Option<(NatTuple, NatTuple, u64)> = None;
-        for (k, b) in self.by_orig.iter() {
-            if k.ns_id == 0 {
-                continue;
-            }
+        for (k, b) in self.by_orig.range(NatTuple::ns_min(1)..) {
             if oldest.map_or(true, |(_, _, ts)| b.last_seen_ms < ts) {
                 oldest = Some((*k, b.reply, b.last_seen_ms));
             }
         }
         if let Some((orig_k, reply_k, _)) = oldest {
-            self.by_orig.remove(&orig_k);
-            self.by_reply.remove(&reply_k);
-            true
+            self.remove_binding_pair(&orig_k, &reply_k)
         } else {
             false
         }
@@ -291,13 +325,13 @@ impl NatState {
 
     fn count_bindings_for_ns(&self, ns_id: u64) -> usize {
         self.by_orig
-            .iter()
-            .filter(|(k, _)| k.ns_id == ns_id)
+            .range(NatTuple::ns_min(ns_id)..=NatTuple::ns_max(ns_id))
             .count()
     }
 
+    #[inline]
     fn count_non_root_bindings(&self) -> usize {
-        self.by_orig.iter().filter(|(k, _)| k.ns_id != 0).count()
+        self.non_root_binding_count
     }
 
     fn has_binding_collision(&self, orig: &NatTuple, reply: &NatTuple) -> bool {
@@ -339,6 +373,9 @@ impl NatState {
         if self.by_reply.try_insert(binding.reply, binding).is_err() {
             self.by_orig.remove(&binding.orig);
             return false;
+        }
+        if binding.orig.ns_id != 0 {
+            self.non_root_binding_count = self.non_root_binding_count.saturating_add(1);
         }
         true
     }
@@ -382,7 +419,11 @@ pub fn has_nat_or_forward(ns_id: u64) -> bool {
     {
         return true;
     }
-    let found = state.by_orig.iter().any(|(k, _)| k.ns_id == ns_id);
+    let found = state
+        .by_orig
+        .range(NatTuple::ns_min(ns_id)..=NatTuple::ns_max(ns_id))
+        .next()
+        .is_some();
     found
 }
 
@@ -532,16 +573,28 @@ pub fn nat_purge_ifindex(ns_id: u64, ifindex: u32) {
     state.prune_empty_ns_config(ns_id);
 }
 
-/// Zero-allocation batch removal of matching `(by_orig, by_reply)` binding pairs.
-fn drain_bindings_matching<F>(state: &mut NatState, mut pred: F) -> usize
+/// Zero-allocation single-pass cursor batch removal of matching `(by_orig, by_reply)` pairs.
+fn drain_bindings_in_range<F>(
+    state: &mut NatState,
+    min_bound: core::ops::Bound<NatTuple>,
+    max_bound: core::ops::Bound<NatTuple>,
+    mut pred: F,
+) -> usize
 where
     F: FnMut(&NatTuple, &NatBinding) -> bool,
 {
     let mut total = 0usize;
+    let mut cursor: Option<NatTuple> = None;
     loop {
         let mut batch: [Option<(NatTuple, NatTuple)>; 32] = [None; 32];
         let mut count = 0usize;
-        for (k, b) in state.by_orig.iter() {
+        let mut last_seen: Option<NatTuple> = None;
+        let lower = match cursor {
+            Some(prev) => core::ops::Bound::Excluded(prev),
+            None => min_bound,
+        };
+        for (k, b) in state.by_orig.range((lower, max_bound)) {
+            last_seen = Some(*k);
             if pred(k, b) {
                 batch[count] = Some((*k, b.reply));
                 count += 1;
@@ -553,19 +606,37 @@ where
         if count == 0 {
             break;
         }
+        cursor = last_seen;
         for pair in &batch[..count] {
             if let Some((orig_k, reply_k)) = *pair {
-                state.by_orig.remove(&orig_k);
-                state.by_reply.remove(&reply_k);
-                total += 1;
+                if state.remove_binding_pair(&orig_k, &reply_k) {
+                    total += 1;
+                }
             }
         }
     }
     total
 }
 
+fn drain_bindings_matching<F>(state: &mut NatState, pred: F) -> usize
+where
+    F: FnMut(&NatTuple, &NatBinding) -> bool,
+{
+    drain_bindings_in_range(
+        state,
+        core::ops::Bound::Unbounded,
+        core::ops::Bound::Unbounded,
+        pred,
+    )
+}
+
 fn drain_bindings_for_ns(state: &mut NatState, ns_id: u64) {
-    let _ = drain_bindings_matching(state, |k, _| k.ns_id == ns_id);
+    let _ = drain_bindings_in_range(
+        state,
+        core::ops::Bound::Included(NatTuple::ns_min(ns_id)),
+        core::ops::Bound::Included(NatTuple::ns_max(ns_id)),
+        |_, _| true,
+    );
 }
 
 /// Expire idle NAT bindings older than `NAT_BINDING_TTL_MS` (zero heap allocation).
@@ -1230,8 +1301,7 @@ pub fn apply_postrouting_nat(
         } else {
             // Roll back binding if L4 checksum verification failed.
             let mut st = NAT_STATE.write();
-            st.by_orig.remove(&binding.orig);
-            st.by_reply.remove(&binding.reply);
+            st.remove_binding_pair(&binding.orig, &binding.reply);
             NatPostroutingOutcome::Drop
         };
     }
@@ -1646,5 +1716,79 @@ mod tests {
         assert_eq!(rudp.src_port, 8080);
 
         nat_drain_ns(ns_id);
+    }
+
+    #[test]
+    fn nat_non_root_accounting_range_eviction_and_cursor_drain() {
+        mm::publish_heap_budgets();
+        let mut st = NatState::new();
+        let mk = |ns_id: u64, sport: u16, ts: u64| {
+            let orig = NatTuple {
+                ns_id,
+                proto: Ipv4Proto::Udp as u8,
+                src_ip: [10, 0, (ns_id & 0xff) as u8, 2],
+                dst_ip: [198, 51, 100, 1],
+                src_port: sport,
+                dst_port: 53,
+            };
+            let translated = NatTuple {
+                src_ip: [192, 0, 2, 1],
+                src_port: sport,
+                ..orig
+            };
+            let reply = NatTuple {
+                ns_id,
+                proto: Ipv4Proto::Udp as u8,
+                src_ip: [198, 51, 100, 1],
+                dst_ip: [192, 0, 2, 1],
+                src_port: 53,
+                dst_port: sport,
+            };
+            NatBinding {
+                kind: NatKind::Snat,
+                orig,
+                translated,
+                reply,
+                last_seen_ms: ts,
+            }
+        };
+
+        // Insert 10 root bindings + 40 ns=1 bindings + 10 ns=2 bindings (exercises >32 batch drain).
+        for p in 1000..1010u16 {
+            assert!(st.insert_binding(mk(0, p, p as u64)));
+        }
+        for p in 2000..2040u16 {
+            assert!(st.insert_binding(mk(1, p, p as u64)));
+        }
+        for p in 3000..3010u16 {
+            assert!(st.insert_binding(mk(2, p, p as u64)));
+        }
+        assert_eq!(st.count_bindings_for_ns(0), 10);
+        assert_eq!(st.count_bindings_for_ns(1), 40);
+        assert_eq!(st.count_bindings_for_ns(2), 10);
+        assert_eq!(st.count_non_root_bindings(), 50);
+
+        // Evict oldest in ns=1 and oldest across non-root namespaces (must never touch root ns=0).
+        assert!(st.evict_oldest_for_ns(1));
+        assert_eq!(st.count_bindings_for_ns(1), 39);
+        assert_eq!(st.count_non_root_bindings(), 49);
+        assert!(st.evict_oldest_non_root());
+        assert_eq!(st.count_bindings_for_ns(1), 38);
+        assert_eq!(st.count_bindings_for_ns(0), 10);
+        assert_eq!(st.count_non_root_bindings(), 48);
+
+        // Multi-batch cursor drain on ns=1 (>32 entries) leaves root and ns=2 intact.
+        drain_bindings_for_ns(&mut st, 1);
+        assert_eq!(st.count_bindings_for_ns(1), 0);
+        assert_eq!(st.count_bindings_for_ns(0), 10);
+        assert_eq!(st.count_bindings_for_ns(2), 10);
+        assert_eq!(st.count_non_root_bindings(), 10);
+
+        // Predicate drain across remaining entries keeps root count consistent.
+        let removed = drain_bindings_matching(&mut st, |k, _| k.ns_id == 2);
+        assert_eq!(removed, 10);
+        assert_eq!(st.count_non_root_bindings(), 0);
+        assert_eq!(st.by_orig.len(), 10);
+        assert_eq!(st.by_reply.len(), 10);
     }
 }

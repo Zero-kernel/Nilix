@@ -1168,49 +1168,71 @@ impl MemoryCompactor {
         }
 
         let mut res = CompactionResult::default();
-        let mut migrate_pfn = 0usize;
+        let mut blk_start = 0usize;
         let mut free_pfn = zone.len() - 1;
 
-        while migrate_pfn < free_pfn {
-            // Skip aligned blocks that contain any Pinned frame (cannot coalesce them).
-            let blk_start = (migrate_pfn / block_pages) * block_pages;
-            let blk_end = (blk_start + block_pages).min(zone.len());
-            if zone[blk_start..blk_end]
-                .iter()
-                .any(|&s| s == CompactionFrameState::Pinned)
-            {
-                migrate_pfn = blk_end;
-                continue;
-            }
-            if zone[migrate_pfn] != CompactionFrameState::Movable {
-                res.migrate_scanned += 1;
-                migrate_pfn += 1;
-                continue;
-            }
-            res.migrate_scanned += 1;
-
-            // Find a free destination frame from the high end outside `[blk_start, blk_end)`.
-            while free_pfn >= blk_end && zone[free_pfn] != CompactionFrameState::Free {
-                res.free_scanned += 1;
-                if free_pfn == 0 {
-                    break;
+        'compact: while blk_start + block_pages <= zone.len() && blk_start < free_pfn {
+            let blk_end = blk_start + block_pages;
+            // Inspect each aligned block once up front (mirrors Linux `mm/compaction.c`
+            // pageblock skip): skip blocks containing any Pinned frame and count movable
+            // frames so coalescing completion is detected in O(1) without rescanning the
+            // entire zone after every migrated page.
+            let mut has_pinned = false;
+            let mut remaining_movable = 0usize;
+            for &state in &zone[blk_start..blk_end] {
+                match state {
+                    CompactionFrameState::Pinned => {
+                        has_pinned = true;
+                        break;
+                    }
+                    CompactionFrameState::Movable => {
+                        remaining_movable += 1;
+                    }
+                    CompactionFrameState::Free => {}
                 }
-                free_pfn -= 1;
             }
-            if free_pfn < blk_end || zone[free_pfn] != CompactionFrameState::Free {
-                break;
+            if has_pinned {
+                blk_start = blk_end;
+                continue;
             }
-            res.free_scanned += 1;
-            zone[free_pfn] = CompactionFrameState::Movable;
-            zone[migrate_pfn] = CompactionFrameState::Free;
-            res.pages_migrated += 1;
-            migrate_pfn += 1;
-            free_pfn = free_pfn.saturating_sub(1);
-
-            if Self::has_free_aligned_block(zone, block_pages) {
+            if remaining_movable == 0 {
                 res.coalesced_target_order = true;
                 break;
             }
+
+            for migrate_pfn in blk_start..blk_end {
+                if migrate_pfn >= free_pfn {
+                    break 'compact;
+                }
+                res.migrate_scanned += 1;
+                if zone[migrate_pfn] != CompactionFrameState::Movable {
+                    continue;
+                }
+
+                // Find a free destination frame from the high end outside `[blk_start, blk_end)`.
+                while free_pfn >= blk_end && zone[free_pfn] != CompactionFrameState::Free {
+                    res.free_scanned += 1;
+                    if free_pfn == 0 {
+                        break;
+                    }
+                    free_pfn -= 1;
+                }
+                if free_pfn < blk_end || zone[free_pfn] != CompactionFrameState::Free {
+                    break 'compact;
+                }
+                res.free_scanned += 1;
+                zone[free_pfn] = CompactionFrameState::Movable;
+                zone[migrate_pfn] = CompactionFrameState::Free;
+                res.pages_migrated += 1;
+                remaining_movable -= 1;
+                free_pfn = free_pfn.saturating_sub(1);
+
+                if remaining_movable == 0 {
+                    res.coalesced_target_order = true;
+                    break 'compact;
+                }
+            }
+            blk_start = blk_end;
         }
 
         COMPACT_MIGRATE_SCANNED.fetch_add(res.migrate_scanned as u64, Ordering::Relaxed);
@@ -1854,5 +1876,31 @@ mod tests {
         assert_eq!(lru.evict_cold(8), 8);
         assert_eq!(lru.active_len(), 0);
         assert_eq!(lru.inactive_len(), 0);
+    }
+
+    #[test]
+    fn compact_zone_skips_pinned_prefix_and_coalesces_in_single_pass() {
+        // 8 aligned blocks of order-2 (4 frames each) + 2 trailing partial frames:
+        // blocks 0..4 have a Pinned frame, block 4 has 2 Movable frames, and the
+        // tail holds Free destination frames.
+        let mut zone = [CompactionFrameState::Movable; 34];
+        for blk in 0..4 {
+            zone[blk * 4 + 1] = CompactionFrameState::Pinned;
+        }
+        zone[16] = CompactionFrameState::Free;
+        zone[17] = CompactionFrameState::Movable;
+        zone[18] = CompactionFrameState::Free;
+        zone[19] = CompactionFrameState::Movable;
+        zone[32] = CompactionFrameState::Free;
+        zone[33] = CompactionFrameState::Free;
+
+        let res = MemoryCompactor::compact_zone(&mut zone, 2);
+        assert!(res.coalesced_target_order);
+        assert_eq!(res.pages_migrated, 2);
+        assert!(zone[16..20]
+            .iter()
+            .all(|&s| s == CompactionFrameState::Free));
+        assert_eq!(zone[32], CompactionFrameState::Movable);
+        assert_eq!(zone[33], CompactionFrameState::Movable);
     }
 }
