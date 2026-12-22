@@ -11991,7 +11991,7 @@ impl SocketTable {
         tcp_state.control.snd_nxt = tcp_state.control.snd_nxt.wrapping_add(1);
         tcp_state.control.fin_sent = true;
         tcp_state.control.fin_sent_time = self.time_wait_now();
-        tcp_state.control.fin_retries = 0;
+        tcp_state.control.reset_fin_retries();
         tcp_state.control.state = next_state;
 
         drop(guard);
@@ -13038,7 +13038,7 @@ impl SocketTable {
                                         tcp_state.control.snd_nxt.wrapping_add(1);
                                     tcp_state.control.fin_sent = true;
                                     tcp_state.control.fin_sent_time = now_ms;
-                                    tcp_state.control.fin_retries = 0;
+                                    tcp_state.control.reset_fin_retries();
                                     tcp_state.control.state = TcpState::FinWait1;
                                     let src_opt = (!local_ip.is_unspecified()).then_some(local_ip);
                                     fin_to_send =
@@ -13076,7 +13076,7 @@ impl SocketTable {
                                         tcp_state.control.snd_nxt.wrapping_add(1);
                                     tcp_state.control.fin_sent = true;
                                     tcp_state.control.fin_sent_time = now_ms;
-                                    tcp_state.control.fin_retries = 0;
+                                    tcp_state.control.reset_fin_retries();
                                     tcp_state.control.state = TcpState::LastAck;
                                     let src_opt = (!local_ip.is_unspecified()).then_some(local_ip);
                                     fin_to_send =
@@ -16351,7 +16351,7 @@ impl SocketTable {
                 if acked_fin {
                     // FIN ACKed - clear retransmission timer
                     tcp_state.control.fin_sent_time = 0;
-                    tcp_state.control.fin_retries = 0;
+                    tcp_state.control.reset_fin_retries();
                     tcp_state.control.state = TcpState::FinWait2;
                     // Start FIN_WAIT_2 idle timeout timer
                     tcp_state.control.fin_wait2_start = self.time_wait_now();
@@ -16620,7 +16620,7 @@ impl SocketTable {
                         tcp_state.control.time_wait_start = self.time_wait_now();
                         // FIN ACKed - clear retransmission timer
                         tcp_state.control.fin_sent_time = 0;
-                        tcp_state.control.fin_retries = 0;
+                        tcp_state.control.reset_fin_retries();
                     }
                     tcp_state.control.state = if acked_fin {
                         TcpState::TimeWait
@@ -17223,7 +17223,7 @@ impl SocketTable {
                     tcp_state.control.time_wait_start = self.time_wait_now();
                     // FIN ACKed - clear retransmission timer
                     tcp_state.control.fin_sent_time = 0;
-                    tcp_state.control.fin_retries = 0;
+                    tcp_state.control.reset_fin_retries();
                     tcp_state.control.state = TcpState::TimeWait;
                     drop(guard);
                     // Wake waiters (cleanup will be done by sweep_time_wait after 2MSL)
@@ -17306,7 +17306,7 @@ impl SocketTable {
                     // LAST_ACK + ACK of FIN → CLOSED
                     // FIN ACKed - clear retransmission timer
                     tcp_state.control.fin_sent_time = 0;
-                    tcp_state.control.fin_retries = 0;
+                    tcp_state.control.reset_fin_retries();
                     tcp_state.control.state = TcpState::Closed;
                     drop(guard);
                     self.cleanup_tcp_connection(&sock);
@@ -17960,7 +17960,7 @@ impl SocketTable {
             child.control.snd_nxt = child.control.snd_nxt.wrapping_add(1);
             child.control.fin_sent = true;
             child.control.fin_sent_time = now_ms;
-            child.control.fin_retries = 0;
+            child.control.reset_fin_retries();
             child.control.tfo_close_pending = false;
             child.control.state = if fin {
                 child.control.fin_received = true;
@@ -18272,7 +18272,7 @@ impl SocketTable {
             child.control.snd_nxt = child.control.snd_nxt.wrapping_add(1);
             child.control.fin_sent = true;
             child.control.fin_sent_time = now_ms;
-            child.control.fin_retries = 0;
+            child.control.reset_fin_retries();
             child.control.tfo_close_pending = false;
             child.control.state = if fin {
                 child.control.fin_received = true;
@@ -18814,7 +18814,7 @@ impl SocketTable {
         true
     }
 
-    fn finish_fin_retransmit(&self, work: FinRetransmitWork, now_ms: u64) -> bool {
+    fn finish_fin_retransmit(&self, work: FinRetransmitWork, now_ms: u64) {
         let src_ip = work
             .sock
             .local_ip()
@@ -18829,7 +18829,7 @@ impl SocketTable {
                 DEFAULT_IP_TTL,
             )
             .is_ok()
-        })
+        });
     }
 
     fn finish_fin_retransmit_with_queue<F>(
@@ -18846,16 +18846,22 @@ impl SocketTable {
         let Some(tcp_state) = guard.as_mut() else {
             return queued;
         };
+        if !tcp_state.control.fin_retransmit_in_flight {
+            return queued;
+        }
         tcp_state.control.fin_retransmit_in_flight = false;
-        if queued
-            && tcp_state.control.fin_sent
+        if tcp_state.control.fin_sent
             && matches!(
                 tcp_state.control.state,
                 TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
             )
         {
-            tcp_state.control.fin_retries = tcp_state.control.fin_retries.saturating_add(1);
-            tcp_state.control.fin_sent_time = now_ms;
+            if queued {
+                tcp_state.control.fin_retries = tcp_state.control.fin_retries.saturating_add(1);
+                tcp_state.control.fin_sent_time = now_ms;
+            } else {
+                tcp_state.control.record_fin_failure(now_ms);
+            }
         }
         queued
     }
@@ -19160,14 +19166,14 @@ impl SocketTable {
                 ) && tcp_state.control.fin_sent
                     && !tcp_state.control.fin_retransmit_in_flight
                 {
-                    let fin_start = tcp_state.control.fin_sent_time;
+                    let fin_start = tcp_state.control.fin_retry_start();
                     if fin_start == 0 {
                         need_init_fin_time = true;
                     } else {
                         let fin_timeout =
                             core::cmp::max(tcp_state.control.rto_ms, TCP_FIN_TIMEOUT_MS);
                         if current_time_ms.saturating_sub(fin_start) >= fin_timeout {
-                            if tcp_state.control.fin_retries >= TCP_MAX_FIN_RETRIES {
+                            if tcp_state.control.fin_attempts() >= TCP_MAX_FIN_RETRIES {
                                 // Max retries exceeded - cleanup connection
                                 should_cleanup = true;
                             } else {
@@ -19430,7 +19436,10 @@ impl SocketTable {
                                 TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
                             ) && tcp_state.control.fin_sent
                                 && !tcp_state.control.fin_retransmit_in_flight
-                                && tcp_state.control.fin_retries < TCP_MAX_FIN_RETRIES
+                                && tcp_state.control.fin_attempts() < TCP_MAX_FIN_RETRIES
+                                && current_time_ms
+                                    .saturating_sub(tcp_state.control.fin_retry_start())
+                                    >= tcp_state.control.rto_ms.max(TCP_FIN_TIMEOUT_MS)
                             {
                                 let window_after = tcp_state
                                     .control
@@ -19468,10 +19477,10 @@ impl SocketTable {
                                         );
                                         tcp_state.control.fin_retransmit_in_flight = true;
                                     } else {
-                                        collection_complete = false;
+                                        tcp_state.control.record_fin_failure(current_time_ms);
                                     }
                                 } else {
-                                    collection_complete = false;
+                                    tcp_state.control.record_fin_failure(current_time_ms);
                                 }
                             }
                         }
@@ -19550,9 +19559,9 @@ impl SocketTable {
 
         // Transmit any pending FIN retransmissions (best-effort, no locks needed)
         while let Some(work) = fin_retransmit.pop() {
-            if !self.finish_fin_retransmit(work, current_time_ms) {
-                collection_complete = false;
-            }
+            // A rejected FIN is accounted for and paced by its own timer.
+            // It is not missing work that warrants a new sweep on every tick.
+            self.finish_fin_retransmit(work, current_time_ms);
         }
 
         // Transmit data segment retransmissions (RFC 6298, no locks needed)
@@ -19804,14 +19813,14 @@ impl SocketTable {
                 ) && tcp_state.control.fin_sent
                     && !tcp_state.control.fin_retransmit_in_flight
                 {
-                    let fin_start = tcp_state.control.fin_sent_time;
+                    let fin_start = tcp_state.control.fin_retry_start();
                     if fin_start == 0 {
                         tcp_state.control.fin_sent_time = current_time_ms;
                     } else {
                         let fin_timeout =
                             core::cmp::max(tcp_state.control.rto_ms, TCP_FIN_TIMEOUT_MS);
                         if current_time_ms.saturating_sub(fin_start) >= fin_timeout {
-                            if tcp_state.control.fin_retries >= TCP_MAX_FIN_RETRIES {
+                            if tcp_state.control.fin_attempts() >= TCP_MAX_FIN_RETRIES {
                                 should_cleanup = true;
                             } else {
                                 need_fin_retransmit = true;
@@ -20153,7 +20162,7 @@ impl SocketTable {
                             TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
                         ) && tcp_state.control.fin_sent
                             && !tcp_state.control.fin_retransmit_in_flight
-                            && tcp_state.control.fin_retries < TCP_MAX_FIN_RETRIES
+                            && tcp_state.control.fin_attempts() < TCP_MAX_FIN_RETRIES
                         {
                             let window_after = tcp_state
                                 .control
@@ -20194,7 +20203,7 @@ impl SocketTable {
                                 );
                                 tcp_state.control.fin_retransmit_in_flight = true;
                             } else {
-                                collection_complete = false;
+                                tcp_state.control.record_fin_failure(current_time_ms);
                             }
                         }
                     }
@@ -20451,9 +20460,9 @@ impl SocketTable {
         }
 
         while let Some(work) = fin_retransmit.pop() {
-            if !self.finish_fin_retransmit(work, current_time_ms) {
-                collection_complete = false;
-            }
+            // A rejected FIN is accounted for and paced by its own timer.
+            // It is not missing work that warrants a new sweep on every tick.
+            self.finish_fin_retransmit(work, current_time_ms);
         }
 
         while let Some(work) = data_retransmit.pop() {
@@ -25054,6 +25063,8 @@ mod tests {
             assert!(!control.fin_retransmit_in_flight);
             assert_eq!(control.fin_retries, 3);
             assert_eq!(control.fin_sent_time, 11);
+            assert_eq!(control.fin_attempts(), 4);
+            assert_eq!(control.fin_retry_start(), 21);
         }
 
         let keepalive_sock = test_socket(0x1804_4103, SocketType::Stream, SocketProtocol::Tcp);
@@ -25257,7 +25268,14 @@ mod tests {
         assert_timer_cleanup_reserve_failure_is_retryable(TcpState::FinWait1, false, |tcb| {
             tcb.fin_sent = true;
             tcb.fin_sent_time = 1;
-            tcb.fin_retries = TCP_MAX_FIN_RETRIES;
+            // Local queue failures must reach the same cleanup path without
+            // falsifying the number or timestamp of transmitted packets.
+            for now_ms in 2..=u64::from(TCP_MAX_FIN_RETRIES) + 1 {
+                tcb.record_fin_failure(now_ms);
+            }
+            assert_eq!(tcb.fin_retries, 0);
+            assert_eq!(tcb.fin_sent_time, 1);
+            assert_eq!(tcb.fin_attempts(), TCP_MAX_FIN_RETRIES);
         });
         completed_cases += 1;
         assert_timer_cleanup_reserve_failure_is_retryable(TcpState::Established, false, |tcb| {
