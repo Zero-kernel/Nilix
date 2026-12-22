@@ -781,6 +781,12 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Process-context truncate. Call only after releasing topology, mount
+    /// view and descriptor-table locks. Backends may reschedule between runs.
+    fn truncate_unlocked(&self, len: u64) -> Result<(), FsError> {
+        self.truncate(len)
+    }
+
     /// Linux `fallocate(2)` inode-level serialized allocation / hole-punch / zero-range.
     ///
     /// Implementations must serialize size checks against concurrent writers so

@@ -122,10 +122,75 @@ impl OrphanIndex {
     }
 }
 
+/// Final release can happen under VFS topology, cache or descriptor locks.
+/// Record only the mount identity and inode number here. The durable orphan
+/// chain remains authoritative if this bounded queue or the worker is busy.
+const RELEASE_CAPACITY: usize = 128;
+struct ReleasedOrphans {
+    entries: [Option<(Weak<Ext2Fs>, u32)>; RELEASE_CAPACITY],
+    first: usize,
+    len: usize,
+}
+
+static RELEASED: Mutex<ReleasedOrphans> = Mutex::new(ReleasedOrphans {
+    entries: [const { None }; RELEASE_CAPACITY],
+    first: 0,
+    len: 0,
+});
+static WORKER_QUEUED: AtomicBool = AtomicBool::new(false);
+
+impl ReleasedOrphans {
+    fn enqueue(&mut self, fs: &Arc<Ext2Fs>, ino: u32) -> bool {
+        if self.len == RELEASE_CAPACITY {
+            return false;
+        }
+        let tail = (self.first + self.len) % RELEASE_CAPACITY;
+        self.entries[tail] = Some((Arc::downgrade(fs), ino));
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self) -> Option<(Weak<Ext2Fs>, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let entry = self.entries[self.first].take();
+        self.first = (self.first + 1) % RELEASE_CAPACITY;
+        self.len -= 1;
+        entry
+    }
+}
+
+/// Process-context callback. Never start a kthread inside an inode destructor
+/// and never issue disk I/O from the deferred progress callback itself.
+pub fn dispatch_released_orphans() {
+    if RELEASED.lock().len == 0 || WORKER_QUEUED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if kernel_core::workqueue::schedule_work(reap_one, 0).is_err() {
+        // A later release can retry dispatch. Explicit sync and mount recovery
+        // visit the durable chain independently of this optimization.
+        WORKER_QUEUED.store(false, Ordering::Release);
+    }
+}
+
+fn reap_one(_: usize) {
+    let entry = RELEASED.lock().pop();
+    if let Some((owner, ino)) = entry {
+        if let Some(fs) = owner.upgrade() {
+            fs.reap_released_orphan(ino);
+        }
+    }
+    WORKER_QUEUED.store(false, Ordering::Release);
+    if RELEASED.lock().len != 0 {
+        kernel_core::scheduler_hook::request_orphan_dispatch();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Reap {
     Recovery,
-    All,
+    Sync(u32),
     Released(u32),
 }
 
@@ -3671,46 +3736,97 @@ impl Ext2Fs {
     /// No inode handles have escaped the mount. Recovery drains the
     /// authenticated chain in disk order, always removing its current head.
     pub(super) fn reap_recovered_orphans(self: &Arc<Self>) -> Result<(), FsError> {
-        self.reap_chain(Reap::Recovery)
+        self.reap_chain(Reap::Recovery, &mut ReclaimSlice::new())
     }
 
-    /// Reentrant drops must never wait for a mutation holding this lane.
+    pub(super) fn defer_released_orphan(self: &Arc<Self>, ino: u32) {
+        if kernel_core::workqueue::system_wq().is_none() || !RELEASED.lock().enqueue(self, ino) {
+            self.orphan_retry.store(true, Ordering::Release);
+            return;
+        }
+        kernel_core::scheduler_hook::request_orphan_dispatch();
+    }
+
     pub(super) fn reap_released_orphan(self: &Arc<Self>, ino: u32) {
-        if self.reap_chain(Reap::Released(ino)).is_err() {
+        let mut slice = ReclaimSlice::new();
+        if self.reap_chain(Reap::Released(ino), &mut slice).is_err() {
             self.orphan_retry.store(true, Ordering::Release);
+        } else if slice.restart {
+            // Stack unwinding above dropped all guards, including orphan_lock.
+            self.defer_released_orphan(ino);
         }
     }
 
-    pub(super) fn reap_orphans(self: &Arc<Self>) -> Result<(), FsError> {
-        let result = self.reap_chain(Reap::All);
-        if result.is_err() {
-            self.orphan_retry.store(true, Ordering::Release);
+    pub(super) fn reap_orphans(self: &Arc<Self>, may_schedule: bool) -> Result<(), FsError> {
+        // Walk only the chain present on entry. A busy worker may splice a
+        // link while no guard is held. Revalidate before every slice and let
+        // later releases or syncs collect any concurrent additions.
+        self.orphan_retry.store(false, Ordering::Release);
+        let (mut cursor, mut remaining) = {
+            let sb = self.superblock.read();
+            (sb.last_orphan, sb.inodes_count)
+        };
+        let mut relocations = 4;
+        while cursor != 0 && remaining != 0 {
+            let next = self
+                .orphan_lock
+                .lock()
+                .links
+                .get(&cursor)
+                .map(|link| link.next);
+            let Some(next) = next else {
+                // A concurrent worker removed this link. Resume at the current
+                // head without ever following a stale predecessor. Bound the
+                // total rescans under a continuous stream of concurrent unlinks.
+                if relocations == 0 {
+                    self.orphan_retry.store(true, Ordering::Release);
+                    break;
+                }
+                relocations -= 1;
+                let sb = self.superblock.read();
+                cursor = sb.last_orphan;
+                remaining = sb.inodes_count;
+                continue;
+            };
+            let mut slice = ReclaimSlice::new();
+            if let Err(error) = self.reap_chain(Reap::Sync(cursor), &mut slice) {
+                self.orphan_retry.store(true, Ordering::Release);
+                return Err(error);
+            }
+            if !slice.restart {
+                cursor = next;
+                remaining -= 1;
+            }
+            if may_schedule && cursor != 0 {
+                kernel_core::reschedule_if_needed();
+            }
         }
-        result
+        Ok(())
     }
 
-    fn reap_chain(self: &Arc<Self>, mode: Reap) -> Result<(), FsError> {
-        if self.superblock.read().last_orphan == 0
-            && !(matches!(mode, Reap::All) && self.orphan_retry.load(Ordering::Acquire))
-        {
+    fn reap_chain(self: &Arc<Self>, mode: Reap, slice: &mut ReclaimSlice) -> Result<(), FsError> {
+        if self.superblock.read().last_orphan == 0 {
             return Ok(());
         }
         self.ensure_io_healthy()?;
-        let Some(mut orphans) = self.orphan_lock.try_lock() else {
-            self.orphan_retry.store(true, Ordering::Release);
-            return if matches!(mode, Reap::Recovery) {
-                Err(FsError::Again)
-            } else {
-                Ok(())
+        let mut orphans = if matches!(mode, Reap::Released(_)) {
+            let Some(guard) = self.orphan_lock.try_lock() else {
+                self.orphan_retry.store(true, Ordering::Release);
+                slice.restart = true;
+                return Ok(());
             };
+            guard
+        } else {
+            self.orphan_lock.lock()
         };
-        if matches!(mode, Reap::All) {
-            self.orphan_retry.store(false, Ordering::Release);
-        }
         let mut cursor = match mode {
-            Reap::Released(ino) if orphans.links.contains_key(&ino) => ino,
-            Reap::Released(_) => return Ok(()),
-            _ => self.superblock.read().last_orphan,
+            Reap::Released(ino) | Reap::Sync(ino) => {
+                if !orphans.links.contains_key(&ino) {
+                    return Ok(());
+                }
+                ino
+            }
+            Reap::Recovery => self.superblock.read().last_orphan,
         };
         if cursor == 0 {
             return Ok(());
@@ -3721,14 +3837,7 @@ impl Ext2Fs {
             remaining = remaining.checked_sub(1).ok_or(FsError::Invalid)?;
             let ino = cursor;
             let (child, predecessor) = {
-                let Some(_meta) = self.meta_lock.try_lock() else {
-                    self.orphan_retry.store(true, Ordering::Release);
-                    return if matches!(mode, Reap::Recovery) {
-                        Err(FsError::Again)
-                    } else {
-                        Ok(())
-                    };
-                };
+                let _meta = self.meta_lock.lock();
                 self.ensure_io_healthy()?;
                 let link = match mode {
                     Reap::Recovery => None,
@@ -3743,14 +3852,11 @@ impl Ext2Fs {
                     .get(&ino)
                     .is_some_and(|weak| weak.strong_count() != 0)
                 {
-                    let Some(link) = link else {
-                        return Err(FsError::Invalid);
+                    return if link.is_some() {
+                        Ok(())
+                    } else {
+                        Err(FsError::Invalid)
                     };
-                    if matches!(mode, Reap::Released(_)) {
-                        return Ok(());
-                    }
-                    cursor = link.next;
-                    continue;
                 }
                 let raw = self.read_inode_raw(ino)?;
                 let predecessor = link.map_or(0, |link| link.prev);
@@ -3760,35 +3866,46 @@ impl Ext2Fs {
                 {
                     return Err(FsError::Invalid);
                 }
-                cursor = if matches!(mode, Reap::Released(_)) {
+                cursor = if !matches!(mode, Reap::Recovery) {
                     0
                 } else {
                     raw.dtime
                 };
-                let child = self
-                    .inode_cache
-                    .get_or_try_insert_with(ino, || self.new_inode_from_raw(ino, raw))?;
+                // The orphan lane excludes other reapers and load_inode
+                // rejects links_count == 0 under the metadata gate. Keep the
+                // temporary wrapper private so dropping it on error or restart
+                // cannot enqueue another release or notify observers twice.
+                let child = self.wrap_inode(ino, raw, false)?;
                 (child, predecessor)
             };
-            // No public lookup can acquire an orphan. The preceding absence
-            // check and cache publication occurred under the allocation gate.
-            let previous = if predecessor == 0 {
-                None
-            } else {
-                let _meta = self.meta_lock.lock();
-                Some(self.inode_cache.get_or_try_insert_with(predecessor, || {
-                    self.new_inode_from_raw(predecessor, self.read_inode_raw(predecessor)?)
-                })?)
-            };
-            let _previous_write = previous.as_ref().map(|inode| inode.write_lock.lock());
-            let mut previous_raw = previous.as_ref().map(|inode| inode.raw.write());
             let raw = *child.raw.read();
             let inline = raw.mode & EXT2_S_IFMT == EXT2_S_IFLNK
                 && raw.blocks_lo == 0
                 && (raw.size_lo as usize) < size_of_val(&raw.block);
             if !inline && (raw.size_lo != 0 || raw.blocks_lo != 0) {
-                child.truncate_mutation_inner(0, true, false)?;
+                if !matches!(mode, Reap::Recovery) {
+                    child.truncate_slice(0, true, false, slice)?;
+                    if slice.restart {
+                        return Ok(());
+                    }
+                } else {
+                    child.truncate_mutation_inner(0, true, false)?;
+                }
             }
+            // Only the final chain splice needs to lock the predecessor.
+            let previous = if predecessor == 0 {
+                None
+            } else {
+                let _meta = self.meta_lock.lock();
+                Some(match self.inode_cache.get(predecessor) {
+                    Some(live) => live,
+                    None => {
+                        self.wrap_inode(predecessor, self.read_inode_raw(predecessor)?, false)?
+                    }
+                })
+            };
+            let _previous_write = previous.as_ref().map(|inode| inode.write_lock.lock());
+            let mut previous_raw = previous.as_ref().map(|inode| inode.raw.write());
             let _write = child.write_lock.lock();
             let mut raw = child.raw.write();
             let _meta = self.meta_lock.lock();
@@ -4002,17 +4119,15 @@ impl Ext2Fs {
             return Err(FsError::CrossDev);
         }
         let fs = parent.fs.upgrade().ok_or(FsError::Invalid)?;
-        if fs.orphan_retry.load(Ordering::Acquire) {
-            fs.reap_orphans()?;
+        // After a full queue, give one durable orphan another chance in
+        // the worker. Never drain a mount-wide retry chain under topology.
+        if fs.orphan_retry.swap(false, Ordering::AcqRel) {
+            let head = fs.superblock.read().last_orphan;
+            if head != 0 {
+                fs.defer_released_orphan(head);
+            }
         }
-        let result = fs.create_namespace_locked(parent, name, mode, target, context);
-        // A failed temporary allocation drops its unlinked child while
-        // the lane is busy, setting orphan_retry. Early errors like EEXIST
-        // do not require walking the existing live orphans.
-        if result.is_err() && fs.orphan_retry.load(Ordering::Acquire) {
-            let _ = fs.reap_orphans();
-        }
-        result
+        fs.create_namespace_locked(parent, name, mode, target, context)
     }
 
     fn create_namespace_locked(
@@ -4041,6 +4156,20 @@ impl Ext2Fs {
             }
         } else if !directory && !mode.is_file() && !socket {
             return Err(FsError::Invalid);
+        }
+        // A tiny volume can run out of free inodes before the worker
+        // gets a turn. Help with at most one bounded slice of the head.
+        // Never traverse the chain or wait on a live handle under topology.
+        let pressure_head = {
+            let sb = self.superblock.read();
+            let needs_block = directory || target.is_some_and(|value| value.len() >= 60);
+            (sb.free_inodes_count == 0 || (needs_block && sb.free_blocks_count == 0))
+                .then_some(sb.last_orphan)
+                .filter(|ino| *ino != 0)
+        };
+        if let Some(ino) = pressure_head {
+            self.reap_released_orphan(ino);
+            self.ensure_io_healthy()?;
         }
         let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
         let mut orphans = self.orphan_lock.lock();

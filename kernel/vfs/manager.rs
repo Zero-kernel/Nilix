@@ -806,7 +806,7 @@ fn finish_open_with_dac(
         return Err(FsError::PermDenied);
     }
     truncate_hook(&context.subject, stat.ino, 0).map_err(|_| FsError::PermDenied)?;
-    file.inode.truncate(0)?;
+    file.inode.truncate_unlocked(0)?;
     crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
     operations::invalidate_exec_image_cache_ino(stat.ino);
     Ok(true)
@@ -2639,7 +2639,9 @@ fn vfs_truncate_with_context(
         return Err(SyscallError::EBUSY);
     }
     lsm::hook_file_truncate(&context.subject, stat.ino, length).map_err(|_| SyscallError::EPERM)?;
-    file.inode.truncate(length).map_err(fs_error_to_syscall)?;
+    file.inode
+        .truncate_unlocked(length)
+        .map_err(fs_error_to_syscall)?;
     crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
     operations::invalidate_exec_image_cache_ino(stat.ino);
     Ok(())

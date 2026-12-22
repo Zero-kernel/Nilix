@@ -5680,7 +5680,11 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
-        if resolved.mount.fs.fs_type() == "overlay" {
+        // Disk truncate can span several reclaim slices. Let the slow path
+        // pin the mount and drop the topology/view guards before starting I/O.
+        if resolved.mount.fs.fs_type() == "overlay"
+            || resolved.inode.as_any().is::<crate::ext2::Ext2Inode>()
+        {
             return Ok(None);
         }
         if resolved.mount.is_readonly() {
@@ -14947,7 +14951,7 @@ impl Vfs {
         let _inode_write_guard = crate::traits::InodeWriteGuard::try_acquire(&resolved.inode)?;
         lsm::hook_file_truncate(&context.subject, stat.ino, len)
             .map_err(|_| FsError::PermDenied)?;
-        let res = resolved.inode.truncate(len);
+        let res = resolved.inode.truncate_unlocked(len);
         if res.is_ok() {
             crate::traits::maybe_clear_setid_on_modify_with_cap(
                 &resolved.inode,
