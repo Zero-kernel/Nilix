@@ -1237,11 +1237,11 @@ pub(super) fn sys_epoll_wait_fast_on_cpu(
         },
     };
     let mut ready_buf = [epoll::ReadyEpollEvent { events: 0, data: 0 }; 16];
-    match ep.collect_ready_events_with_commit(cap, &mut ready_buf[..cap], |ready| {
+    match ep.collect_ready_events_mode(cap, &mut ready_buf[..cap], true, |ready| {
         write_epoll_events_to_user(events, ready)
     }) {
         Ok(n) if n > 0 || timeout == 0 => Some(Ok(n)),
-        Ok(_) => None,
+        Ok(_) | Err(SyscallError::EAGAIN) => None,
         Err(e) => Some(Err(e)),
     }
 }
