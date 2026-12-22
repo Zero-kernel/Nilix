@@ -463,6 +463,29 @@ impl CtrlKind {
         }
     }
 
+    /// These files describe resources granted by the parent. Membership
+    /// and subtree management still follow the node's own delegation.
+    fn parent_controlled(&self) -> bool {
+        matches!(
+            self,
+            Self::CpuWeight
+                | Self::CpuWeightNice
+                | Self::CpuMax
+                | Self::MemoryMax
+                | Self::MemoryHigh
+                | Self::MemoryMin
+                | Self::MemoryLow
+                | Self::PidsMax
+                | Self::IoMax
+                | Self::FilesMax
+                | Self::PortsMax
+                | Self::VfsDirMax
+                | Self::Freeze
+                | Self::CpusetCpus
+                | Self::CpusetMems
+        )
+    }
+
     /// Check if this control file is read-only
     fn is_readonly(&self) -> bool {
         matches!(
@@ -1034,7 +1057,7 @@ impl Inode for CgroupDirInode {
     fn stat(&self) -> Result<Stat, FsError> {
         // Reflect delegated owner in DAC metadata so non-root
         // delegated managers pass VFS permission checks.
-        let owner = effective_owner(self.cgroup_id);
+        let owner = effective_owner(self.cgroup_id, false);
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino,
@@ -1549,14 +1572,17 @@ impl CgroupCtrlInode {
         let has_governance = auth.is_host_root;
         let has_cap_admin = auth.has_cap_rights;
         let cgroup = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
-        let is_delegate = !has_governance
-            && !has_cap_admin
-            && euid.is_some_and(|uid| cgroup.is_delegated_to(uid));
-
-        // Root-ns CAP_SYS_ADMIN, root-ns CapRights::ADMIN, and delegation are a
-        // union of independent grants.
-        if !can_access_control(&cgroup, euid, has_governance, has_cap_admin) {
-            return Err(FsError::PermDenied);
+        let is_delegate = !has_governance && !has_cap_admin;
+        if is_delegate {
+            let uid = euid.ok_or(FsError::PermDenied)?;
+            let allowed = if self.kind.parent_controlled() {
+                cgroup.is_delegated_by_ancestor(uid)
+            } else {
+                cgroup.is_delegated_to(uid)
+            };
+            if !allowed {
+                return Err(FsError::PermDenied);
+            }
         }
 
         let data = data.trim();
@@ -2124,7 +2150,7 @@ impl Inode for CgroupCtrlInode {
 
         // Reflect delegated owner in DAC metadata so non-root
         // delegated managers pass VFS permission checks on control files.
-        let owner = effective_owner(self.cgroup_id);
+        let owner = effective_owner(self.cgroup_id, self.kind.parent_controlled());
 
         Ok(Stat {
             dev: self.fs_id,
@@ -2278,14 +2304,14 @@ fn can_access_control(
 
 /// Resolve the effective owner UID for a cgroup inode.
 ///
-/// Walks the ancestor chain to find the nearest delegation point.
-/// If a delegation exists, the cgroup directory (and its control files)
-/// are owned by the delegated UID so that DAC permission checks pass
-/// for the delegated manager.  Returns 0 (root) if no delegation.
-fn effective_owner(cgroup_id: CgroupId) -> u32 {
+/// Manager-owned files start at the parent, so a nested delegation
+/// retains the outer manager as owner of the granted resource limits.
+fn effective_owner(cgroup_id: CgroupId, parent_controlled: bool) -> u32 {
     if let Some(cg) = cgroup::lookup_cgroup(cgroup_id) {
-        if let Some(uid) = cg.delegate_uid() {
-            return uid;
+        if !parent_controlled {
+            if let Some(uid) = cg.delegate_uid() {
+                return uid;
+            }
         }
         // Bound the ancestor walk by MAX_CGROUP_DEPTH (mirrors the
         // other cgroup ancestor walks) so a corrupted/cyclic parent chain cannot

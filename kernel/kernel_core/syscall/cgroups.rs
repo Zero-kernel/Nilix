@@ -557,7 +557,7 @@ pub(super) const CGROUP_LIMIT_VFS_DIR_MAX: u32 = 10;
 ///
 /// Proper capability-based access control.
 ///
-/// Requires CAP_SYS_ADMIN capability to set limits.
+/// Requires governance rights or delegation from a strict ancestor.
 pub(super) fn sys_cgroup_set_limit(
     cgroup_id: u64,
     limit_type: u32,
@@ -575,12 +575,19 @@ pub(super) fn sys_cgroup_set_limit(
     let has_cap_admin = auth.has_cap_rights;
     let is_host_root = auth.is_host_root;
 
-    let is_delegated = !has_cap_admin && !is_host_root && is_cgroup_delegated_to_caller(cgroup_id);
-    if !has_cap_admin && !is_host_root && !is_delegated {
+    let is_delegated = !has_cap_admin && !is_host_root;
+    let cgroup_node = cgroup::lookup_cgroup(cgroup_id).ok_or(if is_delegated {
+        SyscallError::EPERM
+    } else {
+        SyscallError::ENOENT
+    })?;
+    if is_delegated
+        && !auth
+            .host_euid
+            .is_some_and(|uid| cgroup_node.is_delegated_by_ancestor(uid))
+    {
         return Err(SyscallError::EPERM);
     }
-
-    let cgroup_node = cgroup::lookup_cgroup(cgroup_id).ok_or(SyscallError::ENOENT)?;
     let previous_limits = cgroup_node.limits();
     let old_value = match limit_type {
         CGROUP_LIMIT_CPU_WEIGHT => previous_limits.cpu_weight.map(u64::from).unwrap_or(0),
