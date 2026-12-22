@@ -9088,6 +9088,45 @@ mod waitid_oracle_tests {
             (1000, 1000, 1000, 1000, false)
         );
         assert_eq!(tr_nnp, None);
+
+        // CLONE_FS alone shares the mutable root, cwd and umask. The same
+        // decision must govern the stack's IDs and the credential commit.
+        use super::exec::suppress_exec_setid;
+        use crate::fs_context::{FsContextHandle, FsContextState};
+        let fs = Arc::try_new(FsContextHandle::new(FsContextState::default(), 0o022))
+            .expect("fs handle");
+        let parent = Arc::clone(&fs);
+        let transition = |real_uid| {
+            super::exec::compute_exec_setid_transition(
+                real_uid,
+                1000,
+                1000,
+                1000,
+                Some(0),
+                Some(42),
+                suppress_exec_setid(&fs, false, false),
+            )
+        };
+        let (shared, change) = transition(1000);
+        assert_eq!(parent.set_umask(0o077), 0o022);
+        assert_eq!(fs.umask(), 0o077);
+        assert_eq!(
+            (shared.euid, shared.egid, shared.at_secure),
+            (1000, 1000, false)
+        );
+        assert_eq!(change, None);
+        // A preexisting real/effective mismatch still requires secure mode.
+        assert!(transition(1001).0.at_secure);
+
+        drop(parent);
+        let (private, change) = transition(1000);
+        assert_eq!(
+            (private.euid, private.egid, private.at_secure),
+            (0, 42, true)
+        );
+        assert_eq!(change, tr);
+        assert!(suppress_exec_setid(&fs, true, false));
+        assert!(suppress_exec_setid(&fs, false, true));
     }
 
     #[test]
