@@ -1795,6 +1795,7 @@ fn authorize_proc_ptrace_read<T>(
         caller_fsgid,
         caller_cap_effective,
         tracer_ctx,
+        caller_domain,
     ) = {
         let caller = caller_arc.lock();
         let creds = caller.try_credentials_read().ok_or(FsError::Again)?;
@@ -1823,6 +1824,7 @@ fn authorize_proc_ptrace_read<T>(
             fsgid,
             creds.cap_effective,
             ctx,
+            caller.landlock_domain.clone(),
         )
     };
 
@@ -1830,6 +1832,12 @@ fn authorize_proc_ptrace_read<T>(
         {
             let target = target_bound.lock();
             if target.generation != identity.generation || !proc_task_visible(&target) {
+                return Err(FsError::PermDenied);
+            }
+            if !kernel_core::syscall::LandlockDomain::is_same_or_ancestor(
+                caller_domain.as_ref(),
+                target.landlock_domain.as_ref(),
+            ) {
                 return Err(FsError::PermDenied);
             }
             let value = extract(&target);

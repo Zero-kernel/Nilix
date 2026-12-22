@@ -88,6 +88,7 @@ fn authorize_ptrace_read_dac(
         caller_cap_perm,
         caller_has_ptrace,
         caller_ctx,
+        caller_domain,
     ) = crate::process::with_process_ref(caller_pid, |process| -> Result<_, SyscallError> {
         let p = process.lock();
         let c_arc = p.shared_credentials();
@@ -101,6 +102,7 @@ fn authorize_ptrace_read_dac(
             c.cap_permitted,
             c.has_cap(CAP_SYS_PTRACE),
             lsm_ctx,
+            p.landlock_domain.clone(),
         ))
     })
     .ok_or(SyscallError::ESRCH)??;
@@ -109,6 +111,10 @@ fn authorize_ptrace_read_dac(
         let t = target_arc.lock();
         if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
             return Err(SyscallError::ESRCH);
+        }
+        if !LandlockDomain::is_same_or_ancestor(caller_domain.as_ref(), t.landlock_domain.as_ref())
+        {
+            return Err(SyscallError::EPERM);
         }
         if Arc::ptr_eq(&t.thread_group, &caller_group) {
             (true, true, lsm_process_ctx_from(&t)?)

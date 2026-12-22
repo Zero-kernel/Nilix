@@ -2115,6 +2115,7 @@ struct PtraceTargetAuth {
     cap_permitted: u64,
     user_ns: Arc<crate::user_namespace::UserNamespace>,
     mm_ptr: usize,
+    mm_exec_gen: u64,
     mm_dumpable: bool,
     mm_user_ns: Arc<crate::user_namespace::UserNamespace>,
     privileged_override: bool,
@@ -4490,7 +4491,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
     // 1. PTRACE_TRACEME: mark caller as traced by its natural parent.
     // ------------------------------------------------------------------------
     if request == PTRACE_TRACEME {
-        let (own_ppid, self_tgid, self_ctx, self_user_ns, self_cap_perm) = {
+        let (own_ppid, self_tgid, self_ctx, self_user_ns, self_cap_perm, self_domain) = {
             let p = caller_arc.lock();
             if p.tracer_pid.is_some() {
                 return Err(SyscallError::EPERM);
@@ -4500,7 +4501,14 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             let user_ns = Arc::clone(&p.user_ns);
             let cap_perm = creds.cap_permitted;
             drop(creds);
-            (p.ppid, p.tgid, lsm_process_ctx_from(&p)?, user_ns, cap_perm)
+            (
+                p.ppid,
+                p.tgid,
+                lsm_process_ctx_from(&p)?,
+                user_ns,
+                cap_perm,
+                p.landlock_domain.clone(),
+            )
         };
         // Non-leader CLONE_THREAD tasks record `ppid == 0` and inherit their
         // real parent from the thread-group leader (matching `sys_getppid`).
@@ -4518,6 +4526,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
             if matches!(
                 parent.state,
                 ProcessState::Zombie | ProcessState::Terminated
+            ) {
+                return Err(SyscallError::EPERM);
+            }
+            // TRACEME makes the parent the tracer, including at reservation.
+            if !LandlockDomain::is_same_or_ancestor(
+                parent.landlock_domain.as_ref(),
+                self_domain.as_ref(),
             ) {
                 return Err(SyscallError::EPERM);
             }
@@ -4559,6 +4574,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     ProcessState::Zombie | ProcessState::Terminated
                 )
             {
+                return Err(SyscallError::EPERM);
+            }
+            // TRACEME makes the parent the tracer, including at reservation.
+            if !LandlockDomain::is_same_or_ancestor(
+                parent.landlock_domain.as_ref(),
+                self_domain.as_ref(),
+            ) {
                 return Err(SyscallError::EPERM);
             }
             let pcreds_arc = parent.shared_credentials();
@@ -4709,6 +4731,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
     let (
         caller_gen,
         caller_tgid,
+        caller_domain,
         caller_pid_ns,
         caller_user_ns,
         caller_ruid,
@@ -4730,6 +4753,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         (
             p.generation,
             p.tgid,
+            p.landlock_domain.clone(),
             pid_ns,
             user_ns,
             ruid,
@@ -4779,6 +4803,12 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     // credential computation cannot race with tracer attachment.
                     return Err(SyscallError::EAGAIN);
                 }
+                if !LandlockDomain::is_same_or_ancestor(
+                    caller_domain.as_ref(),
+                    t.landlock_domain.as_ref(),
+                ) {
+                    return Err(SyscallError::EPERM);
+                }
                 if t.tgid == caller_tgid || t.memory_space == 0 || t.tracer_pid.is_some() {
                     return Err(SyscallError::EPERM);
                 }
@@ -4797,9 +4827,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 };
                 let target_ctx = lsm_process_ctx_from(t)?;
                 let mm_ptr = Arc::as_ptr(&t.mm) as usize;
-                let (mm_dumpable, mm_user_ns) = {
+                let (mm_dumpable, mm_user_ns, mm_exec_gen) = {
                     let mm = t.mm.lock();
-                    (mm.dumpable, Arc::clone(&mm.user_ns))
+                    (mm.dumpable, Arc::clone(&mm.user_ns), mm.mm_exec_gen)
                 };
                 let same_user_ns = Arc::ptr_eq(cur_caller_user_ns, &t.user_ns)
                     && Arc::ptr_eq(cur_caller_user_ns, &mm_user_ns);
@@ -4841,6 +4871,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                         cap_permitted,
                         user_ns: Arc::clone(&t.user_ns),
                         mm_ptr,
+                        mm_exec_gen,
                         mm_dumpable,
                         mm_user_ns,
                         privileged_override,
@@ -4920,6 +4951,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 || snap2.sgid != snap1.sgid
                 || snap2.cap_permitted != snap1.cap_permitted
                 || snap2.mm_ptr != snap1.mm_ptr
+                || snap2.mm_exec_gen != snap1.mm_exec_gen
                 || snap2.mm_dumpable != snap1.mm_dumpable
                 || !Arc::ptr_eq(&snap2.user_ns, &snap1.user_ns)
                 || !Arc::ptr_eq(&snap2.mm_user_ns, &snap1.mm_user_ns)
@@ -5920,6 +5952,180 @@ pub(super) fn validate_remote_user_span(addr: usize, len: usize) -> Result<(), S
     Ok(())
 }
 
+fn check_vm_target(
+    target: &Process,
+    expected_generation: Option<u64>,
+    is_self: bool,
+) -> Result<(), SyscallError> {
+    if matches!(
+        target.state,
+        ProcessState::Zombie | ProcessState::Terminated
+    ) || expected_generation.is_some_and(|g| target.generation != g)
+    {
+        return Err(SyscallError::ESRCH);
+    }
+    if !is_self && target.exec_in_progress {
+        return Err(SyscallError::EAGAIN);
+    }
+    Ok(())
+}
+
+/// Revalidate the task and the image on every page, including retries
+/// after dropping locks for swap-in or a huge-page split.
+fn lock_vm_target(
+    target: &Process,
+    expected_mm_ptr: usize,
+    expected_root_phys: u64,
+    expected_target_gen: Option<u64>,
+    expected_mm_exec_gen: Option<u64>,
+    is_self: bool,
+) -> Result<crate::process::MmLockGuard<'_>, SyscallError> {
+    check_vm_target(target, expected_target_gen, is_self)?;
+    if target.memory_space == 0
+        || target.memory_space as u64 != expected_root_phys
+        || Arc::as_ptr(&target.mm) as usize != expected_mm_ptr
+    {
+        return Err(SyscallError::ESRCH);
+    }
+    let mm = target.mm.lock();
+    if expected_mm_exec_gen.is_some_and(|eg| mm.mm_exec_gen != eg) {
+        return Err(SyscallError::ESRCH);
+    }
+    Ok(mm)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteVmMode {
+    RealCreds,
+    FsCreds,
+}
+
+/// Caller state captured before acquiring the target PCB. VFS open already
+/// owns a reader on the caller's credential gate. Both snapshots must use
+/// nonblocking admission, even for two distinct credential identities.
+struct RemoteVmCaller {
+    mode: RemoteVmMode,
+    pid: ProcessId,
+    tgid: ProcessId,
+    mm_ptr: usize,
+    domain: Option<Arc<LandlockDomain>>,
+    user_ns: Arc<crate::user_namespace::UserNamespace>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    cap_permitted: u64,
+    has_ptrace: bool,
+}
+
+impl RemoteVmCaller {
+    fn capture(caller: &Process, mode: RemoteVmMode) -> Result<Self, SyscallError> {
+        let creds = caller.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+        let (uid, gid) = match mode {
+            RemoteVmMode::RealCreds => (creds.uid, creds.gid),
+            RemoteVmMode::FsCreds => (creds.fsuid, creds.fsgid),
+        };
+        let cap_permitted = creds.cap_permitted;
+        let ptrace_cap = creds.cap_effective & CAP_SYS_PTRACE_BIT != 0;
+        drop(creds);
+        Ok(Self {
+            mode,
+            pid: caller.pid,
+            tgid: caller.tgid,
+            mm_ptr: Arc::as_ptr(&caller.mm) as usize,
+            domain: caller.landlock_domain.clone(),
+            user_ns: Arc::clone(&caller.user_ns),
+            uid: caller.user_ns.map_uid_from_ns(uid),
+            gid: caller.user_ns.map_gid_from_ns(gid),
+            cap_permitted,
+            has_ptrace: ptrace_cap
+                || (caller.user_ns.is_root() && caller.has_cap_rights(cap::CapRights::ADMIN)),
+        })
+    }
+
+    /// Bind DAC, the LSM object and both generations to one target snapshot.
+    /// Call the LSM hook only after dropping the target PCB.
+    fn authorize(
+        &self,
+        target: &Process,
+        target_pid: ProcessId,
+        target_gen: Option<u64>,
+    ) -> Result<(ProcMemSnapshot, Option<lsm::ProcessCtx>), SyscallError> {
+        if target.pid != target_pid {
+            return Err(SyscallError::ESRCH);
+        }
+        let is_self = target.pid == self.pid;
+        check_vm_target(target, target_gen, is_self)?;
+        if target.memory_space == 0 {
+            return Err(match self.mode {
+                RemoteVmMode::FsCreds => SyscallError::EIO,
+                RemoteVmMode::RealCreds if is_self => SyscallError::EFAULT,
+                RemoteVmMode::RealCreds => SyscallError::EPERM,
+            });
+        }
+        if !LandlockDomain::is_same_or_ancestor(
+            self.domain.as_ref(),
+            target.landlock_domain.as_ref(),
+        ) {
+            return Err(SyscallError::EPERM);
+        }
+        let mm_ptr = Arc::as_ptr(&target.mm) as usize;
+        // /proc/[pid]/mem permits same-group access to the shared mm.
+        let same_mm =
+            self.mode == RemoteVmMode::FsCreds && target.tgid == self.tgid && mm_ptr == self.mm_ptr;
+        let target_creds = if is_self || same_mm {
+            None
+        } else {
+            Some(target.try_credentials_read().ok_or(SyscallError::EAGAIN)?)
+        };
+        let (dumpable, mm_user_ns, mm_exec_gen) = {
+            let mm = target.mm.lock();
+            (mm.dumpable, Arc::clone(&mm.user_ns), mm.mm_exec_gen)
+        };
+        let snapshot = ProcMemSnapshot {
+            target_pid,
+            target_gen: target.generation,
+            expected_mm_ptr: mm_ptr,
+            expected_root_phys: target.memory_space as u64,
+            expected_mm_exec_gen: mm_exec_gen,
+        };
+        let Some(creds) = target_creds else {
+            return Ok((snapshot, None));
+        };
+        let target_ns = &target.user_ns;
+        let same_user_ns =
+            Arc::ptr_eq(&self.user_ns, target_ns) && Arc::ptr_eq(&self.user_ns, &mm_user_ns);
+        let ns_ok = (Arc::ptr_eq(&self.user_ns, target_ns)
+            || crate::signal::user_namespace_is_strict_ancestor(&self.user_ns, target_ns))
+            && (Arc::ptr_eq(&self.user_ns, &mm_user_ns)
+                || crate::signal::user_namespace_is_strict_ancestor(&self.user_ns, &mm_user_ns));
+        let (dac_ok, _) = ptrace_dac_permits(
+            self.has_ptrace,
+            ns_ok,
+            same_user_ns,
+            dumpable,
+            self.uid,
+            self.gid,
+            self.cap_permitted,
+            target_ns.map_uid_from_ns(creds.uid),
+            target_ns.map_uid_from_ns(creds.euid),
+            target_ns.map_uid_from_ns(creds.suid),
+            target_ns.map_gid_from_ns(creds.gid),
+            target_ns.map_gid_from_ns(creds.egid),
+            target_ns.map_gid_from_ns(creds.sgid),
+            creds.cap_permitted,
+        );
+        if !dac_ok {
+            return Err(match self.mode {
+                RemoteVmMode::RealCreds => SyscallError::EPERM,
+                RemoteVmMode::FsCreds => SyscallError::EACCES,
+            });
+        }
+        Ok((
+            snapshot,
+            Some(lsm_process_ctx_from_credentials(target, &creds)),
+        ))
+    }
+}
+
 /// Read up to `out.len()` bytes from `target_arc` at `remote_addr`, returning
 /// the number of bytes read (may be partial if a later page faults).
 #[allow(clippy::too_many_arguments)]
@@ -5955,23 +6161,18 @@ fn read_remote_vm_chunk(
     while copied < out.len() {
         let step = 'step: {
             let proc = target_arc.lock();
-            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
-                break 'step ReadStep::Err(SyscallError::ESRCH);
-            }
-            if expected_target_gen.is_some_and(|g| proc.generation != g) {
-                break 'step ReadStep::Err(SyscallError::ESRCH);
-            }
+            let mm_guard = match lock_vm_target(
+                &proc,
+                expected_mm_ptr,
+                expected_root_phys,
+                expected_target_gen,
+                expected_mm_exec_gen,
+                is_self,
+            ) {
+                Ok(mm) => mm,
+                Err(e) => break 'step ReadStep::Err(e),
+            };
             let root_phys = proc.memory_space as u64;
-            if root_phys == 0
-                || root_phys != expected_root_phys
-                || Arc::as_ptr(&proc.mm) as usize != expected_mm_ptr
-            {
-                break 'step ReadStep::Err(SyscallError::ESRCH);
-            }
-            let mm_guard = proc.mm.lock();
-            if expected_mm_exec_gen.is_some_and(|eg| mm_guard.mm_exec_gen != eg) {
-                break 'step ReadStep::Err(SyscallError::ESRCH);
-            }
             if !is_self {
                 let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
                     || crate::signal::user_namespace_is_strict_ancestor(
@@ -6194,25 +6395,20 @@ fn write_remote_vm_chunk(
 
         let step = 'step: {
             let proc = target_arc.lock();
-            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
-                break 'step StepRes::Err(SyscallError::ESRCH);
-            }
-            if expected_target_gen.is_some_and(|g| proc.generation != g) {
-                break 'step StepRes::Err(SyscallError::ESRCH);
-            }
+            let mut mm_guard = match lock_vm_target(
+                &proc,
+                expected_mm_ptr,
+                expected_root_phys,
+                expected_target_gen,
+                expected_mm_exec_gen,
+                is_self,
+            ) {
+                Ok(mm) => mm,
+                Err(e) => break 'step StepRes::Err(e),
+            };
             let root_phys = proc.memory_space as u64;
             let user_root_phys = proc.user_memory_space as u64;
             let target_cgroup_id = proc.cgroup_id;
-            if root_phys == 0
-                || root_phys != expected_root_phys
-                || Arc::as_ptr(&proc.mm) as usize != expected_mm_ptr
-            {
-                break 'step StepRes::Err(SyscallError::ESRCH);
-            }
-            let mut mm_guard = proc.mm.lock();
-            if expected_mm_exec_gen.is_some_and(|eg| mm_guard.mm_exec_gen != eg) {
-                break 'step StepRes::Err(SyscallError::ESRCH);
-            }
             if !is_self {
                 let caller_ns_covers_mm = Arc::ptr_eq(caller_user_ns, &mm_guard.user_ns)
                     || crate::signal::user_namespace_is_strict_ancestor(
@@ -6831,30 +7027,15 @@ where
 
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-    let (
-        caller_pid_ns,
-        caller_user_ns,
-        caller_ruid,
-        caller_rgid,
-        caller_cap_effective,
-        caller_cap_permitted,
-    ) = {
+    let (caller_pid_ns, caller) = {
         let p = caller_arc.lock();
-        let creds_arc = p.shared_credentials();
-        let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
         let pid_ns = crate::pid_namespace::owning_namespace(&p.pid_ns_chain)
             .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
-        let user_ns = Arc::clone(&p.user_ns);
-        let ruid = user_ns.map_uid_from_ns(creds.uid);
-        let rgid = user_ns.map_gid_from_ns(creds.gid);
-        let cap_eff = creds.cap_effective;
-        let cap_perm = creds.cap_permitted;
-        drop(creds);
-        (pid_ns, user_ns, ruid, rgid, cap_eff, cap_perm)
+        (
+            pid_ns,
+            RemoteVmCaller::capture(&p, RemoteVmMode::RealCreds)?,
+        )
     };
-    let caller_has_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-    let has_cap_sys_ptrace = (caller_cap_effective & (1u64 << 19)) != 0
-        || (caller_user_ns.is_root() && caller_has_admin);
 
     if pid <= 0 {
         return Err(SyscallError::ESRCH);
@@ -6863,80 +7044,12 @@ where
         crate::pid_namespace::resolve_pid_in_namespace(&caller_pid_ns, pid as ProcessId)
             .ok_or(SyscallError::ESRCH)?;
     let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
-    let is_self = target_global_pid == caller_pid;
-
-    let (expected_mm_ptr, expected_root_phys) = if !is_self {
-        let (target_ctx, dac_ok, mm_ptr, root_phys) = {
-            let t = target_arc.lock();
-            if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
-                return Err(SyscallError::ESRCH);
-            }
-            if t.memory_space == 0 {
-                return Err(SyscallError::EPERM);
-            }
-            let (uid, euid, suid, gid, egid, sgid, cap_permitted) = {
-                let tc_arc = t.shared_credentials();
-                let c = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                (
-                    c.uid,
-                    c.euid,
-                    c.suid,
-                    c.gid,
-                    c.egid,
-                    c.sgid,
-                    c.cap_permitted,
-                )
-            };
-            let target_ctx = lsm_process_ctx_from(&t)?;
-            let mm_ptr = Arc::as_ptr(&t.mm) as usize;
-            let root_phys = t.memory_space as u64;
-            let (mm_dumpable, mm_user_ns) = {
-                let mm = t.mm.lock();
-                (mm.dumpable, Arc::clone(&mm.user_ns))
-            };
-            let same_user_ns = Arc::ptr_eq(&caller_user_ns, &t.user_ns)
-                && Arc::ptr_eq(&caller_user_ns, &mm_user_ns);
-            let ns_ok = (Arc::ptr_eq(&caller_user_ns, &t.user_ns)
-                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &t.user_ns))
-                && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
-                    || crate::signal::user_namespace_is_strict_ancestor(
-                        &caller_user_ns,
-                        &mm_user_ns,
-                    ));
-            let (ok, _) = ptrace_dac_permits(
-                has_cap_sys_ptrace,
-                ns_ok,
-                same_user_ns,
-                mm_dumpable,
-                caller_ruid,
-                caller_rgid,
-                caller_cap_permitted,
-                t.user_ns.map_uid_from_ns(uid),
-                t.user_ns.map_uid_from_ns(euid),
-                t.user_ns.map_uid_from_ns(suid),
-                t.user_ns.map_gid_from_ns(gid),
-                t.user_ns.map_gid_from_ns(egid),
-                t.user_ns.map_gid_from_ns(sgid),
-                cap_permitted,
-            );
-            (target_ctx, ok, mm_ptr, root_phys)
-        };
-        if !dac_ok {
-            return Err(SyscallError::EPERM);
-        }
+    let (snap, target_ctx) = caller.authorize(&target_arc.lock(), target_global_pid, None)?;
+    if let Some(target_ctx) = target_ctx {
         let caller_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm_check(&caller_ctx, &target_ctx)?;
-        (mm_ptr, root_phys)
-    } else {
-        let t = target_arc.lock();
-        if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
-            return Err(SyscallError::ESRCH);
-        }
-        if t.memory_space == 0 {
-            return Err(SyscallError::EFAULT);
-        }
-        (Arc::as_ptr(&t.mm) as usize, t.memory_space as u64)
-    };
+    }
+    let is_self = target_global_pid == caller_pid;
 
     if local_iovs.is_empty() || remote_iovs.is_empty() {
         return Ok(0);
@@ -6987,14 +7100,14 @@ where
         if !is_write {
             let n = match read_remote_vm_chunk(
                 &target_arc,
-                expected_mm_ptr,
-                expected_root_phys,
-                None,
-                None,
+                snap.expected_mm_ptr,
+                snap.expected_root_phys,
+                Some(snap.target_gen),
+                Some(snap.expected_mm_exec_gen),
                 r_addr,
                 &mut bounce[..chunk],
-                has_cap_sys_ptrace,
-                &caller_user_ns,
+                caller.has_ptrace,
+                &caller.user_ns,
                 is_self,
             ) {
                 Ok(n) => n,
@@ -7025,15 +7138,15 @@ where
             }
             let n = match write_remote_vm_chunk(
                 &target_arc,
-                expected_mm_ptr,
-                expected_root_phys,
-                None,
-                None,
+                snap.expected_mm_ptr,
+                snap.expected_root_phys,
+                Some(snap.target_gen),
+                Some(snap.expected_mm_exec_gen),
                 caller_pid,
                 r_addr,
                 &bounce[..chunk],
-                has_cap_sys_ptrace,
-                &caller_user_ns,
+                caller.has_ptrace,
+                &caller.user_ns,
                 is_self,
                 false,
             ) {
@@ -7171,7 +7284,7 @@ pub(super) fn sys_process_vm_writev(
 // /proc/[pid]/mem (PTRACE_MODE_ATTACH_FSCREDS + open-time mm pinning)
 // ============================================================================
 
-/// Open-time address-space identity pinned by an open `/proc/[pid]/mem` descriptor.
+/// Address-space identity pinned by process_vm or an open `/proc/[pid]/mem` descriptor.
 ///
 /// Mirrors Linux's `mm_access` pinning at `open()` time so an `execve()` after
 /// `open()` cannot expose the replacement (potentially privileged) address space
@@ -7190,7 +7303,6 @@ fn check_proc_mem_access(
     target_arc: &ProcessArc,
     target_pid: ProcessId,
     target_gen: u64,
-    in_open_auth: bool,
 ) -> Result<
     (
         bool,
@@ -7203,157 +7315,20 @@ fn check_proc_mem_access(
     SyscallError,
 > {
     let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-    let (caller_tgid, caller_mm_ptr, caller_user_ns, caller_creds_arc) = {
-        let caller = caller_arc.lock();
-        (
-            caller.tgid,
-            Arc::as_ptr(&caller.mm) as usize,
-            Arc::clone(&caller.user_ns),
-            caller.shared_credentials(),
-        )
-    };
-    // Read caller credentials outside `caller_arc.lock()` using `fsuid`/`fsgid`
-    // (`PTRACE_MODE_ATTACH_FSCREDS`). When called from `open()` (`in_open_auth == true`),
-    // `sys_open`/`sys_openat` ALREADY holds an outer `CredentialAuthorization` on
-    // `caller_creds_arc`, so a re-entrant `begin_authorization()` would self-deadlock
-    // against a concurrent `setuid`/`capset` writer; use nonblocking `try_read()` instead.
-    let (caller_fsuid, caller_fsgid, caller_cap_effective, caller_cap_permitted) = if in_open_auth {
-        let creds = caller_creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        (
-            caller_user_ns.map_uid_from_ns(creds.fsuid),
-            caller_user_ns.map_gid_from_ns(creds.fsgid),
-            creds.cap_effective,
-            creds.cap_permitted,
-        )
-    } else {
-        let auth = caller_creds_arc.begin_authorization();
-        let creds = auth.read();
-        (
-            caller_user_ns.map_uid_from_ns(creds.fsuid),
-            caller_user_ns.map_gid_from_ns(creds.fsgid),
-            creds.cap_effective,
-            creds.cap_permitted,
-        )
-    };
-    let caller_has_admin = current_has_cap_rights(cap::CapRights::ADMIN);
-    let has_cap_sys_ptrace = (caller_cap_effective & CAP_SYS_PTRACE_BIT) != 0
-        || (caller_user_ns.is_root() && caller_has_admin);
-
-    let (
-        is_same_tg,
-        target_ctx,
-        target_creds_arc,
-        target_user_ns,
-        mm_dumpable,
-        mm_user_ns,
-        mm_ptr,
-        root_phys,
-        mm_exec_gen,
-    ) = {
-        let t = target_arc.lock();
-        if t.generation != target_gen
-            || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
-        {
-            return Err(SyscallError::ESRCH);
-        }
-        if t.memory_space == 0 {
-            return Err(SyscallError::EIO);
-        }
-        let mm_ptr = Arc::as_ptr(&t.mm) as usize;
-        let root_phys = t.memory_space as u64;
-        let (mm_dumpable, mm_user_ns, mm_exec_gen) = {
-            let mm = t.mm.lock();
-            (mm.dumpable, Arc::clone(&mm.user_ns), mm.mm_exec_gen)
-        };
-        // Match Linux `__ptrace_may_access`: any thread in the same thread group
-        // sharing the same `mm` passes self-access even when `!dumpable`.
-        let same_tg =
-            target_pid == caller_pid || (t.tgid == caller_tgid && mm_ptr == caller_mm_ptr);
-        let target_ctx = if same_tg {
-            None
-        } else {
-            Some(lsm_process_ctx_from(&t)?)
-        };
-        (
-            same_tg,
-            target_ctx,
-            t.shared_credentials(),
-            Arc::clone(&t.user_ns),
-            mm_dumpable,
-            mm_user_ns,
-            mm_ptr,
-            root_phys,
-            mm_exec_gen,
-        )
-    };
-
-    if !is_same_tg {
-        // Avoid re-entrant `begin_authorization()` if `in_open_auth` and target shares
-        // `caller_creds_arc` (e.g., sibling thread mid-`execve` after `mm` swap).
-        let (uid, euid, suid, gid, egid, sgid, cap_permitted) =
-            if in_open_auth && Arc::ptr_eq(&caller_creds_arc, &target_creds_arc) {
-                let c = target_creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                (
-                    c.uid,
-                    c.euid,
-                    c.suid,
-                    c.gid,
-                    c.egid,
-                    c.sgid,
-                    c.cap_permitted,
-                )
-            } else {
-                let auth = target_creds_arc.begin_authorization();
-                let c = auth.read();
-                (
-                    c.uid,
-                    c.euid,
-                    c.suid,
-                    c.gid,
-                    c.egid,
-                    c.sgid,
-                    c.cap_permitted,
-                )
-            };
-        let same_user_ns = Arc::ptr_eq(&caller_user_ns, &target_user_ns)
-            && Arc::ptr_eq(&caller_user_ns, &mm_user_ns);
-        let ns_ok = (Arc::ptr_eq(&caller_user_ns, &target_user_ns)
-            || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &target_user_ns))
-            && (Arc::ptr_eq(&caller_user_ns, &mm_user_ns)
-                || crate::signal::user_namespace_is_strict_ancestor(&caller_user_ns, &mm_user_ns));
-        let (dac_ok, _) = ptrace_dac_permits(
-            has_cap_sys_ptrace,
-            ns_ok,
-            same_user_ns,
-            mm_dumpable,
-            caller_fsuid,
-            caller_fsgid,
-            caller_cap_permitted,
-            target_user_ns.map_uid_from_ns(uid),
-            target_user_ns.map_uid_from_ns(euid),
-            target_user_ns.map_uid_from_ns(suid),
-            target_user_ns.map_gid_from_ns(gid),
-            target_user_ns.map_gid_from_ns(egid),
-            target_user_ns.map_gid_from_ns(sgid),
-            cap_permitted,
-        );
-        if !dac_ok {
-            return Err(SyscallError::EACCES);
-        }
+    let caller = RemoteVmCaller::capture(&caller_arc.lock(), RemoteVmMode::FsCreds)?;
+    let (snap, target_ctx) = caller.authorize(&target_arc.lock(), target_pid, Some(target_gen))?;
+    if let Some(target_ctx) = target_ctx {
         let caller_ctx = lsm_current_process_ctx().ok_or(SyscallError::EACCES)?;
-        if let Some(ref target_ctx) = target_ctx {
-            lsm::hook_ptrace(&caller_ctx, target_ctx, lsm::ptrace_op::ATTACH)
-                .map_err(lsm_error_to_syscall)?;
-        }
+        lsm::hook_ptrace(&caller_ctx, &target_ctx, lsm::ptrace_op::ATTACH)
+            .map_err(lsm_error_to_syscall)?;
     }
-
     Ok((
-        is_same_tg,
-        has_cap_sys_ptrace,
-        caller_user_ns,
-        mm_ptr,
-        root_phys,
-        mm_exec_gen,
+        target_ctx.is_none(),
+        caller.has_ptrace,
+        caller.user_ns,
+        snap.expected_mm_ptr,
+        snap.expected_root_phys,
+        snap.expected_mm_exec_gen,
     ))
 }
 
@@ -7366,7 +7341,7 @@ pub fn proc_mem_open_snapshot(
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let target_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
     let (_, _, _, mm_ptr, root_phys, mm_exec_gen) =
-        check_proc_mem_access(caller_pid, &target_arc, target_pid, target_gen, true)?;
+        check_proc_mem_access(caller_pid, &target_arc, target_pid, target_gen)?;
     Ok(ProcMemSnapshot {
         target_pid,
         target_gen,
@@ -7390,13 +7365,7 @@ pub fn proc_mem_read(
         return Ok(0);
     };
     let (is_self, has_cap_sys_ptrace, caller_user_ns, mm_ptr, root_phys, mm_exec_gen) =
-        match check_proc_mem_access(
-            caller_pid,
-            &target_arc,
-            snap.target_pid,
-            snap.target_gen,
-            false,
-        ) {
+        match check_proc_mem_access(caller_pid, &target_arc, snap.target_pid, snap.target_gen) {
             Ok(v) => v,
             Err(SyscallError::ESRCH) => return Ok(0),
             Err(e) => return Err(e),
@@ -7451,13 +7420,7 @@ pub fn proc_mem_write(
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let target_arc = get_process(snap.target_pid).ok_or(SyscallError::EIO)?;
     let (is_self, has_cap_sys_ptrace, caller_user_ns, mm_ptr, root_phys, mm_exec_gen) =
-        match check_proc_mem_access(
-            caller_pid,
-            &target_arc,
-            snap.target_pid,
-            snap.target_gen,
-            false,
-        ) {
+        match check_proc_mem_access(caller_pid, &target_arc, snap.target_pid, snap.target_gen) {
             Ok(v) => v,
             Err(SyscallError::ESRCH) => return Err(SyscallError::EIO),
             Err(e) => return Err(e),
@@ -7502,6 +7465,99 @@ pub fn proc_mem_write(
 mod ptrace_tests {
     use super::*;
     use alloc::string::String;
+
+    fn remote_vm_task(pid: ProcessId) -> ProcessArc {
+        mm::publish_heap_budgets();
+        let task = Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("vm-access", ""),
+            120,
+        )
+        .expect("test PCB");
+        {
+            let mut p = task.lock();
+            p.state = ProcessState::Running;
+            p.memory_space = 0x1000;
+        }
+        task
+    }
+
+    #[test]
+    fn proc_mem_open_never_waits_on_a_second_credential_gate() {
+        let caller = remote_vm_task(7741);
+        let target = remote_vm_task(7742);
+        let caller_creds = caller.lock().shared_credentials();
+        let target_creds = target.lock().shared_credentials();
+        assert!(!Arc::ptr_eq(&caller_creds, &target_creds));
+        let _open = caller_creds.begin_authorization();
+        let caller = RemoteVmCaller::capture(&caller.lock(), RemoteVmMode::FsCreds).unwrap();
+        let target = target.lock();
+        let authorize = || caller.authorize(&target, target.pid, Some(target.generation));
+        assert!(authorize().is_ok());
+        target_creds.with_hosted_pending_writer(|| {
+            assert!(matches!(authorize(), Err(SyscallError::EAGAIN)));
+        });
+        assert!(authorize().is_ok());
+    }
+
+    #[test]
+    fn remote_vm_binds_exec_generation_and_checks_domain_before_capabilities() {
+        let caller = remote_vm_task(7743);
+        let target = remote_vm_task(7744);
+        let domain = LandlockDomain::try_new(
+            None,
+            1,
+            super::super::uring_security::LandlockLayer {
+                handled_access_fs: 0,
+                handled_access_net: 1,
+                path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            },
+        )
+        .unwrap();
+        for mode in [RemoteVmMode::RealCreds, RemoteVmMode::FsCreds] {
+            let mut subject = RemoteVmCaller::capture(&caller.lock(), mode).unwrap();
+            let mut target = target.lock();
+            let (snap, _) = subject.authorize(&target, target.pid, None).unwrap();
+            assert_eq!(snap.target_gen, target.generation);
+            assert_eq!(snap.expected_mm_exec_gen, target.mm.exec_gen());
+            let check_chunk = |p: &Process| {
+                lock_vm_target(
+                    p,
+                    snap.expected_mm_ptr,
+                    snap.expected_root_phys,
+                    Some(snap.target_gen),
+                    Some(snap.expected_mm_exec_gen),
+                    false,
+                )
+                .map(drop)
+            };
+            assert_eq!(check_chunk(&target), Ok(()));
+            target.exec_in_progress = true;
+            assert_eq!(check_chunk(&target), Err(SyscallError::EAGAIN));
+            assert!(matches!(
+                subject.authorize(&target, target.pid, Some(snap.target_gen)),
+                Err(SyscallError::EAGAIN)
+            ));
+            target.mm.lock().apply_exec_access(false, &target.user_ns);
+            target.exec_in_progress = false;
+            let (next, _) = subject.authorize(&target, target.pid, None).unwrap();
+            assert_ne!(next.expected_mm_exec_gen, snap.expected_mm_exec_gen);
+            assert_eq!(check_chunk(&target), Err(SyscallError::ESRCH));
+            assert_eq!(next.expected_root_phys, snap.expected_root_phys);
+            assert_eq!(next.expected_mm_ptr, snap.expected_mm_ptr);
+            subject.has_ptrace = true;
+            subject.domain = Some(Arc::clone(&domain));
+            assert!(matches!(
+                subject.authorize(&target, target.pid, None),
+                Err(SyscallError::EPERM)
+            ));
+            target.landlock_domain = Some(Arc::clone(&domain));
+            assert!(subject.authorize(&target, target.pid, None).is_ok());
+            target.landlock_domain = None;
+        }
+    }
 
     #[test]
     fn fpregs_and_xstate_layout_and_mxcsr_sanitization() {
