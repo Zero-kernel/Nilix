@@ -19,7 +19,6 @@
 
 use core::cmp::Ordering;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
-use spin::Mutex;
 
 /// Linux `SCHED_NORMAL` / `SCHED_OTHER`.
 pub const SCHED_OTHER: u32 = 0;
@@ -167,21 +166,39 @@ pub const MAX_RT_PERIOD_US: u64 = 10_000_000;
 
 static SYSCTL_RT_PERIOD_US: AtomicU64 = AtomicU64::new(DEFAULT_RT_PERIOD_US);
 static SYSCTL_RT_RUNTIME_US: AtomicI64 = AtomicI64::new(DEFAULT_RT_RUNTIME_US);
-static RT_BW_THROTTLED: AtomicBool = AtomicBool::new(false);
-static RT_BW_PERIOD_END_NS: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Clone, Copy)]
+/// One writer per window: the owning CPU, with IRQs masked, on a tick or
+/// while draining tick debt. Selection (including steal) only reads the
+/// target CPU's published deadline. Sysctl writers request a lazy reset
+/// without ever taking a lock that a local timer interrupt could need.
+#[repr(align(64))]
 struct RtBandwidthWindow {
-    period_start_ns: u64,
-    consumed_ns: u64,
-    throttled: bool,
+    period_end_ns: AtomicU64,
+    consumed_ns: AtomicU64,
+    throttled_until_ns: AtomicU64,
+    reset_pending: AtomicBool,
 }
 
-static RT_BW_WINDOW: Mutex<RtBandwidthWindow> = Mutex::new(RtBandwidthWindow {
-    period_start_ns: 0,
-    consumed_ns: 0,
-    throttled: false,
-});
+impl RtBandwidthWindow {
+    const fn new() -> Self {
+        Self {
+            period_end_ns: AtomicU64::new(0),
+            consumed_ns: AtomicU64::new(0),
+            throttled_until_ns: AtomicU64::new(0),
+            reset_pending: AtomicBool::new(false),
+        }
+    }
+
+    fn start_period(&self, now_ns: u64) {
+        let period_ns = get_rt_period_us().saturating_mul(1_000);
+        self.period_end_ns
+            .store(now_ns.saturating_add(period_ns), AtomicOrdering::Relaxed);
+        self.consumed_ns.store(0, AtomicOrdering::Relaxed);
+        self.throttled_until_ns.store(0, AtomicOrdering::Release);
+    }
+}
+
+static RT_BW_WINDOWS: [RtBandwidthWindow; cpu_local::MAX_CPUS] =
+    [const { RtBandwidthWindow::new() }; cpu_local::MAX_CPUS];
 
 #[inline]
 pub fn get_rt_period_us() -> u64 {
@@ -212,11 +229,9 @@ pub fn set_rt_runtime_us(runtime_us: i64) -> Result<(), ()> {
     }
     SYSCTL_RT_RUNTIME_US.store(runtime_us, AtomicOrdering::Release);
     if runtime_us < 0 {
-        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
-        RT_BW_PERIOD_END_NS.store(0, AtomicOrdering::Release);
-        let mut w = RT_BW_WINDOW.lock();
-        w.throttled = false;
-        w.consumed_ns = 0;
+        for window in &RT_BW_WINDOWS {
+            window.reset_pending.store(true, AtomicOrdering::Release);
+        }
     }
     Ok(())
 }
@@ -225,97 +240,84 @@ pub fn set_rt_runtime_us(runtime_us: i64) -> Result<(), ()> {
 pub fn reset_rt_bandwidth_for_test() {
     SYSCTL_RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, AtomicOrdering::Release);
     SYSCTL_RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, AtomicOrdering::Release);
-    RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
-    RT_BW_PERIOD_END_NS.store(0, AtomicOrdering::Release);
-    let mut w = RT_BW_WINDOW.lock();
-    w.period_start_ns = 0;
-    w.consumed_ns = 0;
-    w.throttled = false;
+    for window in &RT_BW_WINDOWS {
+        window.reset_pending.store(true, AtomicOrdering::Release);
+    }
 }
 
-/// Fast lock-free check whether global `SCHED_FIFO`/`SCHED_RR` execution is
-/// currently throttled at `now_ns`. Automatically clears stale throttling once
-/// the current period expires.
+/// Read the target CPU's RT throttle without consuming its wakeup.
 #[inline]
-pub fn rt_bandwidth_is_throttled(now_ns: u64) -> bool {
-    if !RT_BW_THROTTLED.load(AtomicOrdering::Acquire) {
-        return false;
-    }
-    let runtime_us = get_rt_runtime_us();
-    if runtime_us < 0 {
-        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
-        return false;
-    }
-    let end_ns = RT_BW_PERIOD_END_NS.load(AtomicOrdering::Acquire);
-    if end_ns != 0 && now_ns >= end_ns {
-        return false;
-    }
-    true
+pub fn rt_bandwidth_is_throttled(cpu: usize, now_ns: u64) -> bool {
+    let window = &RT_BW_WINDOWS[cpu];
+    window.throttled_until_ns.load(AtomicOrdering::Acquire) > now_ns
+        && !window.reset_pending.load(AtomicOrdering::Acquire)
+        && get_rt_runtime_us() >= 0
 }
 
-/// Charge `delta_ns` of `SCHED_FIFO`/`SCHED_RR` execution at `now_ns` scaled by
-/// `online_cpus`. Returns `true` if RT execution is now throttled until the
-/// end of the current period.
-pub fn rt_bandwidth_account(delta_ns: u64, now_ns: u64, online_cpus: usize) -> bool {
-    let runtime_us = get_rt_runtime_us();
-    if runtime_us < 0 {
-        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+/// A throttled RT policy waits for replenishment. A PI owner retains its
+/// ordinary scheduling class so it can still make progress and unlock.
+#[inline]
+pub fn dispatch_class(
+    policy: u32,
+    effective: SchedClass,
+    cpu: usize,
+    now_ns: u64,
+) -> Option<SchedClass> {
+    if effective != SchedClass::RealTime || !rt_bandwidth_is_throttled(cpu, now_ns) {
+        return Some(effective);
+    }
+    let base = classify_task(policy, false);
+    (base != SchedClass::RealTime).then_some(base)
+}
+
+/// Charge the class that ran, including inherited RT service. Called only
+/// with IRQs masked on `cpu`. No cross-CPU pool or contended try-lock.
+#[inline]
+pub fn rt_bandwidth_account(cpu: usize, now_ns: u64, class: SchedClass, delta_ns: u64) -> bool {
+    if class != SchedClass::RealTime {
         return false;
     }
-    let period_ns = get_rt_period_us().max(1).saturating_mul(1_000);
-    let cpus = (online_cpus.max(1)) as u64;
-    let budget_ns = (runtime_us as u64)
-        .saturating_mul(1_000)
-        .saturating_mul(cpus);
-
-    let Some(mut w) = RT_BW_WINDOW.try_lock() else {
-        return RT_BW_THROTTLED.load(AtomicOrdering::Acquire);
-    };
-    if w.period_start_ns == 0 || now_ns.saturating_sub(w.period_start_ns) >= period_ns {
-        w.period_start_ns = now_ns;
-        w.consumed_ns = 0;
-        w.throttled = false;
-        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
-        RT_BW_PERIOD_END_NS.store(now_ns.saturating_add(period_ns), AtomicOrdering::Release);
+    let runtime_us = get_rt_runtime_us();
+    if runtime_us < 0 {
+        return false;
     }
-    w.consumed_ns = w.consumed_ns.saturating_add(delta_ns);
-    if w.consumed_ns >= budget_ns {
-        w.throttled = true;
-        RT_BW_PERIOD_END_NS.store(
-            w.period_start_ns.saturating_add(period_ns),
+    let window = &RT_BW_WINDOWS[cpu];
+    if window.reset_pending.swap(false, AtomicOrdering::AcqRel)
+        || now_ns >= window.period_end_ns.load(AtomicOrdering::Relaxed)
+    {
+        window.start_period(now_ns);
+    }
+    let consumed_ns = window
+        .consumed_ns
+        .load(AtomicOrdering::Relaxed)
+        .saturating_add(delta_ns);
+    window
+        .consumed_ns
+        .store(consumed_ns, AtomicOrdering::Relaxed);
+    if consumed_ns >= (runtime_us as u64).saturating_mul(1_000) {
+        window.throttled_until_ns.store(
+            window.period_end_ns.load(AtomicOrdering::Relaxed),
             AtomicOrdering::Release,
         );
-        RT_BW_THROTTLED.store(true, AtomicOrdering::Release);
-        true
-    } else {
-        false
+        return true;
     }
+    false
 }
 
-/// Poll on timer tick whether a throttled RT bandwidth period has expired and
-/// replenished. Returns `true` when transitioning from throttled -> unthrottled.
+/// The owning CPU's tick consumes the transition and rearms local selection.
 #[inline]
-pub fn rt_bandwidth_poll_replenish(now_ns: u64) -> bool {
-    if !RT_BW_THROTTLED.load(AtomicOrdering::Acquire) {
+pub fn rt_bandwidth_poll_replenish(cpu: usize, now_ns: u64) -> bool {
+    let window = &RT_BW_WINDOWS[cpu];
+    let until = window.throttled_until_ns.load(AtomicOrdering::Acquire);
+    if window.reset_pending.load(AtomicOrdering::Acquire) {
+        window.reset_pending.swap(false, AtomicOrdering::AcqRel);
+        window.start_period(now_ns);
+        return until != 0;
+    }
+    if until == 0 || now_ns < until {
         return false;
     }
-    let end_ns = RT_BW_PERIOD_END_NS.load(AtomicOrdering::Acquire);
-    if end_ns == 0 || now_ns < end_ns {
-        return false;
-    }
-    let Some(mut w) = RT_BW_WINDOW.try_lock() else {
-        return false;
-    };
-    if !w.throttled {
-        RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
-        return false;
-    }
-    let period_ns = get_rt_period_us().max(1).saturating_mul(1_000);
-    w.period_start_ns = now_ns;
-    w.consumed_ns = 0;
-    w.throttled = false;
-    RT_BW_PERIOD_END_NS.store(now_ns.saturating_add(period_ns), AtomicOrdering::Release);
-    RT_BW_THROTTLED.store(false, AtomicOrdering::Release);
+    window.start_period(now_ns);
     true
 }
 
@@ -607,8 +609,40 @@ pub enum SchedClass {
     Idle = 3,
 }
 
+/// One atomic PCB snapshot for PI ordering and propagation. Only an effective
+/// RT or deadline donor may confer RT service. Legacy Fair tasks can still
+/// carry raw priorities below 100, so never infer donor class from a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PiPriority {
+    class: SchedClass,
+    priority: u8,
+}
+
+impl PiPriority {
+    #[inline]
+    pub fn new(class: SchedClass, priority: u8) -> Self {
+        let priority = match class {
+            SchedClass::Deadline => 0,
+            SchedClass::RealTime => priority.min(98),
+            SchedClass::Fair => priority.clamp(100, 139),
+            SchedClass::Idle => 139,
+        };
+        Self { class, priority }
+    }
+
+    #[inline]
+    pub fn donates_rt(self) -> bool {
+        matches!(self.class, SchedClass::Deadline | SchedClass::RealTime)
+    }
+
+    #[inline]
+    pub fn priority(self) -> u8 {
+        self.priority
+    }
+}
+
 /// Classify a task by its scheduling policy and whether it carries an active
-/// real-time Priority Inheritance boost (`pi_boost < 100`).
+/// real-time Priority Inheritance boost.
 ///
 /// Legacy `SCHED_OTHER` tasks created with static priority `< 100` (without a
 /// real-time policy or active RT PI boost) remain strictly in `SchedClass::Fair`.
@@ -1638,20 +1672,63 @@ mod tests {
         let batch = uclamp_adjusted_slice_ns(DEFAULT_SLICE_NS, 0, 128);
         assert!(batch > DEFAULT_SLICE_NS);
 
-        // RT bandwidth throttling: default 950 ms / 1000 ms on 1 CPU.
-        assert!(!rt_bandwidth_is_throttled(0));
-        assert!(!rt_bandwidth_account(500_000_000, 500_000_000, 1));
-        assert!(rt_bandwidth_account(450_000_000, 950_000_000, 1));
-        assert!(rt_bandwidth_is_throttled(960_000_000));
-        assert!(!rt_bandwidth_poll_replenish(999_000_000));
-        // Period expires at 1_500_000_000 (period started at 500ms + 1000ms).
-        assert!(rt_bandwidth_poll_replenish(1_500_000_000));
-        assert!(!rt_bandwidth_is_throttled(1_500_000_000));
-
-        // `-1` disables RT bandwidth throttling completely.
+        // One CPU exhausts the default 950 ms even on an SMP machine.
+        // Include both a live tick and a deferred batch of PI service.
+        let boosted = classify_task(SCHED_OTHER, true);
+        for tick in 1..=949 {
+            let now = tick * 1_000_000;
+            let class = dispatch_class(SCHED_OTHER, boosted, 0, now).unwrap();
+            assert!(!rt_bandwidth_account(0, now, class, 1_000_000));
+        }
+        assert!(rt_bandwidth_account(0, 950_000_000, boosted, 1_000_000));
+        assert!(rt_bandwidth_is_throttled(0, 960_000_000));
+        for cpu in 1..4 {
+            assert!(!rt_bandwidth_is_throttled(cpu, 960_000_000));
+            assert_eq!(
+                dispatch_class(SCHED_FIFO, boosted, cpu, 960_000_000),
+                Some(SchedClass::RealTime)
+            );
+        }
+        for policy in [SCHED_FIFO, SCHED_RR] {
+            assert_eq!(dispatch_class(policy, boosted, 0, 960_000_000), None);
+        }
+        let fallback = dispatch_class(SCHED_OTHER, boosted, 0, 960_000_000).unwrap();
+        assert_eq!(fallback, SchedClass::Fair);
+        assert_eq!(
+            dispatch_class(SCHED_IDLE, boosted, 0, 960_000_000),
+            Some(SchedClass::Idle)
+        );
+        assert_eq!(
+            dispatch_class(SCHED_BATCH, boosted, 0, 960_000_000),
+            Some(SchedClass::Fair)
+        );
+        assert!(!rt_bandwidth_account(0, 960_000_000, fallback, 10_000_000));
+        assert_eq!(
+            RT_BW_WINDOWS[0].consumed_ns.load(AtomicOrdering::Relaxed),
+            950_000_000
+        );
+        assert!(!rt_bandwidth_poll_replenish(0, 999_000_000));
+        // The first charge started the period at 1 ms.
+        assert!(rt_bandwidth_poll_replenish(0, 1_001_000_000));
+        assert!(!rt_bandwidth_poll_replenish(0, 1_001_000_000));
+        assert_eq!(
+            dispatch_class(SCHED_OTHER, boosted, 0, 1_001_000_000),
+            Some(boosted)
+        );
+        assert!(rt_bandwidth_account(1, 1_002_000_000, boosted, 950_000_000));
+        // Disabling throttling takes immediate effect on every CPU. A later
+        // enable must not revive a stale deadline or consumed budget.
         assert!(set_rt_runtime_us(-1).is_ok());
-        assert!(!rt_bandwidth_account(2_000_000_000, 2_000_000_000, 1));
-        assert!(!rt_bandwidth_is_throttled(2_000_000_000));
+        assert!(!rt_bandwidth_account(
+            1,
+            1_003_000_000,
+            boosted,
+            2_000_000_000
+        ));
+        assert!(!rt_bandwidth_is_throttled(1, 1_003_000_000));
+        assert!(set_rt_runtime_us(DEFAULT_RT_RUNTIME_US).is_ok());
+        assert!(!rt_bandwidth_is_throttled(1, 1_004_000_000));
+        assert!(!rt_bandwidth_account(1, 1_004_000_000, boosted, 1_000_000));
 
         reset_uclamp_sysctl_for_test();
         reset_rt_bandwidth_for_test();

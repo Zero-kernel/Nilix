@@ -608,8 +608,8 @@ fn prepare_usermode_elf_with_interp(
     // Step 1: Create a new process
     klog!(Info, "[1/4] Creating user process...");
     // create_process(name: String, ppid: ProcessId, priority: Priority) -> Result<ProcessId, ProcessCreateError>
-    // ppid = 0 means init process is parent, priority = 50 (default)
-    let pid = match create_process(proc_name.to_string(), 0, 50) {
+    // Start Ring-3 init with the canonical SCHED_OTHER priority for nice 0.
+    let pid = match create_process(proc_name.to_string(), 0, 120) {
         Ok(pid) => pid,
         Err(e) => {
             klog!(Error, "      ✗ Failed to create process: {:?}", e);
