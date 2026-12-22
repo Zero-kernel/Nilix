@@ -1984,11 +1984,11 @@ fn vfs_readdir_callback(
             .map_err(|_| SyscallError::EACCES)?;
     }
 
-    // Serialize concurrent operations on this open file description.
-    // Hold the offset lock through enumeration and user copyout; publish the new
-    // position only after copyout succeeds.
-    let mut offset_guard = shared_offset.lock();
-    let start_offset = usize::try_from(*offset_guard).map_err(|_| SyscallError::EOVERFLOW)?;
+    // Serialize with seek and other readers, including through a blocking
+    // filesystem callback or user fault. Only publication needs the spinlock.
+    let _pos = shared_offset.lock_pos();
+    let mut cookie = shared_offset.load_lockfree();
+    let start_offset = usize::try_from(cookie).map_err(|_| SyscallError::EOVERFLOW)?;
 
     // Zero-allocation O(N) fast path for filesystems implementing direct wire
     // serialization (e.g., `RamFs`). Uses a 4 KiB stack staging buffer and a
@@ -2010,7 +2010,7 @@ fn vfs_readdir_callback(
                 unsafe { core::slice::from_raw_parts(fast_wire.as_ptr().cast::<u8>(), written) };
             kernel_core::usercopy::copy_to_user_safe(user_dst, bytes)
                 .map_err(|_| SyscallError::EFAULT)?;
-            *offset_guard = next_offset as u64;
+            *shared_offset.lock() = next_offset as u64;
             return Ok(written);
         }
     }
@@ -2089,19 +2089,21 @@ fn vfs_readdir_callback(
 
     // The helper publishes only after successful copyout and an
     // exact byte-count proof. EFAULT/EIO retries retain the original cookie.
-    commit_readdir_copy_result(
-        &mut offset_guard,
+    let written = commit_readdir_copy_result(
+        &mut cookie,
         &entries,
         estimated_bytes,
         copyout(user_dst, max_bytes, &entries),
-    )
+    )?;
+    *shared_offset.lock() = cookie;
+    Ok(written)
 }
 
 /// Fast-leaf legacy `getdents(78)` (`struct linux_dirent`) for in-memory
 /// directories (`RamFs`): looks up `(inode, shared_offset)` directly via
 /// `files_ptr` (zero `PROCESS_TABLE` / `Process` lock, zero heap allocation),
-/// then holds `shared_offset` locked across `copy_to_user_safe_on_cpu` and
-/// advances the shared directory cookie strictly after copyout succeeds.
+/// then tries the position gate for shared descriptions. Contention falls
+/// back before serialization or copyout so this CPU-specific path never waits.
 fn vfs_readdir_legacy_fast_callback(
     cpu: usize,
     pid: kernel_core::ProcessId,
@@ -2206,8 +2208,8 @@ fn vfs_readdir_legacy_fast_callback(
             inode,
             shared_offset,
         }) => {
-            let mut offset_guard = shared_offset.lock();
-            let Ok(start_offset) = usize::try_from(*offset_guard) else {
+            let _pos = shared_offset.try_lock_pos()?;
+            let Ok(start_offset) = usize::try_from(shared_offset.load_lockfree()) else {
                 return Some(Err(SyscallError::EOVERFLOW));
             };
             let batch_res =
@@ -2226,7 +2228,7 @@ fn vfs_readdir_legacy_fast_callback(
             if kernel_core::usercopy::copy_to_user_safe_on_cpu(cpu, pid, user_dst, bytes).is_err() {
                 return Some(Err(SyscallError::EFAULT));
             }
-            *offset_guard = next_offset as u64;
+            *shared_offset.lock() = next_offset as u64;
             Some(Ok(written))
         }
     }
@@ -2269,8 +2271,9 @@ fn vfs_readdir_legacy_callback(
             .map_err(|_| SyscallError::EACCES)?;
     }
 
-    let mut offset_guard = shared_offset.lock();
-    let mut offset = usize::try_from(*offset_guard).map_err(|_| SyscallError::EOVERFLOW)?;
+    let _pos = shared_offset.lock_pos();
+    let mut offset =
+        usize::try_from(shared_offset.load_lockfree()).map_err(|_| SyscallError::EOVERFLOW)?;
     if inode.supports_dirent64_batch() {
         const FAST_WIRE_CAP: usize = 4096;
         let fast_cap = max_bytes.min(FAST_WIRE_CAP);
@@ -2288,7 +2291,7 @@ fn vfs_readdir_legacy_callback(
                 unsafe { core::slice::from_raw_parts(fast_wire.as_ptr().cast::<u8>(), written) };
             kernel_core::usercopy::copy_to_user_safe(user_dst, bytes)
                 .map_err(|_| SyscallError::EFAULT)?;
-            *offset_guard = next_offset as u64;
+            *shared_offset.lock() = next_offset as u64;
             return Ok(written);
         }
     }
@@ -2355,7 +2358,7 @@ fn vfs_readdir_legacy_callback(
     }
     kernel_core::usercopy::copy_to_user_safe(user_dst, wire.as_slice())
         .map_err(|_| SyscallError::EFAULT)?;
-    *offset_guard = last_next as u64;
+    *shared_offset.lock() = last_next as u64;
     Ok(wire.len())
 }
 
@@ -2382,6 +2385,11 @@ mod readdir_cookie_tests {
             Err(SyscallError::EFAULT)
         ));
         assert_eq!(offset, 0x55, "fault must not consume the resume cookie");
+        assert_eq!(
+            commit_readdir_copy_result(&mut offset, &entries, 24, Ok(16)),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(offset, 0x55, "short copy must leave the cookie unchanged");
         assert_eq!(
             commit_readdir_copy_result(&mut offset, &entries, 24, Ok(24)).unwrap(),
             24
