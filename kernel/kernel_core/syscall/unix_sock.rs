@@ -592,6 +592,13 @@ fn parse_sendmsg_control(
                 err = Some(SyscallError::EBADF);
                 break;
             };
+            // A ring can own Unix files through armed poll requests even
+            // when fixed-file registration rejects them. Its edges are not
+            // represented in the Unix rights graph. Reject before cloning.
+            if fd_obj.as_any().is::<super::uring_security::IoUringFile>() {
+                err = Some(SyscallError::EINVAL);
+                break;
+            }
             let cap_entry = match fd_obj.cap_id() {
                 Some(cid) => match proc.capability_lookup(cid) {
                     Ok(entry) => {

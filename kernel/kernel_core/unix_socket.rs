@@ -625,6 +625,9 @@ impl UnixRingStorage {
 }
 
 struct UnixInner {
+    /// Used only after exclusive removal from UNIX_TABLE. The closer owns
+    /// the list head on its stack, even if dropping another file can sleep.
+    close_next: Option<Arc<UnixSocketState>>,
     state: UnixConnState,
     bound: UnixBoundAddr,
     peer_id: Option<u64>,
@@ -671,6 +674,7 @@ struct UnixInner {
 impl UnixInner {
     fn new() -> Self {
         Self {
+            close_next: None,
             state: UnixConnState::Unconnected,
             bound: UnixBoundAddr::Unbound,
             peer_id: None,
@@ -2106,6 +2110,17 @@ pub fn shutdown_unix(sock: &Arc<UnixSocketState>, how: i32) -> Result<(), Syscal
 ///
 /// Drops all queued `SCM_RIGHTS` `FileDescriptor`s OUTSIDE all locks.
 pub fn close_unix_socket(id: u64) {
+    let mut pending = None;
+    enqueue_unix_close(id, &mut pending);
+    while let Some(sock) = pending.take() {
+        pending = sock.inner.lock().close_next.take();
+        finish_unix_close(sock, &mut pending);
+    }
+}
+
+// Claim each socket by removing it before linking it. Duplicate closes can
+// never enqueue the same node twice. This path needs no heap allocation.
+fn enqueue_unix_close(id: u64, pending: &mut Option<Arc<UnixSocketState>>) {
     let Some(sock) = ({
         let mut table = UNIX_TABLE.write();
         let removed = table.sockets.remove(&id);
@@ -2138,8 +2153,13 @@ pub fn close_unix_socket(id: u64) {
     // never busy-spin here — `UnixRingStorage::drop` frees `backing` cleanly once
     // that caller finishes and drops the last `Arc<UnixSocketState>`.
     sock.set_fast_bits(FAST_CLOSED | FAST_SHUT_RD | FAST_SHUT_WR);
+    sock.inner.lock().close_next = pending.take();
+    *pending = Some(sock);
+}
 
-    let (peer_id, drained_msgs, drained_children, drained_ring, drained_staged_ids) = {
+fn finish_unix_close(sock: Arc<UnixSocketState>, pending: &mut Option<Arc<UnixSocketState>>) {
+    let id = sock.id;
+    let (peer_id, mut drained_msgs, drained_children, drained_ring, drained_staged_ids) = {
         let mut inner = sock.inner.lock();
         inner.state = UnixConnState::Closed;
         inner.shut_flags = SHUT_RD_BIT | SHUT_WR_BIT;
@@ -2208,15 +2228,28 @@ pub fn close_unix_socket(id: u64) {
     }
 
     // Drop any unread messages + in-flight SCM_RIGHTS FDs strictly outside locks.
+    // Directly release the actual socket file, not the graph hint. Other
+    // descriptors, capability metadata and quota guards keep ordinary Drop.
+    while let Some(mut msg) = drained_msgs.pop_front_retaining_capacity() {
+        for right in &mut msg.rights {
+            if let Some(file) = right
+                .descriptor
+                .as_any_mut()
+                .downcast_mut::<crate::syscall::UnixSocketFile>()
+            {
+                if let Some(child_id) = file.release_for_close() {
+                    enqueue_unix_close(child_id, pending);
+                }
+            }
+        }
+    }
     drop(drained_msgs);
 
-    // Close any unaccepted server-side children (each has empty accept_queue).
     let mut children = drained_children;
     while let Some(child_id) = children.pop_front_retaining_capacity() {
-        close_unix_socket(child_id);
+        enqueue_unix_close(child_id, pending);
     }
 
-    // Detach any remaining epoll watches globally when the socket is destroyed.
     crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::UnixSocket(id));
 
     drop(sock);
@@ -4496,6 +4529,43 @@ mod tests {
         // Abstract bindings must auto-reclaim on close.
         assert!(lookup_unix_by_abstract(cap::NamespaceId(100), name).is_none());
         assert!(lookup_unix_by_abstract(cap::NamespaceId(101), name).is_none());
+    }
+
+    #[test]
+    fn scm_rights_close_drains_nested_socket_files_and_preserves_other_owners() {
+        let _serial = RIGHTS_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = global_inflight_fd_count();
+        let cred = test_cred(99, 0, 0);
+        let ns = cap::NamespaceId(0);
+        let leaf = create_unix_socket(UnixSockType::Stream, ns, test_ctx(99), cred).unwrap();
+        leaf.increment_refcount(); // one external owner
+        let mut head = leaf.clone();
+        let mut ids = [0u64; 32];
+        for id in &mut ids {
+            let (tx, rx) =
+                create_unix_socketpair(UnixSockType::Stream, ns, test_ctx(99), cred).unwrap();
+            let file = crate::syscall::UnixSocketFile::new_detached_with_sock(
+                head.id,
+                Arc::downgrade(&head),
+            );
+            let desc = FileDescriptor::try_new(file, HeapClass::SocketObject).unwrap();
+            let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
+            assert!(rights
+                .try_push(InFlightFd::try_new(desc, None, Some(head.id)).unwrap())
+                .is_ok());
+            send_unix_message(&tx, None, payload(b"x"), rights, cred, Some(0)).unwrap();
+            close_unix_socket(tx.id);
+            *id = rx.id;
+            head = rx;
+        }
+        assert_eq!(global_inflight_fd_count(), before + ids.len());
+        close_unix_socket(head.id);
+        assert!(ids.iter().all(|&id| get_unix_socket(id).is_none()));
+        assert_eq!(global_inflight_fd_count(), before);
+        assert!(get_unix_socket(leaf.id).is_some());
+        assert_eq!(leaf.decrement_refcount(), 0);
+        close_unix_socket(leaf.id);
     }
 
     #[test]
