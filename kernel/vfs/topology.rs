@@ -1,7 +1,7 @@
 //! Admitted ownership edges with bounded-stack, allocation-free retirement.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use mm::{allocation_charge_bytes, arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
 use spin::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -77,6 +77,28 @@ pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
     TOPOLOGY.read()
 }
 
+// A long parent walk can give a waiting writer a chance to enter by
+// unwinding its read transaction. Do not block new readers at read()
+// itself: a nested read must still be able to finish under an outer guard.
+static WAITING_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+fn acquire_write() -> RwLockWriteGuard<'static, ()> {
+    if let Some(lock) = TOPOLOGY.try_write() {
+        return lock;
+    }
+    // Only live callers count, at most one per task. lint-fetch-add: allow
+    WAITING_WRITERS.fetch_add(1, Ordering::AcqRel);
+    let lock = TOPOLOGY.write();
+    WAITING_WRITERS.fetch_sub(1, Ordering::Release);
+    lock
+}
+
+pub(crate) fn should_restart_walk() -> bool {
+    // Even sequences belong to an acquired writer. A lookup inside its
+    // own mutation must finish even when a second writer is waiting.
+    WAITING_WRITERS.load(Ordering::Acquire) != 0 && sequence() & 1 != 0
+}
+
 pub(crate) struct WriteGuard {
     lock: Option<RwLockWriteGuard<'static, ()>>,
     structural: bool,
@@ -85,7 +107,7 @@ pub(crate) struct WriteGuard {
 }
 
 pub(crate) fn write() -> WriteGuard {
-    let lock = TOPOLOGY.write();
+    let lock = acquire_write();
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
@@ -112,7 +134,7 @@ pub(crate) fn write() -> WriteGuard {
 /// `symlink`, `link`, `unlink`, `rmdir`, `rename`) strictly before mutating the
 /// backend filesystem, keeping unrelated hot dentries and inodes warm.
 pub(crate) fn write_targeted() -> WriteGuard {
-    let lock = TOPOLOGY.write();
+    let lock = acquire_write();
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
@@ -131,7 +153,7 @@ pub(crate) fn write_targeted() -> WriteGuard {
 /// flushing `OPEN_PATH_CACHE` unless `mark_structural()` is called (e.g. when
 /// mutating a directory's permission bits).
 pub(crate) fn write_inode_metadata() -> WriteGuard {
-    let lock = TOPOLOGY.write();
+    let lock = acquire_write();
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
     TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
     WriteGuard {

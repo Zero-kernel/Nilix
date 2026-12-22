@@ -21870,6 +21870,95 @@ mod tests {
     }
 
     #[test]
+    fn confined_parent_walk_reuses_only_uninterrupted_ancestry() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        for dir in [
+            "/j",
+            "/j/a",
+            "/j/a/b",
+            "/j/a/b/c",
+            "/j/a/b/c/d",
+            "/j/a/b/c/d/e",
+        ] {
+            vfs.create_trusted(dir, FileMode::directory(0o755)).unwrap();
+        }
+        let mut ctx = context_at(&vfs, "/j", "/j/a/b/c/d/e", 0);
+        ctx.fs.chrooted = true;
+        let root = lookup(&vfs, "/", &ctx).unwrap();
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        for (input, released, visits) in [
+            ("../../../../../..", false, 5 + 5 + 4),
+            ("../../../../../..", true, 5 + 5 + 4 + 3 + 2 + 1),
+            // Descent invalidates the proof and starts a fresh chain.
+            ("../../d/e/../../../../..", false, 5 + 2 + 4 + 5 + 4),
+        ] {
+            let mut locks = path::ViewLock::new_releasable(&table);
+            locks.with_released_if(released, || Ok(())).unwrap();
+            let selected = path::resolve_locks(
+                &ctx,
+                &mut locks,
+                input,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .unwrap()
+            .found()
+            .unwrap();
+            assert!(selected.same(&root));
+            let path::ViewLock::Releasable { parent_visits, .. } = &locks else {
+                unreachable!()
+            };
+            assert_eq!(*parent_visits, visits);
+        }
+        assert_eq!(
+            vfs.lookup_using(
+                "..",
+                ResolveFlags(ResolveFlags::RESOLVE_BENEATH),
+                FinalLink::Follow,
+                &ctx
+            )
+            .err(),
+            Some(FsError::CrossDev),
+        );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn parent_walk_restarts_at_root_and_in_canonical_render_for_waiting_writer() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        for dir in ["/a", "/a/b", "/a/b/c", "/a/b/c/d"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755)).unwrap();
+        }
+        let ctx = context_at(&vfs, "/", "/", 0);
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        let mut locks = path::ViewLock::new_releasable(&table);
+        let writer = std::thread::spawn(|| drop(crate::topology::write_inode_metadata()));
+        let start = std::time::Instant::now();
+        while !crate::topology::should_restart_walk() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let flags = ResolveFlags::empty();
+        let link = FinalLink::Follow;
+        let at_root = "../".repeat(64);
+        let canonical = alloc::format!("{}a/b/c/d", "../".repeat(62));
+        let first = path::resolve_locks(&ctx, &mut locks, &at_root, flags, link, false).err();
+        let second = path::resolve_at_with_canonical_path_and_parent_locks(
+            &ctx, &mut locks, None, &canonical, flags, link,
+        )
+        .err();
+        drop(locks);
+        writer.join().unwrap();
+        assert_eq!(first, Some(FsError::Again));
+        assert_eq!(second, Some(FsError::Again));
+        assert!(lookup(&vfs, &canonical, &ctx).is_ok());
+    }
+
+    #[test]
     fn batch10_disconnected_bind_mount_cannot_escape_via_dotdot() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         let vfs = fixture();
