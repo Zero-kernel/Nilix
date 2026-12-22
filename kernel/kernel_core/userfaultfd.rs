@@ -31,7 +31,7 @@ use crate::process::{
 use crate::syscall::{SyscallError, SyscallResult};
 use crate::wait_key::{notify_wait_key, PollWaitGuard, WaitKey};
 use mm::memory::FrameAllocator;
-use mm::page_table::{with_user_root_manager_sync, PTE_UFFD_WP};
+use mm::page_table::{with_user_root_manager_sync, UserPtSpan, PTE_UFFD_WP};
 
 const O_NONBLOCK_U32: u32 = 0o4000;
 const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
@@ -241,7 +241,6 @@ struct UffdFaultWaiter {
 }
 
 struct UffdInner {
-    ranges: mm::AdmittedVec<(usize, usize, u64)>,
     queue: mm::AdmittedVec<UffdMsg>,
     waiters: mm::AdmittedVec<UffdFaultWaiter>,
     next_waiter_id: u64,
@@ -258,6 +257,8 @@ pub struct UserfaultfdState {
     pub features: AtomicU64,
     pub closed: AtomicBool,
     pub open_fds: AtomicUsize,
+    // No same-owner registration or WP installation behind a clearing cursor.
+    unregistering: AtomicBool,
     inner: Mutex<UffdInner>,
 }
 
@@ -279,8 +280,8 @@ impl UserfaultfdState {
             features: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             open_fds: AtomicUsize::new(1),
+            unregistering: AtomicBool::new(false),
             inner: Mutex::new(UffdInner {
-                ranges: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 queue: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 waiters: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 next_waiter_id: 1,
@@ -325,35 +326,13 @@ impl UserfaultfdState {
         if self.open_fds.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        // Snapshot registered ranges first while still leaving waiters parked until
-        // every `PTE_UFFD_WP` marker is cleared and flushed across all CPUs.
-        let prev_ranges: mm::AdmittedVec<(usize, usize, u64)> = {
-            let mut inner = self.inner.lock();
-            core::mem::replace(
-                &mut inner.ranges,
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-            )
-        };
-        // Detach all ranges registered by this uffd from the owning MmState if still alive,
-        // and clear any remaining `PTE_UFFD_WP` flags BEFORE waking WP waiters.
-        let mut flushed_wp = false;
-        if let Ok(proc_arc) = target_process_for_uffd(self) {
-            let proc = proc_arc.lock();
-            let mut mm = proc.mm.lock();
-            mm.remove_uffd_by_id(self.id);
-            for &(s, l, _) in prev_ranges.as_slice() {
-                if let Some(e) = s.checked_add(l) {
-                    if clear_uffd_wp_range_locked(&proc, &mm, s, e) {
-                        flushed_wp = true;
-                    }
-                }
+        // Use the live MM registrations. A per-fd snapshot can outlive
+        // munmap and name an unrelated owner's replacement mapping.
+        if unregister_owned_ranges(self, 0, USER_SPACE_TOP, true).is_err() {
+            // The owner may have exited or exec'd during a reschedule.
+            if let Some(mm) = self.owner_mm.upgrade() {
+                mm.lock().remove_uffd_by_id(self.id);
             }
-        } else if let Some(mm_arc) = self.owner_mm.upgrade() {
-            let mut mm = mm_arc.lock();
-            mm.remove_uffd_by_id(self.id);
-        }
-        if flushed_wp {
-            mm::tlb_shootdown::flush_all_address_spaces();
         }
         self.closed.store(true, Ordering::Release);
         {
@@ -524,10 +503,11 @@ impl Drop for UserfaultfdFile {
     }
 }
 
-impl crate::process::FileOps for UserfaultfdFile {
-    fn clone_box(&self) -> Result<FileDescriptor, ()> {
-        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
-        self.state
+impl UserfaultfdFile {
+    // The ioctl dispatcher holds only an Arc to the state. Count that
+    // reference like a dup so final close cannot interleave with a pass.
+    fn try_pin(state: &Arc<UserfaultfdState>) -> Result<Self, ()> {
+        state
             .open_fds
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                 if c == 0 {
@@ -537,9 +517,16 @@ impl crate::process::FileOps for UserfaultfdFile {
                 }
             })
             .map_err(|_| ())?;
-        Ok(prepared.finalize(Self {
-            state: Arc::clone(&self.state),
-        }))
+        Ok(Self {
+            state: Arc::clone(state),
+        })
+    }
+}
+
+impl crate::process::FileOps for UserfaultfdFile {
+    fn clone_box(&self) -> Result<FileDescriptor, ()> {
+        let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        Ok(prepared.finalize(Self::try_pin(&self.state)?))
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -908,27 +895,62 @@ fn target_process_for_uffd(st: &UserfaultfdState) -> Result<ProcessArc, SyscallE
     Ok(proc_arc)
 }
 
-/// Trim/split local `(start, len, mode)` range list by subtracting `[cut_start, cut_end)`.
-fn trim_local_ranges(
-    ranges: &mut mm::AdmittedVec<(usize, usize, u64)>,
-    cut_start: usize,
-    cut_end: usize,
-) {
-    let mut next = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    for &(s, l, mode) in ranges.as_slice() {
-        let e = s.saturating_add(l);
-        if e <= cut_start || s >= cut_end {
-            let _ = next.try_push((s, l, mode));
+/// Always advance in address order through the unordered registration list.
+fn next_owned_range(
+    mm: &MmState,
+    st: &UserfaultfdState,
+    cursor: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    if cursor >= end {
+        return None;
+    }
+    mm.uffd_ranges
+        .iter()
+        .filter(|r| core::ptr::eq(r.uffd.as_ref(), st) && r.start < end && r.end > cursor)
+        .map(|r| (r.start.max(cursor), r.end.min(end)))
+        .min_by_key(|&(start, _)| start)
+}
+
+/// A cut can split at most one disjoint registration. Prepare that extra
+/// slot before changing the original. Full close never needs allocation.
+fn prepare_uffd_cut(
+    mm: &mut MmState,
+    st: &UserfaultfdState,
+    start: usize,
+    end: usize,
+) -> Result<(), SyscallError> {
+    let ranges = &mut mm.uffd_ranges;
+    if let Some(index) = ranges
+        .iter()
+        .position(|r| core::ptr::eq(r.uffd.as_ref(), st) && r.start < start && r.end > end)
+    {
+        if ranges.len() >= MAX_UFFD_RANGES {
+            return Err(SyscallError::ENOMEM);
+        }
+        let right = MmUffdRange {
+            start: end,
+            ..ranges[index].clone()
+        };
+        ranges.try_push(right).map_err(|_| SyscallError::ENOMEM)?;
+        ranges[index].end = end;
+    }
+    Ok(())
+}
+
+fn detach_owned_ranges(mm: &mut MmState, st: &UserfaultfdState, start: usize, end: usize) {
+    let ranges = &mut mm.uffd_ranges;
+    for r in ranges.iter_mut() {
+        if !core::ptr::eq(r.uffd.as_ref(), st) || r.start >= end || r.end <= start {
             continue;
         }
-        if s < cut_start {
-            let _ = next.try_push((s, cut_start - s, mode));
-        }
-        if e > cut_end {
-            let _ = next.try_push((cut_end, e - cut_end, mode));
+        if r.start < start {
+            r.end = start;
+        } else {
+            r.start = end.min(r.end);
         }
     }
-    *ranges = next;
+    ranges.retain(|r| r.start < r.end);
 }
 
 /// Verify that every page in `[start, end)` is covered by registered ranges of
@@ -1010,6 +1032,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
     // Linux `ksys_ioctl` takes `unsigned int cmd`; mask to 32 bits so musl's
     // sign-extended `int req` (`0xffff_ffff_c018_aa3f`) matches `UFFDIO_*`.
     let cmd = cmd & 0xffff_ffff;
+    let _pin = UserfaultfdFile::try_pin(st).map_err(|_| SyscallError::EBADF)?;
     match cmd {
         UFFDIO_API => {
             let mut api: UffdioApi = copy_struct_in(arg as *const u8)?;
@@ -1072,7 +1095,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                 {
                     return Err(SyscallError::ESRCH);
                 }
-                if mm.fork_in_progress {
+                if mm.fork_in_progress || st.unregistering.load(Ordering::Acquire) {
                     return Err(SyscallError::EAGAIN);
                 }
                 // Verify the entire range is covered by private anonymous VMAs (not secret/file/shared/transient).
@@ -1180,21 +1203,12 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                     })
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
-            {
-                let mut inner = st.inner.lock();
-                trim_local_ranges(&mut inner.ranges, start, end);
-                if inner.ranges.len() < MAX_UFFD_RANGES {
-                    let _ = inner.ranges.try_push((start, end - start, reg.mode));
-                }
-            }
             reg.ioctls = UFFD_API_RANGE_IOCTLS;
             if let Err(e) = copy_struct_out(arg as *mut u8, &reg) {
                 if let Ok(proc_arc) = target_process_for_uffd(st) {
                     let proc = proc_arc.lock();
                     proc.mm.lock().remove_uffd_range(start, end, Some(st.id));
                 }
-                let mut inner = st.inner.lock();
-                trim_local_ranges(&mut inner.ranges, start, end);
                 return Err(e);
             }
             Ok(0)
@@ -1205,30 +1219,13 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             }
             let range: UffdioRange = copy_struct_in(arg as *const u8)?;
             let (start, end) = validate_range(range.start, range.len)?;
-            let mut changed_wp = false;
-            if let Ok(proc_arc) = target_process_for_uffd(st) {
-                if let Some(expected_mm) = st.owner_mm.upgrade() {
-                    let proc = proc_arc.lock();
-                    if !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                        && Arc::ptr_eq(&proc.mm, &expected_mm)
-                    {
-                        let mut mm = proc.mm.lock();
-                        if mm.mm_exec_gen == st.owner_mm_gen {
-                            mm.remove_uffd_range(start, end, Some(st.id));
-                            // Clear any remaining PTE_UFFD_WP markers in the unregistered range.
-                            changed_wp = clear_uffd_wp_range_locked(&proc, &mm, start, end);
-                        }
-                    }
-                }
+            // Installers check this gate under MmState on every pass.
+            if st.unregistering.swap(true, Ordering::AcqRel) {
+                return Err(SyscallError::EAGAIN);
             }
-            if changed_wp {
-                mm::tlb_shootdown::flush_all_address_spaces();
-            }
-            {
-                let mut inner = st.inner.lock();
-                trim_local_ranges(&mut inner.ranges, start, end);
-            }
-            st.wake_range(start, end - start);
+            let result = unregister_owned_ranges(st, start, end, false);
+            st.unregistering.store(false, Ordering::Release);
+            result?;
             Ok(0)
         }
         UFFDIO_WAKE => {
@@ -1357,7 +1354,15 @@ fn handle_uffd_copy_or_zero(st: &Arc<UserfaultfdState>, arg: u64, is_zero: bool)
                     } else {
                         UFFDIO_REGISTER_MODE_MISSING | UFFDIO_REGISTER_MODE_WP
                     };
-                    if !is_range_registered_for_uffd(&mm, st, page_va, page_va + 4096, req_mode) {
+                    if set_wp && st.unregistering.load(Ordering::Acquire) {
+                        Err(SyscallError::EAGAIN)
+                    } else if !is_range_registered_for_uffd(
+                        &mm,
+                        st,
+                        page_va,
+                        page_va + 4096,
+                        req_mode,
+                    ) {
                         Err(SyscallError::EINVAL)
                     } else {
                         let vma = mm
@@ -1493,6 +1498,22 @@ fn handle_uffd_copy_or_zero(st: &Arc<UserfaultfdState>, arg: u64, is_zero: bool)
     Ok(0)
 }
 
+/// A removed UFFD marker must not override another write inhibitor or
+/// resurrect an earlier VMA's permissions after dropping the MM lock.
+fn without_uffd_wp(mm: &MmState, va: usize, flags: PageTableFlags) -> PageTableFlags {
+    let mut updated = flags & !(PTE_UFFD_WP | PageTableFlags::WRITABLE);
+    let inhibited =
+        crate::fork::cow_flag() | crate::fork::cow_readonly_flag() | mm::page_table::PTE_SWAP_WP;
+    if !flags.intersects(inhibited)
+        && mm.vma_containing(va).is_some_and(|(_, entry)| {
+            entry.prot_write() && !entry.is_prot_none() && !entry.is_file() && !entry.is_shared()
+        })
+    {
+        updated |= PageTableFlags::WRITABLE;
+    }
+    updated
+}
+
 fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResult {
     if !st.api_initialized.load(Ordering::Acquire) {
         return Err(SyscallError::EINVAL);
@@ -1510,8 +1531,6 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
 
     let proc_arc = target_process_for_uffd(st)?;
     let mut cur = start;
-    let mut changed = false;
-    let mut last_is_current_as = false;
     let mut full_vma_validated = false;
     let mut loop_err: Option<SyscallError> = None;
 
@@ -1525,6 +1544,9 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
     }
 
     while cur < end {
+        let pass_start = cur;
+        let mut changed = false;
+        let mut last_is_current_as = false;
         let pass = 'pass: {
             let Some(expected_mm) = st.owner_mm.upgrade() else {
                 break 'pass WpPassOutcome::Err(SyscallError::ESRCH);
@@ -1544,7 +1566,7 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                 let mm = proc.mm.lock();
                 if mm.mm_exec_gen != st.owner_mm_gen {
                     WpPassOutcome::Err(SyscallError::ESRCH)
-                } else if mm.fork_in_progress {
+                } else if mm.fork_in_progress || st.unregistering.load(Ordering::Acquire) {
                     WpPassOutcome::Err(SyscallError::EAGAIN)
                 } else if mm.swap_out_in_progress {
                     WpPassOutcome::WaitSwapOut
@@ -1628,34 +1650,52 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                                 .next_back()
                                 .map_or(cur, |(&b, &e)| b.saturating_add(e.len()).min(reg_end))
                         };
-                        let cow_bit = crate::fork::cow_flag();
-                        let cow_ro_bit = crate::fork::cow_readonly_flag();
                         let mut swap_needed: Option<(usize, u64)> = None;
                         let mut huge_split_needed: Option<usize> = None;
                         let mut update_err: Option<SyscallError> = None;
                         unsafe {
-                            let _ = with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
-                                while cur < walk_end {
-                                    let virt = VirtAddr::new(cur as u64);
-                                    let page = Page::<Size4KiB>::containing_address(virt);
-                                    match mgr.inspect_user_leaf(virt) {
-                                        Some(mm::page_table::UserLeafEntry::Huge2M { .. }) => {
-                                            huge_split_needed = Some(cur);
-                                            break;
-                                        }
-                                        Some(mm::page_table::UserLeafEntry::Leaf4K {
-                                            flags,
-                                            ..
-                                        }) => {
-                                            if flags.contains(
-                                                PageTableFlags::PRESENT
-                                                    | PageTableFlags::USER_ACCESSIBLE,
-                                            ) {
-                                                if enable_wp {
-                                                    let new_flags = (flags
-                                                        & !PageTableFlags::WRITABLE)
-                                                        | PTE_UFFD_WP;
-                                                    if new_flags != flags {
+                            let pass =
+                                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                                    let (span, walk_end) = mgr.user_pt_span(cur, walk_end);
+                                    if span == UserPtSpan::Skip {
+                                        cur = walk_end;
+                                    }
+                                    while cur < walk_end {
+                                        let virt = VirtAddr::new(cur as u64);
+                                        let page = Page::<Size4KiB>::containing_address(virt);
+                                        match mgr.inspect_user_leaf(virt) {
+                                            Some(mm::page_table::UserLeafEntry::Huge2M {
+                                                ..
+                                            }) => {
+                                                huge_split_needed = Some(cur);
+                                                break;
+                                            }
+                                            Some(mm::page_table::UserLeafEntry::Leaf4K {
+                                                flags,
+                                                ..
+                                            }) => {
+                                                if flags.contains(
+                                                    PageTableFlags::PRESENT
+                                                        | PageTableFlags::USER_ACCESSIBLE,
+                                                ) {
+                                                    if enable_wp {
+                                                        let new_flags = (flags
+                                                            & !PageTableFlags::WRITABLE)
+                                                            | PTE_UFFD_WP;
+                                                        if new_flags != flags {
+                                                            match mgr.update_flags(page, new_flags)
+                                                            {
+                                                                Ok(()) => changed = true,
+                                                                Err(_) => {
+                                                                    update_err =
+                                                                        Some(SyscallError::EIO);
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if flags.contains(PTE_UFFD_WP) {
+                                                        let new_flags =
+                                                            without_uffd_wp(&mm, cur, flags);
                                                         match mgr.update_flags(page, new_flags) {
                                                             Ok(()) => changed = true,
                                                             Err(_) => {
@@ -1665,49 +1705,26 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                                                             }
                                                         }
                                                     }
-                                                } else if flags.contains(PTE_UFFD_WP) {
-                                                    let vma_writable = mm
-                                                        .mmap_regions
-                                                        .range(..=cur)
-                                                        .next_back()
-                                                        .is_some_and(|(&b, &e)| {
-                                                            cur < b.saturating_add(e.len())
-                                                                && e.prot_write()
-                                                        });
-                                                    let mut new_flags = flags & !PTE_UFFD_WP;
-                                                    if vma_writable
-                                                        && !flags.contains(cow_bit)
-                                                        && !flags.contains(cow_ro_bit)
-                                                        && !flags
-                                                            .contains(mm::page_table::PTE_SWAP_WP)
-                                                    {
-                                                        new_flags |= PageTableFlags::WRITABLE;
-                                                    }
-                                                    match mgr.update_flags(page, new_flags) {
-                                                        Ok(()) => changed = true,
-                                                        Err(_) => {
-                                                            update_err = Some(SyscallError::EIO);
+                                                }
+                                            }
+                                            None => {
+                                                if enable_wp {
+                                                    if let Some(raw) = mgr.read_raw_user_pte(virt) {
+                                                        if mm::page_table::is_swap_pte(raw) {
+                                                            swap_needed = Some((cur, raw));
                                                             break;
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                        None => {
-                                            if enable_wp {
-                                                if let Some(raw) = mgr.read_raw_user_pte(virt) {
-                                                    if mm::page_table::is_swap_pte(raw) {
-                                                        swap_needed = Some((cur, raw));
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        cur += 4096;
                                     }
-                                    cur += 4096;
-                                }
-                                ((), false)
-                            });
+                                    ((), false)
+                                });
+                            if pass.is_none() {
+                                update_err = Some(SyscallError::ESRCH);
+                            }
                         }
                         if let Some(err) = update_err {
                             WpPassOutcome::Err(err)
@@ -1725,6 +1742,20 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
             }
         };
 
+        // Complete this batch before a voluntary switch or partial failure.
+        if changed {
+            if last_is_current_as {
+                mm::tlb_shootdown::flush_current_as_range(
+                    VirtAddr::new(pass_start as u64),
+                    cur - pass_start,
+                );
+            } else {
+                mm::tlb_shootdown::flush_all_address_spaces();
+            }
+        }
+        if cur > pass_start && cur < end {
+            crate::scheduler_hook::cond_resched();
+        }
         match pass {
             WpPassOutcome::Done => break,
             WpPassOutcome::Continue => {}
@@ -1792,13 +1823,6 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
         }
     }
 
-    if changed {
-        if last_is_current_as {
-            mm::tlb_shootdown::flush_current_as_range(VirtAddr::new(start as u64), end - start);
-        } else {
-            mm::tlb_shootdown::flush_all_address_spaces();
-        }
-    }
     if let Some(err) = loop_err {
         return Err(err);
     }
@@ -1809,52 +1833,101 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
     Ok(0)
 }
 
-fn clear_uffd_wp_range_locked(
+/// Keep each registration in place until all its WP markers have been
+/// removed and flushed. The unregister gate prevents re-protection during
+/// this interval. On final close the ioctl pins have already drained.
+fn unregister_owned_ranges(
+    st: &UserfaultfdState,
+    start: usize,
+    end: usize,
+    closing: bool,
+) -> Result<(), SyscallError> {
+    let process = target_process_for_uffd(st)?;
+    let expected_mm = st.owner_mm.upgrade().ok_or(SyscallError::ESRCH)?;
+    let mut cursor = start;
+    loop {
+        let (base, next, changed, current) = {
+            let proc = process.lock();
+            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || proc.memory_space == 0
+                || !Arc::ptr_eq(&proc.mm, &expected_mm)
+            {
+                return Err(SyscallError::ESRCH);
+            }
+            let mut mm = proc.mm.lock();
+            if mm.mm_exec_gen != st.owner_mm_gen {
+                return Err(SyscallError::ESRCH);
+            }
+            if cursor == start && !closing {
+                if !mm
+                    .has_vma_overlap_checked(start, end)
+                    .map_err(|_| SyscallError::EINVAL)?
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+                prepare_uffd_cut(&mut mm, st, start, end)?;
+            }
+            let Some((base, limit)) = next_owned_range(&mm, st, cursor, end) else {
+                detach_owned_ranges(&mut mm, st, start, end);
+                break;
+            };
+            let (next, changed) = clear_uffd_wp_span_locked(&proc, &mm, base, limit)?;
+            (
+                base,
+                next,
+                changed,
+                is_current_address_space(proc.memory_space, proc.user_memory_space),
+            )
+        };
+        if changed {
+            if current {
+                mm::tlb_shootdown::flush_current_as_range(VirtAddr::new(base as u64), next - base);
+            } else {
+                mm::tlb_shootdown::flush_all_address_spaces();
+            }
+        }
+        cursor = next;
+        if cursor < end {
+            crate::scheduler_hook::cond_resched();
+        }
+    }
+    if !closing {
+        st.wake_range(start, end - start);
+    }
+    Ok(())
+}
+
+fn clear_uffd_wp_span_locked(
     proc: &crate::process::Process,
     mm: &MmState,
     start: usize,
     end: usize,
-) -> bool {
-    if proc.memory_space == 0 {
-        return false;
-    }
+) -> Result<(usize, bool), SyscallError> {
     let root_phys = proc.memory_space as u64;
     let user_root_phys = proc.user_memory_space as u64;
-    let cow_bit = crate::fork::cow_flag();
-    let cow_ro_bit = crate::fork::cow_readonly_flag();
-    let mut changed = false;
+    // SAFETY: the owner, MM identity and exec generation were revalidated
+    // under Process -> MmState. No pointer escapes the PT lock.
     unsafe {
-        let _ = with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
-            let mut cur = start;
-            while cur < end {
-                let virt = VirtAddr::new(cur as u64);
-                let page = Page::<Size4KiB>::containing_address(virt);
-                if let Some((_, flags)) = mgr.translate_with_flags(virt) {
-                    if flags.contains(
-                        PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PTE_UFFD_WP,
-                    ) {
-                        let vma_writable =
-                            mm.mmap_regions
-                                .range(..=cur)
-                                .next_back()
-                                .is_some_and(|(&b, &e)| {
-                                    cur < b.saturating_add(e.len()) && e.prot_write()
-                                });
-                        let mut new_flags = flags & !PTE_UFFD_WP;
-                        if vma_writable && !flags.contains(cow_bit) && !flags.contains(cow_ro_bit) {
-                            new_flags |= PageTableFlags::WRITABLE;
+        with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+            let (span, next) = mgr.user_pt_span(start, end);
+            let mut changed = false;
+            if span == UserPtSpan::Table {
+                for cur in (start..next).step_by(4096) {
+                    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(cur as u64));
+                    let updated = mgr.update_user_page_flags_no_flush(page, |flags| {
+                        if !flags.contains(PageTableFlags::USER_ACCESSIBLE | PTE_UFFD_WP) {
+                            return None;
                         }
-                        if mgr.update_flags(page, new_flags).is_ok() {
-                            changed = true;
-                        }
-                    }
+                        Some(without_uffd_wp(mm, cur, flags))
+                    });
+                    // Absent and supervisor leaves cannot carry a user WP marker.
+                    changed |= matches!(updated, Ok(true));
                 }
-                cur += 4096;
             }
-            ((), false)
-        });
+            ((next, changed), false)
+        })
     }
-    changed
+    .ok_or(SyscallError::ESRCH)
 }
 
 #[cfg(test)]
@@ -1879,6 +1952,74 @@ mod tests {
             0x7000_2000
         );
         assert_eq!(u32::from_ne_bytes(bytes[24..28].try_into().unwrap()), 42);
+    }
+
+    #[test]
+    fn unregister_clips_owned_ranges_and_preserves_other_registrations() {
+        let mut mm = MmState::new(0);
+        let a = UserfaultfdState::try_new(7, 1, Weak::new(), 0, true).unwrap();
+        let b = UserfaultfdState::try_new(8, 1, Weak::new(), 0, true).unwrap();
+        assert_eq!(next_owned_range(&mm, &a, 0, USER_SPACE_TOP), None);
+        let wp = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PTE_UFFD_WP;
+        assert!(!without_uffd_wp(&mm, 0x2000, wp).contains(PageTableFlags::WRITABLE));
+        mm.mmap_regions
+            .try_insert(
+                0x1000,
+                crate::syscall::MmapEntry::from_len_flags(
+                    0x4000,
+                    crate::syscall::MMAP_REGION_FLAG_PROT_WRITE,
+                ),
+            )
+            .unwrap();
+        assert!(without_uffd_wp(&mm, 0x2000, wp).contains(PageTableFlags::WRITABLE));
+        for inhibit in [
+            crate::fork::cow_flag(),
+            crate::fork::cow_readonly_flag(),
+            mm::page_table::PTE_SWAP_WP,
+        ] {
+            let cleared = without_uffd_wp(&mm, 0x2000, wp | inhibit);
+            assert!(!cleared.intersects(PageTableFlags::WRITABLE | PTE_UFFD_WP));
+            assert!(cleared.contains(inhibit));
+        }
+        for (owner, start, end) in [
+            (&a, 0xa000, 0xe000),
+            (&b, 0x7000, 0x9000),
+            (&a, 0x1000, 0x5000),
+        ] {
+            mm.uffd_ranges
+                .try_push(MmUffdRange {
+                    start,
+                    end,
+                    mode: UFFDIO_REGISTER_MODE_WP,
+                    uffd: Arc::clone(owner),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            next_owned_range(&mm, &a, 0x2000, 0xc000),
+            Some((0x2000, 0x5000))
+        );
+        assert_eq!(
+            next_owned_range(&mm, &a, 0x5000, 0xc000),
+            Some((0xa000, 0xc000))
+        );
+        assert_eq!(next_owned_range(&mm, &a, 0xc000, 0xc000), None);
+        prepare_uffd_cut(&mut mm, &a, 0x2000, 0x4000).unwrap();
+        detach_owned_ranges(&mut mm, &a, 0x2000, 0x4000);
+        assert_eq!(
+            next_owned_range(&mm, &a, 0, USER_SPACE_TOP),
+            Some((0x1000, 0x2000))
+        );
+        assert_eq!(
+            next_owned_range(&mm, &a, 0x2000, USER_SPACE_TOP),
+            Some((0x4000, 0x5000))
+        );
+        detach_owned_ranges(&mut mm, &a, 0, USER_SPACE_TOP);
+        assert_eq!(next_owned_range(&mm, &a, 0, USER_SPACE_TOP), None);
+        assert_eq!(
+            next_owned_range(&mm, &b, 0, USER_SPACE_TOP),
+            Some((0x7000, 0x9000))
+        );
     }
 
     #[test]
@@ -1916,7 +2057,11 @@ mod tests {
         st.wake_range(0x4000_0000, 0x1000);
         assert!(st.inner.lock().waiters.as_slice()[0].resolved);
 
+        let ioctl = UserfaultfdFile::try_pin(&st).unwrap();
         st.on_fd_drop();
+        assert!(!st.is_closed());
+        drop(ioctl);
         assert!(st.is_closed());
+        assert!(UserfaultfdFile::try_pin(&st).is_err());
     }
 }

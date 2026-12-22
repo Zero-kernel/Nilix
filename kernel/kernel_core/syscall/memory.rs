@@ -118,7 +118,10 @@ pub(super) fn verify_user_memory(
 /// uncharged lane) equals exactly what the call has charged.
 #[cfg(test)]
 mod res_2_mremap_tests {
-    use super::{mremap_uncharged_reserve, relocation_table_bound, StagedTables};
+    use super::{
+        mremap_uncharged_reserve, relocation_table_bound, sparse_relocation_table_bound,
+        StagedTables,
+    };
     use alloc::vec::Vec;
     use x86_64::structures::paging::{FrameAllocator, PhysFrame};
     use x86_64::PhysAddr;
@@ -144,6 +147,13 @@ mod res_2_mremap_tests {
             relocation_table_bound(0x10_0000_1000, 512 * MIB),
             257 + 1 + 1
         );
+        // A single source PT can straddle a 512 GiB boundary after a move.
+        // The sparse estimate must cover both full ancestor chains.
+        let dst = (1usize << 39) - 4096;
+        assert_eq!(sparse_relocation_table_bound(dst, 2 * MIB, 1), 6);
+        assert_eq!(sparse_relocation_table_bound(dst, 1024 * GIB, 0), 0);
+        assert_eq!(sparse_relocation_table_bound(dst, 1024 * GIB, 1), 6);
+        assert_eq!(sparse_relocation_table_bound(dst, GIB, 513), 517);
     }
 
     #[test]
@@ -1826,6 +1836,11 @@ fn check_mmap_range_rejects_top_canonical_guard_page() {
     );
 }
 
+/// Exclusive end for every new mapping, including remap destinations.
+/// Reserve the last canonical page so an instruction cannot advance the
+/// saved user RIP into the noncanonical hole on syscall or interrupt entry.
+const MMAP_USER_SPACE_MAX: usize = USER_SPACE_TOP - 0x1000;
+
 // mremap flag values (Linux x86_64 ABI).
 pub(super) const MREMAP_MAYMOVE: i32 = 0x1;
 pub(super) const MREMAP_FIXED: i32 = 0x2;
@@ -1873,7 +1888,7 @@ pub(super) fn validate_mremap_fixed_range(
     let old_end = old_base.checked_add(old_len).ok_or(SyscallError::EINVAL)?;
     let new_end = new_base
         .checked_add(new_len)
-        .filter(|&end| end <= USER_SPACE_TOP)
+        .filter(|&end| end <= MMAP_USER_SPACE_MAX)
         .ok_or(SyscallError::EINVAL)?;
     // Linux `mremap_to`: destination range must not overlap the source range.
     if old_base < new_end && new_base < old_end {
@@ -2152,6 +2167,12 @@ mod mremap_oracle_tests {
         );
         assert_eq!(
             validate_mremap_fixed_range(base, len, (base - 0x2000) as u64, 0x3000),
+            Err(SyscallError::EINVAL)
+        );
+        // The stack/stub exclusion ends exactly at the guard, so the
+        // exclusive mapping ceiling itself must reject this destination.
+        assert_eq!(
+            validate_mremap_fixed_range(base, len, MMAP_USER_SPACE_MAX as u64, 0x1000),
             Err(SyscallError::EINVAL)
         );
         // Exceeding USER_SPACE_TOP or wrapping u64 fails with EINVAL.
@@ -4890,7 +4911,7 @@ pub(super) fn auto_mmap_base_aligned(
         length,
         align,
         min_addr,
-        USER_SPACE_TOP,
+        MMAP_USER_SPACE_MAX,
         &exclusions,
     ) {
         return Ok(found);
@@ -4923,11 +4944,6 @@ pub(super) fn check_mmap_range(
     base: usize,
     len: usize,
 ) -> Result<usize, MmapRangeError> {
-    // Reserve the top canonical 4 KiB guard page (`[USER_SPACE_TOP - 0x1000, USER_SPACE_TOP)`)
-    // matching Linux x86-64 `TASK_SIZE_MAX = (1UL << 47) - PAGE_SIZE`, so Ring-3 can never
-    // place a 2-byte `syscall` at `0x0000_7fff_ffff_fffe` whose return RIP wraps to
-    // non-canonical `0x0000_8000_0000_0000`.
-    const MMAP_USER_SPACE_MAX: usize = USER_SPACE_TOP - 0x1000;
     let end = base
         .checked_add(len)
         .filter(|&end| end <= MMAP_USER_SPACE_MAX)
@@ -8071,6 +8087,132 @@ fn elf_segments_cover(segments: &[(usize, usize)], addr: usize, end: usize) -> b
     }
 }
 
+/// Recheck the live attachment under MmState both at preflight and after
+/// dropping the lock. A CLONE_VM sibling can replace the VMA at the same base.
+fn check_shared_anon_mprotect(
+    region: &crate::fork::SharedAnonRegion,
+    prot: i32,
+) -> Result<(), SyscallError> {
+    if !region.allows_prot(prot) {
+        return Err(SyscallError::EACCES);
+    }
+    Ok(())
+}
+
+/// Complete a claimed shared-anonymous demotion after the PTE shootdown.
+/// Dropping MLOCKED and its charge is a single commit under MmState.
+fn commit_shared_anon_prot_none(mm: &mut crate::process::MmState, region_base: usize) {
+    let Some(old) = mm.mmap_regions.get(&region_base).copied() else {
+        return;
+    };
+    if !old.is_pending_mprotect() {
+        return;
+    }
+    let live_len = old.len();
+    if let Some(sr) = mm.shared_regions.get(&region_base) {
+        sr.set_prot(PROT_NONE);
+    }
+    let _ = mm.sample_hiwater_rss();
+    if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
+        *slot = MmapEntry::from_len_flags(
+            live_len,
+            MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED,
+        );
+        if old.is_mlocked() {
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(live_len as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_anon_mprotect_tests {
+    use super::{
+        check_shared_anon_mprotect, commit_shared_anon_prot_none, mmap_prot_to_flags, MmapEntry,
+        SyscallError, MMAP_REGION_FLAG_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    };
+    use crate::fork::{SharedAnonPages, SharedAnonRegion};
+    use crate::process::MmState;
+    use alloc::sync::Arc;
+
+    #[test]
+    fn sysv_grant_survives_prot_none_and_fork() {
+        mm::publish_heap_budgets();
+        let backing = SharedAnonPages::try_new(0x2000).unwrap();
+        let rw = PROT_READ | PROT_WRITE;
+        let rx = PROT_READ | PROT_EXEC;
+        for grant in [PROT_READ, rw, rx] {
+            // Real segment IDs are positive. Use a sentinel so cloning and
+            // dropping the attachment cannot affect the global IPC table.
+            let parent = SharedAnonRegion::try_new_from_backing(
+                0x4000,
+                grant,
+                Arc::clone(&backing),
+                Some(-1),
+            )
+            .unwrap();
+            assert!(parent.try_slice(0x4000, 0, 1).is_err());
+            assert_eq!(check_shared_anon_mprotect(&parent, PROT_NONE), Ok(()));
+            parent.set_prot(PROT_NONE);
+            let child = parent.try_clone_for_fork().unwrap();
+            for region in [&parent, &child] {
+                assert_eq!(region.prot(), PROT_NONE);
+                assert_eq!(check_shared_anon_mprotect(region, PROT_READ), Ok(()));
+                assert_eq!(check_shared_anon_mprotect(region, grant), Ok(()));
+                if grant != rw {
+                    assert_eq!(
+                        check_shared_anon_mprotect(region, rw),
+                        Err(SyscallError::EACCES)
+                    );
+                }
+                if grant != rx {
+                    assert_eq!(
+                        check_shared_anon_mprotect(region, rx),
+                        Err(SyscallError::EACCES)
+                    );
+                }
+            }
+        }
+        let ordinary =
+            SharedAnonRegion::try_new_from_backing(0x4000, PROT_READ, backing, None).unwrap();
+        let slice = ordinary.try_slice(0x5000, 1, 1).unwrap();
+        assert_eq!(check_shared_anon_mprotect(&slice, rw), Ok(()));
+    }
+
+    #[test]
+    fn shared_anon_prot_none_releases_only_the_claimed_lock_charge() {
+        mm::publish_heap_budgets();
+        for locked in [false, true] {
+            let base = 0x4000;
+            let length = 0x2000;
+            let mut mm = MmState::new(0x1000_0000);
+            let region = SharedAnonRegion::try_new(base, length, PROT_READ).unwrap();
+            let mut entry = MmapEntry::from_len_flags(
+                length,
+                MMAP_REGION_FLAG_SHARED | mmap_prot_to_flags(PROT_READ),
+            );
+            mm.locked_vm_bytes = 0x1000;
+            if locked {
+                entry = entry.with_mlocked();
+                mm.locked_vm_bytes += length as u64;
+            }
+            entry.set_pending_mprotect();
+            assert!(mm.mmap_regions.try_insert(base, entry).is_ok());
+            assert!(mm
+                .shared_regions
+                .try_insert(base, Arc::clone(&region))
+                .is_ok());
+            commit_shared_anon_prot_none(&mut mm, base);
+            let after = mm.mmap_regions.get(&base).unwrap();
+            assert!(after.is_prot_none() && after.is_shared());
+            assert!(!after.is_mlocked() && !after.is_pending_mprotect());
+            assert_eq!(region.prot(), PROT_NONE);
+            assert_eq!(mm.locked_vm_bytes, 0x1000);
+            commit_shared_anon_prot_none(&mut mm, base);
+            assert_eq!(mm.locked_vm_bytes, 0x1000);
+        }
+    }
+}
+
 #[inline(never)]
 pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult {
     use mm::page_table::with_current_manager;
@@ -8370,6 +8512,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     {
                         return Err(SyscallError::EOPNOTSUPP);
                     }
+                    check_shared_anon_mprotect(sr, prot)?;
                 }
             }
             Ok(())
@@ -8773,9 +8916,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 } else if entry_copy.is_shared() && !entry_copy.is_file() {
                     // Shared anonymous PROT_NONE -> real upgrade: demand-paged via
                     // SharedAnonRegion (per-page cgroup charge occurs on fault).
-                    let Some(sr) = mm.shared_regions.get(&region_base).cloned() else {
+                    let Some(sr) = mm.shared_regions.get(&region_base) else {
                         return Err(SyscallError::EFAULT);
                     };
+                    check_shared_anon_mprotect(sr, prot)?;
                     let preserved = entry_copy.committed_flags_excluding_prot();
                     let next_entry =
                         MmapEntry::from_len_flags(region_len, preserved | new_prot_flags);
@@ -9460,22 +9604,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     if removed_any {
                         mm::flush_current_as_range(VirtAddr::new(region_base as u64), region_len);
                     }
-                    let mut mm = mm_arc.lock();
-                    if let Some(old) = mm.mmap_regions.get(&region_base).copied() {
-                        if old.is_pending_mprotect() {
-                            let live_len = old.len();
-                            if let Some(sr) = mm.shared_regions.get(&region_base) {
-                                sr.set_prot(PROT_NONE);
-                            }
-                            let _ = mm.sample_hiwater_rss();
-                            if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
-                                *slot = MmapEntry::from_len_flags(
-                                    live_len,
-                                    MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED,
-                                );
-                            }
-                        }
-                    }
+                    commit_shared_anon_prot_none(&mut mm_arc.lock(), region_base);
                     continue;
                 }
                 PathBClaim::SharedFile { sfp_info, is_mmio } => {
@@ -10056,6 +10185,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         return Err(SyscallError::EACCES);
                     }
                 }
+                if entry.is_shared() && !entry.is_file() {
+                    let Some(sr) = mm.shared_regions.get(&region_base) else {
+                        return Err(SyscallError::EFAULT);
+                    };
+                    check_shared_anon_mprotect(sr, prot)?;
+                }
                 if entry.is_shared() && entry.is_file() {
                     if (prot & PROT_WRITE) != 0 {
                         let Some(fr) = mm.file_regions.get(&region_base) else {
@@ -10503,56 +10638,203 @@ pub(super) struct MremapTx {
     pub(super) uncharged_reserve: usize,
 }
 
-/// Undo a failed relocation install.
-///
-/// `installed` counts the relocated pages, mapped in order from `base`.  The
-/// destination range is always built from scratch by this call, so unmapping
-/// it cannot disturb any pre-existing mapping; that is precisely why the whole
-/// install step runs before the source is touched.  A relocated frame's
-/// reference travelled with its PTE and is still held by the untouched source
-/// PTE, so it is deliberately NOT released here.  (The fresh growth tail is
-/// populated before this hold and rolled back by its populator.)
-///
-/// LEAD-MREMAP-ROLLBACK-FLUSH-1 FIX: another CPU may cache a destination
-/// translation, so the destination is flushed on every CPU whenever a leaf was
-/// removed; once the source is later unmapped and its frames freed, no stale
-/// destination entry can reach them.  The tables pruned here are carried to
-/// the error arm (LEAD-ROLLBACK-PRUNE-LEDGER-1) instead of being freed under
-/// the lock.
+/// Stage aliases without changing the source or its frame ownership.
+/// The error offset includes skipped holes and excludes the failed slot.
 ///
 /// # Safety
-/// Caller must hold `PT_LOCK` (i.e. be inside `with_current_manager`).
-pub(super) unsafe fn mremap_rollback_install(
+/// Hold the AS PT lock through the corresponding detach (destination on
+/// rollback, source on success) to exclude COW while both aliases exist.
+unsafe fn install_mremap_aliases(
+    manager: &mut mm::page_table::PageTableManager,
+    tx: &MremapTx,
+    copy_len: usize,
+    tables: &mut StagedTables<'_>,
+) -> Result<(), (SyscallError, usize)> {
+    use mm::page_table::UserPtSpan;
+    use x86_64::structures::paging::{Page, PhysFrame};
+    use x86_64::VirtAddr;
+
+    let lazy = tx.committed_flags & MMAP_REGION_FLAG_LAZY_ANON != 0;
+    let mut cursor = tx.old_base;
+    let end = tx.old_base + copy_len;
+    while cursor < end {
+        let (span, next) = manager.user_pt_span(cursor, end);
+        let first = cursor - tx.old_base;
+        cursor = next;
+        mm::tlb_shootdown::drain_local_mailbox_if_pending();
+        if span == UserPtSpan::Skip && lazy {
+            continue;
+        }
+        if span != UserPtSpan::Table {
+            return Err((SyscallError::EFAULT, first));
+        }
+        for offset in (first..next - tx.old_base).step_by(4096) {
+            let src = VirtAddr::new((tx.old_base + offset) as u64);
+            let dst = VirtAddr::new((tx.new_base + offset) as u64);
+            let Some((phys, mut flags)) = manager.translate_with_flags(src) else {
+                if let Some(raw) = manager
+                    .read_raw_user_pte(src)
+                    .filter(|&p| mm::page_table::is_swap_pte(p))
+                {
+                    if !crate::swap::dup_swap_slot(raw) {
+                        return Err((SyscallError::ENOMEM, offset));
+                    }
+                    if manager
+                        .write_raw_user_pte_alloc_no_flush(dst, raw, tables)
+                        .is_err()
+                    {
+                        crate::swap::free_swap_slot(raw);
+                        return Err((SyscallError::ENOMEM, offset));
+                    }
+                    continue;
+                }
+                if lazy {
+                    continue;
+                }
+                return Err((SyscallError::EFAULT, offset));
+            };
+
+            // The destination does not inherit the UFFD registration.
+            if flags.contains(mm::page_table::PTE_UFFD_WP) {
+                flags.remove(mm::page_table::PTE_UFFD_WP);
+                if tx.committed_flags & MMAP_REGION_FLAG_PROT_WRITE != 0
+                    && !flags
+                        .intersects(cow_flag() | cow_readonly_flag() | mm::page_table::PTE_SWAP_WP)
+                {
+                    flags.insert(PageTableFlags::WRITABLE);
+                }
+            }
+            let frame = PhysFrame::containing_address(phys);
+            let rmap_flags = mm::rmap::rmap_lookup_flags(
+                frame.start_address().as_u64(),
+                manager.root_phys(),
+                tx.old_base + offset,
+            )
+            .unwrap_or(mm::RMAP_FLAG_ANON);
+            manager
+                .map_page_with_rmap_flags(
+                    Page::containing_address(dst),
+                    frame,
+                    flags,
+                    rmap_flags,
+                    tables,
+                )
+                .map_err(|_| (SyscallError::ENOMEM, offset))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove a relocation's temporary aliases. On rollback the source still
+/// owns the data frames. On success the completed destination owns them.
+/// In either case release only the removed swap references and stage the
+/// empty page tables for ledger settlement, never release the data frames.
+///
+/// # Safety
+/// Called under the same PT lock as installation. The caller has reserved
+/// the entire range and installed at most the indicated prefix of aliases.
+unsafe fn detach_mremap_aliases(
     manager: &mut mm::page_table::PageTableManager,
     base: usize,
-    installed: usize,
+    installed_len: usize,
     len: usize,
     pruned: &mut vec::Vec<x86_64::structures::paging::PhysFrame>,
 ) {
-    use x86_64::structures::paging::{Page, Size4KiB};
+    use x86_64::VirtAddr;
+    let mut cur = base;
+    let installed_end = base + installed_len;
+    let end = base + len;
+    let mut removed = false;
+    let mut collapsed = false;
+    while cur < end {
+        let (span, next) = manager.user_pt_span(cur, end);
+        if span == mm::page_table::UserPtSpan::Table {
+            let addr = VirtAddr::new(cur as u64);
+            if cur < installed_end {
+                manager.unmap_user_range_no_flush(addr, next.min(installed_end) - cur, |_, _| {
+                    removed = true;
+                });
+            }
+            // Include a partially installed, empty table on the failure path.
+            collapsed |= manager.prune_empty_tables_in_range_no_flush(addr, next - cur, pruned);
+        }
+        cur = next;
+        mm::tlb_shootdown::drain_local_mailbox_if_pending();
+    }
+    // No CPU may retain a translation to a frame after the other alias
+    // becomes its sole owner and can undergo COW or unmap.
+    if collapsed {
+        mm::flush_current_as_all();
+    } else if removed {
+        mm::flush_current_as_range(VirtAddr::new(base as u64), installed_len);
+    }
+}
+
+/// The discarded tail has no aliases from the relocation. All fallible
+/// work (including huge splits) has completed. The pending VMA claims stay
+/// live while this loop drops the PT lock and yields between batches.
+fn remove_mremap_tail(
+    stage: &mut MremapHoldStage,
+    frame_alloc: &mut RecordingFrameAllocator,
+    start: usize,
+    len: usize,
+) -> usize {
+    use mm::page_table::{with_current_manager_opt_sync, UserPtSpan};
     use x86_64::VirtAddr;
 
-    // The install maps pages in order from `base`, so a count
-    // names them (it used to be a heap list built under the lock).
-    let mut removed_leaf = false;
-    for index in 0..installed {
-        let page =
-            Page::<Size4KiB>::containing_address(VirtAddr::new((base + index * 0x1000) as u64));
-        if manager.unmap_page(page).is_ok() {
-            removed_leaf = true;
-        } else {
-            // Also clear any relocated non-present Swap PTE and release its duplicated slot ref.
-            let _ = manager.take_nonpresent_leaf_frame(page);
+    let end = start + len;
+    let mut cur = start;
+    let mut count = 0;
+    while cur < end {
+        let mut single = None;
+        // SAFETY: source removal was reserved in Phase 1. The sparse probe,
+        // leaf mutation and invalidation are under one address-space lock.
+        let next = unsafe {
+            with_current_manager_opt_sync(VirtAddr::new(0), |manager| {
+                let (span, mut next) = manager.user_pt_span(cur, end);
+                if span == UserPtSpan::Table {
+                    let addr = VirtAddr::new(cur as u64);
+                    let batch = &mut stage.frames_to_free;
+                    // A failed best-effort reservation still permits progress:
+                    // carry just one frame on the stack, without allocating.
+                    let capacity = batch.capacity();
+                    next = next.min(cur + capacity.max(1) * 4096);
+                    manager.unmap_user_range_no_flush(addr, next - cur, |_, frame| {
+                        if capacity == 0 {
+                            single = Some(frame);
+                        } else {
+                            batch.push(frame);
+                        }
+                    });
+                    if manager.prune_empty_tables_in_range_no_flush(
+                        addr,
+                        next - cur,
+                        &mut stage.reclaimed,
+                    ) {
+                        mm::flush_current_as_all();
+                    } else if single.is_some() || !batch.is_empty() {
+                        mm::flush_current_as_range(addr, next - cur);
+                    }
+                }
+                (next, false)
+            })
+        };
+        // ASTRA-1: shootdown must complete before even the refcount drop.
+        for frame in stage.frames_to_free.drain(..).chain(single) {
+            count += 1;
+            if PAGE_REF_COUNT
+                .release(frame.start_address().as_u64() as usize)
+                .should_free_unmapped()
+            {
+                frame_alloc.deallocate_frame(frame);
+            }
+        }
+        cur = next;
+        if cur < end {
+            crate::scheduler_hook::cond_resched();
         }
     }
-    if removed_leaf {
-        mm::flush_current_as_range(VirtAddr::new(base as u64), len);
-    }
-
-    // Reclaim intermediate tables the install pulled and then emptied.  A table
-    // that still backs live leaves (the populated tail) is not empty and is
-    // correctly left alone.
-    manager.prune_empty_tables_in_range(VirtAddr::new(base as u64), len, pruned);
+    count
 }
 
 /// The most page tables `map_page` can create for `[dst, dst +
@@ -10568,9 +10850,15 @@ pub(super) fn relocation_table_bound(dst: usize, len: usize) -> usize {
     spans(21) + spans(30) + spans(39)
 }
 
-/// free-list entries a shrink reserves before its hold. A full
-/// list is flushed and freed as one batch inside the hold and then reused, so
-/// a shrink of N pages takes about N / 512 range flushes.
+/// A source PT intersects at most two destination PTs, each needing
+/// at most three new ancestor frames. Preserve the tighter geometric
+/// bound for dense moves and the sparse bound for unpopulated ranges.
+fn sparse_relocation_table_bound(dst: usize, len: usize, source_tables: usize) -> usize {
+    relocation_table_bound(dst, len).min(6 * source_tables)
+}
+
+/// Maximum frames held for one shrink batch, released after shootdown
+/// and outside the PT lock.
 pub(super) const MREMAP_FREE_RESERVE: usize = 512;
 
 /// What the mremap PTE hold uses, all taken before it.
@@ -10578,7 +10866,7 @@ pub(super) struct MremapHoldStage {
     /// Retained through Drop so detached tables lose their ledger entries
     /// before their physical addresses can be reused. Drop runs outside PT_LOCK.
     pub(super) process: crate::process::ProcessArc,
-    /// Page-table frames for a relocation, `relocation_table_bound` of them.
+    /// Page-table frames for a relocation, bounded by the active subtrees.
     pub(super) tables: vec::Vec<Option<x86_64::structures::paging::PhysFrame>>,
     /// A shrink's frames to free after the flush (capped).
     pub(super) frames_to_free: vec::Vec<x86_64::structures::paging::PhysFrame>,
@@ -10619,11 +10907,15 @@ impl Drop for MremapHoldStage {
                 }
             }
             let mut allocator = mm::memory::FrameAllocator::new();
-            for frame in self
-                .frames_to_free
-                .drain(..)
-                .chain(self.reclaimed.drain(..))
-            {
+            for frame in self.frames_to_free.drain(..) {
+                if PAGE_REF_COUNT
+                    .release(frame.start_address().as_u64() as usize)
+                    .should_free_unmapped()
+                {
+                    allocator.deallocate_frame(frame);
+                }
+            }
+            for frame in self.reclaimed.drain(..) {
                 allocator.deallocate_frame(frame);
             }
         }
@@ -10644,8 +10936,12 @@ pub(super) fn stage_mremap_hold(
     relocation: Option<(usize, usize)>,
     removed_len: usize,
     tail_pages: usize,
+    source_tables: usize,
 ) -> Result<MremapHoldStage, SyscallError> {
     let removed_pages = removed_len / 0x1000;
+    // Each active source PT can retire one PT and one PD. A stale
+    // underestimate of destination tables makes installation roll back.
+    let prune_bound = populate_prune_reserve(removed_pages).min(2 * source_tables);
     let mut stage = MremapHoldStage {
         process: Arc::clone(process),
         tables: vec::Vec::new(),
@@ -10657,16 +10953,14 @@ pub(super) fn stage_mremap_hold(
             let _ = stage
                 .frames_to_free
                 .try_reserve_exact(removed_pages.min(MREMAP_FREE_RESERVE));
-            let _ = stage
-                .reclaimed
-                .try_reserve_exact(populate_prune_reserve(removed_pages));
+            let _ = stage.reclaimed.try_reserve_exact(prune_bound);
         }
         return Ok(stage);
     };
     if process.lock().pending_kill.load(AtomicOrdering::Acquire) {
         return Err(SyscallError::EINTR);
     }
-    let bound = relocation_table_bound(dst, len);
+    let bound = sparse_relocation_table_bound(dst, len, source_tables);
     // RES-2 decision 2b: an impossible request never wakes the OOM killer.
     if !has_enough_free_pages_after_slab_reclaim(bound) {
         return Err(SyscallError::ENOMEM);
@@ -10674,10 +10968,11 @@ pub(super) fn stage_mremap_hold(
     // The install rollback prunes the destination and the tail rollback after
     // it the tail, into the same carried list: reserve both, as `try_reserve`
     // counts from the current length.
-    let carry = populate_prune_reserve(len / 0x1000) + populate_prune_reserve(tail_pages);
+    let carry = populate_prune_reserve(len / 0x1000).min(4 * source_tables)
+        + populate_prune_reserve(tail_pages);
     // Reserve batch free-list capacity when a `MREMAP_FIXED` relocation also
     // shrinks (`removed_len > len`) so truncated tail frames are flushed and
-    // released in bounded batches instead of per-page IPIs under `IF=0`.
+    // released in bounded batches outside the PT lock.
     let shrunk_tail_pages = removed_len.saturating_sub(len) / 0x1000;
     if shrunk_tail_pages > 0
         && stage
@@ -10688,10 +10983,7 @@ pub(super) fn stage_mremap_hold(
         return Err(SyscallError::ENOMEM);
     }
     if stage.tables.try_reserve_exact(bound).is_err()
-        || stage
-            .reclaimed
-            .try_reserve_exact(populate_prune_reserve(removed_pages))
-            .is_err()
+        || stage.reclaimed.try_reserve_exact(prune_bound).is_err()
         || carried.try_reserve(carry).is_err()
         || frame_alloc.pt_frames.try_reserve(bound).is_err()
     {
@@ -10734,7 +11026,7 @@ fn sys_mremap_shared_file(
                          base: usize,
                          end: usize|
      -> Result<bool, SyscallError> {
-        if base < crate::usercopy::MMAP_MIN_ADDR || end > USER_SPACE_TOP {
+        if base < crate::usercopy::MMAP_MIN_ADDR || end > MMAP_USER_SPACE_MAX {
             return Ok(false);
         }
         let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
@@ -11314,7 +11606,7 @@ pub(super) fn sys_mremap(
     new_addr: u64,
 ) -> Result<usize, SyscallError> {
     use mm::page_table::with_current_manager;
-    use x86_64::structures::paging::{Page, PhysFrame};
+    use x86_64::structures::paging::PhysFrame;
     use x86_64::VirtAddr;
 
     #[cfg(feature = "kcov")]
@@ -11616,7 +11908,7 @@ pub(super) fn sys_mremap(
         // brk-grow reservation, and the user-space bounds?
         let range_is_free =
             |mm: &crate::process::MmState, base: usize, end: usize| -> Result<bool, SyscallError> {
-                if base < crate::usercopy::MMAP_MIN_ADDR || end > USER_SPACE_TOP {
+                if base < crate::usercopy::MMAP_MIN_ADDR || end > MMAP_USER_SPACE_MAX {
                     return Ok(false);
                 }
                 let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
@@ -11932,13 +12224,13 @@ pub(super) fn sys_mremap(
     // (allocation and zeroing outside PT_LOCK, at most POPULATE_CHUNK_PAGES
     // pages per hold, a fatal signal aborts between chunks).  The tail lies
     // only in the reserved destination, so the source is untouched and a
-    // failure undoes just the tail.  The relocation install and the source
-    // removal then run in ONE hold: between holds a sibling's COW fault on the
+    // failure undoes just the tail. Relocation install and removal of its
+    // matching prefix run in ONE hold: between holds a sibling's COW fault on the
     // still-live source could split it from an already-installed destination
-    // PTE.  That hold maps no fresh data frames and allocates nothing:
-    // stages its page tables and lists before it
-    // (`stage_mremap_hold`).  It is bounded by `old_len`; the syscall_test
-    // marker measures it.
+    // PTE. Stage page tables and lists before taking the lock. Neither
+    // pass maps fresh data frames. Both skip absent subtrees. The unrelated
+    // discarded tail, including a pure shrink or PROT_NONE reservation,
+    // has no relocation aliases and is removed in separate bounded holds.
     //
     // Ordering matters.  A relocation installs every destination PTE BEFORE
     // any source PTE is touched, so a failure here rolls back by undoing only
@@ -11979,16 +12271,23 @@ pub(super) fn sys_mremap(
             // If the source or shrunk tail contains any 2 MiB huge pages, split
             // them to 4 KiB PTEs before staging the mremap hold so relocation
             // and source unmapping both operate uniformly on 4 KiB leaves.
-            if removed_len != 0 {
-                if let Err(error) =
-                    split_huge_pages_in_range(&process, &mm_arc, removed_start, removed_len)
-                {
+            let source_tables = match split_huge_pages_for_walk(
+                &process,
+                &mm_arc,
+                removed_start,
+                removed_len,
+                None,
+            ) {
+                Ok(count) => count,
+                Err(error) => {
                     populator.rollback_all();
                     let failed = populator.into_failure(crate::populate::PopulateError::NoMemory(
                         crate::populate::PopulateStage::MapPage,
                     ));
                     break 'phase2 Err((error, failed));
                 }
+            };
+            if removed_len != 0 {
                 // P1-2 / Round-5 P0-3: Restore original bytes and disarm any uprobes in the
                 // moved or shrunk range BEFORE relocating/unmapping pages so
                 // relocated pages never carry orphaned `0xCC` breakpoints.
@@ -12011,6 +12310,7 @@ pub(super) fn sys_mremap(
                 relocating.then_some((tx.new_base, copy_len)),
                 removed_len,
                 tail_pages,
+                source_tables,
             );
             let mut stage = match staged {
                 Ok(stage) => stage,
@@ -12043,290 +12343,46 @@ pub(super) fn sys_mremap(
             let recorded_before = frame_alloc.pt_frames.len();
             #[cfg(feature = "syscall_test")]
             let mut hold_tsc = 0u64;
-            let mut removed_leaf_outside = false;
-            let hold = unsafe {
-                with_current_manager(
-                    VirtAddr::new(0),
-                    |manager| -> Result<(vec::Vec<PhysFrame>, usize), SyscallError> {
+            let hold = if !relocating {
+                Ok(())
+            } else {
+                unsafe {
+                    with_current_manager(VirtAddr::new(0), |manager| -> Result<(), SyscallError> {
                         #[cfg(feature = "syscall_test")]
                         let hold_start = crate::time::read_tsc();
-                        let result = (|| -> Result<(vec::Vec<PhysFrame>, usize), SyscallError> {
-                            // ---- Step 1: install the relocated pages. ----
-                            //
-                            // Relocate: reuse each source frame verbatim, flags
-                            // included, so protection and COW state travel with
-                            // the PTE and NO refcount transition occurs.
-                            let mut installed = 0usize;
-                            if relocating {
-                                // Every table comes from the stage;
-                                // if it ever ran short, `map_page` fails and the
-                                // rollback below prunes the partial chain.
-                                let mut tables = StagedTables::new(
-                                    &mut stage.tables,
-                                    &mut frame_alloc.pt_frames,
-                                );
-                                let is_lazy_anon =
-                                    (tx.committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0;
-                                for offset in (0..copy_len).step_by(0x1000) {
-                                    if (offset & 0xF_FFFF) == 0 && offset != 0 {
-                                        mm::tlb_shootdown::drain_local_mailbox_if_pending();
-                                    }
-                                    let src_page =
-                                    Page::<x86_64::structures::paging::Size4KiB>::containing_address(
-                                        VirtAddr::new((tx.old_base + offset) as u64),
+                        let mut tables =
+                            StagedTables::new(&mut stage.tables, &mut frame_alloc.pt_frames);
+                        let result =
+                            match install_mremap_aliases(manager, &tx, copy_len, &mut tables) {
+                                Ok(()) => {
+                                    detach_mremap_aliases(
+                                        manager,
+                                        tx.old_base,
+                                        copy_len,
+                                        copy_len,
+                                        &mut stage.reclaimed,
                                     );
-                                    let dst_page = Page::containing_address(VirtAddr::new(
-                                        (tx.new_base + offset) as u64,
-                                    ));
-
-                                    let Some((phys, leaf_flags)) =
-                                        manager.translate_with_flags(src_page.start_address())
-                                    else {
-                                        if let Some(raw) =
-                                            manager.read_raw_user_pte(src_page.start_address())
-                                        {
-                                            if mm::page_table::is_swap_pte(raw) {
-                                                if !crate::swap::dup_swap_slot(raw) {
-                                                    mremap_rollback_install(
-                                                        manager,
-                                                        tx.new_base,
-                                                        offset / 0x1000,
-                                                        copy_len,
-                                                        carried,
-                                                    );
-                                                    return Err(SyscallError::ENOMEM);
-                                                }
-                                                if manager
-                                                    .write_raw_user_pte_alloc_no_flush(
-                                                        dst_page.start_address(),
-                                                        raw,
-                                                        &mut tables,
-                                                    )
-                                                    .is_err()
-                                                {
-                                                    crate::swap::free_swap_slot(raw);
-                                                    mremap_rollback_install(
-                                                        manager,
-                                                        tx.new_base,
-                                                        offset / 0x1000,
-                                                        copy_len,
-                                                        carried,
-                                                    );
-                                                    return Err(SyscallError::ENOMEM);
-                                                }
-                                                let _ = &mut installed;
-                                                installed += 1;
-                                                continue;
-                                            }
-                                        }
-                                        if is_lazy_anon {
-                                            // Unfaulted lazy page: remains unfaulted at dst_page.
-                                            continue;
-                                        }
-                                        // The VMA and the page table disagree about a
-                                        // page inside the mapping.
-                                        mremap_rollback_install(
-                                            manager,
-                                            tx.new_base,
-                                            offset / 0x1000,
-                                            copy_len,
-                                            carried,
-                                        );
-                                        return Err(SyscallError::EFAULT);
-                                    };
-                                    let frame = PhysFrame::containing_address(phys);
-                                    let mut dst_flags = leaf_flags;
-                                    // Relocated VMA is unregistered from userfaultfd; strip `PTE_UFFD_WP`
-                                    // and restore hardware WRITABLE when the VMA allows writes and is not COW.
-                                    if dst_flags.contains(mm::page_table::PTE_UFFD_WP) {
-                                        dst_flags.remove(mm::page_table::PTE_UFFD_WP);
-                                        if (tx.committed_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0
-                                            && !dst_flags.contains(cow_flag())
-                                            && !dst_flags.contains(cow_readonly_flag())
-                                        {
-                                            dst_flags.insert(PageTableFlags::WRITABLE);
-                                        }
-                                    }
-
-                                    let src_rmap_flags = mm::rmap::rmap_lookup_flags(
-                                        frame.start_address().as_u64(),
-                                        manager.root_phys(),
-                                        tx.old_base + offset,
-                                    )
-                                    .unwrap_or(mm::RMAP_FLAG_ANON);
-                                    if manager
-                                        .map_page_with_rmap_flags(
-                                            dst_page,
-                                            frame,
-                                            dst_flags,
-                                            src_rmap_flags,
-                                            &mut tables,
-                                        )
-                                        .is_err()
-                                    {
-                                        mremap_rollback_install(
-                                            manager,
-                                            tx.new_base,
-                                            offset / 0x1000,
-                                            copy_len,
-                                            carried,
-                                        );
-                                        return Err(SyscallError::ENOMEM);
-                                    }
-                                    let _ = &mut installed;
-                                    installed += 1;
+                                    Ok(())
                                 }
-                            }
-
-                            // ---- Step 2: remove the source range. ----
-                            //
-                            // Runs only after every destination PTE is in place.
-                            // Removal mirrors sys_munmap's sweep: a pending/unmapped
-                            // leaf yields its frame, and the reference is released
-                            // through the one ownership ledger. R192-RES-2a: its
-                            // lists were reserved before the hold and never grow
-                            // here.
-                            let mut removed_leaf = false;
-                            // Counts every leaf the sweep reclaimed, present or not,
-                            // for the PROT_NONE assertion in debug builds.
-                            #[cfg(debug_assertions)]
-                            let mut removed_frames: usize = 0;
-                            // Counts non-relocated (shrunk) leaves for lazy-anon RSS debit.
-                            let mut shrunk_frames: usize = 0;
-
-                            if removed_len != 0 {
-                                for offset in (0..removed_len).step_by(0x1000) {
-                                    if (offset & 0xF_FFFF) == 0 && offset != 0 {
-                                        mm::tlb_shootdown::drain_local_mailbox_if_pending();
-                                    }
-                                    let page = Page::containing_address(VirtAddr::new(
-                                        (removed_start + offset) as u64,
-                                    ));
-                                    // shape: a PROT_NONE leaf keeps its frame in
-                                    // a non-present entry, so fall back to the raw PTE.
-                                    let frame_opt = match manager.unmap_page(page) {
-                                        Ok(frame) => Some(frame),
-                                        Err(mm::page_table::UnmapError::PageNotMapped) => {
-                                            manager.take_nonpresent_leaf_frame(page)
-                                        }
-                                        Err(_) => None,
-                                    };
-
-                                    if let Some(frame) = frame_opt {
-                                        removed_leaf = true;
-                                        #[cfg(debug_assertions)]
-                                        {
-                                            removed_frames += 1;
-                                        }
-                                        // LEAD-MREMAP-RELOC-UAF-1 FIX: a RELOCATED
-                                        // frame's reference moved to the destination
-                                        // PTE in step 1; it is neither released nor
-                                        // freed here. When `MREMAP_FIXED` moves AND
-                                        // shrinks (`new_len < old_len`), only pages
-                                        // with `offset < copy_len` were relocated;
-                                        // truncated tail pages (`offset >= copy_len`)
-                                        // MUST be released and freed after TLB flush.
-                                        let relocated = tx.moved && !prot_none && offset < copy_len;
-                                        if !relocated {
-                                            shrunk_frames += 1;
-                                            // Issue #109 rollup audit (ASTRA-1 / H1):
-                                            // Always complete TLB shootdown BEFORE calling
-                                            // `PAGE_REF_COUNT.release` so a fork peer on
-                                            // another PT lock shard cannot observe refcount
-                                            // 2->1 and perform an in-place writable CoW
-                                            // upgrade (or frame reuse) while a sibling CPU
-                                            // still caches the old translation.
-                                            let batch = &mut stage.frames_to_free;
-                                            if batch.capacity() == 0 {
-                                                // Pre-hold reservation failed: flush this
-                                                // page first, then release and free if last.
-                                                mm::flush_current_as_page(page.start_address());
-                                                if PAGE_REF_COUNT
-                                                    .release(
-                                                        frame.start_address().as_u64() as usize,
-                                                    )
-                                                    .should_free_unmapped()
-                                                {
-                                                    frame_alloc.deallocate_frame(frame);
-                                                }
-                                            } else {
-                                                if batch.len() == batch.capacity() {
-                                                    // + ASTRA-1: full batch:
-                                                    // flush every page removed so far first,
-                                                    // then release refs & free last-ref frames.
-                                                    mm::flush_current_as_range(
-                                                        VirtAddr::new(removed_start as u64),
-                                                        offset,
-                                                    );
-                                                    for unmapped in batch.drain(..) {
-                                                        if PAGE_REF_COUNT
-                                                            .release(
-                                                                unmapped.start_address().as_u64()
-                                                                    as usize,
-                                                            )
-                                                            .should_free_unmapped()
-                                                        {
-                                                            frame_alloc.deallocate_frame(unmapped);
-                                                        }
-                                                    }
-                                                }
-                                                batch.push(frame);
-                                            }
-                                        }
-                                    }
+                                Err((error, installed_len)) => {
+                                    detach_mremap_aliases(
+                                        manager,
+                                        tx.new_base,
+                                        installed_len,
+                                        copy_len,
+                                        carried,
+                                    );
+                                    Err(error)
                                 }
-
-                                // Defer the final TLB shootdown + frame release/scrubbing
-                                // until right after `with_current_manager` releases PT_LOCK
-                                // and re-enables interrupts.
-                                removed_leaf_outside = removed_leaf;
-
-                                manager.prune_empty_tables_in_range(
-                                    VirtAddr::new(removed_start as u64),
-                                    removed_len,
-                                    &mut stage.reclaimed,
-                                );
-                            }
-
-                            // Falsify the "a PROT_NONE reservation owns no frames"
-                            // premise with the REAL sweep above — it sees present and
-                            // non-present leaves alike, so a demoted region that ever
-                            // left a frame behind makes this fire instead of leaking
-                            // silently.
-                            #[cfg(debug_assertions)]
-                            debug_assert!(
-                                !prot_none || removed_frames == 0,
-                                "PROT_NONE reservation owned {removed_frames} leaf frame(s)"
-                            );
-
-                            let shrunk_leaf_count = if tx.new_len < tx.old_len {
-                                shrunk_frames
-                            } else {
-                                0
                             };
-                            Ok((core::mem::take(&mut stage.reclaimed), shrunk_leaf_count))
-                        })();
                         #[cfg(feature = "syscall_test")]
                         {
                             hold_tsc = crate::time::read_tsc().wrapping_sub(hold_start);
                         }
                         result
-                    },
-                )
-            };
-            // Complete final TLB shootdown BEFORE releasing refcounts or scrubbing frames
-            // (ASTRA-1), now running with IF=1 and outside PT_LOCK.
-            if removed_leaf_outside {
-                mm::flush_current_as_range(VirtAddr::new(removed_start as u64), removed_len);
-            }
-            for frame in stage.frames_to_free.drain(..) {
-                if PAGE_REF_COUNT
-                    .release(frame.start_address().as_u64() as usize)
-                    .should_free_unmapped()
-                {
-                    frame_alloc.deallocate_frame(frame);
+                    })
                 }
-            }
+            };
             // Unused staged tables go back now, outside the lock.
             let _returned = stage.return_unused();
             #[cfg(feature = "syscall_test")]
@@ -12349,11 +12405,20 @@ pub(super) fn sys_mremap(
                 );
             }
             match hold {
-                Ok((reclaimed_tables, shrunk_leaf_count)) => Ok(MremapPhase2 {
-                    new_pt_frames: populator.into_commit(),
-                    reclaimed_tables,
-                    shrunk_leaf_count,
-                }),
+                Ok(()) => {
+                    let moved_prefix = if relocating { copy_len } else { 0 };
+                    let removed = remove_mremap_tail(
+                        &mut stage,
+                        frame_alloc,
+                        removed_start + moved_prefix,
+                        removed_len - moved_prefix,
+                    );
+                    Ok(MremapPhase2 {
+                        new_pt_frames: populator.into_commit(),
+                        reclaimed_tables: core::mem::take(&mut stage.reclaimed),
+                        shrunk_leaf_count: if tx.new_len < tx.old_len { removed } else { 0 },
+                    })
+                }
                 Err(error) => {
                     // The relocation failed after the tail was populated:
                     // unmap the tail again in bounded holds.
@@ -13309,49 +13374,8 @@ fn split_single_2m_huge_page_for_process(
     Option<x86_64::structures::paging::PhysFrame<x86_64::structures::paging::Size4KiB>>,
     SyscallError,
 > {
-    use mm::page_table::{with_user_root_manager_sync, UserLeafEntry};
+    use mm::page_table::with_user_root_manager_sync;
     use x86_64::VirtAddr;
-
-    // Fast check under target process/mm/PT lock before allocating a PT frame.
-    let is_huge = {
-        let proc = process.lock();
-        if matches!(
-            proc.state,
-            crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
-        ) || proc.memory_space == 0
-            || !Arc::ptr_eq(&proc.mm, mm_arc)
-        {
-            return if expected_mm_exec_gen.is_some() {
-                Err(SyscallError::ESRCH)
-            } else {
-                Ok(None)
-            };
-        }
-        let root_phys = proc.memory_space as u64;
-        let user_root_phys = proc.user_memory_space as u64;
-        let mm = proc.mm.lock();
-        if expected_mm_exec_gen.is_some_and(|g| mm.mm_exec_gen != g) {
-            return Err(SyscallError::ESRCH);
-        }
-        if mm.swap_out_in_progress || mm.fork_in_progress {
-            return Err(SyscallError::EAGAIN);
-        }
-        unsafe {
-            with_user_root_manager_sync(root_phys, user_root_phys, |manager| {
-                (
-                    matches!(
-                        manager.inspect_user_leaf(VirtAddr::new(va_2m as u64)),
-                        Some(UserLeafEntry::Huge2M { .. })
-                    ),
-                    false,
-                )
-            })
-        }
-        .unwrap_or(false)
-    };
-    if !is_huge {
-        return Ok(None);
-    }
 
     // Allocate the 4 KiB PT frame strictly OUTSIDE all locks (`IF=1`).
     let prealloc_frame =
@@ -13437,24 +13461,86 @@ pub(crate) fn split_huge_pages_in_range_gen(
     len: usize,
     expected_mm_exec_gen: Option<u64>,
 ) -> Result<(), SyscallError> {
-    if len == 0 {
-        return Ok(());
-    }
-    let mask = mm::HUGE_PAGE_2M_SIZE - 1;
-    let first_2m = start & !mask;
-    let Some(end) = start.checked_add(len) else {
-        return Err(SyscallError::ENOMEM);
-    };
+    split_huge_pages_for_walk(process, mm_arc, start, len, expected_mm_exec_gen).map(|_| ())
+}
 
-    let mut cur = first_2m;
-    while cur < end {
-        let _ = split_single_2m_huge_page_for_process(process, mm_arc, cur, expected_mm_exec_gen)?;
-        cur = match cur.checked_add(mm::HUGE_PAGE_2M_SIZE) {
-            Some(next) => next,
-            None => break,
-        };
+/// Split only live huge mappings and count the 2 MiB regions that may
+/// contain leaves. This count is a sizing hint for relocation staging,
+/// never permission to skip a leaf when committing the move.
+fn split_huge_pages_for_walk(
+    process: &ProcessArc,
+    mm_arc: &Arc<crate::process::MmLock>,
+    start: usize,
+    len: usize,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<usize, SyscallError> {
+    use mm::page_table::{with_user_root_manager_sync, UserPtSpan};
+
+    if len == 0 {
+        return Ok(0);
     }
-    Ok(())
+    let end = start.checked_add(len).ok_or(SyscallError::ENOMEM)?;
+    let mut cur = start & !(mm::HUGE_PAGE_2M_SIZE - 1);
+    let mut tables = 0;
+    while cur < end {
+        let huge = {
+            let proc = process.lock();
+            if matches!(
+                proc.state,
+                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            ) || proc.memory_space == 0
+                || !Arc::ptr_eq(&proc.mm, mm_arc)
+            {
+                return if expected_mm_exec_gen.is_some() {
+                    Err(SyscallError::ESRCH)
+                } else {
+                    Ok(tables)
+                };
+            }
+            let mm = proc.mm.lock();
+            if expected_mm_exec_gen.is_some_and(|g| mm.mm_exec_gen != g) {
+                return Err(SyscallError::ESRCH);
+            }
+            if mm.swap_out_in_progress || mm.fork_in_progress {
+                return Err(SyscallError::EAGAIN);
+            }
+            // SAFETY: Process and MmState pin the validated target root.
+            // Bound even a dense scan to one PD's worth of parent probes.
+            unsafe {
+                with_user_root_manager_sync(
+                    proc.memory_space as u64,
+                    proc.user_memory_space as u64,
+                    |manager| {
+                        for _ in 0..512 {
+                            let base = cur;
+                            let (span, next) = manager.user_pt_span(base, end);
+                            cur = next;
+                            if span != UserPtSpan::Skip {
+                                tables += 1;
+                                if span == UserPtSpan::Huge2M {
+                                    return (Some(base), false);
+                                }
+                            }
+                            if cur == end {
+                                break;
+                            }
+                        }
+                        (None, false)
+                    },
+                )
+            }
+            .ok_or(SyscallError::ESRCH)?
+        };
+        if let Some(base) = huge {
+            // Allocates outside the locks, then rechecks the owner, generation
+            // and actual PDE under the locks before publishing a split.
+            split_single_2m_huge_page_for_process(process, mm_arc, base, expected_mm_exec_gen)?;
+        }
+        if cur < end {
+            crate::scheduler_hook::cond_resched();
+        }
+    }
+    Ok(tables)
 }
 
 /// Split any resident user 2 MiB huge pages overlapping `[start, start + len)`
@@ -13887,7 +13973,7 @@ fn evict_map_fixed_overlaps(
     }
     let end = base
         .checked_add(length_aligned)
-        .filter(|&e| e <= USER_SPACE_TOP)
+        .filter(|&e| e <= MMAP_USER_SPACE_MAX)
         .ok_or(SyscallError::ENOMEM)?;
 
     let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();

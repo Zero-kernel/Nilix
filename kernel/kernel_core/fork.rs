@@ -7162,6 +7162,9 @@ pub struct SharedAnonRegion {
     pub page_count: usize,
     pub page_offset: usize,
     prot: core::sync::atomic::AtomicI32,
+    /// Immutable rights granted by shmat after IPC authorization. Ordinary
+    /// shared-anonymous mappings have no SysV attachment grant.
+    shm_max_prot: Option<i32>,
     backing: Arc<SharedAnonPages>,
     /// Set for SysV SHM attachments (`shmat`); `Drop` calls `shm_on_detach`.
     pub shm_id: Option<i32>,
@@ -7179,7 +7182,13 @@ impl SharedAnonRegion {
     }
 
     #[inline]
+    pub fn allows_prot(&self, prot: i32) -> bool {
+        self.shm_max_prot.is_none_or(|grant| prot & !grant == 0)
+    }
+
+    #[inline]
     pub fn set_prot(&self, prot: i32) {
+        debug_assert!(self.allows_prot(prot));
         self.prot.store(prot, Ordering::Release);
     }
 
@@ -7239,6 +7248,7 @@ impl SharedAnonRegion {
             page_count,
             page_offset,
             prot: core::sync::atomic::AtomicI32::new(prot),
+            shm_max_prot: shm_id.map(|_| prot),
             backing,
             shm_id,
         })
@@ -7254,6 +7264,7 @@ impl SharedAnonRegion {
             page_count: self.page_count,
             page_offset: self.page_offset,
             prot: core::sync::atomic::AtomicI32::new(self.prot()),
+            shm_max_prot: self.shm_max_prot,
             backing: Arc::clone(&self.backing),
             shm_id: self.shm_id,
         })
