@@ -1162,6 +1162,10 @@ impl FileSystem for Iso9660Fs {
         "iso9660"
     }
 
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn is_inherently_readonly(&self) -> bool {
         true
     }

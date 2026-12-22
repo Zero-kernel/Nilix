@@ -61,11 +61,29 @@ const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
 const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
 const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
 const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+const MOUNT_ATTR__ATIME: u64 = 0x0000_0070;
 const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
 const MOUNT_ATTR_STRICTATIME: u64 = 0x0000_0020;
 const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
+const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
 const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
-const MOUNT_ATTR_VALID: u64 = MOUNT_ATTR_RDONLY
+const MOUNT_ATTR_VALID_CLR: u64 = MOUNT_ATTR_RDONLY
+    | MOUNT_ATTR_NOSUID
+    | MOUNT_ATTR_NODEV
+    | MOUNT_ATTR_NOEXEC
+    | MOUNT_ATTR__ATIME
+    | MOUNT_ATTR_NODIRATIME
+    | MOUNT_ATTR_NOSYMFOLLOW;
+const MOUNT_ATTR_VALID_SET: u64 = MOUNT_ATTR_RDONLY
+    | MOUNT_ATTR_NOSUID
+    | MOUNT_ATTR_NODEV
+    | MOUNT_ATTR_NOEXEC
+    | MOUNT_ATTR_NOATIME
+    | MOUNT_ATTR_STRICTATIME
+    | MOUNT_ATTR_NODIRATIME
+    | MOUNT_ATTR_IDMAP
+    | MOUNT_ATTR_NOSYMFOLLOW;
+const MOUNT_ATTR_FSMOUNT_VALID: u64 = MOUNT_ATTR_RDONLY
     | MOUNT_ATTR_NOSUID
     | MOUNT_ATTR_NODEV
     | MOUNT_ATTR_NOEXEC
@@ -73,6 +91,11 @@ const MOUNT_ATTR_VALID: u64 = MOUNT_ATTR_RDONLY
     | MOUNT_ATTR_STRICTATIME
     | MOUNT_ATTR_NODIRATIME
     | MOUNT_ATTR_NOSYMFOLLOW;
+
+const MS_UNBINDABLE_U64: u64 = 1 << 17;
+const MS_PRIVATE_U64: u64 = 1 << 18;
+const MS_SLAVE_U64: u64 = 1 << 19;
+const MS_SHARED_U64: u64 = 1 << 20;
 
 const MS_RDONLY_U64: u64 = 1;
 const MS_NOSUID_U64: u64 = 2;
@@ -247,6 +270,69 @@ fn mount_attr_bits_to_ms(attr: u64) -> u64 {
         ms |= MS_NOSYMFOLLOW_U64;
     }
     ms
+}
+
+fn validate_and_resolve_mount_attr(
+    a: &MountAttr,
+) -> Result<Option<alloc::sync::Arc<crate::user_namespace::MountIdmap>>, SyscallError> {
+    // MOUNT_ATTR_IDMAP cannot be cleared once set, and unknown bits are rejected.
+    if (a.attr_clr & !MOUNT_ATTR_VALID_CLR) != 0 || (a.attr_set & !MOUNT_ATTR_VALID_SET) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    // Linux `build_mount_kattr`: atime changes require clearing the full
+    // MOUNT_ATTR__ATIME (0x70) mask, and partial atime clear masks are invalid.
+    let clr_atime = a.attr_clr & MOUNT_ATTR__ATIME;
+    if clr_atime != 0 && clr_atime != MOUNT_ATTR__ATIME {
+        return Err(SyscallError::EINVAL);
+    }
+    let set_atime = a.attr_set & MOUNT_ATTR__ATIME;
+    if set_atime != 0 {
+        if clr_atime != MOUNT_ATTR__ATIME {
+            return Err(SyscallError::EINVAL);
+        }
+        // Only RELATIME (0), NOATIME (0x10), or STRICTATIME (0x20) are valid.
+        if set_atime != MOUNT_ATTR_NOATIME && set_atime != MOUNT_ATTR_STRICTATIME {
+            return Err(SyscallError::EINVAL);
+        }
+    }
+    // Validate propagation value.
+    if !matches!(
+        a.propagation,
+        0 | MS_UNBINDABLE_U64 | MS_PRIVATE_U64 | MS_SLAVE_U64 | MS_SHARED_U64
+    ) {
+        return Err(SyscallError::EINVAL);
+    }
+
+    if (a.attr_set & MOUNT_ATTR_IDMAP) == 0 {
+        if a.userns_fd != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        return Ok(None);
+    }
+
+    // MOUNT_ATTR_IDMAP requested: resolve `userns_fd` to a non-root UserNamespaceFd.
+    if a.userns_fd > i32::MAX as u64 {
+        return Err(SyscallError::EBADF);
+    }
+    let fd = a.userns_fd as i32;
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let user_ns = crate::process::with_process_ref(pid, |process| -> Result<_, SyscallError> {
+        let proc = process.lock();
+        let fd_obj = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
+        let ns_fd = fd_obj
+            .as_any()
+            .downcast_ref::<crate::user_namespace::UserNamespaceFd>()
+            .ok_or(SyscallError::EINVAL)?;
+        Ok(ns_fd.namespace())
+    })
+    .ok_or(SyscallError::ESRCH)??;
+
+    let idmap =
+        crate::user_namespace::MountIdmap::try_from_user_ns(user_ns).map_err(|err| match err {
+            crate::user_namespace::UserNsError::OutOfMemory => SyscallError::ENOMEM,
+            _ => SyscallError::EINVAL,
+        })?;
+    Ok(Some(idmap))
 }
 
 fn install_new_fd<T: crate::process::FileOps + 'static>(file: T, cloexec: bool) -> SyscallResult {
@@ -472,7 +558,7 @@ pub(super) fn sys_fsmount(fs_fd: i32, flags: u32, attr_flags: u32) -> SyscallRes
     if (flags & !FSMOUNT_CLOEXEC) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if ((attr_flags as u64) & !MOUNT_ATTR_VALID) != 0 {
+    if ((attr_flags as u64) & !MOUNT_ATTR_FSMOUNT_VALID) != 0 {
         return Err(SyscallError::EINVAL);
     }
     require_root_cap_sys_admin()?;
@@ -576,37 +662,66 @@ pub(super) fn sys_open_tree_attr(
     uattr: *const u8,
     usize_arg: usize,
 ) -> SyscallResult {
-    if (flags & OPEN_TREE_CLONE) == 0 && !uattr.is_null() {
+    const VALID_FLAGS: u32 = OPEN_TREE_CLONE
+        | OPEN_TREE_CLOEXEC
+        | AT_EMPTY_PATH_U32
+        | AT_SYMLINK_NOFOLLOW_U32
+        | AT_NO_AUTOMOUNT_U32
+        | AT_RECURSIVE_U32;
+    if (flags & !VALID_FLAGS) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let attr: Option<MountAttr> = if !uattr.is_null() {
-        let a: MountAttr = copy_extensible_struct_in(uattr, usize_arg, 32)?;
-        if (a.attr_set & !MOUNT_ATTR_VALID) != 0 || (a.attr_clr & !MOUNT_ATTR_VALID) != 0 {
+    if (flags & OPEN_TREE_CLONE) == 0 {
+        if !uattr.is_null() {
             return Err(SyscallError::EINVAL);
         }
-        Some(a)
+        return sys_open_tree(dfd, filename, flags);
+    }
+
+    require_root_cap_sys_admin()?;
+
+    let attr_and_idmap = if !uattr.is_null() {
+        let a: MountAttr = copy_extensible_struct_in(uattr, usize_arg, 32)?;
+        let idmap = validate_and_resolve_mount_attr(&a)?;
+        Some((a, idmap))
     } else {
         None
     };
-    let fd = sys_open_tree(dfd, filename, flags)?;
-    if let Some(a) = attr {
-        if (flags & OPEN_TREE_CLONE) != 0 {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            let ms_clr = mount_attr_bits_to_ms(a.attr_clr);
-            let ms_set = mount_attr_bits_to_ms(a.attr_set);
-            let _ = crate::process::with_process_ref(pid, |process| {
-                let proc = process.lock();
-                if let Some(fd_obj) = proc.get_fd(fd as i32) {
-                    if let Some(mt) = fd_obj.as_any().downcast_ref::<MountTreeFile>() {
-                        let mut st = mt.state.lock();
-                        st.ms_flags = (st.ms_flags & !ms_clr) | ms_set;
-                        st.attr_override = Some((ms_clr, ms_set));
-                    }
-                };
-            });
+
+    let cb = get_vfs_modern_mount_callbacks()?;
+    let cloexec = (flags & OPEN_TREE_CLOEXEC) != 0;
+    let follow = (flags & AT_SYMLINK_NOFOLLOW_U32) == 0;
+    let empty_path = (flags & AT_EMPTY_PATH_U32) != 0;
+    let recursive = (flags & AT_RECURSIVE_U32) != 0;
+
+    let pinned_tree = if filename.is_null() {
+        if !empty_path {
+            return Err(SyscallError::EFAULT);
         }
+        (cb.clone_mount_tree)(dfd, None, follow, true, recursive)?
+    } else {
+        with_user_path_str(filename, |p| {
+            (cb.clone_mount_tree)(dfd, Some(p), follow, empty_path && p.is_empty(), recursive)
+        })?
+    };
+
+    let mt_file =
+        MountTreeFile::try_new_with_pinned("bind", "", "", MS_BIND_U64, true, Some(pinned_tree))?;
+
+    if let Some((a, idmap)) = attr_and_idmap {
+        // Validate and apply attributes (including MOUNT_ATTR_IDMAP) BEFORE
+        // installing the FD so failed idmapping never exposes a leaked FD.
+        (cb.apply_mount_tree_attr)(
+            &mt_file.state,
+            a.attr_set,
+            a.attr_clr,
+            a.propagation,
+            idmap,
+            recursive,
+        )?;
     }
-    Ok(fd)
+
+    install_new_fd(mt_file, cloexec)
 }
 
 /// move_mount(429) - attach a detached mount FD or move an existing mount onto a target.
@@ -622,7 +737,6 @@ pub(super) fn sys_move_mount(
     }
     require_root_cap_sys_admin()?;
     let cb = get_vfs_modern_mount_callbacks()?;
-    let mount_cb = get_vfs_extended_callbacks()?;
 
     let to_follow = (flags & MOVE_MOUNT_T_SYMLINKS) != 0;
     let to_empty = (flags & MOVE_MOUNT_T_EMPTY_PATH) != 0;
@@ -646,7 +760,12 @@ pub(super) fn sys_move_mount(
     };
 
     if let Some(mt_arc) = mt_state_opt {
-        if !from_empty && !from_pathname.is_null() {
+        if !from_empty {
+            if from_pathname.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            with_user_path_str(from_pathname, |_| Err::<(), _>(SyscallError::ENOENT))?;
+        } else if !from_pathname.is_null() {
             with_user_path_str(from_pathname, |p| {
                 if p.is_empty() {
                     Ok(())
@@ -655,22 +774,64 @@ pub(super) fn sys_move_mount(
                 }
             })?;
         }
-        let (fs_type, source, options, ms_flags, pinned_tree, attr_override) = {
-            let st = mt_arc.lock();
+        let (
+            fs_type,
+            source,
+            options,
+            ms_flags,
+            pinned_tree,
+            attr_override,
+            propagation,
+            idmap,
+            creator_pid_ns,
+        ) = {
+            let mut st = mt_arc.lock();
             if st.attached {
                 return Err(SyscallError::EINVAL);
             }
-            (
+            if st.attaching {
+                return Err(SyscallError::EBUSY);
+            }
+            let fs_type =
                 mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, st.fs_type.as_str())
-                    .map_err(|_| SyscallError::ENOMEM)?,
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let source =
                 mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, st.source.as_str())
-                    .map_err(|_| SyscallError::ENOMEM)?,
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let options =
                 mm::AdmittedString::try_from_str(mm::HeapClass::CoreProcess, st.options.as_str())
-                    .map_err(|_| SyscallError::ENOMEM)?,
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            // Transition Detached -> Attaching before releasing the lock so
+            // concurrent move_mount, mount_setattr, and openat cannot race.
+            st.attaching = true;
+            (
+                fs_type,
+                source,
+                options,
                 st.ms_flags,
                 st.pinned_tree.clone(),
                 st.attr_override,
+                st.propagation,
+                st.idmap.clone(),
+                st.creator_pid_ns.clone(),
             )
+        };
+        struct AttachingGuard<'a> {
+            state: &'a spin::Mutex<MountTreeState>,
+            committed: bool,
+        }
+        impl Drop for AttachingGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.state.lock();
+                if self.committed {
+                    st.attached = true;
+                }
+                st.attaching = false;
+            }
+        }
+        let mut guard = AttachingGuard {
+            state: &mt_arc,
+            committed: false,
         };
         if let Some(pinned) = pinned_tree {
             // Attach the pinned mount tree directly without re-resolving any source pathname.
@@ -692,27 +853,45 @@ pub(super) fn sys_move_mount(
                 })?;
             }
         } else {
-            // Detached `fsmount` descriptor: instantiate filesystem onto resolved target.
-            let target_path = if to_pathname.is_null() {
+            // Detached `fsmount` descriptor: instantiate filesystem onto resolved target
+            // carrying any propagation, creator_pid_ns, and MOUNT_ATTR_IDMAP attributes.
+            let opts = (!options.as_str().is_empty()).then_some(options.as_str());
+            if to_pathname.is_null() {
                 if !to_empty {
                     return Err(SyscallError::EFAULT);
                 }
-                (cb.resolve_mount_path)(to_dfd, None, to_follow, true)?
+                (cb.attach_fsmount)(
+                    source.as_str(),
+                    fs_type.as_str(),
+                    opts,
+                    ms_flags,
+                    propagation,
+                    idmap,
+                    creator_pid_ns,
+                    to_dfd,
+                    None,
+                    to_follow,
+                    true,
+                )?;
             } else {
                 with_user_path_str(to_pathname, |p| {
-                    (cb.resolve_mount_path)(to_dfd, Some(p), to_follow, to_empty && p.is_empty())
-                })?
-            };
-            (mount_cb.mount)(
-                Some(source.as_str()),
-                target_path.as_str(),
-                Some(fs_type.as_str()),
-                ms_flags,
-                (!options.as_str().is_empty()).then_some(options.as_str()),
-                true,
-            )?;
+                    (cb.attach_fsmount)(
+                        source.as_str(),
+                        fs_type.as_str(),
+                        opts,
+                        ms_flags,
+                        propagation,
+                        idmap.clone(),
+                        creator_pid_ns.clone(),
+                        to_dfd,
+                        Some(p),
+                        to_follow,
+                        to_empty && p.is_empty(),
+                    )
+                })?;
+            }
         }
-        mt_arc.lock().attached = true;
+        guard.committed = true;
         return Ok(0);
     }
 
@@ -799,9 +978,8 @@ pub(super) fn sys_mount_setattr(
         return Err(SyscallError::EINVAL);
     }
     let attr: MountAttr = copy_extensible_struct_in(uattr, usize_arg, 32)?;
-    if attr.userns_fd != 0 {
-        return Err(SyscallError::EOPNOTSUPP);
-    }
+    require_root_cap_sys_admin()?;
+    let idmap = validate_and_resolve_mount_attr(&attr)?;
     let cb = get_vfs_modern_mount_callbacks()?;
     let recursive = (flags & AT_RECURSIVE_U32) != 0;
     if path.is_null() {
@@ -815,6 +993,7 @@ pub(super) fn sys_mount_setattr(
             attr.attr_set,
             attr.attr_clr,
             attr.propagation,
+            idmap,
             recursive,
         )?;
     } else {
@@ -826,6 +1005,7 @@ pub(super) fn sys_mount_setattr(
                 attr.attr_set,
                 attr.attr_clr,
                 attr.propagation,
+                idmap.clone(),
                 recursive,
             )
         })?;

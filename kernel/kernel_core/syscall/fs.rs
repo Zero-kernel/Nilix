@@ -3906,21 +3906,57 @@ pub(super) fn copy_vfs_stat_to_user_fast(
     stat: &VfsStat,
     is_root_user_ns: Option<bool>,
 ) -> Result<(), SyscallError> {
+    let has_invalid_id = stat.uid == u32::MAX || stat.gid == u32::MAX;
     let mapped_storage;
-    let stat = if is_root_user_ns == Some(true) {
+    let stat = if is_root_user_ns == Some(true) && !has_invalid_id {
         // Root user namespace is the identity UID/GID mapping: skip
         // `PROCESS_TABLE.read()` + `Process.lock()` + `Arc::clone(&user_ns)`.
         stat
+    } else if is_root_user_ns == Some(true) {
+        // Unmapped ID sentinel from an idmapped mount translates to overflowid (65534).
+        mapped_storage = VfsStat {
+            uid: if stat.uid == u32::MAX {
+                65534
+            } else {
+                stat.uid
+            },
+            gid: if stat.gid == u32::MAX {
+                65534
+            } else {
+                stat.gid
+            },
+            ..*stat
+        };
+        &mapped_storage
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let (uid, gid) = crate::process::with_process_ref(pid, |process| {
             let ns = &process.lock().user_ns;
             if ns.is_root() {
-                (stat.uid, stat.gid)
+                (
+                    if stat.uid == u32::MAX {
+                        65534
+                    } else {
+                        stat.uid
+                    },
+                    if stat.gid == u32::MAX {
+                        65534
+                    } else {
+                        stat.gid
+                    },
+                )
             } else {
                 (
-                    ns.map_uid_to_ns(stat.uid).unwrap_or(65534),
-                    ns.map_gid_to_ns(stat.gid).unwrap_or(65534),
+                    if stat.uid == u32::MAX {
+                        65534
+                    } else {
+                        ns.map_uid_to_ns(stat.uid).unwrap_or(65534)
+                    },
+                    if stat.gid == u32::MAX {
+                        65534
+                    } else {
+                        ns.map_gid_to_ns(stat.gid).unwrap_or(65534)
+                    },
                 )
             }
         })
@@ -3946,7 +3982,7 @@ fn copy_vfs_stat_to_user_on_cpu(
     stat: &VfsStat,
     is_root_user_ns: bool,
 ) -> Result<(), SyscallError> {
-    if is_root_user_ns {
+    if is_root_user_ns && stat.uid != u32::MAX && stat.gid != u32::MAX {
         // lint-repr-c-copy: allow (no-padding: VfsStat is 144 bytes, align 8, all gaps explicit fields)
         let raw = unsafe {
             core::slice::from_raw_parts(
@@ -3957,7 +3993,7 @@ fn copy_vfs_stat_to_user_on_cpu(
         return crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, user_dst as *mut u8, raw)
             .map_err(|_| SyscallError::EFAULT);
     }
-    copy_vfs_stat_to_user_fast(user_dst, stat, Some(false))
+    copy_vfs_stat_to_user_fast(user_dst, stat, Some(is_root_user_ns))
 }
 
 /// Internal helper for sys_stat that works on already-copied path.
@@ -5050,7 +5086,40 @@ pub(super) fn sys_statx(
             flags & AT_EMPTY_PATH != 0,
         )
     })?;
-    let wire = serialize_statx(&stat, mnt_id);
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (uid, gid) = crate::process::with_process_ref(pid, |process| {
+        let ns = &process.lock().user_ns;
+        if ns.is_root() {
+            (
+                if stat.uid == u32::MAX {
+                    65534
+                } else {
+                    stat.uid
+                },
+                if stat.gid == u32::MAX {
+                    65534
+                } else {
+                    stat.gid
+                },
+            )
+        } else {
+            (
+                if stat.uid == u32::MAX {
+                    65534
+                } else {
+                    ns.map_uid_to_ns(stat.uid).unwrap_or(65534)
+                },
+                if stat.gid == u32::MAX {
+                    65534
+                } else {
+                    ns.map_gid_to_ns(stat.gid).unwrap_or(65534)
+                },
+            )
+        }
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    let mapped_stat = VfsStat { uid, gid, ..stat };
+    let wire = serialize_statx(&mapped_stat, mnt_id);
     crate::usercopy::copy_to_user_safe(statxbuf, &wire).map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
 }

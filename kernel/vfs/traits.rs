@@ -90,6 +90,13 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether this filesystem supports idmapped mounts (`MOUNT_ATTR_IDMAP`,
+    /// mirroring Linux `FS_ALLOW_IDMAP`). Pseudo-filesystems (`procfs`, `sysfs`,
+    /// `cgroupfs`, `devfs`, `devpts`, `bpffs`, `tracefs`) leave this `false`.
+    fn supports_idmap(&self) -> bool {
+        false
+    }
+
     /// Whether this filesystem is inherently read-only regardless of mount flags
     /// (for example, a lower-only OverlayFS mount with no `upperdir`).
     /// `MS_REMOUNT` refuses to clear `MS_RDONLY` on inherently read-only filesystems.
@@ -3366,9 +3373,13 @@ impl FileHandle {
         *self.offset.lock()
     }
 
-    /// Get file stat
+    /// Get file stat (applying mount idmap translation when pinned to an idmapped mount).
     pub fn stat(&self) -> Result<Stat, FsError> {
-        self.inode.stat()
+        let st = self.inode.stat()?;
+        Ok(match self.pinned_mount() {
+            Some(mount) if mount.is_idmapped() => mount.map_stat_from_fs(st),
+            _ => st,
+        })
     }
 }
 
@@ -4447,7 +4458,11 @@ impl FileOps for FileHandle {
     /// MAC gate for fd-backed stat — prevents metadata probe
     /// via inherited/pre-policy fds that bypass path-based R153-2 check.
     fn stat(&self) -> Result<VfsStat, SyscallError> {
-        let inode_stat = self.inode.stat().map_err(SyscallError::from)?;
+        let raw_stat = self.inode.stat().map_err(SyscallError::from)?;
+        let inode_stat = match self.pinned_mount() {
+            Some(mount) if mount.is_idmapped() => mount.map_stat_from_fs(raw_stat),
+            _ => raw_stat,
+        };
         // Oversized size/blocks fail closed as EOVERFLOW.
         let vfs_stat = VfsStat::try_from(inode_stat)?;
         // A running task whose subject cannot be built fails
@@ -4460,7 +4475,10 @@ impl FileOps for FileHandle {
     }
 
     fn try_stat_fast(&self) -> Option<Result<VfsStat, SyscallError>> {
-        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+        if !self.is_leaf_safe_cached()
+            || !lsm::is_permissive_noop()
+            || self.pinned_mount().is_some_and(|m| m.is_idmapped())
+        {
             return None;
         }
         Some(
@@ -4472,7 +4490,10 @@ impl FileOps for FileHandle {
     }
 
     fn try_stat_into_fast(&self, out: &mut VfsStat) -> Option<Result<(), SyscallError>> {
-        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+        if !self.is_leaf_safe_cached()
+            || !lsm::is_permissive_noop()
+            || self.pinned_mount().is_some_and(|m| m.is_idmapped())
+        {
             return None;
         }
         Some(self.inode.stat_into_vfs(out))
@@ -4505,7 +4526,11 @@ impl FileOps for FileHandle {
     }
 
     fn try_xattr_target_fast(&self) -> Option<(u64, u64, u32, u32, u32, bool, bool)> {
-        if self.flags.is_path() || !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
+        if self.flags.is_path()
+            || !self.is_leaf_safe_cached()
+            || !lsm::is_permissive_noop()
+            || self.pinned_mount().is_some_and(|m| m.is_idmapped())
+        {
             return None;
         }
         let st = self.inode.stat().ok()?;

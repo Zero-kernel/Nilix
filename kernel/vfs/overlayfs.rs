@@ -2720,6 +2720,10 @@ impl FileSystem for OverlayFs {
         "overlay"
     }
 
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn supports_in_memory_xattr(&self) -> bool {
         // OverlayFS does not expose the volatile per-fs_id in-memory xattr store
         // directly; internal `trusted.overlay.opaque` lives on the upper backing fs_id.

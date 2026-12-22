@@ -696,6 +696,39 @@ impl OperationContext {
         self.user_namespace().is_root() && self.has_cap(cap_bit)
     }
 
+    /// Linux `capable_wrt_inode_uidgid(idmap, inode, cap)`:
+    /// - On non-idmapped mounts, preserves exact root-namespace capability policy.
+    /// - On idmapped mounts, requires both `fs_uid` and `fs_gid` to map through
+    ///   the mount's idmap (fail-closed even for host root on unmapped inodes),
+    ///   AND requires the caller to hold `cap_bit` in a user namespace that maps
+    ///   both resulting host VFS IDs (allowing rootless containers to administer
+    ///   files inside their own idmapped mounts).
+    #[inline]
+    pub(crate) fn has_cap_wrt_inode(
+        &self,
+        mount: &crate::path::Mount,
+        fs_uid: u32,
+        fs_gid: u32,
+        cap_bit: u32,
+    ) -> bool {
+        if !mount.is_idmapped() {
+            return self.has_root_cap(cap_bit);
+        }
+        if !self.has_cap(cap_bit) {
+            return false;
+        }
+        let (Some(vfsuid), Some(vfsgid)) =
+            (mount.map_uid_from_fs(fs_uid), mount.map_gid_from_fs(fs_gid))
+        else {
+            return false;
+        };
+        let user_ns = self.user_namespace();
+        if user_ns.is_root() {
+            return true;
+        }
+        user_ns.map_uid_to_ns(vfsuid).is_some() && user_ns.map_gid_to_ns(vfsgid).is_some()
+    }
+
     pub fn permits(&self, stat: &Stat, read: bool, write: bool, execute: bool) -> bool {
         const CAP_DAC_OVERRIDE: u32 = 1;
         const CAP_DAC_READ_SEARCH: u32 = 2;
@@ -712,6 +745,40 @@ impl OperationContext {
         )
     }
 
+    /// Mount-aware DAC check: translates `stat.{uid, gid}` through `mount`'s
+    /// idmap and evaluates `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH` via
+    /// [`Self::has_cap_wrt_inode`].
+    pub(crate) fn permits_on_mount(
+        &self,
+        mount: &crate::path::Mount,
+        stat: &Stat,
+        read: bool,
+        write: bool,
+        execute: bool,
+    ) -> bool {
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
+        if !mount.is_idmapped() {
+            return self.permits(stat, read, write, execute);
+        }
+        let vfsuid = mount.map_uid_from_fs(stat.uid);
+        let vfsgid = mount.map_gid_from_fs(stat.gid);
+        super::manager::permission_bits_allow_dac_opt(
+            self.fsuid,
+            self.fsgid,
+            &self.groups,
+            stat.mode.perm,
+            vfsuid,
+            vfsgid,
+            read,
+            write,
+            execute,
+            self.has_cap_wrt_inode(mount, stat.uid, stat.gid, CAP_DAC_OVERRIDE),
+            self.has_cap_wrt_inode(mount, stat.uid, stat.gid, CAP_DAC_READ_SEARCH),
+            stat.mode.is_dir(),
+        )
+    }
+
     /// Strict POSIX owner/group/other mode check using filesystem credentials
     /// (`fsuid`/`fsgid`) without the implicit `uid == 0` bypass (callers combine
     /// with explicit capability checks like `CAP_DAC_OVERRIDE`).
@@ -723,6 +790,31 @@ impl OperationContext {
             stat.mode.perm,
             stat.uid,
             stat.gid,
+            read,
+            write,
+            execute,
+        )
+    }
+
+    /// Mount-aware strict POSIX owner/group/other mode check without capability bypass.
+    pub(crate) fn permits_strict_on_mount(
+        &self,
+        mount: &crate::path::Mount,
+        stat: &Stat,
+        read: bool,
+        write: bool,
+        execute: bool,
+    ) -> bool {
+        if !mount.is_idmapped() {
+            return self.permits_strict(stat, read, write, execute);
+        }
+        super::manager::permission_bits_allow_strict_opt(
+            self.fsuid,
+            self.fsgid,
+            &self.groups,
+            stat.mode.perm,
+            mount.map_uid_from_fs(stat.uid),
+            mount.map_gid_from_fs(stat.gid),
             read,
             write,
             execute,
@@ -751,6 +843,38 @@ impl OperationContext {
             execute,
             self.has_root_cap(CAP_DAC_OVERRIDE),
             self.has_root_cap(CAP_DAC_READ_SEARCH),
+            true,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn permits_dac_on_mount(
+        &self,
+        mount: &crate::path::Mount,
+        dac: &crate::traits::DacMeta,
+        read: bool,
+        write: bool,
+        execute: bool,
+    ) -> bool {
+        const CAP_DAC_OVERRIDE: u32 = 1;
+        const CAP_DAC_READ_SEARCH: u32 = 2;
+        if !mount.is_idmapped() {
+            return self.permits_dac(dac, read, write, execute);
+        }
+        let vfsuid = mount.map_uid_from_fs(dac.uid);
+        let vfsgid = mount.map_gid_from_fs(dac.gid);
+        super::manager::permission_bits_allow_dac_opt(
+            self.fsuid,
+            self.fsgid,
+            &self.groups,
+            dac.perm,
+            vfsuid,
+            vfsgid,
+            read,
+            write,
+            execute,
+            self.has_cap_wrt_inode(mount, dac.uid, dac.gid, CAP_DAC_OVERRIDE),
+            self.has_cap_wrt_inode(mount, dac.uid, dac.gid, CAP_DAC_READ_SEARCH),
             true,
         )
     }

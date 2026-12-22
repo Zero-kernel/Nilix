@@ -5771,6 +5771,10 @@ impl FileSystem for RamFs {
         true
     }
 
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn directory_parent(
         &self,
         inode: &Arc<dyn Inode>,

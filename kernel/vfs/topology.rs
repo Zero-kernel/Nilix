@@ -278,6 +278,30 @@ impl WriteGuard {
         })
     }
 
+    /// Construct a `MutationContext` for inode creation on a specific mount,
+    /// translating host `fsuid`/`fsgid` through the mount's idmap into on-disk
+    /// filesystem IDs (returning `FsError::Overflow` / `EOVERFLOW` if unmapped).
+    pub(crate) fn try_create_context_on_mount<'a>(
+        &'a self,
+        authority: &OperationContext,
+        mount: &crate::path::Mount,
+    ) -> Result<MutationContext<'a>, crate::types::FsError> {
+        let host_uid = authority.fsuid.ok_or(crate::types::FsError::Overflow)?;
+        let host_gid = authority.fsgid.ok_or(crate::types::FsError::Overflow)?;
+        let uid = mount
+            .map_uid_to_fs(host_uid)
+            .ok_or(crate::types::FsError::Overflow)?;
+        let gid = mount
+            .map_gid_to_fs(host_gid)
+            .ok_or(crate::types::FsError::Overflow)?;
+        Ok(MutationContext {
+            _guard: self,
+            uid,
+            gid,
+            mapped: true,
+        })
+    }
+
     /// Explicit construction for boot and isolated filesystem fixtures.
     pub(crate) fn setup(&self, uid: u32, gid: u32) -> MutationContext<'_> {
         MutationContext {

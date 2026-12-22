@@ -185,21 +185,27 @@ pub(crate) fn permission_bits_allow_with_caps(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn permission_bits_allow_strict(
+pub(crate) fn permission_bits_allow_strict_opt(
     euid: Option<u32>,
     egid: Option<u32>,
     supplementary: &[u32],
     perm: u16,
-    uid: u32,
-    gid: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
     need_read: bool,
     need_write: bool,
     need_exec: bool,
 ) -> bool {
-    let check_bits = if euid == Some(uid) {
+    // Unmapped owner/group (`None` on an idmapped mount) NEVER matches any
+    // caller ID (including `65534`), falling through strictly to `other` bits.
+    let check_bits = if uid.is_some() && euid == uid {
         (perm >> 6) & 0o7
-    } else if egid == Some(gid) || supplementary.iter().any(|&g| g == gid) {
-        (perm >> 3) & 0o7
+    } else if let Some(g) = gid {
+        if egid == Some(g) || supplementary.iter().any(|&sg| sg == g) {
+            (perm >> 3) & 0o7
+        } else {
+            perm & 0o7
+        }
     } else {
         perm & 0o7
     };
@@ -219,13 +225,39 @@ pub(crate) fn permission_bits_allow_strict(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn permission_bits_allow_dac(
-    fsuid: Option<u32>,
-    fsgid: Option<u32>,
+pub(crate) fn permission_bits_allow_strict(
+    euid: Option<u32>,
+    egid: Option<u32>,
     supplementary: &[u32],
     perm: u16,
     uid: u32,
     gid: u32,
+    need_read: bool,
+    need_write: bool,
+    need_exec: bool,
+) -> bool {
+    permission_bits_allow_strict_opt(
+        euid,
+        egid,
+        supplementary,
+        perm,
+        Some(uid),
+        Some(gid),
+        need_read,
+        need_write,
+        need_exec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn permission_bits_allow_dac_opt(
+    fsuid: Option<u32>,
+    fsgid: Option<u32>,
+    supplementary: &[u32],
+    perm: u16,
+    uid: Option<u32>,
+    gid: Option<u32>,
     need_read: bool,
     need_write: bool,
     need_exec: bool,
@@ -247,7 +279,7 @@ pub(crate) fn permission_bits_allow_dac(
     {
         return true;
     }
-    permission_bits_allow_strict(
+    permission_bits_allow_strict_opt(
         fsuid,
         fsgid,
         supplementary,
@@ -257,6 +289,38 @@ pub(crate) fn permission_bits_allow_dac(
         need_read,
         need_write,
         need_exec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn permission_bits_allow_dac(
+    fsuid: Option<u32>,
+    fsgid: Option<u32>,
+    supplementary: &[u32],
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    need_read: bool,
+    need_write: bool,
+    need_exec: bool,
+    can_dac_override: bool,
+    can_dac_read_search: bool,
+    is_dir: bool,
+) -> bool {
+    permission_bits_allow_dac_opt(
+        fsuid,
+        fsgid,
+        supplementary,
+        perm,
+        Some(uid),
+        Some(gid),
+        need_read,
+        need_write,
+        need_exec,
+        can_dac_override,
+        can_dac_read_search,
+        is_dir,
     )
 }
 
@@ -1538,9 +1602,17 @@ pub fn register_syscall_callbacks() {
     kernel_core::syscall::register_vfs_modern_mount_callbacks(
         kernel_core::syscall::VfsModernMountCallbacks {
             fchroot: |fd| VFS.fchroot(fd).map_err(fs_error_to_syscall),
-            mount_setattr: |dirfd, path, at_flags, attr_set, attr_clr, prop, recursive| {
-                VFS.mount_setattr_at(dirfd, path, at_flags, attr_set, attr_clr, prop, recursive)
-                    .map_err(fs_error_to_syscall)
+            mount_setattr: |dirfd, path, at_flags, attr_set, attr_clr, prop, idmap, recursive| {
+                VFS.mount_setattr_at(
+                    dirfd, path, at_flags, attr_set, attr_clr, prop, idmap, recursive,
+                )
+                .map_err(fs_error_to_syscall)
+            },
+            apply_mount_tree_attr: |mt_state, attr_set, attr_clr, prop, idmap, recursive| {
+                VFS.apply_mount_tree_attr_state(
+                    mt_state, attr_set, attr_clr, prop, idmap, recursive,
+                )
+                .map_err(fs_error_to_syscall)
             },
             listmount: |mnt_id, last_mnt_id, reverse, out| {
                 VFS.listmount_ns(mnt_id, last_mnt_id, reverse, out)
@@ -1566,6 +1638,31 @@ pub fn register_syscall_callbacks() {
                     to_follow,
                     to_empty,
                     attr_override,
+                )
+            },
+            attach_fsmount: |source,
+                             fs_type,
+                             options,
+                             ms_flags,
+                             propagation,
+                             idmap,
+                             creator_pid_ns,
+                             to_dfd,
+                             to_path,
+                             to_follow,
+                             to_empty| {
+                VFS.attach_fsmount_at(
+                    source,
+                    fs_type,
+                    options,
+                    ms_flags,
+                    propagation,
+                    idmap,
+                    creator_pid_ns,
+                    to_dfd,
+                    to_path,
+                    to_follow,
+                    to_empty,
                 )
             },
             move_mount_at: |from_dfd,

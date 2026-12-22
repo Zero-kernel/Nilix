@@ -2600,7 +2600,26 @@ const _: () = assert!(core::mem::size_of::<VfsFileAttr>() == 24);
 /// and `fchroot`.
 pub struct VfsModernMountCallbacks {
     pub fchroot: fn(i32) -> Result<(), SyscallError>,
-    pub mount_setattr: fn(i32, Option<&str>, u32, u64, u64, u64, bool) -> Result<(), SyscallError>,
+    pub mount_setattr: fn(
+        i32,
+        Option<&str>,
+        u32,
+        u64,
+        u64,
+        u64,
+        Option<alloc::sync::Arc<crate::user_namespace::MountIdmap>>,
+        bool,
+    ) -> Result<(), SyscallError>,
+    /// Apply `mount_setattr` attributes (including `MOUNT_ATTR_IDMAP`) to a
+    /// detached `MountTreeState` before FD installation (`open_tree_attr`).
+    pub apply_mount_tree_attr: fn(
+        &alloc::sync::Arc<spin::Mutex<MountTreeState>>,
+        u64,
+        u64,
+        u64,
+        Option<alloc::sync::Arc<crate::user_namespace::MountIdmap>>,
+        bool,
+    ) -> Result<(), SyscallError>,
     pub listmount: fn(u64, u64, bool, &mut [u64]) -> Result<usize, SyscallError>,
     pub statmount: fn(u64, u64, &mut [u8]) -> Result<usize, SyscallError>,
     pub file_getattr: fn(i32, Option<&str>, u32) -> Result<VfsFileAttr, SyscallError>,
@@ -2624,6 +2643,21 @@ pub struct VfsModernMountCallbacks {
         bool,
         bool,
         Option<(u64, u64)>,
+    ) -> Result<(), SyscallError>,
+    /// Instantiate and attach a detached `fsmount(432)` descriptor onto `(to_dfd, to_path)`
+    /// with optional propagation and idmap attributes.
+    pub attach_fsmount: fn(
+        &str,
+        &str,
+        Option<&str>,
+        u64,
+        Option<u32>,
+        Option<alloc::sync::Arc<crate::user_namespace::MountIdmap>>,
+        Option<crate::pid_namespace::PidNamespaceArc>,
+        i32,
+        Option<&str>,
+        bool,
+        bool,
     ) -> Result<(), SyscallError>,
     /// Move an existing mount (and its subtree) from `(from_dfd, from_path)` to `(to_dfd, to_path)`.
     pub move_mount_at: fn(

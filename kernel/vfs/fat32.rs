@@ -2175,6 +2175,10 @@ impl FileSystem for Fat32Fs {
         "vfat"
     }
 
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn is_inherently_readonly(&self) -> bool {
         self.opts.readonly || self.dev.is_read_only()
     }

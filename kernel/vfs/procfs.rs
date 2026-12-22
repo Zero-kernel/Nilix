@@ -1508,8 +1508,8 @@ impl ProcPidIdMapInode {
     fn render(&self) -> Result<AdmittedString, FsError> {
         let (_process, ns) = self.mappings()?;
         let mappings = match self.kind {
-            IdMapKind::Uid => ns.uid_mappings(),
-            IdMapKind::Gid => ns.gid_mappings(),
+            IdMapKind::Uid => ns.try_uid_mappings().map_err(|_| FsError::NoMem)?,
+            IdMapKind::Gid => ns.try_gid_mappings().map_err(|_| FsError::NoMem)?,
         };
         let mut out = AdmittedString::new(HeapClass::Procfs);
         if mappings.is_empty() && ns.is_root() {
@@ -1565,12 +1565,15 @@ impl Inode for ProcPidIdMapInode {
             IdMapKind::Uid => kernel_core::process::CAP_SETUID,
             IdMapKind::Gid => kernel_core::process::CAP_SETGID,
         };
-        let mode =
-            if creator_write || self_write || kernel_core::process::current_has_root_cap(req_cap) {
-                0o666
-            } else {
-                0o644
-            };
+        let mode = if creator_write
+            || self_write
+            || kernel_core::process::current_has_root_cap(req_cap)
+            || caller_has_id_map_cap_for_target(&process, req_cap)
+        {
+            0o666
+        } else {
+            0o644
+        };
         Ok(Stat {
             dev: self.fs_id,
             ino: self.ino(),
@@ -1614,13 +1617,18 @@ impl Inode for ProcPidIdMapInode {
         }
         let (target, ns) = self.mappings()?;
         let (_, _, caller_is_host_root) = current_id_map_writer_snapshot(self.kind)?;
-        // Only host root, the target's direct creator in the parent user
-        // namespace, or the task itself in a newly unshared/cloned non-root
-        // user namespace (subject to single-extent creator-ID & setgroups=deny
-        // enforcement inside `UserNamespace::ensure_parent_mapping_allowed`)
-        // may publish a map.
+        let req_cap = match self.kind {
+            IdMapKind::Uid => kernel_core::process::CAP_SETUID,
+            IdMapKind::Gid => kernel_core::process::CAP_SETGID,
+        };
+        // Only host root, a helper with CAP_SETUID/CAP_SETGID in target's parent
+        // (or ancestor of parent) user namespace, the target's direct creator in
+        // the parent user namespace, or the task itself in a newly unshared/cloned
+        // non-root user namespace may publish a map.
         let self_write = is_same_thread_group(self.identity.pid, &target) && !ns.is_root();
+        let parent_cap_write = caller_has_id_map_cap_for_target(&target, req_cap);
         if !caller_is_host_root
+            && !parent_cap_write
             && !self_write
             && !id_map_parent_still_authorized(&self.identity, &target)
         {
@@ -4562,6 +4570,7 @@ impl Inode for ProcPidSetgroupsInode {
         let mode = if creator_write
             || self_write
             || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID)
+            || caller_has_id_map_cap_for_target(&process, kernel_core::process::CAP_SETGID)
         {
             0o666
         } else {
@@ -4618,7 +4627,8 @@ impl Inode for ProcPidSetgroupsInode {
             validate_proc_identity_for_id_map(&self.identity).ok_or(FsError::PermDenied)?;
         let authorized = is_same_thread_group(self.identity.pid, &process)
             || id_map_parent_still_authorized(&self.identity, &process)
-            || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID);
+            || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID)
+            || caller_has_id_map_cap_for_target(&process, kernel_core::process::CAP_SETGID);
         if !authorized {
             return Err(FsError::PermDenied);
         }
@@ -9665,7 +9675,10 @@ fn bind_proc_identity(
     };
     let ordinary_access = can_access_process(pid, &process);
     let id_map_parent = id_map_parent_auth_for_target(pid, &process);
-    if !ordinary_access && id_map_parent.is_none() {
+    let id_map_cap =
+        caller_has_id_map_cap_for_target_arc(&process, kernel_core::process::CAP_SETUID)
+            || caller_has_id_map_cap_for_target_arc(&process, kernel_core::process::CAP_SETGID);
+    if !ordinary_access && id_map_parent.is_none() && !id_map_cap {
         return Err(FsError::PermDenied);
     }
     let (generation, display_pid, visible) = {
@@ -9845,6 +9858,47 @@ fn id_map_parent_still_authorized(identity: &ProcIdentity, target: &BoundProcess
     }
 }
 
+/// Return `true` iff the current caller holds `cap_bit` (`CAP_SETUID`/`CAP_SETGID`)
+/// in `target`'s parent user namespace or an ancestor thereof (mirroring Linux
+/// `newuidmap`/`newgidmap` helpers in nested user namespaces).
+fn caller_has_id_map_cap_for_target_arc(target: &ProcessArc, cap_bit: u32) -> bool {
+    let Some(caller_pid) = process::current_pid() else {
+        return false;
+    };
+    let caller = {
+        let table = PROCESS_TABLE.read();
+        match table
+            .get(caller_pid)
+            .and_then(|slot| slot.as_ref())
+            .cloned()
+        {
+            Some(c) => c,
+            None => return false,
+        }
+    };
+    let target_parent_ns = {
+        let target_guard = target.lock();
+        target_guard.user_ns.parent()
+    };
+    let Some(parent_ns) = target_parent_ns else {
+        return false;
+    };
+    let (caller_ns, has_cap) = {
+        let caller_guard = caller.lock();
+        let has_cap = caller_guard
+            .try_credentials_read()
+            .map(|c| c.has_cap(cap_bit))
+            .unwrap_or(false);
+        (caller_guard.user_ns.clone(), has_cap)
+    };
+    has_cap && caller_ns.is_same_or_ancestor_of(&parent_ns)
+}
+
+#[inline]
+fn caller_has_id_map_cap_for_target(target: &BoundProcess, cap_bit: u32) -> bool {
+    caller_has_id_map_cap_for_target_arc(target, cap_bit)
+}
+
 /// Validate a map inode for read/stat/open.  Ordinary DAC remains sufficient;
 /// the creator exception is admitted only for the two id-map files.
 fn validate_proc_identity_for_id_map(identity: &ProcIdentity) -> Option<BoundProcess> {
@@ -9852,6 +9906,8 @@ fn validate_proc_identity_for_id_map(identity: &ProcIdentity) -> Option<BoundPro
     if can_access_process(identity.pid, &process)
         || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETUID)
         || kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SETGID)
+        || caller_has_id_map_cap_for_target(&process, kernel_core::process::CAP_SETUID)
+        || caller_has_id_map_cap_for_target(&process, kernel_core::process::CAP_SETGID)
         || id_map_parent_still_authorized(identity, &process)
     {
         Some(process)
@@ -11800,6 +11856,202 @@ mod id_map_tests {
         drop(target);
         drop(other);
         drop(child_user_ns);
+    }
+
+    #[test]
+    fn multi_extent_procfs_uid_gid_map_write_read_and_nested_parent_cap_helper() {
+        let _serial = TEST_LOCK.lock();
+        let root_user_ns = user_namespace::root_user_namespace();
+        let parent_ns =
+            user_namespace::UserNamespace::new_child(root_user_ns.clone()).expect("parent ns");
+        parent_ns
+            .set_uid_map_from_parent(
+                alloc::vec![
+                    user_namespace::UidGidMapping {
+                        ns_id: 0,
+                        host_id: 1000,
+                        count: 1,
+                    },
+                    user_namespace::UidGidMapping {
+                        ns_id: 1,
+                        host_id: 100_000,
+                        count: 65536,
+                    },
+                ],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("seed parent uid_map");
+        parent_ns
+            .set_gid_map_from_parent(
+                alloc::vec![
+                    user_namespace::UidGidMapping {
+                        ns_id: 0,
+                        host_id: 1000,
+                        count: 1,
+                    },
+                    user_namespace::UidGidMapping {
+                        ns_id: 1,
+                        host_id: 100_000,
+                        count: 65536,
+                    },
+                ],
+                &root_user_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("seed parent gid_map");
+        let child_ns =
+            user_namespace::UserNamespace::new_child(parent_ns.clone()).expect("child ns");
+
+        let (helper_pid, target_pid, unpriv_sibling_pid) = {
+            let table = PROCESS_TABLE.read();
+            let mut found = None;
+            for pid in 128..(128 + 256) {
+                if table.get(pid).is_none_or(Option::is_none)
+                    && table.get(pid + 1).is_none_or(Option::is_none)
+                    && table.get(pid + 2).is_none_or(Option::is_none)
+                {
+                    found = Some((pid, pid + 1, pid + 2));
+                    break;
+                }
+            }
+            found.expect("free process slots")
+        };
+
+        // Helper is NOT the direct ppid of target (ppid = 0), simulating newuidmap/newgidmap
+        // inside a non-root parent user namespace with CAP_SETUID + CAP_SETGID.
+        let helper = Process::try_new_pcb(
+            helper_pid,
+            0,
+            ProcessNameSnapshot::from_parts("newuidmap-helper", ""),
+            120,
+        )
+        .expect("helper pcb");
+        let target = Process::try_new_pcb(
+            target_pid,
+            0,
+            ProcessNameSnapshot::from_parts("nested-target", ""),
+            120,
+        )
+        .expect("target pcb");
+        let unpriv = Process::try_new_pcb(
+            unpriv_sibling_pid,
+            0,
+            ProcessNameSnapshot::from_parts("unpriv-sibling", ""),
+            120,
+        )
+        .expect("unpriv pcb");
+
+        {
+            let mut g = helper.lock();
+            g.state = ProcessState::Ready;
+            g.user_ns = parent_ns.clone();
+            g.user_ns_for_children = parent_ns.clone();
+            g.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.suid = 0;
+                c.gid = 0;
+                c.egid = 0;
+                c.sgid = 0;
+                c.cap_effective = (1u64 << kernel_core::process::CAP_SETUID)
+                    | (1u64 << kernel_core::process::CAP_SETGID);
+            });
+        }
+        {
+            let mut g = target.lock();
+            g.state = ProcessState::Ready;
+            g.user_ns = child_ns.clone();
+            g.user_ns_for_children = child_ns.clone();
+        }
+        {
+            let mut g = unpriv.lock();
+            g.state = ProcessState::Ready;
+            g.user_ns = parent_ns.clone();
+            g.user_ns_for_children = parent_ns.clone();
+            g.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 50;
+                c.euid = 50;
+                c.suid = 50;
+                c.gid = 50;
+                c.egid = 50;
+                c.sgid = 50;
+                c.cap_effective = 0;
+            });
+        }
+
+        {
+            let mut table = PROCESS_TABLE.lock();
+            let needed = unpriv_sibling_pid + 1;
+            if table.len() < needed {
+                let missing = needed - table.len();
+                table.try_reserve_exact(missing).expect("table reserve");
+                while table.len() < needed {
+                    table.push_reserved(None).expect("table push");
+                }
+            }
+            table[helper_pid] = Some(helper.clone());
+            table[target_pid] = Some(target.clone());
+            table[unpriv_sibling_pid] = Some(unpriv.clone());
+        }
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let proc_root = fs.root_inode();
+
+        // Unprivileged sibling without CAP_SETUID/CAP_SETGID cannot bind or write target's map.
+        process::set_current_pid(Some(unpriv_sibling_pid));
+        assert_eq!(
+            fs.lookup(&proc_root, &target_pid.to_string()).err(),
+            Some(FsError::PermDenied)
+        );
+
+        // Helper in parent_ns with CAP_SETUID/CAP_SETGID can write multi-extent uid_map & gid_map
+        // spanning parent's adjacent extents [0..1) and [1..65537) without needing setgroups="deny".
+        process::set_current_pid(Some(helper_pid));
+        let target_dir = fs
+            .lookup(&proc_root, &target_pid.to_string())
+            .expect("helper binds target proc dir");
+        let uid_map = fs.lookup(&target_dir, "uid_map").expect("uid_map");
+        let gid_map = fs.lookup(&target_dir, "gid_map").expect("gid_map");
+        assert_eq!(uid_map.stat().expect("stat uid_map").mode.perm, 0o666);
+        assert_eq!(gid_map.stat().expect("stat gid_map").mode.perm, 0o666);
+
+        let multi_map = b"100 100 500\n0 0 10\n";
+        assert_eq!(uid_map.write_at(0, multi_map), Ok(multi_map.len()));
+        assert_eq!(gid_map.write_at(0, multi_map), Ok(multi_map.len()));
+
+        // Rendered output is sorted ascending by ns_id and translates through parent_ns to host.
+        let mut buf = [0u8; 64];
+        let n = uid_map.read_at(0, &mut buf).expect("read uid_map");
+        assert_eq!(&buf[..n], b"0 0 10\n100 100 500\n");
+        assert_eq!(child_ns.map_uid_from_ns(0), Some(1000));
+        assert_eq!(child_ns.map_uid_from_ns(1), Some(100_000));
+        assert_eq!(child_ns.map_uid_from_ns(100), Some(100_099));
+
+        process::set_current_pid(None);
+        drop(uid_map);
+        drop(gid_map);
+        drop(target_dir);
+        drop(proc_root);
+        drop(fs);
+        let detached = {
+            let mut table = PROCESS_TABLE.lock();
+            (
+                table[helper_pid].take(),
+                table[target_pid].take(),
+                table[unpriv_sibling_pid].take(),
+            )
+        };
+        drop(detached);
+        drop(helper);
+        drop(target);
+        drop(unpriv);
+        drop(child_ns);
+        drop(parent_ns);
     }
 }
 
