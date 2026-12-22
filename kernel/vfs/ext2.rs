@@ -29497,7 +29497,13 @@ mod ext2_fastpath_tests {
                 assert_eq!(rec.lookup(&rpa, "empty_target").unwrap().ino(), pkg_ino);
                 assert_eq!(rpa.stat().unwrap().nlink, pa_nlink_before_ow - 1);
             }
+            let replaced = empty_in_a.ino() as u32;
             drop(empty_in_a);
+            // The previous replacement is still waiting on the worker.
+            // Drain it before checking that a failed rename adds no orphan.
+            assert_eq!(fs.superblock.read().last_orphan, replaced);
+            fs.reap_released_orphan(replaced);
+            assert_eq!(fs.superblock.read().last_orphan, 0);
 
             // 5. Cross-directory directory overwrite of empty directory:
             //    - Rejects non-empty dest without unlinking it.
