@@ -1793,6 +1793,8 @@ pub struct PendingDatagram {
     pub src_port: u16,
     /// Datagram payload (UDP data only, no headers)
     data: AdmittedVec<u8>,
+    /// Payload length while a reader has `data` out for its copy to user memory.
+    lent: Option<usize>,
     /// Receive timestamp (ticks)
     pub received_at: u64,
     /// Wall-clock receive timestamp in nanoseconds since Unix epoch (`SO_TIMESTAMP*`)
@@ -1800,6 +1802,23 @@ pub struct PendingDatagram {
 }
 
 impl PendingDatagram {
+    /// Payload length, also while the payload is lent out.
+    fn queued_len(&self) -> usize {
+        self.lent.unwrap_or(self.data.len())
+    }
+
+    /// Take the payload out of a datagram that stays queued, so that it can be
+    /// copied to user memory with `rx_queue` unlocked. No allocation. Ended by
+    /// [`SocketState::end_rx_loan`].
+    fn lend(&mut self) -> PendingDatagram {
+        self.lent = Some(self.data.len());
+        PendingDatagram {
+            data: core::mem::replace(&mut self.data, AdmittedVec::new(HeapClass::SocketPayload)),
+            lent: None,
+            ..*self
+        }
+    }
+
     /// Read-only userspace-copy view. Retained capacity and its lifetime charge
     /// remain encapsulated in the datagram until dequeue/teardown completes.
     pub fn payload(&self) -> &[u8] {
@@ -4553,7 +4572,7 @@ impl SocketState {
             }
             _ => {
                 let queue = self.rx_queue.lock();
-                Ok(queue.first().map_or(0, |pkt| pkt.data.len()))
+                Ok(queue.first().map_or(0, |pkt| pkt.queued_len()))
             }
         }
     }
@@ -4800,6 +4819,7 @@ impl SocketState {
             tos: meta.tos,
             src_port,
             data: data_copy,
+            lent: None,
             received_at,
             rx_realtime_ns,
         };
@@ -4918,6 +4938,7 @@ impl SocketState {
             tos: meta.tclass,
             src_port,
             data: data_copy,
+            lent: None,
             received_at,
             rx_realtime_ns,
         };
@@ -4943,7 +4964,7 @@ impl SocketState {
             let mut queue = self.rx_queue.lock();
             let pkt = queue.pop_front();
             if let Some(ref pkt) = pkt {
-                self.release_rx_queued_bytes(pkt.data.len());
+                self.release_rx_queued_bytes(pkt.queued_len());
             }
             pkt
         };
@@ -4954,10 +4975,21 @@ impl SocketState {
             let _ = GLOBAL_UDP_QUEUED_BYTES.fetch_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
-                |current| Some(current.saturating_sub(pkt.data.len())),
+                |current| Some(current.saturating_sub(pkt.queued_len())),
             );
         }
         pkt
+    }
+
+    /// End the loan of the front datagram: dequeue it if it was consumed, otherwise
+    /// put its payload back. The caller is still the only reader.
+    fn end_rx_loan(&self, pkt: PendingDatagram, consumed: bool) {
+        if consumed {
+            drop(self.pop_rx());
+        } else if let Some(front) = self.rx_queue.lock().as_mut_slice().first_mut() {
+            front.data = pkt.data;
+            front.lent = None;
+        }
     }
 
     /// Return a dequeued datagram's bytes to the per-socket cap.
@@ -5003,7 +5035,7 @@ impl Drop for SocketState {
             .rx_queue
             .get_mut()
             .iter()
-            .map(|pkt| pkt.data.len())
+            .map(|pkt| pkt.queued_len())
             .sum();
         if queued_bytes > 0 {
             // Saturating decrement prevents underflow wrap.
@@ -5692,6 +5724,10 @@ impl ReceiveDeadline {
     }
 }
 
+/// TCP reads up to this size are staged on the kernel stack. Kept small: the copy
+/// to user memory may have to fault in a file page from the same stack.
+const TCP_RECV_STACK_BUF: usize = 256;
+
 /// Only consumers remove a datagram or advance a stream prefix. Give one
 /// consumer sole ownership across the single, potentially sleeping copyout.
 /// Unlike `operation`, this gate is never acquired by ingress or teardown.
@@ -6075,6 +6111,9 @@ impl TcpReplyOperation<'_> {
 impl Drop for SocketOperationGuard<'_> {
     fn drop(&mut self) {
         drop(self.lock.take());
+        // The unlock must be visible before the check below reads `close_pending`: a
+        // closer sets that flag and then tries this lock.
+        core::sync::atomic::fence(Ordering::SeqCst);
         self.table.maybe_finalize_deferred_close(self.sock);
     }
 }
@@ -11267,30 +11306,6 @@ impl SocketTable {
         self.recv_from_udp_with_commit_peek(sock, current, cap_id, timeout_ns, false, commit)
     }
 
-    /// Peek or consume the front UDP datagram transactionally (`peek == true` for `MSG_PEEK`).
-    pub fn recv_from_udp_with_commit_peek<E, F>(
-        &self,
-        sock: &SocketArc,
-        current: &ProcessCtx,
-        cap_id: CapId,
-        timeout_ns: Option<u64>,
-        peek: bool,
-        mut commit: F,
-    ) -> Result<usize, RecvTransactionError<E>>
-    where
-        F: FnMut(&PendingDatagram) -> Result<usize, E>,
-    {
-        self.recv_from_udp_with_commit_inner(
-            sock,
-            current,
-            cap_id,
-            timeout_ns,
-            peek,
-            usize::MAX,
-            |packet, _| commit(packet),
-        )
-    }
-
     /// io_uring needs only a prefix and the original datagram length for MSG_TRUNC.
     pub fn recv_from_udp_nonblock_unlocked_commit<E, F>(
         &self,
@@ -11303,30 +11318,24 @@ impl SocketTable {
     where
         F: FnMut(&[u8], usize) -> Result<usize, E>,
     {
-        self.recv_from_udp_with_commit_inner(
-            sock,
-            current,
-            cap_id,
-            Some(0),
-            false,
-            max_len,
-            |packet, len| commit(packet.payload(), len),
-        )
+        self.recv_from_udp_with_commit_peek(sock, current, cap_id, Some(0), false, |packet| {
+            let payload = packet.payload();
+            commit(&payload[..max_len.min(payload.len())], payload.len())
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn recv_from_udp_with_commit_inner<E, F>(
+    /// Peek or consume the front UDP datagram transactionally (`peek == true` for `MSG_PEEK`).
+    pub fn recv_from_udp_with_commit_peek<E, F>(
         &self,
         sock: &SocketArc,
         current: &ProcessCtx,
         cap_id: CapId,
         timeout_ns: Option<u64>,
         peek: bool,
-        max_len: usize,
         mut commit: F,
     ) -> Result<usize, RecvTransactionError<E>>
     where
-        F: FnMut(&PendingDatagram, usize) -> Result<usize, E>,
+        F: FnMut(&PendingDatagram) -> Result<usize, E>,
     {
         if sock.ty != SocketType::Dgram || sock.proto != SocketProtocol::Udp {
             return Err(RecvTransactionError::Socket(SocketError::InvalidType));
@@ -11344,8 +11353,8 @@ impl SocketTable {
                 if sock.is_closed() {
                     return Err(RecvTransactionError::Socket(SocketError::Closed));
                 }
-                let queue = sock.rx_queue.lock();
-                if let Some(pkt) = queue.front() {
+                let mut queue = sock.rx_queue.lock();
+                if let Some(pkt) = queue.as_mut_slice().first_mut() {
                     let packet_len = pkt.data.len();
                     let mut ctx = self.ctx_from_socket(sock);
                     ctx.remote = ipv4_to_u64(pkt.src_ip.0);
@@ -11356,29 +11365,20 @@ impl SocketTable {
 
                     // The pinned socket and exclusive reader keep this exact front
                     // packet queued. Ingress can append and grow the backing Vec.
-                    let snapshot = PendingDatagram {
-                        data: AdmittedVec::try_copy_from_slice(
-                            HeapClass::SocketPayload,
-                            &pkt.payload()[..max_len.min(packet_len)],
-                        )
-                        .map_err(|_| RecvTransactionError::Socket(SocketError::NoMemory))?,
-                        ..*pkt
-                    };
+                    // Lend the payload out instead of copying it: a receive must not
+                    // need memory, as it is what frees the memory of unread data.
+                    let lent = pkt.lend();
                     drop(queue);
                     drop(operation);
-                    let copied =
-                        commit(&snapshot, packet_len).map_err(RecvTransactionError::Commit)?;
-                    if copied > packet_len {
-                        return Err(RecvTransactionError::Socket(SocketError::InvalidState));
-                    }
-                    if !peek {
-                        let removed = sock.pop_rx();
-                        debug_assert_eq!(
-                            removed.as_ref().map(|pkt| pkt.data.len()),
-                            Some(packet_len)
-                        );
-                    }
-                    return Ok(copied);
+                    let result = match commit(&lent) {
+                        Ok(copied) if copied > packet_len => {
+                            Err(RecvTransactionError::Socket(SocketError::InvalidState))
+                        }
+                        Ok(copied) => Ok(copied),
+                        Err(error) => Err(RecvTransactionError::Commit(error)),
+                    };
+                    sock.end_rx_loan(lent, result.is_ok() && !peek);
+                    return result;
                 }
             }
 
@@ -12243,19 +12243,32 @@ impl SocketTable {
                         .as_ref()
                         .filter(|ts| Arc::ptr_eq(&ts.data_waiters, &waiters))
                         .ok_or(RecvTransactionError::Socket(SocketError::Closed))?;
-                    let rx_ts = tcp_state.control.rx_timestamp_for_len(requested);
                     let prefix = &tcp_state.control.recv_buffer.as_slice()[..requested];
-                    // Splice supplies its own buffer. Otherwise charge the snapshot
-                    // until copyout completes, including the former short-read path.
-                    let owned;
-                    let snapshot = if let Some(buf) = scratch {
-                        buf[..requested].copy_from_slice(prefix);
-                        &buf[..requested]
-                    } else {
-                        owned = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, prefix)
-                            .map_err(|_| RecvTransactionError::Socket(SocketError::NoMemory))?;
+                    // Splice supplies its own buffer. Short reads need no allocation; a
+                    // longer snapshot stays charged until copyout completes. The unread
+                    // data is charged to the same budget: with that used up, the read
+                    // must get shorter and not fail, as it is what frees it.
+                    let mut short = [0u8; TCP_RECV_STACK_BUF];
+                    let mut owned = None;
+                    let mut want = requested;
+                    while scratch.is_none() && owned.is_none() && want > short.len() {
+                        owned = AdmittedVec::try_copy_from_slice(
+                            HeapClass::SocketPayload,
+                            &prefix[..want],
+                        )
+                        .ok();
+                        want /= 2;
+                    }
+                    let snapshot: &[u8] = if let Some(owned) = &owned {
                         owned.as_slice()
+                    } else {
+                        let buf = scratch.unwrap_or(&mut short);
+                        let len = requested.min(buf.len());
+                        buf[..len].copy_from_slice(&prefix[..len]);
+                        &buf[..len]
                     };
+                    let requested = snapshot.len();
+                    let rx_ts = tcp_state.control.rx_timestamp_for_len(requested);
                     drop(guard);
                     drop(operation);
 
@@ -26435,6 +26448,41 @@ mod tests {
         assert!(sock.operation.try_lock().is_some());
         assert!(sock.tcp.try_lock().is_some());
         assert!(sock.rx_queue.try_lock().is_some());
+    }
+
+    #[test]
+    fn udp_receive_lends_the_queued_payload_and_takes_it_back_on_failure() {
+        let table = SocketTable::new();
+        let sock = test_socket(0x458_03, SocketType::Dgram, SocketProtocol::Udp);
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        assert!(sock.enqueue_rx(Ipv4Addr([10, 1, 2, 3]), 1234, b"data", 1));
+        let queued = sock.rx_queue.lock().as_slice()[0].payload().as_ptr();
+        // Peek, fail, then consume: no copy is made, and the queue looks the same
+        // from outside while the payload is out.
+        for (peek, fail) in [(true, false), (false, true), (false, false)] {
+            let result = table.recv_from_udp_with_commit_peek(
+                &sock,
+                &ctx,
+                CapId::INVALID,
+                Some(0),
+                peek,
+                |packet| {
+                    assert_eq!(packet.payload(), b"data");
+                    assert_eq!(packet.payload().as_ptr(), queued);
+                    assert_eq!(sock.fionread_bytes().unwrap(), 4);
+                    if fail {
+                        Err(())
+                    } else {
+                        Ok(packet.payload().len())
+                    }
+                },
+            );
+            assert_eq!(result.is_err(), fail);
+            let left = if peek || fail { 4 } else { 0 };
+            assert_eq!(sock.fionread_bytes().unwrap(), left);
+            assert_eq!(sock.rx_queued_bytes.load(Ordering::Relaxed), left);
+        }
+        assert!(sock.rx_queue.lock().is_empty());
     }
 
     #[test]
