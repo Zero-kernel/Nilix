@@ -767,6 +767,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
+            dirty_registration: AtomicU64::new(0),
             dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
@@ -5337,6 +5338,9 @@ const PENDING_CHECKPOINT_MAX_BLOCKS: usize = 128;
 const PENDING_CHECKPOINT_MAX_TXS: usize = 128;
 
 struct DirtyInodeEntry {
+    /// Stable across background FIFO rotation. A re-dirtied inode gets a
+    /// fresh registration after the previous writeback unregisters it.
+    registration: u64,
     inode: Arc<Ext2Inode>,
     /// Set atomically under `dirty_inodes` while `unlink_namespace` is
     /// committing `UNLINK_FREE`, preventing `flush_all_dirty_inodes()` from
@@ -6593,6 +6597,7 @@ pub fn run_ext2_inode_cache_self_test() {
         pending_checkpoint_count: AtomicUsize::new(0),
         last_sync_ms: AtomicU64::new(0),
         dirty_pages_total: AtomicUsize::new(0),
+        dirty_registration: AtomicU64::new(0),
         dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
         group_desc_size: size_of::<Ext2GroupDesc>(),
         nobarrier: false,
@@ -8793,6 +8798,8 @@ pub struct Ext2Fs {
     last_sync_ms: AtomicU64,
     /// Total buffered dirty 4 KiB pages currently held across all inodes.
     dirty_pages_total: AtomicUsize,
+    /// Published under `dirty_inodes` after insertion.
+    dirty_registration: AtomicU64,
     /// Leaf-locked FIFO queue of strong pins for linked inodes carrying
     /// buffered dirty writes (mirrors Linux `b_dirty` / `redirty_tail`),
     /// preserving close()+open() read coherence and exact FIFO fairness
@@ -8972,6 +8979,7 @@ impl Ext2Fs {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
+            dirty_registration: AtomicU64::new(0),
             dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size,
             nobarrier: opts.nobarrier,
@@ -17588,12 +17596,20 @@ impl Ext2Fs {
         if dirty.len() >= MAX_DIRTY_INODES_PER_FS {
             return Ok(false);
         }
+        let registration = self
+            .dirty_registration
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or(FsError::Overflow)?;
         dirty.try_reserve(1).map_err(|_| FsError::NoMem)?;
         // lint-fallible: PREALLOCATED(try_reserve(1) on previous line)
         dirty.push_back(DirtyInodeEntry {
+            registration,
             inode: inode.clone(),
             claiming_unlink: false,
         });
+        self.dirty_registration
+            .store(registration, Ordering::Release);
         Ok(true)
     }
 
@@ -17896,60 +17912,170 @@ impl Ext2Fs {
             .map_err(|_| FsError::Busy)
     }
 
-    /// Flush all buffered dirty inodes through the ordered-data JBD2 write path.
-    /// Returns `Ok(true)` if at least one JBD2 transaction completed a device
-    /// flush barrier during this call.
-    fn flush_all_dirty_inodes(&self) -> Result<bool, FsError> {
-        let mut flushed_tx = false;
-        loop {
-            let mut snapshot: [Option<Arc<Ext2Inode>>; DIRTY_INODE_FLUSH_BATCH] =
-                [const { None }; DIRTY_INODE_FLUSH_BATCH];
-            let mut count = 0usize;
-            let mut skipped_claimed = false;
-            let mut more_unclaimed = false;
-            {
-                let dirty = self.dirty_inodes.lock();
-                for entry in dirty.iter() {
-                    if entry.claiming_unlink {
-                        skipped_claimed = true;
-                        continue;
-                    }
-                    if count < DIRTY_INODE_FLUSH_BATCH {
-                        snapshot[count] = Some(entry.inode.clone());
-                        count += 1;
-                    } else {
-                        more_unclaimed = true;
-                        break;
-                    }
-                }
-            }
-            for slot in snapshot.iter_mut().take(count) {
-                if let Some(inode) = slot.take() {
-                    if inode.flush_dirty_to_disk_with_fs(self)? {
-                        flushed_tx = true;
-                    }
-                }
-            }
-            if more_unclaimed {
+    /// Take the oldest remaining registrations in (after, through]. Background
+    /// writeback can rotate the FIFO, so a queue position is not a cursor.
+    /// Keep only one stack batch of references and never allocate during sync.
+    fn dirty_sync_batch(
+        &self,
+        after: u64,
+        through: u64,
+        batch: &mut [Option<(u64, Arc<Ext2Inode>)>],
+    ) -> Result<u64, FsError> {
+        debug_assert!(!batch.is_empty() && batch.len() <= DIRTY_INODE_FLUSH_BATCH);
+        let mut meta = None;
+        let mut dirty = self.dirty_inodes.lock();
+        let eligible = |e: &DirtyInodeEntry| after < e.registration && e.registration <= through;
+        if dirty.iter().any(|e| eligible(e) && e.claiming_unlink) {
+            // UNLINK_FREE commits or rolls back under meta_lock. Recheck
+            // while holding it in the normal meta -> dirty order.
+            drop(dirty);
+            meta = Some(self.meta_lock.lock());
+            dirty = self.dirty_inodes.lock();
+        }
+        let mut selected = [0usize; DIRTY_INODE_FLUSH_BATCH];
+        let mut len = 0;
+        for (index, entry) in dirty.iter().enumerate() {
+            if !eligible(entry) {
                 continue;
             }
-            if !skipped_claimed {
-                return Ok(flushed_tx);
+            if entry.claiming_unlink {
+                return Err(FsError::Busy);
             }
-            // An `UNLINK_FREE` claim is held exclusively under `self.meta_lock`.
-            // Acquiring and releasing `meta_lock` waits deterministically for
-            // the in-flight unlink to either commit (removing the entry) or roll
-            // back (clearing `claiming_unlink`), so `sync()` can never succeed
-            // while a rolled-back file still holds volatile buffered data.
-            drop(self.meta_lock.lock());
+            if len == batch.len() && entry.registration >= dirty[selected[len - 1]].registration {
+                continue;
+            }
+            let pos =
+                selected[..len].partition_point(|&i| dirty[i].registration < entry.registration);
+            len = (len + 1).min(batch.len());
+            selected.copy_within(pos..len - 1, pos + 1);
+            selected[pos] = index;
         }
+        let mut last = after;
+        for (slot, &index) in batch.iter_mut().zip(&selected[..len]) {
+            let entry = &dirty[index];
+            *slot = Some((entry.registration, entry.inode.clone()));
+            last = entry.registration;
+        }
+        drop(dirty);
+        drop(meta);
+        Ok(last)
+    }
+
+    fn flush_registration(&self, registration: u64, inode: &Ext2Inode) -> Result<bool, FsError> {
+        let _write = inode.write_lock.lock();
+        // A competing writeback may have completed and a writer may have
+        // re-registered this same inode since we captured the batch.
+        let current = self.dirty_inodes.lock().iter().any(|entry| {
+            entry.registration == registration && entry.inode.cache_id == inode.cache_id
+        });
+        if !current {
+            return Ok(false);
+        }
+        inode.flush_dirty_holding_write_lock(self)
+    }
+
+    /// Flush the registrations visible on entry exactly once. Local failures
+    /// stay dirty for retry and are reported after other files make progress.
+    fn flush_all_dirty_inodes(&self, can_yield: bool) -> Result<bool, FsError> {
+        let through = self.dirty_registration.load(Ordering::Acquire);
+        let mut after = 0;
+        let mut flushed_tx = false;
+        let mut first_error = None;
+        while after < through {
+            let mut batch = [const { None }; DIRTY_INODE_FLUSH_BATCH];
+            let last = self.dirty_sync_batch(after, through, &mut batch)?;
+            if last == after {
+                break;
+            }
+            for (registration, inode) in batch.into_iter().flatten() {
+                match self.flush_registration(registration, &inode) {
+                    Ok(flushed) => flushed_tx |= flushed,
+                    Err(err) => {
+                        self.ensure_io_healthy()?;
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+            after = last;
+            if can_yield && after < through {
+                kernel_core::scheduler_hook::cond_resched();
+            }
+        }
+        first_error.map_or(Ok(flushed_tx), Err)
+    }
+
+    fn sync_impl(&self, shutdown: bool) -> Result<(), FsError> {
+        self.ensure_io_healthy()?;
+        if self.dev.is_read_only() {
+            return Ok(());
+        }
+        if self.dev.durability() == block::DurabilityGuarantee::Unsupported {
+            return Err(FsError::Io);
+        }
+        // Unmount may hold the topology and mount-view write locks.
+        let writeback = self.flush_all_dirty_inodes(!shutdown);
+        self.ensure_io_healthy()?;
+        // On a local writeback error, conservatively force the final barrier.
+        let flushed_tx = matches!(writeback, Ok(true));
+        let mut first_error = writeback.err();
+        let owner = self.self_ref.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(owner) = owner {
+            if let Err(error) = owner.reap_orphans() {
+                self.ensure_io_healthy()?;
+                first_error.get_or_insert(error);
+            }
+        }
+        // Burst-aware checkpointing on explicit `fsync()`/`sync()`:
+        // - Isolated syncs (first sync after mount/recovery or >100 ms idle)
+        //   checkpoint any pending delayed epoch cleanly to `s_start == 0`.
+        // - Sustained sync bursts (<=100 ms inter-sync spacing) keep the epoch
+        //   active in the JBD2 ring (every committed transaction is already
+        //   100% durable after its commit Flush #2) until the ring rolls over
+        //   or `shutdown_sync()` / an isolated sync checkpoints the batch.
+        const SYNC_BURST_WINDOW_MS: u64 = 100;
+        let now_ms = kernel_core::current_timestamp_ms();
+        let prev_ms = self.last_sync_ms.swap(now_ms, Ordering::AcqRel);
+        let in_sync_burst =
+            prev_ms != 0 && now_ms != 0 && now_ms.saturating_sub(prev_ms) <= SYNC_BURST_WINDOW_MS;
+        let mut checkpointed = false;
+        if (shutdown || self.nojournal || !in_sync_burst)
+            && self.pending_checkpoint_count.load(Ordering::Acquire) != 0
+        {
+            match self.checkpoint_pending_journal_locked() {
+                Ok(()) => checkpointed = true,
+                Err(error) => {
+                    self.ensure_io_healthy()?;
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if shutdown {
+            self.flush_volatile_journal_clear()?;
+        }
+        // If `flush_all_dirty_inodes()` or `checkpoint_pending_journal_locked()`
+        // already completed a device flush barrier after this `sync()` entered,
+        // all written data and metadata are already stable on media. Under
+        // `nobarrier`/`nojournal`, intermediate barriers were elided, so always
+        // issue a real ST-K4 durability barrier here.
+        if self.nobarrier
+            || self.nojournal
+            || self.async_commit
+            || first_error.is_some()
+            || (!flushed_tx && !checkpointed)
+        {
+            self.flush_with_retry()?;
+            self.journal_unflushed.store(false, Ordering::Release);
+        }
+        // A concurrent writer may have poisoned the mount during the barrier.
+        self.ensure_io_healthy()?;
+        first_error.map_or(Ok(()), Err)
     }
 }
 
 impl Drop for Ext2Fs {
     fn drop(&mut self) {
         if !self.io_faulted.load(Ordering::Acquire) && !self.dev.is_read_only() {
-            let _ = self.flush_all_dirty_inodes();
+            let _ = self.flush_all_dirty_inodes(false);
             let _ = self.checkpoint_pending_journal_locked();
             let _ = self.flush_volatile_journal_clear();
             if self.nobarrier || self.nojournal || self.async_commit {
@@ -18946,60 +19072,11 @@ impl FileSystem for Ext2Fs {
     /// been persisted via ordered-data JBD2 transactions, and a device barrier
     /// that the device can stand behind completed after this call began.
     fn sync(&self) -> Result<(), FsError> {
-        self.ensure_io_healthy()?;
-        if self.dev.is_read_only() {
-            return Ok(());
-        }
-        if self.dev.durability() == block::DurabilityGuarantee::Unsupported {
-            return Err(FsError::Io);
-        }
-        let flushed_tx = self.flush_all_dirty_inodes()?;
-        let owner = self.self_ref.lock().as_ref().and_then(Weak::upgrade);
-        if let Some(owner) = owner {
-            owner.reap_orphans()?;
-        }
-        // Burst-aware checkpointing on explicit `fsync()`/`sync()`:
-        // - Isolated syncs (first sync after mount/recovery or >100 ms idle)
-        //   checkpoint any pending delayed epoch cleanly to `s_start == 0`.
-        // - Sustained sync bursts (<=100 ms inter-sync spacing) keep the epoch
-        //   active in the JBD2 ring (every committed transaction is already
-        //   100% durable after its commit Flush #2) until the ring rolls over
-        //   or `shutdown_sync()` / an isolated sync checkpoints the batch.
-        const SYNC_BURST_WINDOW_MS: u64 = 100;
-        let now_ms = kernel_core::current_timestamp_ms();
-        let prev_ms = self.last_sync_ms.swap(now_ms, Ordering::AcqRel);
-        let in_sync_burst =
-            prev_ms != 0 && now_ms != 0 && now_ms.saturating_sub(prev_ms) <= SYNC_BURST_WINDOW_MS;
-        let checkpointed = if (self.nojournal || !in_sync_burst)
-            && self.pending_checkpoint_count.load(Ordering::Acquire) != 0
-        {
-            self.checkpoint_pending_journal_locked()?;
-            true
-        } else {
-            false
-        };
-        // If `flush_all_dirty_inodes()` or `checkpoint_pending_journal_locked()`
-        // already completed a device flush barrier after this `sync()` entered,
-        // all written data and metadata are already stable on media. Under
-        // `nobarrier`/`nojournal`, intermediate barriers were elided, so always
-        // issue a real ST-K4 durability barrier here.
-        if self.nobarrier || self.nojournal || self.async_commit || (!flushed_tx && !checkpointed) {
-            self.flush_with_retry()?;
-            self.journal_unflushed.store(false, Ordering::Release);
-        }
-        // A concurrent writer may have poisoned the mount during the barrier.
-        self.ensure_io_healthy()
+        self.sync_impl(false)
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
-        self.sync()?;
-        self.checkpoint_pending_journal_locked()?;
-        self.flush_volatile_journal_clear()?;
-        if self.nobarrier || self.nojournal || self.async_commit {
-            self.flush_with_retry()?;
-            self.journal_unflushed.store(false, Ordering::Release);
-        }
-        self.ensure_io_healthy()
+        self.sync_impl(true)
     }
 
     fn writeback_dirty(&self, target_pages: usize, nonblocking: bool) -> usize {
@@ -22652,7 +22729,10 @@ impl Ext2Inode {
         // Apply dirty-page backpressure before taking inode locks to respect
         // lock ordering (`dirty_inodes` is leaf; writeback takes `write_lock`).
         if fs.dirty_pages_total.load(Ordering::Acquire) >= Ext2Fs::max_dirty_pages_limit() {
-            fs.flush_all_dirty_inodes()?;
+            // One bounded writeback pass can free space even if an unrelated
+            // inode fails. If still full, the write path falls back to direct I/O.
+            fs.writeback_dirty(1, false);
+            fs.ensure_io_healthy()?;
         }
 
         // Acquire `write_lock` and validate/register under it. If the dirty
@@ -22729,7 +22809,8 @@ impl Ext2Inode {
                         drop(inode_guard);
                         if !retried_inode_cap {
                             retried_inode_cap = true;
-                            fs.flush_all_dirty_inodes()?;
+                            fs.writeback_dirty(1, false);
+                            fs.ensure_io_healthy()?;
                             continue;
                         }
                         return self.write_mutation_inner(mode, data, false, None, mapped_source);
@@ -25424,6 +25505,7 @@ mod barrier_tests {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
+            dirty_registration: AtomicU64::new(0),
             dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
@@ -26091,6 +26173,24 @@ mod ext2_fastpath_tests {
         assert_eq!(file.write_buffered_at(0, &p0), Ok(BLK));
         assert_eq!(file.write_buffered_at(BLK as u64, &p1), Ok(BLK));
         assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 2);
+
+        // An overwrite of an already allocated block behind the failed inode
+        // still reaches storage. A failed head must not consume every pass.
+        let filler = last_filler.as_ref().unwrap();
+        let healthy = fs.load_inode(filler.ino() as u32).unwrap();
+        let replacement = [0x73u8; BLK];
+        assert_eq!(healthy.write_buffered_at(0, &replacement), Ok(BLK));
+        assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 3);
+        assert_eq!(FileSystem::sync(&*fs), Err(FsError::NoSpace));
+        assert!(healthy.dirty.read().is_empty());
+        let block = healthy.raw.read().block[0] as usize;
+        assert_eq!(
+            &dev.durable_snapshot()[block * BLK..(block + 1) * BLK],
+            &replacement
+        );
+        assert_eq!(healthy.write_buffered_at(0, &replacement), Ok(BLK));
+        assert_eq!(FileSystem::writeback_dirty(&*fs, 1, false), 1);
+        assert!(healthy.dirty.read().is_empty());
 
         // Sync must return NoSpace WITHOUT poisoning the mount or discarding dirty pages.
         assert_eq!(FileSystem::sync(&*fs), Err(FsError::NoSpace));
@@ -29416,6 +29516,7 @@ mod ext2_fastpath_tests {
             dirty.reserve(DIRTY_INODE_FLUSH_BATCH + orig.len());
             for _ in 0..DIRTY_INODE_FLUSH_BATCH {
                 dirty.push_back(DirtyInodeEntry {
+                    registration: 0,
                     inode: busy0.clone(),
                     claiming_unlink: true,
                 });
@@ -29480,8 +29581,25 @@ mod ext2_fastpath_tests {
             );
         }
 
-        // Re-dirtying `f0` appends it to the tail, strictly behind `f2`..`f4`.
+        // A two-slot sync batch must select the oldest registrations even
+        // after rotation. A newly dirtied f0 is outside the captured pass.
+        let through = fs.dirty_registration.load(Ordering::Acquire);
         assert_eq!(files[0].write_buffered_at(0, &page).unwrap(), 4096);
+        fs.dirty_inodes.lock().rotate_left(1);
+        let mut batch = [None, None];
+        let after = fs.dirty_sync_batch(0, through, &mut batch).unwrap();
+        assert_eq!(batch[0].as_ref().unwrap().1.cache_id, files[2].cache_id);
+        assert_eq!(batch[1].as_ref().unwrap().1.cache_id, files[3].cache_id);
+        let mut tail = [None, None];
+        assert_eq!(
+            fs.dirty_sync_batch(after, through, &mut tail).unwrap(),
+            through
+        );
+        assert_eq!(tail[0].as_ref().unwrap().1.cache_id, files[4].cache_id);
+        assert!(tail[1].is_none());
+        fs.dirty_inodes.lock().rotate_right(1);
+        let stale = batch[0].take().unwrap();
+        drop((batch, tail));
         assert_eq!(FileSystem::writeback_dirty(&*fs, 2, false), 2);
         {
             let dirty = fs.dirty_inodes.lock();
@@ -29489,8 +29607,10 @@ mod ext2_fastpath_tests {
             assert_eq!(remaining, alloc::vec![files[4].cache_id, files[0].cache_id]);
         }
 
-        // Final pass flushes `f4` and the re-dirtied `f0` with zero starvation.
-        assert_eq!(FileSystem::writeback_dirty(&*fs, 4, false), 2);
+        // A captured registration must never consume a later write.
+        assert_eq!(files[2].write_buffered_at(0, &page).unwrap(), 4096);
+        assert_eq!(fs.flush_registration(stale.0, &stale.1), Ok(false));
+        assert_eq!(FileSystem::writeback_dirty(&*fs, 4, false), 3);
         assert!(fs.dirty_inodes.lock().is_empty());
 
         drop((files, root));
