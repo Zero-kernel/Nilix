@@ -2666,8 +2666,11 @@ impl TcpControlBlock {
                     seg.lost = false; // SACKed implies not lost
                     if newly_sacked {
                         if rack_delivery_len < rack_deliveries.len() {
-                            rack_deliveries[rack_delivery_len] =
-                                (seg.sent_at, seg_end, seg.retrans_count > 0);
+                            rack_deliveries[rack_delivery_len] = (
+                                seg.sent_at,
+                                seg_end,
+                                seg.retrans_count > 0 || seg.retransmit_in_flight,
+                            );
                             rack_delivery_len += 1;
                         } else {
                             // Keep the most recent delivery timestamp when >16 segments SACKed at once.
@@ -2676,8 +2679,11 @@ impl TcpControlBlock {
                                 || (seg.sent_at == rack_deliveries[last].0
                                     && seq_gt(seg_end, rack_deliveries[last].1))
                             {
-                                rack_deliveries[last] =
-                                    (seg.sent_at, seg_end, seg.retrans_count > 0);
+                                rack_deliveries[last] = (
+                                    seg.sent_at,
+                                    seg_end,
+                                    seg.retrans_count > 0 || seg.retransmit_in_flight,
+                                );
                             }
                         }
                     }
@@ -3301,12 +3307,14 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
             // Decrement byte counter to track cumulative buffer size.
             tcb.send_buffer_bytes = tcb.send_buffer_bytes.saturating_sub(seg.data.len());
 
-            // RFC 8985: record delivery timestamp for RACK loss detection.
-            tcb.rack_update_on_delivery(seg.sent_at, end_seq, seg.retrans_count > 0, now_ms);
+            // Virtual egress may return the ACK before the retransmit
+            // completion publishes its send timestamp. The RTT is ambiguous.
+            let retransmitted = seg.retrans_count > 0 || seg.retransmit_in_flight;
+            tcb.rack_update_on_delivery(seg.sent_at, end_seq, retransmitted, now_ms);
 
             // Karn's algorithm: only sample RTT from non-retransmitted segments
             // This prevents RTT estimate corruption from ambiguous RTT samples
-            if !rtt_sampled && seg.retrans_count == 0 {
+            if !rtt_sampled && !retransmitted {
                 let rtt_ms = now_ms.saturating_sub(seg.sent_at);
                 // Convert to microseconds (cap to prevent overflow)
                 let rtt_us = rtt_ms.saturating_mul(1000);
