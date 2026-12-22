@@ -1381,8 +1381,11 @@ pub struct TcpControlBlock {
     pub fin_sent: bool,
     /// Timestamp when FIN was last sent (for retransmission timer)
     pub fin_sent_time: u64,
-    /// FIN retransmission counter
+    /// Successfully queued FIN retransmissions.
     pub fin_retries: u8,
+    /// Local failures consume the lifetime budget without claiming a send.
+    fin_retry_failures: u8,
+    fin_failed_at: u64,
     /// A prepared FIN retry currently has sole ownership of the egress attempt.
     pub(crate) fin_retransmit_in_flight: bool,
     /// FIN has been received
@@ -1533,6 +1536,26 @@ pub struct OooSegment {
 }
 
 impl TcpControlBlock {
+    pub(crate) fn reset_fin_retries(&mut self) {
+        self.fin_retries = 0;
+        self.fin_retry_failures = 0;
+        self.fin_failed_at = 0;
+        self.fin_retransmit_in_flight = false;
+    }
+
+    pub(crate) fn record_fin_failure(&mut self, now_ms: u64) {
+        self.fin_retry_failures = self.fin_retry_failures.saturating_add(1);
+        self.fin_failed_at = now_ms;
+    }
+
+    pub(crate) fn fin_retry_start(&self) -> u64 {
+        self.fin_sent_time.max(self.fin_failed_at)
+    }
+
+    pub(crate) fn fin_attempts(&self) -> u8 {
+        self.fin_retries.saturating_add(self.fin_retry_failures)
+    }
+
     /// True while a locally initiated handshake still owns the active-open
     /// deadline. A bare peer SYN moves simultaneous open to SYN-RECEIVED, but
     /// `passive_open` remains false; listener children set it true at birth.
@@ -1620,6 +1643,8 @@ impl TcpControlBlock {
             fin_sent: false,
             fin_sent_time: 0,
             fin_retries: 0,
+            fin_retry_failures: 0,
+            fin_failed_at: 0,
             fin_retransmit_in_flight: false,
             fin_received: false,
             ack_pending: false,
