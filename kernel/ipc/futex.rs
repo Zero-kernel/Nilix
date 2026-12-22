@@ -61,7 +61,7 @@ use core::ptr::NonNull;
 #[cfg(test)]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, Ordering};
-use kernel_core::owner_lock::OwnerCpuMutex;
+use kernel_core::owner_lock::{OwnerCpuMutex, OwnerCpuRwLock};
 use kernel_core::process::{self, FutexKey, MmLock, MmState, ProcessId};
 use kernel_core::request_resched_from_irq;
 use kernel_core::sched_policy::{PiPriority, SchedClass};
@@ -1086,6 +1086,10 @@ static FUTEX_TABLE: [FutexTableShard; FUTEX_TABLE_SHARDS] =
 /// never misses an in-flight cross-shard move.
 static FUTEX_REQUEUE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Lock order: requeue gate -> shard(s) -> bucket(s). Moves take a shared
+/// guard. Only a scan invalidated by a move needs to exclude further moves.
+static FUTEX_REQUEUE_GATE: OwnerCpuRwLock<()> = OwnerCpuRwLock::new(());
+
 #[inline]
 fn futex_shard_index(key: FutexKey) -> usize {
     let mut x = (key.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (key.1 as u64);
@@ -1147,6 +1151,7 @@ fn with_two_futex_shards<R>(
         let b1 = s1.get(&key1).cloned();
         return f(b1, None);
     }
+    let _moving = FUTEX_REQUEUE_GATE.read();
     let i2 = futex_shard_index(key2);
     if i1 == i2 {
         let s = FUTEX_TABLE[i1].map.lock();
@@ -2740,17 +2745,20 @@ fn unwind_waitv_published(
     // `entries[0]`'s key for every entry in `futex_waitv`). Each moved record
     // clears its exact `waitv_idx` bit from `missing_mask`, leaving set ONLY
     // the exact entry index(es) genuinely popped by a waker.
-    if missing_mask != 0 {
-        while let Some((home_key, home, moved_rec)) =
-            take_moved_record_for_origin(origin, record_pid)
-        {
-            if let Some(moved_idx) = moved_rec.waitv_idx() {
-                if moved_idx < FUTEX_WAITV_MAX_ENTRIES {
-                    missing_mask &= !(1u128 << moved_idx);
-                }
-            }
-            cleanup_empty_bucket(home_key, &home);
+    while missing_mask != 0 {
+        // A marked wake accounts for at least one missing record. When
+        // exactly one bit remains there is no moved record left to find.
+        if missing_mask.is_power_of_two() && wake_mark_is_set(record_pid as ProcessId) {
+            break;
         }
+        let Some((home_key, home, moved_rec)) =
+            take_moved_record_matching(origin.0, record_pid, Some((origin, missing_mask)))
+        else {
+            break;
+        };
+        // The predicate requires a distinct outstanding index on every hit.
+        missing_mask &= !(1u128 << moved_rec.waitv_idx().expect("matched waitv record"));
+        cleanup_empty_bucket(home_key, &home);
     }
     for (_idx, key, bucket) in published {
         cleanup_empty_bucket(*key, bucket);
@@ -3241,68 +3249,65 @@ fn finish_plain_wait(
     taken_by_waker
 }
 
-/// Find and remove `pid`'s record in any bucket, optionally filtering by exact
-/// origin key. Cross-shard requeues bump `FUTEX_REQUEUE_SEQ` while holding both
-/// shard locks, so retrying when the sequence changes guarantees a concurrent
-/// move can never be missed.
+/// One optimistic scan, then at most one stable scan. Returning a miss
+/// solely because the sequence keeps changing would strand a moved waiter.
+fn with_stable_requeue_scan<T>(mut scan: impl FnMut() -> Option<T>) -> Option<T> {
+    let seq = FUTEX_REQUEUE_SEQ.load(Ordering::Acquire);
+    let found = scan();
+    if found.is_some() || FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) == seq {
+        return found;
+    }
+    let _stable = FUTEX_REQUEUE_GATE.lock();
+    scan()
+}
+
 fn take_moved_record_matching(
     space: usize,
     pid: u32,
-    expected_origin: Option<FutexKey>,
+    waitv: Option<(FutexKey, u128)>,
 ) -> Option<(FutexKey, FutexBucketRef, FutexWaiterRecord)> {
-    loop {
-        let seq_before = FUTEX_REQUEUE_SEQ.load(Ordering::Acquire);
+    let take = |key: FutexKey, bucket: &FutexBucketRef| {
+        let mut b = bucket.lock();
+        let index = b.waiters.iter().position(|r| {
+            r.pid() == pid
+                && waitv.is_none_or(|(origin, mask)| {
+                    r.sleep_origin(key) == origin
+                        && r.waitv_idx().is_some_and(|idx| {
+                            idx < FUTEX_WAITV_MAX_ENTRIES && mask & (1u128 << idx) != 0
+                        })
+                })
+        })?;
+        let removed = b.waiters.remove_retaining_capacity(index)?;
+        Some((key, bucket.clone(), removed))
+    };
+    with_stable_requeue_scan(|| {
         if FUTEX_TABLE_LEN.load(Ordering::SeqCst) == 0 {
-            if FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) != seq_before {
-                continue;
-            }
             return None;
         }
-        // Pass 1: check `space` first for locality.
-        for shard in &FUTEX_TABLE {
-            if shard.len.load(Ordering::Acquire) == 0 {
-                continue;
-            }
-            let table = shard.map.lock();
-            for (key, bucket) in table.range((space, 0)..=(space, usize::MAX)) {
-                let mut b = bucket.lock();
-                if let Some(index) = b.waiters.iter().position(|r| {
-                    r.pid() == pid
-                        && expected_origin.is_none_or(|orig| r.sleep_origin(*key) == orig)
-                }) {
-                    if let Some(removed) = b.waiters.remove_retaining_capacity(index) {
-                        drop(b);
-                        return Some((*key, bucket.clone(), removed));
-                    }
-                }
-            }
-        }
-        // Pass 2: cross-space fallback for cross-object shared requeues.
-        for shard in &FUTEX_TABLE {
-            if shard.len.load(Ordering::Acquire) == 0 {
-                continue;
-            }
-            let table = shard.map.lock();
-            for (key, bucket) in table.iter() {
-                if key.0 == space {
+        // Prefer the original address space, then include cross-object moves.
+        for local in [true, false] {
+            for shard in &FUTEX_TABLE {
+                if shard.len.load(Ordering::Acquire) == 0 {
                     continue;
                 }
-                let mut b = bucket.lock();
-                if let Some(index) = b.waiters.iter().position(|r| {
-                    r.pid() == pid
-                        && expected_origin.is_none_or(|orig| r.sleep_origin(*key) == orig)
-                }) {
-                    if let Some(removed) = b.waiters.remove_retaining_capacity(index) {
-                        drop(b);
-                        return Some((*key, bucket.clone(), removed));
-                    }
+                let table = shard.map.lock();
+                let hit = if local {
+                    table
+                        .range((space, 0)..=(space, usize::MAX))
+                        .find_map(|(key, bucket)| take(*key, bucket))
+                } else {
+                    table
+                        .iter()
+                        .filter(|(key, _)| key.0 != space)
+                        .find_map(|(key, bucket)| take(*key, bucket))
+                };
+                if hit.is_some() {
+                    return hit;
                 }
             }
         }
-        if FUTEX_REQUEUE_SEQ.load(Ordering::Acquire) == seq_before {
-            return None;
-        }
-    }
+        None
+    })
 }
 
 fn take_moved_record(
@@ -3310,13 +3315,6 @@ fn take_moved_record(
     pid: u32,
 ) -> Option<(FutexKey, FutexBucketRef, FutexWaiterRecord)> {
     take_moved_record_matching(space, pid, None)
-}
-
-fn take_moved_record_for_origin(
-    origin: FutexKey,
-    pid: u32,
-) -> Option<(FutexKey, FutexBucketRef, FutexWaiterRecord)> {
-    take_moved_record_matching(origin.0, pid, Some(origin))
 }
 
 /// FUTEX_WAKE 操作
@@ -9901,6 +9899,19 @@ mod tests {
         const DEST: FutexKey = (SPACE, 0x3000);
         const PID: u32 = 4242;
 
+        let mut attempts = 0;
+        let miss = with_stable_requeue_scan::<()>(|| {
+            attempts += 1;
+            if attempts == 1 {
+                FUTEX_REQUEUE_SEQ.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (simulated move)
+            } else {
+                assert!(FUTEX_REQUEUE_GATE.try_read().is_none());
+            }
+            None
+        });
+        assert!(miss.is_none());
+        assert_eq!(attempts, 2);
+
         let dest_bucket = get_or_create_bucket(DEST).expect("sharded dest bucket");
         {
             let mut b = dest_bucket.lock();
@@ -9908,18 +9919,20 @@ mod tests {
                 .try_reserve_exact(1)
                 .expect("reserve moved record");
             b.waiters
-                .push_back_reserved(record(ORIG_B, PID, FUTEX_BITSET_MATCH_ANY))
+                .push_back_reserved(FutexWaiterRecord::waitv(ORIG_B, PID, 1))
                 .expect("push moved record");
         }
 
         // Looking up ORIG_A (which was woken, not moved) must NOT steal ORIG_B's moved record.
-        assert!(take_moved_record_for_origin(ORIG_A, PID).is_none());
+        assert!(take_moved_record_matching(SPACE, PID, Some((ORIG_A, 2))).is_none());
+        assert!(take_moved_record_matching(SPACE, PID, Some((ORIG_B, 1))).is_none());
         // Looking up ORIG_B must find and remove it from DEST across sharded FUTEX_TABLE.
         let (found_key, found_bucket, found_rec) =
-            take_moved_record_for_origin(ORIG_B, PID).expect("ORIG_B moved record must be found");
+            take_moved_record_matching(SPACE, PID, Some((ORIG_B, 2)))
+                .expect("ORIG_B moved record must be found");
         assert_eq!(found_key, DEST);
         assert_eq!(found_rec.pid(), PID);
-        assert_eq!(found_rec.waitv_idx(), None);
+        assert_eq!(found_rec.waitv_idx(), Some(1));
         assert!(Arc::ptr_eq(&found_bucket, &dest_bucket));
         assert!(dest_bucket.lock().waiters.is_empty());
 
