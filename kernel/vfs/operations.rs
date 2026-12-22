@@ -997,6 +997,40 @@ impl Vfs {
         Ok(None)
     }
 
+    /// Resolve a single live directory entry for IMA. A diagnostic fd name
+    /// can include a synthetic deleted suffix or an arbitrary hard link.
+    /// Neither can serve as a registered executable identity.
+    pub(crate) fn mmap_ima_identity(
+        &self,
+        handle: &FileHandle,
+        context: &OperationContext,
+    ) -> Result<u64, FsError> {
+        let mount = handle.pinned_mount().ok_or(FsError::NotFound)?;
+        let parent = handle.pinned_parent().ok_or(FsError::NotFound)?;
+        if mount.fs.is_userspace_blocking() || mount.is_detached() {
+            return Err(FsError::NotSupported);
+        }
+        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let mut locks = path::ViewLock::new_releasable(&table);
+        context.revalidate()?;
+        let target = handle.resolved_path(locks.view())?;
+        if target.inode.stat()?.nlink != 1 {
+            return Err(FsError::NotFound);
+        }
+        let parent = ResolvedPath {
+            mount: target.mount.clone(),
+            inode: parent.clone(),
+            epoch: locks.view().epoch,
+        };
+        let leaf =
+            Self::find_entry_name_in_dir(&parent.mount, &parent.inode, &target.inode, &mut locks)?
+                .ok_or(FsError::NotFound)?;
+        let root = path::handle_path(&context.fs.root, locks.view())?;
+        let name = path::render_entry_locks(&parent, &leaf, &root, &mut locks)?;
+        drop(locks);
+        Ok(lsm::hash_ima_path(&name))
+    }
+
     /// Render the namespace-relative pathname of an open `FileHandle` for
     /// `readlink("/dev/fd/<N>")`, reflecting live renames and appending
     /// `" (deleted)"` when unlinked.
@@ -6945,6 +6979,10 @@ impl Vfs {
         };
         let table = self.resolve_namespace_table(&context)?;
 
+        // IMA resolves executable mapping identities from the pinned parent.
+        // The non-RCU cache does not retain it.
+        let need_open_parent = flags.is_path() || lsm::ima_mode() != lsm::ImaMode::Disabled;
+
         // Single-pass existing-file open fast path: when `authorize` is proven to
         // be the built-in `PermissivePolicy` no-op and `O_CREAT` is unset, we
         // first attempt lockless RCU-walk (including `O_PATH` and `RESOLVE_CACHED`),
@@ -6990,7 +7028,7 @@ impl Vfs {
                     resolve,
                     final_link,
                     true,
-                    flags.is_path().then_some(&mut rcu_parent_dir),
+                    need_open_parent.then_some(&mut rcu_parent_dir),
                 ) {
                     path::RcuWalkOutcome::Found(resolved_path) => {
                         let (open_stat, guard) = check_file(&resolved_path)?;
@@ -7014,7 +7052,7 @@ impl Vfs {
             };
             let fast_resolved = if let Some(hit) = rcu_hit {
                 Some(hit)
-            } else if !flags.is_path() {
+            } else if !need_open_parent {
                 let _topology = topology::read();
                 let view = table.view.read();
                 // Re-check after acquiring `topology::read()` so a concurrent
@@ -7223,7 +7261,7 @@ impl Vfs {
                 resolve,
                 final_link,
                 flags.is_create(),
-                flags.is_path(),
+                need_open_parent,
             )?;
             let allow_trunc = match &plan {
                 Resolution::Found(path) => {
@@ -7387,7 +7425,7 @@ impl Vfs {
                     resolve,
                     final_link,
                     false,
-                    flags.is_path(),
+                    need_open_parent,
                 )?;
                 match current {
                     Resolution::Found(current) if expected.same(&current) => {
@@ -17654,6 +17692,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(canonical_rel.as_deref(), Some("/real/dir/target"));
+
+        struct RestoreMode(lsm::ImaMode);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                lsm::set_ima_mode(self.0);
+            }
+        }
+        let _restore = RestoreMode(lsm::ima_mode());
+        lsm::set_ima_mode(lsm::ImaMode::Enforce);
+        let file = vfs
+            .open_trusted(
+                "/alias/link/../target",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+            )
+            .unwrap();
+        let handle = file.as_any().downcast_ref::<FileHandle>().unwrap();
+        assert_eq!(
+            vfs.mmap_ima_identity(handle, &root_ctx),
+            Ok(lsm::hash_ima_path("/real/dir/target"))
+        );
+        let backing = file.mmap_backing(false).unwrap();
+        let pin = backing.ima_exec_pin().unwrap();
+        assert!(handle.inode.is_write_denied());
+        drop(pin);
+        assert!(!handle.inode.is_write_denied());
+        vfs.unlink_trusted("/real/dir/target", Some(false)).unwrap();
+        assert!(vfs.mmap_ima_identity(handle, &root_ctx).is_err());
     }
 
     #[test]

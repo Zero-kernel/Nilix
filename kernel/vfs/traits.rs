@@ -5261,8 +5261,19 @@ impl FileOps for FileHandle {
             .mmap_pin_backing(require_write)
             .map_err(SyscallError::from)?
             .unwrap_or_else(|| Arc::clone(&self.inode));
+        let ima_path_hash = if lsm::ima_mode() != lsm::ImaMode::Disabled
+            && inode_stat.mode.file_type == crate::types::FileType::Regular
+            && Arc::ptr_eq(&mmap_inode, &self.inode)
+        {
+            crate::context::OperationContext::current()
+                .and_then(|ctx| crate::manager::VFS.mmap_ima_identity(self, &ctx))
+                .ok()
+        } else {
+            None
+        };
         let backing = VfsMmapBacking {
             inode: mmap_inode,
+            ima_path_hash,
             _owner: self.offset.owner().clone(),
             writable: self.flags.is_writable(),
             allow_exec,
@@ -5338,6 +5349,7 @@ impl FileOps for FileHandle {
 /// Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
 /// into `kernel_core::process::MmapFileBacking`.
 pub(crate) struct VfsMmapBacking {
+    ima_path_hash: Option<u64>,
     inode: Arc<dyn Inode>,
     _owner: FileLifetime,
     writable: bool,
@@ -5376,6 +5388,7 @@ impl VfsMmapBacking {
             allow_exec,
             cached_size: core::sync::atomic::AtomicU64::new(size),
             mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            ima_path_hash: None,
             exec_write_denied: true,
         };
         let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
@@ -5426,6 +5439,21 @@ impl Drop for VfsMmapBacking {
 }
 
 impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
+    fn ima_path_hash(&self) -> Option<u64> {
+        self.ima_path_hash
+    }
+
+    fn ima_exec_pin(&self) -> Result<Arc<dyn kernel_core::process::MmapFileBacking>, SyscallError> {
+        let FileLifetime::Mount(mount) = &self._owner else {
+            return Err(SyscallError::EACCES);
+        };
+        Self::try_new_exec_backing(
+            self.inode.clone(),
+            mount.clone(),
+            self.cached_size.load(Ordering::Acquire),
+        )
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
         self.inode.read_at(offset, buf).map_err(SyscallError::from)
     }

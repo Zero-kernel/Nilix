@@ -1379,6 +1379,17 @@ pub trait MmapFileBacking: Send + Sync {
     /// Return `(fs_id, ino)` for `/proc/[pid]/maps` and identity checks.
     fn dev_ino(&self) -> (u64, u64);
 
+    /// Canonical path identity captured for this backing at mmap time.
+    fn ima_path_hash(&self) -> Option<u64> {
+        None
+    }
+
+    /// Hold the underlying file stable for IMA-enforced executable mappings.
+    /// Backings without write exclusion cannot support this transition.
+    fn ima_exec_pin(&self) -> Result<Arc<dyn MmapFileBacking>, SyscallError> {
+        Err(SyscallError::EACCES)
+    }
+
     /// Lock-free / IRQ-safe cached file size snapshot for `#PF` SIGBUS checks.
     fn try_file_size(&self) -> Option<u64> {
         None
@@ -2138,6 +2149,8 @@ impl SharedFilePeerState {
 pub struct FileMmapRegion {
     /// Backing regular-file inode + filesystem lifetime anchor.
     pub backing: Arc<dyn MmapFileBacking>,
+    /// Enforced executable mappings retain write exclusion across splits and fork.
+    pub(crate) ima_pin: Option<Arc<dyn MmapFileBacking>>,
     /// Page-aligned byte offset into the backing file at this VMA's start.
     pub file_offset: u64,
     /// Page-aligned byte length of this VMA.
@@ -2178,6 +2191,7 @@ impl FileMmapRegion {
         }
         Self {
             backing,
+            ima_pin: None,
             file_offset,
             len,
             shared,
@@ -2199,6 +2213,7 @@ impl FileMmapRegion {
         }
         Self {
             backing: Arc::clone(&self.backing),
+            ima_pin: self.ima_pin.clone(),
             file_offset: self.file_offset,
             len: self.len,
             shared: self.shared,
@@ -2295,6 +2310,7 @@ impl Clone for FileMmapRegion {
         }
         Self {
             backing: Arc::clone(&self.backing),
+            ima_pin: self.ima_pin.clone(),
             file_offset: self.file_offset,
             len: self.len,
             shared: self.shared,
