@@ -3224,6 +3224,10 @@ pub struct MountTreeState {
     pub ms_flags: u64,
     pub is_bind: bool,
     pub attached: bool,
+    /// True while a `move_mount(429)` call is actively attaching this descriptor,
+    /// preventing concurrent double-attach, lost `mount_setattr` races, or
+    /// split-brain `fsmount` instantiation from `openat`.
+    pub attaching: bool,
     /// Pinned VFS mount tree snapshot captured at `open_tree(OPEN_TREE_CLONE)` time.
     pub pinned_tree: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
     /// Optional `(ms_clr, ms_set)` mount-attribute override from `open_tree_attr(467)`.
@@ -3232,6 +3236,11 @@ pub struct MountTreeState {
     /// deferred `proc` instantiation binds to the creator's PID namespace rather
     /// than whoever later opens or inherits the mount FD.
     pub creator_pid_ns: Option<crate::pid_namespace::PidNamespaceArc>,
+    /// Optional propagation override applied on a detached mount via `mount_setattr(442)`.
+    pub propagation: Option<u32>,
+    /// Optional mount ID mapping attached via `mount_setattr(MOUNT_ATTR_IDMAP)`
+    /// or `open_tree_attr(MOUNT_ATTR_IDMAP)`.
+    pub idmap: Option<alloc::sync::Arc<crate::user_namespace::MountIdmap>>,
 }
 
 /// Detached mount FD consumed by `move_mount(429)`.
@@ -3312,9 +3321,12 @@ impl MountTreeFile {
             ms_flags,
             is_bind,
             attached: false,
+            attaching: false,
             pinned_tree,
             attr_override: None,
             creator_pid_ns,
+            propagation: None,
+            idmap: None,
         }))
         .map_err(|_| SyscallError::ENOMEM)?;
         Ok(Self { state })

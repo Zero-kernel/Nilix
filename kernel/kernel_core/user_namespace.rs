@@ -15,8 +15,9 @@
 //! # UID/GID Mapping
 //!
 //! Each user namespace maintains separate UID and GID mapping tables:
-//! - Up to MAX_MAPPINGS (5) mapping extents per table
+//! - Up to MAX_MAPPINGS (340) mapping extents per table (matching Linux 4.15+)
 //! - Single-write semantics (mirrors Linux /proc/[pid]/uid_map behavior)
+//! - Sorted forward/reverse tables with O(log N) binary-search translation
 //! - Mappings translate between host IDs and namespace-local IDs
 //!
 //! ```text
@@ -69,17 +70,15 @@ pub const MAX_USER_NS_LEVEL: u8 = 32;
 
 /// Maximum UID/GID mapping extents per namespace.
 ///
-/// Linux uses 5 mapping lines per uid_map/gid_map file.
-/// This is sufficient for most container use cases:
-/// - Map single user to root (1 extent)
-/// - Map user range + nobody (2-3 extents)
-/// - Complex multi-tenant scenarios (up to 5 extents)
+/// Matches Linux 4.15+ (340 extents per uid_map/gid_map file) so rootless
+/// containers and multi-tenant sandboxes can map arbitrary subuid/subgid sets.
 pub const MAX_MAPPINGS: usize = 340;
 
-/// Maximum bytes accepted by the procfs uid_map/gid_map writers.  The map
-/// itself is capped at five extents; this bound also prevents a malformed
-/// writer from retaining an arbitrarily large staging buffer in the VFS.
-pub const MAX_MAPPING_TEXT_BYTES: usize = 4096;
+/// Maximum bytes accepted by the procfs uid_map/gid_map writers.
+///
+/// 16 KiB accommodates 340 full 32-bit mapping lines ("4294967294 4294967294 4294967294\n"
+/// is 33 bytes -> 11,220 bytes) while bounding staging memory in the VFS.
+pub const MAX_MAPPING_TEXT_BYTES: usize = 16384;
 
 /// Maximum number of user namespaces system-wide.
 ///
@@ -154,26 +153,20 @@ pub fn parse_mapping_text(data: &[u8]) -> Result<Vec<UidGidMapping>, UserNsError
             return Err(UserNsError::InvalidMapping);
         }
         let mut fields = line.split_ascii_whitespace();
-        let ns_id = fields
-            .next()
-            .ok_or(UserNsError::InvalidMapping)?
-            .parse::<u32>()
-            .map_err(|_| UserNsError::InvalidMapping)?;
-        let host_id = fields
-            .next()
-            .ok_or(UserNsError::InvalidMapping)?
-            .parse::<u32>()
-            .map_err(|_| UserNsError::InvalidMapping)?;
-        let count = fields
-            .next()
-            .ok_or(UserNsError::InvalidMapping)?
-            .parse::<u32>()
-            .map_err(|_| UserNsError::InvalidMapping)?;
+        let parse_u32_digits = |tok: &str| -> Result<u32, UserNsError> {
+            if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(UserNsError::InvalidMapping);
+            }
+            tok.parse::<u32>().map_err(|_| UserNsError::InvalidMapping)
+        };
+        let ns_id = parse_u32_digits(fields.next().ok_or(UserNsError::InvalidMapping)?)?;
+        let host_id = parse_u32_digits(fields.next().ok_or(UserNsError::InvalidMapping)?)?;
+        let count = parse_u32_digits(fields.next().ok_or(UserNsError::InvalidMapping)?)?;
         if fields.next().is_some()
             || mappings.len() >= MAX_MAPPINGS
             || count == 0
-            || ns_id.checked_add(count - 1).is_none()
-            || host_id.checked_add(count - 1).is_none()
+            || ns_id.checked_add(count).is_none()
+            || host_id.checked_add(count).is_none()
         {
             return Err(if mappings.len() >= MAX_MAPPINGS {
                 UserNsError::TooManyMappings
@@ -250,6 +243,132 @@ enum MappingKind {
     Gid,
 }
 
+/// Sorted dual-index UID/GID mapping table for O(log N) binary-search lookup.
+#[derive(Debug, Default)]
+struct IdMapTable {
+    /// Non-overlapping extents sorted ascending by `ns_id`.
+    forward: Vec<UidGidMapping>,
+    /// Same extents sorted ascending by `host_id` (parent-namespace ID).
+    reverse: Vec<UidGidMapping>,
+}
+
+impl IdMapTable {
+    #[inline]
+    fn lookup_from_ns(&self, ns_id: u32) -> Option<u32> {
+        let idx = self.forward.partition_point(|m| m.ns_id <= ns_id);
+        let m = self.forward.get(idx.checked_sub(1)?)?;
+        let offset = ns_id.checked_sub(m.ns_id)?;
+        if offset < m.count {
+            m.host_id.checked_add(offset)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn lookup_to_ns(&self, parent_id: u32) -> Option<u32> {
+        let idx = self.reverse.partition_point(|m| m.host_id <= parent_id);
+        let m = self.reverse.get(idx.checked_sub(1)?)?;
+        let offset = parent_id.checked_sub(m.host_id)?;
+        if offset < m.count {
+            m.ns_id.checked_add(offset)
+        } else {
+            None
+        }
+    }
+}
+
+/// Immutable ID mapping attached to a mount via `mount_setattr(MOUNT_ATTR_IDMAP)`.
+///
+/// Captures a non-root [`UserNamespace`] and snapshots which maps were already
+/// published at attachment time so a map that was unset when `MOUNT_ATTR_IDMAP`
+/// ran remains permanently unmapped on this mount (matching Linux `struct mnt_idmap`).
+/// Because `UserNamespace` maps are strictly single-write and child maps require
+/// non-empty parent maps, any map that was set at snapshot time has an immutable
+/// ancestor chain up to the root namespace.
+#[derive(Debug)]
+pub struct MountIdmap {
+    user_ns: Arc<UserNamespace>,
+    uid_mapped: bool,
+    gid_mapped: bool,
+    _arc_heap_charge: Option<HeapCharge>,
+}
+
+impl MountIdmap {
+    /// Create a mount idmap from a non-root user namespace.
+    ///
+    /// Rejects the root user namespace with [`UserNsError::InvalidMapping`]
+    /// (matching Linux `do_idmap_mount` returning `-EINVAL` for `init_user_ns`).
+    pub fn try_from_user_ns(user_ns: Arc<UserNamespace>) -> Result<Arc<Self>, UserNsError> {
+        if user_ns.is_root() {
+            return Err(UserNsError::InvalidMapping);
+        }
+        let uid_mapped = user_ns.uid_map_is_set();
+        let gid_mapped = user_ns.gid_map_is_set();
+        let arc_bytes = arc_charge_bytes::<Self>().map_err(|_| UserNsError::OutOfMemory)?;
+        let reservation =
+            try_reserve_heap(HeapClass::Vfs, arc_bytes).map_err(|_| UserNsError::OutOfMemory)?;
+        let mut idmap = Arc::try_new(Self {
+            user_ns,
+            uid_mapped,
+            gid_mapped,
+            _arc_heap_charge: None,
+        })
+        .map_err(|_| UserNsError::OutOfMemory)?;
+        let charge = reservation.commit().map_err(|_| UserNsError::OutOfMemory)?;
+        Arc::get_mut(&mut idmap)
+            .expect("fresh MountIdmap Arc must be unique")
+            ._arc_heap_charge = Some(charge);
+        Ok(idmap)
+    }
+
+    /// Translate an on-disk filesystem UID (`s_user_ns` = root) into a host
+    /// VFS UID (`vfsuid`) for this idmapped mount.
+    #[inline]
+    pub fn map_uid_from_fs(&self, fs_uid: u32) -> Option<u32> {
+        if !self.uid_mapped {
+            return None;
+        }
+        self.user_ns.map_uid_from_ns(fs_uid)
+    }
+
+    /// Translate an on-disk filesystem GID (`s_user_ns` = root) into a host
+    /// VFS GID (`vfsgid`) for this idmapped mount.
+    #[inline]
+    pub fn map_gid_from_fs(&self, fs_gid: u32) -> Option<u32> {
+        if !self.gid_mapped {
+            return None;
+        }
+        self.user_ns.map_gid_from_ns(fs_gid)
+    }
+
+    /// Translate a host VFS UID (`vfsuid`) into an on-disk filesystem UID
+    /// for inode creation or `chown` on this idmapped mount.
+    #[inline]
+    pub fn map_uid_to_fs(&self, host_uid: u32) -> Option<u32> {
+        if !self.uid_mapped {
+            return None;
+        }
+        self.user_ns.map_uid_to_ns(host_uid)
+    }
+
+    /// Translate a host VFS GID (`vfsgid`) into an on-disk filesystem GID
+    /// for inode creation or `chown` on this idmapped mount.
+    #[inline]
+    pub fn map_gid_to_fs(&self, host_gid: u32) -> Option<u32> {
+        if !self.gid_mapped {
+            return None;
+        }
+        self.user_ns.map_gid_to_ns(host_gid)
+    }
+
+    /// Return the underlying user namespace backing this mount idmap.
+    #[inline]
+    pub fn user_ns(&self) -> &Arc<UserNamespace> {
+        &self.user_ns
+    }
+}
+
 // ============================================================================
 // User Namespace
 // ============================================================================
@@ -272,11 +391,11 @@ pub struct UserNamespace {
     /// Manual reference count (for namespace file descriptors).
     refcount: AtomicU32,
 
-    /// UID mapping table (namespace ID -> host ID).
-    uid_map: RwLock<Vec<UidGidMapping>>,
+    /// UID mapping table (namespace ID <-> parent ID).
+    uid_map: RwLock<IdMapTable>,
 
-    /// GID mapping table (namespace ID -> host ID).
-    gid_map: RwLock<Vec<UidGidMapping>>,
+    /// GID mapping table (namespace ID <-> parent ID).
+    gid_map: RwLock<IdMapTable>,
 
     /// Flag indicating UID map has been written (single-write semantics).
     uid_map_set: AtomicBool,
@@ -327,8 +446,8 @@ impl UserNamespace {
             parent: None,
             level: 0,
             refcount: AtomicU32::new(1),
-            uid_map: RwLock::new(Vec::new()),
-            gid_map: RwLock::new(Vec::new()),
+            uid_map: RwLock::new(IdMapTable::default()),
+            gid_map: RwLock::new(IdMapTable::default()),
             // Root mapping is implicitly fixed (identity)
             uid_map_set: AtomicBool::new(true),
             gid_map_set: AtomicBool::new(true),
@@ -414,8 +533,8 @@ impl UserNamespace {
                 parent: Some(parent.clone()),
                 level: parent.level.saturating_add(1),
                 refcount: AtomicU32::new(1),
-                uid_map: RwLock::new(Vec::new()),
-                gid_map: RwLock::new(Vec::new()),
+                uid_map: RwLock::new(IdMapTable::default()),
+                gid_map: RwLock::new(IdMapTable::default()),
                 // Child starts with unset mappings
                 uid_map_set: AtomicBool::new(false),
                 gid_map_set: AtomicBool::new(false),
@@ -560,16 +679,9 @@ impl UserNamespace {
 
         // A child map's outside ID is expressed in the parent namespace.  Map
         // the global host ID through the parent chain first, then apply this
-        // namespace's extent.
+        // namespace's sorted reverse extent table in O(log N).
         let parent_uid = self.parent.as_ref()?.map_uid_to_ns(host_uid)?;
-        let map = self.uid_map.read();
-        for m in map.iter() {
-            let end = m.host_id.checked_add(m.count)?;
-            if parent_uid >= m.host_id && parent_uid < end {
-                return m.ns_id.checked_add(parent_uid.saturating_sub(m.host_id));
-            }
-        }
-        None
+        self.uid_map.read().lookup_to_ns(parent_uid)
     }
 
     /// Translate a namespace UID back to host UID.
@@ -587,18 +699,7 @@ impl UserNamespace {
             return Some(ns_uid);
         }
 
-        let parent_uid = {
-            let map = self.uid_map.read();
-            let mut mapped = None;
-            for m in map.iter() {
-                let end = m.ns_id.checked_add(m.count)?;
-                if ns_uid >= m.ns_id && ns_uid < end {
-                    mapped = Some(m.host_id.checked_add(ns_uid - m.ns_id)?);
-                    break;
-                }
-            }
-            mapped?
-        };
+        let parent_uid = self.uid_map.read().lookup_from_ns(ns_uid)?;
         self.parent.as_ref()?.map_uid_from_ns(parent_uid)
     }
 
@@ -618,14 +719,7 @@ impl UserNamespace {
         }
 
         let parent_gid = self.parent.as_ref()?.map_gid_to_ns(host_gid)?;
-        let map = self.gid_map.read();
-        for m in map.iter() {
-            let end = m.host_id.checked_add(m.count)?;
-            if parent_gid >= m.host_id && parent_gid < end {
-                return m.ns_id.checked_add(parent_gid.saturating_sub(m.host_id));
-            }
-        }
-        None
+        self.gid_map.read().lookup_to_ns(parent_gid)
     }
 
     /// Translate a namespace GID back to host GID.
@@ -643,18 +737,7 @@ impl UserNamespace {
             return Some(ns_gid);
         }
 
-        let parent_gid = {
-            let map = self.gid_map.read();
-            let mut mapped = None;
-            for m in map.iter() {
-                let end = m.ns_id.checked_add(m.count)?;
-                if ns_gid >= m.ns_id && ns_gid < end {
-                    mapped = Some(m.host_id.checked_add(ns_gid - m.ns_id)?);
-                    break;
-                }
-            }
-            mapped?
-        };
+        let parent_gid = self.gid_map.read().lookup_from_ns(ns_gid)?;
         self.parent.as_ref()?.map_gid_from_ns(parent_gid)
     }
 
@@ -752,14 +835,34 @@ impl UserNamespace {
         set_mapping(&self.gid_map, &self.gid_map_set, mappings)
     }
 
-    /// Get current UID mappings (for procfs display).
-    pub fn uid_mappings(&self) -> Vec<UidGidMapping> {
-        self.uid_map.read().clone()
+    /// Fallibly get current UID mappings (for procfs display, sorted by `ns_id`).
+    pub fn try_uid_mappings(&self) -> Result<Vec<UidGidMapping>, UserNsError> {
+        let guard = self.uid_map.read();
+        let mut out = Vec::new();
+        out.try_reserve_exact(guard.forward.len())
+            .map_err(|_| UserNsError::OutOfMemory)?;
+        out.extend_from_slice(&guard.forward);
+        Ok(out)
     }
 
-    /// Get current GID mappings (for procfs display).
+    /// Fallibly get current GID mappings (for procfs display, sorted by `ns_id`).
+    pub fn try_gid_mappings(&self) -> Result<Vec<UidGidMapping>, UserNsError> {
+        let guard = self.gid_map.read();
+        let mut out = Vec::new();
+        out.try_reserve_exact(guard.forward.len())
+            .map_err(|_| UserNsError::OutOfMemory)?;
+        out.extend_from_slice(&guard.forward);
+        Ok(out)
+    }
+
+    /// Get current UID mappings (sorted by `ns_id`).
+    pub fn uid_mappings(&self) -> Vec<UidGidMapping> {
+        self.try_uid_mappings().unwrap_or_default()
+    }
+
+    /// Get current GID mappings (sorted by `ns_id`).
     pub fn gid_mappings(&self) -> Vec<UidGidMapping> {
-        self.gid_map.read().clone()
+        self.try_gid_mappings().unwrap_or_default()
     }
 
     /// Ensure the caller has permission to set mappings in this namespace.
@@ -841,16 +944,10 @@ impl UserNamespace {
     /// Translate `ns_id` one hop up into `self`'s parent namespace using `self`'s
     /// local mapping table (returning `None` if unmapped).
     fn map_id_to_parent_local(&self, ns_id: u32, kind: MappingKind) -> Option<u32> {
-        let table = match kind {
-            MappingKind::Uid => self.uid_map.read(),
-            MappingKind::Gid => self.gid_map.read(),
-        };
-        for m in table.iter() {
-            if ns_id >= m.ns_id && (ns_id - m.ns_id) < m.count {
-                return m.host_id.checked_add(ns_id - m.ns_id);
-            }
+        match kind {
+            MappingKind::Uid => self.uid_map.read().lookup_from_ns(ns_id),
+            MappingKind::Gid => self.gid_map.read().lookup_from_ns(ns_id),
         }
-        None
     }
 
     /// Validate the namespace-side authorization for a procfs map writer.
@@ -898,7 +995,9 @@ impl UserNamespace {
         }
 
         let parent = self.parent.as_ref().ok_or(UserNsError::PermissionDenied)?;
-        if !caller_is_host_root && !Arc::ptr_eq(parent, caller_user_ns) {
+        let caller_cap_over_parent = caller_is_host_root
+            || (caller_is_namespace_root && caller_user_ns.is_same_or_ancestor_of(parent));
+        if !caller_cap_over_parent && !Arc::ptr_eq(parent, caller_user_ns) {
             // Linux `new_idmap_permitted()`: after `unshare(CLONE_NEWUSER)` or
             // `clone(CLONE_NEWUSER)`, a task inside the newly created namespace
             // may publish a single-extent mapping of its creator's own parent
@@ -954,7 +1053,7 @@ impl UserNamespace {
             return self.validate_parent_containment(mappings, kind);
         }
 
-        if !caller_is_host_root && !caller_is_namespace_root {
+        if !caller_cap_over_parent {
             // CVE-2014-8989: an unprivileged writer (lacking `CAP_SETGID` in
             // the parent namespace) MUST write `"deny"` to `/proc/<pid>/setgroups`
             // before publishing `gid_map`, preventing supplementary-group drop
@@ -1001,16 +1100,14 @@ impl UserNamespace {
             return Ok(());
         }
 
-        // Get parent's mapping table
-        let parent_mappings = match kind {
-            MappingKind::Uid => parent.uid_mappings(),
-            MappingKind::Gid => parent.gid_mappings(),
+        // Check each child extent against the parent's sorted `ns_id` table
+        // without cloning the parent's vector.
+        let parent_guard = match kind {
+            MappingKind::Uid => parent.uid_map.read(),
+            MappingKind::Gid => parent.gid_map.read(),
         };
-
-        // Each child extent's parent-namespace range must be fully contained in
-        // one of the parent's namespace-ID ranges.
         for m in mappings {
-            if !range_within_parent(&parent_mappings, m.host_id, m.count) {
+            if !range_within_parent(&parent_guard.forward, m.host_id, m.count) {
                 return Err(UserNsError::PermissionDenied);
             }
         }
@@ -1019,9 +1116,9 @@ impl UserNamespace {
     }
 }
 
-/// Validate and store UID/GID mappings with overlap/overflow checks.
+/// Validate and store UID/GID mappings with O(N log N) overlap/overflow checks.
 fn set_mapping(
-    table: &RwLock<Vec<UidGidMapping>>,
+    table: &RwLock<IdMapTable>,
     flag: &AtomicBool,
     mappings: Vec<UidGidMapping>,
 ) -> Result<(), UserNsError> {
@@ -1032,18 +1129,7 @@ fn set_mapping(
         return Err(UserNsError::MappingAlreadySet);
     }
 
-    // Validate mapping
-    if mappings.is_empty() {
-        return Err(UserNsError::InvalidMapping);
-    }
-
-    if mappings.len() > MAX_MAPPINGS {
-        return Err(UserNsError::TooManyMappings);
-    }
-
-    if let Err(e) = validate_mappings(&mappings) {
-        return Err(e);
-    }
+    let built = validate_and_build_idmap(mappings)?;
 
     // Serialize the final single-write decision with the table publication.
     // A concurrent writer that won the race re-checks the flag while holding
@@ -1052,52 +1138,67 @@ fn set_mapping(
     if flag.load(Ordering::Acquire) {
         return Err(UserNsError::MappingAlreadySet);
     }
-    *guard = mappings;
+    *guard = built;
     flag.store(true, Ordering::Release);
     Ok(())
 }
 
-/// Validate mapping extents for correctness.
-fn validate_mappings(mappings: &[UidGidMapping]) -> Result<(), UserNsError> {
-    for m in mappings {
-        // Count must be non-zero
+/// Validate mapping extents and build sorted forward/reverse lookup tables in O(N log N).
+fn validate_and_build_idmap(mappings: Vec<UidGidMapping>) -> Result<IdMapTable, UserNsError> {
+    if mappings.is_empty() {
+        return Err(UserNsError::InvalidMapping);
+    }
+    if mappings.len() > MAX_MAPPINGS {
+        return Err(UserNsError::TooManyMappings);
+    }
+    for m in &mappings {
         if m.count == 0 {
             return Err(UserNsError::InvalidMapping);
         }
-
-        // Check for overflow in namespace range
         m.ns_id
             .checked_add(m.count)
             .ok_or(UserNsError::InvalidMapping)?;
-
-        // Check for overflow in host range
         m.host_id
             .checked_add(m.count)
             .ok_or(UserNsError::InvalidMapping)?;
     }
 
-    // Check for overlapping extents
-    for i in 0..mappings.len() {
-        for j in (i + 1)..mappings.len() {
-            let a = &mappings[i];
-            let b = &mappings[j];
+    let mut reverse = Vec::new();
+    reverse
+        .try_reserve_exact(mappings.len())
+        .map_err(|_| UserNsError::OutOfMemory)?;
+    reverse.extend_from_slice(&mappings);
 
-            // Check namespace ID range overlap
-            if ranges_overlap(a.ns_id, a.count, b.ns_id, b.count) {
-                return Err(UserNsError::InvalidMapping);
-            }
-
-            // Check host ID range overlap
-            if ranges_overlap(a.host_id, a.count, b.host_id, b.count) {
-                return Err(UserNsError::InvalidMapping);
-            }
+    let mut forward = mappings;
+    forward.sort_unstable_by_key(|m| m.ns_id);
+    for w in forward.windows(2) {
+        if w[0].ns_id + w[0].count > w[1].ns_id {
+            return Err(UserNsError::InvalidMapping);
         }
     }
 
-    Ok(())
+    reverse.sort_unstable_by_key(|m| m.host_id);
+    for w in reverse.windows(2) {
+        if w[0].host_id + w[0].count > w[1].host_id {
+            return Err(UserNsError::InvalidMapping);
+        }
+    }
+
+    Ok(IdMapTable { forward, reverse })
+}
+
+/// Validate mapping extents for correctness.
+#[cfg(test)]
+fn validate_mappings(mappings: &[UidGidMapping]) -> Result<(), UserNsError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(mappings.len())
+        .map_err(|_| UserNsError::OutOfMemory)?;
+    copy.extend_from_slice(mappings);
+    validate_and_build_idmap(copy).map(|_| ())
 }
 
 /// Check if two ranges overlap.
+#[cfg(test)]
 #[inline]
 fn ranges_overlap(start_a: u32, count_a: u32, start_b: u32, count_b: u32) -> bool {
     let end_a = start_a.saturating_add(count_a);
@@ -1105,43 +1206,62 @@ fn ranges_overlap(start_a: u32, count_a: u32, start_b: u32, count_b: u32) -> boo
     start_a < end_b && start_b < end_a
 }
 
-/// Check if a parent-namespace ID range is fully contained within any of the
-/// parent's namespace-ID extents.
+/// Check if a parent-namespace ID range `[parent_id_start, parent_id_start + count)`
+/// is fully covered by the union of contiguous parent `ns_id` extents.
 ///
-/// For a child namespace to map [parent_id_start, parent_id_start + count), the
-/// entire range must fall within one of the parent's `ns_id` ranges. This
-/// prevents a child from naming IDs that are unmapped in its parent.
-///
-/// # Arguments
-///
-/// * `parent_mappings` - Parent namespace's mapping table
-/// * `parent_id_start` - Start of the parent-namespace ID range to check
-/// * `count` - Number of IDs in the range
-///
-/// # Returns
-///
-/// true if the range is fully contained in some parent extent, false otherwise
+/// For example, if a parent maps `0..1` and `1..65537` (from separate subuid
+/// allocations), a child mapping `0..1000` is fully covered across both adjacent
+/// extents, while any gap in the parent's mapped set is rejected.
 fn range_within_parent(
     parent_mappings: &[UidGidMapping],
     parent_id_start: u32,
     count: u32,
 ) -> bool {
-    let parent_id_end = match parent_id_start.checked_add(count) {
-        Some(e) => e,
-        None => return false, // Overflow means invalid range
+    if count == 0 {
+        return false;
+    }
+    let Some(parent_id_end) = parent_id_start.checked_add(count) else {
+        return false;
     };
-
-    // Check if any parent namespace-ID extent fully contains this range.
-    for pm in parent_mappings {
-        let Some(pm_end) = pm.ns_id.checked_add(pm.count) else {
+    let mut cur = parent_id_start;
+    if parent_mappings.windows(2).all(|w| w[0].ns_id <= w[1].ns_id) {
+        let mut idx = parent_mappings.partition_point(|pm| pm.ns_id <= cur);
+        if idx == 0 {
             return false;
-        };
-        if parent_id_start >= pm.ns_id && parent_id_end <= pm_end {
-            return true;
+        }
+        idx -= 1;
+        while cur < parent_id_end {
+            let Some(pm) = parent_mappings.get(idx) else {
+                return false;
+            };
+            let Some(pm_end) = pm.ns_id.checked_add(pm.count) else {
+                return false;
+            };
+            if cur < pm.ns_id || cur >= pm_end {
+                return false;
+            }
+            cur = pm_end;
+            idx += 1;
+        }
+        return true;
+    }
+    while cur < parent_id_end {
+        let mut advanced = false;
+        for pm in parent_mappings {
+            let Some(pm_end) = pm.ns_id.checked_add(pm.count) else {
+                return false;
+            };
+            if cur >= pm.ns_id && cur < pm_end {
+                cur = pm_end;
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            return false;
         }
     }
-
-    false
+    true
 }
 
 // ============================================================================
@@ -1776,5 +1896,272 @@ mod tests {
             ),
             Err(UserNsError::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn multi_extent_340_parse_validate_and_binary_search_roundtrip() {
+        mm::publish_heap_budgets();
+        let root = root_user_namespace();
+        let child = UserNamespace::new_child(root.clone()).expect("child");
+
+        // Build 340 non-overlapping, unsorted extents exceeding 4096 text bytes.
+        let mut text = alloc::string::String::new();
+        for idx in (0..MAX_MAPPINGS as u32).rev() {
+            use core::fmt::Write;
+            let ns_id = idx * 100;
+            let host_id = 100_000 + idx * 200;
+            let _ = writeln!(text, "{} {} 50", ns_id, host_id);
+        }
+        assert!(text.len() > 4096 && text.len() <= MAX_MAPPING_TEXT_BYTES);
+
+        let parsed = parse_mapping_text(text.as_bytes()).expect("parse 340 extents");
+        assert_eq!(parsed.len(), MAX_MAPPINGS);
+        child
+            .set_uid_map_from_parent(parsed, &root, 0, true, true)
+            .expect("set 340 extents");
+
+        // Verify sorted forward output and O(log N) boundary roundtrips.
+        let stored = child.uid_mappings();
+        assert_eq!(stored.len(), MAX_MAPPINGS);
+        assert!(stored.windows(2).all(|w| w[0].ns_id < w[1].ns_id));
+        for idx in [0u32, 1, 169, 170, 339] {
+            let ns_start = idx * 100;
+            let host_start = 100_000 + idx * 200;
+            assert_eq!(child.map_uid_from_ns(ns_start), Some(host_start));
+            assert_eq!(child.map_uid_from_ns(ns_start + 49), Some(host_start + 49));
+            assert_eq!(child.map_uid_from_ns(ns_start + 50), None);
+            assert_eq!(child.map_uid_to_ns(host_start), Some(ns_start));
+            assert_eq!(child.map_uid_to_ns(host_start + 49), Some(ns_start + 49));
+            assert_eq!(child.map_uid_to_ns(host_start + 50), None);
+        }
+
+        // Strict u32::MAX (INVALID_UID) rejection in parse_mapping_text.
+        assert_eq!(
+            parse_mapping_text(b"4294967295 1000 1\n"),
+            Err(UserNsError::InvalidMapping)
+        );
+        assert_eq!(
+            parse_mapping_text(b"0 4294967295 1\n"),
+            Err(UserNsError::InvalidMapping)
+        );
+    }
+
+    #[test]
+    fn nested_multi_extent_parent_containment_across_adjacent_extents() {
+        mm::publish_heap_budgets();
+        let root = root_user_namespace();
+        let parent = UserNamespace::new_child(root.clone()).expect("parent");
+        parent
+            .set_uid_map_from_parent(
+                vec![
+                    UidGidMapping {
+                        ns_id: 0,
+                        host_id: 1000,
+                        count: 1,
+                    },
+                    UidGidMapping {
+                        ns_id: 1,
+                        host_id: 100_000,
+                        count: 65536,
+                    },
+                ],
+                &root,
+                0,
+                true,
+                true,
+            )
+            .expect("parent multi-extent map");
+
+        // Child single range 0..1000 spans parent's adjacent extents [0..1) and [1..65537).
+        let child = UserNamespace::new_child(parent.clone()).expect("child");
+        child
+            .set_uid_map_from_parent(
+                vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 0,
+                    count: 1000,
+                }],
+                &parent,
+                0,
+                true,
+                false,
+            )
+            .expect("adjacent parent extents must cover child range");
+        assert_eq!(child.map_uid_from_ns(0), Some(1000));
+        assert_eq!(child.map_uid_from_ns(1), Some(100_000));
+        assert_eq!(child.map_uid_from_ns(999), Some(100_998));
+        assert_eq!(child.map_uid_to_ns(1000), Some(0));
+        assert_eq!(child.map_uid_to_ns(100_000), Some(1));
+
+        // A gap in parent's mapped range MUST be rejected.
+        let gapped_parent = UserNamespace::new_child(root.clone()).expect("gapped");
+        gapped_parent
+            .set_uid_map_from_parent(
+                vec![
+                    UidGidMapping {
+                        ns_id: 0,
+                        host_id: 1000,
+                        count: 1,
+                    },
+                    UidGidMapping {
+                        ns_id: 2,
+                        host_id: 100_000,
+                        count: 100,
+                    },
+                ],
+                &root,
+                0,
+                true,
+                true,
+            )
+            .expect("gapped parent map");
+        let rejected = UserNamespace::new_child(gapped_parent.clone()).expect("rejected");
+        assert_eq!(
+            rejected.set_uid_map_from_parent(
+                vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 0,
+                    count: 10,
+                }],
+                &gapped_parent,
+                0,
+                true,
+                false,
+            ),
+            Err(UserNsError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn unpriv_still_restricted_while_parent_cap_allows_multi_extent() {
+        mm::publish_heap_budgets();
+        let root = root_user_namespace();
+        let grandparent = UserNamespace::new_child(root.clone()).expect("grandparent");
+        grandparent
+            .set_uid_map_from_parent(
+                vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 100_000,
+                    count: 10_000,
+                }],
+                &root,
+                0,
+                true,
+                true,
+            )
+            .expect("grandparent map");
+        let parent = UserNamespace::new_child(grandparent.clone()).expect("parent");
+        parent
+            .set_uid_map_from_parent(
+                vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 0,
+                    count: 5_000,
+                }],
+                &grandparent,
+                0,
+                true,
+                false,
+            )
+            .expect("parent map");
+
+        let multi = vec![
+            UidGidMapping {
+                ns_id: 0,
+                host_id: 10,
+                count: 1,
+            },
+            UidGidMapping {
+                ns_id: 1,
+                host_id: 100,
+                count: 50,
+            },
+        ];
+
+        // Unprivileged caller in parent or grandparent cannot write multi-extent.
+        let child1 = UserNamespace::new_child(parent.clone()).expect("child1");
+        assert_eq!(
+            child1.set_uid_map_from_parent(multi.clone(), &parent, 10, false, false),
+            Err(UserNsError::PermissionDenied)
+        );
+        assert_eq!(
+            child1.set_uid_map_from_parent(multi.clone(), &grandparent, 10, false, false),
+            Err(UserNsError::PermissionDenied)
+        );
+        // Caller with CAP_SETUID in an ancestor of parent (grandparent) succeeds.
+        assert_eq!(
+            child1.set_uid_map_from_parent(multi.clone(), &grandparent, 0, true, false),
+            Ok(())
+        );
+        // Caller with CAP_SETUID inside target itself still cannot bypass parent restriction.
+        let child2 = UserNamespace::new_child(parent.clone()).expect("child2");
+        assert_eq!(
+            child2.set_uid_map_from_parent(multi, &child2, 0, true, false),
+            Err(UserNsError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn mount_idmap_translation_and_immutability() {
+        mm::publish_heap_budgets();
+        let root = root_user_namespace();
+        // Root user namespace cannot be used for MOUNT_ATTR_IDMAP.
+        assert_eq!(
+            MountIdmap::try_from_user_ns(root.clone()).unwrap_err(),
+            UserNsError::InvalidMapping
+        );
+
+        let ns = UserNamespace::new_child(root.clone()).expect("ns");
+        ns.set_uid_map_from_parent(
+            vec![
+                UidGidMapping {
+                    ns_id: 0,
+                    host_id: 100_000,
+                    count: 1,
+                },
+                UidGidMapping {
+                    ns_id: 1000,
+                    host_id: 200_000,
+                    count: 10,
+                },
+            ],
+            &root,
+            0,
+            true,
+            true,
+        )
+        .expect("uid_map");
+
+        // Snapshot before gid_map is set: uid translations work, gid stays unmapped forever.
+        let idmap = MountIdmap::try_from_user_ns(ns.clone()).expect("idmap");
+        assert_eq!(idmap.map_uid_from_fs(0), Some(100_000));
+        assert_eq!(idmap.map_uid_from_fs(1005), Some(200_005));
+        assert_eq!(idmap.map_uid_from_fs(500), None);
+        assert_eq!(idmap.map_uid_to_fs(100_000), Some(0));
+        assert_eq!(idmap.map_uid_to_fs(200_005), Some(1005));
+        assert_eq!(idmap.map_uid_to_fs(0), None);
+        assert_eq!(idmap.map_gid_from_fs(0), None);
+        assert_eq!(idmap.map_gid_to_fs(100_000), None);
+
+        // Even after gid_map is written later, the already-created MountIdmap stays immutable.
+        ns.set_gid_map_from_parent(
+            vec![UidGidMapping {
+                ns_id: 0,
+                host_id: 100_000,
+                count: 10,
+            }],
+            &root,
+            0,
+            true,
+            true,
+        )
+        .expect("gid_map");
+        assert_eq!(idmap.map_gid_from_fs(0), None);
+        assert_eq!(idmap.map_gid_to_fs(100_000), None);
+
+        // A new MountIdmap created after gid_map sees both maps.
+        let idmap2 = MountIdmap::try_from_user_ns(ns).expect("idmap2");
+        assert_eq!(idmap2.map_gid_from_fs(0), Some(100_000));
+        assert_eq!(idmap2.map_gid_to_fs(100_000), Some(0));
     }
 }

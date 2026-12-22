@@ -205,6 +205,9 @@ pub(crate) struct MountState {
     pub fs_state: Arc<FsWriteState>,
     /// Optional mount source name supplied to `mount(2)` (`None` falls back to `fs_type`).
     pub source: Option<Arc<MountSource>>,
+    /// Immutable mount ID mapping attached via `mount_setattr(MOUNT_ATTR_IDMAP)`
+    /// or `open_tree_attr(MOUNT_ATTR_IDMAP)`.
+    pub idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
     _charge: HeapCharge,
 }
 
@@ -225,6 +228,16 @@ impl MountState {
         propagation: u32,
         fs_state: Arc<FsWriteState>,
         source: Option<Arc<MountSource>>,
+    ) -> Result<Arc<Self>, FsError> {
+        Self::try_new_with_fs_state_and_idmap(flags, propagation, fs_state, source, None)
+    }
+
+    pub(crate) fn try_new_with_fs_state_and_idmap(
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
     ) -> Result<Arc<Self>, FsError> {
         let initial_gate = if (flags & MOUNT_FLAG_RDONLY) != 0 {
             WRITER_GATE_RDONLY
@@ -248,6 +261,7 @@ impl MountState {
             writer_gate: AtomicU64::new(initial_gate),
             fs_state,
             source,
+            idmap,
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
@@ -306,6 +320,35 @@ impl Mount {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_with_root_fs_state_and_idmap(
+        fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let id = NEXT_MOUNT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| FsError::NoSpace)?;
+        Self::try_represent_with_root_fs_state_and_idmap(
+            id,
+            fs,
+            root,
+            covered,
+            flags,
+            propagation,
+            fs_state,
+            source,
+            idmap,
+            retirement,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new_with_root_and_fs_state(
         fs: Arc<dyn FileSystem>,
         root: Arc<dyn Inode>,
@@ -316,11 +359,7 @@ impl Mount {
         source: Option<Arc<MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
-        let id = NEXT_MOUNT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| FsError::NoSpace)?;
-        Self::try_represent_with_root_and_fs_state(
-            id,
+        Self::try_new_with_root_fs_state_and_idmap(
             fs,
             root,
             covered,
@@ -328,6 +367,7 @@ impl Mount {
             propagation,
             fs_state,
             source,
+            None,
             retirement,
         )
     }
@@ -378,6 +418,29 @@ impl Mount {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_represent_with_root_fs_state_and_idmap(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
+        covered: Option<&ResolvedPath>,
+        flags: u64,
+        propagation: u32,
+        fs_state: Arc<FsWriteState>,
+        source: Option<Arc<MountSource>>,
+        idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let state = MountState::try_new_with_fs_state_and_idmap(
+            flags,
+            propagation,
+            fs_state,
+            source,
+            idmap,
+        )?;
+        Self::try_represent_with_root_and_state(id, fs, root, covered, state, retirement)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_represent_with_root_and_fs_state(
         id: u64,
         fs: Arc<dyn FileSystem>,
@@ -389,8 +452,18 @@ impl Mount {
         source: Option<Arc<MountSource>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
-        let state = MountState::try_new_with_fs_state(flags, propagation, fs_state, source)?;
-        Self::try_represent_with_root_and_state(id, fs, root, covered, state, retirement)
+        Self::try_represent_with_root_fs_state_and_idmap(
+            id,
+            fs,
+            root,
+            covered,
+            flags,
+            propagation,
+            fs_state,
+            source,
+            None,
+            retirement,
+        )
     }
 
     pub(crate) fn try_represent_with_fs_state(
@@ -465,6 +538,64 @@ impl Mount {
     #[inline]
     pub(crate) fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
+    }
+
+    #[inline]
+    pub(crate) fn is_idmapped(&self) -> bool {
+        self.state.idmap.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn idmap(&self) -> Option<&Arc<kernel_core::user_namespace::MountIdmap>> {
+        self.state.idmap.as_ref()
+    }
+
+    /// Translate an on-disk filesystem UID into this mount's host VFS UID (`vfsuid`).
+    #[inline]
+    pub(crate) fn map_uid_from_fs(&self, fs_uid: u32) -> Option<u32> {
+        match &self.state.idmap {
+            Some(idmap) => idmap.map_uid_from_fs(fs_uid),
+            None => Some(fs_uid),
+        }
+    }
+
+    /// Translate an on-disk filesystem GID into this mount's host VFS GID (`vfsgid`).
+    #[inline]
+    pub(crate) fn map_gid_from_fs(&self, fs_gid: u32) -> Option<u32> {
+        match &self.state.idmap {
+            Some(idmap) => idmap.map_gid_from_fs(fs_gid),
+            None => Some(fs_gid),
+        }
+    }
+
+    /// Translate a host VFS UID (`vfsuid`) into an on-disk filesystem UID.
+    #[inline]
+    pub(crate) fn map_uid_to_fs(&self, host_uid: u32) -> Option<u32> {
+        match &self.state.idmap {
+            Some(idmap) => idmap.map_uid_to_fs(host_uid),
+            None => Some(host_uid),
+        }
+    }
+
+    /// Translate a host VFS GID (`vfsgid`) into an on-disk filesystem GID.
+    #[inline]
+    pub(crate) fn map_gid_to_fs(&self, host_gid: u32) -> Option<u32> {
+        match &self.state.idmap {
+            Some(idmap) => idmap.map_gid_to_fs(host_gid),
+            None => Some(host_gid),
+        }
+    }
+
+    /// Translate `Stat.{uid, gid}` from filesystem IDs into mount-view host VFS IDs,
+    /// using `u32::MAX` (`INVALID_UID`/`INVALID_GID`) as the sentinel for unmapped IDs
+    /// (translated to `65534` at the syscall ABI boundary).
+    #[inline]
+    pub(crate) fn map_stat_from_fs(&self, mut stat: crate::types::Stat) -> crate::types::Stat {
+        if let Some(idmap) = &self.state.idmap {
+            stat.uid = idmap.map_uid_from_fs(stat.uid).unwrap_or(u32::MAX);
+            stat.gid = idmap.map_gid_from_fs(stat.gid).unwrap_or(u32::MAX);
+        }
+        stat
     }
 
     #[inline]
@@ -1186,7 +1317,7 @@ impl NamespaceMountTable {
                     }
                     (Some(_), None) => return Err(FsError::Invalid),
                 };
-                let cloned = Mount::try_represent_with_root_and_fs_state(
+                let cloned = Mount::try_represent_with_root_fs_state_and_idmap(
                     cur_id,
                     src_mount.fs.clone(),
                     src_mount.root.clone(),
@@ -1195,6 +1326,7 @@ impl NamespaceMountTable {
                     src_mount.propagation(),
                     Arc::clone(&src_mount.state.fs_state),
                     src_mount.state.source.clone(),
+                    src_mount.state.idmap.clone(),
                     retirement,
                 )?;
                 let src_pg = src_mount.peer_group();
@@ -1486,6 +1618,7 @@ fn rcu_walk_components(
     parent_out: Option<&mut Option<Arc<dyn Inode>>>,
 ) -> RcuWalkOutcome {
     if mount.is_detached()
+        || mount.is_idmapped()
         || mount.fs.is_userspace_blocking()
         || mount.fs.vfs_cache_mode() == crate::traits::VfsCacheMode::Disabled
         || !mount.fs.is_cache_healthy()
@@ -2399,7 +2532,14 @@ fn cross_down_in_view(
         if no_xdev {
             return Err(FsError::CrossDev);
         }
-        if path.inode.is_dir() && !context.permits_dac(&path.inode.dac_meta()?, false, false, true)
+        if path.inode.is_dir()
+            && !context.permits_dac_on_mount(
+                &path.mount,
+                &path.inode.dac_meta()?,
+                false,
+                false,
+                true,
+            )
         {
             return Err(FsError::PermDenied);
         }
@@ -2543,7 +2683,7 @@ fn cross_down_with_locks(
             if path.inode.is_dir() {
                 let blocking = path.mount.fs.is_userspace_blocking();
                 let dac = locks.with_released_if(blocking, || path.inode.dac_meta())?;
-                if !context.permits_dac(&dac, false, false, true) {
+                if !context.permits_dac_on_mount(&path.mount, &dac, false, false, true) {
                     return Err(FsError::PermDenied);
                 }
             }
@@ -2605,7 +2745,7 @@ fn cross_down_with_locks(
                 if path.inode.is_dir() {
                     let blocking = path.mount.fs.is_userspace_blocking();
                     let dac = locks.with_released_if(blocking, || path.inode.dac_meta())?;
-                    if !context.permits_dac(&dac, false, false, true) {
+                    if !context.permits_dac_on_mount(&path.mount, &dac, false, false, true) {
                         return Err(FsError::PermDenied);
                     }
                 }
@@ -3238,6 +3378,9 @@ fn resolve_from_start_fast_tracked(
     euid: u32,
     egid: u32,
 ) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
+    if current.mount.is_idmapped() {
+        return Ok(None);
+    }
     current.mount.clear_expire_mark();
     let mut all_static = is_static_topology_fs(&current.mount.fs);
     let mut all_volatile = current.mount.fs.is_volatile_noop_fsync();
@@ -3354,7 +3497,7 @@ fn resolve_from_start_fast_tracked(
                     }
                     mount.clear_expire_mark();
                     current = mount.root(view.epoch);
-                    if current.mount.fs.is_userspace_blocking() {
+                    if current.mount.is_idmapped() || current.mount.fs.is_userspace_blocking() {
                         return Ok(None);
                     }
                     all_static &= is_static_topology_fs(&current.mount.fs);
@@ -3404,7 +3547,7 @@ pub(crate) fn resolve_parent_abs_root_fast<'a>(
     else {
         return Ok(None);
     };
-    if parent.mount.fs.is_userspace_blocking() {
+    if parent.mount.is_idmapped() || parent.mount.fs.is_userspace_blocking() {
         return Ok(None);
     }
     if !parent.inode.is_dir() {
@@ -4346,7 +4489,7 @@ fn resolve_at_inner(
         let cur_blocking = current.mount.fs.is_userspace_blocking();
         {
             let dac = locks.with_released_if(cur_blocking, || current.inode.dac_meta())?;
-            if !context.permits_dac(&dac, false, false, true) {
+            if !context.permits_dac_on_mount(&current.mount, &dac, false, false, true) {
                 return Err(FsError::PermDenied);
             }
         }
@@ -4506,7 +4649,13 @@ fn resolve_at_inner(
                         .with_released_if(next.mount.fs.is_userspace_blocking(), || {
                             next.inode.stat()
                         })?;
-                    if Some(sym_stat.uid) != context.fsuid && sym_stat.uid != dir_stat.uid {
+                    let dir_uid = current.mount.map_uid_from_fs(dir_stat.uid);
+                    let sym_uid = next.mount.map_uid_from_fs(sym_stat.uid);
+                    let allowed = match sym_uid {
+                        Some(suid) => context.fsuid == Some(suid) || dir_uid == Some(suid),
+                        None => false,
+                    };
+                    if !allowed {
                         return Err(FsError::PermDenied);
                     }
                 }
@@ -4818,7 +4967,7 @@ pub(crate) fn resolve_parent_at_locks(
     }
     let blocking = parent.mount.fs.is_userspace_blocking();
     let st = locks.with_released_if(blocking, || parent.inode.stat())?;
-    if !context.permits(&st, false, false, true) {
+    if !context.permits_on_mount(&parent.mount, &st, false, false, true) {
         return Err(FsError::PermDenied);
     }
     Ok((parent, crate::types::try_dirent_name(name)?, trailing))

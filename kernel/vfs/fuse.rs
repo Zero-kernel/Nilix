@@ -458,6 +458,10 @@ impl FileSystem for FuseFs {
         "fuse"
     }
 
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn is_inherently_readonly(&self) -> bool {
         self.opts.readonly
     }

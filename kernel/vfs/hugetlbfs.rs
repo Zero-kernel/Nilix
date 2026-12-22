@@ -141,6 +141,10 @@ impl FileSystem for HugeTlbFs {
         "hugetlbfs"
     }
 
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }

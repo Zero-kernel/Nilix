@@ -1593,6 +1593,10 @@ impl FileSystem for SquashFs {
         "squashfs"
     }
 
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn is_inherently_readonly(&self) -> bool {
         true
     }

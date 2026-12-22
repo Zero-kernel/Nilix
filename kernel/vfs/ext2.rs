@@ -18890,6 +18890,10 @@ impl Ext2Fs {
 }
 
 impl FileSystem for Ext2Fs {
+    fn supports_idmap(&self) -> bool {
+        true
+    }
+
     fn statfs(&self) -> Result<crate::types::FsStat, FsError> {
         self.ensure_io_healthy()?;
         let sb = self.superblock.read();
