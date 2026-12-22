@@ -2922,6 +2922,57 @@ struct MqNotifyReg {
     mm_exec_gen: u64,
     notify_type: i32,
     signo: i32,
+    sival: u64,
+}
+
+/// Deliver a one-shot `mq_notify(SIGEV_SIGNAL)` notification carrying
+/// `SI_MESGQ`, `sigev_value`, and namespace-translated sender PID/UID while
+/// enforcing the recipient's `RLIMIT_SIGPENDING`.
+fn fire_mq_notify_signal(reg: MqNotifyReg) {
+    let Ok(sig) = crate::signal::Signal::from_raw(reg.signo) else {
+        return;
+    };
+    if reg.group_id == 0 {
+        return;
+    }
+    let sender_info = crate::process::current_pid()
+        .and_then(crate::process::get_process)
+        .map(|sarc| {
+            let s = sarc.lock();
+            let host_uid = s.sigpending_host_uid();
+            (s.tgid, host_uid)
+        });
+    let (visible_pid, visible_uid) = match (sender_info, crate::process::get_process(reg.tgid)) {
+        (Some((sender_tgid, sender_host_uid)), Some(tarc)) => {
+            let t = tarc.lock();
+            if t.thread_group.id() != reg.group_id {
+                return;
+            }
+            let pid = crate::pid_namespace::owning_namespace(&t.pid_ns_chain)
+                .map_or(sender_tgid, |ns| {
+                    crate::pid_namespace::pid_in_namespace(&ns, sender_tgid).unwrap_or(0)
+                });
+            let uid = t.user_ns.map_uid_to_ns(sender_host_uid).unwrap_or(65534);
+            (pid as i32, uid)
+        }
+        _ => (0, 0),
+    };
+    let info = crate::signal::SigInfo {
+        signo: sig.as_i32(),
+        errno: 0,
+        code: crate::signal::SI_MESGQ,
+        pid: visible_pid,
+        uid: visible_uid,
+        value: reg.sival,
+        addr: 0,
+    };
+    let _ = crate::signal::send_signal_kernel_with_info_for_identity_rlimit(
+        reg.tgid,
+        sig,
+        info,
+        reg.group_id,
+        Some(reg.mm_exec_gen),
+    );
 }
 
 struct PosixMqInner {
@@ -3527,7 +3578,7 @@ impl PosixMq {
         if prio >= MQ_PRIO_MAX {
             return Some(Err(SyscallError::EINVAL));
         }
-        let mut notify_sig: Option<(usize, u64, u64, i32)> = None;
+        let mut notify_sig: Option<MqNotifyReg> = None;
         {
             let mut inner = self.inner.lock();
             if payload.len() > inner.msgsize {
@@ -3565,7 +3616,7 @@ impl PosixMq {
                         |v| Some(v.saturating_sub(1)),
                     );
                     if reg.notify_type == SIGEV_SIGNAL && reg.signo > 0 {
-                        notify_sig = Some((reg.tgid, reg.group_id, reg.mm_exec_gen, reg.signo));
+                        notify_sig = Some(reg);
                     }
                 }
             }
@@ -3578,17 +3629,8 @@ impl PosixMq {
         if wait_key::has_active_waiters() {
             wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
         }
-        if let Some((target_tgid, group_id, mm_exec_gen, signo)) = notify_sig {
-            if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
-                if group_id != 0 {
-                    let _ = crate::signal::send_signal_kernel_for_identity(
-                        target_tgid,
-                        sig,
-                        group_id,
-                        Some(mm_exec_gen),
-                    );
-                }
-            }
+        if let Some(reg) = notify_sig {
+            fire_mq_notify_signal(reg);
         }
         Some(Ok(()))
     }
@@ -3608,7 +3650,7 @@ impl PosixMq {
 
         loop {
             let wait_epoch = self.tx_wait.wake_epoch();
-            let mut notify_sig: Option<(usize, u64, u64, i32)> = None;
+            let mut notify_sig: Option<MqNotifyReg> = None;
             {
                 let mut inner = self.inner.lock();
                 if payload.len() > inner.msgsize {
@@ -3636,8 +3678,7 @@ impl PosixMq {
                                 |v| Some(v.saturating_sub(1)),
                             );
                             if reg.notify_type == SIGEV_SIGNAL && reg.signo > 0 {
-                                notify_sig =
-                                    Some((reg.tgid, reg.group_id, reg.mm_exec_gen, reg.signo));
+                                notify_sig = Some(reg);
                             }
                         }
                     }
@@ -3650,17 +3691,8 @@ impl PosixMq {
                     if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
-                    if let Some((target_tgid, group_id, mm_exec_gen, signo)) = notify_sig {
-                        if let Ok(sig) = crate::signal::Signal::from_raw(signo) {
-                            if group_id != 0 {
-                                let _ = crate::signal::send_signal_kernel_for_identity(
-                                    target_tgid,
-                                    sig,
-                                    group_id,
-                                    Some(mm_exec_gen),
-                                );
-                            }
-                        }
+                    if let Some(reg) = notify_sig {
+                        fire_mq_notify_signal(reg);
                     }
                     return Ok(());
                 }
@@ -3820,6 +3852,7 @@ impl PosixMq {
                     mm_exec_gen,
                     notify_type: ev.sigev_notify,
                     signo: ev.sigev_signo,
+                    sival: ev.sigev_value,
                 });
                 let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
                     Ordering::AcqRel,

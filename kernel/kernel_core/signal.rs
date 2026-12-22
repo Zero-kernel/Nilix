@@ -212,6 +212,7 @@ impl Signal {
 pub const SI_USER: i32 = 0;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
+pub const SI_MESGQ: i32 = -3;
 pub const SI_TKILL: i32 = -6;
 pub const SI_KERNEL: i32 = 0x80;
 
@@ -478,6 +479,291 @@ impl SigInfo {
 
 const RT_SIGQUEUE_OVERFLOW_CAP: usize = MAX_QUEUED_RT_SIGNALS - 1;
 
+// ============================================================================
+// Per-host-UID `RLIMIT_SIGPENDING` lock-free accounting
+// ============================================================================
+
+/// Sentinel `charge_slot` marking an uncharged `QueuedSigEntry` / `InlineSigSlot`.
+pub(crate) const SIGPENDING_UNCHARGED: u16 = u16::MAX;
+const SIGPENDING_MAX_UID_SLOTS: usize = 1024;
+const SIGPENDING_UNUSED_UID: u32 = u32::MAX;
+
+struct SigPendingUidSlot {
+    uid: core::sync::atomic::AtomicU32,
+    count: core::sync::atomic::AtomicU32,
+}
+
+impl SigPendingUidSlot {
+    const fn empty() -> Self {
+        Self {
+            uid: core::sync::atomic::AtomicU32::new(SIGPENDING_UNUSED_UID),
+            count: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+static SIGPENDING_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+static SIGPENDING_SLOT_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static SIGPENDING_SLOTS: [SigPendingUidSlot; SIGPENDING_MAX_UID_SLOTS] =
+    [const { SigPendingUidSlot::empty() }; SIGPENDING_MAX_UID_SLOTS];
+
+#[inline]
+fn with_sigpending_alloc_lock<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let _guard = SIGPENDING_ALLOC_LOCK.lock();
+            f()
+        })
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _guard = SIGPENDING_ALLOC_LOCK.lock();
+        f()
+    }
+}
+
+/// Locate or lazily register the per-host-UID slot for `host_uid`.
+/// Fast path is completely lock-free (Acquire scan up to high-water mark).
+fn find_or_register_sigpending_slot(host_uid: u32) -> Option<u16> {
+    let uid = if host_uid == SIGPENDING_UNUSED_UID {
+        65534
+    } else {
+        host_uid
+    };
+    let len = SIGPENDING_SLOT_COUNT
+        .load(Ordering::Acquire)
+        .min(SIGPENDING_MAX_UID_SLOTS);
+    for (idx, slot) in SIGPENDING_SLOTS.iter().enumerate().take(len) {
+        if slot.uid.load(Ordering::Acquire) == uid {
+            return Some(idx as u16);
+        }
+    }
+    with_sigpending_alloc_lock(|| {
+        let cur_len = SIGPENDING_SLOT_COUNT
+            .load(Ordering::Acquire)
+            .min(SIGPENDING_MAX_UID_SLOTS);
+        for (idx, slot) in SIGPENDING_SLOTS.iter().enumerate().take(cur_len) {
+            if slot.uid.load(Ordering::Acquire) == uid {
+                return Some(idx as u16);
+            }
+        }
+        if cur_len >= SIGPENDING_MAX_UID_SLOTS {
+            return None;
+        }
+        SIGPENDING_SLOTS[cur_len].uid.store(uid, Ordering::Release);
+        SIGPENDING_SLOT_COUNT.store(cur_len + 1, Ordering::Release);
+        Some(cur_len as u16)
+    })
+}
+
+/// Charge one queued signal slot against `host_uid`'s `RLIMIT_SIGPENDING` budget.
+///
+/// When `override_rlimit` is `false`, fails closed with `SignalError::QueueFull`
+/// if `current_count >= rlim_cur` (including `rlim_cur == 0`) or if the UID
+/// accounting table is saturated. When `override_rlimit` is `true` (kernel-
+/// authoritative signals like `SI_KERNEL` / synchronous faults / `SIGCHLD`),
+/// still increments the UID's count when a slot is available so user-queued
+/// signals account for it, without ever rejecting the kernel signal.
+pub(crate) fn try_charge_sigpending(
+    host_uid: u32,
+    rlim_cur: u64,
+    override_rlimit: bool,
+) -> Result<u16, SignalError> {
+    let Some(slot_idx) = find_or_register_sigpending_slot(host_uid) else {
+        return if override_rlimit {
+            Ok(SIGPENDING_UNCHARGED)
+        } else {
+            Err(SignalError::QueueFull)
+        };
+    };
+    let counter = &SIGPENDING_SLOTS[slot_idx as usize].count;
+    let res = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        if !override_rlimit && (cur as u64) >= rlim_cur {
+            None
+        } else {
+            cur.checked_add(1)
+        }
+    });
+    match res {
+        Ok(_) => Ok(slot_idx),
+        Err(_) if override_rlimit => Ok(SIGPENDING_UNCHARGED),
+        Err(_) => Err(SignalError::QueueFull),
+    }
+}
+
+/// Release one previously charged `RLIMIT_SIGPENDING` slot (lock-free, IRQ-safe).
+#[inline]
+pub(crate) fn uncharge_sigpending(slot: u16) {
+    if slot == SIGPENDING_UNCHARGED {
+        return;
+    }
+    let idx = slot as usize;
+    if idx < SIGPENDING_MAX_UID_SLOTS {
+        let prev = SIGPENDING_SLOTS[idx]
+            .count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        debug_assert!(
+            prev > 0,
+            "RLIMIT_SIGPENDING counter underflow on slot {idx}"
+        );
+    }
+}
+
+/// Hosted test helper returning the current queued-signal charge for `host_uid`.
+#[cfg(test)]
+pub(crate) fn uid_sigpending_count(host_uid: u32) -> u32 {
+    let uid = if host_uid == SIGPENDING_UNUSED_UID {
+        65534
+    } else {
+        host_uid
+    };
+    let len = SIGPENDING_SLOT_COUNT
+        .load(Ordering::Acquire)
+        .min(SIGPENDING_MAX_UID_SLOTS);
+    for slot in SIGPENDING_SLOTS.iter().take(len) {
+        if slot.uid.load(Ordering::Acquire) == uid {
+            return slot.count.load(Ordering::Acquire);
+        }
+    }
+    0
+}
+
+/// RAII-owned queued signal entry tying a [`SigInfo`] payload to its optional
+/// per-host-UID `RLIMIT_SIGPENDING` charge slot.
+///
+/// Intentionally non-`Copy` / non-`Clone`: transferring the entry between
+/// `ThreadGroup::shared_rt_sigqueue`, `Process::rt_sigqueue`, and `signalfd`
+/// rollback buffers preserves the exact charge with zero double-charging or
+/// leaks; dropping the entry (on delivery, discard, or task exit) releases the
+/// charge automatically.
+#[derive(Debug)]
+pub(crate) struct QueuedSigEntry {
+    info: SigInfo,
+    charge_slot: u16,
+}
+
+impl QueuedSigEntry {
+    #[inline]
+    pub(crate) const fn uncharged(info: SigInfo) -> Self {
+        Self {
+            info,
+            charge_slot: SIGPENDING_UNCHARGED,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn charged(info: SigInfo, charge_slot: u16) -> Self {
+        Self { info, charge_slot }
+    }
+
+    #[inline]
+    pub(crate) const fn info(&self) -> SigInfo {
+        self.info
+    }
+
+    /// Consume this entry (releasing any `RLIMIT_SIGPENDING` charge) and
+    /// return its [`SigInfo`] payload.
+    #[inline]
+    pub(crate) fn into_info(self) -> SigInfo {
+        let info = self.info;
+        drop(self);
+        info
+    }
+
+    /// Disarm the RAII drop and return `(info, charge_slot)` for transfer into
+    /// [`InlineSigSlot`].
+    #[inline]
+    fn into_parts(mut self) -> (SigInfo, u16) {
+        let info = self.info;
+        let slot = self.charge_slot;
+        self.charge_slot = SIGPENDING_UNCHARGED;
+        (info, slot)
+    }
+}
+
+impl Drop for QueuedSigEntry {
+    fn drop(&mut self) {
+        if self.charge_slot != SIGPENDING_UNCHARGED {
+            uncharge_sigpending(self.charge_slot);
+            self.charge_slot = SIGPENDING_UNCHARGED;
+        }
+    }
+}
+
+/// Packed 40-byte inline slot storing `SigInfo` plus `charge_slot` inside the
+/// 4-byte alignment gap after `uid: u32`, keeping [`RtSigQueue`] at 48 bytes.
+#[derive(Debug)]
+struct InlineSigSlot {
+    signo: i32,
+    errno: i32,
+    code: i32,
+    pid: i32,
+    uid: u32,
+    charge_slot: u16,
+    _pad: u16,
+    value: u64,
+    addr: u64,
+}
+
+impl InlineSigSlot {
+    const EMPTY: Self = Self {
+        signo: 0,
+        errno: 0,
+        code: 0,
+        pid: 0,
+        uid: 0,
+        charge_slot: SIGPENDING_UNCHARGED,
+        _pad: 0,
+        value: 0,
+        addr: 0,
+    };
+
+    #[inline]
+    fn from_entry(entry: QueuedSigEntry) -> Self {
+        let (info, charge_slot) = entry.into_parts();
+        Self {
+            signo: info.signo,
+            errno: info.errno,
+            code: info.code,
+            pid: info.pid,
+            uid: info.uid,
+            charge_slot,
+            _pad: 0,
+            value: info.value,
+            addr: info.addr,
+        }
+    }
+
+    #[inline]
+    const fn to_siginfo(&self) -> SigInfo {
+        SigInfo {
+            signo: self.signo,
+            errno: self.errno,
+            code: self.code,
+            pid: self.pid,
+            uid: self.uid,
+            value: self.value,
+            addr: self.addr,
+        }
+    }
+
+    #[inline]
+    fn take_entry(&mut self) -> Option<QueuedSigEntry> {
+        if self.signo == 0 {
+            return None;
+        }
+        let info = self.to_siginfo();
+        let slot = self.charge_slot;
+        *self = Self::EMPTY;
+        Some(QueuedSigEntry::charged(info, slot))
+    }
+}
+
 /// Lazy overflow storage for queued signals beyond the 1 inline slot.
 /// Allocated fallibly via `Box::try_new` + `AdmittedVec` (`HeapClass::CoreProcess`)
 /// only when a process actually queues `2..=MAX_QUEUED_RT_SIGNALS` simultaneous
@@ -485,7 +771,7 @@ const RT_SIGQUEUE_OVERFLOW_CAP: usize = MAX_QUEUED_RT_SIGNALS - 1;
 /// charging every overflow entry against `HeapAdmission`.
 #[derive(Debug)]
 struct RtSigQueueOverflow {
-    entries: mm::AdmittedVec<SigInfo>,
+    entries: mm::AdmittedVec<QueuedSigEntry>,
 }
 
 /// Compact bounded FIFO queue of pending signal payloads (48 bytes inline).
@@ -493,10 +779,12 @@ struct RtSigQueueOverflow {
 /// Stores the first pending payload inline (zero heap allocation for normal
 /// single-signal delivery and IRQ claims) and lazily allocates a fallibly
 /// growing admitted overflow vector only when `2..=[MAX_QUEUED_RT_SIGNALS]`
-/// signals are simultaneously queued.
+/// signals are simultaneously queued. Every entry carries its optional
+/// `RLIMIT_SIGPENDING` charge token via RAII so delivery, discard, and queue
+/// teardown never leak UID quota.
 #[derive(Debug)]
 pub struct RtSigQueue {
-    first: SigInfo,
+    first: InlineSigSlot,
     overflow: Option<alloc::boxed::Box<RtSigQueueOverflow>>,
 }
 
@@ -505,10 +793,16 @@ const _: () = assert!(
     "RtSigQueue must stay compact inside Process/ThreadGroup to preserve PCB heap admission budgets"
 );
 
+impl Drop for RtSigQueue {
+    fn drop(&mut self) {
+        let _ = self.first.take_entry();
+    }
+}
+
 impl RtSigQueue {
     pub const fn new() -> Self {
         Self {
-            first: SigInfo::EMPTY,
+            first: InlineSigSlot::EMPTY,
             overflow: None,
         }
     }
@@ -527,46 +821,140 @@ impl RtSigQueue {
         self.first.signo == 0
     }
 
-    /// Append `info` in FIFO order. Returns `Err(())` if the bounded queue is
-    /// full or if fallible heap-admitted overflow allocation fails (OOM).
+    /// Append an uncharged `info` in FIFO order. Returns `Err(())` if the
+    /// bounded queue is full or if fallible heap-admitted overflow allocation
+    /// fails (OOM).
     pub fn push(&mut self, info: SigInfo) -> Result<(), ()> {
+        self.push_entry(QueuedSigEntry::uncharged(info))
+            .map_err(|_| ())
+    }
+
+    /// Append a [`QueuedSigEntry`] in FIFO order. Returns `Err(entry)` (keeping
+    /// its charge intact for caller handling or automatic Drop uncharge) if the
+    /// queue is full or allocation fails.
+    pub(crate) fn push_entry(&mut self, entry: QueuedSigEntry) -> Result<(), QueuedSigEntry> {
+        if entry.info.signo == 0 {
+            return Err(entry);
+        }
         if self.first.signo == 0 {
-            self.first = info;
+            self.first = InlineSigSlot::from_entry(entry);
             return Ok(());
         }
         if let Some(ov) = self.overflow.as_mut() {
             if ov.entries.len() >= RT_SIGQUEUE_OVERFLOW_CAP {
-                return Err(());
+                return Err(entry);
             }
-            ov.entries.try_reserve(1).map_err(|_| ())?;
-            ov.entries.push_reserved(info).map_err(|_| ())?;
-            return Ok(());
+            if ov.entries.try_reserve(1).is_err() {
+                return Err(entry);
+            }
+            return ov.entries.push_reserved(entry).map_err(|e| e);
         }
         let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        entries.try_reserve(4).map_err(|_| ())?;
-        entries.push_reserved(info).map_err(|_| ())?;
-        let slab = alloc::boxed::Box::try_new(RtSigQueueOverflow { entries }).map_err(|_| ())?;
+        if entries.try_reserve(4).is_err() {
+            return Err(entry);
+        }
+        let Ok(mut slab) = alloc::boxed::Box::try_new(RtSigQueueOverflow { entries }) else {
+            return Err(entry);
+        };
+        if let Err(entry) = slab.entries.push_reserved(entry) {
+            return Err(entry);
+        }
         self.overflow = Some(slab);
         Ok(())
     }
 
-    /// Append `info` in FIFO order without allocating (IRQ-safe: uses the inline
-    /// slot or spare capacity in an already-allocated overflow buffer, returning
-    /// `Err(())` otherwise).
-    pub fn push_no_alloc(&mut self, info: SigInfo) -> Result<(), ()> {
+    /// Charge `RLIMIT_SIGPENDING` for `host_uid` and append `info` in FIFO order.
+    /// Automatically uncharges on queue-full or OOM failure.
+    pub(crate) fn push_charged(
+        &mut self,
+        info: SigInfo,
+        host_uid: u32,
+        rlim_cur: u64,
+        override_rlimit: bool,
+    ) -> Result<(), SignalError> {
+        if info.signo == 0 {
+            return Err(SignalError::InvalidSignal);
+        }
+        if self.len() >= MAX_QUEUED_RT_SIGNALS {
+            return Err(SignalError::QueueFull);
+        }
+        let slot = try_charge_sigpending(host_uid, rlim_cur, override_rlimit)?;
+        let entry = QueuedSigEntry::charged(info, slot);
+        self.push_entry(entry).map_err(|_| SignalError::QueueFull)
+    }
+
+    /// Prepend `entry` at the **head** of the FIFO queue (used for `signalfd`
+    /// `EFAULT` rollback so rolled-back signals preserve exact FIFO order and
+    /// `RLIMIT_SIGPENDING` charges).
+    pub(crate) fn push_front_entry(&mut self, entry: QueuedSigEntry) -> Result<(), QueuedSigEntry> {
+        if entry.info.signo == 0 {
+            return Err(entry);
+        }
         if self.first.signo == 0 {
-            self.first = info;
+            self.first = InlineSigSlot::from_entry(entry);
+            return Ok(());
+        }
+        if self.len() >= MAX_QUEUED_RT_SIGNALS {
+            return Err(entry);
+        }
+        if let Some(ov) = self.overflow.as_mut() {
+            if ov.entries.len() >= RT_SIGQUEUE_OVERFLOW_CAP || ov.entries.try_reserve(1).is_err() {
+                return Err(entry);
+            }
+            let Some(old_first) = self.first.take_entry() else {
+                self.first = InlineSigSlot::from_entry(entry);
+                return Ok(());
+            };
+            self.first = InlineSigSlot::from_entry(entry);
+            let _ = ov.entries.push_reserved(old_first);
+            ov.entries.as_mut_slice().rotate_right(1);
+            return Ok(());
+        }
+        let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if entries.try_reserve(4).is_err() {
+            return Err(entry);
+        }
+        let Ok(mut slab) = alloc::boxed::Box::try_new(RtSigQueueOverflow { entries }) else {
+            return Err(entry);
+        };
+        let Some(old_first) = self.first.take_entry() else {
+            self.first = InlineSigSlot::from_entry(entry);
+            return Ok(());
+        };
+        self.first = InlineSigSlot::from_entry(entry);
+        let _ = slab.entries.push_reserved(old_first);
+        self.overflow = Some(slab);
+        Ok(())
+    }
+
+    /// Append an uncharged `info` in FIFO order without allocating (IRQ-safe).
+    pub fn push_no_alloc(&mut self, info: SigInfo) -> Result<(), ()> {
+        self.push_entry_no_alloc(QueuedSigEntry::uncharged(info))
+            .map_err(|_| ())
+    }
+
+    /// Append a [`QueuedSigEntry`] in FIFO order without allocating (IRQ-safe:
+    /// uses the inline slot or spare capacity in an already-allocated overflow
+    /// buffer, returning `Err(entry)` otherwise).
+    pub(crate) fn push_entry_no_alloc(
+        &mut self,
+        entry: QueuedSigEntry,
+    ) -> Result<(), QueuedSigEntry> {
+        if entry.info.signo == 0 {
+            return Err(entry);
+        }
+        if self.first.signo == 0 {
+            self.first = InlineSigSlot::from_entry(entry);
             return Ok(());
         }
         let Some(ov) = self.overflow.as_mut() else {
-            return Err(());
+            return Err(entry);
         };
         if ov.entries.len() >= RT_SIGQUEUE_OVERFLOW_CAP || ov.entries.len() >= ov.entries.capacity()
         {
-            return Err(());
+            return Err(entry);
         }
-        ov.entries.push_reserved(info).map_err(|_| ())?;
-        Ok(())
+        ov.entries.push_reserved(entry)
     }
 
     /// Return the oldest queued payload for `signal` without removing it.
@@ -576,44 +964,50 @@ impl RtSigQueue {
             return None;
         }
         if self.first.signo == target {
-            return Some(self.first);
+            return Some(self.first.to_siginfo());
         }
         self.overflow
             .as_ref()?
             .entries
             .iter()
-            .copied()
-            .find(|e| e.signo == target)
+            .find(|e| e.info.signo == target)
+            .map(|e| e.info)
     }
 
-    /// Remove and return the oldest queued payload for `signal`, preserving FIFO
-    /// order of all remaining entries.
-    pub fn pop(&mut self, signal: Signal) -> Option<SigInfo> {
+    /// Remove and return the oldest queued [`QueuedSigEntry`] for `signal`
+    /// without releasing its `RLIMIT_SIGPENDING` charge, preserving FIFO order
+    /// of all remaining entries.
+    pub(crate) fn pop_entry(&mut self, signal: Signal) -> Option<QueuedSigEntry> {
         let target = signal.as_i32();
         if self.first.signo == 0 {
             return None;
         }
         if self.first.signo == target {
-            let item = self.first;
+            let item = self.first.take_entry()?;
             if let Some(ov) = self.overflow.as_mut() {
                 if let Some(next_first) = ov.entries.remove(0) {
-                    self.first = next_first;
+                    self.first = InlineSigSlot::from_entry(next_first);
                     if ov.entries.is_empty() {
                         self.overflow = None;
                     }
                     return Some(item);
                 }
             }
-            self.first = SigInfo::EMPTY;
             return Some(item);
         }
         let ov = self.overflow.as_mut()?;
-        let pos = ov.entries.iter().position(|e| e.signo == target)?;
+        let pos = ov.entries.iter().position(|e| e.info.signo == target)?;
         let item = ov.entries.remove(pos)?;
         if ov.entries.is_empty() {
             self.overflow = None;
         }
         Some(item)
+    }
+
+    /// Remove and return the oldest queued payload for `signal`, releasing its
+    /// `RLIMIT_SIGPENDING` charge and preserving FIFO order of remaining entries.
+    pub fn pop(&mut self, signal: Signal) -> Option<SigInfo> {
+        self.pop_entry(signal).map(QueuedSigEntry::into_info)
     }
 
     /// True if at least one entry for `signal` remains queued.
@@ -627,27 +1021,24 @@ impl RtSigQueue {
         }
         self.overflow
             .as_ref()
-            .is_some_and(|ov| ov.entries.iter().any(|e| e.signo == target))
+            .is_some_and(|ov| ov.entries.iter().any(|e| e.info.signo == target))
     }
 
-    /// Remove all queued entries for `signal`.
+    /// Remove all queued entries for `signal`, releasing their `RLIMIT_SIGPENDING` charges.
     pub fn remove_all(&mut self, signal: Signal) {
         let target = signal.as_i32();
         if self.first.signo == 0 {
             return;
         }
         if let Some(ov) = self.overflow.as_mut() {
-            ov.entries.retain(|e| e.signo != target);
+            ov.entries.retain(|e| e.info.signo != target);
         }
         if self.first.signo == target {
+            let _ = self.first.take_entry();
             if let Some(ov) = self.overflow.as_mut() {
                 if let Some(next_first) = ov.entries.remove(0) {
-                    self.first = next_first;
-                } else {
-                    self.first = SigInfo::EMPTY;
+                    self.first = InlineSigSlot::from_entry(next_first);
                 }
-            } else {
-                self.first = SigInfo::EMPTY;
             }
         }
         if self
@@ -659,30 +1050,35 @@ impl RtSigQueue {
         }
     }
 
-    /// Move every entry whose signal bit is set in `mask` into `dst` (best-effort
-    /// if `dst` is full, preserving bitmap visibility via returned mask).
+    /// Move every entry whose signal bit is set in `mask` into `dst`,
+    /// preserving charge tokens (if `dst` is full, displaced entries drop and
+    /// release their charges cleanly while bitmap visibility stays intact).
     pub fn drain_mask_into(&mut self, mask: u64, dst: &mut RtSigQueue) {
         if mask == 0 || self.first.signo == 0 {
             return;
         }
-        let matches_mask =
-            |entry: SigInfo| Signal::from_raw(entry.signo).is_ok_and(|s| (mask & s.bit()) != 0);
-        let first_matched = matches_mask(self.first);
-        if first_matched {
-            let _ = dst.push(self.first);
-            self.first = SigInfo::EMPTY;
+        let matches_signo =
+            |signo: i32| Signal::from_raw(signo).is_ok_and(|s| (mask & s.bit()) != 0);
+        if matches_signo(self.first.signo) {
+            if let Some(entry) = self.first.take_entry() {
+                let _ = dst.push_entry(entry);
+            }
         }
         if let Some(ov) = self.overflow.as_mut() {
             let mut write = 0usize;
             let len = ov.entries.len();
             for read in 0..len {
-                let entry = ov.entries.as_slice()[read];
-                if matches_mask(entry) {
-                    let _ = dst.push(entry);
+                let matched = matches_signo(ov.entries.as_slice()[read].info.signo);
+                let moved = core::mem::replace(
+                    &mut ov.entries.as_mut_slice()[read],
+                    QueuedSigEntry::uncharged(SigInfo::EMPTY),
+                );
+                if matched {
+                    let _ = dst.push_entry(moved);
                 } else if self.first.signo == 0 {
-                    self.first = entry;
+                    self.first = InlineSigSlot::from_entry(moved);
                 } else {
-                    ov.entries.as_mut_slice()[write] = entry;
+                    ov.entries.as_mut_slice()[write] = moved;
                     write += 1;
                 }
             }
@@ -700,7 +1096,7 @@ impl RtSigQueue {
     }
 
     pub fn clear(&mut self) {
-        self.first = SigInfo::EMPTY;
+        let _ = self.first.take_entry();
         self.overflow = None;
     }
 }
@@ -2060,9 +2456,18 @@ fn send_process_signal_pinned_opts(
 
 /// thread-directed delivery (`tkill`, `tgkill`) to exactly
 /// `tid`, with the same POSIX permission checks as `send_signal`. Fatal and
-/// job-control defaults still act on the whole group.
+/// job-control defaults still act on the whole group. Real-time signals obey
+/// `RLIMIT_SIGPENDING` (returning `QueueFull` / `-EAGAIN` when exhausted).
 pub fn send_signal_thread(tid: ProcessId, signal: Signal) -> Result<SignalAction, SignalError> {
-    send_signal_inner(tid, signal, true, SignalScope::Thread, None, false, None)
+    send_signal_inner(
+        tid,
+        signal,
+        true,
+        SignalScope::Thread,
+        None,
+        signal.is_realtime(),
+        None,
+    )
 }
 
 /// thread-directed `rt_tgsigqueueinfo(2)` with explicit `SigInfo` payload.
@@ -2234,6 +2639,46 @@ pub fn send_signal_kernel_with_info_for_identity(
     )
 }
 
+/// Kernel-authoritative process-directed signal with explicit `SigInfo`,
+/// deferring fatal self-termination to the next safe point so softirq/timer
+/// drain guards unwind cleanly before exit.
+pub fn send_signal_kernel_with_info_deferred(
+    pid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(pid, signal, false, Some(info), false, None, None, true)
+}
+
+/// Kernel-authoritative process-directed signal with explicit `SigInfo`,
+/// pinned to `expected_group_id` and optional `expected_mm_exec_gen`, while
+/// enforcing `RLIMIT_SIGPENDING` for real-time signals (e.g. POSIX
+/// `timer_create(SIGEV_SIGNAL)` with `SI_TIMER` and `mq_notify` with `SI_MESGQ`).
+/// Fatal self-termination is deferred to the next safe point so softirq/timer
+/// drain guards and `PosixMq` handles unwind cleanly before exit.
+pub fn send_signal_kernel_with_info_for_identity_rlimit(
+    pid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+    expected_group_id: u64,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<SignalAction, SignalError> {
+    send_process_signal_pinned_opts(
+        pid,
+        signal,
+        false,
+        Some(info),
+        true,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(expected_group_id),
+            expected_generation: None,
+            expected_mm_exec_gen,
+        }),
+        true,
+    )
+}
+
 /// Kernel-authoritative thread-directed signal with explicit `SigInfo`,
 /// pinned to `(expected_group_id, expected_generation, expected_mm_exec_gen)`
 /// (e.g. POSIX `SIGEV_THREAD_ID` timers).
@@ -2258,6 +2703,56 @@ pub fn send_signal_kernel_thread_with_info_for_identity(
             expected_generation: Some(expected_generation),
             expected_mm_exec_gen,
         }),
+    )
+}
+
+/// Kernel-authoritative thread-directed signal with explicit `SigInfo`,
+/// pinned to `(expected_group_id, expected_generation, expected_mm_exec_gen)`,
+/// while enforcing `RLIMIT_SIGPENDING` for real-time signals (e.g. POSIX
+/// `timer_create(SIGEV_THREAD_ID)` with `SI_TIMER`). Fatal self-termination is
+/// deferred to the next safe point so softirq/timer drain guards unwind cleanly.
+pub fn send_signal_kernel_thread_with_info_for_identity_rlimit(
+    tid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+    expected_group_id: u64,
+    expected_generation: u64,
+    expected_mm_exec_gen: Option<u64>,
+) -> Result<SignalAction, SignalError> {
+    send_signal_inner_pinned_opts(
+        tid,
+        signal,
+        false,
+        SignalScope::Thread,
+        Some(info),
+        true,
+        None,
+        Some(SignalTargetPin {
+            expected_group_id: Some(expected_group_id),
+            expected_generation: Some(expected_generation),
+            expected_mm_exec_gen,
+        }),
+        true,
+    )
+}
+
+/// Kernel-authoritative thread-directed signal with explicit `SigInfo` and
+/// deferred fatal self-termination (softirq/timer drain safe).
+pub fn send_signal_kernel_thread_with_info_deferred(
+    tid: ProcessId,
+    signal: Signal,
+    info: SigInfo,
+) -> Result<SignalAction, SignalError> {
+    send_signal_inner_pinned_opts(
+        tid,
+        signal,
+        false,
+        SignalScope::Thread,
+        Some(info),
+        false,
+        None,
+        None,
+        true,
     )
 }
 
@@ -2618,6 +3113,34 @@ pub(crate) fn send_signal_with_info_for_test_arc(
     );
 }
 
+/// Hosted test helper exercising `send_signal_inner_with_arc` with full control
+/// over `enforce_permissions`, `scope`, `explicit_info`, and `fail_on_queue_full`
+/// against a fixture PCB.
+#[cfg(test)]
+pub(crate) fn send_signal_full_for_test_arc(
+    proc_arc: &ProcessArc,
+    signal: Signal,
+    enforce_permissions: bool,
+    scope: SignalScope,
+    explicit_info: Option<SigInfo>,
+    fail_on_queue_full: bool,
+) -> Result<SignalAction, SignalError> {
+    let pid = proc_arc.lock().pid;
+    send_signal_inner_with_arc(
+        pid,
+        Arc::clone(proc_arc),
+        signal,
+        enforce_permissions,
+        true,
+        scope,
+        explicit_info,
+        fail_on_queue_full,
+        None,
+        None,
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_signal_inner_with_arc(
     pid: ProcessId,
@@ -2841,7 +3364,23 @@ fn send_signal_inner_with_arc(
         // skipping `thread_group.shared_rt_sigqueue` eliminates 2 spinlocks
         // (`queue_shared_info` + `claim_shared_with_info`) with identical
         // observable semantics.
-        let mut pre_resolved_disposition: Option<Disposition> = None;
+        //
+        // Resolve the target's disposition upfront when needed so explicitly
+        // ignored non-traced signals drop immediately without consuming
+        // `RLIMIT_SIGPENDING` quota or spuriously failing with `-EAGAIN`.
+        let pre_resolved_disposition = {
+            let sa = proc.sigactions.lock();
+            resolve_disposition(&sa, signal)
+        };
+        if matches!(pre_resolved_disposition, Disposition::Ignored)
+            && proc.tracer_pid.is_none()
+            && !signal.is_stop()
+            && !signal.is_continue()
+            && (uncatchable_mask() & signal.bit()) == 0
+        {
+            proc.discard_pending(signal);
+            return Ok(SignalAction::Ignore);
+        }
         let direct_self_handler = is_self_signal
             && matches!(scope, SignalScope::Process)
             && proc.thread_group.members() == 1
@@ -2851,16 +3390,20 @@ fn send_signal_inner_with_arc(
             && !signal.is_stop()
             && !signal.is_continue()
             && (uncatchable_mask() & signal.bit()) == 0
-            && {
-                let sa = proc.sigactions.lock();
-                let disp = resolve_disposition(&sa, signal);
-                pre_resolved_disposition = Some(disp);
-                matches!(disp, Disposition::Handler { .. })
-            };
+            && matches!(pre_resolved_disposition, Disposition::Handler { .. });
+        let host_uid = proc.sigpending_host_uid();
+        let rlim_cur = proc.sigpending_rlim_cur();
+        let override_rlimit = !enforce_permissions && !fail_on_queue_full;
         match scope {
             SignalScope::Process if !direct_self_handler => {
-                proc.thread_group
-                    .queue_shared_info(signal, siginfo, fail_on_queue_full)?;
+                proc.thread_group.queue_shared_info_charged(
+                    signal,
+                    siginfo,
+                    host_uid,
+                    rlim_cur,
+                    override_rlimit,
+                    fail_on_queue_full,
+                )?;
                 // This member was chosen for it: its waits now abort for it
                 // (unless it cannot take it; see the retarget below).
                 proc.shared_chosen |= signal.bit();
@@ -2868,13 +3411,20 @@ fn send_signal_inner_with_arc(
             SignalScope::Process | SignalScope::Thread => {
                 if let Some(si) = siginfo {
                     if signal.is_realtime() {
-                        if proc.rt_sigqueue.push(si).is_err() && fail_on_queue_full {
+                        if proc
+                            .rt_sigqueue
+                            .push_charged(si, host_uid, rlim_cur, override_rlimit)
+                            .is_err()
+                            && fail_on_queue_full
+                        {
                             return Err(SignalError::QueueFull);
                         }
                     } else if !proc.pending_signals.is_pending(signal)
                         && !proc.rt_sigqueue.has_signal(signal)
                     {
-                        let _ = proc.rt_sigqueue.push(si);
+                        let _ =
+                            proc.rt_sigqueue
+                                .push_charged(si, host_uid, rlim_cur, override_rlimit);
                     }
                 }
                 proc.pending_signals.set(signal);
@@ -2908,15 +3458,13 @@ fn send_signal_inner_with_arc(
         // here and delivered at the target's next syscall-return safe point
         // (sub-slice 1a does NOT wake a blocked-in-syscall target — that is 1b); its
         // default action is NOT executed at send time.
-        // Resolve under a short table hold; the arms below re-lock it.
-        let (disposition, should_wake) = if let Some(disposition) = pre_resolved_disposition {
-            let should_wake = matches!(disposition, Disposition::Handler { .. })
+        let disposition = pre_resolved_disposition;
+        let should_wake = if direct_self_handler {
+            matches!(disposition, Disposition::Handler { .. })
                 && proc.state == ProcessState::Blocked
-                && !proc.stopped;
-            (disposition, should_wake)
-        } else {
+                && !proc.stopped
+        } else if matches!(disposition, Disposition::Handler { .. }) {
             let sa = proc.sigactions.lock();
-            let disposition = resolve_disposition(&sa, signal);
             let wake_for_ptrace = proc.tracer_pid.is_some()
                 && !proc.ptrace_stopped
                 && select_for_delivery(
@@ -2931,13 +3479,13 @@ fn send_signal_inner_with_arc(
                 && !proc.stopped
                 && !proc.ptrace_stopped;
             let sigwait_match = (proc.sigwait_mask & signal.bit()) != 0;
-            let should_wake = matches!(disposition, Disposition::Handler { .. })
-                && (proc.state == ProcessState::Blocked || wake_sleeping)
+            (proc.state == ProcessState::Blocked || wake_sleeping)
                 && !proc.stopped
                 && (signal_is_deliverable(proc.pending_bits(), proc.blocked, &sa)
                     || wake_for_ptrace
-                    || sigwait_match);
-            (disposition, should_wake)
+                    || sigwait_match)
+        } else {
+            false
         };
         match disposition {
             Disposition::Handler { .. } => {
@@ -3172,7 +3720,16 @@ fn send_signal_inner_with_arc(
     // a just-woken syscall may be Ready+on_cpu; it must not bypass self-stop.
     drop(process_arc);
     if needs_reschedule {
-        process::wait_for_job_control_resume_opts(pid, target_generation, defer_self_terminate);
+        if defer_self_terminate && crate::softirq::in_serving_softirq() {
+            // Never sleep inside an active softirq handler (`ActiveSoftirqGuard`
+            // holds `PER_CPU_SOFTIRQ[cpu].active`). Record the deferred self-stop
+            // so `do_softirq_inline()` parks this task via
+            // `wait_for_job_control_resume_opts(..., true)` right after dropping
+            // `ActiveSoftirqGuard` and finishing remaining timer batch entries.
+            crate::softirq::note_deferred_self_stop();
+        } else {
+            process::wait_for_job_control_resume_opts(pid, target_generation, defer_self_terminate);
+        }
     }
 
     Ok(action)
@@ -3742,6 +4299,477 @@ fn sigchld_siginfo_wire_signalfd_and_itimer_signal_defaults() {
             i32::from_ne_bytes(sfd_buf[40..44].try_into().unwrap()),
             status
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rt_sigqueue_rlimit_sigpending_enforces_quota_and_releases_on_delivery_and_drop() {
+    assert!(core::mem::size_of::<RtSigQueue>() <= 48);
+    let uid = 77_001u32;
+    assert_eq!(uid_sigpending_count(uid), 0);
+
+    let sig34 = Signal::from_raw(34).unwrap();
+    let make_si = |val: u64| SigInfo {
+        signo: sig34.as_i32(),
+        errno: 0,
+        code: SI_QUEUE,
+        pid: 123,
+        uid,
+        value: val,
+        addr: 0,
+    };
+
+    // rlim_cur == 0 rejects non-override queued entries immediately.
+    let mut q0 = RtSigQueue::new();
+    assert_eq!(
+        q0.push_charged(make_si(1), uid, 0, false),
+        Err(SignalError::QueueFull)
+    );
+    assert_eq!(uid_sigpending_count(uid), 0);
+    // Kernel override succeeds even at rlim_cur == 0 and releases cleanly on drop.
+    assert!(q0.push_charged(make_si(2), uid, 0, true).is_ok());
+    assert_eq!(uid_sigpending_count(uid), 1);
+    drop(q0);
+    assert_eq!(uid_sigpending_count(uid), 0);
+
+    // Quota of 3 enforces strict ceiling, FIFO delivery, push_front_entry rollback,
+    // remove_all release, and Drop release across inline + overflow storage.
+    {
+        let mut q = RtSigQueue::new();
+        assert!(q.push_charged(make_si(10), uid, 3, false).is_ok());
+        assert!(q.push_charged(make_si(20), uid, 3, false).is_ok());
+        assert!(q.push_charged(make_si(30), uid, 3, false).is_ok());
+        assert_eq!(uid_sigpending_count(uid), 3);
+        assert_eq!(
+            q.push_charged(make_si(40), uid, 3, false),
+            Err(SignalError::QueueFull)
+        );
+        assert_eq!(uid_sigpending_count(uid), 3);
+
+        // Pop 1st entry preserving charge, then roll back to FIFO head.
+        let head = q.pop_entry(sig34).expect("head entry");
+        assert_eq!(head.info().value, 10);
+        assert_eq!(uid_sigpending_count(uid), 3);
+        assert!(q.push_front_entry(head).is_ok());
+        assert_eq!(uid_sigpending_count(uid), 3);
+
+        // Deliver 1st entry (releases charge), allowing 4th push.
+        let delivered = q.pop(sig34).expect("delivered");
+        assert_eq!(delivered.value, 10);
+        assert_eq!(uid_sigpending_count(uid), 2);
+        assert!(q.push_charged(make_si(40), uid, 3, false).is_ok());
+        assert_eq!(uid_sigpending_count(uid), 3);
+
+        // Verify remaining FIFO order: 20, 30, 40.
+        assert_eq!(q.pop(sig34).unwrap().value, 20);
+        assert_eq!(uid_sigpending_count(uid), 2);
+        // Drop remaining 2 entries (inline + overflow) automatically.
+    }
+    assert_eq!(uid_sigpending_count(uid), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn rt_signal_send_rlimit_policy_standard_coalescing_kill_fallback_and_sig_ign_discard() {
+    let uid = 77_002u32;
+    assert_eq!(uid_sigpending_count(uid), 0);
+
+    mm::publish_heap_budgets();
+    let proc_arc = process::Process::try_new_pcb(
+        912,
+        1,
+        process::ProcessNameSnapshot::from_parts("rlimit-sig", ""),
+        10,
+    )
+    .expect("rlimit-sig pcb");
+    let sig34 = Signal::from_raw(34).unwrap();
+    let sig35 = Signal::from_raw(35).unwrap();
+    let sig36 = Signal::from_raw(36).unwrap();
+    let sigusr1 = Signal::SIGUSR1;
+
+    {
+        let mut proc = proc_arc.lock();
+        proc.shared_credentials().hosted_mutate_credentials(|c| {
+            c.uid = uid;
+            c.euid = uid;
+            c.suid = uid;
+            c.fsuid = uid;
+        });
+        proc.rlimits[process::RLIMIT_SIGPENDING] = process::RLimit {
+            rlim_cur: 2,
+            rlim_max: 2,
+        };
+        proc.blocked = sig34.bit() | sig35.bit() | sig36.bit() | sigusr1.bit();
+    }
+
+    // 1. Standard signal occupies 1 RLIMIT_SIGPENDING slot on first send and coalesces on repeat.
+    assert!(send_signal_full_for_test_arc(
+        &proc_arc,
+        sigusr1,
+        true,
+        SignalScope::Process,
+        None,
+        false
+    )
+    .is_ok());
+    assert_eq!(uid_sigpending_count(uid), 1);
+    assert!(send_signal_full_for_test_arc(
+        &proc_arc,
+        sigusr1,
+        true,
+        SignalScope::Process,
+        None,
+        false
+    )
+    .is_ok());
+    assert_eq!(uid_sigpending_count(uid), 1);
+
+    // 2. First RT rt_sigqueueinfo succeeds (count 1 -> 2).
+    let si34 = SigInfo {
+        signo: sig34.as_i32(),
+        errno: 0,
+        code: SI_QUEUE,
+        pid: 912,
+        uid,
+        value: 0x111,
+        addr: 0,
+    };
+    assert!(send_signal_full_for_test_arc(
+        &proc_arc,
+        sig34,
+        true,
+        SignalScope::Process,
+        Some(si34),
+        true
+    )
+    .is_ok());
+    assert_eq!(uid_sigpending_count(uid), 2);
+
+    // 3. Second RT rt_sigqueueinfo exceeds rlim_cur=2 -> QueueFull WITHOUT setting pending bit.
+    let si35 = SigInfo {
+        signo: sig35.as_i32(),
+        errno: 0,
+        code: SI_QUEUE,
+        pid: 912,
+        uid,
+        value: 0x222,
+        addr: 0,
+    };
+    assert_eq!(
+        send_signal_full_for_test_arc(
+            &proc_arc,
+            sig35,
+            true,
+            SignalScope::Process,
+            Some(si35),
+            true
+        ),
+        Err(SignalError::QueueFull)
+    );
+    assert_eq!(proc_arc.lock().pending_bits() & sig35.bit(), 0);
+    assert_eq!(uid_sigpending_count(uid), 2);
+
+    // 4. Thread-directed RT tkill (`fail_on_queue_full = true`) also obeys RLIMIT_SIGPENDING.
+    assert_eq!(
+        send_signal_full_for_test_arc(&proc_arc, sig35, true, SignalScope::Thread, None, true),
+        Err(SignalError::QueueFull)
+    );
+    assert_eq!(proc_arc.lock().pending_bits() & sig35.bit(), 0);
+
+    // 5. kill(SI_USER, fail_on_queue_full=false) falls back to pending bit without EAGAIN.
+    assert!(send_signal_full_for_test_arc(
+        &proc_arc,
+        sig35,
+        true,
+        SignalScope::Process,
+        None,
+        false
+    )
+    .is_ok());
+    assert_ne!(proc_arc.lock().pending_bits() & sig35.bit(), 0);
+    assert_eq!(uid_sigpending_count(uid), 2);
+
+    // 6. Kernel override (SI_KERNEL: enforce=false, fail=false) queues even above rlim_cur.
+    let si_kern = SigInfo::from_sender(sig34, SI_KERNEL, 0, 0);
+    assert!(send_signal_full_for_test_arc(
+        &proc_arc,
+        sig34,
+        false,
+        SignalScope::Process,
+        Some(si_kern),
+        false
+    )
+    .is_ok());
+    assert_eq!(uid_sigpending_count(uid), 3);
+
+    // 7. Explicitly ignored RT signal (SIG_IGN) skips queueing even when RLIMIT_SIGPENDING is full.
+    {
+        let proc = proc_arc.lock();
+        let mut sa = SigAction::default_action();
+        sa.handler = SIG_IGN;
+        proc.sigactions.replace((sig36.as_u8() - 1) as usize, sa);
+    }
+    let si36 = SigInfo {
+        signo: sig36.as_i32(),
+        errno: 0,
+        code: SI_QUEUE,
+        pid: 912,
+        uid,
+        value: 0x333,
+        addr: 0,
+    };
+    assert_eq!(
+        send_signal_full_for_test_arc(
+            &proc_arc,
+            sig36,
+            true,
+            SignalScope::Process,
+            Some(si36),
+            true
+        ),
+        Ok(SignalAction::Ignore)
+    );
+    assert_eq!(proc_arc.lock().pending_bits() & sig36.bit(), 0);
+    assert_eq!(uid_sigpending_count(uid), 3);
+
+    // 8. Drain in lowest-signal-number-first and FIFO-per-signal order; verify quota returns to 0.
+    {
+        let mut proc = proc_arc.lock();
+        let (s, _) = proc
+            .take_pending_for_sigwait(sigusr1.bit() | sig34.bit() | sig35.bit())
+            .expect("sigusr1 first");
+        assert_eq!(s, sigusr1);
+        assert_eq!(uid_sigpending_count(uid), 2);
+
+        let (s1, i1) = proc
+            .take_pending_for_sigwait(sig34.bit() | sig35.bit())
+            .expect("sig34 #1");
+        assert_eq!(s1, sig34);
+        assert_eq!(i1.code, SI_QUEUE);
+        assert_eq!(i1.value, 0x111);
+        assert_eq!(uid_sigpending_count(uid), 1);
+
+        let (s2, i2) = proc
+            .take_pending_for_sigwait(sig34.bit() | sig35.bit())
+            .expect("sig34 #2");
+        assert_eq!(s2, sig34);
+        assert_eq!(i2.code, SI_KERNEL);
+        assert_eq!(uid_sigpending_count(uid), 0);
+
+        let (s3, i3) = proc
+            .take_pending_for_sigwait(sig34.bit() | sig35.bit())
+            .expect("sig35 fallback");
+        assert_eq!(s3, sig35);
+        assert_eq!(i3.code, SI_USER);
+        assert_eq!(uid_sigpending_count(uid), 0);
+    }
+
+    // 9. Verify zombie teardown path (`take_shared_pending` + `rt_sigqueue.clear`) frees quota.
+    assert!(send_signal_full_for_test_arc(
+        &proc_arc,
+        sig34,
+        true,
+        SignalScope::Process,
+        Some(si34),
+        true
+    )
+    .is_ok());
+    assert!(send_signal_full_for_test_arc(
+        &proc_arc,
+        sig35,
+        true,
+        SignalScope::Thread,
+        Some(si35),
+        true
+    )
+    .is_ok());
+    assert_eq!(uid_sigpending_count(uid), 2);
+    let dropped_shared = {
+        let mut proc = proc_arc.lock();
+        proc.rt_sigqueue.clear();
+        proc.pending_signals.clear_all();
+        proc.thread_group.take_shared_pending()
+    };
+    drop(dropped_shared);
+    assert_eq!(uid_sigpending_count(uid), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn signalfd_si_timer_si_mesg_wire_layout_and_batch_efault_fifo_charge_rollback() {
+    let sig35 = Signal::from_raw(35).unwrap();
+    let timer_si = SigInfo {
+        signo: sig35.as_i32(),
+        errno: 0,
+        code: SI_TIMER,
+        pid: 7,
+        uid: 3,
+        value: 0x1122_3344_5566_7788,
+        addr: 0,
+    };
+    let mut sfd_buf = [0xAAu8; crate::event_fd::SIGNALFD_SIGINFO_SIZE];
+    crate::event_fd::encode_signalfd_siginfo(sig35, timer_si, &mut sfd_buf);
+    assert_eq!(u32::from_ne_bytes(sfd_buf[0..4].try_into().unwrap()), 35);
+    assert_eq!(
+        i32::from_ne_bytes(sfd_buf[8..12].try_into().unwrap()),
+        SI_TIMER
+    );
+    assert_eq!(u32::from_ne_bytes(sfd_buf[12..16].try_into().unwrap()), 0);
+    assert_eq!(u32::from_ne_bytes(sfd_buf[16..20].try_into().unwrap()), 0);
+    assert_eq!(u32::from_ne_bytes(sfd_buf[24..28].try_into().unwrap()), 7);
+    assert_eq!(u32::from_ne_bytes(sfd_buf[32..36].try_into().unwrap()), 3);
+    assert_eq!(
+        i32::from_ne_bytes(sfd_buf[44..48].try_into().unwrap()),
+        0x5566_7788u32 as i32
+    );
+    assert_eq!(
+        u64::from_ne_bytes(sfd_buf[48..56].try_into().unwrap()),
+        0x1122_3344_5566_7788
+    );
+
+    let mq_si = SigInfo {
+        signo: sig35.as_i32(),
+        errno: 0,
+        code: SI_MESGQ,
+        pid: 42,
+        uid: 1000,
+        value: 0xdead_beef_cafe_babe,
+        addr: 0,
+    };
+    crate::event_fd::encode_signalfd_siginfo(sig35, mq_si, &mut sfd_buf);
+    assert_eq!(
+        i32::from_ne_bytes(sfd_buf[8..12].try_into().unwrap()),
+        SI_MESGQ
+    );
+    assert_eq!(u32::from_ne_bytes(sfd_buf[12..16].try_into().unwrap()), 42);
+    assert_eq!(
+        u32::from_ne_bytes(sfd_buf[16..20].try_into().unwrap()),
+        1000
+    );
+    assert_eq!(
+        u64::from_ne_bytes(sfd_buf[48..56].try_into().unwrap()),
+        0xdead_beef_cafe_babe
+    );
+
+    // Multi-record EFAULT rollback preserves exact FIFO order and RLIMIT_SIGPENDING quota.
+    let uid = 77_003u32;
+    assert_eq!(uid_sigpending_count(uid), 0);
+    mm::publish_heap_budgets();
+    let proc_arc = process::Process::try_new_pcb(
+        913,
+        1,
+        process::ProcessNameSnapshot::from_parts("sfd-rollback", ""),
+        10,
+    )
+    .expect("sfd-rollback pcb");
+    {
+        let mut proc = proc_arc.lock();
+        proc.shared_credentials().hosted_mutate_credentials(|c| {
+            c.uid = uid;
+            c.euid = uid;
+        });
+        proc.rlimits[process::RLIMIT_SIGPENDING] = process::RLimit {
+            rlim_cur: 8,
+            rlim_max: 8,
+        };
+        proc.blocked = sig35.bit();
+        for v in [1u64, 2, 3, 4] {
+            let si = SigInfo {
+                signo: sig35.as_i32(),
+                errno: 0,
+                code: SI_QUEUE,
+                pid: 913,
+                uid,
+                value: v,
+                addr: 0,
+            };
+            assert!(proc.rt_sigqueue.push_charged(si, uid, 8, false).is_ok());
+            proc.pending_signals.set(sig35);
+        }
+        assert_eq!(uid_sigpending_count(uid), 4);
+
+        let (s1, e1, sh1) = proc.take_pending_entry_for_sigwait(sig35.bit()).unwrap();
+        let (s2, e2, sh2) = proc.take_pending_entry_for_sigwait(sig35.bit()).unwrap();
+        assert_eq!((s1, e1.info().value, sh1), (sig35, 1, false));
+        assert_eq!((s2, e2.info().value, sh2), (sig35, 2, false));
+        // Charges remain live while entries are in-flight for copyout.
+        assert_eq!(uid_sigpending_count(uid), 4);
+
+        // Reverse rollback to FIFO head restores [1, 2, 3, 4] cleanly.
+        proc.requeue_signalfd_rollback_entry(s2, e2, sh2);
+        proc.requeue_signalfd_rollback_entry(s1, e1, sh1);
+        assert_eq!(uid_sigpending_count(uid), 4);
+
+        for expected in [1u64, 2, 3, 4] {
+            let (s, info) = proc.take_pending_for_sigwait(sig35.bit()).unwrap();
+            assert_eq!(s, sig35);
+            assert_eq!(info.value, expected);
+        }
+        assert!(proc.take_pending_for_sigwait(sig35.bit()).is_none());
+        assert_eq!(uid_sigpending_count(uid), 0);
+
+        // Shared fast-path rollback (`claim_lowest_shared_entry` + `requeue_shared_front`).
+        for v in [10u64, 20, 30] {
+            let si = SigInfo {
+                signo: sig35.as_i32(),
+                errno: 0,
+                code: SI_QUEUE,
+                pid: 913,
+                uid,
+                value: v,
+                addr: 0,
+            };
+            assert!(proc
+                .thread_group
+                .queue_shared_info_charged(sig35, Some(si), uid, 8, false, true)
+                .is_ok());
+        }
+        assert_eq!(uid_sigpending_count(uid), 3);
+        let (s, e, more) = proc
+            .thread_group
+            .claim_lowest_shared_entry(sig35.bit())
+            .unwrap();
+        assert_eq!((s, e.info().value, more), (sig35, 10, true));
+        assert_eq!(uid_sigpending_count(uid), 3);
+        proc.thread_group.requeue_shared_front(s, e, false);
+        assert_eq!(uid_sigpending_count(uid), 3);
+        for expected in [10u64, 20, 30] {
+            let (s, info) = proc.take_pending_for_sigwait(sig35.bit()).unwrap();
+            assert_eq!(s, sig35);
+            assert_eq!(info.value, expected);
+        }
+        assert_eq!(uid_sigpending_count(uid), 0);
+
+        // Mixed private + shared standard SIGUSR1 batch EFAULT rollback restores
+        // each instance to its originating queue without dropping either payload.
+        let sigusr1 = Signal::SIGUSR1;
+        let priv_si = SigInfo::from_sender(sigusr1, SI_TKILL, 913, uid);
+        let shared_si = SigInfo::from_sender(sigusr1, SI_USER, 700, uid);
+        assert!(proc
+            .rt_sigqueue
+            .push_charged(priv_si, uid, 8, false)
+            .is_ok());
+        proc.pending_signals.set(sigusr1);
+        assert!(proc
+            .thread_group
+            .queue_shared_info_charged(sigusr1, Some(shared_si), uid, 8, false, false)
+            .is_ok());
+        assert_eq!(uid_sigpending_count(uid), 2);
+        let (p_sig, p_ent, p_sh) = proc.take_pending_entry_for_sigwait(sigusr1.bit()).unwrap();
+        let (g_sig, g_ent, g_sh) = proc.take_pending_entry_for_sigwait(sigusr1.bit()).unwrap();
+        assert_eq!((p_sig, p_ent.info().pid, p_sh), (sigusr1, 913, false));
+        assert_eq!((g_sig, g_ent.info().pid, g_sh), (sigusr1, 700, true));
+        proc.requeue_signalfd_rollback_entry(g_sig, g_ent, g_sh);
+        proc.requeue_signalfd_rollback_entry(p_sig, p_ent, p_sh);
+        assert_ne!(proc.pending_signals.bits() & sigusr1.bit(), 0);
+        assert_ne!(proc.thread_group.shared_pending() & sigusr1.bit(), 0);
+        assert_eq!(uid_sigpending_count(uid), 2);
+        let (_, r1) = proc.take_pending_for_sigwait(sigusr1.bit()).unwrap();
+        let (_, r2) = proc.take_pending_for_sigwait(sigusr1.bit()).unwrap();
+        assert_eq!(r1.pid, 913);
+        assert_eq!(r2.pid, 700);
+        assert_eq!(uid_sigpending_count(uid), 0);
     }
 }
 

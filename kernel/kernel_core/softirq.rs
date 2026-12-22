@@ -459,6 +459,21 @@ pub fn local_softirq_pending() -> u32 {
         & SOFTIRQ_ALL_MASK
 }
 
+/// Monotonic counter bumped whenever a softirq handler delivers a self-stop
+/// signal (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) to `current_pid()`.
+/// `do_softirq_inline()` parks the stopped task only AFTER `ActiveSoftirqGuard`
+/// drops so `PER_CPU_SOFTIRQ[cpu].active` is never held across a stop wait.
+static DEFERRED_SOFTIRQ_STOP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Record that a softirq handler marked `current_pid()` job-control stopped
+/// and needs `do_softirq_inline()` to park it after dropping `ActiveSoftirqGuard`.
+#[inline]
+pub(crate) fn note_deferred_self_stop() {
+    // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
+    DEFERRED_SOFTIRQ_STOP_SEQ.fetch_add(1, Ordering::Release);
+    current_cpu().set_need_resched();
+}
+
 /// True if the current CPU is currently executing softirq handlers.
 #[inline]
 pub fn in_serving_softirq() -> bool {
@@ -644,6 +659,7 @@ pub fn do_softirq_inline() -> usize {
         return 0;
     }
     let _active_guard = ActiveSoftirqGuard { slot };
+    let stop_seq_before = DEFERRED_SOFTIRQ_STOP_SEQ.load(Ordering::Acquire);
 
     let start_ns = crate::time::monotonic_ns();
     let mut total_executed = 0usize;
@@ -690,6 +706,19 @@ pub fn do_softirq_inline() -> usize {
 
     if handoff_to_ksoftirqd {
         wakeup_softirqd(cpu);
+    }
+
+    if DEFERRED_SOFTIRQ_STOP_SEQ.load(Ordering::Acquire) != stop_seq_before {
+        if let Some(pid) = crate::process::current_pid() {
+            let stopped_gen = crate::process::get_process(pid).and_then(|arc| {
+                let proc = arc.lock();
+                (proc.stopped && !proc.pending_kill.load(Ordering::Acquire))
+                    .then_some(proc.generation)
+            });
+            if let Some(gen) = stopped_gen {
+                crate::process::wait_for_job_control_resume_opts(pid, gen, true);
+            }
+        }
     }
 
     total_executed
