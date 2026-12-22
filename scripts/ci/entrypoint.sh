@@ -204,9 +204,12 @@ case "$group" in
         check ipc-linux -- python3 scripts/gates/conformance/ipc_reference.py "$out/ipc-linux.bin"
         gate build -- make build-musl-test
         for cpus in 1 4; do
-            check_guest "musl-$cpus" -- env MUSL_CHECK_CPUS="$cpus" MUSL_CHECK_TIMEOUT=900 \
+            check_guest "musl-$cpus" -- env MUSL_CHECK_CPU_PROFILE=baseline MUSL_CHECK_CPUS="$cpus" MUSL_CHECK_TIMEOUT=900 \
                 bash scripts/gates/boot/musl_check.sh kernel-target/musl/esp
         done
+        # Boot the very same baseline-built ELF with the full v3 ISA enabled.
+        check_guest musl-v3 -- env MUSL_CHECK_CPU_PROFILE=x86-64-v3 MUSL_CHECK_CPUS=4 MUSL_CHECK_TIMEOUT=900 \
+            bash scripts/gates/boot/musl_check.sh kernel-target/musl/esp
         ;;
     iommu)
         gate build -- make build

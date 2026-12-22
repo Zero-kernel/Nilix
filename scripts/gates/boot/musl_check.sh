@@ -36,6 +36,7 @@
 # Usage:   bash scripts/gates/boot/musl_check.sh [esp_dir]
 # Env:     OVMF_PATH (autodetect fallback if unset)
 #          MUSL_CHECK_TIMEOUT seconds (default 900; CI uses 900)
+#          MUSL_CHECK_CPU_PROFILE baseline (default) or x86-64-v3
 # ============================================================================
 set -u
 
@@ -56,6 +57,20 @@ case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
 # window mode keeps the full duration. Both recheck complete final logs.
 TO="${MUSL_CHECK_TIMEOUT:-900}"
 CPUS="${MUSL_CHECK_CPUS:-1}"
+case "${MUSL_CHECK_CPU_PROFILE:-baseline}" in
+    baseline)
+        CPU_MODEL=qemu64,+smep,+smap,+umip,+rdrand,+rdtscp
+        CPU_MARKER='MUSL-CPU baseline'
+        ;;
+    x86-64-v3)
+        IFS= read -r CPU_MODEL < "$ROOT/scripts/ci/qemu-x86-64-v3.cpu" || exit 2
+        CPU_MARKER='MUSL-CPU x86-64-v3 ymm-syscall=ok'
+        ;;
+    *)
+        echo "MUSL-CHECK BLOCKED: invalid CPU profile" >&2
+        exit 2
+        ;;
+esac
 if [[ ! "$TO" =~ ^([1-9]|[1-9][0-9]|[1-8][0-9][0-9]|900)$ || ! "$CPUS" =~ ^(1|2|4|8|16)$ ]]; then
     echo "MUSL-CHECK BLOCKED: invalid timeout or CPU count (timeout 1-900s; CPUs 1/2/4/8/16)"
     exit 2
@@ -153,7 +168,7 @@ run_gate_qemu "$TO" "musl" "$QEMU" -bios "$OVMF" \
     -netdev user,id=net0,restrict=on,ipv6=off \
     -device virtio-net-pci,netdev=net0,romfile= \
     -m 256M -smp "$CPUS" -vga std -no-reboot -no-shutdown \
-    -cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp \
+    -cpu "$CPU_MODEL" \
     -display none -serial "file:$ser" \
     -d int,cpu_reset -D "$intlog"
 qemu_status=$?
@@ -175,6 +190,10 @@ nx=$(grep -cF "$NX_RE" "$intlog" 2>/dev/null); nx=${nx:-0}
 resets=$(grep -ciE "$CPU_RESET_RE" "$intlog" 2>/dev/null); resets=${resets:-0}
 
 rc=0
+if [[ "$(grep '^MUSL-CPU ' "$ser")" != "$CPU_MARKER" ]]; then
+    echo "MUSL-CHECK FAIL: expected exactly one '$CPU_MARKER' from Ring 3"
+    rc=1
+fi
 python3 "$ROOT/scripts/ci/gate_inputs.py" verify --output "$ser.inputs" || rc=1
 term_events=$(grep -cF 'timeout: sending signal TERM to command' "$timeoutlog" || true)
 kill_events=$(grep -cF 'timeout: sending signal KILL to command' "$timeoutlog" || true)

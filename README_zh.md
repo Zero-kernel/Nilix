@@ -218,10 +218,19 @@ make run-shell              # 开发 shell
 make run-blk                # 临时 ESP 与配置的 virtio 磁盘
 make run-smp SMP_CPUS=4     # 4 个逻辑 CPU
 make boot-check             # 本地 QEMU 运行时自测门禁
+make test-strict            # 默认使用 x86-64-v3 做单核严格测试
+make test-strict-smp4 QEMU_CPU_PROFILE=baseline  # 在原有 CPU 模型上做四核严格测试
 make lint                   # 源码 lint、VFS 可失败分配检查与 Linux ABI 布局 oracle
 make test-hosted-subcrates  # 全部 1,606 个 hosted 内核子 crate 单元测试
 make build-musl-test        # 独立 musl 镜像
+make musl-check             # 验证 x86-64-v3 和系统调用前后的 AVX2 寄存器值
+make musl-check QEMU_CPU_PROFILE=baseline  # 需要基础指令集版本的 musl
 ```
+
+`make run`、`make test`、上述严格测试和 `make musl-check` 默认使用 `x86-64-v3`。
+指定 `QEMU_CPU_PROFILE=baseline` 可切回原来的无 AVX 模型。v3 模式要求模拟器提供
+全部所需特性。两种模式都能运行同一份基础版 musl 镜像。静态链接 `amd64v3` 版 musl
+的程序可能在进入 `main` 前就执行 BMI1 等指令，需要选择 v3 模式。
 
 ### 在本地运行 CI 分组
 
@@ -231,7 +240,7 @@ bash scripts/ci/entrypoint.sh hosted      # 1,606 个 hosted 内核子 crate 单
 bash scripts/ci/entrypoint.sh build       # 内核镜像与 usercopy 异常表检查
 bash scripts/ci/entrypoint.sh runtime     # boot、runtime 与 4 CPU SMP guest
 bash scripts/ci/entrypoint.sh smp-32      # 32 vCPU SMP guest 门禁
-bash scripts/ci/entrypoint.sh musl        # 1 与 4 CPU 的 musl guest
+bash scripts/ci/entrypoint.sh musl        # 基础 CPU 单核、四核和 v3 四核
 bash scripts/ci/entrypoint.sh mitigation  # KPTI/W^X 缓解探针门禁
 bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 ```

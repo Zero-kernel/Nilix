@@ -1,18 +1,23 @@
-"""The gates' QEMU CPU model is one literal everywhere (C3 repair 2, #90).
+"""Keep the baseline QEMU CPU model consistent and check the full v3 profile.
 
-Every gate runs `qemu64,+smep,+smap,+umip,+rdrand,+rdtscp`: the kernel looks
-the current CPU up with RDTSCP once every CPU publishes its id in IA32_TSC_AUX.
-The literal is repeated in each launcher; this test keeps the copies equal.
+The v3 model extends the baseline, so both exercise the same Nilix CPU features.
 The PR CI runtime group's two other boots add RDPID (with MOVBE, which QEMU 8.2's
 TCG needs before it decodes RDPID) and remove RDTSCP.
 """
+import os
 from pathlib import Path
 import re
+import shlex
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 STANDARD = 'qemu64,+smep,+smap,+umip,+rdrand,+rdtscp'
-MODEL = re.compile(r'qemu64(?:,[+-][a-z0-9_.]+)+')
+V3_FILE = 'scripts/ci/qemu-x86-64-v3.cpu'
+# TCG needs XSAVEOPT alongside XSAVE to enable CR4.OSXSAVE (QEMU #4750).
+V3 = STANDARD + ',+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+lahf-lm' \
+                ',+xsave,+xsaveopt,+avx,+avx2,+bmi1,+bmi2,+f16c,+fma,+abm,+movbe'
+MODEL = re.compile(r'qemu64(?:,[+-][a-z0-9_.]+(?:-[a-z0-9_.]+)*)+')
 
 # Each launcher that names the model, and how many times.
 LAUNCHERS = {
@@ -55,6 +60,7 @@ LAUNCHERS = {
 
 # Models other than the standard one, where they are deliberate.
 OTHER_MODELS = {
+    V3_FILE: {V3},
     # The runtime group's RDPID and LAPIC-path boots. The RDPID boot also needs
     # +movbe: QEMU 8.2's TCG tests MOVBE's CPUID bit before it decodes RDPID.
     'scripts/ci/entrypoint.sh': {STANDARD + ',+rdpid,+movbe', STANDARD.replace('+rdtscp', '-rdtscp')},
@@ -84,6 +90,27 @@ def searched_files():
 
 
 class CpuModelTest(unittest.TestCase):
+    def test_interactive_cpu_selection(self):
+        env = os.environ.copy()
+        env.pop('QEMU_CPU_PROFILE', None)
+        for profile, expected in ((None, V3 + ',enforce'), ('x86-64-v3', V3 + ',enforce'),
+                                  ('baseline', STANDARD), ('unknown', None)):
+            with self.subTest(profile=profile):
+                args = ['make', '-n', '-o', 'build', 'run']
+                if profile:
+                    args.append(f'QEMU_CPU_PROFILE={profile}')
+                result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('QEMU_CPU_PROFILE', result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    command = shlex.split(result.stdout)
+                    self.assertEqual(command[command.index('-cpu') + 1], expected)
+
+    def test_v3_is_complete_and_cannot_silently_drop_features(self):
+        self.assertEqual((ROOT / V3_FILE).read_text().strip(), V3 + ',enforce')
+
     def test_every_launcher_uses_the_standard_model(self):
         for path, count in LAUNCHERS.items():
             with self.subTest(path=path):

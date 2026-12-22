@@ -243,7 +243,10 @@ class OtherCallerOutcomeTests(unittest.TestCase):
         tls_done = "MUSL-TLS-IRQ-OK migrations=4"
         tid_clear = "MUSL-TID-CLEAR-OK exits=200 concurrent=200 reader_cpu=0 child_cpu=1"
         tid_clear_skip = "MUSL-TID-CLEAR-SKIP reason=requires-multiple-cpus"
+        baseline = "MUSL-CPU baseline"
+        v3 = "MUSL-CPU x86-64-v3 ymm-syscall=ok"
         markers = [
+            baseline,
             "42 * 2 = 84", "MUSL-POLL-OK", "MUSL-SOCKET-ZERO-OK", "MUSL-STAT-OK",
             "MUSL-UNAME-OK", "MUSL-SHARED-MMAP-OK", "MUSL-STANDARD-FD-OK", "MUSL-OPEN-TRUNC-OK",
             "MUSL-ROBUST-USERCOPY-OK", "MUSL-WAIT-NAMESPACE-OK",
@@ -307,7 +310,21 @@ class OtherCallerOutcomeTests(unittest.TestCase):
             serial + tid_clear_skip + "\n",
             serial + "MUSL-TID-CLEAR-FAIL stage=torn exit=3 value=01010100\n",
         ))
-        with mock.patch.dict(os.environ, {"MUSL_CHECK_CPUS": "4", "MUSL_CHECK_TIMEOUT": "1"}):
+        with mock.patch.dict(os.environ, {"MUSL_CHECK_CPUS": "4", "MUSL_CHECK_TIMEOUT": "1",
+                                         "MUSL_CHECK_CPU_PROFILE": "x86-64-v3"}):
+            v3_serial = serial.replace(baseline, v3)
+            for content, expected in ((v3_serial, 0), (serial, 1), (v3_serial + v3 + "\n", 1),
+                                      (v3_serial.replace(v3, "MUSL-CPU incomplete"), 1)):
+                result = self.fixture.run_gate("musl_check.sh", content)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            args = (self.fixture.work / "qemu.arguments").read_text().splitlines()
+            model = (ROOT / "scripts/ci/qemu-x86-64-v3.cpu").read_text().strip()
+            self.assertEqual(args[args.index("-cpu") + 1], model)
+        with mock.patch.dict(os.environ, {"MUSL_CHECK_CPU_PROFILE": "unknown"}):
+            self.assertEqual(self.fixture.run_gate("musl_check.sh", serial).returncode, 2)
+        scenarios.append((serial.replace(baseline, v3), {}, 1))
+        with mock.patch.dict(os.environ, {"MUSL_CHECK_CPUS": "4", "MUSL_CHECK_TIMEOUT": "1",
+                                         "MUSL_CHECK_CPU_PROFILE": "baseline"}):
             for content, parameters, expected in scenarios:
                 with self.subTest(content=content, parameters=parameters):
                     result = self.fixture.run_gate("musl_check.sh", content, **parameters)
@@ -319,7 +336,8 @@ class OtherCallerOutcomeTests(unittest.TestCase):
         up_serial = up_serial.replace(tid_clear, tid_clear_skip)
         for case in tls_cases:
             up_serial = up_serial.replace(case + "\n", "")
-        with mock.patch.dict(os.environ, {"MUSL_CHECK_CPUS": "1", "MUSL_CHECK_TIMEOUT": "1"}):
+        with mock.patch.dict(os.environ, {"MUSL_CHECK_CPUS": "1", "MUSL_CHECK_TIMEOUT": "1",
+                                         "MUSL_CHECK_CPU_PROFILE": "baseline"}):
             for content, expected in ((up_serial, 0), (up_serial + tls_cases[0] + "\n", 1),
                                       (up_serial.replace("requires-three-cpus", "unavailable"), 1),
                                       (up_serial + "MUSL-TLS-IRQ-SKIP reason=unavailable\n", 1),
