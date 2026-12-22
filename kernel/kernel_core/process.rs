@@ -12024,6 +12024,14 @@ impl Process {
         self.wait_age_tick = now_tick;
     }
 
+    /// Keep a fatal exit runnable through any blocking close or probe cleanup.
+    /// Once the claim consumes pending_kill, only kernel teardown may resume.
+    /// Normal state and wake checks still apply to blocked or terminal tasks.
+    #[inline]
+    pub fn needs_exit_progress(&self) -> bool {
+        self.pending_kill.load(Ordering::Acquire) || self.teardown_claimed.load(Ordering::Acquire)
+    }
+
     /// True when the scheduler must exclude this task as stopped.
     ///
     /// A task parked in a job-control stop (`self.stopped == true`) is briefly
@@ -12033,7 +12041,7 @@ impl Process {
     /// tracer while keeping `self.stopped` intact until `SIGCONT`.
     #[inline]
     pub fn is_sched_stopped(&self) -> bool {
-        if self.pending_kill.load(Ordering::Acquire) {
+        if self.needs_exit_progress() {
             return false;
         }
         if self.ptrace_stopped {
@@ -17771,6 +17779,7 @@ fn leader_accepts_exec_handoff(
     Arc::ptr_eq(&leader.thread_group, group)
         && leader.tgid == leader_pid
         && leader.group_live
+        && !leader.teardown_claimed.load(Ordering::Acquire)
         && !matches!(
             leader.state,
             ProcessState::Zombie | ProcessState::Terminated
@@ -17847,7 +17856,10 @@ pub enum HandoffPoll {
 /// the caller as well, so the caller never acts on it.)
 pub fn poll_exec_handoff(leader: &ProcessArc) -> HandoffPoll {
     let mut proc = leader.lock();
-    if !proc.group_live || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+    if !proc.group_live
+        || proc.teardown_claimed.load(Ordering::Acquire)
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+    {
         return HandoffPoll::Abandoned(take_handoff_locked(&mut proc));
     }
     if proc.exec_handoff.is_none() {
@@ -20371,7 +20383,9 @@ pub(crate) fn request_process_exit_locked(
     exit_code: i32,
     now_tick: u64,
 ) -> FatalExitPost {
-    if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+    {
         return FatalExitPost::None;
     }
 
@@ -20444,7 +20458,8 @@ pub(crate) fn request_process_exit_locked(
 /// `group_exec_task` is set); a stopped leader would hold up the exec and the
 /// exec'ing thread's staging admission indefinitely.
 pub(crate) fn try_mark_job_control_stopped_locked(proc: &mut Process) -> bool {
-    if proc.pending_kill.load(Ordering::Acquire)
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || proc.pending_kill.load(Ordering::Acquire)
         || proc.exec_handoff.is_some()
         || proc.thread_group.exec_draining()
         || (proc.ptrace_event_flags & PTRACE_FLAG_EXIT_EVENT_DONE) != 0
@@ -20502,7 +20517,8 @@ pub const PTRACE_FLAG_EXIT_EVENT_DONE: u8 = 1 << 0;
 /// Mark a tracee as parked in an acknowledged ptrace stop (distinct from
 /// ordinary job-control `stopped` so `SIGCONT` cannot release the tracee).
 pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
-    if proc.pending_kill.load(Ordering::Acquire)
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || proc.pending_kill.load(Ordering::Acquire)
         || proc.exec_handoff.is_some()
         || proc.thread_group.exec_draining()
     {
@@ -20520,7 +20536,8 @@ pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
 /// `wait_for_ptrace_resume` parks until the tracer explicitly resumes/detaches
 /// or a fresh `SIGKILL`/`PTRACE_KILL`/`PTRACE_O_EXITKILL` arrives while parked.
 pub(crate) fn try_mark_ptrace_stopped_for_exit_locked(proc: &mut Process) -> bool {
-    if proc.tracer_pid.is_none()
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || proc.tracer_pid.is_none()
         || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         || proc.exec_handoff.is_some()
     {
@@ -21067,6 +21084,32 @@ pub fn run_fatal_exit_publication_self_test() {
         assert!(!proc.pending_kill.load(Ordering::Acquire));
         assert_eq!(proc.pending_exit_code.load(Ordering::Acquire), 7);
     }
+    proc.state = ProcessState::Running;
+    check_exit_wait_lifecycle(&mut proc);
+}
+
+fn check_exit_wait_lifecycle(proc: &mut Process) {
+    assert!(claim_exit_locked(proc));
+    assert!(!claim_exit_locked(proc));
+    assert!(!proc.pending_kill.load(Ordering::Acquire));
+    assert!(proc.needs_exit_progress());
+    assert!(!proc.is_sched_stopped());
+    assert_eq!(proc.state, ProcessState::Running);
+    proc.enter_blocked_at(201);
+    assert_eq!(
+        request_process_exit_locked(proc, 7, 202),
+        FatalExitPost::None
+    );
+    assert!(!try_mark_job_control_stopped_locked(proc));
+    assert!(!try_mark_ptrace_stopped_locked(proc));
+    assert_eq!(proc.state, ProcessState::Blocked);
+    proc.enter_ready_at(203);
+    proc.state = ProcessState::Running;
+    publish_zombie_locked(proc, 137);
+    assert_eq!(proc.state, ProcessState::Zombie);
+    assert_eq!(proc.exit_code, Some(137));
+    assert!(!claim_exit_locked(proc));
+    assert!(!proc.teardown_done.load(Ordering::Acquire));
 }
 
 /// Consume a pending cross-CPU exit request for the given PID.
@@ -21078,7 +21121,9 @@ pub fn take_pending_process_exit(pid: ProcessId) -> Option<i32> {
     let proc_arc = get_process(pid)?;
     let proc = proc_arc.lock();
 
-    if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+    {
         // Clear stale flag so it doesn't linger in diagnostics.
         proc.pending_kill.store(false, Ordering::Relaxed);
         return None;
@@ -21097,12 +21142,13 @@ pub fn take_pending_process_exit(pid: ProcessId) -> Option<i32> {
 pub enum IrqExitDefer {
     NoRequest,
     Retry,
+    /// IRQ exit has returned to the task stack and may run sleepable teardown.
+    Local(i32),
     Queued,
 }
 
-/// Transactionally move a pending fatal request into the fixed IRQ
-/// termination queue. Contention or a full queue returns `Retry` without
-/// consuming `pending_kill`; only `Queued` provisionally marks the PCB Zombie.
+/// Consume on the task stack after hard IRQ exit. Only a caller still in IRQ
+/// context needs the deferred queue. Contention never consumes the request.
 pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
     let proc_arc = match try_get_process(pid) {
         None => return IrqExitDefer::Retry,
@@ -21114,7 +21160,9 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
         None => return IrqExitDefer::Retry,
     };
 
-    if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+    {
         proc.pending_kill.store(false, Ordering::Relaxed);
         return IrqExitDefer::NoRequest;
     }
@@ -21122,6 +21170,10 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
         return IrqExitDefer::NoRequest;
     }
     let exit_code = proc.pending_exit_code.load(Ordering::Acquire);
+    if !cpu_local::current_cpu().in_irq() && current_pid() == Some(pid) {
+        proc.pending_kill.store(false, Ordering::Release);
+        return IrqExitDefer::Local(exit_code);
+    }
     if !defer_irq_terminate(pid, exit_code) {
         return IrqExitDefer::Retry;
     }
@@ -21944,6 +21996,8 @@ mod standard_fd_tests {
             stop_barrier_state(&process, pid, generation),
             StopBarrierState::Fatal(137)
         );
+        process.state = ProcessState::Running;
+        check_exit_wait_lifecycle(&mut process);
     }
 
     #[test]
@@ -23782,6 +23836,7 @@ pub fn find_live_tid_for_tgid(tgid: ProcessId) -> Option<ProcessId> {
     if let Some(Some(leader)) = table.get(tgid) {
         let p = leader.lock();
         if p.tgid == tgid
+            && !p.teardown_claimed.load(Ordering::Acquire)
             && !matches!(
                 p.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
@@ -23795,6 +23850,7 @@ pub fn find_live_tid_for_tgid(tgid: ProcessId) -> Option<ProcessId> {
         if let Some(proc_arc) = slot.as_ref() {
             let p = proc_arc.lock();
             if p.tgid == tgid
+                && !p.teardown_claimed.load(Ordering::Acquire)
                 && !matches!(
                     p.state,
                     ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
@@ -23820,6 +23876,7 @@ pub fn find_live_tid_for_mm_root(tgid: ProcessId, mm_root_phys: u64) -> Option<P
         let p = leader.lock();
         if p.tgid == tgid
             && p.memory_space as u64 == mm_root_phys
+            && !p.teardown_claimed.load(Ordering::Acquire)
             && !matches!(
                 p.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
@@ -23833,6 +23890,7 @@ pub fn find_live_tid_for_mm_root(tgid: ProcessId, mm_root_phys: u64) -> Option<P
         if let Some(proc_arc) = slot.as_ref() {
             let p = proc_arc.lock();
             if p.memory_space as u64 == mm_root_phys
+                && !p.teardown_claimed.load(Ordering::Acquire)
                 && !matches!(
                     p.state,
                     ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
@@ -25098,6 +25156,17 @@ mod thread_group_tests {
         }
         assert!(leader.lock().exec_handoff.is_none());
         assert!(!leader_accepts_exec_handoff(&leader.lock(), 1, &group));
+        // Exit has removed the handoff, but has yet to leave the live set.
+        {
+            let mut l = leader.lock();
+            l.group_live = true;
+            assert!(claim_exit_locked(&mut l));
+        }
+        assert!(matches!(
+            poll_exec_handoff(&leader),
+            HandoffPoll::Abandoned(None)
+        ));
+        assert!(!leader_accepts_exec_handoff(&leader.lock(), 1, &group));
     }
 
     #[test]
@@ -26079,6 +26148,30 @@ pub fn drain_deferred_irq_terminates() {
     }
 }
 
+/// Claim the exit exactly once while keeping a local continuation schedulable.
+/// A remote, already deferred task can have a provisional Zombie state.
+fn claim_exit_locked(proc: &mut Process) -> bool {
+    if proc.state == ProcessState::Terminated
+        || proc
+            .teardown_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    proc.pending_kill.store(false, Ordering::Release);
+    clear_stopped_locked(proc);
+    proc.ptrace_stopped = false;
+    true
+}
+
+fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
+    debug_assert!(proc.teardown_claimed.load(Ordering::Acquire));
+    proc.state = ProcessState::Zombie;
+    proc.dl.release_bandwidth();
+    proc.exit_code = Some(exit_code);
+}
+
 /// Centralized self-termination primitive.
 ///
 /// Terminates the current process and enters a safe no-return halt loop.
@@ -26243,13 +26336,19 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 /// main-path LSM rollback) use `cleanup_unscheduled_process()` instead, which avoids
 /// cross-subsystem detach on never-joined cgroup/cpuset/IPC subsystems.
 pub fn terminate_process(pid: ProcessId, exit_code: i32) {
-    if current_pid() == Some(pid) {
-        crate::workqueue::on_task_terminate(pid);
-    }
     bump_syscall_slow_event_seq();
     bump_fs_ctx_mutation_seq();
     let mut teardown_completed = false;
     if let Some(process) = get_process(pid) {
+        // Claim before even the first possible yield (workqueue retirement
+        // or swap/THP quiescence). Otherwise a frozen task can lose the
+        // scheduler exemption when pending_kill is consumed on IRQ return.
+        if !claim_exit_locked(&mut process.lock()) {
+            return;
+        }
+        if current_pid() == Some(pid) {
+            crate::workqueue::on_task_terminate(pid);
+        }
         // RAII guard holding `mm.swap_out_inhibit` across self-exit teardown so
         // pre-resolved `clear_child_tid` and `robust_list` pages remain resident
         // and free of `PTE_SWAP_WP` after we transition to `Zombie` (where
@@ -26378,35 +26477,72 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
 
         {
             let mut proc = process.lock();
-            // `state` is no longer
-            // the exactly-once teardown arbiter — the IRQ-deferred kill path may
-            // pre-set `Zombie` before the FIRST real teardown runs, and treating
-            // that pre-set Zombie as "already torn down" skipped teardown entirely
-            // (the R169-9 cgroup/ns/fd charge leak). Two guards now:
-            //  (1) `Terminated` stays a HARD fast-return: the unscheduled-child
-            //      error paths (`cleanup_unscheduled_process`) mark a PCB
-            //      `Terminated` while it is briefly still in the table; a stray
-            //      terminate here must NOT re-run teardown.
-            //  (2) the exactly-once teardown CLAIM (`teardown_claimed`) is the sole
-            //      teardown-skip arbiter — the first caller to win runs the heavy
-            //      teardown; concurrent drain + signal delivery on the same pid
-            //      serialize on it (stronger than the old guard: a pre-set Zombie
-            //      no longer suppresses the first teardown, double-teardown is
-            //      still blocked, so cgroup fetch_sub underflow / double
-            //      detach_pid_chain cannot occur).
-            if proc.state == ProcessState::Terminated {
-                return;
+            tgid = proc.tgid;
+            // exec step 2 (review F5/F6): a handoff this leader never
+            // took is dropped now, not when the zombie is reaped; its fd-table
+            // owner count goes back first (descriptors drop after the lock).
+            if let Some(handoff) = take_handoff_locked(&mut proc) {
+                if let Some(files) = handoff.thread.files.as_ref() {
+                    handoff_fds = release_files_owner_locked(&proc, files);
+                }
+                dropped_handoff = Some(handoff);
             }
-            if proc
-                .teardown_claimed
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return;
+            // POSIX exit_files(2) semantics: close this task's file descriptors
+            // when transitioning to Zombie (before parent waitpid/reap) so pipes,
+            // FIFOs, and sockets observe EOF immediately (required by shell $(...)
+            // command substitution and popen()). `files_released` keeps
+            // `free_process_resources()` idempotent at reap time.
+            exit_fds = if core::mem::replace(&mut proc.files_released, true) {
+                ExtractedExitFds::Empty
+            } else {
+                let files = Arc::clone(&proc.files);
+                release_files_owner_locked_for_exit(&proc, &files)
+            };
+        }
+        // A perf descriptor can wait for the current thread's own step.
+        // Release it first, then run all potentially sleeping destructors
+        // without a PCB or file-table lock and before the terminal state.
+        crate::probes::cleanup_pending_uprobe_step_for_tid(pid);
+        if let Some(mut handoff) = dropped_handoff {
+            let former_tid = handoff.thread.exec_former_tid;
+            if let Some(transfer) = handoff.thread.ptrace_transfer.take() {
+                restore_or_release_ptrace_transfer(former_tid, transfer);
             }
-            proc.state = ProcessState::Zombie;
-            proc.dl.release_bandwidth();
-            proc.exit_code = Some(exit_code);
+            drop(handoff);
+        }
+        drop(handoff_fds);
+        drop(exit_fds);
+        {
+            let mut proc = process.lock();
+            // G7 (review D3): group signals this task claimed but never
+            // delivered MUST return to `thread_group.shared_rt_sigqueue`
+            // strictly BEFORE `leave_live()` (`AcqRel`), so the sibling that
+            // observes `last_live == true` is guaranteed to drain every
+            // returned entry via `take_shared_pending()` without stranding
+            // `RLIMIT_SIGPENDING` charges in an unreaped zombie `ThreadGroup`.
+            let returned = proc.return_claimed_signals(u64::MAX);
+            let chosen = core::mem::take(&mut proc.shared_chosen);
+            let released = returned | chosen;
+            // G8: leave the live set exactly once. A leader that exits
+            // before its last thread keeps its PID-namespace identity (its tgid
+            // stays resolvable for kill(2), a namespace init stays the init);
+            // the group's last live member detaches it (see below).
+            last_live = if core::mem::take(&mut proc.group_live) {
+                proc.thread_group.leave_live()
+            } else {
+                true
+            };
+            retarget_group =
+                (!last_live && released != 0).then(|| (Arc::clone(&proc.thread_group), released));
+            // Only the last member can drop its lock here. A following
+            // last-live sibling must find a non-last leader's Zombie and
+            // exit identity together when it takes the leader PCB lock.
+            if last_live {
+                drop(proc);
+                crate::probes::cleanup_uprobes_for_tgid(tgid);
+                proc = process.lock();
+            }
+            publish_zombie_locked(&mut proc, exit_code);
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
             let detached_tracer_pid = proc.tracer_pid.take();
@@ -26475,7 +26611,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             has_robust_list = proc.robust_list_head != 0;
             exit_user_ns_id = proc.user_ns.id().raw();
             exit_session_keyring = core::mem::replace(&mut proc.session_keyring, 0);
-            tgid = proc.tgid;
             generation = proc.generation;
             robust_owner_tid =
                 crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(pid);
@@ -26594,26 +26729,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     rep_maxrss,
                 )
             });
-            // G7 (review D3): group signals this task claimed but never
-            // delivered MUST return to `thread_group.shared_rt_sigqueue`
-            // strictly BEFORE `leave_live()` (`AcqRel`), so the sibling that
-            // observes `last_live == true` is guaranteed to drain every
-            // returned entry via `take_shared_pending()` without stranding
-            // `RLIMIT_SIGPENDING` charges in an unreaped zombie `ThreadGroup`.
-            let returned = proc.return_claimed_signals(u64::MAX);
-            let chosen = core::mem::take(&mut proc.shared_chosen);
-            let released = returned | chosen;
-            // G8: leave the live set exactly once. A leader that exits
-            // before its last thread keeps its PID-namespace identity (its tgid
-            // stays resolvable for kill(2), a namespace init stays the init);
-            // the group's last live member detaches it (see below).
-            last_live = if core::mem::take(&mut proc.group_live) {
-                proc.thread_group.leave_live()
-            } else {
-                true
-            };
-            retarget_group =
-                (!last_live && released != 0).then(|| (Arc::clone(&proc.thread_group), released));
             // Release all remaining thread-private queued signals (and, when
             // the last live thread exits, all group-shared queued signals) so
             // unreaped zombies never retain `RLIMIT_SIGPENDING` UID quota.
@@ -26623,26 +26738,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             if last_live {
                 exit_shared_rt_sigqueue = Some(proc.thread_group.take_shared_pending());
             }
-            // exec step 2 (review F5/F6): a handoff this leader never
-            // took is dropped now, not when the zombie is reaped; its fd-table
-            // owner count goes back first (descriptors drop after the lock).
-            if let Some(handoff) = take_handoff_locked(&mut proc) {
-                if let Some(files) = handoff.thread.files.as_ref() {
-                    handoff_fds = release_files_owner_locked(&proc, files);
-                }
-                dropped_handoff = Some(handoff);
-            }
-            // POSIX exit_files(2) semantics: close this task's file descriptors
-            // when transitioning to Zombie (before parent waitpid/reap) so pipes,
-            // FIFOs, and sockets observe EOF immediately (required by shell $(...)
-            // command substitution and popen()). `files_released` keeps
-            // `free_process_resources()` idempotent at reap time.
-            exit_fds = if core::mem::replace(&mut proc.files_released, true) {
-                ExtractedExitFds::Empty
-            } else {
-                let files = Arc::clone(&proc.files);
-                release_files_owner_locked_for_exit(&proc, &files)
-            };
             // Linux 5.10 commit 2b238f845e5b ("seccomp: Release filter in do_exit()"):
             // drop the tracee's seccomp filter references when transitioning to Zombie
             // (before parent waitpid/reap) so SECCOMP_RET_USER_NOTIF supervisors observe
@@ -26676,15 +26771,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // Instead, validate clear_child_tid directly under mm lock at write time (below).
             // This is allocation-free and preserves TOCTOU protection.
         }
-        if let Some(mut handoff) = dropped_handoff {
-            let former_tid = handoff.thread.exec_former_tid;
-            if let Some(transfer) = handoff.thread.ptrace_transfer.take() {
-                restore_or_release_ptrace_transfer(former_tid, transfer);
-            }
-            drop(handoff);
-        }
-        drop(handoff_fds);
-        drop(exit_fds);
         drop(exit_seccomp);
         drop(exit_rt_sigqueue);
         drop(exit_shared_rt_sigqueue);
@@ -26826,14 +26912,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // G8: the cascade belongs to the init *process*: it runs when its
         // last live member exits, under the group id (an init is always a group
         // leader), never when the first of several threads does.
-        // Clean up any per-thread pending uprobe single-step state and
-        // SIGEV_THREAD_ID POSIX timers targeting this thread on every thread exit,
-        // and disarm process-scoped uprobes/timers/mq_notify once the last live
-        // thread exits (P1-1, P-1, P-3).
-        crate::probes::cleanup_pending_uprobe_step_for_tid(pid);
+        // Probe and descriptor cleanup already completed while schedulable.
         crate::time::cleanup_thread_posix_timers(pid, generation);
         if last_live {
-            crate::probes::cleanup_uprobes_for_tgid(tgid);
             // Wake any poll/select/epoll waiters watching a pidfd for this thread group.
             if crate::wait_key::has_active_waiters() {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::PidFd(tgid as u64));
@@ -27237,6 +27318,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.autoreap = true;
             }
             let claimed_exit = ClaimedGroupExit::from_leader_locked(&proc);
+            debug_assert!(proc.state == ProcessState::Zombie);
             proc.teardown_done.store(true, Ordering::Release);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
@@ -28915,7 +28997,7 @@ fn select_process_directed_target_locked(
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
             )
             || (draining && proc.tgid != member)
-            || proc.pending_kill.load(Ordering::Acquire)
+            || proc.needs_exit_progress()
         {
             continue;
         }
@@ -29058,7 +29140,7 @@ pub(crate) fn retarget_shared_signals_mask(
             let mut proc = arc.lock();
             if !Arc::ptr_eq(&proc.thread_group, group)
                 || !proc.group_live
-                || proc.pending_kill.load(Ordering::Acquire)
+                || proc.needs_exit_progress()
                 || matches!(
                     proc.state,
                     ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated

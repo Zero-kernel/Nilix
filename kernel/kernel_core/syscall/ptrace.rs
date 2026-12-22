@@ -1736,7 +1736,9 @@ where
     let result: Result<(u8, u64), SyscallError> = loop {
         let step = {
             let proc = target_arc.lock();
-            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            if proc.teardown_claimed.load(Ordering::Acquire)
+                || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            {
                 StepOutcome::Err(SyscallError::ESRCH)
             } else if !force_cow_restore
                 && expected_existing_byte.is_none()
@@ -4795,7 +4797,9 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
              cur_caller_cap_perm: u64,
              cur_caller_user_ns: &Arc<crate::user_namespace::UserNamespace>|
              -> Result<(lsm::ProcessCtx, PtraceTargetAuth, bool), SyscallError> {
-                if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
+                if t.teardown_claimed.load(Ordering::Acquire)
+                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                {
                     return Err(SyscallError::ESRCH);
                 }
                 if t.exec_in_progress {

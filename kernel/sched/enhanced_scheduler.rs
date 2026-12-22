@@ -2000,7 +2000,7 @@ impl Scheduler {
                 if !Self::cpu_allowed(target_cpu, effective_mask) {
                     return true;
                 }
-                if !proc.pending_kill.load(Ordering::Acquire)
+                if !proc.needs_exit_progress()
                     && cgroup::cpu_quota_is_throttled_for_cpu(
                         proc.cgroup_id,
                         now_ns,
@@ -2164,7 +2164,7 @@ impl Scheduler {
             if !Self::cpu_allowed(target_cpu, effective_mask) {
                 return Err(SelectReject::NotAllowed);
             }
-            if !proc.pending_kill.load(Ordering::Acquire)
+            if !proc.needs_exit_progress()
                 && cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, note_throttle_cpu)
                     .is_some()
             {
@@ -3055,7 +3055,7 @@ impl Scheduler {
                 }
                 let now_tick = kernel_core::get_ticks();
                 let now_ns = now_tick.saturating_mul(TICK_NS);
-                let throttle_until = if proc.pending_kill.load(Ordering::Acquire) {
+                let throttle_until = if proc.needs_exit_progress() {
                     None
                 } else {
                     cgroup::cpu_quota_is_throttled_for_cpu(proc.cgroup_id, now_ns, None)
@@ -3998,7 +3998,7 @@ impl Scheduler {
                 || process::is_pending_irq_kill(pid) // don't steal IRQ-killed tasks
                 || !Self::cpu_allowed(local_cpu, effective_mask)
                 || pcb.is_sleeping_at(now_tick)
-                || (!pcb.pending_kill.load(Ordering::Acquire)
+                || (!pcb.needs_exit_progress()
                     && cgroup::cpu_quota_is_throttled_for_cpu(pcb.cgroup_id, now_ns, queue_cpu)
                         .is_some())
                 || (pcb.sched_policy == sched_policy::SCHED_DEADLINE
@@ -4858,7 +4858,7 @@ impl Scheduler {
                     0
                 };
                 let mut preempted_by_quota = false;
-                if !proc.pending_kill.load(Ordering::Acquire) {
+                if !proc.needs_exit_progress() {
                     match cgroup::charge_cpu_quota(
                         proc.cgroup_id,
                         accounted_ns.saturating_add(debt_ns),
@@ -5007,7 +5007,7 @@ impl Scheduler {
                                                 .is_some_and(|mask| {
                                                     Self::cpu_allowed(cpu_id, mask)
                                                 })
-                                            && (dl_proc.pending_kill.load(Ordering::Acquire)
+                                            && (dl_proc.needs_exit_progress()
                                                 || cgroup::cpu_quota_is_throttled_for_cpu(
                                                     dl_proc.cgroup_id,
                                                     now_ns,
@@ -5065,7 +5065,7 @@ impl Scheduler {
                                                 .is_some_and(|mask| {
                                                     Self::cpu_allowed(cpu_id, mask)
                                                 })
-                                            && (rt_proc.pending_kill.load(Ordering::Acquire)
+                                            && (rt_proc.needs_exit_progress()
                                                 || cgroup::cpu_quota_is_throttled_for_cpu(
                                                     rt_proc.cgroup_id,
                                                     now_ns,
@@ -5342,7 +5342,7 @@ impl Scheduler {
                             process::note_dl_replenish_ns(local_cpu, old.dl.replenish_ns);
                         }
                         let old_rt_throttled = old_class.is_none();
-                        let old_cgroup_throttled = !old.pending_kill.load(Ordering::Acquire)
+                        let old_cgroup_throttled = !old.needs_exit_progress()
                             && cgroup::cpu_quota_is_throttled_for_cpu(
                                 old.cgroup_id,
                                 now_ns,
@@ -5532,7 +5532,7 @@ impl Scheduler {
             || process::is_pending_irq_kill(next_pid)
             || !Self::cpu_allowed(local_cpu, effective_mask)
             || next.is_sleeping_at(now_tick)
-            || (!next.pending_kill.load(Ordering::Acquire)
+            || (!next.needs_exit_progress()
                 && cgroup::cpu_quota_is_throttled_for_cpu(next.cgroup_id, now_ns, Some(local_cpu))
                     .is_some())
             || (next.sched_policy == sched_policy::SCHED_DEADLINE
@@ -5579,7 +5579,7 @@ impl Scheduler {
                     && !old_ref.is_sleeping_at(now_tick)
                     && !(old_ref.sched_policy == sched_policy::SCHED_DEADLINE
                         && old_ref.dl.is_throttled_at(now_ns))
-                    && (old_ref.pending_kill.load(Ordering::Acquire)
+                    && (old_ref.needs_exit_progress()
                         || cgroup::cpu_quota_is_throttled_for_cpu(
                             old_ref.cgroup_id,
                             now_ns,
@@ -5736,7 +5736,7 @@ impl Scheduler {
         let next_kstack_top = next.kernel_stack_top.as_u64();
         let next_cs = next.context.cs;
         let next_ptrace_first_stop = (next_cs & 0x3) == 0x3
-            && (next.pending_kill.load(Ordering::Acquire)
+            && (next.needs_exit_progress()
                 || (next.tracer_pid.is_some() && next.ptrace_request_stop_sig != 0));
         let next_fs_base = next.fs_base;
         let next_gs_base = next.gs_base;
@@ -5800,7 +5800,7 @@ impl Scheduler {
                     && !(old.sched_policy == sched_policy::SCHED_DEADLINE
                         && old.dl.is_throttled_at(now_ns))
                     && old_class.is_some()
-                    && (old.pending_kill.load(Ordering::Acquire)
+                    && (old.needs_exit_progress()
                         || cgroup::cpu_quota_is_throttled_for_cpu(
                             old.cgroup_id,
                             now_ns,
