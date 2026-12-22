@@ -2561,6 +2561,8 @@ pub(crate) enum ViewLock<'a> {
         topo: Option<spin::RwLockReadGuard<'static, ()>>,
         view: Option<spin::RwLockReadGuard<'a, MountView>>,
         touched_blocking: bool,
+        #[cfg(test)]
+        parent_visits: usize,
     },
 }
 
@@ -2573,6 +2575,8 @@ impl<'a> ViewLock<'a> {
             topo: Some(topo),
             view: Some(view),
             touched_blocking: false,
+            #[cfg(test)]
+            parent_visits: 0,
         }
     }
 
@@ -2624,6 +2628,7 @@ impl<'a> ViewLock<'a> {
                 topo,
                 view,
                 touched_blocking,
+                ..
             } => {
                 *touched_blocking = true;
                 *view = None;
@@ -2761,7 +2766,47 @@ fn cross_down_with_locks(
     Ok(path)
 }
 
+/// One budget for the starting cwd, bind root, confinement boundary and
+/// the parent steps themselves. Symlink expansion does not renew it.
+/// Only resolve_at_inner opts into restart, before it publishes a result.
+struct ParentWork {
+    remaining: usize,
+    stable: bool,
+    restartable: bool,
+}
+
+impl ParentWork {
+    fn new(restartable: bool) -> Self {
+        Self {
+            remaining: if restartable {
+                4 * MAX_ANCESTORS
+            } else {
+                usize::MAX
+            },
+            stable: true,
+            restartable,
+        }
+    }
+
+    fn same_chain(&self, from: &ResolvedPath, to: &ResolvedPath, locks: &ViewLock<'_>) -> bool {
+        self.restartable
+            && self.stable
+            && !locks.touched_blocking()
+            && !to.mount.is_detached()
+            && Arc::ptr_eq(&from.mount, &to.mount)
+    }
+
+    fn visit(&mut self) -> Result<(), FsError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(FsError::NameTooLong)?;
+        if self.restartable && self.remaining % 64 == 0 && crate::topology::should_restart_walk() {
+            return Err(FsError::Again);
+        }
+        Ok(())
+    }
+}
+
 fn parent_with_locks_raw(
+    work: &mut ParentWork,
     path: &ResolvedPath,
     boundary: &ResolvedPath,
     locks: &mut ViewLock<'_>,
@@ -2770,6 +2815,11 @@ fn parent_with_locks_raw(
 ) -> Result<Option<(ResolvedPath, String, bool)>, FsError> {
     if path.same(boundary) && Arc::ptr_eq(&path.mount.state, &boundary.mount.state) {
         return Ok(None);
+    }
+    work.visit()?;
+    #[cfg(test)]
+    if let ViewLock::Releasable { parent_visits, .. } = locks {
+        *parent_visits += 1;
     }
     let mut path = locks.view().canonical_same_mount(path)?;
     for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
@@ -2785,6 +2835,7 @@ fn parent_with_locks_raw(
         if no_xdev {
             return Err(FsError::CrossDev);
         }
+        work.visit()?;
         let view = locks.view();
         if visible
             && !view
@@ -2807,6 +2858,9 @@ fn parent_with_locks_raw(
     }
     if path.inode.ino() == path.mount.root_inode().ino() {
         return Err(FsError::SymlinkLoop);
+    }
+    if work.restartable && !is_static_topology_fs(&path.mount.fs) {
+        work.stable = false;
     }
     let blocking = path.mount.fs.is_userspace_blocking();
     let Some(observed) =
@@ -2836,11 +2890,22 @@ pub(crate) fn parent_with_locks(
     visible: bool,
     no_xdev: bool,
 ) -> Result<Option<(ResolvedPath, String, bool)>, FsError> {
+    let mut work = ParentWork::new(false);
     let Some((up, name, attached)) =
-        parent_with_locks_raw(path, boundary, locks, visible, no_xdev)?
+        parent_with_locks_raw(&mut work, path, boundary, locks, visible, no_xdev)?
     else {
         return Ok(None);
     };
+    check_bind_parent(&mut work, path, &up, locks)?;
+    Ok(Some((up, name, attached)))
+}
+
+fn check_bind_parent(
+    work: &mut ParentWork,
+    path: &ResolvedPath,
+    up: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+) -> Result<(), FsError> {
     // Enforce Linux `path_connected()` for subtree bind mounts: if `up` stayed
     // on a bind mount whose root is a strict subdirectory of its underlying FS,
     // verify `up` is still connected beneath `up.mount.root` so a concurrent
@@ -2848,11 +2913,11 @@ pub(crate) fn parent_with_locks(
     if up.mount.id == path.mount.id && up.mount.root_inode().ino() != up.mount.fs.root_inode().ino()
     {
         let mount_root = up.mount.root(locks.view().epoch);
-        if !is_beneath_locks(&up, &mount_root, locks, false)? {
+        if !is_beneath_counted(work, up, &mount_root, locks, false)? {
             return Err(FsError::NotFound);
         }
     }
-    Ok(Some((up, name, attached)))
+    Ok(())
 }
 
 fn cross_down(
@@ -3107,12 +3172,23 @@ pub(crate) fn is_beneath_locks(
     locks: &mut ViewLock<'_>,
     visible: bool,
 ) -> Result<bool, FsError> {
+    is_beneath_counted(&mut ParentWork::new(false), path, root, locks, visible)
+}
+
+fn is_beneath_counted(
+    work: &mut ParentWork,
+    path: &ResolvedPath,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+    visible: bool,
+) -> Result<bool, FsError> {
     let mut path = path.clone();
     for _ in 0..MAX_ANCESTORS {
         if path.same(root) {
             return Ok(true);
         }
-        let Some((up, _, _)) = parent_with_locks_raw(&path, root, locks, visible, false)? else {
+        let Some((up, _, _)) = parent_with_locks_raw(work, &path, root, locks, visible, false)?
+        else {
             return Ok(false);
         };
         if up.same(&path) {
@@ -3176,15 +3252,32 @@ pub(crate) fn render_directory_locks(
     root: &ResolvedPath,
     locks: &mut ViewLock<'_>,
 ) -> Result<String, FsError> {
+    render_directory_counted(&mut ParentWork::new(false), start, root, locks)
+}
+
+fn render_directory_counted(
+    work: &mut ParentWork,
+    start: &ResolvedPath,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+) -> Result<String, FsError> {
     let mut path = start.clone();
+    let mut proven_bind = false;
     let mut rendered = ReversePath::new();
     for _ in 0..MAX_ANCESTORS {
         if path.same(root) {
             return rendered.finish();
         }
-        let Some((up, name, _)) = parent_with_locks(&path, root, locks, true, false)? else {
+        let Some((up, name, _)) = parent_with_locks_raw(work, &path, root, locks, true, false)?
+        else {
             return Err(FsError::NotFound);
         };
+        // Check attachment and visibility for every edge. Only reuse a
+        // bind proof within one uninterrupted static mount.
+        if !proven_bind || !work.same_chain(&path, &up, locks) {
+            check_bind_parent(work, &path, &up, locks)?;
+        }
+        proven_bind = work.same_chain(&path, &up, locks);
         rendered.push_component(&name)?;
         if up.same(&path) {
             return Err(FsError::Invalid);
@@ -3212,7 +3305,17 @@ pub(crate) fn render_entry_locks(
     root: &ResolvedPath,
     locks: &mut ViewLock<'_>,
 ) -> Result<String, FsError> {
-    let mut dir = render_directory_locks(parent_dir, root, locks)?;
+    render_entry_counted(&mut ParentWork::new(false), parent_dir, leaf, root, locks)
+}
+
+fn render_entry_counted(
+    work: &mut ParentWork,
+    parent_dir: &ResolvedPath,
+    leaf: &str,
+    root: &ResolvedPath,
+    locks: &mut ViewLock<'_>,
+) -> Result<String, FsError> {
+    let mut dir = render_directory_counted(work, parent_dir, root, locks)?;
     let needs_slash = !dir.ends_with('/');
     let length = dir
         .len()
@@ -4352,6 +4455,8 @@ fn resolve_at_inner(
         return Err(FsError::CrossDev);
     }
     let root = handle_path(&context.fs.root, locks.view())?;
+    let mut work = ParentWork::new(true);
+    let mut proven_parent_chain = false;
     let needs_start_dir =
         base.is_some() || !input.starts_with('/') || flags.beneath() || flags.in_root();
     let owned_boundary: Option<ResolvedPath>;
@@ -4370,7 +4475,7 @@ fn resolve_at_inner(
                 let cwd = handle_path(&context.fs.cwd, locks.view())?;
                 if (!input.starts_with('/') || flags.beneath() || flags.in_root())
                     && !cwd.mount.is_detached()
-                    && !is_beneath_locks(&cwd, &root, locks, false)?
+                    && !is_beneath_counted(&mut work, &cwd, &root, locks, false)?
                 {
                     return Err(FsError::PermDenied);
                 }
@@ -4422,7 +4527,13 @@ fn resolve_at_inner(
             if want_canonical {
                 if let Some((orig_handle, orig_fallback)) = carried_exec {
                     let canonical = if let Some(loc) = orig_handle.location() {
-                        match render_entry_locks(&loc.parent, loc.name.as_str(), &root, locks) {
+                        match render_entry_counted(
+                            &mut work,
+                            &loc.parent,
+                            loc.name.as_str(),
+                            &root,
+                            locks,
+                        ) {
                             Ok(path) => Some(path),
                             Err(FsError::NotFound | FsError::NameTooLong) => {
                                 (!orig_fallback.is_empty()).then_some(orig_fallback)
@@ -4445,13 +4556,13 @@ fn resolve_at_inner(
             }
             let canonical = if want_canonical {
                 if let Some((ref parent_dir, ref leaf)) = last_step {
-                    match render_entry_locks(parent_dir, leaf.as_str(), &root, locks) {
+                    match render_entry_counted(&mut work, parent_dir, leaf.as_str(), &root, locks) {
                         Ok(path) => Some(path),
                         Err(FsError::NotFound | FsError::NameTooLong) => None,
                         Err(err) => return Err(err),
                     }
                 } else if current.inode.is_dir() {
-                    match render_directory_locks(&current, &root, locks) {
+                    match render_directory_counted(&mut work, &current, &root, locks) {
                         Ok(path) => Some(path),
                         Err(FsError::NotFound | FsError::NameTooLong) => None,
                         Err(err) => return Err(err),
@@ -4511,25 +4622,33 @@ fn resolve_at_inner(
                 if flags.beneath() {
                     return Err(FsError::CrossDev);
                 }
+                // The clamp still performed DAC and consumed a component.
+                work.visit()?;
             } else if let Some((up, _, _)) =
-                parent_with_locks(&current, &boundary, locks, false, flags.no_xdev())?
+                parent_with_locks_raw(&mut work, &current, boundary, locks, false, flags.no_xdev())?
             {
-                // Verify `up` remains connected beneath `boundary` when escaping
-                // via `..` would violate RESOLVE_BENEATH, RESOLVE_IN_ROOT, chroot,
-                // or a mid-walk lock release (FUSE/blocking FS).
-                if (flags.beneath()
-                    || flags.in_root()
-                    || context.fs.chrooted
-                    || locks.touched_blocking())
-                    && !up.mount.is_detached()
-                    && !is_beneath_locks(&up, boundary, locks, false)?
-                {
-                    return Err(if flags.beneath() || flags.in_root() {
-                        FsError::CrossDev
-                    } else {
-                        FsError::NotFound
-                    });
+                // A successful same-mount ancestry walk also proved each
+                // successive parent on its way to the boundary. Only reuse
+                // that suffix for consecutive ".." under uninterrupted
+                // topology protection. Always perform DAC and the real
+                // parent lookup, including the mount and NO_XDEV checks.
+                if !proven_parent_chain || !work.same_chain(&current, &up, locks) {
+                    check_bind_parent(&mut work, &current, &up, locks)?;
+                    if (flags.beneath()
+                        || flags.in_root()
+                        || context.fs.chrooted
+                        || locks.touched_blocking())
+                        && !up.mount.is_detached()
+                        && !is_beneath_counted(&mut work, &up, boundary, locks, false)?
+                    {
+                        return Err(if flags.beneath() || flags.in_root() {
+                            FsError::CrossDev
+                        } else {
+                            FsError::NotFound
+                        });
+                    }
                 }
+                proven_parent_chain = work.same_chain(&current, &up, locks);
                 current = up;
                 if clear_expire {
                     current.mount.clear_expire_mark();
@@ -4540,6 +4659,9 @@ fn resolve_at_inner(
             cursor = end;
             continue;
         }
+        // A named component, including a symlink or magic link, can
+        // select a different parent chain even on the same mount.
+        proven_parent_chain = false;
         if !lsm::is_permissive_noop() {
             lsm::hook_file_lookup(
                 &context.subject,
@@ -4601,7 +4723,8 @@ fn resolve_at_inner(
                 match final_link {
                     FinalLink::Return => {
                         let canonical = if want_canonical {
-                            match render_entry_locks(&current, component, &root, locks) {
+                            match render_entry_counted(&mut work, &current, component, &root, locks)
+                            {
                                 Ok(path) => Some(path),
                                 Err(FsError::NotFound | FsError::NameTooLong) => None,
                                 Err(err) => return Err(err),
@@ -5043,6 +5166,16 @@ pub(crate) fn resolve_parent_for_create_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_work_budget_cannot_wrap_or_reset_on_recheck() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut work = ParentWork::new(true);
+        work.remaining = 1;
+        assert_eq!(work.visit(), Ok(()));
+        assert_eq!(work.visit(), Err(FsError::NameTooLong));
+        assert_eq!(work.visit(), Err(FsError::NameTooLong));
+    }
 
     #[test]
     fn reverse_path_matches_prepend_reference() {
