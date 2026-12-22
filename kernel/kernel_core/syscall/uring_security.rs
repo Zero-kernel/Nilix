@@ -9726,6 +9726,36 @@ pub struct LandlockDomain {
     tracks_fs: bool,
 }
 
+#[cfg(test)]
+#[test]
+fn landlock_ptrace_requires_domain_ancestry_even_for_network_only_layers() {
+    fn restrict(parent: Option<&Arc<LandlockDomain>>) -> Arc<LandlockDomain> {
+        LandlockDomain::try_new(
+            parent.cloned(),
+            parent.map_or(1, |p| p.depth + 1),
+            LandlockLayer {
+                handled_access_fs: 0,
+                handled_access_net: LANDLOCK_ACCESS_NET_SUPPORTED,
+                path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            },
+        )
+        .unwrap()
+    }
+    let parent = restrict(None);
+    let child = restrict(Some(&parent));
+    let grandchild = restrict(Some(&child));
+    let sibling = restrict(Some(&parent));
+    let allows = LandlockDomain::is_same_or_ancestor;
+    assert!(allows(None, None));
+    assert!(allows(None, Some(&child)));
+    assert!(allows(Some(&child), Some(&child)));
+    assert!(allows(Some(&parent), Some(&grandchild)));
+    assert!(!allows(Some(&child), None));
+    assert!(!allows(Some(&child), Some(&parent)));
+    assert!(!allows(Some(&child), Some(&sibling)));
+}
+
 impl Drop for LandlockDomain {
     fn drop(&mut self) {
         if self.tracks_fs {
@@ -9735,6 +9765,22 @@ impl Drop for LandlockDomain {
 }
 
 impl LandlockDomain {
+    /// Ptrace authority follows domain identity, including network-only layers.
+    /// Restriction only adds immutable descendants. Equal rulesets installed
+    /// independently create distinct domains and confer no tracing authority.
+    pub fn is_same_or_ancestor(tracer: Option<&Arc<Self>>, mut target: Option<&Arc<Self>>) -> bool {
+        let Some(tracer) = tracer else {
+            return true;
+        };
+        while let Some(domain) = target {
+            if Arc::ptr_eq(tracer, domain) {
+                return true;
+            }
+            target = domain.parent.as_ref();
+        }
+        false
+    }
+
     /// Construct a new immutable Landlock domain layer, updating the global
     /// active-FS-domain counter when `layer.handled_access_fs != 0`.
     pub fn try_new(

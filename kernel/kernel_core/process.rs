@@ -5362,7 +5362,7 @@ impl MmState {
         self.hiwater_rss_kb
     }
 
-    /// Install exec's access policy on the address space receiving the image.
+    /// Install exec's access policy and fresh image generation together.
     /// For vfork this must run on the detached private mm before publication.
     pub(crate) fn apply_exec_access(
         &mut self,
@@ -5371,6 +5371,7 @@ impl MmState {
     ) {
         self.dumpable = !at_secure;
         self.user_ns = Arc::clone(user_ns);
+        self.mm_exec_gen = next_mm_exec_gen();
         bump_syscall_slow_event_seq();
         bump_fs_ctx_mutation_seq();
     }
@@ -21475,7 +21476,7 @@ impl SharedCredentials {
 
     /// Hosted cross-crate regression seam: pause after the real writer claim
     /// and cancel it on return, without ever mutating the credential payload.
-    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[cfg(any(test, all(feature = "host_harness", not(target_os = "none"))))]
     pub fn with_hosted_pending_writer<T>(&self, body: impl FnOnce() -> T) -> T {
         struct Cancel<'a>(&'a SharedCredentials);
         impl Drop for Cancel<'_> {
@@ -27718,23 +27719,38 @@ fn detached_zombie_mm() -> Option<Arc<MmLock>> {
 ///
 /// Linearizes strictly against `cleanup_zombie()` and `detach_vfork_child_shared_vm()`
 /// (all three take `PROCESS_TABLE.lock()`), so `old_space` is freed by the sole
-/// last owner — never double-freed and never leaked.
+/// last owner — never double-freed and never leaked. Return the old image
+/// generation for deferred io_uring cleanup. A detached mm already carries
+/// its new policy and generation, leaving the parent's mm unchanged.
 pub(crate) fn commit_exec_memory_space_swap(
     pid: ProcessId,
     process: &ProcessArc,
     new_memory_space: usize,
     new_user_memory_space: usize,
+    at_secure: bool,
     detached_mm: Option<(Arc<MmLock>, HeapReservation)>,
-) -> (usize, usize, bool, Option<Arc<MmLock>>) {
-    let table = PROCESS_TABLE.lock();
-    let (old_space, old_user_space, displaced_old_mm) = {
+) -> (usize, usize, bool, Option<Arc<MmLock>>, u64) {
+    let (table, old_space, old_user_space, displaced_old_mm, old_exec_gen) = loop {
+        let table = PROCESS_TABLE.lock();
         let mut proc = process.lock();
         let old_space = proc.memory_space;
         let old_user_space = proc.user_memory_space;
+        let old_exec_gen = proc.mm.exec_gen();
+        if detached_mm.is_none() {
+            // Only non-indexed mm metadata changes here. Avoid allocating or
+            // republishing a VMA table under PROCESS_TABLE. A busy mm causes
+            // both outer guards to drop on retry, before any state changes.
+            let Some(mut mm) = proc.mm.try_lock_mut_for_fault() else {
+                core::hint::spin_loop();
+                continue;
+            };
+            mm.apply_exec_access(at_secure, &proc.user_ns);
+        }
+        // The mm guard publishes the generation before either root is visible.
+        let displaced = detached_mm.map(|(new_mm, res)| proc.commit_detached_mm(new_mm, res));
         proc.memory_space = new_memory_space;
         proc.user_memory_space = new_user_memory_space;
-        let displaced = detached_mm.map(|(new_mm, res)| proc.commit_detached_mm(new_mm, res));
-        (old_space, old_user_space, displaced)
+        break (table, old_space, old_user_space, displaced, old_exec_gen);
     };
     let still_shared = old_space != 0
         && table.iter().enumerate().any(|(idx, slot)| {
@@ -27759,7 +27775,13 @@ pub(crate) fn commit_exec_memory_space_swap(
         None
     };
     drop(table);
-    (old_space, old_user_space, owns_old_space, returned_old_mm)
+    (
+        old_space,
+        old_user_space,
+        owns_old_space,
+        returned_old_mm,
+        old_exec_gen,
+    )
 }
 
 /// N4: Detach an exiting `CLONE_VFORK | CLONE_VM` child from its shared address
@@ -32987,13 +33009,18 @@ mod process_hotpath_tests {
             shared_mm.lock().dumpable,
             "preparation preserves parent policy"
         );
-        let (old_s, old_u, owns_old, owned_mm) = commit_exec_memory_space_swap(
+        let parent_gen = shared_mm.exec_gen();
+        let (old_s, old_u, owns_old, owned_mm, old_gen) = commit_exec_memory_space_swap(
             child_slot,
             &child,
             NEW_AS,
             NEW_USER_AS,
+            true,
             Some((new_mm1, res1)),
         );
+        assert_eq!(old_gen, parent_gen);
+        assert_eq!(shared_mm.exec_gen(), parent_gen);
+        assert_ne!(child.lock().mm.exec_gen(), parent_gen);
         assert_eq!((old_s, old_u), (SHARED_AS, SHARED_USER_AS));
         assert!(!owns_old, "surviving parent still owns SHARED_AS");
         assert!(owned_mm.is_none());
@@ -33027,11 +33054,12 @@ mod process_hotpath_tests {
         shared_mm.lock().dumpable = false;
         new_mm2.lock().apply_exec_access(false, &exec_ns);
         assert!(!shared_mm.lock().dumpable);
-        let (old_s2, old_u2, owns_old2, owned_mm2) = commit_exec_memory_space_swap(
+        let (old_s2, old_u2, owns_old2, owned_mm2, _) = commit_exec_memory_space_swap(
             child_slot,
             &child,
             NEW_AS,
             NEW_USER_AS,
+            false,
             Some((new_mm2, res2)),
         );
         assert_eq!((old_s2, old_u2), (SHARED_AS, SHARED_USER_AS));
@@ -33050,6 +33078,31 @@ mod process_hotpath_tests {
         );
         assert!(Arc::ptr_eq(&child.lock().mm.lock().user_ns, &exec_ns));
         drop(owned_mm2);
+
+        // (4) An ordinary exec reuses the mm. The first observer after
+        // publication must see the new policy and generation with both roots.
+        let old_gen = child.lock().mm.exec_gen();
+        let next_ns = crate::user_namespace::root_user_namespace();
+        child.lock().user_ns = Arc::clone(&next_ns);
+        let (_, _, _, _, retired_gen) = commit_exec_memory_space_swap(
+            child_slot,
+            &child,
+            SHARED_AS,
+            SHARED_USER_AS,
+            true,
+            None,
+        );
+        assert_eq!(retired_gen, old_gen);
+        let c = child.lock();
+        assert_eq!(
+            (c.memory_space, c.user_memory_space),
+            (SHARED_AS, SHARED_USER_AS)
+        );
+        let mm = c.mm.lock();
+        assert!(!mm.dumpable);
+        assert!(Arc::ptr_eq(&mm.user_ns, &next_ns));
+        assert_ne!(mm.mm_exec_gen, retired_gen);
+        assert_eq!(mm.mm_exec_gen, c.mm.exec_gen());
     }
 
     #[test]

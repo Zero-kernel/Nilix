@@ -1567,12 +1567,13 @@ pub(super) fn exec_from_bytes(
     // under `PROCESS_TABLE.lock()` (`PROCESS_TABLE -> PCB` canonical order),
     // establishing an exact single-owner decision `owns_old_space` for releasing
     // `old_space` / `old_user_space`. No fallible operations follow this point.
-    let (old_space, old_user_space, owns_old_space, owned_old_mm) =
+    let (old_space, old_user_space, owns_old_space, owned_old_mm, retired_exec_gen) =
         crate::process::commit_exec_memory_space_swap(
             process_pid,
             &process,
             new_memory_space,
             new_user_memory_space,
+            stack_creds.at_secure,
             detached_mm_to_publish,
         );
 
@@ -1661,10 +1662,6 @@ pub(super) fn exec_from_bytes(
             let cgroup_id = proc.cgroup_id;
             {
                 let mut mm = proc.mm.lock();
-                // P-12: assign a globally unique mm_exec_gen to the freshly
-                // detached MmState so it can never collide with the parent's
-                // pre-exec mm_exec_gen (e.g., 0 == 0).
-                mm.mm_exec_gen = crate::process::next_mm_exec_gen();
                 let new_pt_bytes = (load_result.pt_frames.len() as u64).saturating_mul(0x1000);
                 if new_pt_bytes > 0 {
                     cgroup::charge_memory_forced(cgroup_id, new_pt_bytes);
@@ -1791,7 +1788,6 @@ pub(super) fn exec_from_bytes(
             mm.mlockall_flags = 0;
             mm.membarrier_state = 0;
             mm.mdwe_flags = crate::process::inherit_mdwe_flags(u64::from(mm.mdwe_flags)) as u8;
-            mm.apply_exec_access(stack_creds.at_secure, &proc.user_ns);
             mm.brk_pending_growth = 0;
             mm.brk_in_progress = false;
             mm.fork_in_progress = false;
@@ -1827,8 +1823,7 @@ pub(super) fn exec_from_bytes(
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             );
             old_mm_ptr_for_uring = Arc::as_ptr(&proc.mm) as usize;
-            old_mm_exec_gen_for_uring = mm.mm_exec_gen;
-            mm.mm_exec_gen = crate::process::next_mm_exec_gen();
+            old_mm_exec_gen_for_uring = retired_exec_gen;
             mm.mmap_regions.clear();
             mm.madv_flags.clear();
             mm.mbind_policies.clear();

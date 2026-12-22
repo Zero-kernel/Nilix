@@ -6644,12 +6644,13 @@ pub(super) fn sys_get_robust_list(
             .map_err(|_| SyscallError::EFAULT)?;
         return Ok(0);
     }
-    let (caller_group, caller_ns) = {
+    let (caller_group, caller_ns, caller_domain) = {
         let proc_arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
         let proc = proc_arc.lock();
         (
             Arc::clone(&proc.thread_group),
             crate::pid_namespace::owning_namespace(&proc.pid_ns_chain),
+            proc.landlock_domain.clone(),
         )
     };
     let target = if pid == 0 {
@@ -6665,6 +6666,10 @@ pub(super) fn sys_get_robust_list(
         let t = target_arc.lock();
         if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
             return Err(SyscallError::ESRCH);
+        }
+        if !LandlockDomain::is_same_or_ancestor(caller_domain.as_ref(), t.landlock_domain.as_ref())
+        {
+            return Err(SyscallError::EPERM);
         }
         // The hook's object, a snapshot of the target's current
         // credentials taken under its PCB lock; none for a group member,

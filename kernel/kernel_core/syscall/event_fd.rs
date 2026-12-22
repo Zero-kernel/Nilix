@@ -848,6 +848,13 @@ pub(super) fn sys_pidfd_getfd_self_fast_on_cpu(
     let live_gen = if pid == self_tgid {
         crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| p.generation)?
     } else {
+        // The leader and this thread can have different Landlock domains.
+        // Confined non-leaders need the slow path's target authorization.
+        if crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
+            p.landlock_domain.is_some()
+        })? {
+            return None;
+        }
         crate::process::with_process_ref(self_tgid, |p| p.lock().generation)?
     };
     if pfd_inst.target_tgid != self_tgid || live_gen != pfd_inst.target_generation {
@@ -947,6 +954,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         caller_rgid,
         caller_has_cap_ptrace,
         caller_cap_permitted,
+        caller_domain,
         cap_authority,
         credentials,
     ) = {
@@ -968,6 +976,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             rgid,
             has_cap_ptrace,
             cap_permitted,
+            proc.landlock_domain.clone(),
             proc.capability_table_authority(),
             creds,
         )
@@ -988,6 +997,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         cap_permitted: u64,
         user_ns: Arc<crate::user_namespace::UserNamespace>,
         mm_ptr: usize,
+        mm_exec_gen: u64,
         mm_dumpable: bool,
         mm_user_ns: Arc<crate::user_namespace::UserNamespace>,
     }
@@ -1006,6 +1016,10 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         if t.exec_in_progress {
             return Err(SyscallError::EAGAIN);
         }
+        if !LandlockDomain::is_same_or_ancestor(caller_domain.as_ref(), t.landlock_domain.as_ref())
+        {
+            return Err(SyscallError::EPERM);
+        }
         let same_group = Arc::ptr_eq(&t.thread_group, &caller_group);
         let target_ctx = lsm_process_ctx_from(t)?;
         let (raw_uid, raw_euid, raw_suid, raw_gid, raw_egid, raw_sgid, raw_cap_permitted) = {
@@ -1022,9 +1036,9 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             )
         };
         // Lock order: Process -> MmState (canonical across process.rs).
-        let (mm_dumpable, mm_user_ns) = {
+        let (mm_dumpable, mm_user_ns, mm_exec_gen) = {
             let mm = t.mm.lock();
-            (mm.dumpable, Arc::clone(&mm.user_ns))
+            (mm.dumpable, Arc::clone(&mm.user_ns), mm.mm_exec_gen)
         };
         let mm_ptr = Arc::as_ptr(&t.mm) as usize;
         let same_user_ns =
@@ -1073,6 +1087,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             cap_permitted: raw_cap_permitted,
             user_ns: Arc::clone(&t.user_ns),
             mm_ptr,
+            mm_exec_gen,
             mm_dumpable,
             mm_user_ns,
         };
@@ -1111,6 +1126,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
             || snap2.sgid != snap1.sgid
             || snap2.cap_permitted != snap1.cap_permitted
             || snap2.mm_ptr != snap1.mm_ptr
+            || snap2.mm_exec_gen != snap1.mm_exec_gen
             || snap2.mm_dumpable != snap1.mm_dumpable
             || !Arc::ptr_eq(&snap2.user_ns, &snap1.user_ns)
             || !Arc::ptr_eq(&snap2.mm_user_ns, &snap1.mm_user_ns)
