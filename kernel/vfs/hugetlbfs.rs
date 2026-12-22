@@ -17,7 +17,7 @@ use mm::hugetlb::{release_hugepages, reserve_hugepages, HugePage2MBacking, HugeP
 use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::{Mutex, RwLock};
 
-use crate::topology::MutationContext;
+use crate::topology::{Edge, MutationContext, Retirement};
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
 
@@ -108,6 +108,7 @@ impl HugeTlbFs {
             fs_id,
             ino: 1,
             page_size,
+            retirement: Retirement::try_new(HeapClass::Vfs)?,
             children: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -155,7 +156,10 @@ impl FileSystem for HugeTlbFs {
             .downcast_ref::<HugeTlbDirInode>()
             .ok_or(FsError::NotDir)?;
         let children = dir.children.read();
-        children.get(name).map(Arc::clone).ok_or(FsError::NotFound)
+        children
+            .get(name)
+            .map(|edge| Arc::clone(edge.target()))
+            .ok_or(FsError::NotFound)
     }
 
     fn create(
@@ -163,7 +167,7 @@ impl FileSystem for HugeTlbFs {
         parent: &Arc<dyn Inode>,
         name: &str,
         mode: FileMode,
-        _context: &MutationContext<'_>,
+        context: &MutationContext<'_>,
     ) -> Result<Arc<dyn Inode>, FsError> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(FsError::Invalid);
@@ -172,6 +176,7 @@ impl FileSystem for HugeTlbFs {
             .as_any()
             .downcast_ref::<HugeTlbDirInode>()
             .ok_or(FsError::NotDir)?;
+        context.defer(&dir.retirement)?;
         let mut children = dir.children.write();
         if children.contains_key(name) {
             return Err(FsError::Exists);
@@ -186,6 +191,7 @@ impl FileSystem for HugeTlbFs {
                 fs_id: self.fs_id,
                 ino,
                 page_size: self.page_size,
+                retirement: Arc::clone(&dir.retirement),
                 children: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
             })
             .map_err(|_| FsError::NoMem)?
@@ -199,9 +205,8 @@ impl FileSystem for HugeTlbFs {
             })
             .map_err(|_| FsError::NoMem)?
         };
-        children
-            .try_insert(key, Arc::clone(&inode))
-            .map_err(|_| FsError::NoMem)?;
+        let edge = Edge::try_new(Arc::clone(&inode), &dir.retirement)?;
+        children.try_insert(key, edge).map_err(|_| FsError::NoMem)?;
         Ok(inode)
     }
 
@@ -211,12 +216,13 @@ impl FileSystem for HugeTlbFs {
         name: &str,
         expected_ino: u64,
         must_be_dir: Option<bool>,
-        _context: &MutationContext<'_>,
+        context: &MutationContext<'_>,
     ) -> Result<(), FsError> {
         let dir = parent
             .as_any()
             .downcast_ref::<HugeTlbDirInode>()
             .ok_or(FsError::NotDir)?;
+        context.defer(&dir.retirement)?;
         let mut children = dir.children.write();
         let Some(existing) = children.get(name) else {
             return Err(FsError::NotFound);
@@ -229,7 +235,15 @@ impl FileSystem for HugeTlbFs {
             Some(false) if existing.is_dir() => return Err(FsError::IsDir),
             _ => {}
         }
-        children.remove(name).map(|_| ()).ok_or(FsError::NotFound)
+        let removed = children
+            .remove_entry_retaining_capacity(name)
+            .ok_or(FsError::NotFound)?;
+        let retired = children.take_empty_capacity();
+        drop(children);
+        drop(retired);
+        // The topology guard releases its retirement hold after unlocking.
+        drop(removed);
+        Ok(())
     }
 }
 
@@ -237,7 +251,10 @@ struct HugeTlbDirInode {
     fs_id: u64,
     ino: u64,
     page_size: HugePageSize,
-    children: RwLock<AdmittedMap<HugeNameKey, Arc<dyn Inode>>>,
+    // The entire tree shares a drainer. Each child edge supplies its own
+    // worklist link, so dropping a subtree needs no allocation or recursion.
+    retirement: Arc<Retirement<dyn Inode>>,
+    children: RwLock<AdmittedMap<HugeNameKey, Edge<dyn Inode>>>,
 }
 
 impl Inode for HugeTlbDirInode {
@@ -622,8 +639,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hugetlbfs_deep_tree_retirement_preserves_open_descendants() {
+        extern crate std;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let guard = crate::topology::write();
+        let ctx = guard.setup(0, 0);
+        let before = mm::heap_class_snapshot(HeapClass::Vfs);
+        let fs = HugeTlbFs::try_new(HugePageSize::Size2M).unwrap();
+        let mut current = fs.root_inode();
+        let mut retained = None;
+        // Exercise both last-owner paths within the hosted VFS heap budget.
+        for depth in 1..=384 {
+            current = fs
+                .create(&current, "d", FileMode::directory(0o755), &ctx)
+                .unwrap();
+            if depth == 192 {
+                retained = Some(Arc::clone(&current));
+            }
+        }
+        let leaf = Arc::downgrade(&current);
+        drop(current);
+        drop(guard);
+
+        std::thread::Builder::new()
+            .stack_size(32 * 1024)
+            .spawn(move || {
+                #[cfg(feature = "host_harness")]
+                crate::allocation_probe::begin_counting();
+                drop(fs);
+                assert!(leaf.upgrade().is_some());
+                drop(retained);
+                assert!(leaf.upgrade().is_none());
+                #[cfg(feature = "host_harness")]
+                assert_eq!(crate::allocation_probe::end_counting(), 0);
+            })
+            .unwrap()
+            // lint-fallible: INFALLIBLE-OK(hosted JoinHandle wait)
+            .join()
+            .unwrap();
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Vfs), before);
+    }
+
+    #[test]
     fn hugetlbfs_create_write_stat_and_release_pool() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         assert_eq!(
             parse_hugetlbfs_pagesize(Some("pagesize=1G")),
             Ok(HugePageSize::Size1G)
@@ -656,7 +718,11 @@ mod tests {
         // Unlink and drop releases the hugepage back to the pool/buddy cleanly.
         fs.unlink(&root, "huge.bin", st.ino, Some(false), &ctx)
             .expect("unlink");
+        let pending = Arc::downgrade(&file);
         drop(file);
+        assert!(pending.upgrade().is_some());
+        drop(guard);
+        assert!(pending.upgrade().is_none());
         let after_drop = mm::hugetlb::pool_stats(HugePageSize::Size2M);
         assert_eq!(
             after_drop.total.saturating_sub(after_drop.free),
