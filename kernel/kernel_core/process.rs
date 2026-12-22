@@ -9444,8 +9444,9 @@ pub struct Process {
     ///
     /// When this task holds a futex and high-priority waiters are blocked on it,
     /// those waiters' priorities are recorded here. The effective priority is
-    /// computed as min(base_dynamic_priority, min(all pi_boosts values)).
-    pub pi_boosts: crate::fallible_map::FallibleOrderedMap<FutexKey, Priority>,
+    /// computed from the base class and class-qualified donations.
+    pub pi_boosts:
+        crate::fallible_map::FallibleOrderedMap<FutexKey, crate::sched_policy::PiPriority>,
 
     /// One capacity slot reserved for the PI futex this task is
     /// currently waiting to inherit. A task can wait on at most one futex, so a
@@ -11621,8 +11622,14 @@ impl Process {
     /// Classify this task into strict RealTime, Fair (EEVDF), or Idle class.
     #[inline]
     pub fn sched_class(&self) -> crate::sched_policy::SchedClass {
-        let has_rt_pi_boost = self.pi_boosts.values().any(|&p| p < 100);
+        let has_rt_pi_boost = self.pi_boosts.values().any(|p| p.donates_rt());
         crate::sched_policy::classify_task(self.sched_policy, has_rt_pi_boost)
+    }
+
+    /// Sample class and effective priority together under the donor PCB lock.
+    #[inline]
+    pub fn pi_priority(&self) -> crate::sched_policy::PiPriority {
+        crate::sched_policy::PiPriority::new(self.sched_class(), self.effective_priority())
     }
 
     /// Canonical ready-queue bucket key (`0..=99` strictly RT, `100..=139` Fair/Idle).
@@ -11683,14 +11690,27 @@ impl Process {
 
     /// PI: 重新计算包含 PI 的有效优先级
     ///
-    /// `dynamic_priority` = min(base_dynamic_priority, min(all pi_boosts))
+    /// A legacy Fair base below 100 cannot outrank a real RT donor.
     /// Returns true if the effective priority changed.
     ///
     /// Now factors in cgroup cpu_weight when recalculating time slice.
     pub fn recompute_effective_priority(&mut self) -> bool {
         let inherited = self.pi_boosts.values().min().copied();
         let base = self.base_dynamic_priority;
-        let effective = inherited.map_or(base, |p| core::cmp::min(p, base));
+        let effective = inherited.map_or(base, |p| {
+            if p.donates_rt()
+                && !matches!(
+                    self.sched_policy,
+                    crate::sched_policy::SCHED_FIFO
+                        | crate::sched_policy::SCHED_RR
+                        | crate::sched_policy::SCHED_DEADLINE
+                )
+            {
+                p.priority()
+            } else {
+                p.priority().min(base)
+            }
+        });
         if effective != self.dynamic_priority {
             self.dynamic_priority = effective;
             self.reset_time_slice();
@@ -11745,8 +11765,11 @@ impl Process {
     pub fn try_update_pi_boost(
         &mut self,
         key: FutexKey,
-        donated: Option<Priority>,
+        donated: Option<crate::sched_policy::PiPriority>,
     ) -> Result<bool, ()> {
+        // An RT donor can match a legacy Fair base numerically. A class-only
+        // transition still needs the scheduler's re-bucket and reschedule.
+        let old_class = self.sched_class();
         match donated {
             Some(priority) => {
                 if let Some(existing) = self.pi_boosts.get_mut(&key) {
@@ -11754,7 +11777,9 @@ impl Process {
                         return Ok(false);
                     }
                     *existing = priority;
-                    return Ok(self.recompute_effective_priority());
+                    return Ok(
+                        self.recompute_effective_priority() || self.sched_class() != old_class
+                    );
                 }
 
                 let consumes_reservation = self.pi_boost_reservation == Some(key);
@@ -11768,12 +11793,12 @@ impl Process {
                 if consumes_reservation {
                     self.pi_boost_reservation = None;
                 }
-                Ok(self.recompute_effective_priority())
+                Ok(self.recompute_effective_priority() || self.sched_class() != old_class)
             }
             None => {
                 self.cancel_pi_boost_reservation(&key);
                 if self.pi_boosts.remove(&key).is_some() {
-                    Ok(self.recompute_effective_priority())
+                    Ok(self.recompute_effective_priority() || self.sched_class() != old_class)
                 } else {
                     Ok(false)
                 }

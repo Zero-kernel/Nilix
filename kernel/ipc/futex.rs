@@ -62,8 +62,9 @@ use core::ptr::NonNull;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::owner_lock::OwnerCpuMutex;
-use kernel_core::process::{self, FutexKey, MmLock, MmState, Priority, ProcessId};
+use kernel_core::process::{self, FutexKey, MmLock, MmState, ProcessId};
 use kernel_core::request_resched_from_irq;
+use kernel_core::sched_policy::{PiPriority, SchedClass};
 use kernel_core::syscall::FutexWakeOp;
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, HeapCharge, HeapClass,
@@ -831,7 +832,7 @@ struct PiWaiter {
     /// The waiter's TID as user space sees it: what a hand-off stores in the
     /// word.
     tid: u32,
-    priority: Priority,
+    priority: PiPriority,
 }
 
 // A PI waiter is one queue entry (two words) plus one PI-map entry; together
@@ -4054,7 +4055,7 @@ fn pi_fixup_word(tid: u32) -> u32 {
     FUTEX_OWNER_DIED | tid | FUTEX_WAITERS
 }
 
-/// The top PI waiter: highest priority (lowest value), oldest first.
+/// Highest scheduling class, best priority within that class, then FIFO.
 fn select_top_pi_waiter(
     waiters: &AdmittedMap<ProcessId, PiWaiter>,
 ) -> Option<(ProcessId, PiWaiter)> {
@@ -4473,7 +4474,7 @@ pub fn futex_lock_pi_with_key(
                 .map_err(|()| FutexError::TooManyBuckets)?;
             proc.set_waiting_on_futex(Some(key));
         }
-        proc.dynamic_priority
+        proc.pi_priority()
     };
     let result = lock_pi_attempts(space, key, user_uaddr, caller, priority, deadline, trylock);
     if !trylock {
@@ -4489,7 +4490,7 @@ fn lock_pi_attempts(
     key: FutexKey,
     user_uaddr: usize,
     caller: &PiCaller,
-    priority: Priority,
+    priority: PiPriority,
     deadline: Option<u64>,
     trylock: bool,
 ) -> Result<usize, FutexError> {
@@ -4564,7 +4565,7 @@ fn pi_lock_attempt(
     key: FutexKey,
     user_uaddr: usize,
     caller: &PiCaller,
-    priority: Priority,
+    priority: PiPriority,
     deadline: Option<u64>,
     trylock: bool,
 ) -> Result<PiLockAttempt, FutexError> {
@@ -4695,7 +4696,7 @@ fn pi_lock_locked(
     shared_backing: Option<SharedFutexBacking>,
     word: &dyn LockedWord,
     caller: &PiCaller,
-    priority: Priority,
+    priority: PiPriority,
     (named, resolved): (u32, Option<(ProcessId, u64)>),
     trylock: bool,
     prepared: &mut Option<PreparedPiWaiterCapacity>,
@@ -4765,8 +4766,8 @@ fn pi_lock_locked(
     // waited (a retry re-inserts it) or kept one it lost since, and a chain hop
     // that reached this bucket before the entry existed updated nothing. The
     // entry value stands in only when no PCB is found (hosted tests).
-    let priority = process::get_process(caller.pid)
-        .map_or(priority, |proc_arc| proc_arc.lock().dynamic_priority);
+    let priority =
+        process::get_process(caller.pid).map_or(priority, |proc_arc| proc_arc.lock().pi_priority());
     let waiter = PiWaiter {
         origin: key,
         seq: b.next_pi_seq(),
@@ -5636,7 +5637,7 @@ fn requeue_pi_waiter_info(
     pid: ProcessId,
     key2: FutexKey,
     requeued: bool,
-) -> Option<(u32, Priority)> {
+) -> Option<(u32, PiPriority)> {
     let proc_arc = process::get_process(pid)?;
     let mut proc = proc_arc.lock();
     if matches!(
@@ -5649,7 +5650,7 @@ fn requeue_pi_waiter_info(
     if requeued {
         proc.set_waiting_on_futex(Some(key2));
     }
-    Some((tid as u32 & FUTEX_TID_MASK, proc.dynamic_priority))
+    Some((tid as u32 & FUTEX_TID_MASK, proc.pi_priority()))
 }
 
 /// The locked part of FUTEX_CMP_REQUEUE_PI. The caller holds `FUTEX_TABLE`;
@@ -5727,7 +5728,7 @@ fn requeue_pi_locked(
     shared_backing: Option<SharedFutexBacking>,
     nr_requeue: usize,
     (named, resolved): (u32, Option<(ProcessId, u64)>),
-    info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, Priority)>,
+    info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, PiPriority)>,
     deferred: &mut FutexDeferredWakes,
 ) -> RequeuePiStep {
     let (top_pid, top_tid, top_priority) = match requeue_pi_top_locked(src, key2, info) {
@@ -5801,8 +5802,8 @@ fn requeue_pi_locked(
 fn requeue_pi_top_locked(
     src: &mut FutexBucket,
     key2: FutexKey,
-    info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, Priority)>,
-) -> Result<Option<(ProcessId, u32, Priority)>, FutexError> {
+    info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, PiPriority)>,
+) -> Result<Option<(ProcessId, u32, PiPriority)>, FutexError> {
     loop {
         let Some(record) = src.waiters.front().copied() else {
             return Ok(None);
@@ -5841,7 +5842,7 @@ fn requeue_pi_move_locked(
     tgt: &mut FutexBucket,
     key2: FutexKey,
     limit: usize,
-    info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, Priority)>,
+    info: &mut dyn FnMut(ProcessId, bool) -> Option<(u32, PiPriority)>,
     deferred: &mut FutexDeferredWakes,
 ) -> Result<usize, FutexError> {
     let mut requeued = 0usize;
@@ -6546,8 +6547,8 @@ fn prune_dead_pi_waiters_locked(bucket: &mut FutexBucket) {
     }
 }
 
-/// PI: 获取当前最高优先级等待者的优先级（仅优先级值）
-fn highest_waiter_priority(bucket: &FutexBucket) -> Option<Priority> {
+/// Use exactly the same class and priority ordering as ownership handoff.
+fn highest_waiter_priority(bucket: &FutexBucket) -> Option<PiPriority> {
     bucket
         .pi_waiters
         .values()
@@ -6801,7 +6802,7 @@ fn pi_boost_step_locked(
         // taken upstream: whichever of several refreshes lands here last
         // records the current value.
         match process::get_process(waiter) {
-            Some(proc_arc) => entry.priority = proc_arc.lock().dynamic_priority,
+            Some(proc_arc) => entry.priority = proc_arc.lock().pi_priority(),
             None => return PiHop::Done,
         }
     }
@@ -6821,7 +6822,7 @@ fn pi_boost_step_locked(
 fn set_pi_boost_locked(
     pid: ProcessId,
     key: FutexKey,
-    donation: Option<Priority>,
+    donation: Option<PiPriority>,
     resched: &mut PiReschedTargets,
 ) -> PiHop {
     let Some(proc_arc) = process::get_process(pid) else {
@@ -6909,7 +6910,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     let key_b: FutexKey = (TEST_SPACE, 0x2004);
     let buckets_before = active_futex_count();
 
-    // 1. Verify PI waiter ordering picks lowest numeric priority, then oldest seq.
+    // 1. Within RT, select lowest numeric priority, then oldest seq.
     let mut waiters: AdmittedMap<ProcessId, PiWaiter> = AdmittedMap::new(HeapClass::Futex);
     waiters
         .try_insert(
@@ -6918,7 +6919,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                 origin: key_a,
                 seq: 1,
                 tid: 101,
-                priority: 60,
+                priority: PiPriority::new(SchedClass::RealTime, 60),
             },
         )
         .map_err(|_| "pi_waiters insert 101 failed")?;
@@ -6929,7 +6930,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                 origin: key_a,
                 seq: 3,
                 tid: 102,
-                priority: 20,
+                priority: PiPriority::new(SchedClass::RealTime, 20),
             },
         )
         .map_err(|_| "pi_waiters insert 102 failed")?;
@@ -6940,28 +6941,28 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                 origin: key_a,
                 seq: 2,
                 tid: 103,
-                priority: 20,
+                priority: PiPriority::new(SchedClass::RealTime, 20),
             },
         )
         .map_err(|_| "pi_waiters insert 103 failed")?;
     let best = select_top_pi_waiter(&waiters).ok_or("select_top_pi_waiter returned None")?;
-    if best.0 != 103 || best.1.priority != 20 {
+    if best.0 != 103 || best.1.priority.priority() != 20 {
         return Err("select_top_pi_waiter did not pick highest priority with oldest seq");
     }
     waiters.remove(&103);
     let next = select_top_pi_waiter(&waiters).ok_or("select_top_pi_waiter returned None")?;
-    if next.0 != 102 || next.1.priority != 20 {
+    if next.0 != 102 || next.1.priority.priority() != 20 {
         return Err("select_top_pi_waiter did not advance to next waiter of priority 20");
     }
     waiters.remove(&102);
     let last = select_top_pi_waiter(&waiters).ok_or("select_top_pi_waiter returned None")?;
-    if last.0 != 101 || last.1.priority != 60 {
+    if last.0 != 101 || last.1.priority.priority() != 60 {
         return Err("select_top_pi_waiter did not fall back to priority 60");
     }
     drop(waiters);
 
-    // 2. Register two real PCBs in PROCESS_TABLE (`owner` at base prio 80 and
-    //    `mid` at base prio 70) and two live buckets in FUTEX_TABLE to drive
+    // 2. Register two real PCBs in PROCESS_TABLE (`owner` at base prio 120 and
+    //    `mid` at base prio 50) and two live buckets in FUTEX_TABLE to drive
     //    `refresh_pi_boosts`, transitive `walk_pi_chain`, waiter relaxation,
     //    `previous` owner handoff, and `drop_pi_boost` end-to-end.
     struct PiSelfTestGuard {
@@ -7026,14 +7027,14 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
         PID_OWNER,
         0,
         process::ProcessNameSnapshot::from_parts("pi_owner", ""),
-        80,
+        120,
     )
     .map_err(|_| "try_new_pcb(owner) failed")?;
     let mid_arc = process::Process::try_new_pcb(
         PID_MID,
         0,
         process::ProcessNameSnapshot::from_parts("pi_mid", ""),
-        70,
+        50,
     )
     .map_err(|_| "try_new_pcb(mid) failed")?;
 
@@ -7084,11 +7085,11 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     drop(permit);
 
     // Verify initial base priorities.
-    if owner_arc.lock().effective_priority() != 80 || mid_arc.lock().effective_priority() != 70 {
+    if owner_arc.lock().effective_priority() != 120 || mid_arc.lock().effective_priority() != 50 {
         return Err("initial PCB base priorities mismatch");
     }
 
-    // 2a. Single-hop PI donation: mid (70) waits on bucket_a owned by owner (80).
+    // 2a. A legacy Fair priority of 50 must never give an ordinary owner RT service.
     {
         let mut b = bucket_a.lock();
         b.pi_owner = Some(PiOwner {
@@ -7097,6 +7098,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
             fixup: false,
         });
         let seq = b.next_pi_seq();
+        let priority = mid_arc.lock().pi_priority();
         b.pi_waiters
             .try_insert(
                 pid_mid,
@@ -7104,7 +7106,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                     origin: key_a,
                     seq,
                     tid: pid_mid as u32,
-                    priority: 70,
+                    priority,
                 },
             )
             .map_err(|_| "insert mid into bucket_a failed")?;
@@ -7113,8 +7115,8 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     refresh_pi_boosts(key_a, &bucket_a, None);
     {
         let o = owner_arc.lock();
-        if o.effective_priority() != 70 || o.dynamic_priority != 70 {
-            return Err("refresh_pi_boosts did not boost owner to mid priority 70");
+        if o.sched_class() != SchedClass::Fair || o.effective_priority() != 100 {
+            return Err("legacy Fair donor escaped the Fair priority range");
         }
     }
 
@@ -7136,7 +7138,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                     origin: key_b,
                     seq,
                     tid: HIGH_WAITER as u32,
-                    priority: 15,
+                    priority: PiPriority::new(SchedClass::RealTime, 15),
                 },
             )
             .map_err(|_| "insert HIGH_WAITER into bucket_b failed")?;
@@ -7145,16 +7147,16 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     {
         let m = mid_arc.lock();
         let o = owner_arc.lock();
-        if m.effective_priority() != 15 || m.dynamic_priority != 15 {
+        if m.effective_priority() != 15 || m.sched_class() != SchedClass::RealTime {
             return Err("refresh_pi_boosts did not boost mid to high waiter priority 15");
         }
-        if o.effective_priority() != 15 || o.dynamic_priority != 15 {
+        if o.effective_priority() != 15 || o.sched_class() != SchedClass::RealTime {
             return Err("walk_pi_chain did not transitively boost owner to priority 15");
         }
     }
 
     // 2c. Partial relaxation: add direct waiter (prio 30) on bucket_a, remove
-    //     HIGH_WAITER from bucket_b, refresh bucket_b -> mid relaxes to 70,
+    //     HIGH_WAITER from bucket_b, refresh bucket_b -> mid relaxes to 50,
     //     owner relaxes to 30 (retaining bucket_a's remaining waiter donation).
     const MED_WAITER: ProcessId = 998;
     {
@@ -7167,7 +7169,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
                     origin: key_a,
                     seq,
                     tid: MED_WAITER as u32,
-                    priority: 30,
+                    priority: PiPriority::new(SchedClass::RealTime, 30),
                 },
             )
             .map_err(|_| "insert MED_WAITER into bucket_a failed")?;
@@ -7180,8 +7182,8 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     {
         let m = mid_arc.lock();
         let o = owner_arc.lock();
-        if m.effective_priority() != 70 || m.dynamic_priority != 70 {
-            return Err("refresh_pi_boosts did not relax mid to base priority 70");
+        if m.effective_priority() != 50 || m.sched_class() != SchedClass::Fair {
+            return Err("refresh_pi_boosts did not relax mid to base priority 50");
         }
         if o.effective_priority() != 30 || o.dynamic_priority != 30 {
             return Err("walk_pi_chain did not relax owner to remaining waiter priority 30");
@@ -7189,7 +7191,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     }
 
     // 2d. Ownership handoff (`previous = Some(pid_owner)`): mid takes bucket_a
-    //     while MED_WAITER (30) still waits -> owner returns to base 80, mid
+    //     while MED_WAITER (30) still waits -> owner returns to base 120, mid
     //     inherits 30 from MED_WAITER.
     mid_arc.lock().set_waiting_on_futex(None);
     {
@@ -7205,8 +7207,8 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     {
         let o = owner_arc.lock();
         let m = mid_arc.lock();
-        if o.effective_priority() != 80 || o.dynamic_priority != 80 {
-            return Err("previous-owner handoff did not restore owner base priority 80");
+        if o.effective_priority() != 120 || o.sched_class() != SchedClass::Fair {
+            return Err("previous-owner handoff did not restore owner base priority 120");
         }
         if m.effective_priority() != 30 || m.dynamic_priority != 30 {
             return Err("new owner mid did not inherit MED_WAITER priority 30 on handoff");
@@ -7216,7 +7218,7 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
         }
     }
 
-    // 2e. Final unlock via `drop_pi_boost`: mid restores cleanly to base 70.
+    // 2e. Final unlock via `drop_pi_boost`: mid restores cleanly to base 50.
     {
         let mut ba = bucket_a.lock();
         ba.pi_waiters.remove_retaining_capacity(&MED_WAITER);
@@ -7225,8 +7227,8 @@ pub fn run_pi_priority_inheritance_self_test() -> Result<(), &'static str> {
     drop_pi_boost(pid_mid, key_a);
     {
         let m = mid_arc.lock();
-        if m.effective_priority() != 70 || m.dynamic_priority != 70 {
-            return Err("drop_pi_boost did not restore mid base priority 70");
+        if m.effective_priority() != 50 || m.sched_class() != SchedClass::Fair {
+            return Err("drop_pi_boost did not restore mid base priority 50");
         }
         if !m.pi_boosts.is_empty() || m.pi_boost_reservation.is_some() {
             return Err("mid PI boost table or reservation not empty after drop_pi_boost");
@@ -8377,12 +8379,12 @@ mod tests {
         PiCaller { pid, tid, ns: None }
     }
 
-    fn pi_waiter(origin: FutexKey, seq: u64, priority: Priority) -> PiWaiter {
+    fn pi_waiter(origin: FutexKey, seq: u64, priority: u8) -> PiWaiter {
         PiWaiter {
             origin,
             seq,
             tid: 0x100 + seq as u32,
-            priority,
+            priority: PiPriority::new(SchedClass::RealTime, priority),
         }
     }
 
@@ -8688,6 +8690,63 @@ mod tests {
     }
 
     #[test]
+    fn futex_pi_orders_by_class_and_never_donates_rt_from_legacy_fair() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let bucket = new_test_bucket();
+        let key = (1, 0x4000);
+        let pcb = process::Process::try_new_pcb(
+            52210,
+            1,
+            process::ProcessNameSnapshot::from_parts("pi-fair", ""),
+            50,
+        )
+        .expect("legacy Fair PCB");
+        let donor = process::Process::try_new_pcb(
+            52211,
+            1,
+            process::ProcessNameSnapshot::from_parts("pi-donor", ""),
+            50,
+        )
+        .expect("legacy donor PCB");
+        let priority = donor.lock().pi_priority();
+        {
+            let mut b = bucket.lock();
+            let mut owner = pcb.lock();
+            let fair = PiWaiter {
+                priority,
+                ..pi_waiter(key, 0, 50)
+            };
+            let idle = PiWaiter {
+                priority: PiPriority::new(SchedClass::Idle, 1),
+                ..pi_waiter(key, 1, 1)
+            };
+            queue_pi_waiters(&mut b, &[(7, fair), (8, idle)]);
+            assert_eq!(select_top_pi_waiter(&b.pi_waiters), Some((7, fair)));
+            owner
+                .try_update_pi_boost(key, highest_waiter_priority(&b))
+                .unwrap();
+            assert_eq!(owner.sched_class(), SchedClass::Fair);
+            let rt = pi_waiter(key, 2, 90);
+            queue_pi_waiters(&mut b, &[(9, rt)]);
+            assert_eq!(select_top_pi_waiter(&b.pi_waiters), Some((9, rt)));
+            assert!(owner
+                .try_update_pi_boost(key, highest_waiter_priority(&b))
+                .unwrap());
+            assert_eq!(owner.sched_class(), SchedClass::RealTime);
+            assert_eq!(owner.effective_priority(), 90);
+            // Only the class changes when a priority-50 RT donor leaves.
+            owner
+                .try_update_pi_boost(key, Some(PiPriority::new(SchedClass::RealTime, 50)))
+                .unwrap();
+            assert!(owner.try_update_pi_boost(key, None).unwrap());
+            assert_eq!(owner.effective_priority(), 50);
+            assert_eq!(owner.sched_class(), SchedClass::Fair);
+        }
+        drain_pi_test_bucket(&bucket);
+    }
+
+    #[test]
     fn futex_pi_unlock_hands_off_to_the_top_waiter_and_defers_its_wake() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -8715,7 +8774,7 @@ mod tests {
 
             // Highest priority (lowest value) first, the oldest among equals.
             assert_eq!(select_top_pi_waiter(&b.pi_waiters), Some((high_old, w_old)));
-            assert_eq!(highest_waiter_priority(&b), Some(5));
+            assert_eq!(highest_waiter_priority(&b), Some(w_old.priority));
             let mut deferred = FutexDeferredWakes::new();
             let mut unlocker = pi_caller(owner, 0x20);
 
@@ -8849,7 +8908,7 @@ mod tests {
                 None,
                 &word,
                 &caller,
-                9,
+                PiPriority::new(SchedClass::RealTime, 9),
                 (OWNER_TID, None),
                 false,
                 &mut prepared,
@@ -8879,7 +8938,7 @@ mod tests {
                 None,
                 &word,
                 &caller,
-                9,
+                PiPriority::new(SchedClass::RealTime, 9),
                 (OWNER_TID, None),
                 false,
                 &mut prepared,
@@ -8894,7 +8953,7 @@ mod tests {
                 None,
                 &word,
                 &caller,
-                9,
+                PiPriority::new(SchedClass::RealTime, 9),
                 (OWNER_TID, None),
                 false,
                 &mut prepared,
@@ -9110,7 +9169,10 @@ mod tests {
             // TID = low byte of the PID, priority = its low nibble; `gone`
             // died inside its wait.
             let mut info = |pid: ProcessId, _requeued: bool| {
-                (pid != gone).then_some((pid as u32 & 0xff, (pid & 0xf) as Priority))
+                (pid != gone).then_some((
+                    pid as u32 & 0xff,
+                    PiPriority::new(SchedClass::RealTime, (pid & 0xf) as u8),
+                ))
             };
             let mut deferred = FutexDeferredWakes::new();
 
@@ -9121,7 +9183,7 @@ mod tests {
             );
             assert_eq!(
                 requeue_pi_top_locked(&mut s, PI_WORD, &mut info),
-                Ok(Some((top, 0x51, 1)))
+                Ok(Some((top, 0x51, PiPriority::new(SchedClass::RealTime, 1))))
             );
 
             // The proxy lock took the PI futex for it: it wakes as the owner
@@ -9131,7 +9193,7 @@ mod tests {
                 origin: SOURCE,
                 seq: t.next_pi_seq(),
                 tid: 0x51,
-                priority: 1,
+                priority: PiPriority::new(SchedClass::RealTime, 1),
             };
             grant_pi_waiter_locked(&mut t, top, granted, false, &mut deferred);
             assert!(PI_GRANT_MARKS.is_set(top));
@@ -9801,7 +9863,9 @@ mod tests {
                 tid: 999,
                 fixup: false,
             });
-            let mut info = |pid: ProcessId, _fits: bool| Some((pid as u32, 120));
+            let mut info = |pid: ProcessId, _fits: bool| {
+                Some((pid as u32, PiPriority::new(SchedClass::Fair, 120)))
+            };
             let mut batch1 = FutexDeferredWakes::new();
             let moved1 =
                 requeue_pi_move_locked(&mut sb, SRC, &mut tb, TGT, total, &mut info, &mut batch1)

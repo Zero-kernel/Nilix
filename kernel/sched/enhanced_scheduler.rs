@@ -1389,11 +1389,32 @@ fn advance_idle_avg_vruntime_atomic(cpu: usize, running_vruntime: i64) {
     }
 }
 
+/// Apply the target CPU's bandwidth to scheduling decisions, never to
+/// the stored PI donation. Handoffs and migrations retain their priority.
 #[inline]
-fn build_sched_candidate(proc: &Process) -> SchedCandidate {
+fn dispatch_class(proc: &Process, cpu: usize, now_ns: u64) -> Option<SchedClass> {
+    sched_policy::dispatch_class(proc.sched_policy, proc.sched_class(), cpu, now_ns)
+}
+
+/// Both callers hold this CPU's IRQ mask and the PCB. Charge before
+/// policy-specific slice handling, including when a cgroup also preempts.
+/// Native RT that has not yet switched away still requests rescheduling.
+/// A throttled PI owner runs on its Fair/Idle budget until replenishment.
+#[inline]
+fn account_rt_tick(proc: &Process, cpu: usize, now_ns: u64, delta_ns: u64) -> SchedClass {
+    let class = dispatch_class(proc, cpu, now_ns).unwrap_or(SchedClass::RealTime);
+    if sched_policy::rt_bandwidth_account(cpu, now_ns, class, delta_ns) {
+        current_cpu().set_need_resched();
+        return sched_policy::classify_task(proc.sched_policy, false);
+    }
+    class
+}
+
+#[inline]
+fn build_sched_candidate(proc: &Process, class: SchedClass) -> SchedCandidate {
     SchedCandidate {
         pid: proc.pid,
-        class: proc.sched_class(),
+        class,
         effective_priority: proc.effective_priority(),
         rt_enqueue_seq: proc.eevdf.rt_enqueue_seq,
         dl_abs_deadline_ns: proc.dl.abs_deadline_ns,
@@ -1609,6 +1630,8 @@ fn drain_tick_debt_before_switch() -> bool {
             proc.thread_group
                 .account_cpu_itimer_tick(proc.tgid, user_ns, 0);
             cgroup::account_cpu_time(proc.cgroup_id, user_ns);
+            let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
+            account_rt_tick(&proc, cpu_id, now_ns, user_ns);
         }
         process::note_cpu_idle_ticks(cpu_id, sys_ticks);
         return true;
@@ -1635,13 +1658,14 @@ fn drain_tick_debt_before_switch() -> bool {
         proc.cpu_quota_debt_cgid = proc.cgroup_id;
         proc.cpu_quota_debt_ns = proc.cpu_quota_debt_ns.saturating_add(ns);
     }
+    let now_tick = kernel_core::get_ticks();
+    let now_ns = now_tick.saturating_mul(TICK_NS);
+    let running_class = account_rt_tick(&proc, cpu_id, now_ns, ns);
     match proc.sched_policy {
         sched_policy::SCHED_FIFO => {
             // Strict SCHED_FIFO: never expires a fair quantum or degrades priority.
         }
         sched_policy::SCHED_DEADLINE => {
-            let now_tick = kernel_core::get_ticks();
-            let now_ns = now_tick.saturating_mul(TICK_NS);
             let (dl_rt, dl_dl, dl_per) =
                 (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
             if proc.dl.account_exec(ns, now_ns, dl_rt, dl_dl, dl_per) {
@@ -1686,7 +1710,7 @@ fn drain_tick_debt_before_switch() -> bool {
                     proc.eevdf.weight,
                 );
             }
-            match proc.sched_class() {
+            match running_class {
                 SchedClass::Fair => advance_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime),
                 SchedClass::Idle => advance_idle_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime),
                 SchedClass::Deadline | SchedClass::RealTime => {}
@@ -2018,7 +2042,7 @@ impl Scheduler {
                 } else if proc.dl.abs_deadline_ns == 0 {
                     effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
                 }
-                let mut cand = build_sched_candidate(&proc);
+                let mut cand = build_sched_candidate(&proc, SchedClass::Deadline);
                 cand.dl_abs_deadline_ns = effective_dl_deadline;
                 let better = match dl_best.as_ref() {
                     None => true,
@@ -2178,15 +2202,8 @@ impl Scheduler {
                 }
             }
             proc.refresh_eevdf_weight();
-            if proc.sched_class() == SchedClass::RealTime
-                && sched_policy::rt_bandwidth_is_throttled(now_ns)
-            {
-                return Err(SelectReject::Throttled);
-            }
-            if !probe_only
-                && proc.sched_class() == SchedClass::RealTime
-                && proc.eevdf.rt_enqueue_seq == 0
-            {
+            let class = dispatch_class(&proc, target_cpu, now_ns).ok_or(SelectReject::Throttled)?;
+            if !probe_only && class == SchedClass::RealTime && proc.eevdf.rt_enqueue_seq == 0 {
                 if let Some(cpu) = queue_cpu.filter(|&c| c < max_cpus()) {
                     let rq = unsafe { &mut *EEVDF_RQ_STATE[cpu].0.get() };
                     proc.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
@@ -2195,13 +2212,10 @@ impl Scheduler {
             let mut needs_place = proc.eevdf.needs_vruntime_place;
             if observed_len >= SELECT_VISIT_BUDGET
                 && needs_place
-                && !matches!(
-                    proc.sched_class(),
-                    SchedClass::Deadline | SchedClass::RealTime
-                )
+                && !matches!(class, SchedClass::Deadline | SchedClass::RealTime)
                 && !probe_only
             {
-                let cmp_avg = if proc.sched_class() == SchedClass::Idle {
+                let cmp_avg = if class == SchedClass::Idle {
                     fallback_idle_avg
                 } else {
                     fallback_avg
@@ -2209,7 +2223,7 @@ impl Scheduler {
                 proc.eevdf.place(cmp_avg, false);
                 needs_place = false;
             }
-            let mut cand = build_sched_candidate(&proc);
+            let mut cand = build_sched_candidate(&proc, class);
             cand.dl_abs_deadline_ns = effective_dl_deadline;
             drop(proc);
 
@@ -3989,8 +4003,7 @@ impl Scheduler {
                         .is_some())
                 || (pcb.sched_policy == sched_policy::SCHED_DEADLINE
                     && pcb.dl.is_throttled_at(now_ns))
-                || (pcb.sched_class() == SchedClass::RealTime
-                    && sched_policy::rt_bandwidth_is_throttled(now_ns))
+                || dispatch_class(&pcb, local_cpu, now_ns).is_none()
             {
                 continue;
             }
@@ -4723,33 +4736,17 @@ impl Scheduler {
             let tick_delta = kernel_core::current_tick_delta();
             steal_hint::hint().tick(cpu_id, LOAD_BALANCE_INTERVAL_TICKS);
 
-            // Cgroup v2 cpu.max replenishment & global RT bandwidth replenishment:
+            // Cgroup v2 cpu.max and local RT bandwidth replenishment:
             // wake throttled tasks promptly when their period resets.
             let now_tick = kernel_core::get_ticks();
             let now_ns = now_tick.saturating_mul(TICK_NS);
             let cgroup_replenished = cgroup::poll_throttle_replenishment(now_ns);
-            let rt_replenished = sched_policy::rt_bandwidth_poll_replenish(now_ns);
+            let rt_replenished = sched_policy::rt_bandwidth_poll_replenish(cpu_id, now_ns);
             if cgroup_replenished || rt_replenished {
                 if rt_replenished {
-                    // `rt_bandwidth_poll_replenish` consumes the global throttle
-                    // reset once for the first CPU whose tick observes `end_ns`.
-                    // Publish steal hints, invalidate `LOCAL_NO_PEER_SEEN_SEQ`,
-                    // and arm every online CPU so remote CPUs with throttled RT
-                    // tasks wake immediately and see fresh hints.
-                    steal_hint::hint().publish_all();
-                    let mut online_mask = cpu_local::online_cpu_mask();
-                    while online_mask != 0 {
-                        let c = online_mask.trailing_zeros() as usize;
-                        online_mask &= online_mask - 1;
-                        if c >= max_cpus() {
-                            break;
-                        }
-                        LOCAL_NO_PEER_SEEN_SEQ[c].0.store(0, Ordering::Release);
-                        if c != cpu_id {
-                            Self::arm_ready_cpu(c);
-                        }
-                    }
-                } else if cpu_id < max_cpus() {
+                    steal_hint::hint().publish_cpu(cpu_id);
+                }
+                if cpu_id < max_cpus() {
                     LOCAL_NO_PEER_SEEN_SEQ[cpu_id].0.store(0, Ordering::Release);
                 }
                 BALANCE_DUE.store(true, Ordering::Release);
@@ -4886,7 +4883,7 @@ impl Scheduler {
                     }
                 }
 
-                let running_class = proc.sched_class();
+                let running_class = account_rt_tick(&proc, cpu_id, now_ns, accounted_ns);
                 let running_rt_bound: Priority = match running_class {
                     SchedClass::Deadline => 1, // inspect exclusive bucket 0 for earlier-deadline DL peers
                     SchedClass::RealTime => proc.sched_queue_bucket(), // bucket 0 (DL) + 1..bucket (higher RT)
@@ -4913,34 +4910,15 @@ impl Scheduler {
                     }
                 } else if !preempted_by_quota {
                     match proc.sched_policy {
-                        sched_policy::SCHED_FIFO => {
-                            // Strict SCHED_FIFO: never expires a fair quantum, but
-                            // honors global RT bandwidth throttling (`sched_rt_runtime_us`).
-                            let online_cpus =
-                                (cpu_local::online_cpu_mask().count_ones() as usize).max(1);
-                            if sched_policy::rt_bandwidth_account(accounted_ns, now_ns, online_cpus)
-                            {
-                                proc.enter_ready_at(now_tick);
-                                current_cpu().set_need_resched();
-                            }
-                        }
+                        sched_policy::SCHED_FIFO => {}
                         sched_policy::SCHED_RR => {
-                            let online_cpus =
-                                (cpu_local::online_cpu_mask().count_ones() as usize).max(1);
-                            let rt_throttled = sched_policy::rt_bandwidth_account(
-                                accounted_ns,
-                                now_ns,
-                                online_cpus,
-                            );
                             proc.time_slice = proc
                                 .time_slice
                                 .saturating_sub(accounted_ticks.min(u32::MAX as u64) as u32);
-                            if rt_throttled || proc.time_slice == 0 {
+                            if proc.time_slice == 0 {
                                 proc.enter_ready_at(now_tick);
-                                if proc.time_slice == 0 {
-                                    proc.time_slice = sched_policy::RR_TIMESLICE_TICKS;
-                                    proc.eevdf.rt_enqueue_seq = 0;
-                                }
+                                proc.time_slice = sched_policy::RR_TIMESLICE_TICKS;
+                                proc.eevdf.rt_enqueue_seq = 0;
                                 current_cpu().set_need_resched();
                             }
                         }
@@ -4965,7 +4943,7 @@ impl Scheduler {
                             let has_local_peers = Self::published_queue_len(cpu_id) > 1
                                 && !Self::local_no_peer_verified(cpu_id);
                             if !has_local_peers {
-                                match proc.sched_class() {
+                                match running_class {
                                     SchedClass::Fair => {
                                         advance_avg_vruntime_atomic(cpu_id, proc.eevdf.vruntime);
                                     }
@@ -4983,7 +4961,7 @@ impl Scheduler {
                             if slice_expired {
                                 proc.enter_ready_at(now_tick);
                                 current_cpu().set_need_resched();
-                            } else if has_local_peers && proc.sched_class() == SchedClass::Fair {
+                            } else if has_local_peers && running_class == SchedClass::Fair {
                                 // Linux EEVDF `entity_tick()`: when runnable peers
                                 // may be waiting on this CPU and `current` has
                                 // outrun the runqueue virtual clock (becoming
@@ -5069,7 +5047,7 @@ impl Scheduler {
                         }
                         if !need_preempt
                             && running_rt_bound > 1
-                            && !sched_policy::rt_bandwidth_is_throttled(now_ns)
+                            && !sched_policy::rt_bandwidth_is_throttled(cpu_id, now_ns)
                         {
                             for (&(_prio, rt_pid), rt_pcb) in
                                 q.entries.range((1, 0)..(running_rt_bound, 0)).take(8)
@@ -5323,6 +5301,9 @@ impl Scheduler {
                     let old_runnable =
                         matches!(old.state, ProcessState::Running | ProcessState::Ready);
                     let old_on_cpu = old.on_cpu.load(Ordering::Acquire);
+                    let now_tick = kernel_core::get_ticks();
+                    let now_ns = now_tick.saturating_mul(TICK_NS);
+                    let old_class = dispatch_class(&old, local_cpu, now_ns);
                     if old_runnable && !old.is_sched_stopped() && old_on_cpu {
                         let need_affinity_idle = match try_effective_allowed_cpus_state_inner(&old)
                         {
@@ -5342,8 +5323,6 @@ impl Scheduler {
                                 )
                             }
                         };
-                        let now_tick = kernel_core::get_ticks();
-                        let now_ns = now_tick.saturating_mul(TICK_NS);
                         if origin == kernel_core::ReschedOrigin::VoluntaryYield
                             && old.sched_policy == sched_policy::SCHED_DEADLINE
                         {
@@ -5362,8 +5341,7 @@ impl Scheduler {
                         if old_dl_throttled {
                             process::note_dl_replenish_ns(local_cpu, old.dl.replenish_ns);
                         }
-                        let old_rt_throttled = old.sched_class() == SchedClass::RealTime
-                            && sched_policy::rt_bandwidth_is_throttled(now_ns);
+                        let old_rt_throttled = old_class.is_none();
                         let old_cgroup_throttled = !old.pending_kill.load(Ordering::Acquire)
                             && cgroup::cpu_quota_is_throttled_for_cpu(
                                 old.cgroup_id,
@@ -5392,8 +5370,7 @@ impl Scheduler {
                                     old.saved_frame_owner = owner;
                                 }
                                 Self::save_outgoing_tls_and_fpu(old_pid, &mut old);
-                                if matches!(old.sched_class(), SchedClass::Fair | SchedClass::Idle)
-                                {
+                                if matches!(old_class, Some(SchedClass::Fair | SchedClass::Idle)) {
                                     let _ = old
                                         .eevdf
                                         .account_elapsed_ns(kernel_core::time::monotonic_ns());
@@ -5459,7 +5436,7 @@ impl Scheduler {
                     if old.state == ProcessState::Ready && old_on_cpu {
                         old.enter_running_at(kernel_core::get_ticks());
                     }
-                    if old.sched_class() == SchedClass::RealTime
+                    if old_class == Some(SchedClass::RealTime)
                         && old.eevdf.rt_enqueue_seq == 0
                         && local_cpu < max_cpus()
                     {
@@ -5474,7 +5451,7 @@ impl Scheduler {
                         // `queue.len() > SELECT_VISIT_BUDGET` due to sleeping
                         // residents): keep the virtual clock synchronized.
                         let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
-                        match old.sched_class() {
+                        match old_class.unwrap_or(SchedClass::RealTime) {
                             SchedClass::Fair => {
                                 rq.advance_clock_for_running(old.eevdf.vruntime);
                                 advance_avg_vruntime_atomic(local_cpu, rq.avg_vruntime);
@@ -5545,6 +5522,10 @@ impl Scheduler {
         let now_tick = kernel_core::get_ticks();
         let now_ns = now_tick.saturating_mul(TICK_NS);
         let now_mono_ns = kernel_core::time::monotonic_ns();
+        let Some(next_class) = dispatch_class(&next, local_cpu, now_ns) else {
+            current_cpu().set_need_resched();
+            return None;
+        };
         if next.state != ProcessState::Ready
             || next.is_sched_stopped()
             || next.on_cpu.load(Ordering::Acquire)
@@ -5556,8 +5537,6 @@ impl Scheduler {
                     .is_some())
             || (next.sched_policy == sched_policy::SCHED_DEADLINE
                 && next.dl.is_throttled_at(now_ns))
-            || (next.sched_class() == SchedClass::RealTime
-                && sched_policy::rt_bandwidth_is_throttled(now_ns))
         {
             current_cpu().set_need_resched();
             return None;
@@ -5567,6 +5546,9 @@ impl Scheduler {
         let voluntary_yield = origin == kernel_core::ReschedOrigin::VoluntaryYield;
         let mut combined_avg = selection.avg_vruntime;
         let mut combined_idle_avg = selection.idle_avg_vruntime;
+        let old_class = old
+            .as_ref()
+            .and_then(|proc| dispatch_class(proc, local_cpu, now_ns));
         if let Some(old_ref) = old.as_mut() {
             let old_allowed = match try_effective_allowed_cpus_state_inner(old_ref) {
                 EffectiveMaskLookup::Allowed(mask) => Self::cpu_allowed(local_cpu, mask),
@@ -5597,8 +5579,6 @@ impl Scheduler {
                     && !old_ref.is_sleeping_at(now_tick)
                     && !(old_ref.sched_policy == sched_policy::SCHED_DEADLINE
                         && old_ref.dl.is_throttled_at(now_ns))
-                    && !(old_ref.sched_class() == SchedClass::RealTime
-                        && sched_policy::rt_bandwidth_is_throttled(now_ns))
                     && (old_ref.pending_kill.load(Ordering::Acquire)
                         || cgroup::cpu_quota_is_throttled_for_cpu(
                             old_ref.cgroup_id,
@@ -5607,20 +5587,15 @@ impl Scheduler {
                         )
                         .is_none());
 
-            if old_still_runnable {
+            if let Some(class) = old_class.filter(|_| old_still_runnable) {
                 old_ref.refresh_eevdf_weight();
-                if old_ref.sched_class() == SchedClass::RealTime
-                    && old_ref.eevdf.rt_enqueue_seq == 0
-                {
+                if class == SchedClass::RealTime && old_ref.eevdf.rt_enqueue_seq == 0 {
                     // SAFETY: `queue` lock for `local_cpu` is held.
                     let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
                     old_ref.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
-                } else if !matches!(
-                    old_ref.sched_class(),
-                    SchedClass::Deadline | SchedClass::RealTime
-                ) {
+                } else if !matches!(class, SchedClass::Deadline | SchedClass::RealTime) {
                     if old_ref.eevdf.needs_vruntime_place {
-                        let target_avg = if old_ref.sched_class() == SchedClass::Idle {
+                        let target_avg = if class == SchedClass::Idle {
                             combined_idle_avg
                         } else {
                             combined_avg
@@ -5645,7 +5620,7 @@ impl Scheduler {
                             (old_ref.eevdf.slice_remaining_ns / TICK_NS).max(1) as u32;
                     }
                 }
-                if old_ref.sched_class() == SchedClass::Fair {
+                if class == SchedClass::Fair {
                     if selection.fair_total_weight > 0 {
                         combined_avg = sched_policy::compute_weighted_avg_vruntime(
                             &[
@@ -5665,7 +5640,7 @@ impl Scheduler {
                     EEVDF_AVG_VRUNTIME_ATOMIC[local_cpu]
                         .0
                         .store(combined_avg, Ordering::Release);
-                } else if old_ref.sched_class() == SchedClass::Idle {
+                } else if class == SchedClass::Idle {
                     let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
                     if sched_policy::vruntime_before(combined_idle_avg, old_ref.eevdf.vruntime) {
                         combined_idle_avg = old_ref.eevdf.vruntime;
@@ -5679,8 +5654,8 @@ impl Scheduler {
                         .store(combined_idle_avg, Ordering::Release);
                 }
 
-                let old_cand = build_sched_candidate(old_ref);
-                let next_cand = build_sched_candidate(&next);
+                let old_cand = build_sched_candidate(old_ref, class);
+                let next_cand = build_sched_candidate(&next, next_class);
                 let cmp_avg =
                     if old_cand.class == SchedClass::Idle && next_cand.class == SchedClass::Idle {
                         combined_idle_avg
@@ -5817,14 +5792,14 @@ impl Scheduler {
                 old.saved_frame_ptr = fp;
                 old.saved_frame_owner = owner;
             }
+            let class = old_class.unwrap_or(SchedClass::RealTime);
             let old_is_runnable_stay =
                 matches!(old.state, ProcessState::Running | ProcessState::Ready)
                     && !old.is_sched_stopped()
                     && !old.is_sleeping_at(now_tick)
                     && !(old.sched_policy == sched_policy::SCHED_DEADLINE
                         && old.dl.is_throttled_at(now_ns))
-                    && !(old.sched_class() == SchedClass::RealTime
-                        && sched_policy::rt_bandwidth_is_throttled(now_ns))
+                    && old_class.is_some()
                     && (old.pending_kill.load(Ordering::Acquire)
                         || cgroup::cpu_quota_is_throttled_for_cpu(
                             old.cgroup_id,
@@ -5834,14 +5809,14 @@ impl Scheduler {
                         .is_none());
             if old_is_runnable_stay {
                 if voluntary_yield {
-                    match old.sched_class() {
+                    match class {
                         SchedClass::Deadline => {}
                         SchedClass::RealTime => {
                             let rq = unsafe { &mut *EEVDF_RQ_STATE[local_cpu].0.get() };
                             old.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
                         }
                         SchedClass::Fair | SchedClass::Idle => {
-                            let target_avg = if old.sched_class() == SchedClass::Idle {
+                            let target_avg = if class == SchedClass::Idle {
                                 combined_idle_avg
                             } else {
                                 combined_avg
@@ -5860,7 +5835,7 @@ impl Scheduler {
                 // - RT tasks clear `rt_enqueue_seq` so wakeup joins the tail of their priority list.
                 // - Fair/Idle tasks account exact sub-ms exec time and save clamped virtual lag
                 //   so wakeup/migration re-anchors cleanly with accurate interactive credit.
-                match old.sched_class() {
+                match class {
                     SchedClass::Deadline => {
                         if old.dl.throttled && old.dl.replenish_ns > 0 {
                             process::note_dl_replenish_ns(local_cpu, old.dl.replenish_ns);
@@ -5874,7 +5849,7 @@ impl Scheduler {
                         // Linux EEVDF `update_entity_lag()`: compute pre-dequeue
                         // weighted average INCLUDING `old` before saving lag so
                         // short interactive tasks do not incur doubled negative lag.
-                        let target_avg = if old.sched_class() == SchedClass::Idle {
+                        let target_avg = if class == SchedClass::Idle {
                             combined_idle_avg
                         } else if selection.fair_total_weight > 0 {
                             sched_policy::compute_weighted_avg_vruntime(
@@ -5901,12 +5876,10 @@ impl Scheduler {
         next.enter_running_at(now_tick);
         next.last_cpu = local_cpu as u8;
         next.on_cpu.store(true, Ordering::Release);
-        if !matches!(
-            next.sched_class(),
-            SchedClass::Deadline | SchedClass::RealTime
-        ) && next.eevdf.needs_vruntime_place
+        if !matches!(next_class, SchedClass::Deadline | SchedClass::RealTime)
+            && next.eevdf.needs_vruntime_place
         {
-            let target_avg = if next.sched_class() == SchedClass::Idle {
+            let target_avg = if next_class == SchedClass::Idle {
                 combined_idle_avg
             } else {
                 combined_avg
