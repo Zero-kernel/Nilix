@@ -4398,6 +4398,11 @@ extern "C" fn timer_irq_exit_user(
     // Check pending_kill before returning to user-mode.
     if let Some(pid) = current_pid() {
         match kernel_core::process::try_defer_pending_process_exit(pid) {
+            kernel_core::process::IrqExitDefer::Local(code) => {
+                // EOI and irq_exit are complete on the task's own stack.
+                // Keep the task schedulable through blocking file releases.
+                kernel_core::process::terminate_self_and_halt(pid, code);
+            }
             kernel_core::process::IrqExitDefer::Queued => {
                 // Queue claim, pending consumption, and provisional
                 // Zombie publication are one exact-PCB try-lock transaction.

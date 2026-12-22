@@ -482,6 +482,14 @@ impl KernelSocketWaitHooks {
         // the leaf registration below.
         {
             let mut proc = proc_arc.lock();
+            // Even an uninterruptible wait must never republish a terminal
+            // PCB as Blocked, stamp its generation, or enqueue it for wakeup.
+            if matches!(
+                proc.state,
+                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            ) {
+                return net::WaitOutcome::NoProcess;
+            }
             debug_assert!(
                 proc.socket_timeout_marker
                     .load(core::sync::atomic::Ordering::Relaxed)
