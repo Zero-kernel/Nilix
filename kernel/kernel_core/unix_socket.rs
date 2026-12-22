@@ -4531,6 +4531,89 @@ mod tests {
         assert!(lookup_unix_by_abstract(cap::NamespaceId(101), name).is_none());
     }
 
+    /// A descriptor that records where on the stack it is dropped.
+    struct StackProbe(Arc<Mutex<alloc::vec::Vec<usize>>>);
+
+    impl crate::process::FileOps for StackProbe {
+        fn clone_box(&self) -> Result<FileDescriptor, ()> {
+            Err(())
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+        fn type_name(&self) -> &'static str {
+            "StackProbe"
+        }
+    }
+
+    impl Drop for StackProbe {
+        fn drop(&mut self) {
+            let here = 0u8;
+            self.0
+                .lock()
+                .push(core::hint::black_box(&here) as *const u8 as usize);
+        }
+    }
+
+    #[test]
+    fn closing_a_deep_scm_rights_chain_uses_constant_stack() {
+        let _serial = RIGHTS_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = global_inflight_fd_count();
+        let cred = test_cred(99, 0, 0);
+        let file = |sock: &Arc<UnixSocketState>| {
+            let file = crate::syscall::UnixSocketFile::new_detached_with_sock(
+                sock.id,
+                Arc::downgrade(sock),
+            );
+            FileDescriptor::try_new(file, HeapClass::SocketObject).expect("desc")
+        };
+
+        // Each socket is referenced only by a descriptor in the next one's queue, and
+        // has a probe in its own. Few levels, as other tests share the heap budget.
+        const DEPTH: usize = 16;
+        let drops = Arc::new(Mutex::new(alloc::vec::Vec::new()));
+        let mut ids = alloc::vec::Vec::new();
+        let mut held: Option<(u64, FileDescriptor)> = None;
+        for _ in 0..DEPTH {
+            let (x, y) = create_unix_socketpair(
+                UnixSockType::Dgram,
+                cap::NamespaceId(0),
+                test_ctx(99),
+                cred,
+            )
+            .expect("pair");
+            let (x_file, y_file) = (file(&x), file(&y));
+            let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
+            let probe = FileDescriptor::try_new(StackProbe(drops.clone()), HeapClass::SocketObject)
+                .expect("probe");
+            let probe = InFlightFd::try_new(probe, None, None).expect("inflight");
+            assert!(rights.try_push(probe).is_ok());
+            if let Some((id, descriptor)) = held.take() {
+                let fd = InFlightFd::try_new(descriptor, None, Some(id)).expect("inflight");
+                assert!(rights.try_push(fd).is_ok());
+            }
+            send_unix_message(&y, None, payload(b"x"), rights, cred, Some(0)).expect("send");
+            drop(y_file);
+            assert!(get_unix_socket(y.id).is_none());
+            ids.push(x.id);
+            held = Some((x.id, x_file));
+        }
+        assert_eq!(global_inflight_fd_count(), before + 2 * DEPTH - 1);
+        assert!(drops.lock().is_empty());
+
+        drop(held);
+        assert_eq!(global_inflight_fd_count(), before);
+        assert!(ids.iter().all(|&id| get_unix_socket(id).is_none()));
+        let drops = drops.lock();
+        assert_eq!(drops.len(), DEPTH);
+        let used = drops.iter().max().unwrap() - drops.iter().min().unwrap();
+        assert!(used < 512, "{DEPTH} levels took {used} bytes of stack");
+    }
+
     #[test]
     fn scm_rights_close_drains_nested_socket_files_and_preserves_other_owners() {
         let _serial = RIGHTS_TEST_LOCK.lock();
