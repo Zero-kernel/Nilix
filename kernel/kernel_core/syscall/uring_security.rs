@@ -16771,12 +16771,7 @@ pub(super) fn build_socket_cbpf_filter_from_user(
         raw_cbpf.try_push(insn).map_err(|_| SyscallError::ENOMEM)?;
     }
 
-    let translated = crate::ebpf::translate_cbpf_to_ebpf(raw_cbpf.as_slice())?;
-    let verified = crate::ebpf::verify_ebpf_program(
-        translated.as_slice(),
-        |_| Err(SyscallError::EBADF),
-        None,
-    )?;
+    let verified = crate::ebpf::verify_socket_cbpf(raw_cbpf.as_slice())?;
     let can_jit = current_has_root_cap(CAP_BPF).unwrap_or(false)
         || current_has_root_cap(CAP_SYS_ADMIN).unwrap_or(false);
     let jited_image = if can_jit {
@@ -16789,7 +16784,7 @@ pub(super) fn build_socket_cbpf_filter_from_user(
     let prog = Arc::try_new(BpfProgState {
         id: prog_id,
         prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
-        insn_cnt: translated.len() as u32,
+        insn_cnt: verified.insns.len() as u32,
         name: *b"cbpf_filter\0\0\0\0\0",
         verified,
         bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
