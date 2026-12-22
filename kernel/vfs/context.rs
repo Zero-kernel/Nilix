@@ -92,6 +92,28 @@ pub(crate) fn active_operation_creds(
     None
 }
 
+/// PTY ownership follows the current open's mapped filesystem IDs. A writer
+/// may already be waiting for that open to release its credential token, so
+/// never block on reader admission here, even without an operation context.
+pub(crate) fn ptmx_owner(pid: kernel_core::ProcessId) -> Result<(u32, u32), FsError> {
+    let (uid, gid) = if let Some(ids) = active_operation_creds(pid) {
+        ids
+    } else {
+        let task = get_process(pid).ok_or(FsError::PermDenied)?;
+        let proc = task.lock();
+        let identity = proc.shared_credentials();
+        let auth = identity.try_begin_authorization().ok_or(FsError::Again)?;
+        let user_ns = proc.user_ns.clone();
+        drop(proc);
+        let creds = auth.read();
+        (
+            user_ns.map_uid_from_ns(creds.fsuid),
+            user_ns.map_gid_from_ns(creds.fsgid),
+        )
+    };
+    uid.zip(gid).ok_or(FsError::PermDenied)
+}
+
 pub(crate) struct ActiveOpCredsGuard {
     pid: kernel_core::ProcessId,
     fsuid: Option<u32>,
@@ -947,6 +969,7 @@ mod tests {
         let g1 = ActiveOpCredsGuard::register(pid, Some(1001), Some(2001)).expect("g1");
         assert_eq!(active_operation_creds(pid), Some((Some(1001), Some(2001))));
 
+        assert_eq!(ptmx_owner(pid), Ok((1001, 2001)));
         let g2 = ActiveOpCredsGuard::register(pid, Some(1002), Some(2002)).expect("g2");
         let g3 = ActiveOpCredsGuard::register(pid, Some(1003), Some(2003)).expect("g3");
         let g4 = ActiveOpCredsGuard::register(pid, Some(1004), Some(2004)).expect("g4");
@@ -954,6 +977,7 @@ mod tests {
         let g5 = ActiveOpCredsGuard::register(pid, Some(1005), Some(2005)).expect("g5");
         let g6 = ActiveOpCredsGuard::register(pid, None, None).expect("g6");
         assert_eq!(active_operation_creds(pid), Some((None, None)));
+        assert_eq!(ptmx_owner(pid), Err(FsError::PermDenied));
 
         // Unrelated PID on a distinct shard does not interfere.
         let other_pid = pid + 1;

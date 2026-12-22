@@ -4157,8 +4157,9 @@ impl Inode for RamFsInode {
                 // /dev/ptmx (5, 2): allocate a new PTY master endpoint.
                 (5, 2) => {
                     let prepared = prepared.try_reserve_extra()?;
-                    let (uid, gid) = kernel_core::process::current_host_euid_egid()
-                        .ok_or(FsError::PermDenied)?;
+                    let (uid, gid) = crate::context::ptmx_owner(
+                        kernel_core::current_pid().ok_or(FsError::PermDenied)?,
+                    )?;
                     let endpoint = kernel_core::pty::allocate_pty(uid, gid)
                         .map_err(crate::devpts::syscall_to_fs_error)?;
                     let inode: Arc<dyn Inode> = self;
