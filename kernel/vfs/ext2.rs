@@ -27965,10 +27965,65 @@ mod ext2_fastpath_tests {
         );
     }
 
+    fn check_landlock_rule_inode_lifetime() {
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let root = fs.root_inode();
+        let file = {
+            let topology = crate::topology::write();
+            fs.create(
+                &root,
+                "anchor",
+                FileMode::regular(0o600),
+                &topology.setup(0, 0),
+            )
+            .unwrap()
+        };
+        let ino = file.ino();
+        let descriptor = crate::traits::PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs.clone())
+            .finalize(file, crate::OpenFlags::new(crate::OpenFlags::O_PATH), true);
+        assert!(matches!(
+            descriptor.landlock_inode_pin(fs.fs_id(), ino + 1),
+            Err(kernel_core::syscall::SyscallError::EBADF)
+        ));
+        let rule = descriptor.landlock_inode_pin(fs.fs_id(), ino).unwrap();
+        let domain = rule.clone();
+        drop(rule);
+        drop(descriptor);
+        let replacement = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.unlink(&root, "anchor", ino, Some(false), &ctx).unwrap();
+            fs.create(&root, "replacement", FileMode::regular(0o600), &ctx)
+                .unwrap()
+        };
+        assert_ne!(
+            replacement.ino(),
+            ino,
+            "rule target number must stay reserved"
+        );
+        drop(domain);
+        fs.reap_orphans().unwrap();
+        let recycled = {
+            let topology = crate::topology::write();
+            fs.create(
+                &root,
+                "recycled",
+                FileMode::regular(0o600),
+                &topology.setup(0, 0),
+            )
+            .unwrap()
+        };
+        assert_eq!(recycled.ino(), ino, "final rule release must permit reuse");
+    }
+
     #[test]
     fn mount_link_verification_accelerates_clean_unlink_and_fails_closed_on_mismatch() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        check_landlock_rule_inode_lifetime();
         check_multi_window_link_proof();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
         let fs = Ext2Fs::mount(dev.clone()).expect("mount clean journaled ext3 image");

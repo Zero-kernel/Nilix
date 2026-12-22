@@ -4454,6 +4454,21 @@ impl FileOps for FileHandle {
         self.set_cap_id(id);
     }
 
+    fn landlock_inode_pin(
+        &self,
+        dev: u64,
+        ino: u64,
+    ) -> Result<Arc<dyn Any + Send + Sync>, SyscallError> {
+        // Use exactly the identity compared by walk_landlock_ancestors.
+        // The canonical inode keeps an unlinked ext2 number unavailable
+        // until both the ruleset and all restricted domains release it.
+        if self.inode.fs_id() != dev || self.inode.ino() != ino {
+            return Err(SyscallError::EBADF);
+        }
+        let pin = Arc::try_new(Arc::clone(&self.inode)).map_err(|_| SyscallError::ENOMEM)?;
+        Ok(pin)
+    }
+
     /// Return actual inode metadata for fstat.
     /// MAC gate for fd-backed stat — prevents metadata probe
     /// via inherited/pre-policy fds that bypass path-based R153-2 check.

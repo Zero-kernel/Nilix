@@ -10104,11 +10104,14 @@ pub(crate) struct LandlockRulesetAttr {
     pub scoped: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LandlockPathRule {
     pub dev: u64,
     pub ino: u64,
     pub allowed_access: u64,
+    // Numeric ancestor comparisons remain valid while the inode is pinned.
+    // Share this reference with each immutable domain built from the rule.
+    pub(super) _inode: Arc<dyn core::any::Any + Send + Sync>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10695,7 +10698,6 @@ pub(super) fn sys_landlock_add_rule(
                 })
                 .ok_or(SyscallError::ESRCH)??;
             let st = parent_clone.stat()?;
-            drop(parent_clone);
             // Reject anonymous/non-VFS descriptors (`dev == 0`) that cannot anchor a VFS hierarchy.
             if st.dev == 0 {
                 return Err(SyscallError::EBADF);
@@ -10707,6 +10709,9 @@ pub(super) fn sys_landlock_add_rule(
                 return Err(SyscallError::EINVAL);
             }
 
+            // Keep the descriptor until after the ruleset guard drops.
+            // Even on a failed insertion the last inode release may do I/O.
+            let pin = parent_clone.landlock_inode_pin(st.dev, st.ino)?;
             let mut rs = state_arc.lock();
             if (allowed_access & !rs.handled_access_fs) != 0 {
                 return Err(SyscallError::EINVAL);
@@ -10729,6 +10734,7 @@ pub(super) fn sys_landlock_add_rule(
                     dev: st.dev,
                     ino: st.ino,
                     allowed_access,
+                    _inode: pin,
                 })
                 .map_err(|_| SyscallError::ENOMEM)?;
             Ok(0)
@@ -10810,8 +10816,10 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> Syscall
         path_rules
             .try_reserve(rs.path_rules.len())
             .map_err(|_| SyscallError::ENOMEM)?;
-        for &r in rs.path_rules.as_slice() {
-            path_rules.try_push(r).map_err(|_| SyscallError::ENOMEM)?;
+        for r in rs.path_rules.as_slice() {
+            path_rules
+                .try_push(r.clone())
+                .map_err(|_| SyscallError::ENOMEM)?;
         }
         let mut net_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         net_rules
@@ -10831,13 +10839,15 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> Syscall
     let domain = LandlockDomain::try_new(prev_domain, next_depth, layer)
         .map_err(|_| SyscallError::ENOMEM)?;
 
-    crate::process::with_process_ref(pid, |process| {
+    let previous = crate::process::with_process_ref(pid, |process| {
         let mut proc = process.lock();
-        proc.landlock_domain = Some(domain);
+        let previous = proc.landlock_domain.replace(domain);
         crate::process::bump_fs_ctx_mutation_seq();
         crate::process::bump_syscall_slow_event_seq();
+        previous
     })
     .ok_or(SyscallError::ESRCH)?;
+    drop(previous);
     Ok(0)
 }
 
