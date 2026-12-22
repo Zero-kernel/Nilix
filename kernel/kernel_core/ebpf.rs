@@ -8,6 +8,7 @@
 
 use crate::syscall::SyscallError;
 use alloc::sync::Arc;
+#[cfg(test)]
 use alloc::vec::Vec;
 
 // ============================================================================
@@ -347,23 +348,33 @@ impl CallFrame {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
 struct VerifierState {
-    frames: Vec<CallFrame>,
+    frames: mm::AdmittedVec<CallFrame>,
     /// Bitmask of currently acquired ringbuf reservation reference IDs (`0..32`).
     acquired_refs: u32,
 }
 
 impl VerifierState {
     fn entry() -> Result<Self, SyscallError> {
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(1)
-            .map_err(|_| SyscallError::ENOMEM)?;
-        frames.push(CallFrame::main_entry());
+        let frames = mm::AdmittedVec::try_copy_from_slice(
+            mm::HeapClass::CoreProcess,
+            &[CallFrame::main_entry()],
+        )
+        .map_err(|_| SyscallError::ENOMEM)?;
         Ok(Self {
             frames,
             acquired_refs: 0,
+        })
+    }
+
+    fn try_clone(&self) -> Result<Self, SyscallError> {
+        Ok(Self {
+            frames: mm::AdmittedVec::try_copy_from_slice(
+                mm::HeapClass::CoreProcess,
+                self.frames.as_slice(),
+            )
+            .map_err(|_| SyscallError::ENOMEM)?,
+            acquired_refs: self.acquired_refs,
         })
     }
 
@@ -834,10 +845,26 @@ where
     let mut reachable = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, n)
         .map_err(|_| SyscallError::ENOMEM)?;
     let mut dfs_stack: mm::AdmittedVec<DfsEntry> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    let mut active_states: mm::AdmittedVec<VerifierState> =
-        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    let mut finished_states: mm::AdmittedVec<VerifierState> =
-        mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    // Index snapshots by instruction. Leave marks the exact snapshot
+    // complete, so the cycle check still compares *all* frames and refs.
+    struct Visit {
+        state: VerifierState,
+        previous: Option<usize>,
+        active: bool,
+    }
+    let mut visits: mm::AdmittedVec<Visit> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut heads = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    heads
+        .try_reserve_exact(n)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for _ in 0..n {
+        heads
+            .push_reserved(None::<usize>)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    // A loop may revisit one PC with many different register ranges. Bound
+    // comparison work independently of instruction count.
+    let mut comparisons_left = BPF_MAX_VERIFIER_STATES * 16;
 
     dfs_stack
         .try_push(DfsEntry::Enter(VerifierState::entry()?))
@@ -846,37 +873,53 @@ where
     let mut steps = 0usize;
     let mut has_tail_call = false;
 
-    while let Some(entry) = dfs_stack.pop() {
+    'dfs: while let Some(entry) = dfs_stack.pop() {
         let mut state = match entry {
-            DfsEntry::Leave(expected_idx) => {
-                debug_assert_eq!(active_states.len(), expected_idx + 1);
-                if let Some(done_state) = active_states.pop() {
-                    if finished_states.len() < BPF_MAX_VERIFIER_STATES {
-                        let _ = finished_states.try_push(done_state);
-                    }
-                }
+            DfsEntry::Leave(idx) => {
+                visits.as_mut_slice()[idx].active = false;
                 continue;
             }
             DfsEntry::Enter(s) => s,
         };
 
-        if active_states.as_slice().contains(&state) {
-            verify_log_write(&mut log, "ebpf: infinite loop cycle detected\n");
-            return Err(SyscallError::EACCES);
+        let head = heads.get_mut(state.cur().pc).ok_or(SyscallError::EACCES)?;
+        let mut cursor = *head;
+        while let Some(idx) = cursor {
+            comparisons_left = comparisons_left.checked_sub(1).ok_or(SyscallError::E2BIG)?;
+            let visit = &visits.as_slice()[idx];
+            if state.acquired_refs == visit.state.acquired_refs
+                && state.frames.as_slice() == visit.state.frames.as_slice()
+            {
+                if visit.active {
+                    verify_log_write(&mut log, "ebpf: infinite loop cycle detected\n");
+                    return Err(SyscallError::EACCES);
+                }
+                continue 'dfs;
+            }
+            cursor = visit.previous;
         }
-        if finished_states.as_slice().contains(&state) {
-            continue;
-        }
-        let active_idx = active_states.len();
-        active_states
-            .try_push(state.clone())
+        let idx = visits.len();
+        visits
+            .try_push(Visit {
+                state: state.try_clone()?,
+                previous: *head,
+                active: true,
+            })
             .map_err(|_| SyscallError::ENOMEM)?;
+        *head = Some(idx);
         dfs_stack
-            .try_push(DfsEntry::Leave(active_idx))
+            .try_push(DfsEntry::Leave(idx))
             .map_err(|_| SyscallError::ENOMEM)?;
 
         loop {
             steps += 1;
+            #[cfg(target_os = "none")]
+            if steps % 256 == 0 {
+                crate::scheduler_hook::cond_resched();
+                if crate::process::current_pid().is_some_and(crate::process::wait_should_abort) {
+                    return Err(SyscallError::EINTR);
+                }
+            }
             if steps > BPF_MAX_VERIFIER_STATES {
                 verify_log_write(&mut log, "ebpf: verifier state complexity limit exceeded\n");
                 return Err(SyscallError::E2BIG);
@@ -1597,16 +1640,15 @@ where
                             state.cur_mut().pc = cur_pc + 1;
                             state
                                 .frames
-                                .try_reserve(1)
+                                .try_push(CallFrame {
+                                    pc: target_pc,
+                                    subprog_idx: target_subprog_idx,
+                                    regs: callee_regs,
+                                    stack_init: [0u64; 8],
+                                    is_callback: false,
+                                    callback_entry_refs: state.acquired_refs,
+                                })
                                 .map_err(|_| SyscallError::ENOMEM)?;
-                            state.frames.push(CallFrame {
-                                pc: target_pc,
-                                subprog_idx: target_subprog_idx,
-                                regs: callee_regs,
-                                stack_init: [0u64; 8],
-                                is_callback: false,
-                                callback_entry_refs: state.acquired_refs,
-                            });
                             dfs_stack
                                 .try_push(DfsEntry::Enter(state))
                                 .map_err(|_| SyscallError::ENOMEM)?;
@@ -2207,7 +2249,7 @@ where
                                     return Err(SyscallError::EACCES);
                                 }
                                 // Push callback verification state onto DFS stack.
-                                let mut cb_state = state.clone();
+                                let mut cb_state = state.try_clone()?;
                                 let cb_frame_idx = cb_state.frames.len();
                                 let mut cb_regs = [RegState::NotInit; 11];
                                 cb_regs[1] = RegState::scalar_range(
@@ -2221,16 +2263,15 @@ where
                                 };
                                 cb_state
                                     .frames
-                                    .try_reserve(1)
+                                    .try_push(CallFrame {
+                                        pc: cb_entry_pc,
+                                        subprog_idx: cb_subprog_idx,
+                                        regs: cb_regs,
+                                        stack_init: [0u64; 8],
+                                        is_callback: true,
+                                        callback_entry_refs: cb_state.acquired_refs,
+                                    })
                                     .map_err(|_| SyscallError::ENOMEM)?;
-                                cb_state.frames.push(CallFrame {
-                                    pc: cb_entry_pc,
-                                    subprog_idx: cb_subprog_idx,
-                                    regs: cb_regs,
-                                    stack_init: [0u64; 8],
-                                    is_callback: true,
-                                    callback_entry_refs: cb_state.acquired_refs,
-                                });
                                 dfs_stack
                                     .try_push(DfsEntry::Enter(cb_state))
                                     .map_err(|_| SyscallError::ENOMEM)?;
@@ -2348,7 +2389,7 @@ where
 
                     // Determine statically feasible branches + refined register bounds.
                     let (mut taken_opt, mut fall_opt) = if is_nullable_map {
-                        let mut taken = state.clone();
+                        let mut taken = state.try_clone()?;
                         taken.cur_mut().pc = target;
                         state.cur_mut().pc = fallthrough;
                         if let RegState::PtrToMapValueOrNull {
@@ -2374,7 +2415,7 @@ where
                         }
                         (Some(taken), Some(state))
                     } else if is_nullable_rb {
-                        let mut taken = state.clone();
+                        let mut taken = state.try_clone()?;
                         taken.cur_mut().pc = target;
                         state.cur_mut().pc = fallthrough;
                         if let RegState::PtrToRingbufMemOrNull {
@@ -2406,21 +2447,25 @@ where
                         };
                         if let Some(rc) = rhs_const {
                             let (t_reg, f_reg) = refine_scalar_branch(op, is_64, dst_state, rc);
-                            let t_st = t_reg.map(|r| {
-                                let mut s = state.clone();
+                            let t_st = if let Some(r) = t_reg {
+                                let mut s = state.try_clone()?;
                                 s.cur_mut().regs[insn.dst_reg as usize] = r;
                                 s.cur_mut().pc = target;
-                                s
-                            });
-                            let f_st = f_reg.map(|r| {
-                                let mut s = state.clone();
+                                Some(s)
+                            } else {
+                                None
+                            };
+                            let f_st = if let Some(r) = f_reg {
+                                let mut s = state.try_clone()?;
                                 s.cur_mut().regs[insn.dst_reg as usize] = r;
                                 s.cur_mut().pc = fallthrough;
-                                s
-                            });
+                                Some(s)
+                            } else {
+                                None
+                            };
                             (t_st, f_st)
                         } else {
-                            let mut taken = state.clone();
+                            let mut taken = state.try_clone()?;
                             taken.cur_mut().pc = target;
                             state.cur_mut().pc = fallthrough;
                             (Some(taken), Some(state))
@@ -5619,6 +5664,9 @@ pub fn translate_cbpf_to_ebpf(
                 if idx + 1 >= raw_cbpf.len() {
                     return Err(SyscallError::EINVAL);
                 }
+                if matches!(code, 0x64 | 0x74) && k >= 32 {
+                    return Err(SyscallError::EACCES);
+                }
                 if matches!(code, 0x34 | 0x94) && k == 0 {
                     return Err(SyscallError::EINVAL);
                 }
@@ -5869,6 +5917,57 @@ pub fn translate_cbpf_to_ebpf(
             .map_err(|_| SyscallError::ENOMEM)?;
     }
     Ok(out)
+}
+
+/// Verify the closed classic socket-filter subset in linear time. Only
+/// accept raw cBPF here: the translator checks every opcode, both forward
+/// successors, immediate shifts/divisors, and packet offsets. It rejects
+/// scratch memory, helpers and calls. Its fixed prologue initializes A and
+/// X to zero and saves the sole context pointer in R6. No user operand
+/// selects a register or a memory base. Fallthrough off the end is rejected
+/// on the first pass, including for instructions that will be pruned.
+pub(crate) fn verify_socket_cbpf(raw: &[[u8; 8]]) -> Result<VerifiedEbpfProgram, SyscallError> {
+    const _: () = assert!(BPF_STATIC_CTX_SIZE >= 16 + 48);
+    let translated = translate_cbpf_to_ebpf(raw)?;
+    let mut insns = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    insns
+        .try_reserve_exact(translated.len())
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for (pc, &bytes) in translated.iter().enumerate() {
+        let insn = BpfInsn::from_raw(bytes);
+        // Check the emitted branch offsets too, after pruning and expansion.
+        match insn.code & 7 {
+            BPF_JMP | BPF_JMP32 if insn.code != (BPF_JMP | BPF_EXIT) => {
+                if insn.off < 0 || pc + 1 + insn.off as usize >= translated.len() {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            BPF_LDX => {
+                if insn.src_reg != 6 {
+                    return Err(SyscallError::EACCES);
+                }
+                check_range_bounds(
+                    i32::from(insn.off),
+                    access_size_bytes(insn.code),
+                    BPF_STATIC_CTX_SIZE,
+                )?;
+            }
+            BPF_ALU | BPF_ALU64 | BPF_JMP => {}
+            _ => return Err(SyscallError::EACCES),
+        }
+        insns
+            .push_reserved(insn)
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    if !insns.last().is_some_and(|i| i.code == (BPF_JMP | BPF_EXIT)) {
+        return Err(SyscallError::EACCES);
+    }
+    Ok(VerifiedEbpfProgram {
+        insns,
+        subprog_starts: mm::AdmittedVec::try_copy_from_slice(mm::HeapClass::CoreProcess, &[0])
+            .map_err(|_| SyscallError::ENOMEM)?,
+        has_tail_call: false,
+    })
 }
 
 #[cfg(test)]
@@ -6243,9 +6342,21 @@ mod tests {
             cbpf(0x06, 0, 0, 0),    // ret #0
         ];
         let translated = translate_cbpf_to_ebpf(&prog).expect("cbpf translate");
-        let verified =
+        let reference =
             verify_ebpf_program(translated.as_slice(), |_| Err(SyscallError::EBADF), None)
                 .expect("translated cbpf must verify");
+        let verified = verify_socket_cbpf(&prog).expect("classic filter must verify");
+        assert_eq!(verified.insns.as_slice(), reference.insns.as_slice());
+        for invalid in [
+            cbpf(0x64, 0, 0, 32), // invalid immediate shift
+            cbpf(0x34, 0, 0, 0),  // zero divisor
+            cbpf(0x05, 0, 0, 1),  // past the final return
+            cbpf(0x20, 0, 0, 45), // outside the packet snapshot
+            cbpf(0x60, 0, 0, 0),  // scratch loads are unsupported
+        ] {
+            assert!(verify_socket_cbpf(&[invalid, cbpf(0x16, 0, 0, 0)]).is_err());
+        }
+        assert!(verify_socket_cbpf(&[cbpf(0x00, 0, 0, 0)]).is_err());
 
         let mut ctx_pass = [0u8; BPF_STATIC_CTX_SIZE];
         ctx_pass[0..4].copy_from_slice(&4u32.to_ne_bytes());
