@@ -28360,10 +28360,96 @@ mod ext2_fastpath_tests {
         assert_eq!(fs.statfs().err(), Some(FsError::Io));
     }
 
+    fn check_unlinked_pathname_binding() {
+        use kernel_core::unix_socket::{
+            bind_unix_pathname, close_unix_socket, connect_unix, create_unix_socket, listen_unix,
+            lookup_unix_by_fs_key, FsSocketKey, UnixPathBuf, UnixPeerCred, UnixSockType,
+        };
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let root = fs.root_inode();
+        let create = |name: &str| {
+            let topology = crate::topology::write();
+            fs.create(&root, name, FileMode::socket(0o700), &topology.setup(0, 0))
+                .unwrap()
+        };
+        let task = |pid| lsm::ProcessCtx {
+            pid,
+            tgid: pid,
+            uid: 1000,
+            gid: 1000,
+            euid: 1000,
+            egid: 1000,
+            cap: None,
+        };
+        let cred = |pid| UnixPeerCred {
+            host_tgid: pid,
+            host_uid: Some(1000),
+            host_gid: Some(1000),
+        };
+        let socket = |pid| {
+            create_unix_socket(
+                UnixSockType::Stream,
+                cap::NamespaceId(0),
+                task(pid),
+                cred(pid),
+            )
+            .unwrap()
+        };
+        let key = |node: &Arc<dyn Inode>| FsSocketKey {
+            dev: node.fs_id(),
+            ino: node.ino(),
+        };
+        let first = socket(51);
+        let a = create("a.sock");
+        let old = key(&a);
+        let a: kernel_core::unix_socket::SocketInodePin = a;
+        bind_unix_pathname(
+            &first,
+            old,
+            UnixPathBuf::from_slice(b"/a.sock").unwrap(),
+            &a,
+        )
+        .unwrap();
+        drop(a);
+        {
+            let topology = crate::topology::write();
+            fs.unlink(&root, "a.sock", old.ino, Some(false), &topology.setup(0, 0))
+                .unwrap();
+        }
+        fs.reap_orphans().unwrap();
+        let second = socket(52);
+        let b = create("b.sock");
+        let new = key(&b);
+        let b: kernel_core::unix_socket::SocketInodePin = b;
+        bind_unix_pathname(
+            &second,
+            new,
+            UnixPathBuf::from_slice(b"/b.sock").unwrap(),
+            &b,
+        )
+        .expect("bind after unlink while the first socket stays open");
+        assert_ne!(old, new);
+        drop(b);
+        listen_unix(&second, 1).unwrap();
+        let client = socket(53);
+        let target = lookup_unix_by_fs_key(new).unwrap();
+        connect_unix(&client, &target, cred(53), task(52)).unwrap();
+        assert_eq!(client.peer_cred(), Some(cred(52)));
+        close_unix_socket(first.id);
+        assert!(lookup_unix_by_fs_key(old).is_none());
+        fs.reap_orphans().unwrap();
+        assert_eq!(create("c.sock").ino(), old.ino);
+        close_unix_socket(client.id);
+        close_unix_socket(second.id);
+        assert!(lookup_unix_by_fs_key(new).is_none());
+    }
+
     #[test]
     fn ext2_unix_socket_inode_lifecycle_and_journal_recovery() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        check_unlinked_pathname_binding();
 
         for enable_extents in [false, true] {
             let mut img = synthetic_4k_ext3_image();
