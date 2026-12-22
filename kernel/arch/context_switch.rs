@@ -436,7 +436,7 @@ pub unsafe extern "C" fn switch_context(_old_ctx: *mut Context, _new_ctx: *const
 ///
 /// - `old_ctx`/`new_ctx` must point to valid `Context`s.
 /// - `new_ctx.rip`/`.rsp` must be valid user addresses (canonical, bit 47 == 0); the
-///   enter-half validates this and `ud2`s otherwise.
+///   enter-half checks the final post-switch snapshot before loading user CR3.
 /// - Must be called with the incoming address space already active and TSS RSP0 set
 ///   (the scheduler does both before calling), interrupts disabled by the caller.
 /// - When `post_switch_tail` is `Some`, `next_kstack_top` must be the non-zero,
@@ -632,9 +632,15 @@ pub unsafe extern "C" fn switch_to_user(
         "41:",
         "swapgs",
         "iretq",
-        // Illegal user RIP/RSP -> #UD (never reached on a valid context).
         "3:",
-        "ud2",
+        // RDI still points to the final context, including any ptrace edits.
+        "mov rsi, [rdi + 0x38]",
+        "mov rdi, [rdi + 0x80]",
+        "and rsp, -16",
+        "cld",
+        "call {bad_return}",
+
+        bad_return = sym crate::syscall::syscall_bad_return,
 
         cr0_ts = const 0x8u64,
         rflags_if = const RFLAGS_IF,
@@ -850,9 +856,9 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         "shl rcx, 16",
         "sar rcx, 16",
         "cmp rcx, rax",
-        "jne 3f",                      // 非规范地址，跳转到 UD2
+        "jne 3f",                      // 非规范地址，终止当前任务
         "bt rax, 47",
-        "jc 3f",                       // 内核空间地址，跳转到 UD2
+        "jc 3f",                       // 内核空间地址，终止当前任务
 
         // 验证 RSP 是规范地址且在用户空间 (bit 47 == 0)
         "mov rcx, [rdi + 0x38]",      // 加载用户 RSP
@@ -860,9 +866,9 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         "shl rbx, 16",
         "sar rbx, 16",
         "cmp rbx, rcx",
-        "jne 3f",                      // 非规范地址，跳转到 UD2
+        "jne 3f",                      // 非规范地址，终止当前任务
         "bt rcx, 47",
-        "jc 3f",                       // 内核空间地址，跳转到 UD2
+        "jc 3f",                       // 内核空间地址，终止当前任务
 
         // ========================================
         // Y-6 安全修复：RFLAGS 清理
@@ -990,12 +996,16 @@ pub unsafe extern "C" fn enter_usermode(ctx: *const Context) -> ! {
         "iretq",
 
         // ========================================
-        // 非法地址回退：触发 #UD
-        // ========================================
-        // 如果 RIP 或 RSP 是非规范地址或内核地址，
-        // 则触发未定义指令异常，防止非法的用户态转换
+        // Reject bad user state while the kernel root and GS are live.
         "3:",
-        "ud2",
+        // RDI still points to the final context, including any ptrace edits.
+        "mov rsi, [rdi + 0x38]",
+        "mov rdi, [rdi + 0x80]",
+        "and rsp, -16",
+        "cld",
+        "call {bad_return}",
+
+        bad_return = sym crate::syscall::syscall_bad_return,
 
         fxoff = const FXSAVE_OFFSET,
         xcr0_sym = sym kernel_core::fpu::NILIX_FPU_XCR0_LO,

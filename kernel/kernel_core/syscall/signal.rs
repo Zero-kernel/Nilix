@@ -320,7 +320,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
     let mut unused_frame_state = None;
 
     // Lock #2: single-lock commit with race re-validation.
-    let committed = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+    let committed = crate::process::with_current_process_locked(pid, |proc| {
         if proc.saved_frame_ptr != entry_fp
             || proc.saved_frame_owner != pid as u64
             || !proc.signal_frames.is_empty()
@@ -389,7 +389,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
     if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
         crate::scheduler_hook::reschedule_if_needed_syscall_return();
     }
-    trace::increment_syscall_entry_and_exit_on_cpu(cpu);
+    trace::increment_syscall_entry_and_exit_on_cpu(current_cpu_id());
     Some(0)
 }
 
@@ -554,7 +554,7 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
     }
 
     // Lock #2: restore blocked mask + clear handler-live state.
-    let clean_post_seq = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+    let clean_post_seq = crate::process::with_current_process_locked(pid, |proc| {
         if divergent_rcx_r11 {
             proc.ptrace_irq_rip_rflags
                 .set_syscall(restored.rip, restored.rflags, entry_fp);

@@ -1071,6 +1071,8 @@ struct TimerRegistry {
     itimers: mm::AdmittedVec<RealITimerEntry>,
     posix: mm::AdmittedVec<PosixTimerEntry>,
     next_timer_id: i32,
+    next_real: usize,
+    next_posix: usize,
 }
 
 impl TimerRegistry {
@@ -1079,7 +1081,38 @@ impl TimerRegistry {
             itimers: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             posix: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             next_timer_id: 1,
+            next_real: 0,
+            next_posix: 0,
         }
+    }
+
+    // Wrap at the end of a batch or deletion, before a subsequent append
+    // can put a new timer in front of the waiting head.
+    fn wrap_cursors(&mut self) {
+        if self.next_real >= self.itimers.len() {
+            self.next_real = 0;
+        }
+        if self.next_posix >= self.posix.len() {
+            self.next_posix = 0;
+        }
+    }
+
+    fn remove_real(&mut self, index: usize) {
+        let _ = self.itimers.remove(index);
+        if index < self.next_real {
+            self.next_real -= 1;
+        }
+        self.wrap_cursors();
+    }
+
+    fn remove_posix_group(&mut self, tgid: crate::process::ProcessId) {
+        let before = self.posix.as_slice()[..self.next_posix]
+            .iter()
+            .filter(|t| t.tgid == tgid)
+            .count();
+        self.posix.retain(|t| t.tgid != tgid);
+        self.next_posix -= before;
+        self.wrap_cursors();
     }
 
     fn recompute_next_expiry(&self) -> u64 {
@@ -1206,7 +1239,7 @@ pub(crate) fn set_real_itimer_with_group(
             now,
         );
         if new_expiry.is_none() {
-            let _ = reg.itimers.remove(pos);
+            reg.remove_real(pos);
         } else {
             let entry = &mut reg.itimers.as_mut_slice()[pos];
             entry.group_id = group_id;
@@ -1401,6 +1434,10 @@ pub(crate) fn delete_posix_timer(
         .position(|e| e.tgid == tgid && e.timer_id == timer_id)
         .ok_or(crate::syscall::SyscallError::EINVAL)?;
     let _ = reg.posix.remove(pos);
+    if pos < reg.next_posix {
+        reg.next_posix -= 1;
+    }
+    reg.wrap_cursors();
     reg.publish_next_expiry();
     Ok(())
 }
@@ -1413,7 +1450,7 @@ pub(crate) fn cleanup_posix_timers_for_exec(tgid: crate::process::ProcessId) {
     }
     let mut reg = TIMER_REGISTRY.lock();
     let before = reg.posix.len();
-    reg.posix.retain(|e| e.tgid != tgid);
+    reg.remove_posix_group(tgid);
     if reg.posix.len() != before {
         reg.publish_next_expiry();
     }
@@ -1450,8 +1487,10 @@ pub(crate) fn cleanup_all_timers_for_process(tgid: crate::process::ProcessId) {
     let mut reg = TIMER_REGISTRY.lock();
     let before_i = reg.itimers.len();
     let before_p = reg.posix.len();
-    reg.itimers.retain(|e| e.tgid != tgid);
-    reg.posix.retain(|e| e.tgid != tgid);
+    if let Some(pos) = reg.itimers.iter().position(|e| e.tgid == tgid) {
+        reg.remove_real(pos);
+    }
+    reg.remove_posix_group(tgid);
     if reg.itimers.len() != before_i || reg.posix.len() != before_p {
         reg.publish_next_expiry();
     }
@@ -1482,41 +1521,31 @@ pub(crate) fn notify_cpu_itimer_deferred() {
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS);
 }
 
-/// Process-context drain of expired `ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`,
-/// and POSIX timers.
-///
-/// Called from `scheduler_hook::process_deferred_work()` right next to
-/// `drain_deferred_tcp_timers()`. Never allocates on the heap and always drops
-/// `TIMER_REGISTRY` before delivering signals.
-pub fn drain_deferred_process_timers() {
-    // Read-before-swap avoids an unconditional global `lock xchg` on every syscall return.
-    if !PROCESS_TIMER_DEFERRED.load(Ordering::Acquire)
-        || !PROCESS_TIMER_DEFERRED.swap(false, Ordering::AcqRel)
-    {
-        return;
-    }
-    let now = monotonic_ns();
-    let mut batch: [Option<TimerFireEvent>; TIMER_DRAIN_BATCH] = [None; TIMER_DRAIN_BATCH];
-    let mut count = 0usize;
-    let mut more_pending = false;
-
-    {
-        let mut reg = TIMER_REGISTRY.lock();
-
-        // 1. Scan ITIMER_REAL entries (removing disarmed one-shots).
-        let mut idx = 0usize;
-        while idx < reg.itimers.len() {
+// #450: alternate the two queues and resume after the last examined
+// entry. Each pass examines each timer at most once, even if all timers
+// are periodic. A queue without due signals donates its entire balance.
+fn collect_due_timers(
+    reg: &mut TimerRegistry,
+    now: u64,
+    batch: &mut [Option<TimerFireEvent>; TIMER_DRAIN_BATCH],
+) -> usize {
+    let mut count = 0;
+    let mut real_left = reg.itimers.len();
+    let mut posix_left = reg.posix.len();
+    while count < batch.len() && (real_left != 0 || posix_left != 0) {
+        while real_left != 0 {
+            real_left -= 1;
+            if reg.next_real == reg.itimers.len() {
+                reg.next_real = 0;
+            }
+            let idx = reg.next_real;
             let Some(exp) = reg.itimers.as_slice()[idx].expiry_ns else {
-                let _ = reg.itimers.remove(idx);
+                reg.remove_real(idx);
                 continue;
             };
             if now < exp {
-                idx += 1;
+                reg.next_real += 1;
                 continue;
-            }
-            if count >= TIMER_DRAIN_BATCH {
-                more_pending = true;
-                break;
             }
             let tgid = reg.itimers.as_slice()[idx].tgid;
             let group_id = reg.itimers.as_slice()[idx].group_id;
@@ -1540,23 +1569,25 @@ pub fn drain_deferred_process_timers() {
             count += 1;
             if let Some(next) = next_exp {
                 reg.itimers.as_mut_slice()[idx].expiry_ns = Some(next);
-                idx += 1;
+                reg.next_real += 1;
             } else {
-                let _ = reg.itimers.remove(idx);
+                reg.remove_real(idx);
             }
+            break;
         }
-
-        // 2. Scan POSIX timers.
-        for t in reg.posix.iter_mut() {
+        while posix_left != 0 && count < batch.len() {
+            posix_left -= 1;
+            if reg.next_posix == reg.posix.len() {
+                reg.next_posix = 0;
+            }
+            let index = reg.next_posix;
+            reg.next_posix += 1;
+            let t = &mut reg.posix.as_mut_slice()[index];
             let Some(exp) = t.expiry_ns else {
                 continue;
             };
             if now < exp {
                 continue;
-            }
-            if count >= TIMER_DRAIN_BATCH {
-                more_pending = true;
-                break;
             }
             let (next_exp, overrun) = advance_expired_timer(exp, t.interval_ns, now);
             t.expiry_ns = next_exp;
@@ -1565,7 +1596,7 @@ pub fn drain_deferred_process_timers() {
             t.overrun = total_overrun;
             let rearm_gen = t.rearm_gen;
             match t.notify {
-                PosixTimerNotify::None => {}
+                PosixTimerNotify::None => continue,
                 PosixTimerNotify::Signal { sig, sival } => {
                     batch[count] = Some(TimerFireEvent::Process {
                         tgid: t.tgid,
@@ -1611,11 +1642,38 @@ pub fn drain_deferred_process_timers() {
                     count += 1;
                 }
             }
+            break;
         }
+    }
+    reg.wrap_cursors();
+    count
+}
 
+/// Process-context drain of expired `ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`,
+/// and POSIX timers.
+///
+/// Called from `scheduler_hook::process_deferred_work()` right next to
+/// `drain_deferred_tcp_timers()`. Never allocates on the heap and always drops
+/// `TIMER_REGISTRY` before delivering signals.
+pub fn drain_deferred_process_timers() {
+    // Read-before-swap avoids an unconditional global `lock xchg` on every syscall return.
+    if !PROCESS_TIMER_DEFERRED.load(Ordering::Acquire)
+        || !PROCESS_TIMER_DEFERRED.swap(false, Ordering::AcqRel)
+    {
+        return;
+    }
+    let now = monotonic_ns();
+    let mut batch: [Option<TimerFireEvent>; TIMER_DRAIN_BATCH] = [None; TIMER_DRAIN_BATCH];
+    let count;
+
+    {
+        let mut reg = TIMER_REGISTRY.lock();
+
+        count = collect_due_timers(&mut reg, now, &mut batch);
+        ACTIVE_TIMERS.store(reg.itimers.len() + reg.posix.len(), Ordering::Release);
         let min_ns = reg.recompute_next_expiry();
         NEXT_TIMER_EXPIRY_NS.store(min_ns, Ordering::Release);
-        if more_pending {
+        if min_ns != u64::MAX && min_ns <= now {
             PROCESS_TIMER_DEFERRED.store(true, Ordering::Release);
             crate::scheduler_hook::notify_deferred_work(
                 crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS,
@@ -1826,6 +1884,74 @@ mod tsc_timekeeper_tests {
         // retries instead of spinning indefinitely.
         slow.seq.store(3, Ordering::Release);
         assert_eq!(slow.try_read_with(|| 12_000_010), None);
+    }
+
+    #[test]
+    fn expired_timer_batches_rotate_both_queues_and_preserve_cursors_on_remove() {
+        mm::publish_heap_budgets();
+        let mut reg = TimerRegistry::new();
+        for id in 0..TIMER_DRAIN_BATCH + 1 {
+            reg.itimers
+                .try_push(RealITimerEntry {
+                    tgid: id + 1,
+                    group_id: 1,
+                    expiry_ns: Some(5),
+                    interval_ns: if id == 0 { 0 } else { 1 },
+                })
+                .unwrap();
+            reg.posix
+                .try_push(PosixTimerEntry {
+                    tgid: 100 + id,
+                    group_id: 2,
+                    mm_exec_gen: Some(3),
+                    timer_id: id as i32,
+                    clock: TimerClock::Monotonic,
+                    notify: PosixTimerNotify::Signal {
+                        sig: crate::signal::Signal::SIGUSR1,
+                        sival: 0,
+                    },
+                    expiry_ns: Some(5),
+                    interval_ns: 1,
+                    overrun: 0,
+                    pending_overrun: 0,
+                    rearm_gen: 4,
+                })
+                .unwrap();
+        }
+        let mut batch = [None; TIMER_DRAIN_BATCH];
+        for now in 5..=7 {
+            assert_eq!(
+                collect_due_timers(&mut reg, now, &mut batch),
+                TIMER_DRAIN_BATCH
+            );
+            let first = 1 + (now - 5) as usize * (TIMER_DRAIN_BATCH / 2);
+            assert!(
+                matches!(batch[0], Some(TimerFireEvent::Process { tgid, .. }) if tgid == first)
+            );
+            assert!(
+                matches!(batch[1], Some(TimerFireEvent::Process { tgid, .. }) if tgid == 99 + first)
+            );
+            if now == 5 {
+                assert_eq!(reg.itimers.len(), TIMER_DRAIN_BATCH);
+                reg.remove_real(0);
+                reg.remove_posix_group(100);
+            }
+        }
+        assert_eq!(reg.posix.as_slice().last().unwrap().overrun, 2);
+        // Deleting the next (last) timer must wrap before a new append.
+        let last = reg.itimers.len() - 1;
+        let tail = reg.itimers.as_slice()[last];
+        reg.next_real = last;
+        reg.remove_real(last);
+        reg.itimers.try_push(tail).unwrap();
+        assert_eq!(reg.next_real, 0);
+        for t in reg.posix.iter_mut() {
+            t.expiry_ns = None;
+        }
+        assert_eq!(
+            collect_due_timers(&mut reg, 8, &mut batch),
+            reg.itimers.len()
+        );
     }
 
     #[test]

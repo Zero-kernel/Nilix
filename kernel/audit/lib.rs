@@ -3092,6 +3092,8 @@ fn try_stage_on_cpu_irqs_disabled<F>(cpu: usize, write_payload: F) -> bool
 where
     F: FnOnce(*mut PendingAuditEvent),
 {
+    #[cfg(target_os = "none")]
+    debug_assert_eq!(cpu, current_audit_cpu());
     let meta = &PER_CPU_AUDIT_META[cpu];
     let (ring_ptr, cap) = per_cpu_ring_buf(cpu);
     let mask = cap - 1;
@@ -3141,6 +3143,11 @@ where
             ) {
                 Ok(_) => break,
                 Err(observed) => {
+                    // The consumer can change only the tag. If the tail ever
+                    // moves, retry from a fresh slot with a fresh payload.
+                    if observed >> 2 != t {
+                        return false;
+                    }
                     tag = observed & AUDIT_TAG_MASK;
                     continue;
                 }
@@ -3152,7 +3159,11 @@ where
             break;
         } else {
             core::hint::spin_loop();
-            tag = meta.prod_state.load(Ordering::Acquire) & AUDIT_TAG_MASK;
+            let observed = meta.prod_state.load(Ordering::Acquire);
+            if observed >> 2 != t {
+                return false;
+            }
+            tag = observed & AUDIT_TAG_MASK;
         }
     }
 
@@ -4073,6 +4084,35 @@ pub fn is_active() -> bool {
     AUDIT_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Compatibility wrapper. A Tier-1 caller can migrate on a blocking fault.
+/// Only the executing CPU may publish to its single-producer ring.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_syscall_fast_on_cpu(
+    _cpu_hint: usize,
+    syscall_num: u64,
+    args: &[u64; 6],
+    zero_arg: bool,
+    outcome: AuditOutcome,
+    errno: i32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    timestamp: u64,
+) -> Result<(), AuditError> {
+    emit_syscall_fast(
+        syscall_num,
+        args,
+        zero_arg,
+        outcome,
+        errno,
+        pid,
+        uid,
+        gid,
+        timestamp,
+    )
+}
+
 /// Fast-path syscall audit emission: writes the staged `PendingAuditEvent`
 /// directly into the current CPU's per-CPU ring slot under a single
 /// `without_interrupts` + `current_audit_cpu()` check, eliminating the
@@ -4082,64 +4122,6 @@ pub fn is_active() -> bool {
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn emit_syscall_fast(
-    syscall_num: u64,
-    args: &[u64; 6],
-    zero_arg: bool,
-    outcome: AuditOutcome,
-    errno: i32,
-    pid: u32,
-    uid: u32,
-    gid: u32,
-    timestamp: u64,
-) -> Result<(), AuditError> {
-    emit_syscall_fast_inner(
-        None,
-        syscall_num,
-        args,
-        zero_arg,
-        outcome,
-        errno,
-        pid,
-        uid,
-        gid,
-        timestamp,
-    )
-}
-
-/// CPU-aware variant of [`emit_syscall_fast`] for Tier-1 syscall fast paths
-/// that already hold the current non-preemptible Ring-0 `cpu` index.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn emit_syscall_fast_on_cpu(
-    cpu: usize,
-    syscall_num: u64,
-    args: &[u64; 6],
-    zero_arg: bool,
-    outcome: AuditOutcome,
-    errno: i32,
-    pid: u32,
-    uid: u32,
-    gid: u32,
-    timestamp: u64,
-) -> Result<(), AuditError> {
-    emit_syscall_fast_inner(
-        Some(cpu),
-        syscall_num,
-        args,
-        zero_arg,
-        outcome,
-        errno,
-        pid,
-        uid,
-        gid,
-        timestamp,
-    )
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn emit_syscall_fast_inner(
-    known_cpu: Option<usize>,
     syscall_num: u64,
     args: &[u64; 6],
     zero_arg: bool,
@@ -4207,31 +4189,21 @@ fn emit_syscall_fast_inner(
         })
     };
 
-    // Always mask local interrupts while staging into the per-CPU ring so no
-    // IRQ handler can re-enter `try_stage_on_cpu_irqs_disabled` (preventing
-    // `UnsafeCell` aliasing UB and `AUDIT_TAG_INFLIGHT` single/multi-CPU deadlock).
-    let staged = interrupts::without_interrupts(|| {
-        let c = known_cpu.unwrap_or_else(current_audit_cpu);
-        stage_fn(c)
-    });
-    if staged {
+    // Bind every attempt, including retries after a drain, to the CPU
+    // whose local interrupts are masked for the entire SPSC publication.
+    let try_stage_local = || without_interrupts_if_bare_metal(|| stage_fn(current_audit_cpu()));
+    if try_stage_local() {
         return Ok(());
     }
 
     // If an idle peer is actively streaming our per-CPU ring (advancing
     // `meta.head` every 16 events), wait briefly for free slots instead of
     // stealing `AUDIT_RING.lock()` and serializing producer + consumer.
-    let try_stage_again = || -> bool {
-        interrupts::without_interrupts(|| {
-            let c = known_cpu.unwrap_or_else(current_audit_cpu);
-            stage_fn(c)
-        })
-    };
     if BG_DRAIN_ACTIVE.load(Ordering::Acquire) {
         for iter in 0..65536usize {
             core::hint::spin_loop();
             if (iter & 15) == 15 {
-                if try_stage_again() {
+                if try_stage_local() {
                     return Ok(());
                 }
                 if !BG_DRAIN_ACTIVE.load(Ordering::Acquire) {
@@ -4246,7 +4218,7 @@ fn emit_syscall_fast_inner(
     // `accept_seq`, preserving R35-AUDIT-1 linearizability) and re-stage this
     // event instead of synchronously hashing all 4096 queued slots on this CPU.
     let mut relief_scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
-    let used_sha_ni = interrupts::without_interrupts(|| {
+    let used_sha_ni = without_interrupts_if_bare_metal(|| {
         if let Some(mut ring) = AUDIT_RING.0.try_lock() {
             if let Some(ref mut r) = *ring {
                 return drain_all_per_cpu_locked_bounded(r, &mut relief_scratch, 128);
@@ -4257,7 +4229,7 @@ fn emit_syscall_fast_inner(
     if used_sha_ni {
         kernel_crypto::sha256::ShaNiScratch::scrub(&mut relief_scratch);
     }
-    if try_stage_again() {
+    if try_stage_local() {
         return Ok(());
     }
 
@@ -6085,6 +6057,47 @@ mod tests {
     }
 
     static PER_CPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(not(target_os = "none"))]
+    #[test]
+    fn syscall_staging_ignores_a_stale_cpu_hint() {
+        let _guard = PER_CPU_TEST_LOCK.lock();
+        let mut scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+        let mut initial = AuditRing::with_capacity(8).expect("initial ring");
+        let _ = drain_all_per_cpu_locked(&mut initial, &mut scratch);
+        let cpu = current_audit_cpu();
+        let stale = cpu + 1;
+        let old_tail = PER_CPU_AUDIT_META[stale].prod_state.load(Ordering::Acquire);
+        let was_active = AUDIT_ACTIVE.swap(true, Ordering::SeqCst);
+        let result = emit_syscall_fast_on_cpu(
+            stale,
+            62,
+            &[42, 9, 0, 0, 0, 0],
+            false,
+            AuditOutcome::Denied,
+            -1,
+            42,
+            123,
+            456,
+            11,
+        );
+        AUDIT_ACTIVE.store(was_active, Ordering::SeqCst);
+        result.expect("stage syscall");
+        assert_eq!(
+            PER_CPU_AUDIT_META[stale].prod_state.load(Ordering::Acquire),
+            old_tail
+        );
+        assert_ne!(PENDING_CPU_MASK.load(Ordering::Acquire) & (1 << cpu), 0);
+
+        let mut ring = AuditRing::with_capacity(8).expect("local ring");
+        let _ = drain_all_per_cpu_locked(&mut ring, &mut scratch);
+        let mut events = Vec::with_capacity(8);
+        ring.drain_into(&mut events).expect("drain syscall");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].subject, AuditSubject::new(42, 123, 456, None));
+        assert_eq!(events[0].outcome, AuditOutcome::Denied);
+        assert_eq!(events[0].errno, -1);
+    }
 
     #[test]
     fn test_per_cpu_staging_batch_drain_and_hmac_chain() {

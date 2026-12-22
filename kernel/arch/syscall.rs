@@ -2056,13 +2056,13 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
 
 /// Fatal handler for invalid SYSRET targets (non-canonical or high-half RIP/RSP).
 ///
-/// This function is called when syscall_entry_stub detects that the user's RIP or RSP
+/// This function is called when a user-return path detects that the user's RIP or RSP
 /// is non-canonical or points to kernel space. Instead of attempting IRETQ with invalid
 /// addresses (which would cause #GP with corrupted GS state), we terminate the process.
 ///
 /// # Safety
 ///
-/// This function must only be called from the syscall path on a valid kernel stack.
+/// Call on the current task's private kernel stack with kernel GS and CR3 active.
 /// It never returns - it either reschedules to another task or halts.
 ///
 /// # Arguments
@@ -2070,7 +2070,7 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
 /// * `user_rip` - The invalid user RIP that triggered the fallback
 /// * `user_rsp` - The invalid user RSP that triggered the fallback
 #[no_mangle]
-extern "C" fn syscall_bad_return(user_rip: u64, user_rsp: u64) -> ! {
+pub(crate) extern "C" fn syscall_bad_return(user_rip: u64, user_rsp: u64) -> ! {
     kprintln!(
         "syscall: SECURITY - rejecting invalid return RIP=0x{:x} RSP=0x{:x}",
         user_rip,

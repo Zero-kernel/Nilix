@@ -328,9 +328,29 @@ pub(super) const fn child_sigaltstack_for_clone(
     }
 }
 
+/// Check the pair actually restored by switch_to_user, including vfork's
+/// inherited stack and any ptrace overlay on the syscall return address.
+fn clone_user_return(rip: u64, inherited_rsp: u64, stack: u64) -> Result<u64, SyscallError> {
+    let rsp = if stack == 0 { inherited_rsp } else { stack };
+    if rip >= USER_SPACE_TOP as u64 || rsp >= USER_SPACE_TOP as u64 {
+        return Err(SyscallError::EFAULT);
+    }
+    Ok(rsp)
+}
+
 #[cfg(test)]
 mod clone_contract_tests {
     use super::*;
+
+    #[test]
+    fn clone_checks_effective_user_return_before_publication() {
+        let top = USER_SPACE_TOP as u64;
+        assert_eq!(clone_user_return(top - 1, top - 1, 0), Ok(top - 1));
+        assert_eq!(clone_user_return(1, top, 0), Err(SyscallError::EFAULT));
+        assert_eq!(clone_user_return(1, top, 4096), Ok(4096));
+        assert_eq!(clone_user_return(top, 1, 4096), Err(SyscallError::EFAULT));
+        assert_eq!(clone_user_return(1, 1, u64::MAX), Err(SyscallError::EFAULT));
+    }
 
     #[test]
     fn thread_sharing_flags_are_supported_and_others_fail_closed() {
@@ -1382,6 +1402,14 @@ fn sys_clone_with_extra(
     // 验证栈指针（如果提供）
     if !stack.is_null() {
         validate_user_ptr(stack as *const u8, 1)?;
+    }
+    if flags & CLONE_VM != 0 {
+        let overlay = parent_arc.lock().ptrace_irq_rip_rflags.rip_rflags();
+        with_current_syscall_frame(|frame| {
+            let rip = overlay.map_or(frame.rcx, |(rip, _)| rip);
+            clone_user_return(rip, frame.rsp, stack as u64)
+        })
+        .ok_or(SyscallError::EBUSY)??;
     }
 
     // 从 MSR 读取当前 FS_BASE（TLS 基址），当 CLONE_SETTLS 已指定子线程 TLS 时跳过 rdmsr。
@@ -2640,6 +2668,8 @@ fn sys_clone_with_extra(
         // + N3.5: Use closure-based API and inherit live FPU/SIMD/XSAVE state.
         let frame_applied = with_current_syscall_frame_and_fpu(|frame, fx| {
             let (parent_rip, parent_rflags) = parent_overlay.unwrap_or((frame.rcx, frame.r11));
+            // Recheck the exact snapshot used for publication after any sleeps.
+            let sp = clone_user_return(parent_rip, frame.rsp, stack as u64)?;
             child.fpu_used =
                 crate::fpu::copy_fpu_state_into_default(&mut child.context.fx.data, fx);
             // Gate SyscallFrame debug print behind debug_assertions
@@ -2678,15 +2708,14 @@ fn sys_clone_with_extra(
             child.context.ss = 0x1b; // USER_DATA_SELECTOR
 
             // 设置栈指针
+            child.context.rsp = sp;
             if !stack.is_null() {
-                let sp = stack as u64;
-                child.context.rsp = sp;
                 child.context.rbp = sp; // 子线程清空 frame pointer
                 child.user_stack = Some(VirtAddr::new(sp));
             } else {
-                child.context.rsp = frame.rsp;
                 child.user_stack = parent_user_stack;
             }
+            Ok::<(), SyscallError>(())
         });
 
         // If the syscall frame is unavailable (cleared by
@@ -2696,9 +2725,9 @@ fn sys_clone_with_extra(
         // of which would crash or escalate privilege once the child is scheduled.
         //
         // Instead, terminate the child and return EBUSY so the caller can retry.
-        if frame_applied.is_none() {
+        if let Err(error) = frame_applied.unwrap_or(Err(SyscallError::EBUSY)) {
             kprintln!(
-                "sys_clone: ABORT - syscall frame not available, refusing stale context (pid={})",
+                "sys_clone: ABORT - unavailable or invalid user frame (pid={})",
                 child_pid
             );
             child.state = ProcessState::Terminated;
@@ -2710,7 +2739,7 @@ fn sys_clone_with_extra(
                 parent.lock().children.retain(|&p| p != child_pid);
             }
             cleanup_unscheduled_process(child_pid);
-            return Err(SyscallError::EBUSY);
+            return Err(error);
         }
 
         // Gate register/address dump behind debug_assertions.
