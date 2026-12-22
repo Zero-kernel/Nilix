@@ -17382,9 +17382,10 @@ mod tests {
         let s_lo = table
             .create_udp_socket_in_domain(crate::SocketDomain::Inet6, lbl, ns)
             .expect("create v6 udp lo");
-        s1.set_reuseport(true);
-        s2.set_reuseport(true);
-        s_lo.set_reuseport(true);
+        for sock in [&s1, &s2, &s_lo] {
+            sock.set_owner_host_uid(Some(0));
+            sock.set_reuseport(true);
+        }
         let port = table
             .bind_udp_v6(
                 &s1,

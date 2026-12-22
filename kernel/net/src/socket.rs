@@ -2879,6 +2879,9 @@ pub struct SocketState {
     waiters: WaitQueue,
     /// Socket closed flag
     closed: AtomicBool,
+    /// Claimed under the TCP port map before publishing a listener. Readers
+    /// under that map must not acquire the socket's TCP or accept queue lock.
+    listen_claimed: AtomicBool,
     /// Whether this socket was counted in GLOBAL_ACTIVE_CONN_COUNT.
     ///
     /// Set to `true` when `try_inc_active_conn()` succeeds in `queue_accept()`.
@@ -3068,6 +3071,7 @@ impl SocketState {
             rx_queued_bytes: AtomicUsize::new(0),
             waiters: WaitQueue::new_for_socket(id),
             closed: AtomicBool::new(false),
+            listen_claimed: AtomicBool::new(false),
             counted_in_active: AtomicBool::new(false),
             accept_queue_listener: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
@@ -5358,56 +5362,58 @@ impl PortBinding {
         }
     }
 
-    /// Check whether `candidate` may join this binding via `SO_REUSEPORT`.
-    ///
-    /// Enforces Linux `SO_REUSEPORT` ownership isolation: both the candidate
-    /// and every live socket currently bound to the port must have
-    /// `SO_REUSEPORT` enabled AND share the exact same effective UID (`euid`).
-    fn can_share_reuseport(&self, candidate: &SocketArc) -> bool {
-        if !candidate.reuseport() {
-            return false;
-        }
-        let candidate_euid = candidate.label.creator.euid;
-        let check_member = |weak: &SocketWeak| -> bool {
-            let Some(existing) = weak.upgrade() else {
-                return true;
-            };
-            if existing.is_closed() {
-                return true;
-            }
-            existing.reuseport() && existing.label.creator.euid == candidate_euid
+    /// Only mapped host identities may share a binding. Namespace-local
+    /// effective IDs cannot establish ownership between user namespaces.
+    fn all_live_match(&self, test: impl Fn(&SocketArc) -> bool) -> bool {
+        let check = |weak: &SocketWeak| {
+            weak.upgrade()
+                .is_none_or(|member| member.is_closed() || test(&member))
         };
-        if !check_member(&self.sock) {
-            return false;
-        }
-        self.peers.iter().all(|entry| check_member(&entry.sock))
+        check(&self.sock) && self.peers.iter().all(|peer| check(&peer.sock))
     }
 
-    /// Check whether a UDP `candidate` may share this port binding via either
-    /// `SO_REUSEPORT` or Linux-compatible `SO_REUSEADDR` (both candidate and
-    /// all live peers have `SO_REUSEADDR` enabled with matching effective UID,
-    /// required by `iperf3 -u` connected-socket + listener handoff and mDNS).
-    fn can_share_udp_reuse(&self, candidate: &SocketArc) -> bool {
+    fn can_share_reuseport(&self, candidate: &SocketArc) -> bool {
+        let Some(uid) = candidate.owner_host_uid() else {
+            return false;
+        };
+        candidate.reuseport()
+            && self
+                .all_live_match(|member| member.reuseport() && member.owner_host_uid() == Some(uid))
+    }
+
+    /// UDP permits a connected peer and listener to share via REUSEADDR.
+    /// TCP permits REUSEADDR only before a listener has claimed the port.
+    fn can_share_bind(&self, candidate: &SocketArc) -> bool {
         if self.can_share_reuseport(candidate) {
             return true;
         }
-        if !candidate.reuseaddr() {
+        let Some(uid) = candidate.owner_host_uid() else {
             return false;
-        }
-        let candidate_euid = candidate.label.creator.euid;
-        let check_member = |weak: &SocketWeak| -> bool {
-            let Some(existing) = weak.upgrade() else {
-                return true;
-            };
-            if existing.is_closed() {
-                return true;
-            }
-            existing.reuseaddr() && existing.label.creator.euid == candidate_euid
         };
-        if !check_member(&self.sock) {
+        candidate.reuseaddr()
+            && self.all_live_match(|member| {
+                member.reuseaddr()
+                    && member.owner_host_uid() == Some(uid)
+                    && !member.listen_claimed.load(Ordering::Acquire)
+            })
+    }
+
+    /// Under the same port map lock as bind, recheck sockets that bound
+    /// before the first listen. Only a complete REUSEPORT group can have
+    /// more than one listener. Do not count this socket's dual-stack claim.
+    fn claim_listener(&self, candidate: &SocketArc) -> bool {
+        let ptr = Arc::as_ptr(candidate);
+        if self.sock_ptr() != ptr && !self.peers.iter().any(|peer| peer.sock.as_ptr() == ptr) {
             return false;
         }
-        self.peers.iter().all(|entry| check_member(&entry.sock))
+        let first = self.all_live_match(|member| {
+            Arc::ptr_eq(member, candidate) || !member.listen_claimed.load(Ordering::Acquire)
+        });
+        if !first && !self.can_share_reuseport(candidate) {
+            return false;
+        }
+        candidate.listen_claimed.store(true, Ordering::Release);
+        true
     }
 
     /// Append a `SO_REUSEPORT` peer with fallible admission.
@@ -9724,7 +9730,7 @@ impl SocketTable {
             let mut bindings = self.udp_bindings.lock();
             if let Some(pb) = bindings.get_mut(&binding_key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_udp_reuse(sock) {
+                    if pb.can_share_bind(sock) {
                         if let Err(err) = pb.try_add_peer(sock, charged_cgroup, policy.kind()) {
                             if matches!(err, SocketError::PortInUse) {
                                 port_in_use = true;
@@ -9865,6 +9871,34 @@ impl SocketTable {
             return Err(SocketError::AlreadyConnected);
         }
 
+        let chosen_port = self.register_tcp_port_locked(
+            sock,
+            current,
+            cap_id,
+            ip,
+            port,
+            can_bind_privileged,
+            policy,
+        )?;
+        sock.bind_local(ip, chosen_port);
+        self.bind_count.fetch_add(1, Ordering::Relaxed);
+        Ok(chosen_port)
+    }
+
+    /// Register the port before publishing new metadata, or repair a retained
+    /// local tuple after uncharged connection teardown. A repair must never
+    /// join an unrelated binding, even when both sockets enabled reuse.
+    fn register_tcp_port_locked(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        ip: Ipv4Addr,
+        port: Option<u16>,
+        can_bind_privileged: bool,
+        policy: BindCharge,
+    ) -> Result<u16, SocketError> {
+        let allow_reuse = sock.local_port().is_none();
         // The charge policy must match the port-argument shape.
         debug_assert!(
             matches!(policy, BindCharge::None)
@@ -9934,7 +9968,7 @@ impl SocketTable {
             let mut bindings = self.tcp_bindings.lock();
             if let Some(pb) = bindings.get_mut(&binding_key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_udp_reuse(sock) {
+                    if allow_reuse && pb.can_share_bind(sock) {
                         if let Err(err) = pb.try_add_peer(sock, charged_cgroup, policy.kind()) {
                             if matches!(err, SocketError::PortInUse) {
                                 port_in_use = true;
@@ -9987,10 +10021,6 @@ impl SocketTable {
 
         #[cfg(test)]
         self.pause_operation_commit_for_test(TEST_PAUSE_BIND_COMMIT);
-
-        // Update socket state
-        sock.bind_local(ip, chosen_port);
-        self.bind_count.fetch_add(1, Ordering::Relaxed);
 
         Ok(chosen_port)
     }
@@ -10148,6 +10178,62 @@ impl SocketTable {
 
         #[cfg(test)]
         self.pause_operation_commit_for_test(TEST_PAUSE_LISTEN_COMMIT);
+
+        // Serialize competing listeners with bind without nesting v4/v6
+        // map locks or acquiring a TCP lock under either. A failed second
+        // claim also releases the temporary first claim. No fallible
+        // operation remains after the claims succeed.
+        let key = (sock.net_ns_id, lport);
+        let v4 = meta.local_ip.is_some();
+        let v6 = !v4 || meta.ipv6_bound_v4;
+        // An uncharged IPv4 teardown can keep local_port and unread data
+        // after removing its binding. Reuse the regular LSM and quota path
+        // without disturbing that tuple or the old TCB if admission fails.
+        let repair = v4
+            && !v6
+            && auto_bound_port.is_none()
+            && Self::peek_binding_kind(&self.tcp_bindings.lock(), key, Arc::as_ptr(sock)).is_none();
+        if repair {
+            self.register_tcp_port_locked(
+                sock,
+                current,
+                cap_id,
+                lip,
+                Some(lport),
+                can_bind_privileged,
+                BindCharge::Explicit,
+            )?;
+        }
+        let claimed_v4 = !v4
+            || self
+                .tcp_bindings
+                .lock()
+                .get(&key)
+                .is_some_and(|binding| binding.claim_listener(sock));
+        let claimed = claimed_v4
+            && (!v6
+                || self
+                    .v6_tcp_bindings
+                    .lock()
+                    .get(&key)
+                    .is_some_and(|binding| binding.claim_listener(sock)));
+        if !claimed {
+            sock.listen_claimed.store(false, Ordering::Release);
+            if repair {
+                let cgid = Self::remove_binding_charged(
+                    &mut self.tcp_bindings.lock(),
+                    key,
+                    Some(Arc::as_ptr(sock)),
+                );
+                if let Some(cgid) = cgid {
+                    uncharge_port_cgroup(cgid, 1);
+                }
+            }
+            if let Some(port) = auto_bound_port {
+                self.rollback_listen_auto_bind_locked(sock, port);
+            }
+            return Err(SocketError::PortInUse);
+        }
 
         tcp_waiters.state_waiters.bind_socket_id(sock.id);
         tcp_waiters.data_waiters.bind_socket_id(sock.id);
@@ -20689,6 +20775,8 @@ impl SocketTable {
                 if v6_relinquished {
                     let mut m = sock.meta.lock();
                     m.local_ip6 = None;
+                    m.local_ip = None;
+                    m.ipv6_bound_v4 = false;
                     m.local_port = None;
                 }
             }
@@ -21201,7 +21289,7 @@ impl SocketTable {
                 let mut v6u = self.v6_udp_bindings.lock();
                 if let Some(pb) = v6u.get_mut(&key) {
                     if pb.prune_dead(self) {
-                        if pb.can_share_udp_reuse(sock) {
+                        if pb.can_share_bind(sock) {
                             if let Err(err) = pb.try_add_peer(sock, 0, BindKind::Ephemeral) {
                                 drop(v6u);
                                 let cg = {
@@ -21296,7 +21384,7 @@ impl SocketTable {
             let mut v6u = self.v6_udp_bindings.lock();
             if let Some(pb) = v6u.get_mut(&key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_udp_reuse(sock) {
+                    if pb.can_share_bind(sock) {
                         if let Err(err) = pb.try_add_peer(sock, cgid, kind) {
                             drop(v6u);
                             uncharge_port_cgroup(cgid, 1);
@@ -27143,6 +27231,10 @@ mod tests {
         let s_other_uid = table.create_udp_socket(lbl2000, ns).expect("s_other_uid");
         let s_no_opt = table.create_udp_socket(lbl1000, ns).expect("s_no_opt");
 
+        s1.set_owner_host_uid(Some(1000));
+        s2.set_owner_host_uid(Some(1000));
+        s_no_opt.set_owner_host_uid(Some(1000));
+        s_other_uid.set_owner_host_uid(Some(2000));
         s1.set_reuseport(true);
         s2.set_reuseport(true);
         s_other_uid.set_reuseport(true);
@@ -27184,7 +27276,31 @@ mod tests {
             ),
             Err(SocketError::PortInUse)
         );
-        // Same EUID + SO_REUSEPORT succeeds!
+        // Equal namespace-local UIDs do not confer common ownership.
+        // A missing host mapping cannot authorize either reuse mode.
+        for host in [Some(2000), None] {
+            let other = table
+                .create_udp_socket(lbl1000, ns)
+                .expect("separate owner");
+            other.set_owner_host_uid(host);
+            other.set_reuseport(true);
+            other.set_reuseaddr(true);
+            s1.set_reuseaddr(true);
+            assert_eq!(
+                table.bind_udp(
+                    &other,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                    BindCharge::Explicit
+                ),
+                Err(SocketError::PortInUse)
+            );
+            table.close(other.id);
+        }
+        // Same host UID + SO_REUSEPORT succeeds.
         table
             .bind_udp(
                 &s2,
@@ -27237,6 +27353,67 @@ mod tests {
         table.close(s2.id);
         table.close(s_other_uid.id);
         table.close(s_no_opt.id);
+
+        // Two sockets can bind before listen. A concurrent REUSEADDR pair
+        // gets just one listener, while a complete REUSEPORT group gets both.
+        for (offset, reuseport) in [(1, false), (2, true)] {
+            let port = port + offset;
+            let make = || {
+                let sock = table.create_tcp_socket(lbl1000, ns).unwrap();
+                sock.set_owner_host_uid(Some(1000));
+                sock.set_reuseaddr(true);
+                sock.set_reuseport(reuseport);
+                sock
+            };
+            let bind = |sock: &SocketArc| {
+                table.bind_tcp(
+                    sock,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                )
+            };
+            let a = make();
+            let b = make();
+            let late = make();
+            assert_eq!(bind(&a), Ok(port));
+            assert_eq!(bind(&b), Ok(port));
+            let barrier = Barrier::new(2);
+            let listen = |sock: &SocketArc| {
+                barrier.wait();
+                table.listen(sock, &uid1000, CapId::INVALID, 8, false)
+            };
+            let results = thread::scope(|scope| {
+                let first = scope.spawn(|| listen(&a));
+                let second = listen(&b);
+                [first.join().unwrap(), second]
+            });
+            assert_eq!(
+                results.iter().filter(|r| r.is_ok()).count(),
+                if reuseport { 2 } else { 1 }
+            );
+            if reuseport {
+                assert_eq!(bind(&late), Ok(port));
+            } else {
+                assert!(results.contains(&Err(SocketError::PortInUse)));
+                assert_ne!(a.is_listening(), b.is_listening());
+                assert_eq!(bind(&late), Err(SocketError::PortInUse));
+                let (winner, retry) = if a.is_listening() { (&a, &b) } else { (&b, &a) };
+                table.close(winner.id);
+                assert_eq!(
+                    table.listen(retry, &uid1000, CapId::INVALID, 8, false),
+                    Ok(())
+                );
+            }
+            for sock in [a, b, late] {
+                if !sock.is_closed() {
+                    table.close(sock.id);
+                }
+            }
+        }
     }
 
     #[test]
@@ -27256,9 +27433,10 @@ mod tests {
         let m2 = table.create_udp_socket(root_lbl, ns).expect("m2");
         let non_member = table.create_udp_socket(root_lbl, ns).expect("non_member");
 
-        m1.set_reuseport(true);
-        m2.set_reuseport(true);
-        non_member.set_reuseport(true);
+        for s in [&m1, &m2, &non_member] {
+            s.set_owner_host_uid(Some(0));
+            s.set_reuseport(true);
+        }
 
         for s in [&m1, &m2, &non_member] {
             table
@@ -28482,6 +28660,9 @@ mod tests {
         let connected = table.create_udp_socket(lbl1000, ns).expect("connected");
         let listener = table.create_udp_socket(lbl1000, ns).expect("listener");
         let foreign = table.create_udp_socket(lbl2000, ns).expect("foreign");
+        connected.set_owner_host_uid(Some(1000));
+        listener.set_owner_host_uid(Some(1000));
+        foreign.set_owner_host_uid(Some(2000));
         connected.set_reuseaddr(true);
         listener.set_reuseaddr(true);
         foreign.set_reuseaddr(true);
@@ -30052,9 +30233,38 @@ mod tests {
                 .unwrap_or(0),
             13
         );
+        // A retained tuple cannot replace a new owner of the old port.
+        let conflict = table.create_tcp_socket(test_label(), ns_reuse).unwrap();
+        table
+            .bind_tcp(
+                &conflict,
+                &ctx,
+                CapId::INVALID,
+                lip,
+                Some(43_005),
+                true,
+                BindCharge::Explicit,
+            )
+            .unwrap();
+        assert_eq!(
+            table.listen(&reuse_sock, &ctx, CapId::INVALID, 4, true),
+            Err(SocketError::PortInUse)
+        );
+        assert_eq!(reuse_sock.local_port(), Some(43_005));
+        assert_eq!(
+            table.per_ns_recv_bytes.lock().get(&ns_reuse).copied(),
+            Some(13)
+        );
+        table.close(conflict.id);
         table
             .listen(&reuse_sock, &ctx, CapId::INVALID, 4, true)
             .expect("reuse socket for listen");
+        assert!(SocketTable::peek_binding_kind(
+            &table.tcp_bindings.lock(),
+            (ns_reuse, 43_005),
+            Arc::as_ptr(&reuse_sock)
+        )
+        .is_some());
         assert_eq!(
             table
                 .per_ns_recv_bytes
@@ -30109,6 +30319,31 @@ mod tests {
             "dual-stack charged explicit bind must preserve its IPv6 mirror"
         );
         table.close(ds_sock.id);
+
+        // A relinquished dual-stack ephemeral binding must not require a
+        // stale IPv6 mirror when a subsequent listen auto-binds IPv4.
+        let reused = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns_reuse)
+            .unwrap();
+        table
+            .bind_tcp_v6(
+                &reused,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(reused.meta_snapshot().ipv6_bound_v4);
+        table.cleanup_tcp_connection(&reused);
+        assert!(!reused.meta_snapshot().ipv6_bound_v4);
+        assert!(reused.local_ip().is_none());
+        assert!(reused.local_port().is_none());
+        table
+            .listen(&reused, &ctx, CapId::INVALID, 4, true)
+            .unwrap();
+        table.close(reused.id);
 
         // 9. Deferred TFO connect on a socket with retained unread bytes and stale
         //    ETIMEDOUT must detach+refund the old TCB and clear the stale timeout.
