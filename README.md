@@ -228,10 +228,20 @@ make run-shell              # development shell
 make run-blk                # disposable ESP plus the configured virtio disk
 make run-smp SMP_CPUS=4     # four logical CPUs
 make boot-check             # local QEMU runtime self-test gate
+make test-strict            # single-CPU strict gate on x86-64-v3
+make test-strict-smp4 QEMU_CPU_PROFILE=baseline  # four CPUs on the original model
 make lint                   # source lints, VFS fallibility check, Linux ABI layout oracle
 make test-hosted-subcrates  # all 1,606 hosted kernel sub-crate unit tests
 make build-musl-test        # dedicated musl image
+make musl-check             # x86-64-v3 and an AVX2 register check across a syscall
+make musl-check QEMU_CPU_PROFILE=baseline  # requires baseline-built musl
 ```
+
+`make run`, `make test`, the strict tests above and `make musl-check` default to `x86-64-v3`.
+Use `QEMU_CPU_PROFILE=baseline` to boot the original non-AVX model. The v3
+profile requires an emulator that provides every requested feature. Both
+profiles can run the same baseline-built musl image. A static library built
+for `amd64v3` can use instructions such as BMI1's `ANDN` before `main` and needs the v3 profile.
 
 ### Run the CI groups locally
 
@@ -241,7 +251,7 @@ bash scripts/ci/entrypoint.sh hosted      # 1,606 hosted kernel sub-crate unit t
 bash scripts/ci/entrypoint.sh build       # kernel image and usercopy exception-table check
 bash scripts/ci/entrypoint.sh runtime     # boot, runtime and 4-CPU SMP guests
 bash scripts/ci/entrypoint.sh smp-32      # 32-vCPU SMP guest gate
-bash scripts/ci/entrypoint.sh musl        # musl guest on 1 and 4 CPUs
+bash scripts/ci/entrypoint.sh musl        # baseline on 1 and 4 CPUs, v3 on 4 CPUs
 bash scripts/ci/entrypoint.sh mitigation  # KPTI/W^X mitigation probe gate
 bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 ```

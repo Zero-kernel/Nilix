@@ -93,7 +93,8 @@ def main():
 
     guest_elf = run / "open_fault_musl.elf"
     if command("guest-build", ["musl-gcc", "-static", "-DKSA_OPEN_FAULT_PROBE",
-                              "-o", str(guest_elf), "hello_musl.c"], root / "userspace"):
+                              "-o", str(guest_elf), "hello_musl.c",
+                              "../scripts/gates/boot/musl_cpu.c"], root / "userspace"):
         return finish()
     result["guest_sha256"] = digest(guest_elf)
     env = os.environ.copy()

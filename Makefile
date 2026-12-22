@@ -169,7 +169,7 @@ build-musl-test:
 	@echo "=== 编译 musl 测试程序 ==="
 	@# Host musl archives may carry large debug/symbol sections. They are not
 	@# needed by this runtime fixture and must not consume its bounded exec budget.
-	cd userspace && musl-gcc -static -Wl,--strip-all -o hello_musl.elf hello_musl.c
+	cd userspace && musl-gcc -static -Wl,--strip-all -o hello_musl.elf hello_musl.c ../scripts/gates/boot/musl_cpu.c
 	cp userspace/hello_musl.elf kernel/src/musl_test.elf
 
 	@echo "=== 构建 Bootloader (UEFI) ==="
@@ -736,6 +736,22 @@ test-syz: build-kcov build-syz-executor build-syz-fuzzer
 	fi
 
 
+# Host-built musl may require x86-64-v3. Keep a selectable non-AVX CPU for
+# compatibility testing. "enforce" makes unsupported TCG features fatal.
+QEMU_CPU_PROFILE ?= x86-64-v3
+ifeq ($(QEMU_CPU_PROFILE),baseline)
+QEMU_CPU_MODEL = qemu64,+smep,+smap,+umip,+rdrand,+rdtscp
+else ifeq ($(QEMU_CPU_PROFILE),x86-64-v3)
+QEMU_CPU_MODEL = $(shell cat scripts/ci/qemu-x86-64-v3.cpu)
+else
+$(error QEMU_CPU_PROFILE must be baseline or x86-64-v3)
+endif
+
+# Keep interactive and gated boots on the selected profile. Explicit kernel
+# CPU models (e.g. CPU identity checks) still take precedence.
+test test-strict test-strict-smp4 test-comprehensive: export KERNEL_TEST_CPU_MODEL ?= $(QEMU_CPU_PROFILE)
+musl-check test-comprehensive: export MUSL_CHECK_CPU_PROFILE := $(QEMU_CPU_PROFILE)
+
 # 通用QEMU参数
 # -vga std: 强制使用标准VGA模式，确保0xB8000文本缓冲区可用
 # 使用默认的i440FX机器类型，其PCI内存布局将BAR放在4GB以下
@@ -746,7 +762,7 @@ QEMU_COMMON = -bios $(OVMF_PATH) \
 	-m 256M \
 	-vga std \
 	-no-reboot -no-shutdown \
-	-cpu qemu64,+smep,+smap,+umip,+rdrand,+rdtscp
+	-cpu "$(QEMU_CPU_MODEL)"
 
 # virtio-blk 块设备配置 (Phase C: Storage Foundation)
 # 默认使用PCI transport（x86 QEMU更可靠），可切换为MMIO
@@ -1267,7 +1283,7 @@ test-smp-32core: build
 	@EXTENDED_SMP_CPUS=32 bash scripts/gates/boot/extended_smp_test.sh esp
 
 # Comprehensive test suite - all test categories
-test-comprehensive: build build-stress ensure-ext3-image
+test-comprehensive: build build-musl-test build-stress ensure-ext3-image
 	@echo "=== Running Comprehensive Test Suite ==="
 	@echo ""
 	@echo "1. Boot health check..."

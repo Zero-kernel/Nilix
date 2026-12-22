@@ -11,8 +11,8 @@
 # KERNEL_TEST_TRACE_DEFAULT=full|phased is the caller's interrupt-trace default
 # (full; the serial-only Ring-3 oracle selects phased). NILIX_QEMU_TRACE
 # overrides it; a phased run of this gate's own verdict is diagnostic only.
-# KERNEL_TEST_CPU_MODEL is the QEMU CPU model (default: the gates' standard
-# model); it must be qemu64 followed by +feature or -feature terms.
+# KERNEL_TEST_CPU_MODEL accepts baseline (default), x86-64-v3, or an explicit
+# qemu64 model with +feature or -feature terms for CPU identity tests.
 # KERNEL_TEST_REQUIRE_CPU_ID=gsbase|rdpid|rdtscp|lapic requires the boot to print
 # `CPU identity lookup: <method>` exactly once (C3 repair 2, #90; Issue #109 §2.1):
 # QEMU only warns when it drops a CPU feature, so the line shows which path ran.
@@ -52,9 +52,13 @@ if [[ ! "$TRACE_DEFAULT" =~ ^(full|phased)$ ]]; then
     exit 2
 fi
 QEMU_TRACE_POLICY="$(qemu_trace_policy "$TRACE_DEFAULT")" || exit 2
-CPU_MODEL="${KERNEL_TEST_CPU_MODEL:-qemu64,+smep,+smap,+umip,+rdrand,+rdtscp}"
-if [[ ! "$CPU_MODEL" =~ ^qemu64(,[+-][a-z0-9_.]+(-[a-z0-9_.]+)*)*$ ]]; then
-    echo "KERNEL-TEST BLOCKED: KERNEL_TEST_CPU_MODEL must be qemu64 followed by ,+feature or ,-feature terms"
+CPU_MODEL="${KERNEL_TEST_CPU_MODEL:-baseline}"
+if [[ "$CPU_MODEL" == x86-64-v3 ]]; then
+    IFS= read -r CPU_MODEL < "$ROOT/scripts/ci/qemu-x86-64-v3.cpu" || exit 2
+elif [[ "$CPU_MODEL" == baseline ]]; then
+    CPU_MODEL=qemu64,+smep,+smap,+umip,+rdrand,+rdtscp
+elif [[ ! "$CPU_MODEL" =~ ^qemu64(,[+-][a-z0-9_.]+(-[a-z0-9_.]+)*)*$ ]]; then
+    echo "KERNEL-TEST BLOCKED: expected baseline, x86-64-v3 or qemu64 with feature terms"
     exit 2
 fi
 REQUIRE_CPU_ID="${KERNEL_TEST_REQUIRE_CPU_ID:-}"
@@ -145,6 +149,11 @@ python3 "$ROOT/scripts/ci/gate_log.py" --serial "$ser" --intlog "$intlog" \
     --trace-policy "$QEMU_TRACE_POLICY" --trace-default full --trace-receipt "$ser.trace.json"
 rc=$?
 python3 "$ROOT/scripts/ci/gate_inputs.py" verify --output "$ser.inputs" || rc=1
+if [[ "${KERNEL_TEST_CPU_MODEL:-}" == x86-64-v3 ]] &&
+   ! grep -Eq 'FPU/SIMD support enabled \(XSAVE(OPT)?/XRSTOR ready, XCR0=0x7\)' "$ser"; then
+    echo "KERNEL-TEST FAIL: x86-64-v3 requires XCR0=0x7 in the guest"
+    rc=1
+fi
 if [[ -n "${KERNEL_TEST_DISK:-}" ]] && ! grep -Fq 'R180-6 production JBD2 write path passed' "$ser"; then
     echo "KERNEL-TEST FAIL: missing production JBD2 write probe"
     rc=1

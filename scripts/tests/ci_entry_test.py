@@ -72,6 +72,18 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         self.assertEqual(status, 7)
         self.assertEqual(events, ['ipc-linux-build', 'ipc-linux', 'build', 'report'])
 
+    def test_musl_profiles_keep_baseline_and_require_v3(self):
+        invocations = self.root / 'invocations.jsonl'
+        status, events = self.run_group('musl', INVOCATIONS=str(invocations),
+                                        CI_GUEST_RETRIES='0', FAIL_GATE='musl-v3')
+        self.assertEqual(status, 1)
+        self.assertEqual(events[-4:], ['musl-1', 'musl-4', 'musl-v3', 'report'])
+        gates = {item['name']: item['argv'] for item in map(json.loads, invocations.read_text().splitlines())}
+        for name, cpus, profile in (('musl-1', 1, 'baseline'), ('musl-4', 4, 'baseline'),
+                                    ('musl-v3', 4, 'x86-64-v3')):
+            self.assertIn(f'MUSL_CHECK_CPU_PROFILE={profile}', gates[name])
+            self.assertIn(f'MUSL_CHECK_CPUS={cpus}', gates[name])
+
     def test_report_failure_cannot_silently_complete_the_group(self):
         status, events = self.run_group('quality', FAIL_REPORT='1')
         self.assertEqual(status, 1)

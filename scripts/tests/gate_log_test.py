@@ -250,7 +250,7 @@ class ShellTests(unittest.TestCase):
         for name in ("scripts", "esp", "bin", "tmp"):
             (self.work / name).mkdir()
         for relative in (Path("ci/gate_log.py"), Path("ci/gate_inputs.py"), Path("ci/qemu_run.py"),
-                         Path("ci/qemu_run.sh"), Path("ci/qemu_trace.py")):
+                         Path("ci/qemu_run.sh"), Path("ci/qemu_trace.py"), Path("ci/qemu-x86-64-v3.cpu")):
             destination = self.work / "scripts" / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / "scripts" / relative, destination)
@@ -387,6 +387,16 @@ exit 0
         for name in self.scripts:
             with self.subTest(script=name):
                 self.assert_gate(self.run_gate(name, CLEAN + "KERNEL PANIC\n"), 1)
+
+    def test_v3_runtime_requires_guest_enabled_ymm_state(self):
+        with mock.patch.dict(os.environ, {"KERNEL_TEST_CPU_MODEL": "x86-64-v3"}):
+            marker = "  FPU/SIMD support enabled (XSAVE/XRSTOR ready, XCR0=0x7)\n"
+            for line, status in (("", 1), (marker.replace("0x7", "0x3"), 1),
+                                 (marker, 0), (marker.replace("XSAVE/", "XSAVEOPT/"), 0)):
+                self.assert_gate(self.run_gate("kernel_test.sh", line + CLEAN), status)
+            args = (self.work / "qemu.arguments").read_text().splitlines()
+            self.assertEqual(args[args.index("-cpu") + 1],
+                             (ROOT / "scripts/ci/qemu-x86-64-v3.cpu").read_text().strip())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux QMP completion caller")
     def test_completion_callers_collect_and_keep_their_final_oracles(self):
