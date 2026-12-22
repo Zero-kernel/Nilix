@@ -483,15 +483,14 @@ impl CanonState {
 }
 
 static CANON_STATE: Mutex<CanonState> = Mutex::new(CanonState::new());
-/// Serializes canonical console readers across peek -> copyout -> consume (and
-/// input flushes) so concurrent foreground readers cannot duplicate or drop bytes.
-static CANON_READ_LOCK: Mutex<()> = Mutex::new(());
 
-/// Clear both the raw keyboard buffer and any in-progress canonical line.
+/// Serialize the two clears with the canonical drain, never with copyout.
+/// The active reader owns input conversion until it returns, so no new line
+/// can enter the ready queue between a flush and its consume_ready call.
 pub fn flush_console_input() {
-    let _canon_reader = CANON_READ_LOCK.lock();
+    let mut canon = CANON_STATE.lock();
     drivers::keyboard::clear();
-    CANON_STATE.lock().clear();
+    canon.clear();
 }
 
 /// Outcome of a non-blocking console read attempt.
@@ -527,9 +526,17 @@ where
         )
     };
 
+    // A failed acquisition arms the normal stdin wake path before returning
+    // WouldBlock. This also covers the post-enqueue recheck and a preceding
+    // reader whose copyout fails without any new keyboard interrupt.
+    let Some(mut reader) =
+        drivers::keyboard::try_begin_read(Some(crate::syscall::wake_stdin_waiters))
+    else {
+        return Ok(ConsoleReadOutcome::WouldBlock);
+    };
     if !icanon {
         // Non-canonical mode: preserve direct raw keyboard reads.
-        let n = drivers::keyboard_read_with_commit(scratch, commit)?;
+        let n = reader.read_buf_with_commit(scratch, commit)?;
         return if n > 0 {
             Ok(ConsoleReadOutcome::Ready(n))
         } else {
@@ -537,19 +544,13 @@ where
         };
     }
 
-    // Serialize canonical readers across peek -> commit -> consume so two
-    // concurrent foreground readers on separate CPUs cannot peek the same
-    // bytes and then double-consume the queue, while preserving rollback on
-    // commit failure.
-    let _canon_reader = CANON_READ_LOCK.lock();
-
     // Drain any newly arrived raw bytes into the canonical line buffer.
     let mut echo_buf = [0u8; 64];
     let mut echo_len = 0usize;
     let (ready_n, is_eof) = {
         let mut canon = CANON_STATE.lock();
         while canon.ready_len < CANON_BUF_CAP && !canon.pending_eof {
-            let Some(ch) = drivers::keyboard_read_char() else {
+            let Some(ch) = reader.read_char() else {
                 break;
             };
             if echo && echo_len < echo_buf.len() {
@@ -691,5 +692,43 @@ mod tests {
         canon.feed_byte(0x15, 0x7f, 0x15, 0x04);
         canon.feed_byte(0x04, 0x7f, 0x15, 0x04);
         assert!(canon.pending_eof);
+
+        // Exercise the actual canonical transaction with echo disabled.
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let saved = get_termios_bytes();
+        let mut settings = ConsoleTermios::posix_default();
+        settings.c_lflag &= !ECHO;
+        set_termios_bytes(&settings.to_bytes(), true);
+        for &byte in b"x\n" {
+            assert!(drivers::keyboard::push_char(byte));
+        }
+        assert_eq!(
+            console_read_with_commit(&mut out, |bytes| {
+                assert_eq!(bytes, b"x\n");
+                assert!(drivers::keyboard::try_begin_read(None).is_none());
+                assert!(CANON_STATE.try_lock().is_some());
+                Err(())
+            }),
+            Err(())
+        );
+        assert_eq!(
+            console_read_with_commit(&mut out, |bytes| {
+                assert_eq!(bytes, b"x\n");
+                flush_console_input();
+                for &byte in b"y\n" {
+                    assert!(drivers::keyboard::push_char(byte));
+                }
+                Ok::<_, ()>(())
+            }),
+            Ok(ConsoleReadOutcome::Ready(2))
+        );
+        assert_eq!(
+            console_read_with_commit(&mut out, |bytes| {
+                assert_eq!(bytes, b"y\n");
+                Ok::<_, ()>(())
+            }),
+            Ok(ConsoleReadOutcome::Ready(2))
+        );
+        set_termios_bytes(&saved, true);
     }
 }

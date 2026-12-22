@@ -55,6 +55,10 @@ pub struct KeyboardBuffer {
     /// unchanged generation proves a previously peeked prefix is still the
     /// front of the ring.
     consumed: u64,
+    /// Exclusive reservation of the head, independent of the IRQ ring lock.
+    reader: bool,
+    /// A single console wake hook, coalesced like a keyboard IRQ.
+    on_release: Option<fn()>,
     /// Shift key state (true if pressed)
     shift_pressed: bool,
     /// Ctrl key state (true if pressed)
@@ -73,6 +77,8 @@ impl KeyboardBuffer {
             count: 0,
             dropped: 0,
             consumed: 0,
+            reader: false,
+            on_release: None,
             shift_pressed: false,
             ctrl_pressed: false,
             caps_lock: false,
@@ -379,18 +385,58 @@ fn with_buffer<R>(f: impl FnOnce(&mut KeyboardBuffer) -> R) -> R {
     }
 }
 
-/// Serializes keyboard consumers. IRQ producers never take it.
-///
-/// Every operation that removes bytes holds this lock outside `with_buffer`
-/// (lock order: `KEYBOARD_CONSUMER` before `KEYBOARD_BUFFER`). In
-/// [`read_buf_with_commit`] it spans peek, user copyout and consume, so the
-/// commit runs exactly once (the VFS read transaction rejects a second
-/// commit) and no other reader can take the peeked prefix. Holding a spin lock
-/// across a faultable copyout is bounded: every consumer runs in process
-/// context, the kernel does not preempt kernel-mode code, and page-fault
-/// resolution never sleeps (it retries or fixes up). IRQs stay enabled while
-/// the lock is held, and producers never contend for it.
-static KEYBOARD_CONSUMER: Mutex<()> = Mutex::new(());
+/// A nonblocking reservation for one raw or canonical read. No ring guard
+/// survives a method call. A copyout may fault, yield, or run concurrently
+/// with an input flush. Other consumers must never spin waiting for it.
+pub struct KeyboardReader {
+    _private: (),
+}
+
+/// Queue the shared stdin wake hook on contention, under the same lock as
+/// release. A nonblocking device reader passes None and cannot erase a wake.
+pub fn try_begin_read(wake_stdin: Option<fn()>) -> Option<KeyboardReader> {
+    with_buffer(|buffer| {
+        if buffer.reader {
+            buffer.on_release = buffer.on_release.or(wake_stdin);
+            return None;
+        }
+        buffer.reader = true;
+        Some(KeyboardReader { _private: () })
+    })
+}
+
+impl Drop for KeyboardReader {
+    fn drop(&mut self) {
+        let wake = with_buffer(|buffer| {
+            buffer.reader = false;
+            buffer.on_release.take()
+        });
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+}
+
+impl KeyboardReader {
+    pub fn read_char(&mut self) -> Option<u8> {
+        with_buffer(|buffer| buffer.pop())
+    }
+
+    /// Producers only append. A flush invalidates the generation and has
+    /// already discarded the copied prefix, so leave post-flush input alone.
+    pub fn read_buf_with_commit<E>(
+        &mut self,
+        buf: &mut [u8],
+        commit: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let (count, generation) = with_buffer(|buffer| buffer.peek_with_generation(buf));
+        if count != 0 {
+            commit(&buf[..count])?;
+            with_buffer(|buffer| buffer.consume_if_generation(count, generation));
+        }
+        Ok(count)
+    }
+}
 
 /// Counter for dropped bytes due to buffer full or lock contention
 static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -512,34 +558,19 @@ pub fn push_char(ch: u8) -> bool {
 /// Interrupts are disabled while holding the buffer lock to prevent
 /// deadlock with the keyboard/serial interrupt handlers.
 pub fn read_buf(buf: &mut [u8]) -> usize {
-    let _consumer = KEYBOARD_CONSUMER.lock();
-    with_buffer(|buffer| buffer.read(buf))
+    with_buffer(|buffer| if buffer.reader { 0 } else { buffer.read(buf) })
 }
 
-/// Perform copyout before consuming keyboard bytes, so a failed
-/// copyout loses nothing.
-///
-/// The copyout no longer runs under the IRQ-shared buffer lock.
-/// The prefix is peeked into the caller's kernel staging buffer, that lock is
-/// dropped and IRQs are restored, `commit` copies to user memory (and may
-/// fault), and the prefix is then consumed. `KEYBOARD_CONSUMER` is held
-/// throughout, so `commit` runs exactly once and the prefix cannot change.
-/// The consumer generation re-checks that invariant.
+/// Nonblocking transactional read. A busy prefix is unavailable. Device
+/// callers that distinguish contention from EOF use try_begin_read directly.
 pub fn read_buf_with_commit<E, F>(buf: &mut [u8], commit: F) -> Result<usize, E>
 where
     F: FnOnce(&[u8]) -> Result<(), E>,
 {
-    let _consumer = KEYBOARD_CONSUMER.lock();
-    let (count, generation) = with_buffer(|buffer| buffer.peek_with_generation(buf));
-    if count == 0 {
+    let Some(mut reader) = try_begin_read(None) else {
         return Ok(0);
-    }
-    commit(&buf[..count])?;
-    let consumed = with_buffer(|buffer| buffer.consume_if_generation(count, generation));
-    // Unreachable unless a consumer bypasses KEYBOARD_CONSUMER. Leaving the
-    // bytes queued is the non-destructive outcome.
-    debug_assert!(consumed, "keyboard consumer bypassed KEYBOARD_CONSUMER");
-    Ok(count)
+    };
+    reader.read_buf_with_commit(buf, commit)
 }
 
 /// Read a single character from the keyboard buffer
@@ -550,8 +581,7 @@ where
 ///
 /// The next character, or None if buffer empty
 pub fn read_char() -> Option<u8> {
-    let _consumer = KEYBOARD_CONSUMER.lock();
-    with_buffer(|buffer| buffer.pop())
+    with_buffer(|buffer| if buffer.reader { None } else { buffer.pop() })
 }
 
 /// Check if keyboard input is available
@@ -572,7 +602,6 @@ pub fn available() -> usize {
 ///
 /// Useful for flushing stale input after mode switches.
 pub fn clear() {
-    let _consumer = KEYBOARD_CONSUMER.lock();
     with_buffer(|buffer| buffer.clear())
 }
 
@@ -860,6 +889,39 @@ mod tests {
         buffer.consume(2);
         assert_eq!(buffer.count, 1);
         assert_eq!(buffer.pop(), Some(b'c'));
+    }
+
+    #[test]
+    fn keyboard_commit_reserves_prefix_without_blocking_flush_or_another_reader() {
+        static WAKES: AtomicU64 = AtomicU64::new(0);
+        fn wake() {
+            assert!(try_begin_read(None).is_some());
+            WAKES.store(1, Ordering::Release);
+        }
+
+        clear();
+        assert!(push_char(b'a'));
+        let mut buf = [0; 4];
+        let failed = read_buf_with_commit(&mut buf, |bytes| {
+            assert_eq!(bytes, b"a");
+            assert!(try_begin_read(Some(wake)).is_none());
+            assert!(try_begin_read(None).is_none());
+            assert_eq!(read_char(), None);
+            assert_eq!(read_buf(&mut [0; 1]), 0);
+            assert!(push_char(b'b'));
+            Err(())
+        });
+        assert_eq!(failed, Err(()));
+        assert_eq!(WAKES.load(Ordering::Acquire), 1);
+        let result = read_buf_with_commit(&mut buf, |bytes| {
+            assert_eq!(bytes, b"ab");
+            clear();
+            assert!(push_char(b'c'));
+            Ok::<_, ()>(())
+        });
+        assert_eq!(result, Ok(2));
+        assert_eq!(read_char(), Some(b'c'));
+        assert_eq!(read_char(), None);
     }
 
     #[test]
