@@ -1848,162 +1848,160 @@ extern "C" fn divide_error_handler(
 
 /// #DB - Debug Exception (调试异常)
 ///
-/// Clear debug registers before returning to user mode to prevent
-/// KASLR bypass. User processes can set DR0-DR3 to kernel addresses; when #DB
-/// fires, those addresses would leak if not cleared.
+/// Handles Ring-0 kprobe single-steps, Ring-0 usercopy data-watchpoint hits
+/// (resumed cleanly with `RFLAGS.RF`), and Ring-3 hardware breakpoints /
+/// watchpoints (`DR0..DR3`) and single-step (`RFLAGS.TF`) traps via `ptrace`.
 extern "C" fn debug_handler(
     stack_frame: &mut InterruptStackFrameValue,
     gprs: &mut ParanoidGprFrame,
 ) {
     clac_if_smap();
-    // Re-arm per-CPU DR scrubbing so the next syscall entry or context switch
-    // clears DR0..DR3, DR6, DR7 even if `#DB` fired in kernel mode or via TF.
-    crate::syscall::mark_debug_regs_dirty();
+    // Read hardware DR6 and immediately clear it so subsequent `#DB` traps
+    // observe only newly triggered status bits.
+    let raw_dr6: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {dr6}, dr6",
+            "mov dr6, {zero}",
+            dr6 = out(reg) raw_dr6,
+            zero = in(reg) 0usize,
+            options(nostack, nomem)
+        );
+    }
 
-    // Clear debug registers if returning to user mode (CS.RPL == 3)
-    // This prevents KASLR bypass via hardware breakpoint address leakage.
-    //
-    // SAFETY: Only clears when returning to Ring 3. Kernel-mode debug exceptions
-    // (e.g., from kgdb, kernel breakpoints) keep their DR state intact.
     let returning_to_user = (stack_frame.code_segment.0 & 0x3) == 3;
     if !returning_to_user {
         let mut rflags = stack_frame.cpu_flags.bits();
         if kernel_core::probes::handle_kprobe_singlestep(&mut rflags) {
             stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
         } else {
-            // Non-kprobe Ring-0 `#DB` (including deferred `MOV SS; SYSCALL`
-            // CVE-2018-8897 trap on `#DB` IST): clear TF and DR6 and return
-            // cleanly to the interrupted Ring-0 entry without touching locks.
+            // Non-kprobe Ring-0 `#DB`: covers both Ring-0 `usercopy` hitting a
+            // task's Ring-3 data watchpoint (`raw_dr6 & 0x0f != 0`) and deferred
+            // `MOV SS; SYSCALL` (CVE-2018-8897, which can deliver DR6.B0..B3
+            // together with `TF = 1`). Always clear `TF` and arm DR scrub if
+            // clean (no-op when `dr_dirty == DR_STATE_USER_ACTIVE`), and set
+            // `RF` whenever a hardware breakpoint bit fired so the interrupted
+            // instruction completes cleanly without re-faulting.
+            crate::syscall::mark_debug_regs_dirty();
             stack_frame
                 .cpu_flags
                 .remove(x86_64::registers::rflags::RFlags::TRAP_FLAG);
-        }
-        unsafe {
-            core::arch::asm!(
-                "mov dr6, {zero}",
-                zero = in(reg) 0usize,
-                options(nostack, nomem)
-            );
+            if (raw_dr6 & 0x0f) != 0 {
+                stack_frame
+                    .cpu_flags
+                    .insert(x86_64::registers::rflags::RFlags::RESUME_FLAG);
+            }
         }
         return;
     }
-    if returning_to_user {
-        unsafe {
-            // Clear DR0-DR3 (breakpoint addresses - potential kernel pointers)
-            core::arch::asm!(
-                "mov dr0, {zero}",
-                "mov dr1, {zero}",
-                "mov dr2, {zero}",
-                "mov dr3, {zero}",
-                zero = in(reg) 0usize,
-                options(nostack, nomem)
-            );
-            // Clear DR6 (debug status register - indicates which breakpoint fired)
-            core::arch::asm!(
-                "mov dr6, {zero}",
-                zero = in(reg) 0usize,
-                options(nostack, nomem)
-            );
-            // NOTE: DR7 (debug control register) is NOT cleared - it controls whether
-            // breakpoints are enabled. Clearing it would disable debugging entirely.
-            // The vulnerability is ADDRESS leakage (DR0-DR3), not control state.
-        }
 
-        // Complete any pending Ring-3 uprobe single-step before ptrace `#DB` handling.
-        if kernel_core::probes::has_active_int3_uprobes() {
-            if let Some(pid) = kernel_core::process::current_pid() {
-                let mut rflags = stack_frame.cpu_flags.bits();
-                match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rflags) {
-                    kernel_core::probes::UprobeStepOutcome::NotHandled => {}
-                    kernel_core::probes::UprobeStepOutcome::Handled => {
-                        stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
-                            (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
-                        );
-                        check_pending_kill_on_exception_return(stack_frame);
-                        return;
-                    }
-                    kernel_core::probes::UprobeStepOutcome::HandledForwardToPtrace => {
-                        stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
-                            (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
-                        );
-                    }
-                }
-            }
-        }
-
-        // Turn a Ring-3 PTRACE_SINGLESTEP `#DB` trap into a waitable
-        // ptrace SIGTRAP stop while preserving true user `RCX`/`R11` GPRs
-        // independently from hardware `RIP`/`RFLAGS`.
-        if kernel_core::process::active_ptrace_count() > 0
-            || (stack_frame.cpu_flags.bits() & 0x100) != 0
-        {
-            let mut frame = kernel_core::SyscallFrame {
-                rax: gprs.rax,
-                rcx: gprs.rcx,
-                rdx: gprs.rdx,
-                rbx: gprs.rbx,
-                rsp: stack_frame.stack_pointer.as_u64(),
-                rbp: gprs.rbp,
-                rsi: gprs.rsi,
-                rdi: gprs.rdi,
-                r8: gprs.r8,
-                r9: gprs.r9,
-                r10: gprs.r10,
-                r11: gprs.r11,
-                r12: gprs.r12,
-                r13: gprs.r13,
-                r14: gprs.r14,
-                r15: gprs.r15,
-            };
-            let mut rip = stack_frame.instruction_pointer.as_u64();
+    // Complete any pending Ring-3 uprobe single-step (`DR6.BS` bit 14) before
+    // ptrace `#DB` handling. Gated on `DR6.BS != 0` so a fault-class HW exec
+    // breakpoint (`BS == 0`) never prematurely consumes an unfinished uprobe step,
+    // and only returns early when no HW watchpoint bit (`DR6.B0..B3`) also fired.
+    if (raw_dr6 & (1u64 << 14)) != 0 && kernel_core::probes::has_active_int3_uprobes() {
+        if let Some(pid) = kernel_core::process::current_pid() {
             let mut rflags = stack_frame.cpu_flags.bits();
-            // Enable IRQs before acquiring blocking PROCESS_TABLE/Process/sigactions
-            // locks inside `handle_ptrace_debug_trap` so SMP TLB shootdown IPIs can
-            // never AB-BA deadlock against a spinning CPU with IF == 0 (Ring-3 frame
-            // was already relocated from `#DB` IST onto this task's kernel stack).
-            x86_64::instructions::interrupts::enable();
-            let db_ptrace_outcome =
-                kernel_core::syscall::handle_ptrace_debug_trap(&mut frame, &mut rip, &mut rflags);
-            x86_64::instructions::interrupts::disable();
-            match db_ptrace_outcome {
-                kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
-                outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
-                | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
-                    gprs.rax = frame.rax;
-                    gprs.rcx = frame.rcx;
-                    gprs.rdx = frame.rdx;
-                    gprs.rbx = frame.rbx;
-                    gprs.rbp = frame.rbp;
-                    gprs.rsi = frame.rsi;
-                    gprs.rdi = frame.rdi;
-                    gprs.r8 = frame.r8;
-                    gprs.r9 = frame.r9;
-                    gprs.r10 = frame.r10;
-                    gprs.r11 = frame.r11;
-                    gprs.r12 = frame.r12;
-                    gprs.r13 = frame.r13;
-                    gprs.r14 = frame.r14;
-                    gprs.r15 = frame.r15;
-                    // Sanitize return RIP/RSP/RFLAGS before returning to Ring 3.
-                    if rip < 0x0000_8000_0000_0000 {
-                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
-                    }
-                    if frame.rsp < 0x0000_8000_0000_0000 {
-                        stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
-                    }
+            match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rflags) {
+                kernel_core::probes::UprobeStepOutcome::NotHandled => {}
+                kernel_core::probes::UprobeStepOutcome::Handled => {
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
-                    if matches!(
-                        outcome,
-                        kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
-                    ) {
-                        deliver_approved_handler_on_exception_return(stack_frame, gprs, None);
+                    if (raw_dr6 & 0x0f) == 0 {
+                        check_pending_kill_on_exception_return(stack_frame);
+                        return;
                     }
                 }
-                kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
-                    kernel_core::process::terminate_self_and_halt(pid, code);
+                kernel_core::probes::UprobeStepOutcome::HandledForwardToPtrace => {
+                    stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                        (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
+                    );
                 }
+            }
+        }
+    }
+
+    // Turn a Ring-3 hardware breakpoint/watchpoint (`DR0..DR3`) or
+    // `PTRACE_SINGLESTEP` (`TF`) `#DB` trap into a waitable ptrace SIGTRAP stop
+    // while preserving true user `RCX`/`R11` GPRs independently of `RIP`/`RFLAGS`.
+    if kernel_core::process::active_ptrace_count() > 0
+        || (stack_frame.cpu_flags.bits() & 0x100) != 0
+        || (raw_dr6 & 0x0f) != 0
+    {
+        let mut frame = kernel_core::SyscallFrame {
+            rax: gprs.rax,
+            rcx: gprs.rcx,
+            rdx: gprs.rdx,
+            rbx: gprs.rbx,
+            rsp: stack_frame.stack_pointer.as_u64(),
+            rbp: gprs.rbp,
+            rsi: gprs.rsi,
+            rdi: gprs.rdi,
+            r8: gprs.r8,
+            r9: gprs.r9,
+            r10: gprs.r10,
+            r11: gprs.r11,
+            r12: gprs.r12,
+            r13: gprs.r13,
+            r14: gprs.r14,
+            r15: gprs.r15,
+        };
+        let mut rip = stack_frame.instruction_pointer.as_u64();
+        let mut rflags = stack_frame.cpu_flags.bits();
+        // Enable IRQs before acquiring blocking PROCESS_TABLE/Process/sigactions
+        // locks inside `handle_ptrace_debug_trap` so SMP TLB shootdown IPIs can
+        // never AB-BA deadlock against a spinning CPU with IF == 0 (Ring-3 frame
+        // was already relocated from `#DB` IST onto this task's kernel stack).
+        x86_64::instructions::interrupts::enable();
+        let db_ptrace_outcome = kernel_core::syscall::handle_ptrace_debug_trap(
+            raw_dr6,
+            &mut frame,
+            &mut rip,
+            &mut rflags,
+        );
+        x86_64::instructions::interrupts::disable();
+        match db_ptrace_outcome {
+            kernel_core::syscall::PtraceTrapOutcome::NotHandled => {}
+            outcome @ (kernel_core::syscall::PtraceTrapOutcome::Resumed
+            | kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler) => {
+                gprs.rax = frame.rax;
+                gprs.rcx = frame.rcx;
+                gprs.rdx = frame.rdx;
+                gprs.rbx = frame.rbx;
+                gprs.rbp = frame.rbp;
+                gprs.rsi = frame.rsi;
+                gprs.rdi = frame.rdi;
+                gprs.r8 = frame.r8;
+                gprs.r9 = frame.r9;
+                gprs.r10 = frame.r10;
+                gprs.r11 = frame.r11;
+                gprs.r12 = frame.r12;
+                gprs.r13 = frame.r13;
+                gprs.r14 = frame.r14;
+                gprs.r15 = frame.r15;
+                // Sanitize return RIP/RSP/RFLAGS before returning to Ring 3,
+                // preserving `RFLAGS.RF` (bit 16) locally for hardware exec
+                // breakpoint resumption without weakening `RFLAGS_USER_MASK`.
+                if rip < 0x0000_8000_0000_0000 {
+                    stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                }
+                if frame.rsp < 0x0000_8000_0000_0000 {
+                    stack_frame.stack_pointer = x86_64::VirtAddr::new(frame.rsp);
+                }
+                let rf_bit = rflags & (1u64 << 16);
+                stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
+                    (rflags & crate::syscall::RFLAGS_USER_MASK) | rf_bit | 0x202,
+                );
+                if matches!(
+                    outcome,
+                    kernel_core::syscall::PtraceTrapOutcome::ResumedWithHandler
+                ) {
+                    deliver_approved_handler_on_exception_return(stack_frame, gprs, None);
+                }
+            }
+            kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
+                kernel_core::process::terminate_self_and_halt(pid, code);
             }
         }
     }

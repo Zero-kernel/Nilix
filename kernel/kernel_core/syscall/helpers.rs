@@ -1724,6 +1724,24 @@ pub(crate) fn stage_pending_tls_bases(fs_base: u64, gs_base: u64) -> bool {
     }
 }
 
+/// Callback (registered by `arch`) synchronizing the current CPU's hardware
+/// debug registers (`DR0..DR3`, `DR6`, `DR7`) with the running task's
+/// `Process::active_debug_regs()` on ptrace resume and `execve`.
+pub type SyncCurrentDebugRegsCallback = fn(Option<crate::process::ActiveDebugRegs>);
+pub(super) static SYNC_CURRENT_DEBUG_REGS_CALLBACK: spin::Once<SyncCurrentDebugRegsCallback> =
+    spin::Once::new();
+/// Register the per-CPU debug-register sync callback (`arch` -> `kernel_core`).
+pub fn register_sync_current_debug_regs_callback(cb: SyncCurrentDebugRegsCallback) {
+    SYNC_CURRENT_DEBUG_REGS_CALLBACK.call_once(|| cb);
+}
+/// Apply (`Some`) or scrub (`None`) the current CPU's hardware debug registers.
+#[inline]
+pub(crate) fn sync_current_debug_regs(regs: Option<crate::process::ActiveDebugRegs>) {
+    if let Some(&cb) = SYNC_CURRENT_DEBUG_REGS_CALLBACK.get() {
+        cb(regs);
+    }
+}
+
 /// M0 item 5 (1b-2): read this CPU's live `(frame_ptr, owner_pid)` binding (or `(0, 0)`
 /// if the callback is unregistered). Used to snapshot the binding at syscall entry.
 #[inline]

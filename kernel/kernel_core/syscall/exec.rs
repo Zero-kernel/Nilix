@@ -1835,6 +1835,9 @@ pub(super) fn exec_from_bytes(
         // 重置 TLS 状态（新程序需要重新设置）
         proc.fs_base = 0;
         proc.gs_base = 0;
+        // Clear any ptrace hardware breakpoints/watchpoints across execve (Linux semantics).
+        proc.debug_regs = None;
+        sync_current_debug_regs(None);
 
         // W4: exec must reset the SYSRET-epilogue staged pair AND the LIVE MSRs to
         // 0 as well — not just the PCB. The dispatcher tail runs reschedule_if_needed, so:

@@ -899,8 +899,51 @@ fn wake_reaper_after_switch(
 /// purely a cross-CPU load-balancing delay under a degenerate runaway workload. A prompt
 /// IRQ-safe clear (a lifetime-pinned PCB handle + lock-free `on_cpu` store from the timer
 /// IRQ, with the Arc drop deferred to process context) is the future full convergence.
+struct PendingNextDebugRegs(UnsafeCell<Option<process::ActiveDebugRegs>>);
+unsafe impl Sync for PendingNextDebugRegs {}
+
+impl PendingNextDebugRegs {
+    const fn new() -> Self {
+        Self(UnsafeCell::new(None))
+    }
+}
+
+/// Per-CPU staged hardware debug registers for the incoming task across
+/// `switch_to_user` / `switch_context`. Populated in `execute_switch` (IF=0)
+/// and consumed at the top of `finish_pending_prev` (IF=0) right after the
+/// outgoing switch-out scrub completes.
+static PENDING_NEXT_DEBUG_REGS: [PendingNextDebugRegs; cpu_local::MAX_CPUS] =
+    [const { PendingNextDebugRegs::new() }; cpu_local::MAX_CPUS];
+
+#[inline]
+fn stage_next_debug_regs(regs: Option<process::ActiveDebugRegs>) {
+    let cpu = current_cpu_id();
+    if cpu < cpu_local::MAX_CPUS {
+        // SAFETY: per-CPU slot, accessed strictly with IF=0.
+        unsafe {
+            *PENDING_NEXT_DEBUG_REGS[cpu].0.get() = regs;
+        }
+    }
+}
+
+#[inline]
+fn apply_pending_next_debug_regs() {
+    let cpu = current_cpu_id();
+    if cpu < cpu_local::MAX_CPUS {
+        // SAFETY: per-CPU slot, accessed strictly with IF=0.
+        let pending = unsafe { (*PENDING_NEXT_DEBUG_REGS[cpu].0.get()).take() };
+        if let Some(regs) = pending {
+            arch::syscall::apply_user_debug_regs(Some(regs));
+        }
+    }
+}
+
 #[inline]
 fn finish_pending_prev() -> bool {
+    // Load the incoming task's hardware debug registers (if any) immediately
+    // after switch-out DR scrubbing completed, even when switching from idle
+    // (`pid == 0`) or when the outgoing PCB lock is temporarily contended.
+    apply_pending_next_debug_regs();
     let (pid, generation) = PENDING_PREV_ON_CPU.with(|s| {
         (
             s.pid.load(Ordering::Acquire),
@@ -1451,6 +1494,7 @@ struct PreparedSwitch {
     next_cs: u64,
     next_fs_base: u64,
     next_gs_base: u64,
+    next_debug_regs: Option<process::ActiveDebugRegs>,
     next_wd_handle: Option<WatchdogHandle>,
     next_kcov_token: usize,
     next_ptrace_first_stop: bool,
@@ -5269,6 +5313,7 @@ impl Scheduler {
                             next_cs: bootstrap.cs,
                             next_fs_base: bootstrap.fs_base,
                             next_gs_base: bootstrap.gs_base,
+                            next_debug_regs: None,
                             next_wd_handle: None,
                             next_kcov_token: 0,
                             next_ptrace_first_stop: false,
@@ -5402,6 +5447,7 @@ impl Scheduler {
                                     next_cs: bootstrap.cs,
                                     next_fs_base: bootstrap.fs_base,
                                     next_gs_base: bootstrap.gs_base,
+                                    next_debug_regs: None,
                                     next_wd_handle: None,
                                     next_kcov_token: 0,
                                     next_ptrace_first_stop: false,
@@ -5719,6 +5765,7 @@ impl Scheduler {
                 || (next.tracer_pid.is_some() && next.ptrace_request_stop_sig != 0));
         let next_fs_base = next.fs_base;
         let next_gs_base = next.gs_base;
+        let next_debug_regs = next.active_debug_regs();
         let next_wd_handle = next.watchdog_handle;
         let next_kcov_token = process::task_kcov_switch_token(&next);
         let next_generation = next.generation;
@@ -5911,6 +5958,7 @@ impl Scheduler {
             next_cs,
             next_fs_base,
             next_gs_base,
+            next_debug_regs,
             next_wd_handle,
             next_kcov_token,
             next_ptrace_first_stop,
@@ -5950,6 +5998,7 @@ impl Scheduler {
         // pending_* and live IA32_FS_BASE/IA32_KERNEL_GS_BASE MSRs (skipping
         // redundant wrmsr writes when the incoming task's bases already match).
         stage_pending_tls_bases(prepared.next_fs_base, prepared.next_gs_base);
+        stage_next_debug_regs(prepared.next_debug_regs);
         stage_prev_on_cpu(prepared.old_pid as u64, prepared.old_generation);
         let switch_hook = SECURITY_SWITCH_HOOK
             .get()

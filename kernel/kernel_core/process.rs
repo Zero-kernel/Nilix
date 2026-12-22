@@ -9027,6 +9027,46 @@ impl LsmTaskAttrs {
     }
 }
 
+/// Mask of active local/global breakpoint enable bits (`L0..L3 | G0..G3`) in `DR7`.
+pub const DR7_ENABLE_MASK: u64 = 0xFF;
+
+/// Hardware debug register snapshot to load into CPU `DR0..DR3`/`DR7` when
+/// switching into or resuming a traced Ring-3 task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActiveDebugRegs {
+    pub dr: [u64; 4],
+    pub dr7: u64,
+}
+
+/// Per-task software shadow of x86-64 debug registers (`DR0..DR3`, `DR6`, `DR7`)
+/// managed via `ptrace(PTRACE_PEEKUSER/PTRACE_POKEUSER)` (`struct user.u_debugreg`).
+///
+/// Stored lazily behind `Option<Box<DebugRegs>>` on `Process` (8 bytes inline)
+/// so untraced tasks incur zero heap cost and `Process` remains within its PCB
+/// size budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DebugRegs {
+    pub dr: [u64; 4],
+    pub dr6: u64,
+    pub dr7: u64,
+}
+
+impl DebugRegs {
+    /// Returns the hardware register values to load when at least one breakpoint
+    /// slot is enabled in `DR7`, or `None` when all slots are disabled.
+    #[inline]
+    pub const fn active(&self) -> Option<ActiveDebugRegs> {
+        if (self.dr7 & DR7_ENABLE_MASK) != 0 {
+            Some(ActiveDebugRegs {
+                dr: self.dr,
+                dr7: self.dr7,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Process {
     /// 进程ID（唯一标识，也是 Linux 语义中的 tid）
@@ -9233,11 +9273,16 @@ pub struct Process {
     /// `PTRACE_SINGLESTEP` tracee so its next Ring-3 `#DB` trap clears hardware
     /// `RFLAGS.TF` cleanly instead of trapping forever.
     pub ptrace_disarm_tf: bool,
+    /// Lazily allocated per-task x86-64 hardware debug registers (`DR0..DR3`,
+    /// `DR6`, `DR7`) programmed via `ptrace(PTRACE_POKEUSER)` on `u_debugreg`.
+    /// Cleared on `execve`, `PTRACE_DETACH`, tracer exit, and process exit;
+    /// never inherited across `fork`/`clone`.
+    pub debug_regs: Option<alloc::boxed::Box<DebugRegs>>,
     /// Transient in-flight handoff marker `(tracer_pid, tracer_gen)` held ONLY
     /// while `terminate_process` is enqueuing a non-child `PtraceExitReport`
     /// (before `teardown_done` is published) so concurrent `waitpid` does not
     /// observe spurious `ECHILD` during teardown.
-    pub ptrace_exit_tracer: Option<(ProcessId, u64)>,
+    pub ptrace_exit_tracer: Option<(ProcessId, core::num::NonZeroU64)>,
     /// True while a zombie leader's exit status is still reserved for a
     /// non-child tracer's pending `PtraceExitReport`; cleared (and the natural
     /// parent notified) when the tracer consumes the report or exits.
@@ -9950,6 +9995,13 @@ impl Process {
         true
     }
 
+    /// Return the hardware debug registers (`DR0..DR3`/`DR7`) to load when this
+    /// task runs in Ring 3, or `None` if no breakpoint slot is enabled.
+    #[inline]
+    pub fn active_debug_regs(&self) -> Option<ActiveDebugRegs> {
+        self.debug_regs.as_deref().and_then(DebugRegs::active)
+    }
+
     /// N4: Wake a parent blocked inside `sys_clone(CLONE_VFORK)` once `child_pid`
     /// has detached via `execve` or terminated.
     pub fn wake_for_vfork_done(&mut self, child_pid: ProcessId, now_tick: u64) -> bool {
@@ -10490,6 +10542,7 @@ impl Process {
                 ptrace_siginfo_valid: _,
                 ptrace_siginfo_uid_pending: _,
                 ptrace_disarm_tf: _,
+                debug_regs: _,
                 ptrace_exit_tracer: _,
                 ptrace_exit_pending_reap: _,
                 exit_uid: _,
@@ -10692,6 +10745,7 @@ impl Process {
         addr_of_mut!((*dst).ptrace_siginfo_valid).write(false);
         addr_of_mut!((*dst).ptrace_siginfo_uid_pending).write(false);
         addr_of_mut!((*dst).ptrace_disarm_tf).write(false);
+        addr_of_mut!((*dst).debug_regs).write(None);
         addr_of_mut!((*dst).ptrace_exit_tracer).write(None);
         addr_of_mut!((*dst).ptrace_exit_pending_reap).write(false);
         addr_of_mut!((*dst).exit_uid).write(0);
@@ -14115,6 +14169,7 @@ fn try_pop_recycled_pcb_for_fork(
                 ptrace_siginfo_valid: _,
                 ptrace_siginfo_uid_pending: _,
                 ptrace_disarm_tf: _,
+                debug_regs: _,
                 ptrace_exit_tracer: _,
                 ptrace_exit_pending_reap: _,
                 exit_uid: _,
@@ -14314,6 +14369,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.ptrace_siginfo_valid = false;
         proc.ptrace_siginfo_uid_pending = false;
         proc.ptrace_disarm_tf = false;
+        proc.debug_regs = None;
         proc.ptrace_exit_tracer = None;
         proc.ptrace_exit_pending_reap = false;
         proc.exit_uid = 0;
@@ -17649,6 +17705,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         // the new image still receives them.
         let _ = proc.return_claimed_signals(u64::MAX);
         proc.pending_signals.replace_bits(thread.pending);
+        proc.debug_regs = None;
         proc.rlimits = thread.rlimits;
         let kick = proc.allowed_cpus != thread.allowed_cpus;
         proc.allowed_cpus = thread.allowed_cpus;
@@ -26133,16 +26190,17 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.ptrace_siginfo_valid = false;
                 proc.ptrace_siginfo_uid_pending = false;
                 proc.ptrace_disarm_tf = false;
+                proc.debug_regs = None;
                 if proc.ptrace_restart_deadline.take().is_some() {
                     dec_active_ptrace_restart_deadlines();
                 }
-                if tgen != 0 {
+                if let Some(tgen_nz) = core::num::NonZeroU64::new(tgen) {
                     // Mark in-flight handoff until teardown checks thread-group
                     // parentage and either enqueues a non-child `PtraceExitReport`
                     // or releases `ACTIVE_PTRACE_COUNT` before `teardown_done`.
                     // Also reserve the zombie leader BEFORE pushing the report
                     // so a concurrent tracer consume/exit can cleanly release it.
-                    proc.ptrace_exit_tracer = Some((tpid, tgen));
+                    proc.ptrace_exit_tracer = Some((tpid, tgen_nz));
                     if proc.tgid == pid {
                         proc.ptrace_exit_pending_reap = true;
                     }
@@ -28358,6 +28416,7 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                 proc.ptrace_group_stop_sig = 0;
                 proc.ptrace_siginfo_valid = false;
                 proc.ptrace_siginfo_uid_pending = false;
+                proc.debug_regs = None;
                 dec_active_ptrace_count();
                 if (opts & PTRACE_O_EXITKILL_BIT) != 0 {
                     proc.ptrace_injected_sig = None;
@@ -28456,7 +28515,9 @@ pub(crate) fn collect_ptrace_tracees(
         let proc = arc.lock();
         let owned_live =
             proc.tracer_pid == Some(tracer_pid) && proc.tracer_generation == tracer_generation;
-        let owned_exited = proc.ptrace_exit_tracer == Some((tracer_pid, tracer_generation));
+        let owned_exited = proc
+            .ptrace_exit_tracer
+            .is_some_and(|(tp, tg)| tp == tracer_pid && tg.get() == tracer_generation);
         if (owned_live || owned_exited) && !existing_children.contains(&proc.pid) {
             out.try_push(proc.pid).map_err(|_| ())?;
         }
