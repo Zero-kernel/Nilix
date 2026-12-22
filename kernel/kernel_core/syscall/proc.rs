@@ -2470,7 +2470,7 @@ fn sys_clone_with_extra(
         // Never scheduled — drop Arc then cleanup (no child lock held).
         drop(child_arc);
         if let Some(parent) = get_process(parent_pid) {
-            parent.lock().children.retain(|&p| p != child_pid);
+            parent.lock().remove_child(child_pid);
         }
         cleanup_unscheduled_process(child_pid);
         kprintln!(
@@ -2482,7 +2482,7 @@ fn sys_clone_with_extra(
     if (flags & CLONE_THREAD) != 0 && live_group_exiting {
         drop(child_arc);
         if let Some(parent) = get_process(parent_pid) {
-            parent.lock().children.retain(|&p| p != child_pid);
+            parent.lock().remove_child(child_pid);
         }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EINTR);
@@ -2542,7 +2542,7 @@ fn sys_clone_with_extra(
             }
         };
         if stale_source {
-            parent_arc.lock().children.retain(|&p| p != child_pid);
+            parent_arc.lock().remove_child(child_pid);
             cleanup_unscheduled_process(child_pid);
             return Err(SyscallError::EAGAIN);
         }
@@ -2568,7 +2568,7 @@ fn sys_clone_with_extra(
         match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                parent_arc.lock().children.retain(|&p| p != child_pid);
+                parent_arc.lock().remove_child(child_pid);
                 cleanup_unscheduled_process(child_pid);
                 return Err(error);
             }
@@ -2593,7 +2593,7 @@ fn sys_clone_with_extra(
                     drop(child);
                     drop(parent);
                     drop(child_arc);
-                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EINTR);
                 }
@@ -2616,7 +2616,7 @@ fn sys_clone_with_extra(
                 drop(child);
                 drop(parent);
                 drop(child_arc);
-                parent_arc.lock().children.retain(|&p| p != child_pid);
+                parent_arc.lock().remove_child(child_pid);
                 cleanup_unscheduled_process(child_pid);
                 kprintln!(
                     "sys_clone: rejecting CLONE_VM — parent mid-exec or address space changed (parent={})",
@@ -2647,7 +2647,7 @@ fn sys_clone_with_extra(
                     child.state = ProcessState::Terminated;
                     drop(child);
                     drop(child_arc);
-                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EINTR);
                 }
@@ -2736,7 +2736,7 @@ fn sys_clone_with_extra(
             // Child was never scheduled — use cleanup_unscheduled_process
             // to avoid cgroup/cpuset/IPC detach on never-joined subsystems.
             if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
+                parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
             return Err(error);
@@ -2767,7 +2767,7 @@ fn sys_clone_with_extra(
                 // Child was never scheduled — use cleanup_unscheduled_process
                 // to avoid cgroup/cpuset/IPC detach on never-joined subsystems.
                 if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().children.retain(|&p| p != child_pid);
+                    parent.lock().remove_child(child_pid);
                 }
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::EINVAL);
@@ -2888,7 +2888,7 @@ fn sys_clone_with_extra(
             drop(child);
             drop(child_arc);
             if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
+                parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
             return Err(err);
@@ -2996,7 +2996,7 @@ fn sys_clone_with_extra(
                 drop(parent_fd_table_snapshot);
                 drop(parent_cloexec_snapshot);
                 if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().children.retain(|&p| p != child_pid);
+                    parent.lock().remove_child(child_pid);
                 }
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::ENOMEM);
@@ -3165,7 +3165,7 @@ fn sys_clone_with_extra(
             let parent_view_pid = match parent_view_pid {
                 Some(pid) => pid,
                 None => {
-                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EFAULT);
                 }
@@ -3177,7 +3177,7 @@ fn sys_clone_with_extra(
             let child_view_pid = match child_view_pid {
                 Some(pid) => pid,
                 None => {
-                    parent_arc.lock().children.retain(|&p| p != child_pid);
+                    parent_arc.lock().remove_child(child_pid);
                     cleanup_unscheduled_process(child_pid);
                     return Err(SyscallError::EFAULT);
                 }
@@ -3231,7 +3231,7 @@ fn sys_clone_with_extra(
         if let Some(target_cg) = resolved_into_cgroup_id {
             if target_cg != live_cg {
                 if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().children.retain(|&p| p != child_pid);
+                    parent.lock().remove_child(child_pid);
                 }
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::EINVAL);
@@ -3243,7 +3243,7 @@ fn sys_clone_with_extra(
     };
     if !crate::cgroup::check_fork_allowed(live_parent_cgroup_id) {
         if let Some(parent) = get_process(parent_pid) {
-            parent.lock().children.retain(|&p| p != child_pid);
+            parent.lock().remove_child(child_pid);
         }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EAGAIN);
@@ -3261,7 +3261,7 @@ fn sys_clone_with_extra(
     };
     if let Err(cg_err) = cg_attach_res {
         if let Some(parent) = get_process(parent_pid) {
-            parent.lock().children.retain(|&p| p != child_pid);
+            parent.lock().remove_child(child_pid);
         }
         cleanup_unscheduled_process(child_pid);
         return Err(match cg_err {
@@ -3283,7 +3283,7 @@ fn sys_clone_with_extra(
                 let _ = cg.detach_task(child_pid as u64);
             }
             if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
+                parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
             return Err(SyscallError::EAGAIN);
@@ -3312,7 +3312,7 @@ fn sys_clone_with_extra(
             }
             crate::process::notify_cpuset_task_left(parent_cpuset_id);
             if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
+                parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
             return Err(e);
@@ -3336,7 +3336,7 @@ fn sys_clone_with_extra(
             }
             crate::process::notify_cpuset_task_left(parent_cpuset_id);
             if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
+                parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
             return Err(e);
@@ -3408,7 +3408,7 @@ fn sys_clone_with_extra(
                 }
                 crate::process::notify_cpuset_task_left(parent_cpuset_id);
                 if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().children.retain(|&p| p != child_pid);
+                    parent.lock().remove_child(child_pid);
                 }
                 cleanup_unscheduled_process(child_pid);
                 return Err(e);
@@ -3435,7 +3435,7 @@ fn sys_clone_with_extra(
             }
             crate::process::notify_cpuset_task_left(parent_cpuset_id);
             if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
+                parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
             return Err(e);
@@ -3463,7 +3463,7 @@ fn sys_clone_with_extra(
             }
             crate::process::notify_cpuset_task_left(parent_cpuset_id);
             if let Some(parent) = get_process(parent_pid) {
-                parent.lock().children.retain(|&p| p != child_pid);
+                parent.lock().remove_child(child_pid);
             }
             cleanup_unscheduled_process(child_pid);
             return Err(SyscallError::EAGAIN);
@@ -3493,7 +3493,7 @@ fn sys_clone_with_extra(
     // runnable. `ppid == 0` keeps it out of SIGCHLD, parent wakes and wait*;
     // getppid reads the group leader instead.
     if flags & CLONE_THREAD != 0 {
-        parent_arc.lock().children.retain(|&p| p != child_pid);
+        parent_arc.lock().remove_child(child_pid);
         child_arc.lock().ppid = 0;
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -4377,6 +4377,21 @@ mod selective_wait_tests {
     }
 
     #[test]
+    fn incomplete_parent_table_scan_includes_unlisted_zombie_and_live_child() {
+        let fx = GroupFixture::new();
+        {
+            let mut owner = fx.owner.lock();
+            owner.remove_child(fx.base + 3);
+            owner.children_incomplete = true;
+            assert_eq!(owner.children.as_slice(), &[fx.base + 2]);
+        }
+        fx.exit(&fx.target, 22);
+        let mut found = Vec::new();
+        crate::process::for_each_child_batch(fx.base, |children| found.extend_from_slice(children));
+        assert_eq!(found, [fx.base + 2, fx.base + 3]);
+    }
+
+    #[test]
     fn group_pid_wait_sibling_exit_does_not_wake_another_threads_waiter() {
         let fixture = GroupFixture::new();
         let (reached, phases) = mpsc::channel();
@@ -4795,7 +4810,7 @@ where
                         outcome.rusage.stime_ticks,
                         outcome.rusage.maxrss_kb,
                     );
-                    proc.children.retain(|&c| c != want);
+                    proc.remove_child(want);
                 }
                 cleanup_zombie(want);
                 return Ok(Some(outcome));
@@ -4889,7 +4904,7 @@ where
             let events_before = proc.thread_group.child_events();
             let attached = proc.ptrace_attached_count > 0;
             let has_reports = !proc.ptrace_exit_reports.is_empty();
-            if proc.children.is_empty() {
+            if proc.children.is_empty() || proc.children_incomplete {
                 if !proc.children_incomplete {
                     if !attached && !has_reports {
                         // On iteration >= 2 a
@@ -5617,7 +5632,7 @@ where
                             outcome.rusage.stime_ticks,
                             outcome.rusage.maxrss_kb,
                         );
-                        proc.children.retain(|&c| c != child_pid);
+                        proc.remove_child(child_pid);
                         proc.waiting_child = None;
                         proc.enter_ready_at(crate::get_ticks());
                     }
@@ -6253,7 +6268,7 @@ where
                         if let Some(parent) =
                             parent_pid.and_then(|p| table.get(p).and_then(Option::as_ref))
                         {
-                            parent.lock().children.retain(|&c| c != child_pid);
+                            parent.lock().remove_child(child_pid);
                         }
                     }
                     cleanup_zombie(child_pid);
