@@ -160,55 +160,60 @@ const MAX_RECOVERY_REFERENCED_BLOCKS: usize = MAX_JOURNAL_BLOCKS * 64;
 const MAX_RECOVERY_CHANGED_BITMAPS: usize = JOURNAL_MAX_METADATA_BLOCKS;
 const MAX_OWNERSHIP_REFERENCES: usize = MAX_EXT2_GROUPS as usize * 64;
 const MAX_OWNERSHIP_INODES: u32 = MAX_EXT2_GROUPS * 64;
-/// Upper bound on filesystem `inodes_count` for single-pass mount-time link-count
-/// verification (`524_288 * 4 B = 2 MiB` transient heap, freed before mount returns).
-/// Larger filesystems fall back to per-operation `validate_namespace_link_count`.
-const MAX_MOUNT_LINK_VERIFY_INODES: u32 = 524_288;
+/// Reuse at most 2 MiB of mount scratch. Even the largest supported image
+/// needs at most eight windows. The first is filled by the ownership walk.
+const MOUNT_LINK_WINDOW: u32 = 524_288;
 
-/// Transient per-inode `(expected_links, observed_refs)` accumulator used during
-/// mount-time `validate_block_ownership_with_links` to prove full directory
-/// link-count integrity in a single pass with zero extra disk reads.
+/// The entire namespace must contribute to every window: directory references
+/// can cross block groups or precede the referenced inode in traversal order.
 pub(super) struct MountLinkTally {
+    first: u32,
+    total: u32,
     pairs: Vec<(u16, u16)>,
     invalidated: bool,
 }
 
 impl MountLinkTally {
-    fn try_new(inodes_count: u32) -> Option<Self> {
-        if inodes_count == 0 || inodes_count > MAX_MOUNT_LINK_VERIFY_INODES {
-            return None;
+    fn try_new(total: u32) -> Result<Self, FsError> {
+        if !(EXT2_ROOT_INO..=MAX_OWNERSHIP_INODES).contains(&total) {
+            return Err(FsError::Invalid);
         }
-        let len = (inodes_count as usize).checked_add(1)?;
+        let len = total.min(MOUNT_LINK_WINDOW) as usize;
         let mut pairs = Vec::new();
-        pairs.try_reserve_exact(len).ok()?;
-        for _ in 0..len {
-            pairs.push((0u16, 0u16));
-        }
-        Some(Self {
+        pairs.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(exact capacity reserved above)
+        pairs.resize(len, (0, 0));
+        Ok(Self {
+            first: 1,
+            total,
             pairs,
             invalidated: false,
         })
     }
 
+    fn slot(&mut self, ino: u32) -> Option<&mut (u16, u16)> {
+        if ino == 0 || ino > self.total {
+            self.invalidate();
+            return None;
+        }
+        self.pairs.get_mut(ino.checked_sub(self.first)? as usize)
+    }
+
     #[inline]
     fn record_expected(&mut self, ino: u32, links_count: u16) {
-        if let Some(slot) = self.pairs.get_mut(ino as usize) {
+        if let Some(slot) = self.slot(ino) {
             slot.0 = links_count;
-        } else {
-            self.invalidated = true;
         }
     }
 
     #[inline]
     pub(super) fn record_reference(&mut self, child_ino: u32) {
-        if let Some(slot) = self.pairs.get_mut(child_ino as usize) {
+        if let Some(slot) = self.slot(child_ino) {
             if let Some(next) = slot.1.checked_add(1) {
                 slot.1 = next;
             } else {
-                self.invalidated = true;
+                self.invalidate();
             }
-        } else {
-            self.invalidated = true;
         }
     }
 
@@ -217,33 +222,34 @@ impl MountLinkTally {
         self.invalidated = true;
     }
 
-    fn all_match(
-        &self,
-        first_ino: u32,
-        inodes_count: u32,
-        journal_inum: u32,
-        has_resize: bool,
-    ) -> bool {
-        if self.invalidated {
+    fn window_matches(&self, sb: &Ext2Superblock) -> bool {
+        let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+        !self.invalidated
+            && self.total == sb.inodes_count
+            && self
+                .pairs
+                .iter()
+                .enumerate()
+                .all(|(offset, &(expected, observed))| {
+                    let ino = self.first + offset as u32;
+                    let reserved = ino != EXT2_ROOT_INO
+                        && (ino < sb.first_ino
+                            || ino == sb.journal_inum
+                            || (has_resize && ino == 7));
+                    reserved || expected == observed
+                })
+    }
+
+    fn advance(&mut self) -> bool {
+        // The total is bounded by MAX_OWNERSHIP_INODES. Never grow or
+        // allocate another vector, including for a partial last window.
+        let next = self.first + self.pairs.len() as u32;
+        if next > self.total {
             return false;
         }
-        let Some(&(root_exp, root_obs)) = self.pairs.get(EXT2_ROOT_INO as usize) else {
-            return false;
-        };
-        if root_exp != root_obs {
-            return false;
-        }
-        for ino in first_ino..=inodes_count {
-            if ino == journal_inum || (has_resize && ino == 7) {
-                continue;
-            }
-            let Some(&(exp, obs)) = self.pairs.get(ino as usize) else {
-                return false;
-            };
-            if exp != obs {
-                return false;
-            }
-        }
+        self.first = next;
+        self.pairs.truncate((self.total - next + 1) as usize);
+        self.pairs.fill((0, 0));
         true
     }
 }
@@ -10721,7 +10727,9 @@ impl Ext2Fs {
             return Err(FsError::NotSupported);
         }
         let mut link_tally = if verify_links {
-            MountLinkTally::try_new(proposed.inodes_count)
+            // Do not publish a writable mount that would have to scan the
+            // whole device under the namespace and journal locks on unlink.
+            Some(MountLinkTally::try_new(proposed.inodes_count)?)
         } else {
             None
         };
@@ -11051,16 +11059,21 @@ impl Ext2Fs {
         {
             return Err(FsError::Invalid);
         }
-        let has_resize = proposed.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
-        let links_verified = link_tally.as_ref().is_some_and(|tally| {
-            tally.all_match(
-                proposed.first_ino,
-                proposed.inodes_count,
-                proposed.journal_inum,
-                has_resize,
-            )
-        });
-        Ok((work.mapping_bytes, links_verified))
+        let mapping_bytes = work.mapping_bytes;
+        drop(work);
+        let links_verified = if let Some(tally) = link_tally.as_mut() {
+            self.finish_mount_link_check(
+                journal,
+                overlay,
+                post_images,
+                &proposed,
+                tally,
+                &mut scratch.control,
+            )?
+        } else {
+            false
+        };
+        Ok((mapping_bytes, links_verified))
     }
 
     fn validate_intent_inode_transition(
@@ -19763,6 +19776,9 @@ impl FileSystem for Ext2Fs {
         if old_entry.ino() != expected_src_ino {
             return Err(FsError::Again);
         }
+        // Both removal of the old name and rollback of the new name
+        // require the immutable mount proof. Check before publishing either.
+        self.require_verified_links()?;
         let src_dyn: Arc<dyn Inode> = src_inode.clone();
         self.link_namespace(new_parent, new_name, &src_dyn)?;
         if let Err(err) = self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
@@ -27696,10 +27712,164 @@ mod ext2_fastpath_tests {
         );
     }
 
+    // Keep the 600,000-inode fixture small. After the first 19 blocks
+    // each group contains only empty inode table blocks or free space.
+    struct LargeLinkDevice(CoalescingCrashDevice);
+    const LINK_GROUPS: usize = 20;
+    const LINK_BLOCKS: usize = 1024;
+    const LINK_PREFIX: usize = 19;
+    const LINK_INODES: usize = 30_000;
+    const DISTANT_INO: u32 = ((LINK_GROUPS - 1) * LINK_INODES + 1) as u32;
+
+    impl LargeLinkDevice {
+        fn sector(sector: u64, len: usize) -> Option<u64> {
+            let offset = sector as usize * 512;
+            let group = offset / (LINK_BLOCKS * BLK);
+            let local = offset % (LINK_BLOCKS * BLK);
+            assert!(group < LINK_GROUPS && local + len <= LINK_BLOCKS * BLK);
+            if local >= LINK_PREFIX * BLK {
+                return None;
+            }
+            assert!(local + len <= LINK_PREFIX * BLK);
+            Some(((group * LINK_PREFIX * BLK + local) / 512) as u64)
+        }
+
+        fn image(links: u16) -> Arc<Self> {
+            let mut image = synthetic_4k_ext3_image();
+            let base: Arc<dyn BlockDevice> =
+                Arc::try_new(CoalescingCrashDevice::new(image.clone())).unwrap();
+            let (mut sb, _) = Ext2Fs::read_super(&base).unwrap();
+            image
+                .try_reserve_exact(LINK_GROUPS * LINK_PREFIX * BLK - image.len())
+                .unwrap();
+            // lint-fallible: PREALLOCATED(test fixture exact capacity above)
+            image.resize(LINK_GROUPS * LINK_PREFIX * BLK, 0);
+            sb.feature_ro_compat = 0; // All groups reserve superblock + BGDT.
+            sb.blocks_count = (LINK_BLOCKS * LINK_GROUPS) as u32;
+            sb.blocks_per_group = LINK_BLOCKS as u32;
+            sb.frags_per_group = LINK_BLOCKS as u32;
+            sb.inodes_count = (LINK_INODES * LINK_GROUPS) as u32;
+            sb.inodes_per_group = LINK_INODES as u32;
+            sb.free_inodes_count = sb.inodes_count - 11;
+            sb.free_blocks_count = 0;
+            // Move the inode table after the root block and journal. Move
+            // "data" into the last group, referenced from the first group.
+            image.copy_within(4 * BLK..5 * BLK, 18 * BLK);
+            image[4 * BLK..5 * BLK].fill(0);
+            image[3 * BLK + 1] &= !(1 << 3);
+            let file = 18 * BLK + (FILE_INO as usize - 1) * size_of::<Ext2InodeRaw>();
+            let end = file + size_of::<Ext2InodeRaw>();
+            let last = (LINK_GROUPS - 1) * LINK_PREFIX * BLK;
+            image.copy_within(file..end, last + 18 * BLK);
+            image[file..end].fill(0);
+            image[last + 3 * BLK] = 1;
+            image[last + 18 * BLK + 26..last + 18 * BLK + 28].copy_from_slice(&links.to_le_bytes());
+            image[5 * BLK + 24..5 * BLK + 28].copy_from_slice(&DISTANT_INO.to_le_bytes());
+
+            for group in 0..LINK_GROUPS {
+                let start = (group * LINK_BLOCKS) as u32;
+                let bitmap = (group * LINK_PREFIX + 2) * BLK;
+                image[bitmap..bitmap + BLK].fill(0);
+                let tables = (LINK_INODES * size_of::<Ext2InodeRaw>()).div_ceil(BLK);
+                let mut free = LINK_BLOCKS;
+                for block in 0..LINK_BLOCKS {
+                    if block < 4
+                        || (18..18 + tables).contains(&block)
+                        || (group == 0 && (5..18).contains(&block))
+                    {
+                        image[bitmap + block / 8] |= 1 << (block % 8);
+                        free -= 1;
+                    }
+                }
+                let used = if group == 0 {
+                    10
+                } else {
+                    usize::from(group == LINK_GROUPS - 1)
+                };
+                let gd = Ext2GroupDesc {
+                    block_bitmap: start + 2,
+                    inode_bitmap: start + 3,
+                    inode_table: start + 18,
+                    free_blocks_count: free as u16,
+                    free_inodes_count: (LINK_INODES - used) as u16,
+                    used_dirs_count: u16::from(group == 0),
+                    ..Ext2GroupDesc::default()
+                };
+                sb.free_blocks_count += free as u32;
+                copy_struct(&mut image, BLK + group * sb.desc_size().unwrap(), &gd);
+            }
+            copy_struct(&mut image, SUPERBLOCK_OFFSET as usize, &sb);
+            Arc::try_new(Self(CoalescingCrashDevice::new(image))).unwrap()
+        }
+    }
+
+    impl BlockDevice for LargeLinkDevice {
+        fn name(&self) -> &str {
+            "ext2-link-test"
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (LINK_GROUPS * LINK_BLOCKS * BLK / 512) as u64
+        }
+        fn submit_bio(&self, _bio: block::Bio) -> Result<(), BlockError> {
+            Err(BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            if let Some(home) = Self::sector(sector, buf.len()) {
+                self.0.read_sync(home, buf)
+            } else {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            self.0
+                .write_sync(Self::sector(sector, buf.len()).ok_or(BlockError::Io)?, buf)
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            self.0.flush()
+        }
+        fn durability(&self) -> DurabilityGuarantee {
+            self.0.durability()
+        }
+    }
+
+    fn check_multi_window_link_proof() {
+        let dev = LargeLinkDevice::image(1);
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount 600,000 inodes");
+        assert!(fs.namespace_links_verified.load(Ordering::Acquire));
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+        let tmp = fs
+            .create(&root, "tmp", FileMode::regular(0o644), &ctx)
+            .unwrap();
+        let tmp_ino = tmp.ino();
+        drop(tmp);
+        // A per-operation scan would read this unrelated group's bitmap.
+        let middle = ((LINK_GROUPS / 2 * LINK_PREFIX + 3) * BLK / 512) as u64;
+        dev.0.fail_read_sector.store(middle, Ordering::Release);
+        for (name, ino) in [("data", u64::from(DISTANT_INO)), ("tmp", tmp_ino)] {
+            dev.0.reset_counters();
+            fs.unlink(&root, name, ino, Some(false), &ctx).unwrap();
+            assert!(dev.0.reads.load(Ordering::Acquire) < 64);
+        }
+        drop((root, fs));
+        let bad = LargeLinkDevice::image(2);
+        let fs = Ext2Fs::mount(bad.clone()).unwrap();
+        assert!(!fs.namespace_links_verified.load(Ordering::Acquire));
+        bad.0.fail_read_sector.store(middle, Ordering::Release);
+        let root = fs.root_inode();
+        assert_eq!(
+            fs.unlink(&root, "data", u64::from(DISTANT_INO), Some(false), &ctx),
+            Err(FsError::Invalid)
+        );
+    }
+
     #[test]
     fn mount_link_verification_accelerates_clean_unlink_and_fails_closed_on_mismatch() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        check_multi_window_link_proof();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
         let fs = Ext2Fs::mount(dev.clone()).expect("mount clean journaled ext3 image");
         assert!(
@@ -27722,7 +27892,7 @@ mod ext2_fastpath_tests {
 
         // Create a second file, flush cleanly, corrupt its on-disk `links_count`
         // (2 instead of 1), and remount: mount must clear `namespace_links_verified`
-        // so `unlink` falls back to `validate_namespace_link_count` and fails closed.
+        // so `unlink` fails closed without another device-wide scan.
         let victim = fs
             .create(&root, "corrupt_victim", FileMode::regular(0o644), &ctx)
             .unwrap();
@@ -27739,12 +27909,37 @@ mod ext2_fastpath_tests {
         corrupt[block_off + 26..block_off + 28].copy_from_slice(&2u16.to_le_bytes());
 
         let dev_bad = Arc::try_new(CoalescingCrashDevice::new(corrupt)).unwrap();
-        let fs_bad = Ext2Fs::mount(dev_bad).expect("mount with link mismatch falls back cleanly");
+        let fs_bad = Ext2Fs::mount(dev_bad).expect("mount with link mismatch permits inspection");
         assert!(
             !fs_bad.namespace_links_verified.load(Ordering::Acquire),
             "corrupted links_count must leave namespace_links_verified false"
         );
         let root_bad = fs_bad.root_inode();
+        // A link-then-unlink rename must fail before publishing the link,
+        // even if the mismatch is on an unrelated inode.
+        let dir = fs_bad
+            .create(&root_bad, "dir", FileMode::directory(0o755), &ctx)
+            .unwrap();
+        let good = fs_bad
+            .create(&root_bad, "good", FileMode::regular(0o644), &ctx)
+            .unwrap();
+        let original = good.stat().unwrap().nlink;
+        assert_eq!(
+            fs_bad.rename(
+                &root_bad,
+                "good",
+                &dir,
+                "new",
+                false,
+                good.ino(),
+                None,
+                &ctx
+            ),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(fs_bad.lookup(&root_bad, "good").unwrap().ino(), good.ino());
+        assert_eq!(fs_bad.lookup(&dir, "new").err(), Some(FsError::NotFound));
+        assert_eq!(good.stat().unwrap().nlink, original);
         assert_eq!(
             fs_bad.unlink(
                 &root_bad,
@@ -27754,7 +27949,7 @@ mod ext2_fastpath_tests {
                 &ctx
             ),
             Err(FsError::Invalid),
-            "fallback link-count scan must reject unlinking a mismatched inode"
+            "failed mount proof must reject unlinking a mismatched inode"
         );
     }
 
