@@ -1384,6 +1384,11 @@ pub fn encode_signalfd_siginfo(sig: Signal, info: SigInfo, dst: &mut [u8; SIGNAL
         dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12
         dst[16..20].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_uid @ 16
         dst[40..44].copy_from_slice(&(info.value as i32).to_ne_bytes()); // ssi_status @ 40
+    } else if info.code == crate::signal::SI_TIMER {
+        dst[24..28].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_tid @ 24
+        dst[32..36].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_overrun @ 32
+        dst[44..48].copy_from_slice(&(info.value as i32).to_ne_bytes()); // ssi_int @ 44
+        dst[48..56].copy_from_slice(&info.value.to_ne_bytes()); // ssi_ptr @ 48
     } else {
         dst[12..16].copy_from_slice(&(info.pid as u32).to_ne_bytes()); // ssi_pid @ 12
         dst[16..20].copy_from_slice(&info.uid.to_ne_bytes()); // ssi_uid @ 16
@@ -1544,21 +1549,22 @@ impl SignalFdInstance {
             return Some(Err(SyscallError::EBADF));
         }
         let mask = self.mask();
-        let Some((sig, info, more_matching)) = tg.claim_lowest_shared_with_info(mask) else {
+        let Some((sig, entry, more_matching)) = tg.claim_lowest_shared_entry(mask) else {
             if self.is_nonblock() {
                 return Some(Err(SyscallError::EAGAIN));
             }
             return None;
         };
         let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
-        encode_signalfd_siginfo(sig, info, &mut wire);
+        encode_signalfd_siginfo(sig, entry.info(), &mut wire);
         if let Err(err) = copyout(&wire) {
-            let _ = tg.queue_shared_info_for_blocked(sig, Some(info), false);
+            tg.requeue_shared_front(sig, entry, false);
             self.bump_notify_seq();
             self.wait_q.wake_all();
             wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
             return Some(Err(err));
         }
+        drop(entry);
         if more_matching {
             self.bump_notify_seq();
             self.wait_q.wake_one();
@@ -1590,29 +1596,33 @@ impl SignalFdInstance {
         }
         let mask = self.mask();
         let popped = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-            if let Some((sig, info)) = proc.take_pending_for_sigwait(mask) {
+            if let Some((sig, entry, from_shared)) = proc.take_pending_entry_for_sigwait(mask) {
                 let more = (proc.pending_bits_with_ptrace() & mask) != 0;
-                Some((sig, info, more))
+                Some((sig, entry, from_shared, more))
             } else {
                 None
             }
         })?;
-        let Some((sig, info, more_matching)) = popped else {
+        let Some((sig, entry, from_shared, more_matching)) = popped else {
             if self.is_nonblock() {
                 return Some(Err(SyscallError::EAGAIN));
             }
             return None;
         };
         let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
-        encode_signalfd_siginfo(sig, info, &mut wire);
+        encode_signalfd_siginfo(sig, entry.info(), &mut wire);
         if let Err(err) = copyout(&wire) {
-            if crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-                proc.requeue_signalfd_rollback(sig, info);
-            })
-            .is_none()
-            {
+            let mut rollback = Some(entry);
+            let _ = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+                if let Some(e) = rollback.take() {
+                    proc.requeue_signalfd_rollback_entry(sig, e, from_shared);
+                }
+            });
+            if let Some(e) = rollback {
                 if let Some(proc_arc) = get_process(pid) {
-                    proc_arc.lock().requeue_signalfd_rollback(sig, info);
+                    proc_arc
+                        .lock()
+                        .requeue_signalfd_rollback_entry(sig, e, from_shared);
                 }
             }
             self.bump_notify_seq();
@@ -1620,6 +1630,7 @@ impl SignalFdInstance {
             wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
             return Some(Err(err));
         }
+        drop(entry);
         if more_matching {
             self.bump_notify_seq();
             self.wait_q.wake_one();
@@ -1663,24 +1674,34 @@ impl SignalFdInstance {
         let max_records = (buf_len / SIGNALFD_SIGINFO_SIZE).min(MAX_BATCH);
 
         // Fast single-record non-blocking check (avoids initializing an 8-element
-        // `[(Signal, SigInfo); 8]` array on the common 128B `signalfd` read).
+        // batch on the common 128B `signalfd` read).
         if max_records == 1 && !self.closed.load(Ordering::Acquire) {
             let mask = self.mask();
             let popped = {
                 let mut proc = proc_arc.lock();
-                proc.take_pending_for_sigwait(mask)
-                    .map(|(sig, info)| (sig, info, (proc.pending_bits_with_ptrace() & mask) != 0))
+                proc.take_pending_entry_for_sigwait(mask)
+                    .map(|(sig, entry, from_shared)| {
+                        (
+                            sig,
+                            entry,
+                            from_shared,
+                            (proc.pending_bits_with_ptrace() & mask) != 0,
+                        )
+                    })
             };
-            if let Some((sig, info, more_matching)) = popped {
+            if let Some((sig, entry, from_shared, more_matching)) = popped {
                 let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
-                encode_signalfd_siginfo(sig, info, &mut wire);
+                encode_signalfd_siginfo(sig, entry.info(), &mut wire);
                 if let Err(err) = copyout(&wire) {
-                    proc_arc.lock().requeue_signalfd_rollback(sig, info);
+                    proc_arc
+                        .lock()
+                        .requeue_signalfd_rollback_entry(sig, entry, from_shared);
                     self.bump_notify_seq();
                     self.wait_q.wake_all();
                     wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
                     return Err(err);
                 }
+                drop(entry);
                 if more_matching {
                     self.bump_notify_seq();
                     self.wait_q.wake_one();
@@ -1701,8 +1722,8 @@ impl SignalFdInstance {
             let seq = self.notify_seq.load(Ordering::SeqCst);
             let mask = self.mask();
 
-            let mut popped: [(Signal, SigInfo); MAX_BATCH] =
-                [(Signal::SIGUSR1, SigInfo::default_for(Signal::SIGUSR1)); MAX_BATCH];
+            let mut popped: [Option<(Signal, crate::signal::QueuedSigEntry, bool)>; MAX_BATCH] =
+                [const { None }; MAX_BATCH];
             let mut count = 0usize;
             let mut more_matching = false;
             let mut other_deliverable = false;
@@ -1711,8 +1732,8 @@ impl SignalFdInstance {
             {
                 let mut proc = proc_arc.lock();
                 while count < max_records {
-                    if let Some((sig, info)) = proc.take_pending_for_sigwait(mask) {
-                        popped[count] = (sig, info);
+                    if let Some(triple) = proc.take_pending_entry_for_sigwait(mask) {
+                        popped[count] = Some(triple);
                         count += 1;
                     } else {
                         break;
@@ -1739,26 +1760,34 @@ impl SignalFdInstance {
                 let total_bytes = count * SIGNALFD_SIGINFO_SIZE;
                 let copy_res = if count == 1 {
                     let mut wire = [0u8; SIGNALFD_SIGINFO_SIZE];
-                    encode_signalfd_siginfo(popped[0].0, popped[0].1, &mut wire);
+                    if let Some((sig, ref entry, _)) = popped[0] {
+                        encode_signalfd_siginfo(sig, entry.info(), &mut wire);
+                    }
                     copyout(&wire)
                 } else {
                     let mut wire = [0u8; MAX_BATCH * SIGNALFD_SIGINFO_SIZE];
-                    for (i, &(sig, info)) in popped[..count].iter().enumerate() {
-                        let off = i * SIGNALFD_SIGINFO_SIZE;
-                        let slot: &mut [u8; SIGNALFD_SIGINFO_SIZE] = (&mut wire
-                            [off..off + SIGNALFD_SIGINFO_SIZE])
-                            .try_into()
-                            .expect("128B slice");
-                        encode_signalfd_siginfo(sig, info, slot);
+                    for (i, item) in popped[..count].iter().enumerate() {
+                        if let Some((sig, ref entry, _)) = *item {
+                            let off = i * SIGNALFD_SIGINFO_SIZE;
+                            let slot: &mut [u8; SIGNALFD_SIGINFO_SIZE] = (&mut wire
+                                [off..off + SIGNALFD_SIGINFO_SIZE])
+                                .try_into()
+                                .expect("128B slice");
+                            encode_signalfd_siginfo(sig, entry.info(), slot);
+                        }
                     }
                     copyout(&wire[..total_bytes])
                 };
                 if let Err(err) = copy_res {
-                    // Roll back popped signals into the calling task so EFAULT never drops them.
+                    // Roll back popped signals in reverse order to the FIFO head
+                    // of their originating queue so EFAULT preserves exact FIFO
+                    // ordering, sibling visibility, and `RLIMIT_SIGPENDING` charges.
                     {
                         let mut proc = proc_arc.lock();
-                        for &(sig, info) in &popped[..count] {
-                            proc.requeue_signalfd_rollback(sig, info);
+                        for slot in popped[..count].iter_mut().rev() {
+                            if let Some((sig, entry, from_shared)) = slot.take() {
+                                proc.requeue_signalfd_rollback_entry(sig, entry, from_shared);
+                            }
                         }
                     }
                     self.bump_notify_seq();
@@ -1766,6 +1795,7 @@ impl SignalFdInstance {
                     wait_key::notify_wait_key(WaitKey::SignalFd(self.id));
                     return Err(err);
                 }
+                drop(popped);
                 if more_matching {
                     self.bump_notify_seq();
                     self.wait_q.wake_one();

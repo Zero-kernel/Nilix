@@ -378,7 +378,8 @@ pub(super) fn begin_exec_handoff(
         };
         HandoffThreadState {
             blocked: proc.blocked,
-            pending: proc.pending_signals.bits(),
+            pending: 0,
+            rt_sigqueue: crate::signal::RtSigQueue::new(),
             rlimits: proc.rlimits,
             allowed_cpus: proc.allowed_cpus,
             seccomp_state,
@@ -423,7 +424,7 @@ pub(super) fn begin_exec_handoff(
     }
     let owned_files = thread.files.clone();
     let rollback_transfer = thread.ptrace_transfer;
-    let handoff = match ExecHandoff::try_new(
+    let mut handoff = match ExecHandoff::try_new(
         elf_data,
         interp_data,
         argv_vec,
@@ -448,6 +449,18 @@ pub(super) fn begin_exec_handoff(
         }
     };
     drop(owned_files);
+
+    // Move T's thread-private pending RT signals (and their `RLIMIT_SIGPENDING`
+    // charges) into the handoff only after `ExecHandoff::try_new` succeeds so
+    // an allocation failure never drops pending signals. Any group-claimed
+    // signals return to the shared group queue first.
+    {
+        let mut proc = process.lock();
+        let _ = proc.return_claimed_signals(u64::MAX);
+        handoff.thread.pending = proc.pending_signals.bits();
+        handoff.thread.rt_sigqueue = core::mem::take(&mut proc.rt_sigqueue);
+        proc.pending_signals.clear_all();
+    }
 
     // Point of no return: the leader holds the handoff and every other member
     // has a posted fatal exit.

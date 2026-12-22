@@ -8593,25 +8593,32 @@ impl ThreadGroup {
 
     /// Queue a process-directed signal that the caller has already verified is
     /// strictly blocked (non-deliverable, non-uncatchable, non-traced, single-threaded
-    /// target). Bumps `BLOCKED_SIGNAL_SEQ` (invalidating only `rt_sigpending` cache)
+    /// target), charging `RLIMIT_SIGPENDING` against `host_uid`.
+    /// Bumps `BLOCKED_SIGNAL_SEQ` (invalidating only `rt_sigpending` cache)
     /// rather than `SYSCALL_SLOW_EVENT_SEQ`, keeping `signalfd` read loops on the
     /// Tier-1 fast path.
-    pub(crate) fn queue_shared_info_for_blocked(
+    pub(crate) fn queue_shared_info_for_blocked_charged(
         &self,
         signal: crate::signal::Signal,
         info: Option<crate::signal::SigInfo>,
+        host_uid: u32,
+        rlim_cur: u64,
+        override_rlimit: bool,
         fail_on_full: bool,
     ) -> Result<(), crate::signal::SignalError> {
         let mut q = self.shared_rt_sigqueue.lock();
         if let Some(si) = info {
             if signal.is_realtime() {
-                if q.push(si).is_err() && fail_on_full {
+                if q.push_charged(si, host_uid, rlim_cur, override_rlimit)
+                    .is_err()
+                    && fail_on_full
+                {
                     return Err(crate::signal::SignalError::QueueFull);
                 }
             } else if (self.shared_pending.load(Ordering::Acquire) & signal.bit()) == 0
                 && !q.has_signal(signal)
             {
-                let _ = q.push(si);
+                let _ = q.push_charged(si, host_uid, rlim_cur, override_rlimit);
             }
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
@@ -8619,9 +8626,43 @@ impl ThreadGroup {
         Ok(())
     }
 
-    /// Enqueue a process-directed signal with optional `SigInfo` payload.
-    /// Real-time signals (`32..=64`) queue FIFO up to `MAX_QUEUED_RT_SIGNALS`;
-    /// standard signals store a single coalesced payload if not already pending.
+    /// Enqueue a process-directed signal with optional `SigInfo` payload,
+    /// charging `RLIMIT_SIGPENDING` against `host_uid`.
+    /// Real-time signals (`32..=64`) queue FIFO up to `rlim_cur` / `MAX_QUEUED_RT_SIGNALS`;
+    /// standard signals store a single coalesced payload if not already pending
+    /// and never fail with `QueueFull`.
+    pub(crate) fn queue_shared_info_charged(
+        &self,
+        signal: crate::signal::Signal,
+        info: Option<crate::signal::SigInfo>,
+        host_uid: u32,
+        rlim_cur: u64,
+        override_rlimit: bool,
+        fail_on_full: bool,
+    ) -> Result<(), crate::signal::SignalError> {
+        let mut q = self.shared_rt_sigqueue.lock();
+        if let Some(si) = info {
+            if signal.is_realtime() {
+                if q.push_charged(si, host_uid, rlim_cur, override_rlimit)
+                    .is_err()
+                    && fail_on_full
+                {
+                    return Err(crate::signal::SignalError::QueueFull);
+                }
+            } else if (self.shared_pending.load(Ordering::Acquire) & signal.bit()) == 0
+                && !q.has_signal(signal)
+            {
+                let _ = q.push_charged(si, host_uid, rlim_cur, override_rlimit);
+            }
+        }
+        self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
+        bump_syscall_slow_event_seq();
+        Ok(())
+    }
+
+    /// Enqueue a process-directed signal with optional `SigInfo` payload without
+    /// UID `RLIMIT_SIGPENDING` charging (retained for hosted unit-test fixtures).
+    #[cfg(test)]
     pub(crate) fn queue_shared_info(
         &self,
         signal: crate::signal::Signal,
@@ -8646,64 +8687,96 @@ impl ThreadGroup {
     }
 
     /// Fast single-lock claim of the lowest pending shared signal matching `mask`,
-    /// returning `(signal, siginfo, more_matching)` for zero-PCB-lock `signalfd` reads.
+    /// returning `(signal, entry, more_matching)` with its `RLIMIT_SIGPENDING`
+    /// charge intact for zero-PCB-lock `signalfd` reads and lossless `EFAULT` rollback.
     #[inline]
-    pub(crate) fn claim_lowest_shared_with_info(
+    pub(crate) fn claim_lowest_shared_entry(
         &self,
         mask: u64,
-    ) -> Option<(crate::signal::Signal, crate::signal::SigInfo, bool)> {
+    ) -> Option<(crate::signal::Signal, crate::signal::QueuedSigEntry, bool)> {
         if (self.shared_pending.load(Ordering::Acquire) & mask) == 0 {
             return None;
         }
         let mut q = self.shared_rt_sigqueue.lock();
         let pending = self.shared_pending.load(Ordering::Acquire);
         let sig = crate::signal::select_lowest_deliverable(pending & mask)?;
-        let info = q
-            .pop(sig)
-            .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
+        let entry = q.pop_entry(sig).unwrap_or_else(|| {
+            crate::signal::QueuedSigEntry::uncharged(crate::signal::SigInfo::default_for(sig))
+        });
         let after = if !q.has_signal(sig) {
             let prev = self.shared_pending.fetch_and(!sig.bit(), Ordering::AcqRel);
             prev & !sig.bit()
         } else {
             pending
         };
-        Some((sig, info, (after & mask) != 0))
+        Some((sig, entry, (after & mask) != 0))
     }
 
-    /// Claim one instance of `signal` (and its oldest queued `SigInfo`,
-    /// if any) from the group set. Keeps the bit set in `shared_pending` if
-    /// additional RT instances remain queued.
-    pub(crate) fn claim_shared_with_info(
+    /// Roll back a `signalfd` entry to the **front** of the shared FIFO queue
+    /// on `EFAULT`, preserving both FIFO order and `RLIMIT_SIGPENDING` charge.
+    /// Set `bump_slow_seq` when siblings or unblocked callers may need to
+    /// observe the restored shared signal; fast blocked-only paths pass `false`.
+    pub(crate) fn requeue_shared_front(
         &self,
         signal: crate::signal::Signal,
-    ) -> Option<Option<crate::signal::SigInfo>> {
+        entry: crate::signal::QueuedSigEntry,
+        bump_slow_seq: bool,
+    ) {
+        let mut q = self.shared_rt_sigqueue.lock();
+        if signal.is_realtime() || !q.has_signal(signal) {
+            let _ = q.push_front_entry(entry);
+        }
+        self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
+        if bump_slow_seq {
+            bump_syscall_slow_event_seq();
+        } else {
+            bump_blocked_signal_seq();
+        }
+    }
+
+    /// Claim one instance of `signal` (and its oldest queued [`QueuedSigEntry`],
+    /// preserving its `RLIMIT_SIGPENDING` charge) from the group set. Keeps the
+    /// bit set in `shared_pending` if additional RT instances remain queued.
+    pub(crate) fn claim_shared_entry(
+        &self,
+        signal: crate::signal::Signal,
+    ) -> Option<Option<crate::signal::QueuedSigEntry>> {
         let mut q = self.shared_rt_sigqueue.lock();
         if (self.shared_pending.load(Ordering::Acquire) & signal.bit()) == 0 {
             return None;
         }
-        let info = q.pop(signal);
+        let entry = q.pop_entry(signal);
         if !q.has_signal(signal) {
             self.shared_pending
                 .fetch_and(!signal.bit(), Ordering::AcqRel);
         }
-        Some(info)
+        Some(entry)
     }
 
-    /// IRQ-safe non-blocking variant of [`claim_shared_with_info`].
-    pub(crate) fn try_claim_shared_with_info_irq(
+    /// IRQ-safe non-blocking variant of [`claim_shared_entry`].
+    pub(crate) fn try_claim_shared_entry_irq(
         &self,
         signal: crate::signal::Signal,
-    ) -> Option<Option<crate::signal::SigInfo>> {
+    ) -> Option<Option<crate::signal::QueuedSigEntry>> {
         let mut q = self.shared_rt_sigqueue.try_lock()?;
         if (self.shared_pending.load(Ordering::Acquire) & signal.bit()) == 0 {
             return None;
         }
-        let info = q.pop(signal);
+        let entry = q.pop_entry(signal);
         if !q.has_signal(signal) {
             self.shared_pending
                 .fetch_and(!signal.bit(), Ordering::AcqRel);
         }
-        Some(info)
+        Some(entry)
+    }
+
+    /// Extract and clear all shared pending signals (called when the last live
+    /// member of the thread group exits so the caller can drop the queue and
+    /// release all `RLIMIT_SIGPENDING` charges outside the PCB lock).
+    pub(crate) fn take_shared_pending(&self) -> crate::signal::RtSigQueue {
+        let mut q = self.shared_rt_sigqueue.lock();
+        self.shared_pending.store(0, Ordering::Release);
+        core::mem::take(&mut *q)
     }
 
     /// Discard all queued instances of `signal` from the group set.
@@ -12241,6 +12314,20 @@ impl Process {
         self.pending_signals.bits() | self.thread_group.shared_pending()
     }
 
+    /// Host-namespace real UID used for per-user `RLIMIT_SIGPENDING` accounting
+    /// (maps unmapped user-namespace UIDs to the overflow nobody UID `65534`).
+    #[inline]
+    pub(crate) fn sigpending_host_uid(&self) -> u32 {
+        let ns_uid = self.try_credentials_read().map_or(self.exit_uid, |c| c.uid);
+        self.user_ns.map_uid_from_ns(ns_uid).unwrap_or(65534)
+    }
+
+    /// Current soft `RLIMIT_SIGPENDING` ceiling for this task.
+    #[inline]
+    pub(crate) fn sigpending_rlim_cur(&self) -> u64 {
+        self.rlimits[RLIMIT_SIGPENDING].rlim_cur
+    }
+
     /// G7: make sure this task holds `signal` in its own set before acting
     /// on it. A signal only in the group set is moved here atomically, so of
     /// several members that selected it exactly one gets it. Returns false when
@@ -12249,9 +12336,9 @@ impl Process {
         if self.pending_signals.is_pending(signal) {
             return true;
         }
-        if let Some(info) = self.thread_group.claim_shared_with_info(signal) {
-            if let Some(si) = info {
-                let _ = self.rt_sigqueue.push(si);
+        if let Some(entry) = self.thread_group.claim_shared_entry(signal) {
+            if let Some(e) = entry {
+                let _ = self.rt_sigqueue.push_entry(e);
             }
             self.pending_signals.set(signal);
             self.group_claimed |= signal.bit();
@@ -12265,9 +12352,9 @@ impl Process {
         if self.pending_signals.is_pending(signal) {
             return true;
         }
-        if let Some(info) = self.thread_group.try_claim_shared_with_info_irq(signal) {
-            if let Some(si) = info {
-                let _ = self.rt_sigqueue.push_no_alloc(si);
+        if let Some(entry) = self.thread_group.try_claim_shared_entry_irq(signal) {
+            if let Some(e) = entry {
+                let _ = self.rt_sigqueue.push_entry_no_alloc(e);
             }
             self.pending_signals.set(signal);
             self.group_claimed |= signal.bit();
@@ -12298,18 +12385,16 @@ impl Process {
         self.pending_signals.bits() | (self.thread_group.shared_pending() & self.shared_chosen)
     }
 
-    /// G7 + N2.6a: this task delivered or consumed ONE instance of `signal`.
-    /// Returns its `SigInfo`. If additional queued instances of `signal` remain
-    /// in `rt_sigqueue` (RT signals 32..=64), keeps the pending bit set for the
-    /// next delivery in FIFO order.
-    pub(crate) fn consume_own_pending(
+    /// Internal helper: pop ONE queued [`QueuedSigEntry`] for `signal` from
+    /// this task's private queue without releasing its `RLIMIT_SIGPENDING`
+    /// charge, keeping the pending bit set if more instances remain.
+    fn consume_own_pending_entry(
         &mut self,
         signal: crate::signal::Signal,
-    ) -> crate::signal::SigInfo {
-        let info = self
-            .rt_sigqueue
-            .pop(signal)
-            .unwrap_or_else(|| crate::signal::SigInfo::default_for(signal));
+    ) -> crate::signal::QueuedSigEntry {
+        let entry = self.rt_sigqueue.pop_entry(signal).unwrap_or_else(|| {
+            crate::signal::QueuedSigEntry::uncharged(crate::signal::SigInfo::default_for(signal))
+        });
         if !self.rt_sigqueue.has_signal(signal) {
             self.pending_signals.clear(signal);
             self.group_claimed &= !signal.bit();
@@ -12329,7 +12414,18 @@ impl Process {
             }
         }
         self.drain_ptrace_deferred_signal();
-        info
+        entry
+    }
+
+    /// G7 + N2.6a: this task delivered or consumed ONE instance of `signal`.
+    /// Returns its `SigInfo` and releases its `RLIMIT_SIGPENDING` charge. If
+    /// additional queued instances of `signal` remain in `rt_sigqueue` (RT
+    /// signals 32..=64), keeps the pending bit set for the next delivery in FIFO order.
+    pub(crate) fn consume_own_pending(
+        &mut self,
+        signal: crate::signal::Signal,
+    ) -> crate::signal::SigInfo {
+        self.consume_own_pending_entry(signal).into_info()
     }
 
     /// Pending signal bitmask for signals retained in ptrace overflow slots
@@ -12398,29 +12494,36 @@ impl Process {
         self.pending_bits() | self.ptrace_pending_bits()
     }
 
-    pub(crate) fn take_pending_for_sigwait(
+    /// Atomically dequeue one pending [`QueuedSigEntry`] matching `mask`,
+    /// returning `(signal, entry, from_shared)` so `signalfd` `EFAULT` rollback
+    /// restores every entry to its exact originating queue (preserving sibling
+    /// visibility, thread-exit survival, FIFO order, and `RLIMIT_SIGPENDING`
+    /// charges).
+    pub(crate) fn take_pending_entry_for_sigwait(
         &mut self,
         mask: u64,
-    ) -> Option<(crate::signal::Signal, crate::signal::SigInfo)> {
+    ) -> Option<(crate::signal::Signal, crate::signal::QueuedSigEntry, bool)> {
         let mut candidates = self.pending_bits_with_ptrace() & mask;
         while let Some(sig) = crate::signal::select_lowest_deliverable(candidates) {
             candidates &= !sig.bit();
             if self.pending_signals.is_pending(sig) {
-                let info = self.consume_own_pending(sig);
-                return Some((sig, info));
+                let entry = self.consume_own_pending_entry(sig);
+                return Some((sig, entry, false));
             }
             if (self.thread_group.shared_pending() & sig.bit()) != 0 {
-                if let Some(info) = self.thread_group.claim_shared_with_info(sig) {
+                if let Some(entry_opt) = self.thread_group.claim_shared_entry(sig) {
                     if (self.thread_group.shared_pending() & sig.bit()) == 0 {
                         self.shared_chosen &= !sig.bit();
                     }
                     if self.ptrace_deferred_sig.is_some() {
                         self.drain_ptrace_deferred_signal();
                     }
-                    return Some((
-                        sig,
-                        info.unwrap_or_else(|| crate::signal::SigInfo::default_for(sig)),
-                    ));
+                    let entry = entry_opt.unwrap_or_else(|| {
+                        crate::signal::QueuedSigEntry::uncharged(
+                            crate::signal::SigInfo::default_for(sig),
+                        )
+                    });
+                    return Some((sig, entry, true));
                 }
             }
             if self.ptrace_injected_sig == Some(sig) {
@@ -12429,28 +12532,51 @@ impl Process {
                     .take()
                     .unwrap_or_else(|| crate::signal::SigInfo::default_for(sig));
                 self.consume_ptrace_injected();
-                return Some((sig, info));
+                return Some((sig, crate::signal::QueuedSigEntry::uncharged(info), false));
             }
             if let Some((def_sig, def_si)) = self.ptrace_deferred_sig {
                 if def_sig == sig {
                     self.ptrace_deferred_sig = None;
-                    return Some((def_sig, def_si));
+                    return Some((
+                        def_sig,
+                        crate::signal::QueuedSigEntry::uncharged(def_si),
+                        false,
+                    ));
                 }
             }
         }
         None
     }
 
-    /// Re-queue a signal popped by `signalfd(2)` read if user `copyout`
-    /// faults (`EFAULT`), ensuring zero lost signals without duplicating
-    /// standard (non-RT) signals in `rt_sigqueue`.
-    pub(crate) fn requeue_signalfd_rollback(
+    pub(crate) fn take_pending_for_sigwait(
+        &mut self,
+        mask: u64,
+    ) -> Option<(crate::signal::Signal, crate::signal::SigInfo)> {
+        self.take_pending_entry_for_sigwait(mask)
+            .map(|(sig, entry, _)| (sig, entry.into_info()))
+    }
+
+    /// Re-queue a [`QueuedSigEntry`] popped by `signalfd(2)` read to the
+    /// **front** of its originating FIFO queue (`thread_group.shared_rt_sigqueue`
+    /// when `from_shared`, else `self.rt_sigqueue`) if user `copyout` faults
+    /// (`EFAULT`), preserving exact FIFO ordering, multi-threaded visibility,
+    /// `RLIMIT_SIGPENDING` charges, and zero lost signals.
+    pub(crate) fn requeue_signalfd_rollback_entry(
         &mut self,
         signal: crate::signal::Signal,
-        info: crate::signal::SigInfo,
+        entry: crate::signal::QueuedSigEntry,
+        from_shared: bool,
     ) {
+        if from_shared {
+            self.thread_group.requeue_shared_front(signal, entry, true);
+            if (self.blocked & signal.bit()) == 0 {
+                self.shared_chosen |= signal.bit();
+            }
+            return;
+        }
         if signal.is_realtime() || !self.rt_sigqueue.has_signal(signal) {
-            if self.rt_sigqueue.push(info).is_err() {
+            if let Err(entry) = self.rt_sigqueue.push_front_entry(entry) {
+                let info = entry.into_info();
                 if self.ptrace_injected_sig.is_none() {
                     self.ptrace_injected_sig = Some(signal);
                     self.ptrace_injected_siginfo = Some(info);
@@ -12463,6 +12589,21 @@ impl Process {
             }
         }
         self.pending_signals.set(signal);
+    }
+
+    /// Re-queue an uncharged signal popped by `signalfd(2)` read if user
+    /// `copyout` faults (`EFAULT`).
+    #[cfg(test)]
+    pub(crate) fn requeue_signalfd_rollback(
+        &mut self,
+        signal: crate::signal::Signal,
+        info: crate::signal::SigInfo,
+    ) {
+        self.requeue_signalfd_rollback_entry(
+            signal,
+            crate::signal::QueuedSigEntry::uncharged(info),
+            false,
+        );
     }
 
     /// Try to requeue a blocked debugger signal substitution into the
@@ -17317,6 +17458,8 @@ pub struct HandoffThreadState {
     pub(crate) blocked: u64,
     /// T's thread-directed pending signals; they replace L's own.
     pub(crate) pending: u64,
+    /// T's thread-private queued RT signal payloads (with `RLIMIT_SIGPENDING` charges).
+    pub(crate) rt_sigqueue: crate::signal::RtSigQueue,
     pub(crate) rlimits: [RLimit; RLIMIT_NLIMITS],
     pub(crate) allowed_cpus: u64,
     pub(crate) seccomp_state: SeccompState,
@@ -17495,6 +17638,20 @@ pub fn discard_exec_handoff(holder: &ProcessArc, mut handoff: Box<ExecHandoff>) 
     let former_tid = handoff.thread.exec_former_tid;
     if let Some(transfer) = handoff.thread.ptrace_transfer.take() {
         restore_or_release_ptrace_transfer(former_tid, transfer);
+    }
+    // Restore thread-private pending RT signals + charges back to the exec'ing
+    // thread if it is still live (failed/abandoned execve), otherwise dropping
+    // `handoff` releases all `RLIMIT_SIGPENDING` charges via `Drop for RtSigQueue`.
+    if handoff.thread.pending != 0 || !handoff.thread.rt_sigqueue.is_empty() {
+        let mut proc = holder.lock();
+        if !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+            handoff
+                .thread
+                .rt_sigqueue
+                .drain_mask_into(u64::MAX, &mut proc.rt_sigqueue);
+            let merged_pending = proc.pending_signals.bits() | handoff.thread.pending;
+            proc.pending_signals.replace_bits(merged_pending);
+        }
     }
     drop(handoff);
 }
@@ -17677,6 +17834,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         released_fds,
         old_files,
         old_fs,
+        old_rt_sigqueue,
         old_seccomp,
         old_pledge,
         old_landlock,
@@ -17705,6 +17863,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         // the new image still receives them.
         let _ = proc.return_claimed_signals(u64::MAX);
         proc.pending_signals.replace_bits(thread.pending);
+        let old_rt_sigqueue = core::mem::replace(&mut proc.rt_sigqueue, thread.rt_sigqueue);
         proc.debug_regs = None;
         proc.rlimits = thread.rlimits;
         let kick = proc.allowed_cpus != thread.allowed_cpus;
@@ -17766,6 +17925,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             released_fds,
             old_files,
             old_fs,
+            old_rt_sigqueue,
             old_seccomp,
             old_pledge,
             old_landlock,
@@ -17784,6 +17944,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
     drop(released_fds);
     drop(old_files);
     drop(old_fs);
+    drop(old_rt_sigqueue);
     drop(old_seccomp);
     drop(old_pledge);
     drop(old_landlock);
@@ -24700,6 +24861,7 @@ mod thread_group_tests {
             let state = HandoffThreadState {
                 blocked: t.blocked,
                 pending: t.pending_signals.bits(),
+                rt_sigqueue: core::mem::take(&mut t.rt_sigqueue),
                 rlimits: t.rlimits,
                 allowed_cpus: t.allowed_cpus,
                 seccomp_state: t.seccomp_state.try_clone().expect("seccomp clone"),
@@ -24802,6 +24964,7 @@ mod thread_group_tests {
             HandoffThreadState {
                 blocked: 0,
                 pending: 0,
+                rt_sigqueue: crate::signal::RtSigQueue::new(),
                 rlimits: l.rlimits,
                 allowed_cpus: l.allowed_cpus,
                 seccomp_state: l.seccomp_state.try_clone().expect("seccomp clone"),
@@ -26104,6 +26267,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
         let exit_seccomp: SeccompState;
+        let exit_rt_sigqueue: crate::signal::RtSigQueue;
+        let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
         let vfork_parent: Option<ProcessId>;
         let acct_exit_info: Option<crate::acct::AcctExitInfo>;
         let detached_tracer: Option<(
@@ -26343,6 +26508,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     rep_maxrss,
                 )
             });
+            // G7 (review D3): group signals this task claimed but never
+            // delivered MUST return to `thread_group.shared_rt_sigqueue`
+            // strictly BEFORE `leave_live()` (`AcqRel`), so the sibling that
+            // observes `last_live == true` is guaranteed to drain every
+            // returned entry via `take_shared_pending()` without stranding
+            // `RLIMIT_SIGPENDING` charges in an unreaped zombie `ThreadGroup`.
+            let returned = proc.return_claimed_signals(u64::MAX);
+            let chosen = core::mem::take(&mut proc.shared_chosen);
+            let released = returned | chosen;
             // G8: leave the live set exactly once. A leader that exits
             // before its last thread keeps its PID-namespace identity (its tgid
             // stays resolvable for kill(2), a namespace init stays the init);
@@ -26352,13 +26526,17 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             } else {
                 true
             };
-            // G7 (review D3): group signals this task claimed but never
-            // delivered go back to the group, and if it was the member chosen
-            // for them another one is chosen below.
-            let returned = proc.return_claimed_signals(u64::MAX);
-            let chosen = core::mem::take(&mut proc.shared_chosen);
-            let released = returned | chosen;
-            retarget_group = (released != 0).then(|| (Arc::clone(&proc.thread_group), released));
+            retarget_group =
+                (!last_live && released != 0).then(|| (Arc::clone(&proc.thread_group), released));
+            // Release all remaining thread-private queued signals (and, when
+            // the last live thread exits, all group-shared queued signals) so
+            // unreaped zombies never retain `RLIMIT_SIGPENDING` UID quota.
+            exit_rt_sigqueue = core::mem::take(&mut proc.rt_sigqueue);
+            proc.pending_signals.clear_all();
+            proc.group_claimed = 0;
+            if last_live {
+                exit_shared_rt_sigqueue = Some(proc.thread_group.take_shared_pending());
+            }
             // exec step 2 (review F5/F6): a handoff this leader never
             // took is dropped now, not when the zombie is reaped; its fd-table
             // owner count goes back first (descriptors drop after the lock).
@@ -26422,6 +26600,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(handoff_fds);
         drop(exit_fds);
         drop(exit_seccomp);
+        drop(exit_rt_sigqueue);
+        drop(exit_shared_rt_sigqueue);
         if let Some((group, released)) = retarget_group {
             retarget_shared_signals_mask(pid, &group, released);
         }
@@ -28670,6 +28850,42 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
         }
     }
     kick
+}
+
+/// Discard all pending thread-private instances of `signal` across every other
+/// live member of `group` (called after `rt_sigaction` installs `SIG_IGN` or a
+/// `SIG_DFL` whose default action is `Ignore`), releasing their
+/// `RLIMIT_SIGPENDING` charges immediately. Call with no PCB lock held.
+pub(crate) fn discard_signal_in_group_siblings(
+    self_pid: ProcessId,
+    group: &Arc<ThreadGroup>,
+    signal: crate::signal::Signal,
+) {
+    if group.members() <= 1 {
+        return;
+    }
+    let table = PROCESS_TABLE.read();
+    for (member, slot) in table.iter().enumerate() {
+        if member == self_pid {
+            continue;
+        }
+        let Some(arc) = slot else {
+            continue;
+        };
+        let mut proc = arc.lock();
+        if !Arc::ptr_eq(&proc.thread_group, group)
+            || matches!(
+                proc.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+        {
+            continue;
+        }
+        proc.rt_sigqueue.remove_all(signal);
+        proc.pending_signals.clear(signal);
+        proc.group_claimed &= !signal.bit();
+        proc.shared_chosen &= !signal.bit();
+    }
 }
 
 /// G7 (review D3, Linux `retarget_shared_pending`): choose live members of

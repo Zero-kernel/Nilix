@@ -9712,21 +9712,22 @@ fn sys_read_fast_medium_on_cpu(
             nonblock,
         } => {
             let tg = unsafe { &*(tg_ptr as *const crate::process::ThreadGroup) };
-            let Some((sig, info, more_matching)) = tg.claim_lowest_shared_with_info(mask) else {
+            let Some((sig, entry, more_matching)) = tg.claim_lowest_shared_entry(mask) else {
                 if nonblock {
                     return Some(Err(SyscallError::EAGAIN));
                 }
                 return None;
             };
             let mut wire = [0u8; crate::event_fd::SIGNALFD_SIGINFO_SIZE];
-            crate::event_fd::encode_signalfd_siginfo(sig, info, &mut wire);
+            crate::event_fd::encode_signalfd_siginfo(sig, entry.info(), &mut wire);
             if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, &wire).is_err() {
-                let _ = tg.queue_shared_info_for_blocked(sig, Some(info), false);
+                tg.requeue_shared_front(sig, entry, false);
                 if let Some(sfd) = crate::event_fd::get_signalfd(sfd_id) {
                     sfd.finish_read_fault_wake();
                 }
                 return Some(Err(SyscallError::EFAULT));
             }
+            drop(entry);
             if more_matching {
                 if let Some(sfd) = crate::event_fd::get_signalfd(sfd_id) {
                     sfd.finish_read_more_wake();

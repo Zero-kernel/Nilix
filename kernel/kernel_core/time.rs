@@ -1035,8 +1035,15 @@ struct PosixTimerEntry {
     expiry_ns: Option<u64>,
     /// Periodic reload interval in ns (`0` for one-shot).
     interval_ns: u64,
-    /// Overrun count from the most recent expiration.
+    /// Overrun count from the most recent expiration (or accumulated dropped
+    /// expirations when `RLIMIT_SIGPENDING` blocks delivery).
     overrun: i32,
+    /// Accumulated undelivered expirations carried forward across `QueueFull`
+    /// rejections until a signal is successfully queued or the timer is rearmed.
+    pending_overrun: i32,
+    /// Monotonic generation bumped on every `timer_settime` so a stale
+    /// `QueueFull` callback never corrupts a rearmed timer's overrun count.
+    rearm_gen: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1045,6 +1052,7 @@ enum TimerFireEvent {
         tgid: crate::process::ProcessId,
         group_id: u64,
         mm_exec_gen: Option<u64>,
+        rearm_gen: u32,
         sig: crate::signal::Signal,
         info: crate::signal::SigInfo,
     },
@@ -1053,6 +1061,7 @@ enum TimerFireEvent {
         group_id: u64,
         tid_generation: u64,
         mm_exec_gen: Option<u64>,
+        rearm_gen: u32,
         sig: crate::signal::Signal,
         info: crate::signal::SigInfo,
     },
@@ -1278,6 +1287,8 @@ pub(crate) fn create_posix_timer_with_identity(
         expiry_ns: None,
         interval_ns: 0,
         overrun: 0,
+        pending_overrun: 0,
+        rearm_gen: 0,
     });
     ACTIVE_TIMERS.store(reg.itimers.len() + reg.posix.len(), Ordering::Release);
     Ok(id)
@@ -1337,6 +1348,8 @@ pub(crate) fn settime_posix_timer(
         0
     };
     entry.overrun = 0;
+    entry.pending_overrun = 0;
+    entry.rearm_gen = entry.rearm_gen.wrapping_add(1);
     reg.publish_next_expiry();
     Ok(prev)
 }
@@ -1515,6 +1528,7 @@ pub fn drain_deferred_process_timers() {
                 // POSIX: ITIMER_REAL survives execve(2), so pin thread-group
                 // identity (blocks PID reuse) without pinning mm_exec_gen.
                 mm_exec_gen: None,
+                rearm_gen: 0,
                 sig: crate::signal::Signal::SIGALRM,
                 info: crate::signal::SigInfo::from_sender(
                     crate::signal::Signal::SIGALRM,
@@ -1546,7 +1560,10 @@ pub fn drain_deferred_process_timers() {
             }
             let (next_exp, overrun) = advance_expired_timer(exp, t.interval_ns, now);
             t.expiry_ns = next_exp;
-            t.overrun = overrun;
+            let total_overrun = t.pending_overrun.saturating_add(overrun);
+            t.pending_overrun = 0;
+            t.overrun = total_overrun;
+            let rearm_gen = t.rearm_gen;
             match t.notify {
                 PosixTimerNotify::None => {}
                 PosixTimerNotify::Signal { sig, sival } => {
@@ -1554,13 +1571,14 @@ pub fn drain_deferred_process_timers() {
                         tgid: t.tgid,
                         group_id: t.group_id,
                         mm_exec_gen: t.mm_exec_gen,
+                        rearm_gen,
                         sig,
                         info: crate::signal::SigInfo {
                             signo: sig.as_i32(),
                             errno: 0,
                             code: crate::signal::SI_TIMER,
                             pid: t.timer_id,
-                            uid: overrun as u32,
+                            uid: total_overrun as u32,
                             value: sival,
                             addr: 0,
                         },
@@ -1578,13 +1596,14 @@ pub fn drain_deferred_process_timers() {
                         group_id: t.group_id,
                         tid_generation,
                         mm_exec_gen: t.mm_exec_gen,
+                        rearm_gen,
                         sig,
                         info: crate::signal::SigInfo {
                             signo: sig.as_i32(),
                             errno: 0,
                             code: crate::signal::SI_TIMER,
                             pid: t.timer_id,
-                            uid: overrun as u32,
+                            uid: total_overrun as u32,
                             value: sival,
                             addr: 0,
                         },
@@ -1604,7 +1623,10 @@ pub fn drain_deferred_process_timers() {
         }
     }
 
-    // Deliver all due signals outside `TIMER_REGISTRY`.
+    // Deliver all due signals outside `TIMER_REGISTRY` with deferred fatal
+    // self-termination so `ActiveSoftirqGuard` and remaining batch entries
+    // always unwind cleanly. POSIX timers (`SI_TIMER`) obey `RLIMIT_SIGPENDING`
+    // and fold any `QueueFull` rejection back into `pending_overrun`.
     for slot in batch.iter().take(count) {
         if let Some(event) = *slot {
             match event {
@@ -1612,19 +1634,43 @@ pub fn drain_deferred_process_timers() {
                     tgid,
                     group_id,
                     mm_exec_gen,
+                    rearm_gen,
                     sig,
                     info,
                 } => {
-                    if group_id != 0 {
-                        let _ = crate::signal::send_signal_kernel_with_info_for_identity(
+                    let res = if info.code == crate::signal::SI_TIMER && group_id != 0 {
+                        crate::signal::send_signal_kernel_with_info_for_identity_rlimit(
                             tgid,
                             sig,
                             info,
                             group_id,
                             mm_exec_gen,
-                        );
+                        )
+                    } else if group_id != 0 {
+                        crate::signal::send_signal_kernel_with_info_for_identity_deferred(
+                            tgid,
+                            sig,
+                            info,
+                            group_id,
+                            mm_exec_gen,
+                        )
                     } else {
-                        let _ = crate::signal::send_signal_kernel_with_info(tgid, sig, info);
+                        crate::signal::send_signal_kernel_with_info_deferred(tgid, sig, info)
+                    };
+                    if info.code == crate::signal::SI_TIMER
+                        && res == Err(crate::signal::SignalError::QueueFull)
+                    {
+                        let mut reg = TIMER_REGISTRY.lock();
+                        if let Some(t) = reg.posix.iter_mut().find(|t| {
+                            t.tgid == tgid
+                                && t.group_id == group_id
+                                && t.timer_id == info.pid
+                                && t.rearm_gen == rearm_gen
+                        }) {
+                            let missed = (info.uid as i32).saturating_add(1);
+                            t.pending_overrun = t.pending_overrun.saturating_add(missed);
+                            t.overrun = t.pending_overrun;
+                        }
                     }
                 }
                 TimerFireEvent::Thread {
@@ -1632,20 +1678,35 @@ pub fn drain_deferred_process_timers() {
                     group_id,
                     tid_generation,
                     mm_exec_gen,
+                    rearm_gen,
                     sig,
                     info,
                 } => {
-                    if group_id != 0 && tid_generation != 0 {
-                        let _ = crate::signal::send_signal_kernel_thread_with_info_for_identity(
+                    let res = if group_id != 0 && tid_generation != 0 {
+                        crate::signal::send_signal_kernel_thread_with_info_for_identity_rlimit(
                             tid,
                             sig,
                             info,
                             group_id,
                             tid_generation,
                             mm_exec_gen,
-                        );
+                        )
                     } else {
-                        let _ = crate::signal::send_signal_kernel_thread_with_info(tid, sig, info);
+                        crate::signal::send_signal_kernel_thread_with_info_deferred(tid, sig, info)
+                    };
+                    if info.code == crate::signal::SI_TIMER
+                        && res == Err(crate::signal::SignalError::QueueFull)
+                    {
+                        let mut reg = TIMER_REGISTRY.lock();
+                        if let Some(t) = reg.posix.iter_mut().find(|t| {
+                            t.group_id == group_id
+                                && t.timer_id == info.pid
+                                && t.rearm_gen == rearm_gen
+                        }) {
+                            let missed = (info.uid as i32).saturating_add(1);
+                            t.pending_overrun = t.pending_overrun.saturating_add(missed);
+                            t.overrun = t.pending_overrun;
+                        }
                     }
                 }
             }

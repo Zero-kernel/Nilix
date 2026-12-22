@@ -70,12 +70,12 @@ pub(super) enum KillTarget {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_kill_self_blocked_direct(
     tg_ptr: usize,
-    visible_pid: u64,
-    sender_uid: u32,
+    _visible_pid: u64,
+    _sender_uid: u32,
     sig: i32,
     blocked: u64,
 ) -> Option<(SyscallResult, bool)> {
-    use crate::signal::{uncatchable_mask, SigInfo, Signal, SI_USER};
+    use crate::signal::{uncatchable_mask, Signal};
     if sig <= 0 || tg_ptr == 0 || !lsm::is_permissive_noop() {
         return None;
     }
@@ -83,7 +83,8 @@ pub(super) fn sys_kill_self_blocked_direct(
         Ok(s) => s,
         Err(e) => return Some((Err(e.into()), true)),
     };
-    if (uncatchable_mask() & signal.bit()) != 0
+    if signal.is_realtime()
+        || (uncatchable_mask() & signal.bit()) != 0
         || signal.is_stop()
         || signal.is_continue()
         || matches!(signal.as_u8(), 17 | 18 | 23 | 28)
@@ -92,9 +93,12 @@ pub(super) fn sys_kill_self_blocked_direct(
         return None;
     }
     let tg = unsafe { &*(tg_ptr as *const crate::process::ThreadGroup) };
-    let si = SigInfo::from_sender(signal, SI_USER, visible_pid as i32, sender_uid);
-    if let Err(err) = tg.queue_shared_info_for_blocked(signal, Some(si), false) {
-        return Some((Err(err.into()), true));
+    // Zero-PCB-lock fast path handles already-pending coalesced standard signals
+    // (which consume zero additional `RLIMIT_SIGPENDING` quota); fresh enqueues
+    // fall through to `sys_kill_self_blocked_fast_on_cpu` for exact UID rlimit
+    // accounting.
+    if (tg.shared_pending() & signal.bit()) == 0 {
+        return None;
     }
     if crate::event_fd::has_active_signalfd_waiters() {
         crate::event_fd::notify_signalfds_for_signal(signal);
@@ -641,10 +645,16 @@ pub(super) fn sys_kill_self_blocked_fast_on_cpu(
             crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(proc.tgid)
         };
         let si = SigInfo::from_sender(signal, SI_USER, visible_pid as i32, sender_uid);
-        if let Err(err) = proc
-            .thread_group
-            .queue_shared_info_for_blocked(signal, Some(si), false)
-        {
+        let host_uid = proc.sigpending_host_uid();
+        let rlim_cur = proc.sigpending_rlim_cur();
+        if let Err(err) = proc.thread_group.queue_shared_info_for_blocked_charged(
+            signal,
+            Some(si),
+            host_uid,
+            rlim_cur,
+            false,
+            false,
+        ) {
             return Some(Err(err.into()));
         }
         proc.shared_chosen |= signal.bit();
@@ -932,13 +942,15 @@ pub(super) fn kill_common(
             KillTarget::Process => SignalScope::Process,
             KillTarget::Thread | KillTarget::ThreadInGroup(_) => SignalScope::Thread,
         };
+        let fail_on_queue_full = explicit_info.is_some()
+            || (matches!(scope, SignalScope::Thread) && signal.is_realtime());
         let _action = send_signal_self_fast(
             self_global_pid,
             self_proc,
             signal,
             scope,
             explicit_info,
-            explicit_info.is_some(),
+            fail_on_queue_full,
             None,
             single_thread,
         )?;
@@ -1475,7 +1487,16 @@ pub(super) fn sys_rt_sigaction(
 
     // Install + capture the old disposition. If a real handler is installed, trip the
     // monotonic global delivery hint so the syscall-return hook starts scanning.
-    let (old, unused_frame_state) = {
+    // POSIX / Linux `do_sigaction`: setting `SIG_IGN` (or `SIG_DFL` for a signal
+    // whose default action is `Ignore`, excluding `SIGCONT`) immediately discards
+    // all pending queued instances across the thread group and releases their
+    // `RLIMIT_SIGPENDING` charges.
+    let should_discard_pending = new_act.is_some_and(|na| {
+        na.handler == SIG_IGN
+            || (na.handler == SIG_DFL
+                && crate::signal::default_action(sig) == crate::signal::SignalAction::Ignore)
+    });
+    let (old, unused_frame_state, discard_siblings) = {
         // The table may be shared by a CLONE_SIGHAND group; the table
         // lock (PCB -> SignalTable leaf) makes read-old/write-new atomic.
         let mut proc = proc_arc.lock();
@@ -1493,9 +1514,18 @@ pub(super) fn sys_rt_sigaction(
         } else {
             prefetched_frame_state
         };
-        (old, unused)
+        let siblings = if should_discard_pending {
+            proc.discard_pending(sig);
+            (proc.thread_group.members() > 1).then(|| (proc.pid, Arc::clone(&proc.thread_group)))
+        } else {
+            None
+        };
+        (old, unused, siblings)
     };
     drop(unused_frame_state);
+    if let Some((self_pid, group)) = discard_siblings {
+        crate::process::discard_signal_in_group_siblings(self_pid, &group, sig);
+    }
 
     if !oldact.is_null() {
         let mut b = [0u8; SIGACTION_BYTES];
