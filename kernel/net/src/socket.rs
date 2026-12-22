@@ -1386,57 +1386,32 @@ fn allow_rst(now_ms: u64) -> bool {
 // SYN Cookie SYN-ACK Rate Limiting
 // ============================================================================
 
-/// Maximum SYN-cookie SYN-ACK packets per window period.
-///
-/// SYN cookies generate stateless SYN-ACK responses. Without a
-/// global rate limit, spoofed SYN floods cause the server to reflect SYN-ACKs
-/// to victims (low amplification ~1.2x but still undesirable). 200/sec is
-/// generous enough for legitimate handshakes under load while capping
-/// reflection bandwidth.
-const SYNACK_COOKIE_RATE_LIMIT: u32 = 200;
+/// Both address families share the namespace budget. A single listener
+/// cannot use up its peers' allowance. Rows are admitted at socket birth,
+/// so the fallback adds no allocation under memory pressure.
+const COOKIE_PER_LISTENER: u32 = 2048;
+const COOKIE_PER_NAMESPACE: u32 = 8192;
+const COOKIE_WINDOW_MS: u64 = 1000;
 
-/// SYN-cookie SYN-ACK rate limiting window in milliseconds.
-const SYNACK_COOKIE_RATE_WINDOW_MS: u64 = 1000;
+#[derive(Default)]
+struct CookieWindow {
+    start_ms: u64,
+    used: u32,
+}
 
-/// Token bucket for SYN-cookie SYN-ACK rate limiting.
-static SYNACK_COOKIE_TOKENS: AtomicU32 = AtomicU32::new(SYNACK_COOKIE_RATE_LIMIT);
-
-/// Window start time for SYN-cookie SYN-ACK rate limiter.
-static SYNACK_COOKIE_WINDOW_START: AtomicU64 = AtomicU64::new(0);
-
-/// Check if a SYN-cookie SYN-ACK can be sent (rate limiter).
-///
-/// Token bucket rate limiting for stateless SYN-cookie SYN-ACK
-/// responses to reduce spoofed-source reflection amplification.
-fn allow_syn_cookie_ack(now_ms: u64) -> bool {
-    // Use compare_exchange on window start so only one CPU wins the reset
-    // race, preventing concurrent token refill on SMP (same as allow_rst).
-    // Use AcqRel/Release ordering (same rationale as
-    // allow_challenge_ack) to prevent a second CPU from seeing the new
-    // window but stale zero tokens.
-    let window_start = SYNACK_COOKIE_WINDOW_START.load(Ordering::Acquire);
-    if window_start == 0 || now_ms.saturating_sub(window_start) >= SYNACK_COOKIE_RATE_WINDOW_MS {
-        if SYNACK_COOKIE_WINDOW_START
-            .compare_exchange(window_start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            SYNACK_COOKIE_TOKENS.store(SYNACK_COOKIE_RATE_LIMIT, Ordering::Release);
+impl CookieWindow {
+    fn available(&mut self, now_ms: u64, limit: u32) -> bool {
+        if self.used == 0 || now_ms.saturating_sub(self.start_ms) >= COOKIE_WINDOW_MS {
+            self.start_ms = now_ms;
+            self.used = 0;
         }
+        self.used < limit
     }
+}
 
-    let mut tokens = SYNACK_COOKIE_TOKENS.load(Ordering::Acquire);
-    while tokens > 0 {
-        match SYNACK_COOKIE_TOKENS.compare_exchange_weak(
-            tokens,
-            tokens - 1,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(current) => tokens = current,
-        }
-    }
-    false
+struct NamespaceSockets {
+    count: u64,
+    cookies: CookieWindow,
 }
 
 // ============================================================================
@@ -1979,6 +1954,7 @@ fn fold_ipv6_for_isn(ip6: crate::ipv6::Ipv6Addr) -> Ipv4Addr {
 ///
 /// Both queues are bounded to prevent resource exhaustion from SYN floods.
 struct TcpListenState {
+    cookies: CookieWindow,
     /// Maximum half-open connections (SYN queue size)
     syn_backlog: usize,
     /// Maximum pending accept connections (accept queue size)
@@ -2005,6 +1981,7 @@ impl TcpListenState {
         // Clamp backlog to valid range
         let effective = backlog.clamp(1, TCP_MAX_ACCEPT_BACKLOG);
         Ok(TcpListenState {
+            cookies: CookieWindow::default(),
             syn_backlog: TCP_MAX_SYN_BACKLOG.min(effective),
             accept_backlog: effective,
             tfo_pending: try_new_socket_arc(AtomicU32::new(0))?,
@@ -2019,6 +1996,24 @@ impl TcpListenState {
     #[inline]
     fn total_syn_len(&self) -> usize {
         self.syn_queue.len().saturating_add(self.syn_queue_v6.len())
+    }
+
+    /// The caller holds the listener lock. No path takes it while
+    /// holding per_ns_counts. Charge both counters or neither.
+    fn allow_cookie(&mut self, table: &SocketTable, ns: NamespaceId, now_ms: u64) -> bool {
+        if !self.cookies.available(now_ms, COOKIE_PER_LISTENER) {
+            return false;
+        }
+        let mut counts = table.per_ns_counts.lock();
+        let Some(row) = counts.get_mut(&ns) else {
+            return false;
+        };
+        if !row.cookies.available(now_ms, COOKIE_PER_NAMESPACE) {
+            return false;
+        }
+        self.cookies.used += 1;
+        row.cookies.used += 1;
+        true
     }
 
     /// Enqueue a half-open connection.
@@ -6168,7 +6163,7 @@ pub struct SocketTable {
     /// Active native IPv6 TCP connections keyed by `(ns, local_ip6, local_port, remote_ip6, remote_port)`.
     v6_tcp_conns: Mutex<AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>>,
     /// Per-namespace socket count for quota enforcement
-    per_ns_counts: Mutex<AdmittedMap<NamespaceId, u64>>,
+    per_ns_counts: Mutex<AdmittedMap<NamespaceId, NamespaceSockets>>,
     /// Per-namespace live TCP connection
     /// count. Bound to `tcp_conns` 4-tuple MEMBERSHIP (key.0 == net_ns_id), NOT a
     /// per-socket flag, so the six stale-Weak reapers cannot leak it. A strict
@@ -6177,7 +6172,7 @@ pub struct SocketTable {
     per_ns_conn_counts: Mutex<AdmittedMap<NamespaceId, u32>>,
     /// Per-namespace half-open (SYN-queue)
     /// count, summed across all listeners in the namespace. A strict subset of the
-    /// global half-open cap; root (ns 0) is exempt. Charged/uncharged through
+    /// global half-open cap, including root. Charged/uncharged through
     /// `queue_syn`/`take_syn`. Lock order: `listen.lock` > `per_ns_syn_counts`.
     per_ns_syn_counts: Mutex<AdmittedMap<NamespaceId, u64>>,
     /// Per-namespace aggregate TCP send
@@ -6615,17 +6610,23 @@ impl SocketTable {
     fn try_inc_ns_count(&self, ns_id: NamespaceId) -> Result<(), SocketError> {
         let mut counts = self.per_ns_counts.lock();
         if let Some(count) = counts.get_mut(&ns_id) {
-            if *count >= Self::MAX_SOCKETS_PER_NS {
+            if count.count >= Self::MAX_SOCKETS_PER_NS {
                 return Err(SocketError::QuotaExceeded);
             }
-            *count += 1;
+            count.count += 1;
             return Ok(());
         }
         counts
             .ensure_capacity_for(1)
             .map_err(|_| SocketError::NoMemory)?;
         counts
-            .insert_unique_reserved(ns_id, 1)
+            .insert_unique_reserved(
+                ns_id,
+                NamespaceSockets {
+                    count: 1,
+                    cookies: CookieWindow::default(),
+                },
+            )
             .map_err(|_| SocketError::NoMemory)?;
         Ok(())
     }
@@ -6640,8 +6641,8 @@ impl SocketTable {
     fn dec_ns_count(&self, ns_id: NamespaceId) {
         let mut counts = self.per_ns_counts.lock();
         if let Some(count) = counts.get_mut(&ns_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+            count.count = count.count.saturating_sub(1);
+            if count.count == 0 {
                 counts.remove(&ns_id);
             }
         }
@@ -6658,7 +6659,8 @@ impl SocketTable {
     // corresponding global caps, so both gates must pass (fail-closed) — the
     // per-ns budget never weakens the existing global protection, only refines it.
     //
-    // The ROOT namespace (`NamespaceId(0)`, the host) is EXEMPT: it is bounded
+    // Root is exempt only from the established connection and byte budgets.
+    // The half-open limit also applies to root. Established traffic is bounded
     // only by the global caps. This is deliberate — quotas isolate untrusted
     // tenants (CLONE_NEWNET, ns >= 1) without regressing host connection capacity
     // (a per-ns cap below the global 4096 would otherwise cap a host-only system).
@@ -6673,7 +6675,7 @@ impl SocketTable {
     /// Maximum live TCP connections per NON-root namespace (subset of the
     /// global `TCP_MAX_ACTIVE_CONNECTIONS`).
     pub const MAX_CONNS_PER_NS: u32 = 1024;
-    /// Maximum half-open (SYN-queue) entries per NON-root namespace, summed
+    /// Maximum half-open (SYN-queue) entries per namespace including root, summed
     /// across all listeners (subset of the global half-open limit).
     pub const MAX_HALF_OPEN_PER_NS: u64 = 256;
     /// Maximum aggregate buffered TCP send bytes per NON-root namespace,
@@ -7347,19 +7349,25 @@ impl SocketTable {
         }
     }
 
-    /// Charge one per-namespace half-open (SYN-queue) slot. Returns false
-    /// (caller falls back to stateless SYN cookies) when the tenant is at its cap.
-    /// Root (ns 0) is exempt only from this tenant-fairness counter. Every
-    /// half-open child's object, queue backing, and cached packet remains under
-    /// the global SocketObject/SocketPayload admission gates. Charged in the
-    /// SYN publication transaction and uncharged in `take_syn` / listener close.
+    /// Preserve the final quarter for namespaces with no half-open
+    /// sockets. At global capacity both families retain a stateless path.
+    fn syn_share_full(&self, ns_id: NamespaceId) -> bool {
+        let counts = self.per_ns_syn_counts.lock();
+        let count = counts.get(&ns_id).copied().unwrap_or(0);
+        let global = GLOBAL_HALF_OPEN_COUNT.load(Ordering::Acquire);
+        global >= GLOBAL_MAX_HALF_OPEN
+            || count >= Self::MAX_HALF_OPEN_PER_NS
+            || (count > 0 && global >= GLOBAL_MAX_HALF_OPEN * 3 / 4)
+    }
+
+    /// Recheck after the global reservation. This includes the slot just
+    /// acquired. Caller rolls it back on any failure.
     fn try_inc_ns_syn(&self, ns_id: NamespaceId) -> bool {
-        if ns_id == NamespaceId(0) {
-            return true;
-        }
         let mut counts = self.per_ns_syn_counts.lock();
         if let Some(count) = counts.get_mut(&ns_id) {
-            if *count >= Self::MAX_HALF_OPEN_PER_NS {
+            if *count >= Self::MAX_HALF_OPEN_PER_NS
+                || GLOBAL_HALF_OPEN_COUNT.load(Ordering::Acquire) > GLOBAL_MAX_HALF_OPEN * 3 / 4
+            {
                 return false;
             }
             *count += 1;
@@ -7380,7 +7388,7 @@ impl SocketTable {
     /// listener-close drain, which removes the whole SYN queue under `listen.lock`
     /// and defers the per-ns decrement to the proven `dec_ns_count` safe context.
     fn dec_ns_syn_by(&self, ns_id: NamespaceId, n: u64) {
-        if n == 0 || ns_id == NamespaceId(0) {
+        if n == 0 {
             return;
         }
         let mut counts = self.per_ns_syn_counts.lock();
@@ -7813,7 +7821,7 @@ impl SocketTable {
         );
         table.dec_ns_conn(ns_other);
 
-        // --- J2-2 half-open (SYN) budget: cap, isolation, root exemption, batch drain ---
+        // --- J2-2 half-open budget including root, isolation and batch drain ---
         for _ in 0..SocketTable::MAX_HALF_OPEN_PER_NS {
             assert!(
                 table.try_inc_ns_syn(ns_a),
@@ -7829,16 +7837,12 @@ impl SocketTable {
             "J2-2: ns_b must be independent of ns_a"
         );
         table.dec_ns_syn(ns_b);
-        for _ in 0..(SocketTable::MAX_HALF_OPEN_PER_NS + 8) {
-            assert!(
-                table.try_inc_ns_syn(root),
-                "J2-2: root namespace must be exempt"
-            );
+        for _ in 0..SocketTable::MAX_HALF_OPEN_PER_NS {
+            assert!(table.try_inc_ns_syn(root));
         }
-        assert!(
-            !table.per_ns_syn_counts.lock().contains_key(&root),
-            "J2-2: root must never be tracked in per_ns_syn_counts"
-        );
+        assert!(!table.try_inc_ns_syn(root));
+        table.dec_ns_syn_by(root, SocketTable::MAX_HALF_OPEN_PER_NS);
+        assert!(!table.per_ns_syn_counts.lock().contains_key(&root));
         // Batch drain mirrors the listener-close path; key removed at zero.
         table.dec_ns_syn_by(ns_a, SocketTable::MAX_HALF_OPEN_PER_NS);
         assert!(
@@ -9320,12 +9324,32 @@ impl SocketTable {
         &self,
         listener: &SocketArc,
         key: TcpLookupKey,
+        child: SocketArc,
+    ) -> bool {
+        self.publish_cookie_in(
+            listener,
+            key,
+            child,
+            &self.tcp_conns,
+            Self::conns_retain_accounted,
+        )
+    }
+
+    fn publish_cookie_in<K: Ord + Copy>(
+        &self,
+        listener: &SocketArc,
+        key: K,
         mut child: SocketArc,
+        registry: &Mutex<AdmittedMap<K, SocketWeak>>,
+        prune: impl FnOnce(&Self, &mut AdmittedMap<K, SocketWeak>),
     ) -> bool {
         let mut listen_guard = listener.listen.lock();
         let Some(listen_state) = listen_guard.as_mut() else {
             return false;
         };
+        if listener.is_closed() || listen_state.listener_id != listener.id {
+            return false;
+        }
         if listen_state.accept_queue.len() >= listen_state.accept_backlog
             || listen_state.accept_queue.ensure_capacity_for(1).is_err()
         {
@@ -9337,8 +9361,8 @@ impl SocketTable {
             return false;
         }
 
-        let mut conns = self.tcp_conns.lock();
-        self.conns_retain_accounted(&mut conns);
+        let mut conns = registry.lock();
+        prune(self, &mut conns);
         if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS
             || conns.get(&key).and_then(|weak| weak.upgrade()).is_some()
             || conns.ensure_capacity_for(1).is_err()
@@ -9346,16 +9370,16 @@ impl SocketTable {
             return false;
         }
 
-        if self.try_inc_ns_count(key.0).is_err() {
+        if self.try_inc_ns_count(listener.net_ns_id).is_err() {
             return false;
         }
-        if self.try_inc_ns_conn(key.0).is_err() {
-            self.dec_ns_count(key.0);
+        if self.try_inc_ns_conn(listener.net_ns_id).is_err() {
+            self.dec_ns_count(listener.net_ns_id);
             return false;
         }
         if !listen_state.try_reserve_accept_slot() {
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
             return false;
         }
 
@@ -9367,16 +9391,16 @@ impl SocketTable {
             Ok(id) => id,
             Err(_) => {
                 listen_state.cancel_accept_slot();
-                self.dec_ns_conn(key.0);
-                self.dec_ns_count(key.0);
+                self.dec_ns_conn(listener.net_ns_id);
+                self.dec_ns_count(listener.net_ns_id);
                 return false;
             }
         };
         let Some(unique_child) = Arc::get_mut(&mut child) else {
             self.rollback_unpublished_socket_id(id);
             listen_state.cancel_accept_slot();
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
             return false;
         };
         unique_child.assign_published_id(id);
@@ -9384,15 +9408,15 @@ impl SocketTable {
         if sockets.insert_unique_reserved(id, child.clone()).is_err() {
             self.rollback_unpublished_socket_id(id);
             listen_state.cancel_accept_slot();
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
             return false;
         }
         if !listen_state.publish_accept_reserved(child.clone()) {
             sockets.remove(&id);
             self.rollback_unpublished_socket_id(id);
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
             return false;
         }
         if conns
@@ -9414,8 +9438,8 @@ impl SocketTable {
             dec_active_conn();
             sockets.remove(&id);
             self.rollback_unpublished_socket_id(id);
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
             return false;
         }
 
@@ -14577,10 +14601,13 @@ impl SocketTable {
                 // 2. Global active connection limit is reached (new condition)
                 // SYN cookies require zero per-connection state, providing
                 // graceful degradation instead of silent SYN drops.
-                if force_syn_cookie || listen_state.syn_queue.len() >= listen_state.syn_backlog {
+                if force_syn_cookie
+                    || listen_state.total_syn_len() >= listen_state.syn_backlog
+                    || self.syn_share_full(net_ns_id)
+                {
                     // Rate limit stateless SYN-cookie SYN-ACK
                     // generation to reduce spoofed-source reflection.
-                    if !allow_syn_cookie_ack(now_ms) {
+                    if !listen_state.allow_cookie(self, net_ns_id, now_ms) {
                         return None;
                     }
 
@@ -14902,7 +14929,7 @@ impl SocketTable {
 
                 // Fall back to stateless SYN cookie SYN-ACK
                 // Rate limit fallback SYN-cookie path as well.
-                if !allow_syn_cookie_ack(now_ms) {
+                if !listen_state.allow_cookie(self, net_ns_id, now_ms) {
                     return None;
                 }
                 let cookie_iss = generate_syn_cookie_isn(
@@ -22401,6 +22428,143 @@ impl SocketTable {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // No socket, active slot or namespace connection row is published
+    // until the complete IPv6 tuple and the listener ID have been checked.
+    // Return false for an unrecognized ACK so ordinary RST handling runs.
+    fn complete_cookie_v6(
+        &self,
+        listener: &SocketArc,
+        key: TcpV6ConnKey,
+        header: &TcpHeader,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        now: u64,
+    ) -> bool {
+        let (ns, local, lport, peer, rport) = key;
+        let irs = header.seq_num.wrapping_sub(1);
+        let cookie =
+            crate::tcp::SynCookieV6::new(ns.0, listener.id, (local, lport), (peer, rport), irs);
+        let Some(data) = cookie.validate(now, header.ack_num.wrapping_sub(1)) else {
+            SYN_COOKIES_REJECTED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        SYN_COOKIES_VALIDATED.fetch_add(1, Ordering::Relaxed);
+        let local = crate::ipv6::Ipv6Addr(local);
+        let peer = crate::ipv6::Ipv6Addr(peer);
+        let Ok(child) = SocketState::try_new_arc(
+            0,
+            listener.domain,
+            listener.ty,
+            listener.proto,
+            listener.label,
+            ns,
+        ) else {
+            return true;
+        };
+        if let Some(hooks) = bpf_net_hooks() {
+            if hooks.has_active_cgroup_inet()
+                && !hooks.run_cgroup_inet_ingress(child.cgroup_id, &[], 10, 6)
+            {
+                return true;
+            }
+        }
+        let cc = listener.tcp_congestion();
+        child.set_tcp_congestion(cc);
+        child.inherit_keepalive_from(listener);
+        child.set_timestamp_mode(listener.timestamp_mode());
+        child.set_owner_host_uid(listener.owner_host_uid());
+        child.bind_local_v6(local, lport, false);
+        child.set_remote_v6(peer, rport);
+        if let Some((ifindex, mac)) = ingress_link {
+            child.set_v6_egress_route(ifindex, mac.0);
+        }
+        let mut tcb = TcpControlBlock::new_server(
+            fold_ipv6_for_isn(local),
+            lport,
+            fold_ipv6_for_isn(peer),
+            rport,
+            data.iss,
+            irs,
+        );
+        tcb.set_congestion_algorithm(cc);
+        child.apply_keepalive_to_tcb(&mut tcb);
+        tcb.rcv_wnd = tcb.rcv_wnd.min(u16::MAX as u32);
+        tcb.snd_mss = data.mss;
+        tcb.rcv_mss = data.mss;
+        tcb.cwnd = initial_cwnd(data.mss);
+        tcb.snd_wnd = decode_window(header.window, 0);
+        tcb.snd_wl1 = header.seq_num;
+        tcb.snd_wl2 = header.ack_num;
+        tcb.snd_una = header.ack_num;
+        tcb.state = TcpState::Established;
+        tcb.established_at = now;
+        tcb.last_activity = now;
+        if child.attach_tcp(tcb).is_err() {
+            return true;
+        }
+        // RST before accept must detach this child from its listener
+        // exactly as for a stateful passive open.
+        if let Some(tcp) = child.tcp.lock().as_mut() {
+            tcp.owning_listener_id = Some(listener.id);
+        }
+        if self.publish_cookie_in(
+            listener,
+            key,
+            child,
+            &self.v6_tcp_conns,
+            Self::v6_conns_retain_accounted,
+        ) {
+            self.created.fetch_add(1, Ordering::Relaxed);
+            listener.waiters.wake_all();
+        }
+        true
+    }
+
+    fn cookie_reply_v6(
+        &self,
+        listener: &SocketArc,
+        key: TcpV6ConnKey,
+        client_isn: u32,
+    ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
+        let (ns, local, lport, peer, rport) = key;
+        let now = self.time_wait_now();
+        {
+            let mut guard = listener.listen.lock();
+            let state = guard.as_mut()?;
+            if listener.is_closed()
+                || !listener.is_listening()
+                || state.syn_queue_v6.contains_key(&key)
+                || state.accept_queue.len() >= state.accept_backlog
+                || !state.allow_cookie(self, ns, now)
+            {
+                return None;
+            }
+        }
+        let iss = crate::tcp::SynCookieV6::new(
+            ns.0,
+            listener.id,
+            (local, lport),
+            (peer, rport),
+            client_isn,
+        )
+        .issue(now);
+        let local = crate::ipv6::Ipv6Addr(local);
+        let peer = crate::ipv6::Ipv6Addr(peer);
+        let syn_ack = crate::tcp::build_tcp_segment_v6(
+            local,
+            peer,
+            lport,
+            rport,
+            iss,
+            client_isn.wrapping_add(1),
+            TCP_FLAG_SYN | TCP_FLAG_ACK,
+            TCP_DEFAULT_WINDOW,
+            &[],
+        )
+        .ok()?;
+        SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
+        Some((local, peer, syn_ack))
+    }
+
     fn handle_tcp_v6_segment_on_if_inner(
         &self,
         net_ns_id: NamespaceId,
@@ -22938,8 +23102,12 @@ impl SocketTable {
             return None;
         }
 
-        // No existing connection: check for SYN targeting an AF_INET6 listener.
-        if (header.flags & TCP_FLAG_SYN) != 0 && (header.flags & TCP_FLAG_ACK) == 0 {
+        // Stateful SYN and pure final cookie ACK use the same reuseport
+        // selection. A stateless handshake does not accept early payload.
+        let final_ack = header.flags == TCP_FLAG_ACK && payload.is_empty();
+        let new_syn = header.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST | TCP_FLAG_FIN)
+            == TCP_FLAG_SYN;
+        if new_syn || final_ack {
             let listener = {
                 let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
                     [const { None }; MAX_REUSEPORT_SLOTS];
@@ -22989,9 +23157,23 @@ impl SocketTable {
                     listening[idx].take()
                 }
             };
-            if let Some(listener) = listener {
+            if final_ack
+                && listener.as_ref().is_some_and(|listener| {
+                    self.complete_cookie_v6(
+                        listener,
+                        conn_key,
+                        header,
+                        ingress_link,
+                        self.time_wait_now(),
+                    )
+                })
+            {
+                return None;
+            }
+            if let Some(listener) = listener.filter(|_| new_syn) {
                 let mut listen_guard = listener.listen.lock();
                 let reserved = !listener.is_closed()
+                    && !self.syn_share_full(net_ns_id)
                     && listener.is_listening()
                     && listen_guard
                         .as_mut()
@@ -23100,12 +23282,10 @@ impl SocketTable {
                     if let Some(child) = created_child {
                         self.close(child.id);
                     }
-                    return None;
+                } else {
+                    drop(listen_guard);
                 }
-                drop(listen_guard);
-                // Listener exists but SYN backlog / accept backlog / quota is full:
-                // silently drop SYN (do NOT fall through and emit RST for a listening port!).
-                return None;
+                return self.cookie_reply_v6(&listener, conn_key, header.seq_num);
             }
         }
 
@@ -27873,9 +28053,49 @@ mod tests {
             .listen(&listener, &ctx, CapId::INVALID, 4, true)
             .expect("listen backlog 4");
 
+        // Exhaust A's listener and then its aggregate without allocating
+        // half-open children. B retains its full independent response budget.
+        let ns_a = NamespaceId(8802);
+        let reserve_edge = GLOBAL_MAX_HALF_OPEN * 3 / 4;
+        for _ in 0..reserve_edge {
+            assert!(try_inc_half_open());
+        }
+        assert!(table.try_inc_ns_syn(ns_a));
+        assert!(table.syn_share_full(ns_a));
+        assert!(!table.syn_share_full(ns));
+        assert!(try_inc_half_open());
+        assert!(!table.try_inc_ns_syn(ns_a));
+        dec_half_open();
+        assert!(try_inc_half_open());
+        assert!(table.try_inc_ns_syn(ns));
+        table.dec_ns_syn(ns);
+        table.dec_ns_syn(ns_a);
+        for _ in 0..=reserve_edge {
+            dec_half_open();
+        }
+        assert_eq!(test_get_half_open_count(), 0);
+
+        table.try_inc_ns_count(ns_a).unwrap();
+        for _ in 0..COOKIE_PER_NAMESPACE / COOKIE_PER_LISTENER {
+            let mut other = TcpListenState::try_new(4).unwrap();
+            for _ in 0..COOKIE_PER_LISTENER {
+                assert!(other.allow_cookie(&table, ns_a, 0));
+            }
+            assert!(!other.allow_cookie(&table, ns_a, 0));
+        }
+        let mut next = TcpListenState::try_new(4).unwrap();
+        assert!(!next.allow_cookie(&table, ns_a, 999));
+        assert_eq!(next.cookies.used, 0);
+        assert!(next.allow_cookie(&table, ns, 999));
+        assert!(next.allow_cookie(&table, ns_a, 1000));
+        table.dec_ns_count(ns_a);
+        assert!(!table.per_ns_counts.lock().contains_key(&ns_a));
+        drop(next);
+
         let start_ms = table.time_wait_now();
 
-        let mut accepted_syns = 0usize;
+        let mut replies = 0usize;
+        let mut final_ack = None;
         for i in 0u16..16 {
             let mut peer_octets = [0u8; 16];
             peer_octets[0] = 0x20;
@@ -27903,18 +28123,68 @@ mod tests {
                     TCP_FLAG_SYN | TCP_FLAG_ACK,
                     "reply must be SYN|ACK (never RST on full backlog)"
                 );
-                accepted_syns += 1;
+                replies += 1;
+                final_ack = Some((
+                    peer_ip,
+                    TcpHeader {
+                        seq_num: syn_hdr.seq_num.wrapping_add(1),
+                        ack_num: parsed.seq_num.wrapping_add(1),
+                        flags: TCP_FLAG_ACK,
+                        ..syn_hdr
+                    },
+                ));
             }
         }
+        assert_eq!(replies, 16);
+        assert_eq!(test_get_half_open_count(), 4);
+        let (peer, ack) = final_ack.unwrap();
+        // An ACK with an invalid time slot receives the existing closed-flow
+        // reset. It must not allocate or queue a socket.
+        let old_ack = TcpHeader {
+            ack_num: ack.ack_num.wrapping_add(1 << 7),
+            ..ack
+        };
+        let (_, _, reply) = table
+            .handle_tcp_v6_segment(ns, peer, listen_ip, &old_ack, &[])
+            .unwrap();
         assert_eq!(
-            accepted_syns, 4,
-            "v6 half-open connections must be strictly capped at syn_backlog (4)"
+            crate::tcp::parse_tcp_header(&reply).unwrap().flags,
+            TCP_FLAG_RST
         );
+        assert!(listener.pop_accept_ready().is_none());
+        assert_eq!(table.v6_tcp_conns.lock().len(), 4);
+        assert!(table
+            .handle_tcp_v6_segment(ns, peer, listen_ip, &ack, &[])
+            .is_none());
+        assert_eq!(test_get_half_open_count(), 4);
+        assert_eq!(test_get_active_conn_count(), 1);
+        let child = listener.listen.lock().as_ref().unwrap().accept_queue[0].clone();
+        assert_eq!(child.tcp_state(), Some(TcpState::Established));
+        let rst = TcpHeader {
+            flags: TCP_FLAG_RST,
+            ack_num: 0,
+            ..ack
+        };
+        assert!(table
+            .handle_tcp_v6_segment(ns, peer, listen_ip, &rst, &[])
+            .is_none());
+        assert!(child.is_closed());
+        assert!(listener.pop_accept_ready().is_none());
+        drop(child);
+        assert_eq!(test_get_active_conn_count(), 0);
+        assert_eq!(table.v6_tcp_conns.lock().len(), 4);
         assert_eq!(
             listener.listen.lock().as_ref().unwrap().syn_queue_v6.len(),
             4
         );
-        assert_eq!(table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0), 5);
+        assert_eq!(
+            table
+                .per_ns_counts
+                .lock()
+                .get(&ns)
+                .map_or(0, |row| row.count),
+            5
+        );
 
         // Advance time past TCP_SYN_TIMEOUT_MS and run the timer sweep.
         let expired_ms = start_ms
@@ -27927,7 +28197,11 @@ mod tests {
             "expired v6 half-open entries must be reaped"
         );
         assert_eq!(
-            table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0),
+            table
+                .per_ns_counts
+                .lock()
+                .get(&ns)
+                .map_or(0, |row| row.count),
             1,
             "reaped v6 half-open child sockets must be removed from SocketTable"
         );
@@ -29098,7 +29372,11 @@ mod tests {
             .listen(&listener, &ctx, CapId::INVALID, 8, true)
             .expect("listen");
 
-        let count_before = table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0);
+        let count_before = table
+            .per_ns_counts
+            .lock()
+            .get(&ns)
+            .map_or(0, |row| row.count);
         assert_eq!(count_before, 1);
 
         // Helper to complete a stateful IPv4 passive handshake onto `listener`.
@@ -29260,7 +29538,11 @@ mod tests {
         assert!(unaccepted_sock.tcp.lock().is_none());
         assert!(!table.sockets.read().contains_key(&unaccepted_id));
         assert_eq!(
-            table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0),
+            table
+                .per_ns_counts
+                .lock()
+                .get(&ns)
+                .map_or(0, |row| row.count),
             count_before,
             "unaccepted timed-out child must release per-namespace socket quota"
         );
@@ -30445,17 +30727,32 @@ mod tests {
             assert_eq!(ctl.keepalive_probes_max, 5);
         }
 
-        // 2. IPv4 SYN-cookie child inheritance
-        let cookie_iss = crate::tcp::generate_syn_cookie_isn(
-            table.time_wait_now(),
-            ns.0,
-            Ipv4Addr::LOCALHOST,
-            19_401,
-            Ipv4Addr::LOCALHOST,
-            49_402,
-            2000,
-            2,
-        );
+        // 2. The listener in this namespace can still complete a
+        // stateless open while all shared half-open slots are reserved.
+        assert_eq!(test_get_half_open_count(), 0);
+        for _ in 0..GLOBAL_MAX_HALF_OPEN {
+            assert!(try_inc_half_open());
+        }
+        let cookie_syn = TcpHeader {
+            src_port: 49_402,
+            seq_num: 2000,
+            ..syn_v4
+        };
+        let raw = table
+            .process_tcp_segment(
+                ns,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+                &cookie_syn,
+                &[],
+                &TcpOptions::default(),
+                &mut reply_binding,
+                &mut handshake_committed,
+                &mut ingress_closed,
+            )
+            .expect("v4 cookie SYN-ACK");
+        let cookie_iss = crate::tcp::parse_tcp_header(&raw).unwrap().seq_num;
+        assert_eq!(test_get_half_open_count(), GLOBAL_MAX_HALF_OPEN);
         let cookie_ack = TcpHeader {
             src_port: 49_402,
             dst_port: 19_401,
@@ -30478,6 +30775,10 @@ mod tests {
             &mut committed,
         );
         assert!(committed, "SYN-cookie ACK must commit child");
+        assert_eq!(test_get_half_open_count(), GLOBAL_MAX_HALF_OPEN);
+        for _ in 0..GLOBAL_MAX_HALF_OPEN {
+            dec_half_open();
+        }
         let cookie_child = v4_listener
             .pop_accept_ready()
             .expect("accepted SYN-cookie child");
