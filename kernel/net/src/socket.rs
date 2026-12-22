@@ -616,6 +616,10 @@ pub fn bpf_net_hooks() -> Option<&'static dyn BpfNetHooks> {
 /// - Child namespaces own only devices explicitly added via NetNamespace::add_device/move_device.
 /// - Early boot (hook not yet registered): default to allowing ns_id == 0 only.
 pub trait NetNsDeviceHooks: Send + Sync {
+    /// Return the immutable child namespace charge owner. Implementations
+    /// must only copy the scalar and must never upgrade a namespace handle.
+    fn ns_quota_uid(&self, ns_id: u64) -> Option<u32>;
+
     /// Check if namespace ns_id owns device_index.
     /// Returns true iff the device was added to the namespace via add_device or move_device.
     fn ns_owns_device(&self, ns_id: u64, device_index: u32) -> bool;
@@ -723,6 +727,55 @@ pub fn register_netns_device_hooks(hooks: &'static dyn NetNsDeviceHooks) {
 #[inline]
 fn netns_device_hooks() -> Option<&'static dyn NetNsDeviceHooks> {
     NETNS_DEVICE_HOOKS.get().copied()
+}
+
+/// Only the initial network namespace is exempt. Missing registry entries
+/// share a single fallback budget, including during early boot.
+pub(crate) fn quota_owner(ns: u64) -> Option<u32> {
+    if ns == 0 {
+        return None;
+    }
+    // Standalone net tests use synthetic namespace numbers without a kernel.
+    #[cfg(test)]
+    if netns_device_hooks().is_none() {
+        return Some(u32::try_from(ns).unwrap_or(u32::MAX));
+    }
+    Some(
+        netns_device_hooks()
+            .and_then(|hooks| hooks.ns_quota_uid(ns))
+            .unwrap_or(u32::MAX),
+    )
+}
+
+/// Project non-root usage under the link registry write lock. For a move
+/// omit the old endpoint. A pair in sibling namespaces spends two slots
+/// against one UID. Callers separately enforce the global table size.
+pub(crate) fn link_share_fits(
+    current: impl Iterator<Item = Option<u32>>,
+    additions: [Option<u32>; 2],
+    per_uid: usize,
+    tenant_limit: usize,
+) -> bool {
+    if additions == [None, None] {
+        return true;
+    }
+    let mut tenants = 0;
+    let mut counts = [0usize; 2];
+    for owner in current.chain(additions).flatten() {
+        tenants += 1;
+        if tenants > tenant_limit {
+            return false;
+        }
+        for (index, target) in additions.iter().enumerate() {
+            if *target == Some(owner) {
+                counts[index] += 1;
+                if counts[index] > per_uid {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Single owner predicate for TX device-ownership decisions (used by stack.rs).
