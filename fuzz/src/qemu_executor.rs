@@ -5,11 +5,14 @@
 
 use anyhow::{ensure, Context, Result};
 pub use nilix_syz_fuzzer::disk::Ext3Tools;
-pub use nilix_syz_fuzzer::executor::{CrashInfo, ExecutionResult, QemuExecutor};
+pub use nilix_syz_fuzzer::executor::{
+    CrashInfo, ExecutionResult, QemuExecutor, BASELINE_QEMU_CPU, X86_64_V3_QEMU_CPU,
+};
 pub use nilix_syz_fuzzer::program::{Argument, Syscall, SyscallProgram};
 use std::path::PathBuf;
 
 pub const GUEST_TIMEOUT_SECS: u64 = 900;
+const SHARED_X86_64_V3_CPU: &str = include_str!("../../scripts/ci/qemu-x86-64-v3.cpu");
 
 // Same non-destructive contract validated by the shared program/guest protocol.
 const SYSCALLS: &[u32] = &[
@@ -43,6 +46,7 @@ pub fn configured_executor() -> Result<QemuExecutor> {
         Ext3Tools::default(),
     )
     .context("QEMU executor setup failed; build the guest with make build-syz-kcov")?;
+    let executor = apply_cpu_profile_env(executor)?;
     Ok(
         match (
             std::env::var_os("NILIX_FUZZ_ARTIFACTS"),
@@ -54,6 +58,24 @@ pub fn configured_executor() -> Result<QemuExecutor> {
             (Some(_), Some(_)) => anyhow::bail!("choose one artifact retention mode"),
         },
     )
+}
+
+fn apply_cpu_profile_env(executor: QemuExecutor) -> Result<QemuExecutor> {
+    match std::env::var("QEMU_CPU_PROFILE") {
+        Ok(profile) => apply_cpu_profile(executor, Some(profile.as_str())),
+        Err(std::env::VarError::NotPresent) => apply_cpu_profile(executor, None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("QEMU_CPU_PROFILE must be valid UTF-8")
+        }
+    }
+}
+
+fn apply_cpu_profile(executor: QemuExecutor, profile: Option<&str>) -> Result<QemuExecutor> {
+    match profile.unwrap_or("x86-64-v3") {
+        "x86-64-v3" => executor.with_cpu_model(SHARED_X86_64_V3_CPU.trim()),
+        "baseline" => executor.with_cpu_profile("baseline"),
+        other => anyhow::bail!("QEMU_CPU_PROFILE must be baseline or x86-64-v3, got: {other}"),
+    }
 }
 
 /// count:u8, then (syscall-index:u8, argc:u8, arguments...). Argument tags:
@@ -204,6 +226,12 @@ mod tests {
         let receipt: serde_json::Value =
             serde_json::from_slice(&std::fs::read(retained[0].join("outcome.json")).unwrap())
                 .unwrap();
+        let command: Vec<String> =
+            serde_json::from_slice(&std::fs::read(retained[0].join("qemu-command.json")).unwrap())
+                .unwrap();
+        assert!(command
+            .windows(2)
+            .any(|pair| pair == ["-cpu", SHARED_X86_64_V3_CPU.trim()]));
         assert_eq!(receipt["outcome"], "boot_failure");
         assert_eq!(receipt["guest_began"], false);
         assert!(receipt["classification"]
@@ -245,5 +273,41 @@ mod tests {
             .contains("failed to spawn"));
         assert!(failures[0].join("program.json").is_file());
         assert!(failures[0].join("syz-program.host.bin").is_file());
+    }
+
+    #[test]
+    fn syz_executor_x86_64_v3_matches_shared_cpu_profile_file() {
+        assert_eq!(X86_64_V3_QEMU_CPU, SHARED_X86_64_V3_CPU.trim());
+        let directory = tempfile::tempdir().unwrap();
+        let kernel = directory.path().join("kernel.elf");
+        let firmware = directory.path().join("OVMF.fd");
+        std::fs::write(&kernel, b"kernel").unwrap();
+        std::fs::write(&firmware, b"ovmf").unwrap();
+        let base = QemuExecutor::new(
+            std::path::Path::new("qemu-system-x86_64"),
+            &kernel,
+            Some(&firmware),
+            1,
+            16,
+            Ext3Tools::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            apply_cpu_profile(base.clone(), None).unwrap().cpu_model(),
+            SHARED_X86_64_V3_CPU.trim()
+        );
+        assert_eq!(
+            apply_cpu_profile(base.clone(), Some("x86-64-v3"))
+                .unwrap()
+                .cpu_model(),
+            SHARED_X86_64_V3_CPU.trim()
+        );
+        assert_eq!(
+            apply_cpu_profile(base.clone(), Some("baseline"))
+                .unwrap()
+                .cpu_model(),
+            BASELINE_QEMU_CPU
+        );
+        assert!(apply_cpu_profile(base, Some("invalid")).is_err());
     }
 }
