@@ -262,6 +262,20 @@ impl FileSystem for ProcFs {
         Err(FsError::NotPermitted)
     }
 
+    fn rename_whiteout(
+        &self,
+        _old_parent: &Arc<dyn Inode>,
+        _old_name: &str,
+        _new_parent: &Arc<dyn Inode>,
+        _new_name: &str,
+        _noreplace: bool,
+        _expected_src_ino: u64,
+        _expected_dest_ino: Option<u64>,
+        _context: &crate::topology::MutationContext<'_>,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Err(FsError::NotPermitted)
+    }
+
     fn symlink(
         &self,
         parent: &Arc<dyn Inode>,

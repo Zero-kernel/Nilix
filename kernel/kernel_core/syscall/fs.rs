@@ -4778,7 +4778,7 @@ pub(super) fn sys_unlink(path: *const u8) -> SyscallResult {
 
 // ===== M0-6 slice 2: rename(82) / renameat(264) / renameat2(316) =====
 
-/// renameat2 flags (Linux). Only RENAME_NOREPLACE is implemented this slice.
+/// renameat2 flags (Linux).
 pub(super) const RENAME_NOREPLACE: u32 = 1;
 pub(super) const RENAME_EXCHANGE: u32 = 2;
 pub(super) const RENAME_WHITEOUT: u32 = 4;
@@ -4848,8 +4848,8 @@ pub(super) fn sys_renameat(
     })
 }
 
-/// sys_renameat2(316). RENAME_NOREPLACE + RENAME_EXCHANGE + general dirfd;
-/// WHITEOUT, NOREPLACE|EXCHANGE, or unknown bits => EINVAL.
+/// sys_renameat2(316). RENAME_NOREPLACE + RENAME_EXCHANGE + RENAME_WHITEOUT + general dirfd;
+/// EXCHANGE combined with NOREPLACE/WHITEOUT, or unknown bits => EINVAL.
 pub(super) fn sys_renameat2(
     olddirfd: i32,
     oldp: *const u8,
@@ -4860,14 +4860,16 @@ pub(super) fn sys_renameat2(
     if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
         return Err(SyscallError::EINVAL); // unknown flag bit
     }
-    if flags & RENAME_WHITEOUT != 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    if (flags & RENAME_NOREPLACE) != 0 && (flags & RENAME_EXCHANGE) != 0 {
+    if (flags & RENAME_EXCHANGE) != 0 && (flags & (RENAME_NOREPLACE | RENAME_WHITEOUT)) != 0 {
         return Err(SyscallError::EINVAL);
     }
     if oldp.is_null() || newp.is_null() {
         return Err(SyscallError::EFAULT);
+    }
+    if (flags & RENAME_WHITEOUT) != 0
+        && !crate::process::current_has_root_cap(crate::process::CAP_MKNOD)
+    {
+        return Err(SyscallError::EPERM);
     }
     let ext = get_vfs_extended_callbacks()?;
     with_user_path_str(oldp, |old_str| {
@@ -11828,15 +11830,26 @@ mod vfs_abi_tests {
             Some(Err(SyscallError::EFAULT))
         );
 
-        // renameat2 rejects NOREPLACE|EXCHANGE, WHITEOUT, and unknown bits with EINVAL,
-        // and rejects NULL paths with EFAULT for valid RENAME_EXCHANGE.
+        // renameat2 rejects EXCHANGE|(NOREPLACE|WHITEOUT) and unknown bits with EINVAL,
+        // rejects NULL paths with EFAULT for valid flags, and gates RENAME_WHITEOUT on
+        // CAP_MKNOD (EPERM without capability).
         let p = 0x10000usize as *const u8;
         assert_eq!(
             sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_NOREPLACE | RENAME_EXCHANGE),
             Err(SyscallError::EINVAL)
         );
         assert_eq!(
-            sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_WHITEOUT),
+            sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_EXCHANGE | RENAME_WHITEOUT),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            sys_renameat2(
+                AT_FDCWD,
+                p,
+                AT_FDCWD,
+                p,
+                RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT
+            ),
             Err(SyscallError::EINVAL)
         );
         assert_eq!(
@@ -11846,6 +11859,18 @@ mod vfs_abi_tests {
         assert_eq!(
             sys_renameat2(AT_FDCWD, core::ptr::null(), AT_FDCWD, p, RENAME_EXCHANGE),
             Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            sys_renameat2(AT_FDCWD, core::ptr::null(), AT_FDCWD, p, RENAME_WHITEOUT),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_WHITEOUT),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            sys_renameat2(AT_FDCWD, p, AT_FDCWD, p, RENAME_WHITEOUT | RENAME_NOREPLACE),
+            Err(SyscallError::EPERM)
         );
     }
 }
