@@ -1388,10 +1388,10 @@ fn dispatch_quotactl(fs_key: u64, cmd: u32, id: u32, addr: *mut u8) -> SyscallRe
     }
 
     match subcmd {
-        Q_SYNC => {
-            super::invoke_vfs_shutdown_sync();
-            Ok(0)
-        }
+        // Quota records are updated synchronously in memory (quota.rs).
+        // There is no dirty quota backing to write. The shutdown callback
+        // tears down live FUSE mounts and is reserved for system shutdown.
+        Q_SYNC => Ok(0),
         Q_QUOTAON => {
             if !addr.is_null() {
                 let _ = with_user_path_str(addr as *const u8, |_| Ok(()))?;
@@ -1458,6 +1458,33 @@ fn dispatch_quotactl(fs_key: u64, cmd: u32, id: u32, addr: *mut u8) -> SyscallRe
         }
         _ => Err(SyscallError::EINVAL),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn quota_sync_never_uses_the_shutdown_hook() {
+    use crate::quota::{PRJQUOTA, Q_SYNC, USRQUOTA};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    super::register_vfs_shutdown_sync_callback(|| CALLED.store(true, Ordering::Release));
+    super::invoke_vfs_shutdown_sync();
+    assert!(
+        CALLED.swap(false, Ordering::AcqRel),
+        "shutdown hook was not installed"
+    );
+    for ty in USRQUOTA..=PRJQUOTA {
+        let cmd = (Q_SYNC << 8) | ty;
+        assert_eq!(
+            sys_quotactl(cmd, core::ptr::null(), 0, core::ptr::null_mut()),
+            Ok(0)
+        );
+        assert_eq!(dispatch_quotactl(7, cmd, 0, core::ptr::null_mut()), Ok(0));
+    }
+    assert!(!CALLED.load(Ordering::Acquire));
+    assert_eq!(
+        dispatch_quotactl(7, (Q_SYNC << 8) | 255, 0, core::ptr::null_mut()),
+        Err(SyscallError::EINVAL)
+    );
 }
 
 /// quotactl(179) - manipulate disk quotas.
