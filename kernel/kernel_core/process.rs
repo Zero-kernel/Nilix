@@ -9609,7 +9609,7 @@ pub struct Process {
     /// Reserved child slots not yet committed (prevents concurrent capacity theft).
     pub children_reserved: usize,
 
-    /// Set when reparent_orphans cannot push a child into this process's
+    /// Set when adoption or publication cannot add a child to this process's
     /// children list. Signals sys_wait to perform a PROCESS_TABLE fallback scan.
     pub children_incomplete: bool,
 
@@ -10049,10 +10049,70 @@ impl Process {
             self.kernel_stack_top.as_u64() as usize,
         ))
     }
+
+    // #447: AdmittedVec reservations count from len, not capacity. Every
+    // insertion must leave space for all forks still preparing publication.
+    fn ensure_child_space(&mut self) -> Result<(), ProcessCreateError> {
+        let additional = self
+            .children_reserved
+            .checked_add(1)
+            .ok_or(ProcessCreateError::OutOfMemory)?;
+        self.children
+            .try_reserve(additional)
+            .map_err(|_| ProcessCreateError::OutOfMemory)
+    }
+
+    fn reserve_child(&mut self) -> Result<(), ProcessCreateError> {
+        self.ensure_child_space()?;
+        self.children_reserved += 1;
+        Ok(())
+    }
+
+    pub(crate) fn try_add_child(&mut self, pid: ProcessId) -> Result<(), ProcessCreateError> {
+        self.ensure_child_space()?;
+        self.children
+            .push_reserved(pid)
+            .map_err(|_| ProcessCreateError::OutOfMemory)
+    }
+
+    /// Publication holds PROCESS_TABLE and namespace locks. Never allocate
+    /// here. Fall back to the waiter's table scan on a missing reservation.
+    fn publish_reserved_child(&mut self, pid: ProcessId) {
+        if self.children_reserved == 0 {
+            self.children_incomplete = true;
+            return;
+        }
+        self.children_reserved -= 1;
+        if self.children.push_reserved(pid).is_err() {
+            self.children_incomplete = true;
+        }
+    }
+
+    fn cancel_reserved_child(&mut self) {
+        if self.children_reserved != 0 {
+            self.children_reserved -= 1;
+            if self.children_reserved == 0 {
+                drop(self.children.take_empty_capacity());
+            }
+        }
+    }
+
+    fn retain_children(&mut self, keep: impl FnMut(&ProcessId) -> bool) {
+        if self.children_reserved == 0 {
+            self.children.retain(keep);
+        } else {
+            self.children.retain_capacity(keep);
+        }
+    }
+
+    pub(crate) fn remove_child(&mut self, pid: ProcessId) {
+        self.retain_children(|&child| child != pid);
+    }
+
     /// Prune stale wait entries without losing the fallback for an incomplete
     /// children list. True requests a full-table retry once the list is empty.
     pub(crate) fn prune_stale_wait_children(&mut self, stale: &[ProcessId]) -> bool {
-        self.children.retain(|pid| !stale.contains(pid));
+        self.retain_children(|pid| !stale.contains(pid));
         self.children.is_empty() && self.children_incomplete
     }
 
@@ -14756,24 +14816,14 @@ pub fn reserve_child_slot(ppid: ProcessId) -> Result<(), ProcessCreateError> {
     let table = PROCESS_TABLE.read();
     if let Some(Some(parent_arc)) = table.get(ppid) {
         let mut parent = parent_arc.lock();
-        let needed_capacity = parent.children.len() + parent.children_reserved + 1;
-        let current_capacity = parent.children.capacity();
-        if current_capacity < needed_capacity {
-            let additional = needed_capacity - current_capacity;
-            parent
-                .children
-                .try_reserve(additional)
-                .map_err(|_| ProcessCreateError::OutOfMemory)?;
-        }
-        parent.children_reserved += 1;
+        parent.reserve_child()?;
         Ok(())
     } else {
         Ok(())
     }
 }
 
-/// Commit a previously reserved child slot — push is infallible
-/// because capacity was pre-reserved.
+/// Commit a previously reserved child slot without allocating.
 pub fn commit_child_slot(ppid: ProcessId, child_pid: ProcessId) {
     if ppid == 0 {
         return;
@@ -14781,13 +14831,7 @@ pub fn commit_child_slot(ppid: ProcessId, child_pid: ProcessId) {
     let table = PROCESS_TABLE.read();
     if let Some(Some(parent_arc)) = table.get(ppid) {
         let mut parent = parent_arc.lock();
-        if parent.children_reserved > 0 {
-            parent.children_reserved -= 1;
-        }
-        parent
-            .children
-            .push_reserved(child_pid)
-            .expect("reserved parent child slot disappeared");
+        parent.publish_reserved_child(child_pid);
     }
 }
 
@@ -14799,9 +14843,7 @@ pub fn cancel_child_slot(ppid: ProcessId) {
     let table = PROCESS_TABLE.read();
     if let Some(Some(parent_arc)) = table.get(ppid) {
         let mut parent = parent_arc.lock();
-        if parent.children_reserved > 0 {
-            parent.children_reserved -= 1;
-        }
+        parent.cancel_reserved_child();
     }
 }
 
@@ -14885,13 +14927,7 @@ fn publish_process_with_pid_sources(
                 if ppid > 0 {
                     if let Some(Some(parent_arc)) = table.get(ppid) {
                         let mut parent = parent_arc.lock();
-                        if parent.children_reserved > 0 {
-                            parent.children_reserved -= 1;
-                        }
-                        parent
-                            .children
-                            .push_reserved(pid)
-                            .expect("reserved parent child slot disappeared");
+                        parent.publish_reserved_child(pid);
                     }
                 }
                 slot_guard.commit();
@@ -15215,16 +15251,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     // If reservation fails, return ENOMEM with no cleanup needed.
     if let Some(parent_arc) = parent_process {
         let mut parent = parent_arc.lock();
-        let needed_capacity = parent.children.len() + parent.children_reserved + 1;
-        let current_capacity = parent.children.capacity();
-        if current_capacity < needed_capacity {
-            let additional = needed_capacity - current_capacity;
-            parent
-                .children
-                .try_reserve(additional)
-                .map_err(|_| ProcessCreateError::OutOfMemory)?;
-        }
-        parent.children_reserved += 1;
+        parent.reserve_child()?;
     } else {
         reserve_child_slot(ppid)?;
     }
@@ -21798,6 +21825,37 @@ mod standard_fd_tests {
     }
 
     #[test]
+    fn child_slots_survive_reap_adoption_and_cancellation() {
+        let mut parent = fixture();
+        parent.try_add_child(1).unwrap();
+        for _ in 0..8 {
+            parent.reserve_child().unwrap();
+            assert!(parent.children.capacity() >= parent.children.len() + parent.children_reserved);
+        }
+        parent.remove_child(1);
+        assert!(parent.children.capacity() >= 8);
+        parent.try_add_child(2).unwrap();
+        assert!(parent.children.capacity() >= 9);
+        assert!(!parent.prune_stale_wait_children(&[2]));
+        let capacity = parent.children.capacity();
+        parent.cancel_reserved_child();
+        for pid in 3..10 {
+            parent.publish_reserved_child(pid);
+            assert_eq!(parent.children.capacity(), capacity);
+            assert!(!parent.children_incomplete);
+        }
+        assert_eq!(parent.children.as_slice(), &[3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(parent.children_reserved, 0);
+        parent.reserve_child().unwrap();
+        parent.prune_stale_wait_children(&[3, 4, 5, 6, 7, 8, 9]);
+        parent.cancel_reserved_child();
+        assert_eq!(parent.children.capacity(), 0);
+        parent.publish_reserved_child(10);
+        assert!(parent.children_incomplete);
+        assert_eq!(parent.children.capacity(), 0);
+    }
+
+    #[test]
     fn stale_children_keep_incomplete_table_fallback() {
         let mut process = fixture();
         process.children.try_reserve(1).unwrap();
@@ -25411,7 +25469,7 @@ pub(crate) mod child_creation_test_support {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let (parent_pid, child_pid) = self.pids();
-            self.parent.lock().children.retain(|pid| *pid != child_pid);
+            self.parent.lock().remove_child(child_pid);
             cleanup_unscheduled_process(child_pid);
             cleanup_unscheduled_process(parent_pid);
         }
@@ -26262,6 +26320,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
 
         let children_to_reparent: AdmittedVec<ProcessId>;
+        let children_incomplete;
         let dropped_ptrace_reports: AdmittedVec<PtraceExitReport>;
         let parent_pid: ProcessId;
         let clear_child_tid: u64;
@@ -26408,6 +26467,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 AdmittedVec::new(HeapClass::CoreProcess),
             );
             // take() instead of clone()+clear() — avoids infallible alloc on exit.
+            children_incomplete = proc.children_incomplete;
             children_to_reparent =
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
             // 获取 clear_child_tid 信息用于线程退出通知
@@ -26811,7 +26871,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // (Linux reparents in exit_notify, long before the pid is released).
         // The init-death cascade above has already marked a dying namespace as
         // shutting down, so reaper selection is unchanged.
-        if !children_to_reparent.is_empty() {
+        if children_incomplete {
+            // The cached list can omit children even when nonempty. Scan once
+            // without allocation and revalidate each batch when reparenting.
+            for_each_child_batch(pid, |batch| reparent_orphans(batch, pid, &own_group));
+        } else if !children_to_reparent.is_empty() {
             reparent_orphans(&children_to_reparent, pid, &own_group);
         }
         // Detach any tracees owned by this exiting tracer (gated on the
@@ -27699,6 +27763,29 @@ fn notify_parent_of_group_exit(
     }
     if wake_parent {
         let _ = crate::signal::kernel_kick_published();
+    }
+}
+
+/// Used only after a dying parent stops accepting new adoptions. Never
+/// invoke the callback with the process table or a child PCB held.
+pub(crate) fn for_each_child_batch(pid: ProcessId, mut consume: impl FnMut(&[ProcessId])) {
+    const SCAN: usize = 32;
+    let end = PROCESS_TABLE.read().len();
+    for start in (0..end).step_by(SCAN) {
+        let mut batch = [0; SCAN];
+        let mut n = 0;
+        {
+            let table = PROCESS_TABLE.read();
+            for child in start..(start + SCAN).min(end).min(table.len()) {
+                if child != pid && table[child].as_ref().is_some_and(|p| p.lock().ppid == pid) {
+                    batch[n] = child;
+                    n += 1;
+                }
+            }
+        }
+        if n != 0 {
+            consume(&batch[..n]);
+        }
     }
 }
 
@@ -29269,7 +29356,7 @@ pub fn drain_thread_autoreap() {
             if is_autoreap_leader && parent_pid != 0 {
                 if let Some(parent) = get_process(parent_pid) {
                     let mut p = parent.lock();
-                    p.children.retain(|&c| c != pid);
+                    p.remove_child(pid);
                 }
             }
             cleanup_zombie_with_generation(pid, generation);
@@ -29707,15 +29794,10 @@ fn try_commit_reaper(
         ) {
             return None; // dead/Zombie adopter ⇒ advance the cursor
         }
-        if !adopter_proc.children.contains(&child_pid) {
-            if adopter_proc.children.try_reserve(1).is_ok() {
-                adopter_proc
-                    .children
-                    .push_reserved(child_pid)
-                    .expect("reparent child reservation disappeared");
-            } else {
-                adopter_proc.children_incomplete = true;
-            }
+        if !adopter_proc.children.contains(&child_pid)
+            && adopter_proc.try_add_child(child_pid).is_err()
+        {
+            adopter_proc.children_incomplete = true;
         }
         if reset_exit_signal {
             let chld = adopter_proc

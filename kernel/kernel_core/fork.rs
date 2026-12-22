@@ -524,18 +524,12 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         child_cpuset_id,
     ) = prepare_fork_identity_or_cleanup(&parent_process, child_pid)?;
     let Some(parent_view_pid) = parent_view_pid else {
-        parent_process
-            .lock()
-            .children
-            .retain(|&pid| pid != child_pid);
+        parent_process.lock().remove_child(child_pid);
         cleanup_partial_child(child_pid);
         return Err(ForkError::NamespaceTranslationFailed);
     };
     if lsm::hook_task_fork(&parent_ctx, &child_ctx).is_err() {
-        parent_process
-            .lock()
-            .children
-            .retain(|&pid| pid != child_pid);
+        parent_process.lock().remove_child(child_pid);
         cleanup_partial_child(child_pid);
         return Err(ForkError::SecurityDenied);
     }
@@ -559,10 +553,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         match crate::process::prepare_scheduler_add_process(Arc::clone(&child_process)) {
             Ok(permit) => permit,
             Err(_) => {
-                parent_process
-                    .lock()
-                    .children
-                    .retain(|&pid| pid != child_pid);
+                parent_process.lock().remove_child(child_pid);
                 cleanup_partial_child(child_pid);
                 return Err(ForkError::SchedulerAdmissionFailed);
             }
@@ -574,10 +565,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     let mm_fork_reservation = match ForkMmReservation::acquire_waiting(Arc::clone(&parent_mm)) {
         Ok(resv) => resv,
         Err(error) => {
-            parent_process
-                .lock()
-                .children
-                .retain(|&pid| pid != child_pid);
+            parent_process.lock().remove_child(child_pid);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
             return Err(error);
@@ -601,7 +589,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                 is_host_root,
                 has_cap_admin,
             ) {
-                parent.children.retain(|&pid| pid != child_pid);
+                parent.remove_child(child_pid);
                 drop(parent);
                 drop(scheduler_permit);
                 cleanup_partial_child(child_pid);
@@ -623,7 +611,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         crate::cgroup::attach_task_by_id(target_cgroup_id, child_pid as u64)
     };
     if let Err(cg_err) = attach_res {
-        parent.children.retain(|&pid| pid != child_pid);
+        parent.remove_child(child_pid);
         drop(parent);
         // READY_QUEUE -> child PCB cancellation must run with no parent
         // PCB held (canonical scheduler lock order).
@@ -651,7 +639,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     ) {
         Ok(res) => res,
         Err(error) => {
-            parent.children.retain(|&pid| pid != child_pid);
+            parent.remove_child(child_pid);
             crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(parent);
             drop(scheduler_permit);
@@ -684,7 +672,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     .is_err()
     {
         drop(charge_guard);
-        parent_process.lock().children.retain(|&p| p != child_pid);
+        parent_process.lock().remove_child(child_pid);
         crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
         drop(scheduler_permit);
         cleanup_partial_child(child_pid);
@@ -704,7 +692,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         .is_err()
         {
             drop(charge_guard);
-            parent_process.lock().children.retain(|&p| p != child_pid);
+            parent_process.lock().remove_child(child_pid);
             crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
             cleanup_partial_child(child_pid);
@@ -772,7 +760,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             Ok(staged) => Some(staged),
             Err(err) => {
                 drop(charge_guard);
-                parent_process.lock().children.retain(|&p| p != child_pid);
+                parent_process.lock().remove_child(child_pid);
                 crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
                 drop(scheduler_permit);
                 cleanup_partial_child(child_pid);
@@ -887,7 +875,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                 ) {
                     continue;
                 }
-                if target.children.try_push(child_pid).is_err() {
+                if target.try_add_child(child_pid).is_err() {
                     oom = true;
                     break;
                 }
@@ -897,7 +885,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             if oom {
                 Err(ForkError::MemoryAllocationFailed)
             } else if let Some(final_ppid) = chosen {
-                parent_process.lock().children.retain(|&p| p != child_pid);
+                parent_process.lock().remove_child(child_pid);
                 {
                     let mut child = child_process.lock();
                     child.ppid = final_ppid;
@@ -915,7 +903,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                     crate::event_fd::close_pidfd(pfd.id);
                 }
                 drop(charge_guard);
-                parent_process.lock().children.retain(|&p| p != child_pid);
+                parent_process.lock().remove_child(child_pid);
                 crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
                 drop(scheduler_permit);
                 cleanup_partial_child(child_pid);
@@ -940,9 +928,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             }
             drop(charge_guard);
             if actual_parent_pid == parent_pid {
-                parent_process.lock().children.retain(|&p| p != child_pid);
+                parent_process.lock().remove_child(child_pid);
             } else if let Some(actual_parent) = get_process(actual_parent_pid) {
-                actual_parent.lock().children.retain(|&p| p != child_pid);
+                actual_parent.lock().remove_child(child_pid);
             }
             crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
@@ -1028,10 +1016,7 @@ fn prepare_fork_identity_or_cleanup(
         ))
     })();
     if result.is_err() {
-        parent_process
-            .lock()
-            .children
-            .retain(|&pid| pid != child_pid);
+        parent_process.lock().remove_child(child_pid);
         cleanup_partial_child(child_pid);
     }
     result

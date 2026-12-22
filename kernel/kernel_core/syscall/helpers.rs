@@ -3646,7 +3646,7 @@ pub(super) fn enforce_lsm_task_fork_arcs(
     };
 
     if result.is_err() {
-        parent_arc.lock().children.retain(|&pid| pid != child_pid);
+        parent_arc.lock().remove_child(child_pid);
         let _ = parent_pid;
         cleanup_unscheduled_process(child_pid);
     }
@@ -3682,7 +3682,7 @@ pub(super) fn enforce_lsm_task_fork_with(
         // Rollback: remove child from parent's children list and terminate
         if let Some(parent) = get_process(parent_pid) {
             let mut parent = parent.lock();
-            parent.children.retain(|&pid| pid != child_pid);
+            parent.remove_child(child_pid);
         }
         // Use exit code 128 + signal (SIGSYS=31) to indicate security termination
         // Child was never scheduled — use cleanup_unscheduled_process to
