@@ -49,16 +49,17 @@ hosted tests, QEMU/KVM gates, and security audits rather than assumption.
   32-vCPU SMP CI gate.
 - **Rich storage, filesystems, and networking**: `ext2`/`ext3`/`ext4` (with JBD2,
   `PUNCH_HOLE`, `SEEK_DATA`/`SEEK_HOLE`, `O_DIRECT`, and durability barriers),
-  sparse `ramfs`/`tmpfs` (`O_TMPFILE`, `RENAME_EXCHANGE`), `OverlayFS`, `SquashFS`,
+  sparse `ramfs`/`tmpfs` (`O_TMPFILE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`), `OverlayFS`, `SquashFS`,
   `ISO9660`, `FAT32`, `FUSE`, `VirtIO-FS`, `hugetlbfs`, `procfs`/`sysfs`/`devfs`/`cgroupfs`/`bpffs`/`tracefs`;
   NVMe, AHCI/SATA, VirtIO-blk, USB xHCI Mass Storage, loop, and device-mapper;
   VirtIO-net & e1000 with IPv4/IPv6/TCP/UDP, `AF_UNIX`, `AF_NETLINK`, `AF_PACKET`,
   `AF_VSOCK`, conntrack/firewall, and per-netns routing.
 - **Defense-in-depth security**: generation-checked capabilities, LSM hooks, Landlock,
   IMA, seccomp-BPF (`TSYNC`) & pledge, eBPF (`BPF_PROG_LOAD`/BTF/trampolines),
-  all major Linux namespaces & cgroup v2, NX/W^X, SMEP/SMAP/UMIP, KASLR, hash/HMAC
-  audit, and an Intel VT-d path verified under QEMU Q35 + EDU.
-- **Evidence over claims**: **1,606** count-pinned hosted unit tests per profile,
+  all major Linux namespaces (including multi-extent `user_ns` & idmapped mounts) & cgroup v2,
+  KPTI dual-root CR3 isolation, compiler Retpoline (`-Z retpoline` + ELF coverage oracle),
+  NX/W^X, SMEP/SMAP/UMIP, KASLR, hash/HMAC audit, and an Intel VT-d path verified under QEMU Q35 + EDU.
+- **Evidence over claims**: **1,653** count-pinned hosted unit tests per profile,
   85 discovered `RuntimeTest`s, a 7-dimension KVM Megatest against Debian 13 userspace,
   QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV gates, 11 libFuzzer campaigns,
   and continuous adversarial P0/P1/P2 kernel audits.
@@ -69,15 +70,14 @@ hosted tests, QEMU/KVM gates, and security audits rather than assumption.
 > Nilix OS is under active development (**v1.4.0** stable / **v1.6.0-rc3+** pre-release,
 > official 4-ISO UEFI lineup). It boots and runs real Debian 13 (glibc 2.41) Wayland
 > desktops, OCI containers, and developer workloads under QEMU/KVM, while bare-metal
-> hardware qualification, full KPTI hardware isolation, and production livepatch remain
-> open work.
+> hardware qualification and production livepatch remain open work.
 
 | Area | Where it stands (2026-12) |
 | --- | --- |
 | **Latest releases** | **Nilix OS 1.4.0** (Latest) and **1.6.0-rc3** (Pre-release): Fedora-style 4-ISO UEFI lineup (`all-in-one`, `workstation-gnome`, `kde-plasma`, `server-cli`) + rolling `nkpkg.tar.zst` kernel packages |
-| **Recent kernel work** | Linux 7.x defaults & limits alignment (#370–#373); >256 MiB demand-paged ELF exec & chunked page-cache LRU (#374, #376); nested signal delivery & PTY/TTY job control & CPU itimers (#375, #377); `io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN` (#402); `ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` (#404); unmapped child `user_ns` VFS/`/proc/self` & self `id_map` (#406); `O_DIRECT`, `MAP_HUGETLB` `ENOMEM`, `RENAME_EXCHANGE`, `CLOCK_TAI`, `getcwd` `EFAULT`, `procfs` `EPERM` (#407); sparse `tmpfs` & ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE` (#401); `O_TMPFILE` (#399); `openat2` & `CLOCK_REALTIME` VFS timestamps (#397–#398); cgroup `rmdir` reparenting (#400); `poll`/`select`/DRM flip fixes (#396) |
-| **Verification** | **1,606** count-pinned hosted unit tests per debug/release profile; **85** `RuntimeTest`s; 15-job CI workflow (32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz, ABI layout oracle, VFS fallibility lint) plus dedicated 7-dimension KVM Megatest workflow |
-| **Not qualified yet** | Physical bare-metal & physical VT-d hardware qualification ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), broad bare-metal Wi-Fi/GPU/ACPI power-management drivers, full KPTI dual-root kernel unmapping & compiler retpoline, production livepatch, and deprivileging Ring-0 services |
+| **Recent kernel work** | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)` (#413); `RENAME_WHITEOUT` (#415); compiler Retpoline (`-Z retpoline`) + final-ELF indirect-branch coverage oracle (#416); `ptrace` hardware debug-register watchpoints (`DR0`–`DR3`/`DR6`/`DR7`) (#418); multi-extent `uid_map`/`gid_map` & `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped mounts (#419); POSIX RT queued signals & per-UID `RLIMIT_SIGPENDING` accounting (#420); Linux 7.x defaults & limits alignment (#370–#373); >256 MiB demand-paged ELF exec & chunked page-cache LRU (#374, #376); nested signal delivery & PTY/TTY job control & CPU itimers (#375, #377); `io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN` (#402); `ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` (#404); `O_DIRECT`, `MAP_HUGETLB` `ENOMEM`, `RENAME_EXCHANGE`, `CLOCK_TAI` (#407); sparse `tmpfs` & ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE` (#401); `O_TMPFILE` (#399); `openat2` & `CLOCK_REALTIME` VFS timestamps (#397–#398); cgroup `rmdir` reparenting (#400) |
+| **Verification** | **1,653** count-pinned hosted unit tests per debug/release profile; **85** `RuntimeTest`s; 15-job CI workflow (32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz, Retpoline ELF oracle, ABI layout oracle, VFS fallibility lint) plus dedicated 7-dimension KVM Megatest workflow |
+| **Not qualified yet** | Physical bare-metal & physical VT-d hardware qualification ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), broad bare-metal Wi-Fi/GPU/ACPI power-management drivers, production livepatch, and deprivileging Ring-0 services |
 
 Details: [security status](https://github.com/Zero-kernel/Nilix-docs/blob/main/security-audit-status.md) ·
 [releases](https://github.com/Zero-kernel/Nilix/releases) ·
@@ -93,17 +93,17 @@ complete just because its source files exist.
 | Component | What works | Still missing / not qualified |
 | --- | --- | --- |
 | UEFI and boot | PIE kernel loading/relocation, memory-map handoff, KASLR placement, ACPI >1 GiB, framebuffer/serial console, automatic installed-disk detection on reboot from Live ISO/USB | x86_64 only; broader bare-metal UEFI firmware & early-boot W+X qualification |
-| Memory | Buddy + slab + NUMA + charged fallible containers, chunked page-cache LRU, `kswapd0` reclaim / `kcompactd0` compaction / `bdi-flush` writeback, anonymous & `MAP_SHARED` file mappings (with detached coherence), `MAP_FIXED`/`MAP_FIXED_NOREPLACE`, `mremap` (`MREMAP_MAYMOVE`), `userfaultfd`, `memfd_create` + seals, `MAP_HUGETLB` (2 MiB static pool with fail-closed `ENOMEM`) + `hugetlbfs` + THP (`khugepaged`), swap & OOM killer | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)` (fails closed with `EOPNOTSUPP`), 1 GiB physical hugepage backing, broader physical NUMA topology validation |
-| Process lifecycle | Static & dynamic (`ET_DYN`/`PT_INTERP`/vDSO) ELF, >256 MiB demand-paged exec, `fork`/`vfork`/`clone`/`clone3`, `execve`/`execveat`, `wait4`/`waitid` (`P_ALL`/`P_PID`/`P_PGID`/`P_PIDFD`, `WNOHANG`/`WNOWAIT`/`WUNTRACED`/`WCONTINUED`, `rusage`), `SA_NOCLDWAIT`/`SIGCHLD` `siginfo_t`, `ptrace` (`TRACEME`/`ATTACH`/`SEIZE`, `O_TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` + child auto-attach) | Hardware debug-register watchpoints, obscure `clone3`/rusage edge cases |
-| Threads, signals and timers | Full thread groups (`CLONE_VM`/`SIGHAND`/`THREAD`/`FILES`/`FS`/`PARENT`), `tkill`/`tgkill`/`rt_tgsigqueueinfo`, nested signal delivery, `sigaltstack`, `rt_sigsuspend`/`sigwait`/`rt_sigtimedwait`, FS/GS TLS across SMP migration, `ITIMER_REAL`/`VIRTUAL`/`PROF`, POSIX timers & `clock_*` (`REALTIME`, `MONOTONIC`, `BOOTTIME`, `TAI`, `PROCESS`/`THREAD_CPUTIME_ID`) | Full POSIX real-time queued-signal depth parity across all edge cases |
+| Memory | Buddy + slab + NUMA + charged fallible containers, chunked page-cache LRU, `kswapd0` reclaim / `kcompactd0` compaction / `bdi-flush` writeback, anonymous & `MAP_SHARED` file mappings (with detached coherence), `MAP_FIXED`/`MAP_FIXED_NOREPLACE`, `mremap` (`MREMAP_MAYMOVE`, `MREMAP_FIXED`, `MREMAP_DONTUNMAP`), `userfaultfd`, `memfd_create` + seals, `MAP_HUGETLB` (2 MiB static pool with fail-closed `ENOMEM`) + `hugetlbfs` + THP (`khugepaged`), swap & OOM killer | 1 GiB physical hugepage backing, broader physical NUMA topology validation |
+| Process lifecycle | Static & dynamic (`ET_DYN`/`PT_INTERP`/vDSO) ELF, >256 MiB demand-paged exec, `fork`/`vfork`/`clone`/`clone3`, `execve`/`execveat`, `wait4`/`waitid` (`P_ALL`/`P_PID`/`P_PGID`/`P_PIDFD`, `WNOHANG`/`WNOWAIT`/`WUNTRACED`/`WCONTINUED`, `rusage`), `SA_NOCLDWAIT`/`SIGCHLD` `siginfo_t`, `ptrace` (`TRACEME`/`ATTACH`/`SEIZE`, `O_TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` + child auto-attach, x86_64 hardware debug-register breakpoints & watchpoints `DR0`–`DR3`/`DR6`/`DR7`) | Obscure `clone3`/`ptrace`/`rusage` edge cases |
+| Threads, signals and timers | Full thread groups (`CLONE_VM`/`SIGHAND`/`THREAD`/`FILES`/`FS`/`PARENT`), `tkill`/`tgkill`/`rt_sigqueueinfo`/`rt_tgsigqueueinfo`, POSIX real-time queued signals (`SIGRTMIN..SIGRTMAX` FIFO + `siginfo_t` payloads, `SI_MESGQ`, `signalfd` `SI_TIMER`/FIFO rollback) with per-UID `RLIMIT_SIGPENDING` accounting, nested signal delivery, `sigaltstack`, `rt_sigsuspend`/`sigwait`/`rt_sigtimedwait`, FS/GS TLS across SMP migration, `ITIMER_REAL`/`VIRTUAL`/`PROF`, POSIX timers & `clock_*` (`REALTIME`, `MONOTONIC`, `BOOTTIME`, `TAI`, `PROCESS`/`THREAD_CPUTIME_ID`) | Niche timer notification edge cases (e.g., `SIGEV_THREAD` userspace timer threads) |
 | Scheduler and SMP | Per-CPU EEVDF scheduler, wakeup preemption, `WF_SYNC` IPC affinity, work stealing, affinity/cpuset, APIC/IPI/TLB shootdown, RCU, multi-CPU `/proc/stat` (`USER_HZ=100`) & `/proc/schedstat`, 4-vCPU & 32-vCPU SMP CI gates | Long-duration bare-metal high-core thermal/scalability qualification; 64-CPU boot remains a reject ceiling |
 
 ### IPC, files, storage and networking
 
 | Component | What works | Still missing / not qualified |
 | --- | --- | --- |
-| IPC and async I/O | Capability-backed pipes, `epoll`/`poll`/`ppoll`/`select`/`pselect6`, `eventfd`/`timerfd`/`signalfd`/`pidfd`, SysV IPC (`shm`/`sem`/`msg`), `flock`/`fcntl` locks/leases, `futex` (`WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/bitsets/PI-futex/`futex_waitv` + robust lists), `io_uring` (`READ`/`WRITE`/`POLL`/`OPENAT`/`STATX`/`FSYNC`/`SOCKET`/`CONNECT`/`ACCEPT`/`SEND`/`RECV`/`EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`) | Full `io_uring` SQPOLL / registered-buffer / fixed-file opcode parity; POSIX message queues (`mq_*`) |
-| VFS and filesystems | `ext2`/`ext3`/`ext4` (JBD2, dir rename, `S_IFSOCK`, `PUNCH_HOLE`, `SEEK_DATA`/`SEEK_HOLE`, `O_DIRECT`, `fsync`/`fdatasync`/`sync_file_range`), sparse `ramfs`/`tmpfs` (`O_TMPFILE`, `RENAME_EXCHANGE`, `O_DIRECT`), `OverlayFS`, `SquashFS`, `ISO9660`, `FAT32`, `FUSE`, `VirtIO-FS`, `hugetlbfs`, `procfs`/`sysfs`/`devfs`/`devpts`/`cgroupfs`/`bpffs`/`tracefs`; `openat2` (`RESOLVE_BENEATH`/`IN_ROOT`/`NO_SYMLINKS`/`CACHED`), `inotify`/`fanotify`, xattrs, POSIX ACLs, full PTY/TTY job control (`SIGTTIN`/`SIGTTOU`/`TOSTOP`, `tcdrain`, `TIOCOUTQ`) | `RENAME_WHITEOUT`, Btrfs/XFS/NFS/SMB, power-loss bare-metal filesystem crash certification |
+| IPC and async I/O | Capability-backed pipes, `epoll`/`poll`/`ppoll`/`select`/`pselect6`, `eventfd`/`timerfd`/`signalfd`/`pidfd`, SysV IPC (`shm`/`sem`/`msg`), POSIX message queues (`mq_open`/`mq_unlink`/`mq_timedsend`/`mq_timedreceive`/`mq_notify` with `SI_MESGQ`/`mq_getsetattr`), `flock`/`fcntl` locks/leases, `futex` (`WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/bitsets/PI-futex/`futex_waitv` + robust lists), `io_uring` (`SQPOLL`, `REGISTER_BUFFERS`/`READ_FIXED`/`WRITE_FIXED`, `REGISTER_FILES`/`IOSQE_FIXED_FILE`, multishot `ACCEPT`/`RECV` & provided buffer rings, `READ`/`WRITE`/`POLL`/`OPENAT`/`STATX`/`FSYNC`/`SOCKET`/`CONNECT`/`ACCEPT`/`SEND`/`RECV`/`EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`) | Remaining `io_uring` opcodes (e.g., `SEND_ZC`, `URING_CMD`, `FUTEX_WAIT`) and niche IPC edge cases |
+| VFS and filesystems | `ext2`/`ext3`/`ext4` (JBD2, dir rename, `S_IFSOCK`, `PUNCH_HOLE`, `SEEK_DATA`/`SEEK_HOLE`, `O_DIRECT`, `fsync`/`fdatasync`/`sync_file_range`), sparse `ramfs`/`tmpfs` (`O_TMPFILE`, `RENAME_EXCHANGE`, `RENAME_WHITEOUT`, `O_DIRECT`), `OverlayFS`, `SquashFS`, `ISO9660`, `FAT32`, `FUSE`, `VirtIO-FS`, `hugetlbfs`, `procfs`/`sysfs`/`devfs`/`devpts`/`cgroupfs`/`bpffs`/`tracefs`; `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped mounts, `openat2` (`RESOLVE_BENEATH`/`IN_ROOT`/`NO_SYMLINKS`/`CACHED`), `inotify`/`fanotify`, xattrs, POSIX ACLs, full PTY/TTY job control (`SIGTTIN`/`SIGTTOU`/`TOSTOP`, `tcdrain`, `TIOCOUTQ`) | Btrfs/XFS/NFS/SMB, power-loss bare-metal filesystem crash certification |
 | Storage and devices | Owned BIO/completion, `mq-deadline`, **NVMe**, **AHCI/SATA**, **VirtIO-blk**, **USB xHCI Mass Storage (BOT)**, loop devices, device-mapper (`dm`), GPT/MBR partition parsing; VirtIO-GPU & DRM/KMS (atomic flip events), UEFI framebuffer, USB xHCI HID & PS/2 `evdev`, audio | Broad bare-metal vendor GPU/Wi-Fi/NVMe-multipath/ACPI S3 suspend drivers |
 | Networking | `virtio-net` & `e1000`, Ethernet/ARP/IPv4/IPv6/ICMP/UDP/TCP, `AF_UNIX` (`SCM_RIGHTS`/`SCM_CREDENTIALS`), `AF_NETLINK` (`ROUTE`/`AUDIT`/`KOBJECT_UEVENT`), `AF_PACKET`, `AF_VSOCK`, `sendmsg`/`recvmsg` cmsgs & `SO_TIMESTAMP*`, conntrack + default-DROP firewall, per-netns routing/veth/loopback & `sys_move_net_device` | Full `nftables`/Netfilter table parity, hardware NIC offloads, wireless stack |
 
@@ -111,9 +111,9 @@ complete just because its source files exist.
 
 | Component | What works | Still missing / not qualified |
 | --- | --- | --- |
-| Namespaces and cgroups | `PID`/`mount`/`UTS`/`IPC`/`net`/`user` (including unmapped child self-`/proc/self/*` & creator-authenticated single-extent `uid_map`/`gid_map` + CVE-2014-8989 `setgroups=deny`)/`cgroup`/`time` namespaces; **cgroup v2** hierarchy, delegation, CPU/memory/PIDs/I/O/files/ports controllers, `rmdir` charge reparenting; BusyBox OCI container gate | Full rootless OCI runtime edge cases (userns-mapped idmapped mounts) |
+| Namespaces and cgroups | `PID`/`mount`/`UTS`/`IPC`/`net`/`user` (multi-extent `uid_map`/`gid_map` up to 340 extents, unmapped child `/proc/self/*`, parent-ns `CAP_SETUID`/`CAP_SETGID` mapping, CVE-2014-8989 `setgroups=deny`, and `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped mounts)/`cgroup`/`time` namespaces; **cgroup v2** hierarchy, delegation, CPU/memory/PIDs/I/O/files/ports controllers, `rmdir` charge reparenting; BusyBox OCI container gate | Broader rootless OCI runtime integration edge cases (e.g., nested overlay-on-idmap) |
 | Capabilities, LSM, seccomp and eBPF | Generation-checked capabilities, LSM hooks, **Landlock**, **IMA**, **seccomp-BPF** (`SECCOMP_FILTER_FLAG_TSYNC`) & `pledge`, **eBPF** (`BPF_PROG_LOAD`, BTF load, maps, trampolines) | Full upstream eBPF verifier/JIT helper breadth |
-| Memory hardening and VT-d | NX/W^X/guard pages/SMEP/SMAP/UMIP, KASLR, RNG/CSPRNG/kptr, exact usercopy exception-table recovery; Intel VT-d DMAR boot wiring + Q35/EDU translated DMA/MSI/invalidation/quarantine/reuse tested under QEMU | Full KPTI dual-root kernel unmapping, compiler retpoline, physical bare-metal VT-d ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), MSI-X / multi-unit RMRR |
+| Memory hardening and VT-d | **KPTI dual-root user/kernel CR3 isolation** (verified by the QEMU `mitigation` gate), **compiler Retpoline** (`-Z retpoline` + final-ELF indirect-branch coverage oracle enforcing zero unexpected unmitigated indirect branches outside the audited assembly allowlist), NX/W^X/guard pages/SMEP/SMAP/UMIP, KASLR, RNG/CSPRNG/kptr, exact usercopy exception-table recovery; Intel VT-d DMAR boot wiring + Q35/EDU translated DMA/MSI/invalidation/quarantine/reuse tested under QEMU | Physical bare-metal VT-d ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), MSI-X / multi-unit RMRR, and bare-metal CPU microarchitectural mitigation qualification |
 | Livepatch and observability | Hash/HMAC audit, `tracefs` kprobes/function_graph, profiler/watchdog/serial kdump; livepatch experimental parser/signature/lifecycle code retained with fail-closed `ENOSYS` | Production livepatch hooks/keys/SMP rollback; durable remote audit backend |
 
 ### Userspace and tooling
@@ -121,7 +121,7 @@ complete just because its source files exist.
 | Component | What works | Still missing / not qualified |
 | --- | --- | --- |
 | Userspace and distribution | Static musl & dynamic **GNU/glibc 2.41** (Debian 13 Trixie `amd64`), Wayland desktops (**GNOME Shell 48**, **KDE Plasma 6**, **Weston 14**), Firefox ESR, BusyBox OCI containers, Node.js, Rust, declarative `nilixctl` & rolling `nkpkg` packages, 4-ISO official release lineup with built-in rescue disk | Broader desktop/server application matrix, bare-metal installer hardware coverage, deprivileged userspace personality |
-| Tests and fuzzing | 1,606 hosted unit tests (debug + release), 85 `RuntimeTest`s, 7-dimension KVM Megatest, QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV gates, 11 libFuzzer campaigns, ABI layout oracle, VFS fallibility lint | Bare-metal hardware lab CI, 7-profile full stress-v2 acceptance, continuous thermal/performance baselines |
+| Tests and fuzzing | 1,653 hosted unit tests (debug + release), 85 `RuntimeTest`s, 7-dimension KVM Megatest, QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV gates, 11 libFuzzer campaigns, Retpoline ELF oracle, ABI layout oracle, VFS fallibility lint | Bare-metal hardware lab CI, 7-profile full stress-v2 acceptance, continuous thermal/performance baselines |
 
 The [full roadmap](https://github.com/Zero-kernel/Nilix-docs/blob/main/roadmap.md#4-kernel-composition) covers all **25 kernel library
 crates**, threat boundaries, and design documentation. The [VT-d matrix](https://github.com/Zero-kernel/Nilix-docs/blob/main/vtd-support-matrix.md) and
@@ -231,7 +231,7 @@ make boot-check             # local QEMU runtime self-test gate
 make test-strict            # single-CPU strict gate on x86-64-v3
 make test-strict-smp4 QEMU_CPU_PROFILE=baseline  # four CPUs on the original model
 make lint                   # source lints, VFS fallibility check, Linux ABI layout oracle
-make test-hosted-subcrates  # all 1,606 hosted kernel sub-crate unit tests
+make test-hosted-subcrates  # all 1,653 hosted kernel sub-crate unit tests
 make build-musl-test        # dedicated musl image
 make musl-check             # x86-64-v3 and an AVX2 register check across a syscall
 make musl-check QEMU_CPU_PROFILE=baseline  # requires baseline-built musl
@@ -247,12 +247,12 @@ for `amd64v3` can use instructions such as BMI1's `ANDN` before `main` and needs
 
 ```sh
 bash scripts/ci/entrypoint.sh quality     # lint, ABI layout oracle, Python harness tests, Ext3 fixture
-bash scripts/ci/entrypoint.sh hosted      # 1,606 hosted kernel sub-crate unit tests
-bash scripts/ci/entrypoint.sh build       # kernel image and usercopy exception-table check
+bash scripts/ci/entrypoint.sh hosted      # 1,653 hosted kernel sub-crate unit tests
+bash scripts/ci/entrypoint.sh build       # kernel image, Retpoline ELF oracle, and usercopy exception-table check
 bash scripts/ci/entrypoint.sh runtime     # boot, runtime and 4-CPU SMP guests
 bash scripts/ci/entrypoint.sh smp-32      # 32-vCPU SMP guest gate
 bash scripts/ci/entrypoint.sh musl        # baseline on 1 and 4 CPUs, v3 on 4 CPUs
-bash scripts/ci/entrypoint.sh mitigation  # KPTI/W^X mitigation probe gate
+bash scripts/ci/entrypoint.sh mitigation  # KPTI/Retpoline/W^X mitigation probe gate
 bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 ```
 
@@ -267,7 +267,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 | Measure | Count |
 | --- | --- |
 | Kernel library crates | **25** (`kernel/*/Cargo.toml`) plus UEFI `bootloader` and `kernel` binary |
-| Hosted unit tests | **1,606** exact-count-pinned tests per debug/release profile, plus `CpuLocal` doctests and 3 test-code compile checks |
+| Hosted unit tests | **1,653** exact-count-pinned tests per debug/release profile, plus `CpuLocal` doctests and 3 test-code compile checks |
 | Runtime tests discovered | **85** `RuntimeTest` implementations (`NILIX_TEST_TOTAL=85`) |
 | KVM Megatest | **7** dimensions on Debian 13 (glibc 2.41) userspace |
 | Stress-v2 profiles | **7**, 900 seconds each |
@@ -275,7 +275,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 
 | Workflow | When | Coverage |
 | --- | --- | --- |
-| `CI` | Push/PR to `main`; manual | REUSE license, quality (lint, VFS fallibility, ABI layout oracle, harness tests), rustfmt/clippy, hosted debug/release (1,606 tests each), fuzz tools, kernel build & usercopy, QEMU boot/SMP, 32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz smoke; change-based job selection with unified `CI result` |
+| `CI` | Push/PR to `main`; manual | REUSE license, quality (lint, VFS fallibility, ABI layout oracle, harness tests), rustfmt/clippy, hosted debug/release (1,653 tests each), fuzz tools, kernel build (with Retpoline ELF oracle) & usercopy, QEMU boot/SMP, 32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz smoke; change-based job selection with unified `CI result` |
 | `Megatest & Regression Gate` | Push/PR to `main`; Sunday 05:00 UTC; manual | 7-dimension KVM Megatest (Dims 1–7) exercising real Debian 13 glibc 2.41 userspace, filesystems, networking, containers, and regressions |
 | `Performance measurements` | PR (path-filtered); manual | Kernel microbenchmark tracking |
 | `Extended tests` | Sunday 03:00 UTC; manual | Ubuntu 22.04/24.04, extended SMP, Ext3/JBD2, seven 900-second stress profiles, IOMMU compatibility |
@@ -292,7 +292,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 2. **Physical bare-metal & VT-d qualification**: validate real x86_64 hardware boot, physical
    Intel VT-d ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), NVMe/AHCI/USB storage,
    and bare-metal graphics/networking.
-3. **Security hardening closure**: full KPTI dual-root kernel unmapping, compiler retpoline,
+3. **Security hardening closure**: bare-metal KPTI/mitigation hardware qualification,
    production livepatch hooks/keys/SMP rollback, and fresh full-audit streaks.
 4. **Long-term architecture**: broader driver ecosystem, full 7-profile stress-v2 acceptance,
    and deprivileged userspace service isolation.

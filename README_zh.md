@@ -46,16 +46,17 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
   工作窃取、亲和性与 cpuset、APIC/IPI/TLB 击落、RCU 以及 32 vCPU SMP CI 门禁。
 - **丰富的存储、文件系统与网络栈**：`ext2`/`ext3`/`ext4`（含 JBD2、`PUNCH_HOLE`、
   `SEEK_DATA`/`SEEK_HOLE`、`O_DIRECT` 与持久化屏障）、稀疏 `ramfs`/`tmpfs`（`O_TMPFILE`、
-  `RENAME_EXCHANGE`）、`OverlayFS`、`SquashFS`、`ISO9660`、`FAT32`、`FUSE`、`VirtIO-FS`、
+  `RENAME_EXCHANGE`、`RENAME_WHITEOUT`）、`OverlayFS`、`SquashFS`、`ISO9660`、`FAT32`、`FUSE`、`VirtIO-FS`、
   `hugetlbfs`、`procfs`/`sysfs`/`devfs`/`cgroupfs`/`bpffs`/`tracefs`；支持 NVMe、
   AHCI/SATA、VirtIO-blk、USB xHCI 大容量存储、loop 与 device-mapper；支持 VirtIO-net 与
   e1000，内置 IPv4/IPv6/TCP/UDP、`AF_UNIX`、`AF_NETLINK`、`AF_PACKET`、`AF_VSOCK`、
   连接跟踪/默认 DROP 防火墙及每 netns 路由。
 - **纵深安全架构**：带 generation 校验的 capability、LSM 钩子、Landlock、IMA、
   seccomp-BPF（含 `TSYNC`）与 pledge、eBPF（`BPF_PROG_LOAD`/BTF/trampoline）、
-  主流 Linux namespace 与 cgroup v2、NX/W^X、SMEP/SMAP/UMIP、KASLR、hash/HMAC 审计，
-  以及在 QEMU Q35 + EDU 上验证过的 Intel VT-d 路径。
-- **以证据代替宣称**：每个 profile **1,606** 个计数锁定的 hosted 单元测试、85 个已发现
+  主流 Linux namespace（含多段 `user_ns` 与 idmapped 挂载）与 cgroup v2、KPTI 双根 CR3 隔离、
+  编译器 Retpoline（`-Z retpoline` 与最终 ELF 覆盖率门禁）、NX/W^X、SMEP/SMAP/UMIP、KASLR、
+  hash/HMAC 审计，以及在 QEMU Q35 + EDU 上验证过的 Intel VT-d 路径。
+- **以证据代替宣称**：每个 profile **1,653** 个计数锁定的 hosted 单元测试、85 个已发现
   `RuntimeTest`、基于 Debian 13 用户态的 7 维度 KVM Megatest、QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV
   门禁、11 个 libFuzzer 目标以及持续进行的对抗性 P0/P1/P2 内核审计。
 
@@ -64,15 +65,14 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
 > [!NOTE]
 > Nilix OS 正处于活跃开发阶段（最新稳定版 **v1.4.0** / 最新预发布版 **v1.6.0-rc3+**，
 > 提供官方 4-ISO UEFI 发行矩阵）。在 QEMU/KVM 下已可运行完整的 Debian 13（glibc 2.41）
-> Wayland 桌面、OCI 容器及开发工具链；物理裸机硬件验收、完整 KPTI 硬件隔离与生产级
-> livepatch 仍属后续工作。
+> Wayland 桌面、OCI 容器及开发工具链；物理裸机硬件验收与生产级 livepatch 仍属后续工作。
 
 | 方面 | 现状（2026-12） |
 | --- | --- |
 | **最新版本** | **Nilix OS 1.4.0**（Latest）与 **1.6.0-rc3**（Pre-release）：Fedora 风格 4-ISO UEFI 官方矩阵（`all-in-one`、`workstation-gnome`、`kde-plasma`、`server-cli`）与滚动 `nkpkg.tar.zst` 内核包 |
-| **近期内核进展** | Linux 7.x 默认值与上限对齐（#370–#373）；>256 MiB 按需分页 ELF exec 与分块页缓存 LRU（#374、#376）；嵌套信号投递、PTY/TTY 作业控制与 CPU itimer（#375、#377）；`io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`（#402）；`ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT`（#404）；未映射子 `user_ns` 的 VFS/`/proc/self` 与自写 `id_map`（#406）；`O_DIRECT`、`MAP_HUGETLB` 零池 `ENOMEM`、`RENAME_EXCHANGE`、`CLOCK_TAI`、`getcwd` `EFAULT` 与 `procfs` `EPERM`（#407）；稀疏 `tmpfs` 与 ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE`（#401）；`O_TMPFILE`（#399）；`openat2` 与 `CLOCK_REALTIME` VFS 时间戳（#397–#398）；cgroup `rmdir` 记账迁移（#400）；`poll`/`select` 与 DRM flip 修复（#396） |
-| **验证矩阵** | debug/release 各 **1,606** 个计数锁定 hosted 单元测试；**85** 个 `RuntimeTest`；15 项 CI 工作流（含 32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz、Linux ABI 布局 oracle 与 VFS 可失败分配静态检查）及独立的 7 维度 KVM Megatest 工作流 |
-| **尚未验收** | 物理裸机与物理 VT-d 硬件验收（[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、更广泛的裸机 Wi-Fi/独显/ACPI 电源管理驱动、完整 KPTI 双根内核解除映射与编译器 retpoline、生产级 livepatch，以及 Ring 0 服务去特权化 |
+| **近期内核进展** | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)`（#413）；`RENAME_WHITEOUT`（#415）；编译器 Retpoline（`-Z retpoline`）与最终 ELF 间接分支覆盖率门禁（#416）；`ptrace` 硬件调试寄存器断点与观察点（`DR0`–`DR3`/`DR6`/`DR7`）（#418）；多段 `uid_map`/`gid_map` 与 `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped 挂载（#419）；POSIX 实时队列信号与按 UID `RLIMIT_SIGPENDING` 记账（#420）；Linux 7.x 默认值与上限对齐（#370–#373）；>256 MiB 按需分页 ELF exec 与分块页缓存 LRU（#374、#376）；嵌套信号投递、PTY/TTY 作业控制与 CPU itimer（#375、#377）；`io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`（#402）；`ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT`（#404）；`O_DIRECT`、`MAP_HUGETLB` 零池 `ENOMEM`、`RENAME_EXCHANGE`、`CLOCK_TAI`（#407）；稀疏 `tmpfs` 与 ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE`（#401）；`O_TMPFILE`（#399）；`openat2` 与 `CLOCK_REALTIME` VFS 时间戳（#397–#398）；cgroup `rmdir` 记账迁移（#400） |
+| **验证矩阵** | debug/release 各 **1,653** 个计数锁定 hosted 单元测试；**85** 个 `RuntimeTest`；15 项 CI 工作流（含 32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz、Retpoline ELF 覆盖率门禁、Linux ABI 布局 oracle 与 VFS 可失败分配静态检查）及独立的 7 维度 KVM Megatest 工作流 |
+| **尚未验收** | 物理裸机与物理 VT-d 硬件验收（[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、更广泛的裸机 Wi-Fi/独显/ACPI 电源管理驱动、生产级 livepatch，以及 Ring 0 服务去特权化 |
 
 详情：[安全状态](https://github.com/Zero-kernel/Nilix-docs/blob/main/security-audit-status.md) ·
 [发行版本](https://github.com/Zero-kernel/Nilix/releases) ·
@@ -87,17 +87,17 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
 | 组件 | 已可用 | 仍缺失 / 尚未验收 |
 | --- | --- | --- |
 | UEFI 与启动 | PIE 内核加载/重定位、内存图交接、KASLR 放置、>1 GiB ACPI 表、framebuffer/串口控制台、Live ISO/USB 重启自动探测并引导已安装本地磁盘 | 仅限 x86_64；更广泛的裸机 UEFI 固件与早期 W+X 转换验收 |
-| 内存管理 | buddy + slab + NUMA + 准入计费容器、分块页缓存 LRU、`kswapd0` 回收 / `kcompactd0` 整理 / `bdi-flush` 脏页回写、匿名与 `MAP_SHARED` 文件映射（含 detached 一致性）、`MAP_FIXED`/`MAP_FIXED_NOREPLACE`、`mremap`（`MREMAP_MAYMOVE`）、`userfaultfd`、`memfd_create` 与 seals、`MAP_HUGETLB`（2 MiB 静态池零页 fail-closed 返回 `ENOMEM`）+ `hugetlbfs` + THP（`khugepaged`）、swap 与 OOM killer | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)`（按 `EOPNOTSUPP` 失败关闭）、1 GiB 物理大页后端、物理 NUMA 拓扑实测 |
-| 进程生命周期 | 静态与动态（`ET_DYN`/`PT_INTERP`/vDSO）ELF、>256 MiB 按需分页 exec、`fork`/`vfork`/`clone`/`clone3`、`execve`/`execveat`、`wait4`/`waitid`（`P_ALL`/`P_PID`/`P_PGID`/`P_PIDFD`、`WNOHANG`/`WNOWAIT`/`WUNTRACED`/`WCONTINUED`、`rusage`）、`SA_NOCLDWAIT`/`SIGCHLD` `siginfo_t`、`ptrace`（`TRACEME`/`ATTACH`/`SEIZE`、`O_TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` 与子进程自动挂载首停） | 硬件调试寄存器断点、少量生僻 `clone3`/rusage 边角语义 |
-| 线程、信号与定时器 | 完整线程组（`CLONE_VM`/`SIGHAND`/`THREAD`/`FILES`/`FS`/`PARENT`）、`tkill`/`tgkill`/`rt_tgsigqueueinfo`、嵌套信号投递、`sigaltstack`、`rt_sigsuspend`/`sigwait`/`rt_sigtimedwait`、SMP 迁移 FS/GS TLS 恢复、`ITIMER_REAL`/`VIRTUAL`/`PROF`、POSIX 定时器与 `clock_*`（`REALTIME`、`MONOTONIC`、`BOOTTIME`、`TAI`、`PROCESS`/`THREAD_CPUTIME_ID`） | 全量 POSIX 实时队列信号深度边角语义 |
+| 内存管理 | buddy + slab + NUMA + 准入计费容器、分块页缓存 LRU、`kswapd0` 回收 / `kcompactd0` 整理 / `bdi-flush` 脏页回写、匿名与 `MAP_SHARED` 文件映射（含 detached 一致性）、`MAP_FIXED`/`MAP_FIXED_NOREPLACE`、`mremap`（`MREMAP_MAYMOVE`、`MREMAP_FIXED`、`MREMAP_DONTUNMAP`）、`userfaultfd`、`memfd_create` 与 seals、`MAP_HUGETLB`（2 MiB 静态池零页 fail-closed 返回 `ENOMEM`）+ `hugetlbfs` + THP（`khugepaged`）、swap 与 OOM killer | 1 GiB 物理大页后端、物理 NUMA 拓扑实测 |
+| 进程生命周期 | 静态与动态（`ET_DYN`/`PT_INTERP`/vDSO）ELF、>256 MiB 按需分页 exec、`fork`/`vfork`/`clone`/`clone3`、`execve`/`execveat`、`wait4`/`waitid`（`P_ALL`/`P_PID`/`P_PGID`/`P_PIDFD`、`WNOHANG`/`WNOWAIT`/`WUNTRACED`/`WCONTINUED`、`rusage`）、`SA_NOCLDWAIT`/`SIGCHLD` `siginfo_t`、`ptrace`（`TRACEME`/`ATTACH`/`SEIZE`、`O_TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` 与子进程自动挂载首停、x86_64 硬件调试寄存器断点与观察点 `DR0`–`DR3`/`DR6`/`DR7`） | 少量生僻 `clone3`/`ptrace`/`rusage` 边角语义 |
+| 线程、信号与定时器 | 完整线程组（`CLONE_VM`/`SIGHAND`/`THREAD`/`FILES`/`FS`/`PARENT`）、`tkill`/`tgkill`/`rt_sigqueueinfo`/`rt_tgsigqueueinfo`、POSIX 实时队列信号（`SIGRTMIN..SIGRTMAX` FIFO 与 `siginfo_t` 载荷保留、`SI_MESGQ`、`signalfd` `SI_TIMER`/FIFO 回滚）与按 UID `RLIMIT_SIGPENDING` 限额记账、嵌套信号投递、`sigaltstack`、`rt_sigsuspend`/`sigwait`/`rt_sigtimedwait`、SMP 迁移 FS/GS TLS 恢复、`ITIMER_REAL`/`VIRTUAL`/`PROF`、POSIX 定时器与 `clock_*`（`REALTIME`、`MONOTONIC`、`BOOTTIME`、`TAI`、`PROCESS`/`THREAD_CPUTIME_ID`） | 少量生僻定时器通知边角语义（如 `SIGEV_THREAD` 用户态定时器线程） |
 | 调度与 SMP | 每 CPU EEVDF 调度器、唤醒抢占、`WF_SYNC` IPC 亲和、工作窃取、亲和性/cpuset、APIC/IPI/TLB 击落、RCU、多核 `/proc/stat`（`USER_HZ=100`）与 `/proc/schedstat`、4 vCPU 与 32 vCPU SMP CI 门禁 | 物理高核数长时热稳定/扩展性实测；64 核启动仍为上限边界 |
 
 ### IPC、文件、存储与网络
 
 | 组件 | 已可用 | 仍缺失 / 尚未验收 |
 | --- | --- | --- |
-| IPC 与异步 I/O | capability 管道、`epoll`/`poll`/`ppoll`/`select`/`pselect6`、`eventfd`/`timerfd`/`signalfd`/`pidfd`、SysV IPC（`shm`/`sem`/`msg`）、`flock`/`fcntl` 锁与 lease、`futex`（`WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/位掩码/PI-futex/`futex_waitv` 与 robust list）、`io_uring`（`READ`/`WRITE`/`POLL`/`OPENAT`/`STATX`/`FSYNC`/`SOCKET`/`CONNECT`/`ACCEPT`/`SEND`/`RECV`/`EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`） | `io_uring` SQPOLL / 注册缓冲区 / fixed-file 全量操作码对齐；POSIX 消息队列（`mq_*`） |
-| VFS 与文件系统 | `ext2`/`ext3`/`ext4`（JBD2、目录重命名、`S_IFSOCK`、`PUNCH_HOLE`、`SEEK_DATA`/`SEEK_HOLE`、`O_DIRECT`、`fsync`/`fdatasync`/`sync_file_range`）、稀疏 `ramfs`/`tmpfs`（`O_TMPFILE`、`RENAME_EXCHANGE`、`O_DIRECT`）、`OverlayFS`、`SquashFS`、`ISO9660`、`FAT32`、`FUSE`、`VirtIO-FS`、`hugetlbfs`、`procfs`/`sysfs`/`devfs`/`devpts`/`cgroupfs`/`bpffs`/`tracefs`；`openat2`（`RESOLVE_BENEATH`/`IN_ROOT`/`NO_SYMLINKS`/`CACHED`）、`inotify`/`fanotify`、xattr、POSIX ACL、完整 PTY/TTY 作业控制（`SIGTTIN`/`SIGTTOU`/`TOSTOP`、`tcdrain`、`TIOCOUTQ`） | `RENAME_WHITEOUT`、Btrfs/XFS/NFS/SMB、裸机真实掉电一致性认证 |
+| IPC 与异步 I/O | capability 管道、`epoll`/`poll`/`ppoll`/`select`/`pselect6`、`eventfd`/`timerfd`/`signalfd`/`pidfd`、SysV IPC（`shm`/`sem`/`msg`）、POSIX 消息队列（`mq_open`/`mq_unlink`/`mq_timedsend`/`mq_timedreceive`/`mq_notify` 含 `SI_MESGQ`/`mq_getsetattr`）、`flock`/`fcntl` 锁与 lease、`futex`（`WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAKE_OP`/位掩码/PI-futex/`futex_waitv` 与 robust list）、`io_uring`（`SQPOLL`、`REGISTER_BUFFERS`/`READ_FIXED`/`WRITE_FIXED`、`REGISTER_FILES`/`IOSQE_FIXED_FILE`、multishot `ACCEPT`/`RECV` 与 provided buffer ring、`READ`/`WRITE`/`POLL`/`OPENAT`/`STATX`/`FSYNC`/`SOCKET`/`CONNECT`/`ACCEPT`/`SEND`/`RECV`/`EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`） | 其余生僻 `io_uring` 操作码（如 `SEND_ZC`、`URING_CMD`、`FUTEX_WAIT`）及少量 IPC 边角语义 |
+| VFS 与文件系统 | `ext2`/`ext3`/`ext4`（JBD2、目录重命名、`S_IFSOCK`、`PUNCH_HOLE`、`SEEK_DATA`/`SEEK_HOLE`、`O_DIRECT`、`fsync`/`fdatasync`/`sync_file_range`）、稀疏 `ramfs`/`tmpfs`（`O_TMPFILE`、`RENAME_EXCHANGE`、`RENAME_WHITEOUT`、`O_DIRECT`）、`OverlayFS`、`SquashFS`、`ISO9660`、`FAT32`、`FUSE`、`VirtIO-FS`、`hugetlbfs`、`procfs`/`sysfs`/`devfs`/`devpts`/`cgroupfs`/`bpffs`/`tracefs`；`mount_setattr(MOUNT_ATTR_IDMAP)` idmapped 挂载、`openat2`（`RESOLVE_BENEATH`/`IN_ROOT`/`NO_SYMLINKS`/`CACHED`）、`inotify`/`fanotify`、xattr、POSIX ACL、完整 PTY/TTY 作业控制（`SIGTTIN`/`SIGTTOU`/`TOSTOP`、`tcdrain`、`TIOCOUTQ`） | Btrfs/XFS/NFS/SMB、裸机真实掉电一致性认证 |
 | 存储与设备 | 所有权化 BIO/完成队列、`mq-deadline`、**NVMe**、**AHCI/SATA**、**VirtIO-blk**、**USB xHCI 大容量存储（BOT）**、loop 设备、device-mapper（`dm`）、GPT/MBR 分区解析；VirtIO-GPU 与 DRM/KMS（原子 flip 事件）、UEFI framebuffer、USB xHCI HID 与 PS/2 `evdev`、音频子系统 | 广泛的裸机厂商独显/Wi-Fi/NVMe 多路径/ACPI S3 休眠驱动 |
 | 网络 | `virtio-net` 与 `e1000`、Ethernet/ARP/IPv4/IPv6/ICMP/UDP/TCP、`AF_UNIX`（`SCM_RIGHTS`/`SCM_CREDENTIALS`）、`AF_NETLINK`（`ROUTE`/`AUDIT`/`KOBJECT_UEVENT`）、`AF_PACKET`、`AF_VSOCK`、`sendmsg`/`recvmsg` 控制消息与 `SO_TIMESTAMP*`、conntrack + 默认 DROP 防火墙、每 netns 路由/veth/loopback 与 `sys_move_net_device` | 完整 `nftables`/Netfilter 表语义、物理网卡硬件卸载、无线协议栈 |
 
@@ -105,9 +105,9 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
 
 | 组件 | 已可用 | 仍缺失 / 尚未验收 |
 | --- | --- | --- |
-| namespace 与 cgroup | `PID`/`mount`/`UTS`/`IPC`/`net`/`user`（含未映射子 `user_ns` 访问 `/proc/self/*`、创建者身份校验单段自写 `uid_map`/`gid_map` 与 CVE-2014-8989 `setgroups=deny`）/`cgroup`/`time` 命名空间；**cgroup v2** 层级、委派、CPU/内存/PID/I/O/FD/端口控制器与 `rmdir` 记账迁移；BusyBox OCI 容器门禁 | rootless OCI 容器边角特性（idmapped mount 等） |
+| namespace 与 cgroup | `PID`/`mount`/`UTS`/`IPC`/`net`/`user`（多段 `uid_map`/`gid_map` 最高 340 段、未映射子 `user_ns` 访问 `/proc/self/*`、父命名空间 `CAP_SETUID`/`CAP_SETGID` 映射、CVE-2014-8989 `setgroups=deny` 及 `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped 挂载）/`cgroup`/`time` 命名空间；**cgroup v2** 层级、委派、CPU/内存/PID/I/O/FD/端口控制器与 `rmdir` 记账迁移；BusyBox OCI 容器门禁 | 更广泛的 rootless OCI 容器集成边角场景（如嵌套 overlay-on-idmap） |
 | capability、LSM、seccomp 与 eBPF | 带 generation 校验的 capability、LSM 钩子、**Landlock**、**IMA**、**seccomp-BPF**（`SECCOMP_FILTER_FLAG_TSYNC`）与 `pledge`、**eBPF**（`BPF_PROG_LOAD`、BTF 加载、maps、trampoline） | 完整上游 eBPF verifier/JIT helper 覆盖广度 |
-| 内存加固与 VT-d | NX/W^X/保护页/SMEP/SMAP/UMIP、KASLR、RNG/CSPRNG/kptr、精确 usercopy 异常表恢复；Intel VT-d DMAR 启动接入与 QEMU Q35/EDU translated DMA/MSI/失效/隔离/复用测试 | 完整 KPTI 双根内核解除映射、编译器 retpoline、物理裸机 VT-d（[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、MSI-X 与多 unit RMRR |
+| 内存加固与 VT-d | **KPTI 双根用户/内核 CR3 隔离**（经 QEMU `mitigation` 门禁验证）、**编译器 Retpoline**（`-Z retpoline` 与最终 ELF 间接分支覆盖率门禁，除已审计汇编白名单外零未缓解间接分支）、NX/W^X/保护页/SMEP/SMAP/UMIP、KASLR、RNG/CSPRNG/kptr、精确 usercopy 异常表恢复；Intel VT-d DMAR 启动接入与 QEMU Q35/EDU translated DMA/MSI/失效/隔离/复用测试 | 物理裸机 VT-d（[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、MSI-X 与多 unit RMRR、物理 CPU 微架构缓解实测 |
 | Livepatch 与可观测性 | hash/HMAC 审计、`tracefs` kprobes/function_graph、profiler/watchdog/串口 kdump；保留 livepatch 实验性解析/签名/生命周期代码并按 `ENOSYS` 失败关闭 | 生产级 livepatch hooks/密钥/SMP 回滚；持久远程审计后端 |
 
 ### 用户态与工具链
@@ -115,7 +115,7 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
 | 组件 | 已可用 | 仍缺失 / 尚未验收 |
 | --- | --- | --- |
 | 用户态与发行版 | 静态 musl 与动态 **GNU/glibc 2.41**（Debian 13 Trixie `amd64`）、Wayland 桌面（**GNOME Shell 48**、**KDE Plasma 6**、**Weston 14**）、Firefox ESR、BusyBox OCI 容器、Node.js、Rust、声明式 `nilixctl` 与滚动 `nkpkg` 包、内置急救盘的官方 4-ISO 发行矩阵 | 更广泛的应用与服务器生态、裸机安装器硬件覆盖、去特权化用户态人格服务 |
-| 测试与 fuzz | debug/release 各 1,606 个 hosted 单元测试、85 个 `RuntimeTest`、7 维度 KVM Megatest、QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV 门禁、11 个 libFuzzer 目标、ABI 布局 oracle、VFS 可失败分配 lint | 物理硬件实验室 CI、7 种 stress-v2 完整验收、持续物理性能/热基线 |
+| 测试与 fuzz | debug/release 各 1,653 个 hosted 单元测试、85 个 `RuntimeTest`、7 维度 KVM Megatest、QEMU boot/SMP/32-vCPU/musl/mitigation/IOMMU/KCOV 门禁、11 个 libFuzzer 目标、Retpoline ELF 覆盖率门禁、ABI 布局 oracle、VFS 可失败分配 lint | 物理硬件实验室 CI、7 种 stress-v2 完整验收、持续物理性能/热基线 |
 
 [完整 roadmap](https://github.com/Zero-kernel/Nilix-docs/blob/main/roadmap.md#4-kernel-composition) 记录了 **25 个内核库 crate**
 的职责与信任边界。[VT-d 支持矩阵](https://github.com/Zero-kernel/Nilix-docs/blob/main/vtd-support-matrix.md) 与
@@ -221,7 +221,7 @@ make boot-check             # 本地 QEMU 运行时自测门禁
 make test-strict            # 默认使用 x86-64-v3 做单核严格测试
 make test-strict-smp4 QEMU_CPU_PROFILE=baseline  # 在原有 CPU 模型上做四核严格测试
 make lint                   # 源码 lint、VFS 可失败分配检查与 Linux ABI 布局 oracle
-make test-hosted-subcrates  # 全部 1,606 个 hosted 内核子 crate 单元测试
+make test-hosted-subcrates  # 全部 1,653 个 hosted 内核子 crate 单元测试
 make build-musl-test        # 独立 musl 镜像
 make musl-check             # 验证 x86-64-v3 和系统调用前后的 AVX2 寄存器值
 make musl-check QEMU_CPU_PROFILE=baseline  # 需要基础指令集版本的 musl
@@ -236,12 +236,12 @@ make musl-check QEMU_CPU_PROFILE=baseline  # 需要基础指令集版本的 musl
 
 ```sh
 bash scripts/ci/entrypoint.sh quality     # lint、ABI 布局 oracle、Python 测试脚本、Ext3 测试镜像
-bash scripts/ci/entrypoint.sh hosted      # 1,606 个 hosted 内核子 crate 单元测试
-bash scripts/ci/entrypoint.sh build       # 内核镜像与 usercopy 异常表检查
+bash scripts/ci/entrypoint.sh hosted      # 1,653 个 hosted 内核子 crate 单元测试
+bash scripts/ci/entrypoint.sh build       # 内核镜像、Retpoline ELF 覆盖率门禁与 usercopy 异常表检查
 bash scripts/ci/entrypoint.sh runtime     # boot、runtime 与 4 CPU SMP guest
 bash scripts/ci/entrypoint.sh smp-32      # 32 vCPU SMP guest 门禁
 bash scripts/ci/entrypoint.sh musl        # 基础 CPU 单核、四核和 v3 四核
-bash scripts/ci/entrypoint.sh mitigation  # KPTI/W^X 缓解探针门禁
+bash scripts/ci/entrypoint.sh mitigation  # KPTI/Retpoline/W^X 缓解探针门禁
 bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 ```
 
@@ -255,7 +255,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 | 指标 | 数量 |
 | --- | --- |
 | 内核库 crate | **25** 个（`kernel/*/Cargo.toml`），另含 UEFI `bootloader` 与 `kernel` 主二进制 |
-| hosted 单元测试 | debug/release 各 **1,606** 个计数锁定测试，另有 `CpuLocal` doctest 与 3 组测试代码编译检查 |
+| hosted 单元测试 | debug/release 各 **1,653** 个计数锁定测试，另有 `CpuLocal` doctest 与 3 组测试代码编译检查 |
 | 发现的运行时测试 | **85** 个 `RuntimeTest` 实现（`NILIX_TEST_TOTAL=85`） |
 | KVM Megatest | 基于 Debian 13（glibc 2.41）用户态的 **7** 维度回归测试 |
 | stress-v2 场景 | **7** 种，每种 900 秒 |
@@ -263,7 +263,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 
 | 工作流 | 触发 | 覆盖 |
 | --- | --- | --- |
-| `CI` | 推送或 PR 到 `main`；手动 | REUSE 许可证、quality（lint、VFS 可失败分配检查、ABI 布局 oracle、测试脚本）、rustfmt/clippy、hosted debug/release（各 1,606 项）、fuzz 工具、内核构建与 usercopy、QEMU boot/SMP、32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz smoke；按改动精准选择任务并汇总为 `CI result` |
+| `CI` | 推送或 PR 到 `main`；手动 | REUSE 许可证、quality（lint、VFS 可失败分配检查、ABI 布局 oracle、测试脚本）、rustfmt/clippy、hosted debug/release（各 1,653 项）、fuzz 工具、内核构建（含 Retpoline ELF 覆盖率门禁）与 usercopy、QEMU boot/SMP、32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz smoke；按改动精准选择任务并汇总为 `CI result` |
 | `Megatest & Regression Gate` | 推送或 PR 到 `main`；每周日 05:00 UTC；手动 | 7 维度 KVM Megatest（Dims 1–7），覆盖真实 Debian 13 glibc 2.41 用户态、文件系统、网络、容器与回归 |
 | `Performance measurements` | PR（路径过滤）；手动 | 内核微基准性能跟踪 |
 | `Extended tests` | 每周日 03:00 UTC；手动 | Ubuntu 22.04/24.04、扩展 SMP、Ext3/JBD2、七种 900 秒压力场景、IOMMU 兼容性 |
@@ -279,7 +279,7 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
    扩展 `io_uring`/eBPF/容器覆盖，推动 1.6.0-rc 迈向正式版。
 2. **物理裸机与 VT-d 硬件验收**：在真实 x86_64 硬件上完成启动、物理 Intel VT-d
    （[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、NVMe/AHCI/USB 存储及裸机图形/网络验收。
-3. **安全加固闭环**：完成 KPTI 双根内核解除映射、编译器 retpoline、生产级 livepatch
+3. **安全加固闭环**：完成物理裸机 KPTI/微架构缓解验收、生产级 livepatch
    hooks/密钥/SMP 回滚与新一轮全量审计。
 4. **长期演进**：更广泛的驱动生态、完整 7 场景 stress-v2 验收以及去特权化用户态服务隔离。
 
