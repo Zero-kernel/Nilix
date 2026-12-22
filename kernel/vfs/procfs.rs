@@ -6484,7 +6484,7 @@ impl Inode for ProcVersionInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let content = "Zero-OS version 0.1.0 (rustc)\n";
+        let content = "Zero-OS version 1.6.0 (rustc) #1 SMP PREEMPT_DYNAMIC Nilix 1.6.0\n";
         read_from_content(content, offset, buf)
     }
 
@@ -12800,6 +12800,7 @@ mod thread_listing_tests {
         let osrelease = proc_fs.lookup(&kernel_dir, "osrelease").expect("osrelease");
         assert_eq!(read_all(&linux_compat), "0\n");
         assert_eq!(read_all(&ostype), "Zero-OS\n");
+        assert_eq!(read_all(&osrelease), "1.6.0\n");
         // Without a privileged caller, sysctl writes fail closed.
         process::set_current_pid(None);
         assert!(matches!(

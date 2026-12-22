@@ -64,7 +64,7 @@ def _get_uefi_components() -> list[tuple[str, str, bool]]:
 
 DEFAULT_BUILD_EPOCH = 1700000000
 DEFAULT_VOLUME_ID = "NILIX_LIVE"
-DEFAULT_VERSION = "1.0.0"
+DEFAULT_VERSION = "1.6.0"
 ISO_FLAVORS = (
     "standard",
     "all-in-one",

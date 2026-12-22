@@ -95,15 +95,26 @@ const fn copy_uts_field(src: &[u8]) -> [u8; 65] {
     out
 }
 
+/// Single source-of-truth native UTS identity constants (shared with
+/// `syscall::sys::DEFAULT_UTS_BYTES` so `uname(2)` and `/proc/sys/kernel/*`
+/// never drift across releases).
+pub const NILIX_UTS_SYSNAME: &[u8] = b"Zero-OS";
+pub const NILIX_UTS_RELEASE: &[u8] = b"1.6.0";
+pub const NILIX_UTS_VERSION: &[u8] = b"#1 SMP PREEMPT_DYNAMIC Nilix 1.6.0";
+pub const NILIX_UTS_NODENAME: &[u8] = b"zero-node";
+pub const NILIX_UTS_DOMAINNAME: &[u8] = b"(none)";
+pub const NILIX_LINUX_COMPAT_RELEASE: &[u8] = b"6.12.0-nilix";
+pub const NILIX_LINUX_COMPAT_VERSION: &[u8] = b"#1 SMP PREEMPT_DYNAMIC Nilix 1.6.0";
+
 impl UtsStrings {
-    /// Initial default strings (`Zero-OS` / `0.6.5` / `zero-node` / `(none)`).
+    /// Initial default strings (`Zero-OS` / `1.6.0` / `zero-node` / `(none)`).
     pub const fn default_init() -> Self {
         Self {
-            sysname: copy_uts_field(b"Zero-OS"),
-            release: copy_uts_field(b"0.6.5"),
-            version: copy_uts_field(b"Security Foundation Phase A"),
-            nodename: copy_uts_field(b"zero-node"),
-            domainname: copy_uts_field(b"(none)"),
+            sysname: copy_uts_field(NILIX_UTS_SYSNAME),
+            release: copy_uts_field(NILIX_UTS_RELEASE),
+            version: copy_uts_field(NILIX_UTS_VERSION),
+            nodename: copy_uts_field(NILIX_UTS_NODENAME),
+            domainname: copy_uts_field(NILIX_UTS_DOMAINNAME),
         }
     }
 }
@@ -284,17 +295,17 @@ impl UtsNamespace {
     }
 
     /// Toggle Linux-compatible `uname(2)` identity (`Linux` / `6.12.0-nilix`)
-    /// vs native Nilix identity (`Zero-OS` / `0.6.5`).
+    /// vs native Nilix identity (`Zero-OS` / `1.6.0`).
     pub fn set_linux_compat(&self, enabled: bool) {
         let mut s = self.strings.write();
         if enabled {
             s.sysname = copy_uts_field(b"Linux");
-            s.release = copy_uts_field(b"6.12.0-nilix");
-            s.version = copy_uts_field(b"#1 SMP PREEMPT_DYNAMIC Nilix");
+            s.release = copy_uts_field(NILIX_LINUX_COMPAT_RELEASE);
+            s.version = copy_uts_field(NILIX_LINUX_COMPAT_VERSION);
         } else {
-            s.sysname = copy_uts_field(b"Zero-OS");
-            s.release = copy_uts_field(b"0.6.5");
-            s.version = copy_uts_field(b"Security Foundation Phase A");
+            s.sysname = copy_uts_field(NILIX_UTS_SYSNAME);
+            s.release = copy_uts_field(NILIX_UTS_RELEASE);
+            s.version = copy_uts_field(NILIX_UTS_VERSION);
         }
         mark_uts_identity_modified();
     }
@@ -472,7 +483,7 @@ mod tests {
         let root = Arc::new(UtsNamespace::new_root());
         assert!(!root.is_linux_compat());
         assert_eq!(field_str(&root.read_strings().sysname), "Zero-OS");
-        assert_eq!(field_str(&root.read_strings().release), "0.6.5");
+        assert_eq!(field_str(&root.read_strings().release), "1.6.0");
 
         let child = clone_uts_namespace(Arc::clone(&root)).expect("clone child uts");
         child.set_linux_compat(true);
@@ -490,6 +501,6 @@ mod tests {
         child.set_linux_compat(false);
         assert!(!child.is_linux_compat());
         assert_eq!(field_str(&child.read_strings().sysname), "Zero-OS");
-        assert_eq!(field_str(&child.read_strings().release), "0.6.5");
+        assert_eq!(field_str(&child.read_strings().release), "1.6.0");
     }
 }

@@ -2581,7 +2581,7 @@ impl KernelPagePermissions {
 fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     uefi::helpers::init(&mut system_table).unwrap();
 
-    info!("Rust Microkernel Bootloader v0.2 (UEFI Boot Menu + Initramfs)");
+    info!("Nilix OS UEFI Bootloader v1.6.0 (UEFI Boot Menu + Initramfs)");
     info!("Initializing...");
 
     // Discover optional `\loader\nilix.cfg` (with fail-safe `.bak` and fallback

@@ -63,13 +63,13 @@ QEMU/KVM 门禁和安全审计作为证据，而非口头宣称。
 ## 当前状态
 
 > [!NOTE]
-> Nilix OS 正处于活跃开发阶段（最新稳定版 **v1.4.0** / 最新预发布版 **v1.6.0-rc3+**，
-> 提供官方 4-ISO UEFI 发行矩阵）。在 QEMU/KVM 下已可运行完整的 Debian 13（glibc 2.41）
+> Nilix OS 正处于活跃开发阶段（当前稳定版 **v1.6.0**，提供官方 4-ISO UEFI 发行矩阵与滚动
+> `nkpkg.tar.zst` 内核更新）。在 QEMU/KVM 下已可运行完整的 Debian 13（glibc 2.41）
 > Wayland 桌面、OCI 容器及开发工具链；物理裸机硬件验收与生产级 livepatch 仍属后续工作。
 
 | 方面 | 现状（2026-12） |
 | --- | --- |
-| **最新版本** | **Nilix OS 1.4.0**（Latest）与 **1.6.0-rc3**（Pre-release）：Fedora 风格 4-ISO UEFI 官方矩阵（`all-in-one`、`workstation-gnome`、`kde-plasma`、`server-cli`）与滚动 `nkpkg.tar.zst` 内核包 |
+| **最新版本** | **Nilix OS 1.6.0**（Stable / Latest）：Fedora 风格 4-ISO UEFI 官方矩阵（`all-in-one`、`workstation-gnome`、`kde-plasma`、`server-cli`）与带签名的滚动 `nkpkg.tar.zst` 内核包 |
 | **近期内核进展** | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)`（#413）；`RENAME_WHITEOUT`（#415）；编译器 Retpoline（`-Z retpoline`）与最终 ELF 间接分支覆盖率门禁（#416）；`ptrace` 硬件调试寄存器断点与观察点（`DR0`–`DR3`/`DR6`/`DR7`）（#418）；多段 `uid_map`/`gid_map` 与 `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped 挂载（#419）；POSIX 实时队列信号与按 UID `RLIMIT_SIGPENDING` 记账（#420）；Linux 7.x 默认值与上限对齐（#370–#373）；>256 MiB 按需分页 ELF exec 与分块页缓存 LRU（#374、#376）；嵌套信号投递、PTY/TTY 作业控制与 CPU itimer（#375、#377）；`io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN`（#402）；`ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT`（#404）；`O_DIRECT`、`MAP_HUGETLB` 零池 `ENOMEM`、`RENAME_EXCHANGE`、`CLOCK_TAI`（#407）；稀疏 `tmpfs` 与 ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE`（#401）；`O_TMPFILE`（#399）；`openat2` 与 `CLOCK_REALTIME` VFS 时间戳（#397–#398）；cgroup `rmdir` 记账迁移（#400） |
 | **验证矩阵** | debug/release 各 **1,653** 个计数锁定 hosted 单元测试；**85** 个 `RuntimeTest`；15 项 CI 工作流（含 32 vCPU SMP、musl、mitigation、IOMMU、KCOV fuzz、Retpoline ELF 覆盖率门禁、Linux ABI 布局 oracle 与 VFS 可失败分配静态检查）及独立的 7 维度 KVM Megatest 工作流 |
 | **尚未验收** | 物理裸机与物理 VT-d 硬件验收（[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、更广泛的裸机 Wi-Fi/独显/ACPI 电源管理驱动、生产级 livepatch，以及 Ring 0 服务去特权化 |
@@ -159,7 +159,7 @@ qemu-img create -f qcow2 nilix-disk.qcow2 8G
 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -device ich9-ahci,id=ahci \
-  -drive id=cd0,file=nilix-1.6.0-rc3-all-in-one-x86_64.iso,format=raw,if=none,readonly=on \
+  -drive id=cd0,file=nilix-1.6.0-all-in-one-x86_64.iso,format=raw,if=none,readonly=on \
   -device ide-cd,drive=cd0,bus=ahci.0 \
   -drive file=nilix-disk.qcow2,format=qcow2,if=virtio \
   -boot order=cd,menu=on \
@@ -179,7 +179,7 @@ qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G \
 lsblk -d -o NAME,SIZE,MODEL,TRAN,RM
 
 # 方式 A：写入混合 UEFI ISO
-sudo dd if=nilix-1.6.0-rc3-all-in-one-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
+sudo dd if=nilix-1.6.0-all-in-one-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
 
 # 方式 B：写入压缩原始 GPT Live 镜像（例如 nilix-*-x86_64-live.img.xz）
 xzcat nilix-1.0.1-x86_64-live.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
@@ -275,8 +275,8 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI 门禁
 
 ## 路线图
 
-1. **Nilix OS 1.6.0 GA 与 Linux ABI 收口**：继续补齐 glibc/桌面/开发工作负载边角兼容，
-   扩展 `io_uring`/eBPF/容器覆盖，推动 1.6.0-rc 迈向正式版。
+1. **Nilix OS 1.6.x 滚动更新与 Linux ABI 收口**：基于 1.6.0 持续发布带签名的滚动
+   `nkpkg` 内核更新，补齐剩余 glibc/桌面/开发工作负载边角兼容，并扩展 `io_uring`/eBPF/容器覆盖。
 2. **物理裸机与 VT-d 硬件验收**：在真实 x86_64 硬件上完成启动、物理 Intel VT-d
    （[#261](https://github.com/Zero-kernel/Nilix/issues/261)）、NVMe/AHCI/USB 存储及裸机图形/网络验收。
 3. **安全加固闭环**：完成物理裸机 KPTI/微架构缓解验收、生产级 livepatch

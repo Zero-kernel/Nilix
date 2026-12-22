@@ -67,14 +67,14 @@ hosted tests, QEMU/KVM gates, and security audits rather than assumption.
 ## Status
 
 > [!NOTE]
-> Nilix OS is under active development (**v1.4.0** stable / **v1.6.0-rc3+** pre-release,
-> official 4-ISO UEFI lineup). It boots and runs real Debian 13 (glibc 2.41) Wayland
-> desktops, OCI containers, and developer workloads under QEMU/KVM, while bare-metal
-> hardware qualification and production livepatch remain open work.
+> Nilix OS is under active development (**v1.6.0** stable, official 4-ISO UEFI lineup,
+> with rolling `nkpkg.tar.zst` updates). It boots and runs real Debian 13 (glibc 2.41)
+> Wayland desktops, OCI containers, and developer workloads under QEMU/KVM, while
+> bare-metal hardware qualification and production livepatch remain open work.
 
 | Area | Where it stands (2026-12) |
 | --- | --- |
-| **Latest releases** | **Nilix OS 1.4.0** (Latest) and **1.6.0-rc3** (Pre-release): Fedora-style 4-ISO UEFI lineup (`all-in-one`, `workstation-gnome`, `kde-plasma`, `server-cli`) + rolling `nkpkg.tar.zst` kernel packages |
+| **Latest release** | **Nilix OS 1.6.0** (Stable / Latest): Fedora-style 4-ISO UEFI lineup (`all-in-one`, `workstation-gnome`, `kde-plasma`, `server-cli`) + signed rolling `nkpkg.tar.zst` kernel packages |
 | **Recent kernel work** | `mremap(MREMAP_FIXED\|MREMAP_DONTUNMAP)` (#413); `RENAME_WHITEOUT` (#415); compiler Retpoline (`-Z retpoline`) + final-ELF indirect-branch coverage oracle (#416); `ptrace` hardware debug-register watchpoints (`DR0`–`DR3`/`DR6`/`DR7`) (#418); multi-extent `uid_map`/`gid_map` & `mount_setattr(MOUNT_ATTR_IDMAP)` idmapped mounts (#419); POSIX RT queued signals & per-UID `RLIMIT_SIGPENDING` accounting (#420); Linux 7.x defaults & limits alignment (#370–#373); >256 MiB demand-paged ELF exec & chunked page-cache LRU (#374, #376); nested signal delivery & PTY/TTY job control & CPU itimers (#375, #377); `io_uring` `EPOLL_CTL`/`MSG_RING`/xattr/`FTRUNCATE`/`BIND`/`LISTEN` (#402); `ptrace` `TRACEFORK`/`VFORK`/`CLONE`/`VFORKDONE`/`EXIT` (#404); `O_DIRECT`, `MAP_HUGETLB` `ENOMEM`, `RENAME_EXCHANGE`, `CLOCK_TAI` (#407); sparse `tmpfs` & ext2/ext4 `PUNCH_HOLE`/`SEEK_DATA`/`SEEK_HOLE` (#401); `O_TMPFILE` (#399); `openat2` & `CLOCK_REALTIME` VFS timestamps (#397–#398); cgroup `rmdir` reparenting (#400) |
 | **Verification** | **1,653** count-pinned hosted unit tests per debug/release profile; **85** `RuntimeTest`s; 15-job CI workflow (32-vCPU SMP, musl, mitigation, IOMMU, KCOV fuzz, Retpoline ELF oracle, ABI layout oracle, VFS fallibility lint) plus dedicated 7-dimension KVM Megatest workflow |
 | **Not qualified yet** | Physical bare-metal & physical VT-d hardware qualification ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), broad bare-metal Wi-Fi/GPU/ACPI power-management drivers, production livepatch, and deprivileging Ring-0 services |
@@ -166,7 +166,7 @@ qemu-img create -f qcow2 nilix-disk.qcow2 8G
 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -device ich9-ahci,id=ahci \
-  -drive id=cd0,file=nilix-1.6.0-rc3-all-in-one-x86_64.iso,format=raw,if=none,readonly=on \
+  -drive id=cd0,file=nilix-1.6.0-all-in-one-x86_64.iso,format=raw,if=none,readonly=on \
   -device ide-cd,drive=cd0,bus=ahci.0 \
   -drive file=nilix-disk.qcow2,format=qcow2,if=virtio \
   -boot order=cd,menu=on \
@@ -186,7 +186,7 @@ qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 4G \
 lsblk -d -o NAME,SIZE,MODEL,TRAN,RM
 
 # Option A: Flash a Hybrid UEFI ISO
-sudo dd if=nilix-1.6.0-rc3-all-in-one-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
+sudo dd if=nilix-1.6.0-all-in-one-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync
 
 # Option B: Flash a compressed raw GPT Live image (e.g. nilix-*-x86_64-live.img.xz)
 xzcat nilix-1.0.1-x86_64-live.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
@@ -287,8 +287,9 @@ bash scripts/ci/entrypoint.sh iommu       # QEMU Q35 VT-d + EDU DMA/MSI gate
 
 ## Roadmap
 
-1. **Nilix OS 1.6.0 GA & Linux ABI closure**: finish closing remaining glibc/desktop/developer
-   workload edge cases, expand `io_uring`/eBPF/container coverage, and promote 1.6.0-rc to GA.
+1. **Nilix OS 1.6.x rolling updates & Linux ABI closure**: continue shipping signed rolling
+   `nkpkg` kernel updates atop 1.6.0, close remaining glibc/desktop/developer workload edge
+   cases, and expand `io_uring`/eBPF/container coverage.
 2. **Physical bare-metal & VT-d qualification**: validate real x86_64 hardware boot, physical
    Intel VT-d ([#261](https://github.com/Zero-kernel/Nilix/issues/261)), NVMe/AHCI/USB storage,
    and bare-metal graphics/networking.
