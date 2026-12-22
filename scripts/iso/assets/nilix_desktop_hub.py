@@ -285,7 +285,7 @@ def read_os_version() -> str:
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
     except OSError:
         pass
-    return "1.4.0"
+    return "1.6.0"
 
 
 def find_offline_payload(edition: str) -> str | None:
