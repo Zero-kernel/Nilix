@@ -19116,17 +19116,20 @@ impl FileSystem for Ext2Fs {
                 }
                 attempted += 1;
                 match inode.flush_dirty_holding_write_lock(self) {
-                    Ok(true) => {
+                    Ok(flushed_tx) => {
                         let after = self.dirty_pages_total.load(Ordering::Acquire);
-                        let delta = before.saturating_sub(after).max(1);
-                        flushed_pages = flushed_pages.saturating_add(delta);
-                        // If the inode remained dirty (e.g. concurrent re-dirtying),
-                        // rotate it to the back (`redirty_tail`). Cleanly flushed
-                        // inodes were already removed by `unregister_dirty_inode`.
-                        requeue_tail[requeue_len] = inode.cache_id;
-                        requeue_len += 1;
+                        let delta = before.saturating_sub(after);
+                        if flushed_tx || delta > 0 {
+                            flushed_pages = flushed_pages.saturating_add(delta.max(1));
+                        }
+                        // Both `Ok(true)` and `Ok(false)` have already called
+                        // `unregister_dirty_inode(self.cache_id)` under `write_lock`;
+                        // any subsequent write appends to the tail via `register_dirty_inode`.
                     }
-                    _ => {
+                    Err(_) => {
+                        // Recoverable errors (e.g. NoSpace/NoMem) may leave buffered
+                        // pages dirty; rotate to the back (`redirty_tail`) so this
+                        // inode cannot pin the FIFO head.
                         requeue_tail[requeue_len] = inode.cache_id;
                         requeue_len += 1;
                     }
