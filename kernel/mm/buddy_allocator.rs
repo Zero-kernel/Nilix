@@ -5721,6 +5721,13 @@ pub fn free_and_total_pages() -> Option<(usize, usize)> {
     GLOBAL_BUDDY.free_and_total_pages_with_pcp()
 }
 
+/// Managed capacity for OOM scoring. Victim selection may hold process
+/// locks, so read only the published total and never scan per-CPU caches.
+#[inline]
+pub(crate) fn managed_page_count() -> usize {
+    GLOBAL_BUDDY.buddy_total_pages.load(Ordering::Acquire)
+}
+
 /// Lock-free approximate `(free_pages, total_pages)` snapshot for `sysinfo(2)`.
 #[inline]
 pub fn free_and_total_pages_fast() -> Option<(usize, usize)> {
