@@ -11,9 +11,10 @@ use spin::Mutex;
 /// Physical memory offset for high-half mapping
 const PHYS_OFFSET: u64 = 0xffff_ffff_8000_0000;
 
-/// Default console colors (ARGB format)
-const FG_COLOR: u32 = 0x00AAAAAA; // Light gray foreground
-const BG_COLOR: u32 = 0x00000000; // Black background
+/// Default console palette indices (light gray on black).
+const FG_INDEX: u8 = 7;
+const BG_INDEX: u8 = 0;
+const DEFAULT_STYLE: u8 = FG_INDEX | (BG_INDEX << 4);
 
 /// Character cell dimensions (8x16 font)
 const CHAR_WIDTH: usize = 8;
@@ -25,12 +26,18 @@ const CHAR_HEIGHT: usize = 16;
 /// VRAM) while remaining completely static (zero heap allocation).
 const MAX_CELL_ROWS: usize = 128;
 const MAX_CELL_COLS: usize = 256;
+const _: () = assert!(MAX_CELL_ROWS <= u128::BITS as usize);
 
 /// Minimum TSC interval between full-screen scroll flushes (~16 ms / 60 Hz at
 /// 2.4 GHz). Rapid scrolling coalesces in the RAM cell ring buffer instead of
 /// copying megabytes of MMIO VRAM on every newline; `flush_if_due()` and
 /// `flush_now()` ensure the final visible frame is always presented promptly.
 const SCROLL_FLUSH_MIN_TSC: u64 = 40_000_000;
+
+#[inline]
+fn flush_interval_elapsed(now: u64, last: u64) -> bool {
+    now.saturating_sub(last) >= SCROLL_FLUSH_MIN_TSC
+}
 
 #[inline]
 fn encode_pixel(color: u32, format: PixelFormat) -> u32 {
@@ -146,14 +153,10 @@ pub struct FramebufferWriter {
     max_col: usize,
     /// Maximum rows
     max_row: usize,
-    /// Foreground color (ARGB)
-    fg_color: u32,
-    /// Background color (ARGB)
-    bg_color: u32,
-    /// Pre-encoded foreground pixel value for `pixel_format`
-    fg_pixel: u32,
-    /// Pre-encoded background pixel value for `pixel_format`
-    bg_pixel: u32,
+    /// Two four-bit indices let deferred writes preserve the SGR color
+    /// in effect at each cell, even across a later reset.
+    fg_index: u8,
+    bg_index: u8,
     /// Whether framebuffer is initialized
     initialized: bool,
     /// Validated framebuffer size in bytes
@@ -163,10 +166,16 @@ pub struct FramebufferWriter {
     cells: [[u8; MAX_CELL_COLS]; MAX_CELL_ROWS],
     /// Cells currently presented in VRAM (used to diff on coalesced scroll flush)
     presented: [[u8; MAX_CELL_COLS]; MAX_CELL_ROWS],
+    styles: [[u8; MAX_CELL_COLS]; MAX_CELL_ROWS],
+    presented_styles: [[u8; MAX_CELL_COLS]; MAX_CELL_ROWS],
+    /// After a full erase, untouched rows are logically blank. Materialize
+    /// them on first use or during the next rate-limited flush.
+    clear_style: Option<u8>,
+    blank_rows: u128,
     /// Ring-buffer index corresponding to logical screen row 0
     top_row: usize,
-    /// True when one or more scrolls have occurred since the last VRAM sync
-    scroll_pending: bool,
+    /// True while a scroll or erase is awaiting the next VRAM sync
+    redraw_pending: bool,
     /// TSC timestamp of the last full VRAM sync
     last_flush_tsc: u64,
     /// ANSI/VT100 CSI parser state
@@ -202,16 +211,18 @@ impl FramebufferWriter {
             row: 0,
             max_col: 0,
             max_row: 0,
-            fg_color: FG_COLOR,
-            bg_color: BG_COLOR,
-            fg_pixel: FG_COLOR,
-            bg_pixel: BG_COLOR,
+            fg_index: FG_INDEX,
+            bg_index: BG_INDEX,
+            styles: [[DEFAULT_STYLE; MAX_CELL_COLS]; MAX_CELL_ROWS],
+            presented_styles: [[DEFAULT_STYLE; MAX_CELL_COLS]; MAX_CELL_ROWS],
+            clear_style: None,
+            blank_rows: 0,
             initialized: false,
             fb_size: 0,
             cells: [[b' '; MAX_CELL_COLS]; MAX_CELL_ROWS],
             presented: [[b' '; MAX_CELL_COLS]; MAX_CELL_ROWS],
             top_row: 0,
-            scroll_pending: false,
+            redraw_pending: false,
             last_flush_tsc: 0,
             ansi_state: AnsiState::Normal,
             ansi_params: [0; 8],
@@ -281,14 +292,12 @@ impl FramebufferWriter {
         // IMPORTANT: UEFI GOP stride is in PIXELS, convert to BYTES (4 bytes per pixel)
         self.stride = stride_u32;
         self.pixel_format = info.pixel_format;
-        self.fg_pixel = encode_pixel(self.fg_color, self.pixel_format);
-        self.bg_pixel = encode_pixel(self.bg_color, self.pixel_format);
         self.max_col = ((info.width as usize) / CHAR_WIDTH).min(MAX_CELL_COLS);
         self.max_row = ((info.height as usize) / CHAR_HEIGHT).min(MAX_CELL_ROWS);
         self.col = 0;
         self.row = 0;
         self.top_row = 0;
-        self.scroll_pending = false;
+        self.redraw_pending = false;
         self.last_flush_tsc = read_tsc();
         self.initialized = true;
         // Store validated framebuffer size for bounds checking
@@ -322,7 +331,7 @@ impl FramebufferWriter {
 
     /// Draw a single character directly to VRAM using write-only 32-bit stores
     /// (zero MMIO reads, single up-front bounds check per glyph).
-    fn draw_char(&self, c: char, char_col: usize, char_row: usize) {
+    fn draw_char(&self, c: char, char_col: usize, char_row: usize, style: u8) {
         if !self.initialized || char_col >= self.max_col || char_row >= self.max_row {
             return;
         }
@@ -338,8 +347,8 @@ impl FramebufferWriter {
             return;
         }
 
-        let fg = self.fg_pixel;
-        let bg = self.bg_pixel;
+        let fg = encode_pixel(ANSI_PALETTE[(style & 15) as usize], self.pixel_format);
+        let bg = encode_pixel(ANSI_PALETTE[(style >> 4) as usize], self.pixel_format);
         let mut row_addr = self.fb_base + base_offset as u64;
         let aligned_u64 = (row_addr & 7) == 0 && (stride & 7) == 0;
 
@@ -406,18 +415,44 @@ impl FramebufferWriter {
         }
     }
 
-    /// Clear entire screen
+    #[inline]
+    fn style(&self) -> u8 {
+        self.fg_index | (self.bg_index << 4)
+    }
+
+    /// Boot, graphics handoff and explicit clears are synchronous.
     pub fn clear_screen(&mut self) {
+        self.defer_clear();
+        self.flush_dirty_vram(read_tsc());
+    }
+
+    /// ANSI erase/reset performs constant work independent of resolution.
+    fn defer_clear(&mut self) {
         if !self.initialized {
             return;
         }
+        self.clear_style = Some(self.style());
+        self.blank_rows = u128::MAX;
+        self.col = 0;
+        self.row = 0;
+        self.top_row = 0;
+        self.redraw_pending = true;
+        FB_DIRTY.store(true, Ordering::Release);
+    }
 
+    fn blank_row(&mut self, row: usize, style: u8) {
+        self.cells[row][..self.max_col].fill(b' ');
+        self.styles[row][..self.max_col].fill(style);
+        self.blank_rows &= !(1u128 << row);
+    }
+
+    fn fill_background(&self, style: u8) {
         // Fast fill: write entire framebuffer
         let total_bytes = self.height as usize * self.stride as usize;
 
         // Clamp to validated framebuffer size
         let safe_bytes = total_bytes.min(self.fb_size);
-        let pixel_value = self.bg_pixel;
+        let pixel_value = encode_pixel(ANSI_PALETTE[(style >> 4) as usize], self.pixel_format);
 
         // Fill 4 bytes at a time
         let ptr = self.fb_base as *mut u32;
@@ -427,19 +462,6 @@ impl FramebufferWriter {
                 ptr::write_volatile(ptr.add(i), pixel_value);
             }
         }
-
-        for r in 0..self.max_row {
-            self.cells[r][..self.max_col].fill(b' ');
-            self.presented[r][..self.max_col].fill(b' ');
-        }
-        self.col = 0;
-        self.row = 0;
-        self.top_row = 0;
-        self.scroll_pending = false;
-        let now = read_tsc();
-        self.last_flush_tsc = now;
-        LAST_FLUSH_TSC.store(now, Ordering::Relaxed);
-        FB_DIRTY.store(false, Ordering::Release);
     }
 
     /// Scroll screen up by one line in O(max_col) RAM without any MMIO VRAM reads.
@@ -452,31 +474,53 @@ impl FramebufferWriter {
             self.top_row = (self.top_row + 1) % self.max_row;
         }
         let bottom_ring_row = self.logical_to_ring_row(self.max_row - 1);
-        self.cells[bottom_ring_row][..self.max_col].fill(b' ');
-        self.scroll_pending = true;
+        self.blank_row(bottom_ring_row, self.style());
+        self.redraw_pending = true;
         FB_DIRTY.store(true, Ordering::Release);
     }
 
     /// Synchronize any pending scrolled shadow cells to VRAM using diffed
     /// write-only glyph blits (zero MMIO reads, skipping unchanged cells).
     fn flush_dirty_vram(&mut self, now_tsc: u64) {
-        if !self.initialized || !self.scroll_pending {
+        if !self.initialized || !self.redraw_pending {
             return;
+        }
+        let clear = self.clear_style.take();
+        if let Some(style) = clear {
+            self.fill_background(style);
         }
         for logical_row in 0..self.max_row {
             let ring_row = self.logical_to_ring_row(logical_row);
-            for col in 0..self.max_col {
-                let ch = self.cells[ring_row][col];
-                if self.presented[logical_row][col] != ch {
-                    self.draw_char(ch as char, col, logical_row);
-                    self.presented[logical_row][col] = ch;
+            if let Some(style) = clear {
+                if self.blank_rows & (1u128 << ring_row) != 0 {
+                    self.blank_row(ring_row, style);
                 }
+                self.presented[logical_row][..self.max_col].fill(b' ');
+                self.presented_styles[logical_row][..self.max_col].fill(style);
+            }
+            for col in 0..self.max_col {
+                self.present_cell(ring_row, col, logical_row);
             }
         }
-        self.scroll_pending = false;
+        self.blank_rows = 0;
+        self.redraw_pending = false;
+        // Leave an entire interval after even a slow MMIO repaint.
+        #[cfg(target_os = "none")]
+        let now_tsc = read_tsc().max(now_tsc);
         self.last_flush_tsc = now_tsc;
         LAST_FLUSH_TSC.store(now_tsc, Ordering::Relaxed);
         FB_DIRTY.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn present_cell(&mut self, ring_row: usize, col: usize, row: usize) {
+        let ch = self.cells[ring_row][col];
+        let style = self.styles[ring_row][col];
+        if self.presented[row][col] != ch || self.presented_styles[row][col] != style {
+            self.draw_char(ch as char, col, row, style);
+            self.presented[row][col] = ch;
+            self.presented_styles[row][col] = style;
+        }
     }
 
     #[inline]
@@ -485,12 +529,15 @@ impl FramebufferWriter {
             return;
         }
         let ring_row = self.logical_to_ring_row(row);
-        self.cells[ring_row][col] = ch;
-        if !self.scroll_pending {
-            if self.presented[row][col] != ch {
-                self.draw_char(ch as char, col, row);
-                self.presented[row][col] = ch;
+        if self.blank_rows & (1u128 << ring_row) != 0 {
+            if let Some(style) = self.clear_style {
+                self.blank_row(ring_row, style);
             }
+        }
+        self.cells[ring_row][col] = ch;
+        self.styles[ring_row][col] = self.style();
+        if !self.redraw_pending {
+            self.present_cell(ring_row, col, row);
         }
     }
 
@@ -498,7 +545,7 @@ impl FramebufferWriter {
     fn scroll_flush_due(&self, now_tsc: u64) -> bool {
         #[cfg(target_os = "none")]
         {
-            now_tsc.wrapping_sub(self.last_flush_tsc) >= SCROLL_FLUSH_MIN_TSC
+            flush_interval_elapsed(now_tsc, self.last_flush_tsc)
         }
         #[cfg(not(target_os = "none"))]
         {
@@ -525,8 +572,8 @@ impl FramebufferWriter {
             let code = self.ansi_params[i];
             match code {
                 0 => {
-                    self.fg_color = FG_COLOR;
-                    self.bg_color = BG_COLOR;
+                    self.fg_index = FG_INDEX;
+                    self.bg_index = BG_INDEX;
                     self.ansi_bold = false;
                 }
                 1 => {
@@ -537,24 +584,22 @@ impl FramebufferWriter {
                 }
                 30..=37 => {
                     let idx = (code - 30) as usize + if self.ansi_bold { 8 } else { 0 };
-                    self.fg_color = ANSI_PALETTE[idx];
+                    self.fg_index = idx as u8;
                 }
-                39 => self.fg_color = FG_COLOR,
+                39 => self.fg_index = FG_INDEX,
                 40..=47 => {
-                    self.bg_color = ANSI_PALETTE[(code - 40) as usize];
+                    self.bg_index = (code - 40) as u8;
                 }
-                49 => self.bg_color = BG_COLOR,
+                49 => self.bg_index = BG_INDEX,
                 90..=97 => {
-                    self.fg_color = ANSI_PALETTE[(code - 90 + 8) as usize];
+                    self.fg_index = (code - 90 + 8) as u8;
                 }
                 100..=107 => {
-                    self.bg_color = ANSI_PALETTE[(code - 100 + 8) as usize];
+                    self.bg_index = (code - 100 + 8) as u8;
                 }
                 _ => {}
             }
         }
-        self.fg_pixel = encode_pixel(self.fg_color, self.pixel_format);
-        self.bg_pixel = encode_pixel(self.bg_color, self.pixel_format);
     }
 
     fn execute_ansi_csi(&mut self, final_byte: u8) {
@@ -593,9 +638,12 @@ impl FramebufferWriter {
                 self.col = self.col.saturating_sub(n);
             }
             b'J' => {
-                if p0 == 2 || p0 == 3 {
-                    self.clear_screen();
+                if p0 == 2 || p0 == 3 || (p0 == 0 && self.col == 0 && self.row == 0) {
+                    self.defer_clear();
                 } else if p0 == 0 {
+                    // A suffix can also span almost the whole viewport.
+                    self.redraw_pending = true;
+                    FB_DIRTY.store(true, Ordering::Release);
                     for c in self.col..self.max_col {
                         self.write_cell(b' ', c, self.row);
                     }
@@ -648,12 +696,10 @@ impl FramebufferWriter {
                 self.reset_ansi_parser();
                 // Non-CSI escape sequences (e.g. ESC c reset) are consumed cleanly.
                 if byte == b'c' {
-                    self.fg_color = FG_COLOR;
-                    self.bg_color = BG_COLOR;
-                    self.fg_pixel = encode_pixel(self.fg_color, self.pixel_format);
-                    self.bg_pixel = encode_pixel(self.bg_color, self.pixel_format);
+                    self.fg_index = FG_INDEX;
+                    self.bg_index = BG_INDEX;
                     self.ansi_bold = false;
-                    self.clear_screen();
+                    self.defer_clear();
                 }
                 return;
             }
@@ -772,7 +818,7 @@ pub static WRITER: Mutex<FramebufferWriter> = Mutex::new(FramebufferWriter::new(
 /// lock-free mirror of `WRITER.initialized`, so every print no
 /// longer takes the writer lock just to choose a backend.
 static FB_INITIALIZED: AtomicBool = AtomicBool::new(false);
-/// Lock-free mirror of `WRITER.scroll_pending` for cheap 60 Hz tail flushes.
+/// Lock-free mirror of `WRITER.redraw_pending` for cheap 60 Hz tail flushes.
 static FB_DIRTY: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `WRITER.last_flush_tsc`.
 static LAST_FLUSH_TSC: AtomicU64 = AtomicU64::new(0);
@@ -832,7 +878,7 @@ pub fn disable() {
     crate::vga_buffer::with_display(|| {
         let mut writer = WRITER.lock();
         writer.initialized = false;
-        writer.scroll_pending = false;
+        writer.redraw_pending = false;
         FB_INITIALIZED.store(false, Ordering::Release);
         FB_DIRTY.store(false, Ordering::Release);
     });
@@ -1251,7 +1297,7 @@ pub(crate) fn write_args(args: fmt::Arguments) {
     let mut writer = WRITER.lock();
     // A formatting error must not panic while the display is held.
     let _ = writer.write_fmt(args);
-    if writer.scroll_pending {
+    if writer.redraw_pending {
         let now = read_tsc();
         if writer.scroll_flush_due(now) {
             writer.flush_dirty_vram(now);
@@ -1271,12 +1317,15 @@ pub fn flush_if_due() {
         return;
     }
     let now = read_tsc();
-    if now.wrapping_sub(LAST_FLUSH_TSC.load(Ordering::Relaxed)) < SCROLL_FLUSH_MIN_TSC {
+    if !flush_interval_elapsed(now, LAST_FLUSH_TSC.load(Ordering::Relaxed)) {
         return;
     }
     let _ = crate::vga_buffer::try_with_display(|| {
         if let Some(mut writer) = WRITER.try_lock() {
-            if writer.scroll_pending && writer.scroll_flush_due(now) {
+            // Another CPU may have completed a flush and dirtied the
+            // display again while we were acquiring the display lock.
+            let now = read_tsc();
+            if writer.redraw_pending && writer.scroll_flush_due(now) {
                 writer.flush_dirty_vram(now);
             }
         }
@@ -1828,8 +1877,6 @@ mod tests {
         writer.height = height;
         writer.stride = stride * 4;
         writer.pixel_format = PixelFormat::Rgb;
-        writer.fg_pixel = encode_pixel(FG_COLOR, PixelFormat::Rgb);
-        writer.bg_pixel = encode_pixel(BG_COLOR, PixelFormat::Rgb);
         writer.max_col = (width as usize) / CHAR_WIDTH;
         writer.max_row = (height as usize) / CHAR_HEIGHT;
         writer.fb_size = vram.len() * 4;
@@ -1840,7 +1887,7 @@ mod tests {
         // without touching VRAM until flush_dirty_vram().
         writer.write_string("AA\nBB\nCC\nDD");
         assert!(
-            writer.scroll_pending,
+            writer.redraw_pending,
             "scrolling must defer VRAM redraw into the shadow cell ring"
         );
         // Logical visible rows after scrolling twice: row 0 = "CC", row 1 = "DD", row 2 = "  ".
@@ -1856,7 +1903,7 @@ mod tests {
         // Flush diff into mock VRAM and verify exact glyph pixels for row 0 ('B')
         // and row 2 ('D'), and clean blank pixels for col 2..4.
         writer.flush_dirty_vram(SCROLL_FLUSH_MIN_TSC);
-        assert!(!writer.scroll_pending);
+        assert!(!writer.redraw_pending);
         assert_eq!(&writer.presented[0][..4], b"BB  ");
         assert_eq!(&writer.presented[1][..4], b"CC  ");
         assert_eq!(&writer.presented[2][..4], b"DD  ");
@@ -1868,9 +1915,9 @@ mod tests {
                     let px = char_col * CHAR_WIDTH + gx;
                     let py = char_row * CHAR_HEIGHT + gy;
                     let expected = if (bits >> (7 - gx)) & 1 != 0 {
-                        writer.fg_pixel
+                        encode_pixel(ANSI_PALETTE[FG_INDEX as usize], PixelFormat::Rgb)
                     } else {
-                        writer.bg_pixel
+                        encode_pixel(ANSI_PALETTE[BG_INDEX as usize], PixelFormat::Rgb)
                     };
                     assert_eq!(
                         vram[py * (stride as usize) + px],
@@ -1892,5 +1939,38 @@ mod tests {
         check_glyph('D', 0, 2);
         check_glyph('D', 1, 2);
         check_glyph(' ', 2, 2);
+
+        // Erase, reset and erase-from-home collapse into one repaint. Even
+        // an intervening character must not reach VRAM before the flush.
+        let last = writer.last_flush_tsc;
+        assert!(!flush_interval_elapsed(last - 1, last));
+        assert!(!flush_interval_elapsed(
+            last + SCROLL_FLUSH_MIN_TSC - 1,
+            last
+        ));
+        assert!(flush_interval_elapsed(last + SCROLL_FLUSH_MIN_TSC, last));
+        let prior = vram.clone();
+        for seq in ["\x1b[2J", "\x1b[3J", "\x1bc", "\x1b[H\x1b[J"] {
+            writer.write_string(seq);
+            writer.write_byte(b'X');
+            assert_eq!(vram, prior);
+        }
+        writer.write_string("\x1b[41m\x1b[2J\x1b[32mA\x1b[0mB");
+        assert_eq!(vram, prior);
+        assert!(writer.redraw_pending);
+        assert_eq!((writer.row, writer.col), (0, 2));
+        writer.flush_dirty_vram(2 * SCROLL_FLUSH_MIN_TSC);
+        assert_eq!(&writer.presented[0][..4], b"AB  ");
+        assert_eq!(&writer.presented[1][..4], b"    ");
+        assert_eq!(writer.presented_styles[0][0], 0x12);
+        assert_eq!(writer.presented_styles[0][1], DEFAULT_STYLE);
+        assert!(vram[CHAR_WIDTH * 2..CHAR_WIDTH * 4]
+            .iter()
+            .all(|&p| p == ANSI_PALETTE[1]));
+        assert!(vram.contains(&ANSI_PALETTE[2]));
+        assert!(vram.contains(&ANSI_PALETTE[FG_INDEX as usize]));
+        assert!(!writer.redraw_pending);
+        writer.clear_screen();
+        assert!(vram.iter().all(|&p| p == ANSI_PALETTE[BG_INDEX as usize]));
     }
 }
