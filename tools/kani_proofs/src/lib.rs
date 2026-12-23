@@ -27,12 +27,13 @@ mod cap {
 mod ebpf {
     use crate::model::agreed;
 
-    /// The errors that the extracted code names.
+    /// The errors that the extracted code names, with the kernel's values.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SyscallError {
-        E2BIG,
-        EACCES,
-        EINVAL,
+        ENOENT = -2,
+        E2BIG = -7,
+        EACCES = -13,
+        EINVAL = -22,
     }
 
     /// The current frame of a `VerifierState`, which is all that ALU uses.

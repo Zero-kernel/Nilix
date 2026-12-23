@@ -524,6 +524,13 @@
       "from": "slot.val_len = vsz as u16;",
       "to": "slot.val_len = ksz as u16;",
       "caught_by": "ebpf::helper_calls_are_safe::map_lookup_irq"
+    },
+    {
+      "bug": "a submitted record goes to the first map",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if let Some(map) = self.maps.get(slot.map_idx) {\n                    if commit {",
+      "to": "if let Some(map) = self.maps.get(0) {\n                    if commit {",
+      "caught_by": "ebpf::helper_calls_are_safe::ringbuf_submit"
     }
   ]
 }
