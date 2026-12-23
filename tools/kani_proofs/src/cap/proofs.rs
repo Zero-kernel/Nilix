@@ -659,3 +659,199 @@ fn fork_copies_a_slot_verbatim() {
     core::mem::forget(copy);
     core::mem::forget(slot);
 }
+
+/// What the parent holds in one slot when it forks.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    Vacant,
+    /// A capability without CLOFORK.
+    Kept,
+    /// A capability with CLOFORK.
+    Private,
+}
+use Held::{Kept, Private, Vacant};
+
+/// Any parent table of this shape. Vacant slots count as reserved, which `fork`
+/// must not copy either; the parent's free list plays no part in `fork`.
+fn any_parent(held: [Held; WALK_SLOTS], kind: Kind) -> CapTable {
+    let mut slots = Vec::with_capacity(WALK_SLOTS);
+    for (index, held) in held.into_iter().enumerate() {
+        slots.push(if held == Vacant {
+            None
+        } else {
+            // Concrete, or every slot might be inherited and every size possible.
+            // `only_clofork_stops_inheritance` covers the other flag values.
+            let flags = if held == Private {
+                CapFlags::CLOFORK
+            } else if index == 0 {
+                CapFlags::all().difference(CapFlags::CLOFORK)
+            } else {
+                // Without O_PATH, so that its rights count as ambient and
+                // `valid` checks the child's cached union.
+                CapFlags::CLOEXEC
+            };
+            Some(CapSlot {
+                generation: kani::any(),
+                entry: entry_of(kind, flags),
+            })
+        });
+    }
+    shared(any_table_with(slots, 0))
+}
+
+fn inherited(held: [Held; WALK_SLOTS], id: CapId) -> bool {
+    let index = id.index() as usize;
+    index < WALK_SLOTS && held[index] == Kept
+}
+
+/// Rule 13: of all flags, only CLOFORK decides whether a child inherits.
+#[kani::proof]
+fn only_clofork_stops_inheritance() {
+    let entry = entry_of(Kind::Endpoint, CapFlags::from_bits_retain(kani::any()));
+    assert!(entry.inherits_on_fork() != entry.flags.contains(CapFlags::CLOFORK));
+    core::mem::forget(entry);
+}
+
+/// Rule 13, continued: the child inherits every capability without CLOFORK, under the same
+/// id, and nothing else. If memory is refused it inherits nothing.
+fn fork_inherits_exactly(held: [Held; WALK_SLOTS], kind: Kind, target: CapTable, answers: &[bool]) {
+    mm::script(answers);
+    let parent = any_parent(held, kind);
+    let id = CapId(kani::any());
+    let before = observe(&parent.inner.lock(), id);
+    let result = parent.try_clone_into_empty_for_fork(&target, None);
+    assert!(mm::script_finished());
+    assert_eq!(result.is_ok(), answers.iter().all(|answer| *answer));
+    {
+        let (parent, child) = (parent.inner.lock(), target.inner.lock());
+        assert!(observe(&parent, id) == before);
+        assert!(valid(&parent) && valid(&child));
+        assert!(child.reserved_allocations == 0);
+        if result.is_ok() {
+            assert!(observe(&child, id) == if inherited(held, id) { before } else { None });
+            assert!(child.next_generation == parent.next_generation);
+        } else {
+            assert!(child.slots.is_empty());
+        }
+    }
+    core::mem::forget(parent);
+    core::mem::forget(target);
+}
+
+mod fork_inherits_exactly {
+    use super::*;
+    const Y: bool = true;
+    const N: bool = false;
+    fn fresh() -> CapTable {
+        shared(CapTableInner::with_capacity(0))
+    }
+    /// The table of an exited process with room for `slots` capabilities.
+    fn recycled(slots: usize) -> CapTable {
+        let mut old = CapTableInner::with_capacity(slots);
+        old.slots_charge = Some(mm::charge_of(1));
+        old.free_charge = Some(mm::charge_of(1));
+        old.next_generation = kani::any();
+        let old = shared(old);
+        old.clear_for_recycle(1, WALK_SLOTS);
+        assert!(old.inner.lock().slots.capacity() == slots);
+        old
+    }
+    macro_rules! fork {
+        ($($case:ident = $held:expr, $kind:ident, $target:expr, [$($answer:expr),*];)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            fn $case() {
+                super::fork_inherits_exactly($held, Kind::$kind, $target, &[$($answer),*]);
+            }
+        )+};
+    }
+    fork! {
+        kept_kept = [Kept, Kept], Endpoint, fresh(), [Y, Y];
+        kept_private = [Kept, Private], Endpoint, fresh(), [Y, Y];
+        private_kept = [Private, Kept], Endpoint, fresh(), [Y, Y];
+        vacant_kept = [Vacant, Kept], Endpoint, fresh(), [Y, Y];
+        kept_vacant = [Kept, Vacant], Endpoint, fresh(), [Y, Y];
+        private_private = [Private, Private], Endpoint, fresh(), [];
+        socket = [Private, Kept], Socket, fresh(), [Y, Y];
+        namespace = [Private, Kept], Namespace, fresh(), [Y, Y];
+        refused_n = [Kept, Kept], Endpoint, fresh(), [N];
+        refused_yn = [Kept, Kept], Endpoint, fresh(), [Y, N];
+        // A recycled table is reused if it is large enough, else replaced.
+        recycled_fits = [Private, Kept], Endpoint, recycled(2), [];
+        recycled_small = [Private, Kept], Endpoint, recycled(1), [Y, Y];
+        recycled_small_refused = [Private, Kept], Endpoint, recycled(1), [N];
+    }
+}
+
+/// Rule 14: a file-backed capability gets the number of files the child really
+/// has open for it, and is revoked if there are none. Others are left alone.
+///
+/// `counts` is any sorted list of two ids, whether or not the parent has them.
+fn fork_counts_the_childs_files(held: [Held; WALK_SLOTS], kind: Kind) {
+    mm::assume_admitted();
+    let parent = any_parent(held, kind);
+    let target = shared(CapTableInner::with_capacity(0));
+    let counts: [(CapId, usize); 2] = [
+        (CapId(kani::any()), kani::any()),
+        (CapId(kani::any()), kani::any()),
+    ];
+    kani::assume(counts[0].0 < counts[1].0);
+    let id = CapId(kani::any());
+    let before = observe(&parent.inner.lock(), id);
+    let files = match id {
+        id if id == counts[0].0 => counts[0].1,
+        id if id == counts[1].0 => counts[1].1,
+        _ => 0,
+    };
+    let result = parent.try_clone_into_empty_for_fork(&target, Some(&counts));
+    assert!(result.is_ok());
+    let expected = match before {
+        Some(_) if !inherited(held, id) => None,
+        Some(cap) if matches!(kind, Kind::Socket) => (files > 0).then_some(Seen {
+            count: files,
+            ..cap
+        }),
+        other => other,
+    };
+    assert!(observe(&target.inner.lock(), id) == expected);
+    assert!(observe(&parent.inner.lock(), id) == before);
+    assert!(valid(&target.inner.lock()));
+    core::mem::forget(parent);
+    core::mem::forget(target);
+}
+
+mod fork_counts_the_childs_files {
+    use super::*;
+    macro_rules! counts {
+        ($($case:ident = $held:expr, $kind:ident;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            fn $case() {
+                super::fork_counts_the_childs_files($held, Kind::$kind);
+            }
+        )+};
+    }
+    counts! {
+        socket_kept_kept = [Kept, Kept], Socket;
+        socket_private_kept = [Private, Kept], Socket;
+        socket_kept_vacant = [Kept, Vacant], Socket;
+        endpoint_kept_kept = [Kept, Kept], Endpoint;
+        endpoint_private_kept = [Private, Kept], Endpoint;
+    }
+}
+
+/// Rule 15: a table kept for reuse holds nothing of the process that exited.
+fn recycling_clears_the_table(live: [bool; WALK_SLOTS], free_len: usize) {
+    let mut old = any_table_shaped(live, Kind::Endpoint, free_len);
+    old.slots_charge = Some(mm::charge_of(kani::any()));
+    old.free_charge = Some(mm::charge_of(kani::any()));
+    let table = shared(old);
+    table.clear_for_recycle(kani::any(), kani::any());
+    let inner = table.inner.lock();
+    assert!(inner.slots.is_empty() && inner.free.is_empty());
+    assert!(inner.reserved_allocations == 0);
+    assert!(valid(&inner));
+    core::mem::forget(inner);
+    core::mem::forget(table);
+}
+prove_for_shapes!(recycling_clears_the_table);

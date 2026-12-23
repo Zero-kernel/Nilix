@@ -17,7 +17,11 @@
       "ambient_check_is_exact": ["none_free0", "none_free1", "none_free2", "first_free0", "first_free1", "second_free0", "second_free1", "both_free0"],
       "exec_step_removes_only_cloexec": ["free0", "free1", "free2"],
       "reclaim_needs_an_unused_table": ["free0", "free1", "free2", "free3"],
-      "fork_copies_a_slot_verbatim": []
+      "fork_copies_a_slot_verbatim": [],
+      "only_clofork_stops_inheritance": [],
+      "fork_inherits_exactly": ["kept_kept", "kept_private", "private_kept", "vacant_kept", "kept_vacant", "private_private", "socket", "namespace", "refused_n", "refused_yn", "recycled_fits", "recycled_small", "recycled_small_refused"],
+      "fork_counts_the_childs_files": ["socket_kept_kept", "socket_private_kept", "socket_kept_vacant", "endpoint_kept_kept", "endpoint_private_kept"],
+      "recycling_clears_the_table": ["none_free0", "none_free1", "none_free2", "first_free0", "first_free1", "second_free0", "second_free1", "both_free0"]
     },
     "seccomp": {
       "accepted_native_filter_ends_in_its_own_ret": [],
@@ -150,6 +154,62 @@
       "from": "Some((args[idx] >> 32) as u32)",
       "to": "Some(args[idx] as u32 | 0)",
       "caught_by": "seccomp::data_loads_read_the_right_word"
+    },
+    {
+      "bug": "fork copies capabilities marked CLOFORK",
+      "file": "cap/lib.rs",
+      "from": "if slot.entry.inherits_on_fork() {",
+      "to": "if slot.entry.inherits_on_fork() || idx == 0 {",
+      "caught_by": "cap::fork_inherits_exactly::private_kept"
+    },
+    {
+      "bug": "fork cuts the child table one slot short",
+      "file": "cap/lib.rs",
+      "from": "let capacity = last_inheritable + 1;",
+      "to": "let capacity = last_inheritable.max(1);",
+      "caught_by": "cap::fork_inherits_exactly::kept_kept"
+    },
+    {
+      "bug": "a recycled table is reused although it is too small",
+      "file": "cap/lib.rs",
+      "from": ".is_some_and(|(s, f, _, _)| s.capacity() >= capacity && f.capacity() >= capacity);",
+      "to": ".is_some_and(|(s, f, _, _)| s.capacity() >= 1 && f.capacity() >= 1);",
+      "caught_by": "cap::fork_inherits_exactly::recycled_small"
+    },
+    {
+      "bug": "the child's cached rights are empty but not marked stale",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            };\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            };\n",
+      "caught_by": "cap::fork_inherits_exactly::private_kept"
+    },
+    {
+      "bug": "the same for a recycled table",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            } else {\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            } else {\n",
+      "caught_by": "cap::fork_inherits_exactly::recycled_fits"
+    },
+    {
+      "bug": "fork keeps a capability that the child has no file for",
+      "file": "cap/lib.rs",
+      "from": "if child_fd_count == 0 {",
+      "to": "if child_fd_count == usize::MAX {",
+      "caught_by": "cap::fork_counts_the_childs_files::socket_kept_kept"
+    },
+    {
+      "bug": "fork counts files for capabilities that are not files",
+      "file": "cap/lib.rs",
+      "from": "Some(slot) if slot.entry.object.is_fd_backed() => {",
+      "to": "Some(slot) if slot.entry.refcount() > 0 => {",
+      "caught_by": "cap::fork_counts_the_childs_files::endpoint_private_kept"
+    },
+    {
+      "bug": "a recycled table keeps its old free list",
+      "file": "cap/lib.rs",
+      "from": "inner.slots.clear();\n                    inner.free.clear();",
+      "to": "inner.slots.clear();",
+      "caught_by": "cap::recycling_clears_the_table::none_free2"
     }
   ]
 }
