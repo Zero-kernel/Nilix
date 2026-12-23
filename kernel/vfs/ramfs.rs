@@ -58,6 +58,7 @@ use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{
     DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, SetAttr, Stat, TimeSpec,
 };
+use kernel_core::wait_key::{WaitOutcome, WaitQueue};
 use kernel_core::{current_credentials, FileDescriptor};
 
 /// Single-instruction ERMS `rep movsb` copy for non-overlapping kernel buffers
@@ -1918,7 +1919,8 @@ struct SymlinkState {
 
 /// Bounded FIFO (named pipe) ring buffer capacity (1x baseline = 4 KiB;
 /// RAM-scaled guests use Linux's 64 KiB pipe/FIFO default).
-const FIFO_CAPACITY: usize = 4096;
+pub(crate) const PIPE_BUF: usize = 4096;
+const FIFO_CAPACITY: usize = PIPE_BUF;
 const FIFO_CAPACITY_SCALED: usize = 65_536;
 
 #[inline]
@@ -1937,6 +1939,11 @@ struct FifoBuffer {
     len: usize,
     readers: usize,
     writers: usize,
+    // An open can satisfy a blocked peer even if it closes before the peer runs.
+    reader_opens: u64,
+    writer_opens: u64,
+    // The reserved prefix stays in the ring until copyout succeeds.
+    read_pending: bool,
 }
 
 /// Shared FIFO channel owned by a `NodeKind::Fifo` inode and all open
@@ -1944,6 +1951,7 @@ struct FifoBuffer {
 pub(crate) struct FifoChannel {
     key_id: u64,
     inner: spin::Mutex<FifoBuffer>,
+    wait: WaitQueue,
     /// Lifetime charge for the ring buffer + `FifoChannel` Arc.
     _heap_charge: HeapCharge,
 }
@@ -1977,7 +1985,11 @@ impl FifoChannel {
                 len: 0,
                 readers: 0,
                 writers: 0,
+                reader_opens: 0,
+                writer_opens: 0,
+                read_pending: false,
             }),
+            wait: WaitQueue::new_const(),
             _heap_charge: charge,
         })
         .map_err(|_| FsError::NoSpace)
@@ -1985,13 +1997,29 @@ impl FifoChannel {
 
     #[inline]
     fn notify_wait_key(&self) {
+        // Call only after dropping inner. Wakes and poll probes may take other locks.
+        self.wait.wake_all();
         kernel_core::wait_key::notify_wait_key(kernel_core::wait_key::WaitKey::Fifo(self.key_id));
+    }
+
+    fn wait_since(&self, epoch: u64) -> Result<(), FsError> {
+        if fifo_should_interrupt() {
+            return Err(FsError::Interrupted);
+        }
+        match self.wait.wait_since(epoch, None) {
+            WaitOutcome::Woken => Ok(()),
+            WaitOutcome::Interrupted => Err(FsError::Interrupted),
+            // No scheduler hooks or process context to park this caller.
+            WaitOutcome::TimedOut | WaitOutcome::NoProcess | WaitOutcome::Closed => {
+                Err(FsError::Again)
+            }
+        }
     }
 
     fn poll_status_read_inner(&self) -> kernel_core::poll::PollStatus {
         let g = self.inner.lock();
         kernel_core::poll::PollStatus {
-            readable: g.len > 0,
+            readable: g.len > 0 && !g.read_pending,
             writable: false,
             hup: g.writers == 0,
             err: false,
@@ -2015,7 +2043,7 @@ impl FifoChannel {
         let g = self.inner.lock();
         let cap = g.buf.len();
         kernel_core::poll::PollStatus {
-            readable: g.len > 0,
+            readable: g.len > 0 && !g.read_pending,
             writable: g.readers > 0 && g.len < cap,
             hup: g.writers == 0,
             err: g.readers == 0,
@@ -2088,51 +2116,69 @@ fn fifo_should_interrupt() -> bool {
 
 impl FifoEnd {
     fn open(channel: Arc<FifoChannel>, flags: OpenFlags) -> Result<Self, FsError> {
-        let is_reader = flags.is_readable();
-        let is_writer = flags.is_writable();
-        let nonblock = flags.is_nonblock();
-        {
-            let mut g = channel.inner.lock();
-            // POSIX: O_WRONLY | O_NONBLOCK with no readers fails ENXIO.
-            if !is_reader && is_writer && nonblock && g.readers == 0 {
-                return Err(FsError::NoDevice);
-            }
-            if is_reader {
-                g.readers = g.readers.saturating_add(1);
-            }
-            if is_writer {
-                g.writers = g.writers.saturating_add(1);
-            }
-        }
-        let end = Self {
-            channel: Arc::clone(&channel),
-            is_reader,
-            is_writer,
-        };
-        if !nonblock {
-            if is_reader && !is_writer {
-                loop {
-                    if end.channel.inner.lock().writers > 0 {
-                        break;
-                    }
-                    if fifo_should_interrupt() {
-                        return Err(FsError::Interrupted);
-                    }
-                    kernel_core::scheduler_hook::force_reschedule();
-                }
-            } else if is_writer && !is_reader {
-                loop {
-                    if end.channel.inner.lock().readers > 0 {
-                        break;
-                    }
-                    if fifo_should_interrupt() {
-                        return Err(FsError::Interrupted);
-                    }
-                    kernel_core::scheduler_hook::force_reschedule();
-                }
-            }
+        let (end, peer_epoch) = Self::register_open(channel, flags)?;
+        if let Some(epoch) = peer_epoch {
+            end.wait_for_peer(epoch)?;
         }
         Ok(end)
+    }
+
+    fn register_open(
+        channel: Arc<FifoChannel>,
+        flags: OpenFlags,
+    ) -> Result<(Self, Option<u64>), FsError> {
+        let is_reader = flags.is_readable();
+        let is_writer = flags.is_writable();
+        let mut g = channel.inner.lock();
+        if !is_reader && is_writer && flags.is_nonblock() && g.readers == 0 {
+            return Err(FsError::NoDevice);
+        }
+        // #466 vfs-otherfs-7: snapshot the missing peer's open generation
+        // under the same lock that publishes our endpoint. O_RDWR never waits.
+        let peer_epoch = if flags.is_nonblock() || is_reader == is_writer {
+            None
+        } else if is_reader && g.writers == 0 {
+            Some(g.writer_opens)
+        } else if is_writer && g.readers == 0 {
+            Some(g.reader_opens)
+        } else {
+            None
+        };
+        if is_reader {
+            g.readers += 1;
+            g.reader_opens = g.reader_opens.wrapping_add(1);
+        }
+        if is_writer {
+            g.writers += 1;
+            g.writer_opens = g.writer_opens.wrapping_add(1);
+        }
+        drop(g);
+        channel.notify_wait_key();
+        Ok((
+            Self {
+                channel,
+                is_reader,
+                is_writer,
+            },
+            peer_epoch,
+        ))
+    }
+
+    fn wait_for_peer(&self, initial: u64) -> Result<(), FsError> {
+        loop {
+            let epoch = self.channel.wait.wake_epoch();
+            let g = self.channel.inner.lock();
+            let current = if self.is_reader {
+                g.writer_opens
+            } else {
+                g.reader_opens
+            };
+            if current != initial {
+                return Ok(());
+            }
+            drop(g);
+            self.channel.wait_since(epoch)?;
+        }
     }
 
     pub(crate) fn read_with_commit(
@@ -2148,8 +2194,9 @@ impl FifoEnd {
             return Ok(0);
         }
         loop {
+            let epoch = self.channel.wait.wake_epoch();
             let mut g = self.channel.inner.lock();
-            if g.len > 0 {
+            if g.len > 0 && !g.read_pending {
                 let cap = g.buf.len();
                 let n = buf.len().min(g.len);
                 let first = n.min(cap - g.read_pos);
@@ -2157,40 +2204,47 @@ impl FifoEnd {
                 if n > first {
                     buf[first..n].copy_from_slice(&g.buf[..n - first]);
                 }
-                // Release lock before usercopy commit; re-acquire to consume only
-                // if copyout succeeds, or consume atomically? FIFO has single-consumer
-                // peek-and-commit semantics under lock-free usercopy: check copyout first.
-                // Note: copyout cannot recurse into this FIFO lock.
+                // Serialize readers without holding a spinlock across copyout.
+                // Writers may append but cannot reuse the occupied prefix.
+                g.read_pending = true;
                 drop(g);
-                commit(&buf[..n])?;
-                let mut g2 = self.channel.inner.lock();
-                let consumed = n.min(g2.len);
-                let cap2 = g2.buf.len();
-                g2.read_pos = (g2.read_pos + consumed) % cap2;
-                g2.len -= consumed;
-                drop(g2);
+                let result = commit(&buf[..n]);
+                let mut g = self.channel.inner.lock();
+                if result.is_ok() {
+                    g.read_pos = (g.read_pos + n) % cap;
+                    g.len -= n;
+                }
+                g.read_pending = false;
+                drop(g);
                 self.channel.notify_wait_key();
-                return Ok(n);
+                return result.map(|()| n);
             }
-            if g.writers == 0 {
+            if g.len == 0 && g.writers == 0 {
                 return Ok(0); // EOF
             }
             drop(g);
             if nonblock {
                 return Err(FsError::Again);
             }
-            if fifo_should_interrupt() {
-                return Err(FsError::Interrupted);
-            }
-            kernel_core::scheduler_hook::force_reschedule();
+            self.channel.wait_since(epoch)?;
         }
     }
 
     pub(crate) fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, FsError> {
+        self.write_with_atomicity(data, nonblock, true)
+    }
+
+    pub(crate) fn write_with_atomicity(
+        &self,
+        data: &[u8],
+        nonblock: bool,
+        atomic_small: bool,
+    ) -> Result<usize, FsError> {
         if !self.is_writer {
             return Err(FsError::BadFd);
         }
         loop {
+            let epoch = self.channel.wait.wake_epoch();
             let mut g = self.channel.inner.lock();
             if g.readers == 0 {
                 drop(g);
@@ -2207,7 +2261,10 @@ impl FifoEnd {
             }
             let cap = g.buf.len();
             let space = cap.saturating_sub(g.len);
-            if space > 0 {
+            // Small records must fit in full, including across the wrap point.
+            // Large vectored writes (total > PIPE_BUF) pass `atomic_small = false`
+            // so individual chunks preserve partial-progress semantics.
+            if space >= data.len() || ((!atomic_small || data.len() > PIPE_BUF) && space > 0) {
                 let n = data.len().min(space);
                 let write_pos = g.write_pos;
                 let first = n.min(cap - write_pos);
@@ -2225,10 +2282,7 @@ impl FifoEnd {
             if nonblock {
                 return Err(FsError::Again);
             }
-            if fifo_should_interrupt() {
-                return Err(FsError::Interrupted);
-            }
-            kernel_core::scheduler_hook::force_reschedule();
+            self.channel.wait_since(epoch)?;
         }
     }
 
@@ -7858,6 +7912,110 @@ mod tests {
         assert_eq!(sfs.f_namelen, 255);
         assert!(sfs.f_blocks > 0);
         drop((sub, alias, file, guard, root, fs));
+    }
+
+    #[test]
+    fn fifo_open_remembers_a_peer_that_already_closed() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let ch = FifoChannel::try_new().unwrap();
+        let read = OpenFlags::new(OpenFlags::O_RDONLY);
+        let write = OpenFlags::new(OpenFlags::O_WRONLY);
+        let (reader, before) = FifoEnd::register_open(ch.clone(), read).unwrap();
+        let epoch = ch.wait.wake_epoch();
+        let writer = FifoEnd::open(ch.clone(), write).unwrap();
+        assert_eq!(ch.wait.wait_since(epoch, None), WaitOutcome::Woken);
+        assert_eq!(writer.write(b"ok", false), Ok(2));
+        drop(writer);
+        assert_eq!(reader.wait_for_peer(before.unwrap()), Ok(()));
+        let mut buf = [0; 2];
+        assert_eq!(
+            reader.read_with_commit(&mut buf, false, &mut |_| Ok(())),
+            Ok(2)
+        );
+        assert_eq!(&buf, b"ok");
+        assert_eq!(
+            reader.read_with_commit(&mut buf, false, &mut |_| Ok(())),
+            Ok(0)
+        );
+        drop(reader);
+
+        let (writer, before) = FifoEnd::register_open(ch.clone(), write).unwrap();
+        drop(FifoEnd::open(ch.clone(), read).unwrap());
+        assert_eq!(writer.wait_for_peer(before.unwrap()), Ok(()));
+        assert_eq!(writer.write(b"x", true), Err(FsError::Pipe));
+        drop(writer);
+        let g = ch.inner.lock();
+        assert_eq!((g.readers, g.writers), (0, 0));
+    }
+
+    #[test]
+    fn fifo_read_reserves_prefix_until_copyout_finishes() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let channel = FifoChannel::try_new().unwrap();
+        let reader = FifoEnd::open(channel.clone(), OpenFlags::new(OpenFlags::O_RDWR)).unwrap();
+        let other = FifoEnd::open(channel, OpenFlags::new(OpenFlags::O_RDONLY)).unwrap();
+        assert_eq!(reader.write(b"abcdefgh", true), Ok(8));
+        let mut buf = [0; 4];
+        // Interleave a second read and a writer exactly inside the copyout window.
+        let mut second = [0; 4];
+        let result = reader.read_with_commit(&mut buf, true, &mut |bytes| {
+            assert_eq!(bytes, b"abcd");
+            assert!(!other.channel.poll_status_read_inner().readable);
+            assert_eq!(
+                other.read_with_commit(&mut second, true, &mut |_| Ok(())),
+                Err(FsError::Again)
+            );
+            assert_eq!(reader.write(b"ijkl", true), Ok(4));
+            Err(FsError::Io)
+        });
+        assert_eq!(result, Err(FsError::Io));
+        assert!(other.channel.poll_status_read_inner().readable);
+        for expected in [b"abcd", b"efgh", b"ijkl"] {
+            assert_eq!(
+                other.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+                Ok(4)
+            );
+            assert_eq!(&buf, expected);
+        }
+        assert_eq!(
+            reader.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+            Err(FsError::Again)
+        );
+    }
+
+    #[test]
+    fn fifo_pipe_buf_writes_are_atomic_across_wrap() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let channel = FifoChannel::try_new().unwrap();
+        let a = FifoEnd::open(channel.clone(), OpenFlags::new(OpenFlags::O_RDWR)).unwrap();
+        let b = FifoEnd::open(channel, OpenFlags::new(OpenFlags::O_WRONLY)).unwrap();
+        let cap = runtime_fifo_capacity();
+        let filler = alloc::vec![0x11; cap - 100];
+        let record = alloc::vec![0x22; 4096];
+        assert_eq!(a.write(&filler, true), Ok(filler.len()));
+        assert_eq!(b.write(&record, true), Err(FsError::Again));
+        let mut buf = alloc::vec![0; cap];
+        assert_eq!(
+            a.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+            Ok(filler.len())
+        );
+        assert_eq!(&buf[..filler.len()], filler.as_slice());
+        assert_eq!(b.write(&record, true), Ok(record.len()));
+        assert_eq!(
+            a.read_with_commit(&mut buf, true, &mut |_| Ok(())),
+            Ok(record.len())
+        );
+        assert_eq!(&buf[..record.len()], record.as_slice());
+        // Larger writes can still make partial progress, including when a
+        // large vectored write (e.g. [4096, 1]) is dispatched in chunks.
+        assert_eq!(a.write(&filler, true), Ok(filler.len()));
+        assert_eq!(b.write(&alloc::vec![1; 4097], true), Ok(100));
+        assert_eq!(a.read_with_commit(&mut buf, true, &mut |_| Ok(())), Ok(cap));
+        assert_eq!(a.write(&filler, true), Ok(filler.len()));
+        assert_eq!(b.write_with_atomicity(&record, true, false), Ok(100));
     }
 
     #[test]

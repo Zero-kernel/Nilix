@@ -1245,6 +1245,19 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Nonzero for fallback descriptors that need a single `write_file` call
+    /// for short vectored writes. Called under the process lock, without I/O.
+    fn atomic_write_limit(&self) -> usize {
+        0
+    }
+
+    /// Non-atomic write variant for vectored writes whose total length exceeds
+    /// [`Self::atomic_write_limit`], so individual chunks preserve partial-progress
+    /// semantics instead of re-applying `PIPE_BUF` atomicity per iovec.
+    fn write_file_nonatomic(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        self.write_file(data)
+    }
+
     /// Return `true` when this descriptor implements [`Self::write_file`].
     /// Callers skip allocating/copying a staging buffer when `false` (routing
     /// descriptors such as `eventfd` directly to `sys_write` without touching
