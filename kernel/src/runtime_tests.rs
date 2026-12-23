@@ -5492,9 +5492,12 @@ impl RuntimeTest for NetNsArpIsolationTest {
             }
         }
 
-        // Leg 2: root learns from a reply addressed to us, into ROOT's own
+        // Leg 2: root learns from a solicited reply addressed to us, into ROOT's own
         // per-ns cache (verified through the kernel_core registry, i.e. the
         // exact object the hook serves).
+        if let Some(ns) = kernel_core::net_namespace::lookup_net_ns(0) {
+            let _ = ns.arp_cache().lock().admit_probe(remote_ip, now_ms);
+        }
         let reply_a = arp::build_arp_reply(remote_mac_a, remote_ip, our_mac, our_ip);
         if reply_a.is_empty() {
             return TestResult::Fail(String::from("leg 2: ARP reply frame admission failed"));
@@ -5537,6 +5540,7 @@ impl RuntimeTest for NetNsArpIsolationTest {
             }
         };
         let cid = child.id().raw();
+        let _ = child.arp_cache().lock().admit_probe(remote_ip, now_ms);
         let reply_b = arp::build_arp_reply(remote_mac_b, remote_ip, our_mac, our_ip);
         if reply_b.is_empty() {
             return TestResult::Fail(String::from("leg 3: ARP reply frame admission failed"));
@@ -5683,6 +5687,7 @@ impl RuntimeTest for NetNsArpExhaustionTest {
             return TestResult::Fail(String::from("leg 1: ARP reply frame admission failed"));
         }
         let now_ms = 60_000u64;
+        let _ = child.arp_cache().lock().admit_probe(remote_ip, now_ms);
         let mut handled = 0u32;
         let mut limited = 0u32;
         for _ in 0..101 {
@@ -5770,6 +5775,7 @@ impl RuntimeTest for NetNsArpExhaustionTest {
         // 120s: one full refill window after leg 1 drained the shared global
         // RX bucket, so only admission (not rate limiting) can drop this.
         let now_ms2 = 120_000u64;
+        let _ = child2.arp_cache().lock().admit_probe(remote_ip, now_ms2);
         match net::process_frame(
             reply.as_slice(),
             our_mac,
@@ -5897,6 +5903,8 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
         // snapshot byte-identical (its transient reservation fully rolled
         // back), while A's budget stays at its filled level.
         let class_before = mm::heap_class_snapshot(mm::HeapClass::NetnsConfig);
+        let _ = child_a.arp_cache().lock().admit_probe(remote_ip, now_ms);
+        let _ = child_b.arp_cache().lock().admit_probe(remote_ip, now_ms);
         match net::process_frame(
             reply.as_slice(),
             our_mac,
@@ -6273,6 +6281,7 @@ impl RuntimeTest for NetNsArpLruEvictionTest {
             // rejects .255 directed-broadcast sources (InvalidSender).
             let remote_ip = Ipv4Addr([10, 82, 1 + ((i >> 7) & 0xff) as u8, (i & 0x7f) as u8]);
             let remote_mac = EthAddr([0x02, 0, 0, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8]);
+            let _ = cache.lock().admit_probe(remote_ip, now_ms);
             let reply = arp::build_arp_reply(remote_mac, remote_ip, our_mac, our_ip);
             if reply.is_empty() {
                 return TestResult::Fail(alloc::format!(
@@ -6324,6 +6333,7 @@ impl RuntimeTest for NetNsArpLruEvictionTest {
         let now_evict = now_ms + 100;
         let evicting_ip = Ipv4Addr([10, 82, 9, 9]);
         let evicting_mac = EthAddr([0x02, 0, 0, 0, 255, 255]);
+        let _ = cache.lock().admit_probe(evicting_ip, now_evict);
         let evicting_reply = arp::build_arp_reply(evicting_mac, evicting_ip, our_mac, our_ip);
         if evicting_reply.is_empty() {
             return TestResult::Fail(String::from("evicting ARP reply frame admission failed"));
@@ -7497,6 +7507,9 @@ impl RuntimeTest for NetNsRxIngressTest {
         // device, processed as root (v1 attribution), and learned into ROOT's
         // per-ns cache. R65-7 context: replies addressed to us may learn.
         let now1 = 420_000u64;
+        if let Some(ns) = kernel_core::net_namespace::lookup_net_ns(0) {
+            let _ = ns.arp_cache().lock().admit_probe(neighbor_ip, now1);
+        }
         let reply = arp::build_arp_reply(neighbor_mac, neighbor_ip, cfg.our_mac, cfg.our_ip);
         if reply.is_empty() {
             return TestResult::Fail(String::from("leg 1: ARP reply frame admission failed"));
@@ -7614,6 +7627,9 @@ impl RuntimeTest for NetNsRxIngressTest {
             ),
         ];
         for (ip, mac) in fixtures.iter() {
+            if let Some(ns) = kernel_core::net_namespace::lookup_net_ns(0) {
+                let _ = ns.arp_cache().lock().admit_probe(*ip, now4);
+            }
             let frame = arp::build_arp_reply(*mac, *ip, cfg.our_mac, cfg.our_ip);
             if frame.is_empty() {
                 return TestResult::Fail(String::from("leg 4: ARP reply frame admission failed"));
