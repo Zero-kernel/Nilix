@@ -883,6 +883,27 @@ pub trait Inode: Send + Sync {
         Ok(None)
     }
 
+    /// Files with fault-time storage admission expose their invalidation
+    /// lock. Other files keep eager shared population.
+    fn mmap_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        None
+    }
+
+    fn mmap_prepare_fault(&self, _index: u64) -> Result<bool, FsError> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Read-only precheck validating EOF and available tmpfs quota headroom
+    /// for `[start_page, start_page + page_count)` without allocating storage.
+    fn mmap_check_fault_range(&self, _start_page: u64, _page_count: usize) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Finalize a provisional sparse page newly allocated by `mmap_prepare_fault`:
+    /// `commit == true` keeps the page permanently, while `commit == false` rolls
+    /// it back if no concurrent `write_at`/`fallocate` claimed that page.
+    fn mmap_finish_fault(&self, _index: u64, _commit: bool) {}
+
     /// Load or fetch the shared `PageCacheEntry` backing `page_index`
     /// for a `MAP_SHARED` file mapping.
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
@@ -5630,6 +5651,37 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn mmio_phys_range(&self) -> Option<(u64, u64)> {
         self.inode.mmap_mmio_phys_range()
+    }
+
+    fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        self.inode.mmap_fault_lock()
+    }
+
+    fn prepare_shared_fault(&self, index: u64) -> Result<bool, SyscallError> {
+        self.inode
+            .mmap_prepare_fault(index)
+            .map_err(SyscallError::from)
+    }
+
+    fn check_shared_fault_range(
+        &self,
+        start_page: u64,
+        page_count: usize,
+    ) -> Result<(), SyscallError> {
+        self.inode
+            .mmap_check_fault_range(start_page, page_count)
+            .map_err(SyscallError::from)
+    }
+
+    fn finish_shared_fault(&self, index: u64, commit: bool) {
+        self.inode.mmap_finish_fault(index, commit);
+    }
+
+    fn remove_shared_range(&self, offset: u64, len: u64) -> Result<(), SyscallError> {
+        const PUNCH_HOLE_KEEP_SIZE: i32 = 0x02 | 0x01;
+        self.inode
+            .fallocate(PUNCH_HOLE_KEEP_SIZE, offset, len)
+            .map_err(SyscallError::from)
     }
 
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {

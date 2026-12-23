@@ -147,6 +147,71 @@ fn boot_directory_adopts_metadata_and_contents_then_changes_growth_owner() {
 }
 
 #[test]
+fn directory_growth_keeps_rename_transfer_ahead_of_optional_compaction() {
+    let _serial = HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    set_current_owner(None);
+    let before = mm::heap_admission::snapshot();
+    {
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let writer = HeapOwner::try_new_for_uid(51008).unwrap();
+        let original = HeapOwner::try_new_for_uid(51009).unwrap();
+        let topo = crate::topology::write();
+        let ctx = topo.setup(0, 0);
+        set_current_owner(Some(original.clone()));
+        let to = fs
+            .create(&root, "to", FileMode::directory(0o700), &ctx)
+            .unwrap();
+        for i in 0..8 {
+            fs.create(&to, &alloc::format!("d{i}"), FileMode::regular(0o600), &ctx)
+                .unwrap();
+        }
+        set_current_owner(Some(writer.clone()));
+        let from = fs
+            .create(&root, "from", FileMode::directory(0o700), &ctx)
+            .unwrap();
+        for i in 0..32 {
+            fs.create(
+                &from,
+                &alloc::format!("f{i}"),
+                FileMode::regular(0o600),
+                &ctx,
+            )
+            .unwrap();
+        }
+        for i in 16..32 {
+            let name = alloc::format!("f{i}");
+            let ino = fs.lookup(&from, &name).unwrap().ino();
+            fs.unlink(&from, &name, ino, Some(false), &ctx).unwrap();
+        }
+        let src = fs.downcast_inode(&from).unwrap().dir_entries().unwrap();
+        let dst = fs.downcast_inode(&to).unwrap().dir_entries().unwrap();
+        assert_eq!(src.read().entries.capacity(), 32);
+        let ino = fs.lookup(&from, "f0").unwrap().ino();
+        // Enough for the key, destination adoption and growth but one byte
+        // short of also replacing the source's backing on this rename.
+        let required = string_buffer_charge(1).unwrap()
+            + dst.read().heap_charge.bytes()
+            + directory_backing_charge(16).unwrap()
+            + directory_backing_charge(15).unwrap();
+        let pressure = mm::try_reserve_heap(
+            HeapClass::Pipe,
+            OWNER_NON_EXEC_BYTES - writer.snapshot().used_bytes - required + 1,
+        )
+        .unwrap();
+        let result = fs.rename(&from, "f0", &to, "x", false, ino, None, &ctx);
+        set_current_owner(None);
+        result.unwrap();
+        assert_eq!(fs.lookup(&to, "x").unwrap().ino(), ino);
+        assert_eq!(dst.read().entries.capacity(), 16);
+        assert_eq!(src.read().entries.capacity(), 32);
+        drop(pressure);
+    }
+    assert_eq!(mm::heap_admission::snapshot(), before);
+}
+
+#[test]
 fn cross_owner_rename_is_atomic_on_denial_and_keeps_unlink_available() {
     let _serial = HEAP_TEST_LOCK.lock();
     mm::publish_heap_budgets();
