@@ -496,8 +496,154 @@ mod res_2_mremap_tests {
         assert!(mm.is_range_sealed(0x30000, 0x40000));
     }
 
+    fn check_file_mapping_appraisal() {
+        use super::{
+            check_file_mapping, MappingAppraisals, MappingBacking, MmapEntry, MAP_PRIVATE,
+            PROT_EXEC, PROT_READ,
+        };
+        use crate::process::{FileMmapRegion, MmLock, MmState, MmapFileBacking};
+        use crate::syscall::SyscallError;
+        use alloc::sync::Arc;
+
+        struct Image(u64, u8);
+        impl MmapFileBacking for Image {
+            fn dev_ino(&self) -> (u64, u64) {
+                (7, 9)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(4097)
+            }
+            fn ima_path_hash(&self) -> Option<u64> {
+                Some(self.0)
+            }
+            fn ima_exec_pin(&self) -> Result<MappingBacking, SyscallError> {
+                Ok(Arc::new(Image(self.0, self.1)))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                if self.1 == 2 {
+                    return Err(SyscallError::EIO);
+                }
+                // Short reads, with the distinguishing byte outside the first page.
+                let n = buf
+                    .len()
+                    .min(513)
+                    .min(4097usize.saturating_sub(offset as usize));
+                buf[..n].fill(0);
+                if n > 0 && offset as usize + n == 4097 {
+                    buf[n - 1] = self.1;
+                }
+                Ok(n)
+            }
+        }
+        struct Restore(lsm::ImaMode);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                lsm::set_ima_mode(self.0);
+            }
+        }
+        let _restore = Restore(lsm::ima_mode());
+        let subject = || {
+            Some(lsm::ProcessCtx {
+                pid: 7,
+                tgid: 7,
+                uid: 0,
+                gid: 0,
+                euid: 0,
+                egid: 0,
+                cap: None,
+            })
+        };
+        let id = lsm::hash_ima_path("/lib/appraisal-test.so");
+        let image: MappingBacking = Arc::new(Image(id, 0));
+        let changed: MappingBacking = Arc::new(Image(id, 1));
+        let unreadable: MappingBacking = Arc::new(Image(id, 2));
+        let mm = Arc::new(MmLock::new(MmState::new(0x1000_0000)));
+        for addr in [0x1000, 0x2000] {
+            assert!(mm
+                .lock()
+                .mmap_regions
+                .try_insert(addr, MmapEntry::prot_none_file(4096))
+                .is_ok());
+            let fr = FileMmapRegion::new(image.clone(), 0, 4096, false, 4097, None, false);
+            assert!(mm.lock().file_regions.try_insert(addr, fr).is_ok());
+        }
+        let prepare = || MappingAppraisals::prepare(|| mm.clone(), 0x1000, 0x3000, PROT_EXEC);
+        lsm::set_ima_mode(lsm::ImaMode::Enforce);
+        assert!(matches!(
+            check_file_mapping(subject, &image, PROT_READ, MAP_PRIVATE),
+            Ok(None)
+        ));
+        assert!(matches!(
+            check_file_mapping(subject, &image, PROT_EXEC, MAP_PRIVATE),
+            Err(SyscallError::EACCES)
+        ));
+        assert!(matches!(prepare(), Err(SyscallError::EACCES)));
+        lsm::register_reference_hash(id, audit::crypto::sha256_digest(&[0; 4097])).unwrap();
+        assert!(matches!(
+            check_file_mapping(subject, &image, PROT_EXEC, MAP_PRIVATE),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            check_file_mapping(subject, &changed, PROT_EXEC, MAP_PRIVATE),
+            Err(SyscallError::EACCES)
+        ));
+        let checked = prepare().unwrap();
+        assert_eq!(checked.entries.len(), 1);
+        assert!(checked.allows(&image));
+        assert!(!checked.allows(&changed));
+        let resident = MmapEntry::from_len_flags(
+            4096,
+            super::MMAP_REGION_FLAG_FILE | super::mmap_prot_to_flags(PROT_READ),
+        );
+        {
+            let mm = mm.lock();
+            let fr = mm.file_regions.get(&0x1000).unwrap();
+            assert!(!checked.permits_region(fr, resident));
+            assert!(checked.permits_region(fr, MmapEntry::prot_none_file(4096)));
+        }
+        checked.commit(&mut mm.lock(), 0x1000, 0x3000, &[]);
+        let child = mm
+            .lock()
+            .file_regions
+            .get(&0x1000)
+            .unwrap()
+            .clone_for_fork();
+        assert!(child.ima_pin.is_some());
+        let retiring = [child.ima_pin.clone().unwrap()];
+        checked.commit(&mut mm.lock(), 0x1000, 0x2000, &retiring);
+        assert!(mm
+            .lock()
+            .file_regions
+            .get(&0x1000)
+            .unwrap()
+            .ima_pin
+            .is_none());
+        assert!(mm
+            .lock()
+            .file_regions
+            .get(&0x2000)
+            .unwrap()
+            .ima_pin
+            .is_some());
+        drop(checked);
+        assert!(matches!(
+            check_file_mapping(subject, &unreadable, PROT_EXEC, MAP_PRIVATE),
+            Err(SyscallError::EIO)
+        ));
+        lsm::set_ima_mode(lsm::ImaMode::Audit);
+        assert!(matches!(
+            check_file_mapping(subject, &unreadable, PROT_EXEC, MAP_PRIVATE),
+            Ok(None)
+        ));
+        assert!(matches!(
+            check_file_mapping(subject, &changed, PROT_EXEC, MAP_PRIVATE),
+            Ok(None)
+        ));
+    }
+
     #[test]
     fn file_mmap_flags_and_offset_validation_contract() {
+        check_file_mapping_appraisal();
         use super::{
             validate_file_mmap_offset, validate_mmap_flags, MmapEntry, MmapShape, MAP_FIXED,
             MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MMAP_REGION_FLAG_FILE,
@@ -5666,6 +5812,187 @@ pub(super) fn check_mprotect_wx_policy(
     Ok(())
 }
 
+type MappingBacking = Arc<dyn crate::process::MmapFileBacking>;
+
+/// Appraise the entire backing before publishing executable permissions.
+/// This routine can allocate and do I/O. Never call it under Process or MmState.
+#[inline(never)]
+fn appraise_mapping(
+    backing: &MappingBacking,
+    mode: lsm::ImaMode,
+) -> Result<Option<MappingBacking>, SyscallError> {
+    if mode == lsm::ImaMode::Disabled {
+        return Ok(None);
+    }
+    match measure_mapping(backing, mode) {
+        // Audit mode records successful measurements and mismatches. A read
+        // failure or an image over the measurement budget cannot deny access.
+        Err(_) if mode == lsm::ImaMode::Audit => Ok(None),
+        outcome => outcome,
+    }
+}
+
+#[inline(never)]
+fn measure_mapping(
+    backing: &MappingBacking,
+    mode: lsm::ImaMode,
+) -> Result<Option<MappingBacking>, SyscallError> {
+    let identity = match backing.ima_path_hash() {
+        Some(hash) => hash,
+        None if mode == lsm::ImaMode::Audit => lsm::hash_ima_path("[unresolved mmap]"),
+        None => return Err(SyscallError::EACCES),
+    };
+    let pin = if mode == lsm::ImaMode::Enforce {
+        Some(backing.ima_exec_pin().map_err(|err| match err {
+            SyscallError::ENOMEM => err,
+            _ => SyscallError::EACCES,
+        })?)
+    } else {
+        None
+    };
+    let size = backing.file_size()?;
+    if size > crate::MAX_EXEC_IMAGE_BYTES as u64 {
+        return Err(SyscallError::E2BIG);
+    }
+    let mut chunk = [0u8; 4096];
+    let mut hash = audit::crypto::StreamingSha256::new();
+    let mut off = 0;
+    while off < size {
+        let want = (size - off).min(chunk.len() as u64) as usize;
+        let n = backing.read_at(off, &mut chunk[..want])?;
+        if n == 0 || n > want {
+            return Err(SyscallError::EIO);
+        }
+        hash.update(&chunk[..n]);
+        off += n as u64;
+    }
+    if backing.file_size()? != size {
+        return Err(SyscallError::EIO);
+    }
+    lsm::ima_measure_and_appraise_digest(identity, hash.finalize(), None)
+        .map_err(|_| SyscallError::EACCES)?;
+    Ok(pin)
+}
+
+fn check_file_mapping(
+    subject: impl FnOnce() -> Option<lsm::ProcessCtx>,
+    backing: &MappingBacking,
+    prot: i32,
+    flags: i32,
+) -> Result<Option<MappingBacking>, SyscallError> {
+    if !lsm::is_permissive_noop() {
+        let ctx = subject().ok_or(SyscallError::EPERM)?;
+        lsm::hook_file_mmap(&ctx, backing.dev_ino().1, prot as u32, flags as u32)
+            .map_err(|_| SyscallError::EPERM)?;
+    }
+    if prot & PROT_EXEC == 0 {
+        return Ok(None);
+    }
+    if !backing.allows_exec() {
+        return Err(SyscallError::EPERM);
+    }
+    appraise_mapping(backing, lsm::ima_mode())
+}
+
+/// Keep each exact backing alive until commit. CLONE_VM siblings can change
+/// the VMA layout while the caller reads files outside the address-space lock.
+struct MappingAppraisals {
+    mode: lsm::ImaMode,
+    entries: vec::Vec<(MappingBacking, Option<MappingBacking>)>,
+}
+
+impl MappingAppraisals {
+    fn key(backing: &MappingBacking) -> *const () {
+        Arc::as_ptr(backing).cast::<()>()
+    }
+
+    fn prepare(
+        get_mm: impl FnOnce() -> Arc<crate::process::MmLock>,
+        addr: usize,
+        end: usize,
+        prot: i32,
+    ) -> Result<Self, SyscallError> {
+        let mode = lsm::ima_mode();
+        let mut entries = vec::Vec::new();
+        if prot & PROT_EXEC != 0 && mode != lsm::ImaMode::Disabled {
+            {
+                let mm_arc = get_mm();
+                let mm = mm_arc.lock();
+                mm.for_each_overlapping_vma(addr, end, |base, entry| {
+                    if entry.is_file() {
+                        let fr = mm.file_regions.get(&base).ok_or(SyscallError::EACCES)?;
+                        if !fr.backing.allows_exec() {
+                            return Err(SyscallError::EACCES);
+                        }
+                        entries.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                        entries.push((fr.backing.clone(), None));
+                    }
+                    Ok(())
+                })?;
+            }
+            entries.sort_unstable_by_key(|(backing, _)| Self::key(backing));
+            entries.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
+            for (backing, pin) in &mut entries {
+                *pin = appraise_mapping(backing, mode)?;
+            }
+        }
+        Ok(Self { mode, entries })
+    }
+
+    fn lookup(&self, backing: &MappingBacking) -> Option<&Option<MappingBacking>> {
+        let index = self
+            .entries
+            .binary_search_by_key(&Self::key(backing), |(key, _)| Self::key(key))
+            .ok()?;
+        Some(&self.entries[index].1)
+    }
+
+    fn allows(&self, backing: &MappingBacking) -> bool {
+        backing.allows_exec()
+            && self.mode == lsm::ima_mode()
+            && (self.mode == lsm::ImaMode::Disabled || self.lookup(backing).is_some())
+    }
+
+    fn permits_region(&self, fr: &crate::process::FileMmapRegion, entry: MmapEntry) -> bool {
+        // Appraising the file does not authenticate a resident copy.
+        // Require either a live shared page-cache mapping (`shared_pages`),
+        // a fresh unfaulted population, or a continuously held exec pin.
+        self.allows(&fr.backing)
+            && (self.mode != lsm::ImaMode::Enforce
+                || (entry.is_shared() && fr.shared_pages.is_some())
+                || entry.is_prot_none()
+                || entry.is_unfaulted()
+                || (entry.prot_exec() && fr.ima_pin.is_some()))
+    }
+
+    fn retain_pin(&self, fr: &mut crate::process::FileMmapRegion) {
+        if fr.ima_pin.is_none() {
+            if let Some(Some(pin)) = self.lookup(&fr.backing) {
+                fr.ima_pin = Some(pin.clone());
+            }
+        }
+    }
+
+    fn commit(
+        &self,
+        mm: &mut crate::process::MmState,
+        addr: usize,
+        end: usize,
+        retiring: &[MappingBacking],
+    ) {
+        if !retiring.is_empty() {
+            // Path C keeps the last references in retiring until after unlock.
+            for (_, fr) in mm.file_regions.range_mut(addr..end) {
+                fr.ima_pin = None;
+            }
+        } else if !self.entries.is_empty() && self.mode == lsm::ImaMode::Enforce {
+            for (_, fr) in mm.file_regions.range_mut(addr..end) {
+                self.retain_pin(fr);
+            }
+        }
+    }
+}
+
 /// 使用当前进程的地址空间进行映射，确保进程隔离
 pub(super) fn sys_mmap(
     addr: usize,
@@ -5916,9 +6243,7 @@ pub(super) fn sys_mmap(
             None
         } else {
             let backing = cloned_fd.mmap_backing(require_write)?;
-            if (prot & PROT_EXEC) != 0 && !backing.allows_exec() {
-                return Err(SyscallError::EPERM);
-            }
+            let ima_pin = check_file_mapping(lsm_current_process_ctx, &backing, prot, flags)?;
             let file_size = backing.file_size()?;
             let peer_state = if is_shared && backing.mmio_phys_range().is_none() {
                 Some(crate::process::SharedFilePeerState::try_new()?)
@@ -5936,6 +6261,7 @@ pub(super) fn sys_mmap(
                 false,
             );
             region.peer_state = peer_state;
+            region.ima_pin = ima_pin;
             Some(region)
         }
     } else {
@@ -6247,7 +6573,7 @@ pub(super) fn sys_mmap(
             };
             let committed_entry = MmapEntry::from_len_flags(
                 length_aligned,
-                prot_flags | MMAP_REGION_FLAG_FILE | mlock_bit,
+                prot_flags | MMAP_REGION_FLAG_FILE | MMAP_REGION_FLAG_UNFAULTED | mlock_bit,
             );
             debug_validate_mmap_entry(committed_entry);
             if mm.mmap_regions.try_insert(base, committed_entry).is_err() {
@@ -6724,6 +7050,12 @@ pub(super) fn sys_mmap(
     // over-count-safe / never-under-count direction — it cannot bypass memory.max.
     // Store protection bits so procfs /proc/[pid]/maps shows accurate perms.
     let prot_flags = mmap_prot_to_flags(prot);
+    let is_demand_shared_file = is_file
+        && is_shared
+        && shared_file_pages.is_none()
+        && file_region
+            .as_ref()
+            .is_some_and(|fr| fr.backing.mmio_phys_range().is_none());
     let committed_len_with_flags = MmapEntry::from_len_flags(
         length_aligned,
         prot_flags
@@ -6733,6 +7065,11 @@ pub(super) fn sys_mmap(
                 0
             }
             | if is_file { MMAP_REGION_FLAG_FILE } else { 0 }
+            | if is_demand_shared_file {
+                MMAP_REGION_FLAG_UNFAULTED
+            } else {
+                0
+            }
             | if lock_future {
                 MMAP_REGION_FLAG_MLOCKED
             } else {
@@ -7069,7 +7406,9 @@ fn sys_munmap_impl(
         // Removing and uncharging here skips PT_LOCK, page-table walk, and TLB
         // shootdown completely while remaining linearizable with concurrent #PF.
         if (committed_flags & MMAP_REGION_FLAG_UNFAULTED) != 0
-            && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
+            && (committed_flags
+                & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
+                == 0
         {
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             let uffd_removed = if was_present {
@@ -8415,6 +8754,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let appraisals = MappingAppraisals::prepare(|| process.lock().mm.clone(), addr, end, prot)?;
     let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     // Hold `SwapOutInhibitGuard` across Phase 0, ELF/brk, and Paths A/B/C so
     // `kswapd`/`kcompactd`/`khugepaged` `PTE_SWAP_WP` quiescing drains before
@@ -8489,7 +8829,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 let Some(fr) = mm.file_regions.get(&base) else {
                     return Err(SyscallError::EACCES);
                 };
-                if !fr.backing.allows_exec() {
+                if !appraisals.permits_region(fr, entry) {
                     return Err(SyscallError::EACCES);
                 }
             }
@@ -8891,7 +9231,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         let allows = mm
                             .file_regions
                             .get(&region_base)
-                            .is_some_and(|fr| fr.backing.allows_exec());
+                            .is_some_and(|fr| appraisals.permits_region(fr, entry_copy));
                         if !allows {
                             return Err(SyscallError::EACCES);
                         }
@@ -9394,18 +9734,30 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 match mm.mmap_regions.get(&region_base).copied() {
                     Some(old) if old.is_pending_mprotect() => {
                         // Entry present with our transient flag — commit.
-                        // Clear PROT_NONE + old prot bits + transient mprotect flag
-                        // + UNFAULTED (Eager Path A materialized real PTEs/frames).
+                        // Clear PROT_NONE + old prot bits + transient mprotect flag,
+                        // keeping UNFAULTED only when `demand_file` deferred PTE installation.
                         let preserved =
                             old.committed_flags_excluding_prot() & !MMAP_REGION_FLAG_UNFAULTED;
-                        let new_entry =
-                            MmapEntry::from_len_flags(region_len, preserved | new_prot_flags);
+                        let unfaulted_bit = if demand_file {
+                            MMAP_REGION_FLAG_UNFAULTED
+                        } else {
+                            0
+                        };
+                        let new_entry = MmapEntry::from_len_flags(
+                            region_len,
+                            preserved | new_prot_flags | unfaulted_bit,
+                        );
                         // next-phase #11: `region_base` is present (matched just
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
                         let _ = mm.sample_hiwater_rss();
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = new_entry;
+                        }
+                        if old.is_file() && prot & PROT_EXEC != 0 {
+                            if let Some(fr) = mm.file_regions.get_mut(&region_base) {
+                                appraisals.retain_pin(fr);
+                            }
                         }
                         if let Some(eof) = refreshed_file_eof {
                             if let Some(fr) = mm.file_regions.get_mut(&region_base) {
@@ -9932,6 +10284,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // concurrent cgroup migration can never split the decrement from its
             // uncharge target. Write the LIVE entry length, not the
             // stale Phase-0 region_len.
+            let mut detached_ima_pin = None;
             let (transition, detached_sfp, detached_lease): (
                 Option<(u64, u64)>,
                 Option<Arc<crate::process::SharedFilePages>>,
@@ -9954,6 +10307,12 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             } else {
                                 MmapEntry::prot_none(live_len)
                             };
+                        }
+                        if old.is_file() {
+                            detached_ima_pin = mm
+                                .file_regions
+                                .get_mut(&region_base)
+                                .and_then(|fr| fr.ima_pin.take());
                         }
                         let (detached_sfp, detached_lease, was_demand_shared_file) =
                             if old.is_file() && old.is_shared() {
@@ -10037,6 +10396,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                 }
             };
+            drop(detached_ima_pin);
             drop(detached_lease);
             drop(detached_sfp);
             drop(shared_file_sfp_hold);
@@ -10122,6 +10482,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     }
 
+    let mut retiring_ima_pins = vec::Vec::new();
     let mut path_c_leases: vec::Vec<(usize, Arc<()>)> = vec::Vec::new();
     let mut downgraded_shared_files: vec::Vec<(
         usize,
@@ -10180,9 +10541,21 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     let allows = mm
                         .file_regions
                         .get(&region_base)
-                        .is_some_and(|fr| fr.backing.allows_exec());
+                        .is_some_and(|fr| appraisals.permits_region(fr, *entry));
                     if !allows {
                         return Err(SyscallError::EACCES);
+                    }
+                }
+                if entry.is_file() && prot & PROT_EXEC == 0 {
+                    if let Some(pin) = mm
+                        .file_regions
+                        .get(&region_base)
+                        .and_then(|fr| fr.ima_pin.as_ref())
+                    {
+                        retiring_ima_pins
+                            .try_reserve(1)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        retiring_ima_pins.push(pin.clone());
                     }
                 }
                 if entry.is_shared() && !entry.is_file() {
@@ -10288,6 +10661,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     let _ = fr.set_writable_peer_lease(None);
                 }
             }
+            appraisals.commit(&mut mm, addr, end, &retiring_ima_pins);
             writable_upgrade_guard.commit();
             return Ok(0);
         }
@@ -10555,6 +10929,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 let _ = fr.set_writable_peer_lease(None);
             }
         }
+        appraisals.commit(&mut mm, addr, end, &retiring_ima_pins);
         writable_upgrade_guard.commit();
         pte_reservation.armed = false;
     }
@@ -11532,6 +11907,7 @@ fn sys_mremap_shared_file(
             false,
         );
         replacement_fr.peer_state = old_peer_state;
+        replacement_fr.ima_pin = old_fr.as_ref().and_then(|fr| fr.ima_pin.clone());
         let _ = replacement_fr.set_writable_peer_lease(new_peer_lease);
         let _ = mm.file_regions.try_insert(new_base, replacement_fr);
         match mode {

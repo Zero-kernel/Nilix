@@ -2,7 +2,7 @@
 # Shared local/Actions entrypoint. Each group owns a single artifact directory.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-group="${1:?usage: bash scripts/ci/entrypoint.sh quality|license|hosted|tools|build|runtime|strict|smp-32|musl|iommu|mitigation|qemu-fuzz|extended|extended-smp|extended-smp-32|extended-ext3|extended-distro|extended-stress}"
+group="${1:?usage: bash scripts/ci/entrypoint.sh quality|license|hosted|tools|proofs|build|runtime|strict|smp-32|musl|iommu|mitigation|qemu-fuzz|extended|extended-smp|extended-smp-32|extended-ext3|extended-distro|extended-stress}"
 out_root="${CI_ARTIFACTS:-target/ci/$group}"
 mkdir -p "$out_root"
 out="$(mktemp -d "$out_root/run.XXXXXX")"
@@ -159,6 +159,13 @@ case "$group" in
         check fuzz-properties -- python3 scripts/tools/fuzz_coverage.py --output "$out/fuzz-coverage.json"
         check fuzz-features -- cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets --all-features --target x86_64-unknown-linux-gnu
         check executor -- cargo test --locked --manifest-path userspace/nilix-syz-fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
+        ;;
+    proofs)
+        # Proofs over production kernel source, then planted bugs that the
+        # proofs must catch: a rule that cannot fail proves nothing. Separate
+        # from tools, which the nightly fuzzing workflow runs without Kani.
+        check kani-proofs -- python3 tools/kani_proofs/run.py --output "$out/kani-proofs.json"
+        check kani-mutations -- python3 tools/kani_proofs/run.py --mutations --output "$out/kani-mutations.json"
         ;;
     build)
         gate build -- make build

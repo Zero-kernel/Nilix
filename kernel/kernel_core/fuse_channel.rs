@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use mm::fallible_map::FallibleOrderedMap;
-use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::poll::PollStatus;
@@ -53,6 +53,8 @@ pub const FUSE_DEFAULT_MAX_WRITE: u32 = 64 * 1024;
 pub const FUSE_DEFAULT_MAX_READAHEAD: u32 = 128 * 1024;
 const MAX_PENDING_REQUESTS: usize = 256;
 const MAX_PENDING_FORGETS: usize = 512;
+const MAX_RESERVED_FORGETS: usize = MAX_PENDING_REQUESTS;
+const MAX_FORGET_QUEUE_CAPACITY: usize = MAX_PENDING_FORGETS + MAX_RESERVED_FORGETS;
 const MAX_ASYNC_IN_FLIGHT: usize = 512;
 
 // Linux FUSE opcodes (`/usr/include/linux/fuse.h`).
@@ -129,6 +131,13 @@ struct FusePendingRequest {
     outcome: Mutex<RequestOutcome>,
 }
 
+#[derive(Clone, Copy)]
+struct PendingForget {
+    nodeid: u64,
+    nlookup: u64,
+    reserved: bool,
+}
+
 struct FuseChannelInner {
     mounted: bool,
     aborted: bool,
@@ -137,7 +146,100 @@ struct FuseChannelInner {
     pending_reqs: VecDeque<Arc<FusePendingRequest>>,
     in_flight: FallibleOrderedMap<u64, Arc<FusePendingRequest>>,
     async_in_flight: FallibleOrderedMap<u64, ()>,
-    forgets: VecDeque<(u64, u64)>,
+    forgets: VecDeque<PendingForget>,
+    queued_unreserved_forgets: usize,
+    in_flight_unreserved_forgets: usize,
+    queued_reserved_forgets: usize,
+    in_flight_reserved_forgets: usize,
+    reserved_forgets: usize,
+}
+
+impl FuseChannelInner {
+    #[inline]
+    fn unreserved_forget_slots(&self) -> usize {
+        self.queued_unreserved_forgets + self.in_flight_unreserved_forgets
+    }
+
+    #[inline]
+    fn reserved_forget_slots(&self) -> usize {
+        self.queued_reserved_forgets + self.in_flight_reserved_forgets + self.reserved_forgets
+    }
+
+    fn push_forget_coalesced(
+        &mut self,
+        nodeid: u64,
+        nlookup: u64,
+        front: bool,
+        reserved: bool,
+    ) -> bool {
+        if let Some(existing) = self.forgets.iter_mut().find(|entry| entry.nodeid == nodeid) {
+            if let Some(sum) = existing.nlookup.checked_add(nlookup) {
+                existing.nlookup = sum;
+                return true;
+            }
+        }
+        let has_slot = if reserved {
+            self.reserved_forget_slots() < MAX_RESERVED_FORGETS
+        } else {
+            self.unreserved_forget_slots() < MAX_PENDING_FORGETS
+        };
+        if !has_slot {
+            return false;
+        }
+        let entry = PendingForget {
+            nodeid,
+            nlookup,
+            reserved,
+        };
+        if front {
+            // lint-fallible: PREALLOCATED(forgets pre-reserved to MAX_FORGET_QUEUE_CAPACITY in FuseChannel::try_new)
+            self.forgets.push_front(entry);
+        } else {
+            // lint-fallible: PREALLOCATED(forgets pre-reserved to MAX_FORGET_QUEUE_CAPACITY in FuseChannel::try_new)
+            self.forgets.push_back(entry);
+        }
+        if reserved {
+            self.queued_reserved_forgets += 1;
+        } else {
+            self.queued_unreserved_forgets += 1;
+        }
+        true
+    }
+}
+
+/// RAII reservation guaranteeing space for one compensating `FUSE_FORGET`
+/// without heap allocation or queue-full drops if a lookup cannot be cached.
+pub struct FuseForgetReservation<'a> {
+    channel: &'a FuseChannel,
+    active: bool,
+}
+
+impl FuseForgetReservation<'_> {
+    /// Consume this reservation and enqueue a compensating `FUSE_FORGET`.
+    pub fn commit_forget(mut self, nodeid: u64, nlookup: u64) {
+        self.active = false;
+        let should_notify = {
+            let mut st = self.channel.inner.lock();
+            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+            if nodeid == FUSE_ROOT_ID || nlookup == 0 || st.aborted || !st.mounted {
+                false
+            } else {
+                st.push_forget_coalesced(nodeid, nlookup, false, true)
+            }
+        };
+        if should_notify {
+            wait_key::notify_wait_key(WaitKey::FuseDev(self.channel.conn_id));
+        }
+    }
+}
+
+impl Drop for FuseForgetReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self.channel.inner.lock();
+            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+        }
+    }
 }
 
 /// Core shared FUSE channel connecting one `/dev/fuse` open file description
@@ -193,9 +295,26 @@ fn serialize_in_header(
 impl FuseChannel {
     fn try_new() -> Result<Arc<Self>, SyscallError> {
         let conn_id = allocate_conn_id()?;
-        let charge_bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
-        let reservation =
-            try_reserve_heap(HeapClass::Device, charge_bytes).map_err(|_| SyscallError::ENOMEM)?;
+        let arc_bytes = arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let min_forgets_bytes = vec_charge_bytes::<PendingForget>(MAX_FORGET_QUEUE_CAPACITY)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let initial_charge = arc_bytes
+            .checked_add(min_forgets_bytes)
+            .ok_or(SyscallError::ENOMEM)?;
+        let mut reservation = try_reserve_heap(HeapClass::Device, initial_charge)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut forgets = VecDeque::new();
+        forgets
+            .try_reserve_exact(MAX_FORGET_QUEUE_CAPACITY)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let actual_forgets_bytes = vec_charge_bytes::<PendingForget>(forgets.capacity())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let actual_charge = arc_bytes
+            .checked_add(actual_forgets_bytes)
+            .ok_or(SyscallError::ENOMEM)?;
+        reservation
+            .resize(actual_charge)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let heap_charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
 
         let channel = Arc::try_new(Self {
@@ -209,7 +328,12 @@ impl FuseChannel {
                 pending_reqs: VecDeque::new(),
                 in_flight: FallibleOrderedMap::new(),
                 async_in_flight: FallibleOrderedMap::new(),
-                forgets: VecDeque::new(),
+                forgets,
+                queued_unreserved_forgets: 0,
+                in_flight_unreserved_forgets: 0,
+                queued_reserved_forgets: 0,
+                in_flight_reserved_forgets: 0,
+                reserved_forgets: 0,
             }),
             _heap_charge: heap_charge,
         })
@@ -335,6 +459,8 @@ impl FuseChannel {
                 } else {
                     st.async_in_flight.clear();
                     st.forgets.clear();
+                    st.queued_unreserved_forgets = 0;
+                    st.queued_reserved_forgets = 0;
                 }
             }
 
@@ -349,6 +475,23 @@ impl FuseChannel {
         wait_key::notify_wait_key(WaitKey::FuseDev(conn_id));
     }
 
+    /// Reserve capacity for one compensating `FUSE_FORGET` before asking the
+    /// daemon to grant a new lookup reference.
+    pub fn reserve_forget_slot(&self) -> Result<FuseForgetReservation<'_>, SyscallError> {
+        let mut st = self.inner.lock();
+        if st.aborted || !st.mounted {
+            return Err(SyscallError::ENOTCONN);
+        }
+        if st.reserved_forget_slots() >= MAX_RESERVED_FORGETS {
+            return Err(SyscallError::EAGAIN);
+        }
+        st.reserved_forgets += 1;
+        Ok(FuseForgetReservation {
+            channel: self,
+            active: true,
+        })
+    }
+
     /// Queue an asynchronous `FUSE_FORGET` notification (no reply expected).
     pub fn queue_forget(&self, nodeid: u64, nlookup: u64) {
         if nodeid == FUSE_ROOT_ID || nlookup == 0 {
@@ -356,13 +499,10 @@ impl FuseChannel {
         }
         let should_notify = {
             let mut st = self.inner.lock();
-            if st.aborted || !st.mounted || st.forgets.len() >= MAX_PENDING_FORGETS {
+            if st.aborted || !st.mounted {
                 false
-            } else if st.forgets.try_reserve(1).is_ok() {
-                st.forgets.push_back((nodeid, nlookup));
-                true
             } else {
-                false
+                st.push_forget_coalesced(nodeid, nlookup, false, false)
             }
         };
         if should_notify {
@@ -604,10 +744,7 @@ impl FuseChannel {
 
         loop {
             enum ClaimedItem {
-                Forget {
-                    nodeid: u64,
-                    nlookup: u64,
-                },
+                Forget(PendingForget),
                 Request {
                     req: Arc<FusePendingRequest>,
                     bytes: Vec<u8>,
@@ -622,13 +759,24 @@ impl FuseChannel {
                 let mut st = self.inner.lock();
                 if st.aborted {
                     ClaimedItem::Aborted
-                } else if let Some(&(nodeid, nlookup)) = st.forgets.front() {
+                } else if st.forgets.front().is_some() {
                     let needed = FUSE_IN_HEADER_LEN + 8;
                     if dst.len() < needed {
                         ClaimedItem::BufferTooSmall
                     } else {
-                        st.forgets.pop_front();
-                        ClaimedItem::Forget { nodeid, nlookup }
+                        let forget = st.forgets.pop_front().unwrap();
+                        if forget.reserved {
+                            st.queued_reserved_forgets =
+                                st.queued_reserved_forgets.saturating_sub(1);
+                            st.in_flight_reserved_forgets =
+                                st.in_flight_reserved_forgets.saturating_add(1);
+                        } else {
+                            st.queued_unreserved_forgets =
+                                st.queued_unreserved_forgets.saturating_sub(1);
+                            st.in_flight_unreserved_forgets =
+                                st.in_flight_unreserved_forgets.saturating_add(1);
+                        }
+                        ClaimedItem::Forget(forget)
                     }
                 } else if let Some(front_req) = st.pending_reqs.front() {
                     let needed = front_req.bytes.lock().len();
@@ -665,37 +813,75 @@ impl FuseChannel {
                 ClaimedItem::Aborted => return Err(SyscallError::ENODEV),
                 ClaimedItem::BufferTooSmall => return Err(SyscallError::EINVAL),
                 ClaimedItem::NoMem => return Err(SyscallError::ENOMEM),
-                ClaimedItem::Forget { nodeid, nlookup } => {
+                ClaimedItem::Forget(forget) => {
                     let total_len = FUSE_IN_HEADER_LEN + 8;
                     let unique = match self.alloc_unique() {
                         Ok(u) => u,
                         Err(e) => {
                             let mut st = self.inner.lock();
-                            if !st.aborted && st.forgets.try_reserve(1).is_ok() {
-                                st.forgets.push_front((nodeid, nlookup));
+                            if forget.reserved {
+                                st.in_flight_reserved_forgets =
+                                    st.in_flight_reserved_forgets.saturating_sub(1);
+                            } else {
+                                st.in_flight_unreserved_forgets =
+                                    st.in_flight_unreserved_forgets.saturating_sub(1);
+                            }
+                            if !st.aborted {
+                                let _ = st.push_forget_coalesced(
+                                    forget.nodeid,
+                                    forget.nlookup,
+                                    true,
+                                    forget.reserved,
+                                );
                             }
                             return Err(e);
                         }
                     };
-                    let hdr =
-                        serialize_in_header(total_len as u32, FUSE_FORGET, unique, nodeid, 0, 0, 0);
+                    let hdr = serialize_in_header(
+                        total_len as u32,
+                        FUSE_FORGET,
+                        unique,
+                        forget.nodeid,
+                        0,
+                        0,
+                        0,
+                    );
                     dst[..FUSE_IN_HEADER_LEN].copy_from_slice(&hdr);
-                    dst[FUSE_IN_HEADER_LEN..total_len].copy_from_slice(&nlookup.to_le_bytes());
+                    dst[FUSE_IN_HEADER_LEN..total_len]
+                        .copy_from_slice(&forget.nlookup.to_le_bytes());
 
                     if let Err(err) = commit(&dst[..total_len]) {
                         let notify = {
                             let mut st = self.inner.lock();
-                            if !st.aborted && st.forgets.try_reserve(1).is_ok() {
-                                st.forgets.push_front((nodeid, nlookup));
-                                true
+                            if forget.reserved {
+                                st.in_flight_reserved_forgets =
+                                    st.in_flight_reserved_forgets.saturating_sub(1);
                             } else {
-                                false
+                                st.in_flight_unreserved_forgets =
+                                    st.in_flight_unreserved_forgets.saturating_sub(1);
                             }
+                            !st.aborted
+                                && st.push_forget_coalesced(
+                                    forget.nodeid,
+                                    forget.nlookup,
+                                    true,
+                                    forget.reserved,
+                                )
                         };
                         if notify {
                             wait_key::notify_wait_key(dev_key);
                         }
                         return Err(err);
+                    }
+                    {
+                        let mut st = self.inner.lock();
+                        if forget.reserved {
+                            st.in_flight_reserved_forgets =
+                                st.in_flight_reserved_forgets.saturating_sub(1);
+                        } else {
+                            st.in_flight_unreserved_forgets =
+                                st.in_flight_unreserved_forgets.saturating_sub(1);
+                        }
                     }
                     return Ok(total_len);
                 }
@@ -1130,8 +1316,83 @@ mod tests {
             3
         );
 
-        // Dropping primary leaves channel alive while cloned is open; dropping cloned aborts it.
+        // Verify exact heap admission charge includes actual preallocated forgets capacity.
         let ch = primary.channel();
+        let actual_forgets_cap = ch.inner.lock().forgets.capacity();
+        assert!(actual_forgets_cap >= MAX_FORGET_QUEUE_CAPACITY);
+        assert_eq!(
+            ch._heap_charge.bytes(),
+            arc_charge_bytes::<FuseChannel>().unwrap()
+                + vec_charge_bytes::<PendingForget>(actual_forgets_cap).unwrap()
+        );
+
+        // Verify forget coalescing, unreserved 512th final inode drop preservation
+        // even after a reserved forget is committed, reservation isolation up to
+        // MAX_RESERVED_FORGETS, and saturated EFAULT rollback.
+        for idx in 0..(MAX_PENDING_FORGETS - 1) {
+            ch.queue_forget(1000 + idx as u64, 1);
+        }
+        // Coalescing onto an existing nodeid succeeds without consuming a new slot.
+        ch.queue_forget(1000, 2);
+        // Reserve all dedicated lookup-forget slots, commit one BEFORE the 512th
+        // unreserved forget, and verify the 512th unreserved forget is still preserved.
+        let mut reservations = Vec::new();
+        reservations
+            .try_reserve_exact(MAX_RESERVED_FORGETS)
+            .unwrap();
+        for _ in 0..MAX_RESERVED_FORGETS {
+            // lint-fallible: PREALLOCATED(MAX_RESERVED_FORGETS reserved above)
+            reservations.push(
+                ch.reserve_forget_slot()
+                    .expect("reserve dedicated forget slot"),
+            );
+        }
+        assert_eq!(ch.reserve_forget_slot().err(), Some(SyscallError::EAGAIN));
+        let committed_res = reservations.pop().unwrap();
+        committed_res.commit_forget(777_777, 1);
+        assert_eq!(ch.reserve_forget_slot().err(), Some(SyscallError::EAGAIN));
+        ch.queue_forget(888_888, 1); // 512th unreserved forget must not be lost
+                                     // Saturated EFAULT copyout rollback restores the front forget without losing it.
+        assert_eq!(
+            cloned.read_with_commit(&mut buf, true, &mut fail_commit),
+            Err(SyscallError::EFAULT)
+        );
+        drop(reservations);
+
+        let mut saw_coalesced = false;
+        let mut saw_512th_unreserved = false;
+        let mut saw_reserved = false;
+        let mut total_forgets = 0usize;
+        while let Ok(n) = cloned.read(&mut buf, true) {
+            let op = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            if op != FUSE_FORGET {
+                continue;
+            }
+            assert_eq!(n, FUSE_IN_HEADER_LEN + 8);
+            total_forgets += 1;
+            let nid = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+            let cnt = u64::from_le_bytes(
+                buf[FUSE_IN_HEADER_LEN..FUSE_IN_HEADER_LEN + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            if nid == 1000 {
+                assert_eq!(cnt, 3);
+                saw_coalesced = true;
+            } else if nid == 888_888 {
+                assert_eq!(cnt, 1);
+                saw_512th_unreserved = true;
+            } else if nid == 777_777 {
+                assert_eq!(cnt, 1);
+                saw_reserved = true;
+            }
+        }
+        assert_eq!(total_forgets, MAX_PENDING_FORGETS + 1);
+        assert!(saw_coalesced);
+        assert!(saw_512th_unreserved);
+        assert!(saw_reserved);
+
+        // Dropping primary leaves channel alive while cloned is open; dropping cloned aborts it.
         drop(primary);
         assert!(!cloned.poll_status().err);
         drop(cloned);
