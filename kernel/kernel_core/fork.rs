@@ -7401,6 +7401,10 @@ impl SharedAnonPages {
 
     /// Eagerly materialize, zero-fill, pin, and direct-map-unmap every backing
     /// page for a `memfd_secret(447)` region in process context.
+    ///
+    /// Processes frames in chunks of [`mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES`]
+    /// so each chunk issues ONE global TLB shootdown rather than one per 4 KiB
+    /// page, releasing `self.pages` and calling `cond_resched()` between chunks.
     pub fn ensure_all_secret_pages_allocated(
         &self,
         owner: crate::cgroup::CgroupId,
@@ -7408,46 +7412,133 @@ impl SharedAnonPages {
         if !self.is_secret {
             return Err(());
         }
-        let mut pages = self.pages.lock();
+        const CHUNK: usize = mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES;
         let mut allocator = FrameAllocator::new();
-        for slot in pages.iter_mut() {
-            if slot.is_some() {
-                continue;
-            }
-            let charge =
-                crate::cgroup::FaultMemoryCharge::try_new(owner, 0x1000).map_err(|_| ())?;
-            let frame = allocator.allocate_frame().ok_or(())?;
-            let phys_u64 = frame.start_address().as_u64();
-            let phys_addr = phys_u64 as usize;
-            if PAGE_REF_COUNT.track_shared_frame(phys_addr).is_err() {
-                allocator.deallocate_frame(frame);
-                return Err(());
-            }
-            // Zero the page while still mapped in the direct map.
-            #[cfg(target_os = "none")]
+        let mut cursor = 0usize;
+
+        while cursor < self.page_count {
+            let chunk_end = (cursor + CHUNK).min(self.page_count);
+            // Identify which slots in `[cursor, chunk_end)` still need backing.
+            let mut missing_slots = [0usize; CHUNK];
+            let mut missing_len = 0usize;
             {
-                let virt = mm::page_table::phys_to_virt(frame.start_address());
-                // lint-repr-c-copy: allow (zero-fill freshly allocated 4 KiB secretmem frame)
-                let page_slice =
-                    unsafe { core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>(), 4096) };
-                page_slice.fill(0);
+                let pages = self.pages.lock();
+                for (slot_idx, slot) in pages[cursor..chunk_end].iter().enumerate() {
+                    if slot.is_none() {
+                        missing_slots[missing_len] = cursor + slot_idx;
+                        missing_len += 1;
+                    }
+                }
             }
-            let secret_aliases = match mm::page_table::unmap_direct_map_page(frame.start_address())
-            {
-                Ok(mask) => mask,
-                Err(_) => {
-                    let _ = PAGE_REF_COUNT.release(phys_addr);
-                    allocator.deallocate_frame(frame);
+
+            if missing_len > 0 {
+                let mut frames =
+                    [PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(0)); CHUNK];
+                let mut phys_addrs = [PhysAddr::new(0); CHUNK];
+                let mut alias_masks = [0u8; CHUNK];
+                let mut charges: [Option<crate::cgroup::FaultMemoryCharge>; CHUNK] =
+                    [const { None }; CHUNK];
+                let mut alloc_len = 0usize;
+
+                let alloc_ok = (|| -> Result<(), ()> {
+                    for i in 0..missing_len {
+                        let charge = crate::cgroup::FaultMemoryCharge::try_new(owner, 0x1000)
+                            .map_err(|_| ())?;
+                        let frame = allocator.allocate_frame().ok_or(())?;
+                        let phys = frame.start_address();
+                        let phys_usize = phys.as_u64() as usize;
+                        if PAGE_REF_COUNT.track_shared_frame(phys_usize).is_err() {
+                            allocator.deallocate_frame(frame);
+                            return Err(());
+                        }
+                        // Zero the page while still mapped in the direct map.
+                        #[cfg(target_os = "none")]
+                        {
+                            let virt = mm::page_table::phys_to_virt(phys);
+                            // lint-repr-c-copy: allow (zero-fill freshly allocated 4 KiB secretmem frame)
+                            let page_slice = unsafe {
+                                core::slice::from_raw_parts_mut(virt.as_mut_ptr::<u8>(), 4096)
+                            };
+                            page_slice.fill(0);
+                        }
+                        frames[i] = frame;
+                        phys_addrs[i] = phys;
+                        charges[i] = Some(charge);
+                        alloc_len += 1;
+                    }
+                    Ok(())
+                })();
+
+                if alloc_ok.is_err() {
+                    for i in 0..alloc_len {
+                        let _ = PAGE_REF_COUNT.release(phys_addrs[i].as_u64() as usize);
+                        allocator.deallocate_frame(frames[i]);
+                    }
                     return Err(());
                 }
-            };
-            *slot = Some(SharedPage {
-                phys_addr,
-                owner,
-                secret_aliases,
-                is_alias: false,
-            });
-            charge.commit();
+
+                // Batch-unmap all `alloc_len` frames from direct map with ONE shootdown.
+                if mm::page_table::unmap_direct_map_pages(
+                    &phys_addrs[..alloc_len],
+                    &mut alias_masks[..alloc_len],
+                )
+                .is_err()
+                {
+                    for i in 0..alloc_len {
+                        let _ = PAGE_REF_COUNT.release(phys_addrs[i].as_u64() as usize);
+                        allocator.deallocate_frame(frames[i]);
+                    }
+                    return Err(());
+                }
+
+                // Install the chunk into `self.pages`, rolling back any racing duplicates.
+                let mut dup_phys = [PhysAddr::new(0); CHUNK];
+                let mut dup_masks = [0u8; CHUNK];
+                let mut dup_frames =
+                    [PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(0)); CHUNK];
+                let mut dup_len = 0usize;
+                {
+                    let mut pages = self.pages.lock();
+                    for i in 0..alloc_len {
+                        let slot_idx = missing_slots[i];
+                        if pages[slot_idx].is_none() {
+                            pages[slot_idx] = Some(SharedPage {
+                                phys_addr: phys_addrs[i].as_u64() as usize,
+                                owner,
+                                secret_aliases: alias_masks[i],
+                                is_alias: false,
+                            });
+                            if let Some(charge) = charges[i].take() {
+                                charge.commit();
+                            }
+                        } else {
+                            dup_phys[dup_len] = phys_addrs[i];
+                            dup_masks[dup_len] = alias_masks[i];
+                            dup_frames[dup_len] = frames[i];
+                            dup_len += 1;
+                        }
+                    }
+                }
+                if dup_len > 0 {
+                    let mut ok = [false; CHUNK];
+                    let _ = mm::page_table::remap_direct_map_pages(
+                        &dup_phys[..dup_len],
+                        &dup_masks[..dup_len],
+                        &mut ok[..dup_len],
+                    );
+                    for i in 0..dup_len {
+                        let _ = PAGE_REF_COUNT.release(dup_phys[i].as_u64() as usize);
+                        if ok[i] {
+                            allocator.deallocate_frame(dup_frames[i]);
+                        }
+                    }
+                }
+            }
+
+            cursor = chunk_end;
+            if cursor < self.page_count {
+                crate::scheduler_hook::cond_resched();
+            }
         }
         Ok(())
     }
@@ -7734,46 +7825,103 @@ impl Drop for SharedAnonPages {
         let release_epoch = shared_release_test::begin(self as *const Self as usize);
         #[cfg(feature = "syscall_test")]
         let (mut released, mut freed) = (0usize, 0usize);
-        let mut pages = self.pages.lock();
         let mut allocator = FrameAllocator::new();
-        for slot in pages.iter_mut() {
-            let Some(page) = slot.take() else { continue };
-            let did_free = PAGE_REF_COUNT
-                .release(page.phys_addr)
-                .should_free_unmapped();
-            if did_free {
-                let frame = PhysFrame::containing_address(PhysAddr::new(page.phys_addr as u64));
-                if self.is_secret {
-                    if mm::page_table::remap_direct_map_page(
-                        frame.start_address(),
-                        page.secret_aliases,
-                    )
-                    .is_ok()
-                    {
-                        #[cfg(target_os = "none")]
-                        unsafe {
-                            let ptr = mm::page_table::phys_to_virt(frame.start_address())
-                                .as_mut_ptr::<u8>();
-                            for off in 0..4096usize {
-                                core::ptr::write_volatile(ptr.add(off), 0);
-                            }
-                            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if self.is_secret {
+            // Batch secretmem direct-map remap + TLB shootdown in bounded chunks so
+            // freeing a 64 MiB secret region issues ~128 flushes instead of 16,384,
+            // scrubbing and freeing frames strictly AFTER each batch flush completes.
+            const CHUNK: usize = mm::page_table::SECRETMEM_DIRECT_MAP_CHUNK_PAGES;
+            let mut cursor = 0usize;
+            while cursor < self.page_count {
+                let chunk_end = (cursor + CHUNK).min(self.page_count);
+                let mut phys_batch = [PhysAddr::new(0); CHUNK];
+                let mut mask_batch = [0u8; CHUNK];
+                let mut frame_batch =
+                    [PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(0)); CHUNK];
+                let mut batch_len = 0usize;
+                {
+                    let mut pages = self.pages.lock();
+                    for slot in pages[cursor..chunk_end].iter_mut() {
+                        let Some(page) = slot.take() else { continue };
+                        let did_free = PAGE_REF_COUNT
+                            .release(page.phys_addr)
+                            .should_free_unmapped();
+                        if did_free {
+                            let phys = PhysAddr::new(page.phys_addr as u64);
+                            phys_batch[batch_len] = phys;
+                            mask_batch[batch_len] = page.secret_aliases;
+                            frame_batch[batch_len] = PhysFrame::containing_address(phys);
+                            batch_len += 1;
                         }
-                        allocator.deallocate_frame(frame);
+                        if !page.is_alias {
+                            crate::cgroup::uncharge_memory(page.owner, 0x1000);
+                        }
+                        #[cfg(feature = "syscall_test")]
+                        if let Some(epoch) = release_epoch {
+                            released += 1;
+                            freed += usize::from(did_free);
+                            if released == 1 {
+                                shared_release_test::midpoint(epoch, did_free);
+                            }
+                        }
                     }
-                } else {
-                    allocator.deallocate_frame(frame);
+                }
+                if batch_len > 0 {
+                    let mut ok_batch = [false; CHUNK];
+                    let restored = mm::page_table::remap_direct_map_pages(
+                        &phys_batch[..batch_len],
+                        &mask_batch[..batch_len],
+                        &mut ok_batch[..batch_len],
+                    );
+                    if restored > 0 {
+                        for i in 0..batch_len {
+                            if !ok_batch[i] {
+                                continue;
+                            }
+                            #[cfg(target_os = "none")]
+                            unsafe {
+                                let ptr =
+                                    mm::page_table::phys_to_virt(phys_batch[i]).as_mut_ptr::<u8>();
+                                for off in 0..4096usize {
+                                    core::ptr::write_volatile(ptr.add(off), 0);
+                                }
+                            }
+                        }
+                        #[cfg(target_os = "none")]
+                        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                        for i in 0..batch_len {
+                            if ok_batch[i] {
+                                allocator.deallocate_frame(frame_batch[i]);
+                            }
+                        }
+                    }
+                }
+                cursor = chunk_end;
+                if cursor < self.page_count {
+                    crate::scheduler_hook::cond_resched();
                 }
             }
-            if !page.is_alias {
-                crate::cgroup::uncharge_memory(page.owner, 0x1000);
-            }
-            #[cfg(feature = "syscall_test")]
-            if let Some(epoch) = release_epoch {
-                released += 1;
-                freed += usize::from(did_free);
-                if released == 1 {
-                    shared_release_test::midpoint(epoch, did_free);
+        } else {
+            let mut pages = self.pages.lock();
+            for slot in pages.iter_mut() {
+                let Some(page) = slot.take() else { continue };
+                let did_free = PAGE_REF_COUNT
+                    .release(page.phys_addr)
+                    .should_free_unmapped();
+                if did_free {
+                    let frame = PhysFrame::containing_address(PhysAddr::new(page.phys_addr as u64));
+                    allocator.deallocate_frame(frame);
+                }
+                if !page.is_alias {
+                    crate::cgroup::uncharge_memory(page.owner, 0x1000);
+                }
+                #[cfg(feature = "syscall_test")]
+                if let Some(epoch) = release_epoch {
+                    released += 1;
+                    freed += usize::from(did_free);
+                    if released == 1 {
+                        shared_release_test::midpoint(epoch, did_free);
+                    }
                 }
             }
         }

@@ -5478,6 +5478,10 @@ pub(crate) fn mmap_attach_shared_backing_slice(
         Some(tok) => Some(tok.shm_id().ok_or(SyscallError::EINVAL)?),
         None => None,
     };
+    let is_secret_backing = backing.is_secret();
+    if is_secret_backing {
+        check_mlock_limit(&proc, &mm, length_aligned as u64)?;
+    }
     let page_count = length_aligned / 0x1000;
     let region = crate::fork::SharedAnonRegion::try_new_from_backing_slice(
         base,
@@ -5497,7 +5501,11 @@ pub(crate) fn mmap_attach_shared_backing_slice(
         .map_err(|_| SyscallError::ENOMEM)?;
 
     let prot_flags = mmap_prot_to_flags(prot);
-    let entry = MmapEntry::from_len_flags(length_aligned, prot_flags | MMAP_REGION_FLAG_SHARED);
+    let mut entry_flags = prot_flags | MMAP_REGION_FLAG_SHARED;
+    if is_secret_backing {
+        entry_flags |= MMAP_REGION_FLAG_MLOCKED;
+    }
+    let entry = MmapEntry::from_len_flags(length_aligned, entry_flags);
     if mm.mmap_regions.try_insert(base, entry).is_err() {
         mm.reclaim_empty_shared_fault_pt_capacity();
         return Err(SyscallError::ENOMEM);
@@ -5506,6 +5514,9 @@ pub(crate) fn mmap_attach_shared_backing_slice(
         mm.mmap_regions.remove(&base);
         mm.reclaim_empty_shared_fault_pt_capacity();
         return Err(SyscallError::ENOMEM);
+    }
+    if is_secret_backing {
+        mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
     }
     if update_next {
         mm.next_mmap_addr = end;
@@ -6240,11 +6251,12 @@ pub(super) fn sys_mmap(
             let proc = held_proc.as_ref().expect("held_proc initialized");
             super::uring_security::extract_secretmem_for_mmap(proc, fd)
         };
-        if let Some((secret_state, owner_cgroup)) = secretmem_extract {
+        if let Some((secret_state, owner_cgroup, memlock_budget)) = secretmem_extract {
             drop(held_proc);
             let (backing, page_offset) = super::uring_security::init_secretmem_mmap_backing(
                 &secret_state,
                 owner_cgroup,
+                memlock_budget,
                 offset as u64,
                 length_aligned,
                 is_shared,
