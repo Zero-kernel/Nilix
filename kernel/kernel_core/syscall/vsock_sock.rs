@@ -267,6 +267,69 @@ pub fn set_host_tx_ready(ready: bool) -> bool {
     !HOST_TX_READY.swap(ready, Ordering::AcqRel) && ready
 }
 
+/// Record a retryable CREDIT_UPDATE evicted from the PCI FIFO to make room
+/// for a terminal RST so the live endpoint re-emits its latest counters once
+/// TX space returns. Never replays SHUTDOWN flags across potential port reuse.
+pub fn requeue_evicted_control(hdr: &VirtioVsockHdr) {
+    if hdr.op != VIRTIO_VSOCK_OP_CREDIT_UPDATE {
+        return;
+    }
+    let ep = {
+        let conns = VSOCK_HOST_CONNS.lock();
+        conns
+            .iter()
+            .find(|(lp, pcid, pport, _)| {
+                *lp == hdr.src_port && *pcid == hdr.dst_cid as u32 && *pport == hdr.dst_port
+            })
+            .and_then(|(_, _, _, w)| w.upgrade())
+    };
+    if let Some(ep) = ep {
+        ep.pending_control
+            .fetch_or(PENDING_CREDIT, Ordering::AcqRel);
+        RETRY_CONTROLS.store(true, Ordering::Release);
+    }
+}
+
+/// Terminal RST headers deferred when both the PCI TX ring and its 256-slot
+/// control FIFO are saturated with distinct RSTs. Bounded by `SocketObject`.
+static VSOCK_PENDING_RSTS: Mutex<AdmittedVec<VirtioVsockHdr>> =
+    Mutex::new(AdmittedVec::new(HeapClass::SocketObject));
+
+fn queue_pending_rst(rst: VirtioVsockHdr) {
+    let mut pending = VSOCK_PENDING_RSTS.lock();
+    let exists = pending.iter().any(|h| {
+        h.src_cid == rst.src_cid
+            && h.dst_cid == rst.dst_cid
+            && h.src_port == rst.src_port
+            && h.dst_port == rst.dst_port
+    });
+    if !exists {
+        let _ = pending.try_push(rst);
+    }
+    RETRY_CONTROLS.store(true, Ordering::Release);
+}
+
+fn drain_pending_rsts(transport: &dyn virtio_vsock::VsockHostTransport) {
+    loop {
+        let Some(next) = VSOCK_PENDING_RSTS.lock().first().copied() else {
+            return;
+        };
+        match transport.try_send_packet(&next, &[]) {
+            Ok(true) => {
+                let mut pending = VSOCK_PENDING_RSTS.lock();
+                if pending.first().copied() == Some(next) {
+                    let _ = pending.remove(0);
+                }
+            }
+            Ok(false) => {
+                RETRY_CONTROLS.store(true, Ordering::Release);
+                return;
+            }
+            Err(()) => return,
+        }
+    }
+}
+
 // A control FIFO can fill under sustained backpressure. Preserve at most
 // one cumulative credit update and the union of shutdown directions per
 // live endpoint. The next TX poll rebuilds the current credit counters.
@@ -290,6 +353,11 @@ pub fn service_host_tx(writable_edge: bool, control_ready: bool) {
     let retry = claim_control_retry(&RETRY_CONTROLS, control_ready);
     if !writable_edge && !retry {
         return;
+    }
+    if retry {
+        if let Some(transport) = virtio_vsock::host_transport() {
+            drain_pending_rsts(transport.as_ref());
+        }
     }
     let mut cursor = VSOCK_HOST_CONNS.lock().len();
     while cursor != 0 {
@@ -321,6 +389,7 @@ pub fn service_host_tx(writable_edge: bool, control_ready: bool) {
 /// preserving existing listeners, refreshing their lookup CIDs, and leaving
 /// post-reset connections untouched.
 pub fn notify_host_transport_reset(new_cid: Option<u64>) {
+    VSOCK_PENDING_RSTS.lock().clear();
     // Atomically update the guest CID, bound/listener registries, AND transport
     // generation under the canonical lock order (`VSOCK_BOUND_PORTS` ->
     // `VSOCK_HOST_CONNS` -> `VSOCK_PENDING_CONNECTS`) so outgoing connects
@@ -759,7 +828,9 @@ fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) {
             buf_alloc: 0,
             fwd_cnt: 0,
         };
-        let _ = transport.send_packet(&rst, &[]);
+        if transport.try_send_packet(&rst, &[]) == Ok(false) {
+            queue_pending_rst(rst);
+        }
     }
 }
 
@@ -911,6 +982,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             VSOCK_HOST_CONNS
                 .lock()
                 .retain(|(_, _, _, w)| w.upgrade().is_some_and(|e| !Arc::ptr_eq(&e, &server_ep)));
+            send_host_rst(dst_cid, src_cid as u64, dst_port, src_port);
             return;
         }
         let published = {
@@ -1245,7 +1317,9 @@ impl Drop for VsockSocketFile {
                     .is_some_and(|e| !Arc::ptr_eq(&e, &self.endpoint))
             });
             if let Some(transport) = virtio_vsock::host_transport() {
-                let _ = transport.send_packet(&rst, &[]);
+                if transport.try_send_packet(&rst, &[]) == Ok(false) {
+                    queue_pending_rst(rst);
+                }
             }
         }
         for pending in &queued_accepts {
@@ -2539,8 +2613,19 @@ fn vsock_send_inner(
             }
             // Undo the unaccepted packet before blocking. Revalidate connection
             // state and rebuild its credit counters on every retry.
-            if let Some(conn) = endpoint.state.lock().conn.as_mut() {
-                conn.rollback_tx_cnt(payload.len());
+            let restored_credit = {
+                let mut st = endpoint.state.lock();
+                let was_avail = st.conn.as_ref().is_some_and(|c| c.peer_free_credit() > 0);
+                if let Some(conn) = st.conn.as_mut() {
+                    conn.rollback_tx_cnt(payload.len());
+                }
+                !was_avail && st.writable()
+            };
+            if restored_credit {
+                // Only wake waiters when rollback actually restored peer credit
+                // while TX is writable; avoid ping-pong wakeups under TX saturation.
+                endpoint.notify_waiters();
+                epoch = endpoint.wait_q.wake_epoch();
             }
             if sent.is_err() {
                 return Err(SyscallError::EPIPE);
@@ -2551,13 +2636,15 @@ fn vsock_send_inner(
             let sent = transport.try_send_packet(&req_hdr, &[]);
             if sent != Ok(true) {
                 endpoint.state.lock().credit_request_sent = false;
-                // Another writer may have blocked while this task owned the
-                // credit request. Wake it even for a nonblocking sender.
-                endpoint.notify_waiters();
+                // Only wake another writer when the hardware TX ring is ready;
+                // avoid ping-pong wakeups while hardware TX is saturated.
+                if HOST_TX_READY.load(Ordering::Acquire) {
+                    endpoint.notify_waiters();
+                    epoch = endpoint.wait_q.wake_epoch();
+                }
                 if sent.is_err() {
                     return Err(SyscallError::EPIPE);
                 }
-                epoch = endpoint.wait_q.wake_epoch();
                 retry_tx = true;
             } else {
                 transport.poll_rx();

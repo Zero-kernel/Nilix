@@ -110,6 +110,10 @@ impl<const N: usize, const STRIDE: usize> InFlight<N, STRIDE> {
         self.owners[slot] = Owner::Detached;
     }
 
+    pub fn is_device_owned(&self, slot: usize) -> bool {
+        matches!(self.owners[slot], Owner::Awaited | Owner::Detached)
+    }
+
     /// Consume exactly one snapshot. The caller must retire the queue on
     /// malformed completion, even if an earlier entry of the batch was valid.
     ///
@@ -145,32 +149,38 @@ impl<const N: usize, const STRIDE: usize> InFlight<N, STRIDE> {
     }
 }
 
-/// Reserve software overflow space before acquiring a remote handle/reference.
-/// At close the outstanding reservation turns into a queue entry without any
-/// allocation, including when every DMA head is still owned by the device.
-pub struct CleanupQueue<const BYTES: usize> {
+/// Reserve bounded software overflow space before acquiring a remote
+/// handle/reference. Pre-allocated to `MAX_QUEUED` at init so neither reserve
+/// nor enqueue performs unbounded heap growth at runtime.
+pub struct CleanupQueue<const BYTES: usize, const MAX_QUEUED: usize> {
     frames: VecDeque<[u8; BYTES]>,
     reserved: usize,
 }
 
-impl<const BYTES: usize> CleanupQueue<BYTES> {
-    pub fn new() -> Self {
-        Self {
-            frames: VecDeque::new(),
+impl<const BYTES: usize, const MAX_QUEUED: usize> CleanupQueue<BYTES, MAX_QUEUED> {
+    pub fn try_new() -> Result<Self, ()> {
+        let mut frames = VecDeque::new();
+        frames.try_reserve_exact(MAX_QUEUED).map_err(|_| ())?;
+        Ok(Self {
+            frames,
             reserved: 0,
-        }
+        })
     }
     pub fn reserve(&mut self) -> Result<(), ()> {
-        let count = self.reserved.checked_add(1).ok_or(())?;
-        self.frames.try_reserve(count).map_err(|_| ())?;
-        self.reserved = count;
+        let total = self.frames.len().checked_add(self.reserved).ok_or(())?;
+        if total >= MAX_QUEUED {
+            return Err(());
+        }
+        self.reserved += 1;
         Ok(())
     }
     pub fn cancel(&mut self) {
-        self.reserved -= 1;
+        if self.reserved > 0 {
+            self.reserved -= 1;
+        }
     }
     pub fn enqueue(&mut self, frame: [u8; BYTES], refs: usize) -> Result<(), ()> {
-        if refs == 0 || self.reserved < refs {
+        if refs == 0 || self.reserved < refs || self.frames.len() >= MAX_QUEUED {
             return Err(());
         }
         self.reserved -= refs;
@@ -180,6 +190,16 @@ impl<const BYTES: usize> CleanupQueue<BYTES> {
     }
     pub fn pop(&mut self) -> Option<[u8; BYTES]> {
         self.frames.pop_front()
+    }
+    pub fn pop_where<F: FnMut(&[u8; BYTES]) -> bool>(
+        &mut self,
+        mut pred: F,
+    ) -> Option<[u8; BYTES]> {
+        let pos = self.frames.iter().position(|frame| pred(frame))?;
+        self.frames.remove(pos)
+    }
+    pub fn any<F: FnMut(&[u8; BYTES]) -> bool>(&self, mut pred: F) -> bool {
+        self.frames.iter().any(|frame| pred(frame))
     }
 }
 
@@ -260,6 +280,7 @@ mod tests {
         assert!(slots.can_close());
         slots.claim_fs(3);
         assert!(!slots.can_close());
+        assert!(slots.is_device_owned(3));
         for i in 0..2 {
             assert_eq!(slots.fs_slot(true), Some(i));
             slots.claim_fs(i);
@@ -268,22 +289,30 @@ mod tests {
         complete(&mut r, 0, 16);
         complete(&mut r, 2, 16);
         unsafe { slots.reap(&r) }.unwrap();
+        assert!(!slots.is_device_owned(0));
+        assert!(!slots.is_device_owned(1));
         assert_eq!(slots.fs_slot(true), None);
         assert_eq!(slots.fs_slot(false), Some(2));
         slots.claim_fs(2);
         assert_eq!(slots.fs_slot(false), None);
-        let mut q = CleanupQueue::<48>::new();
-        for _ in 0..513 {
+        let mut q = CleanupQueue::<48, 256>::try_new().unwrap();
+        let cap = q.frames.capacity();
+        for _ in 0..256 {
             q.reserve().unwrap();
         }
+        // Hard cap prevents unbounded queue growth.
+        assert!(q.reserve().is_err());
         q.cancel();
-        let cap = q.frames.capacity();
+        q.reserve().unwrap();
         for i in 0..256 {
-            q.enqueue([i as u8; 48], 2).unwrap();
+            q.enqueue([i as u8; 48], 1).unwrap();
         }
         assert_eq!(q.frames.capacity(), cap);
         assert!(q.enqueue([0; 48], 1).is_err());
-        for i in 0..256 {
+        // Deferred release for an active fh can be skipped while another fh drains.
+        assert_eq!(q.pop_where(|f| f[0] != 0), Some([1u8; 48]));
+        assert_eq!(q.pop(), Some([0u8; 48]));
+        for i in 2..256 {
             assert_eq!(q.pop(), Some([i as u8; 48]));
         }
         assert!(q.pop().is_none());

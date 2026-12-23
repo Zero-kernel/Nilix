@@ -1020,6 +1020,8 @@ impl VirtioFs {
                     let _ = node
                         .nlookup
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
+                    drop(nodes);
+                    self.core.transport.release_duplicate_lookup();
                     return Ok(node);
                 }
             }
@@ -1063,6 +1065,7 @@ impl VirtioFs {
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
                 drop(nodes);
                 drop(candidate); // in_cache == false && nlookup == 0 -> clean no-op drop
+                self.core.transport.release_duplicate_lookup();
                 return Ok(node);
             }
         }

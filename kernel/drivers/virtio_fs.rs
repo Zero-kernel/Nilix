@@ -345,6 +345,9 @@ pub trait VirtioFsTransport: Send + Sync {
     fn submit_fuse_forget(&self, _req_frame: &[u8]) -> Result<(), ()> {
         Ok(())
     }
+    /// Release the per-lookup cleanup reservation when a `FUSE_LOOKUP` hit an
+    /// already-cached inode that will emit a single aggregated `FUSE_FORGET`.
+    fn release_duplicate_lookup(&self) {}
 }
 
 static VIRTIO_FS_DEVICES: Mutex<Vec<VirtioFsDeviceInfo>> = Mutex::new(Vec::new());
