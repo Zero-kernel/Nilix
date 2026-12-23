@@ -20448,10 +20448,13 @@ pub fn syscall_entry_prepare(
         proc.saved_frame_owner = 0;
     }
     let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
-    let verdict = if exec_handoff {
-        SeccompVerdict::allow()
+    // Snapshot the immutable seccomp/pledge evaluation inputs under `proc.lock()`
+    // (O(1) `Arc::clone`, zero heap allocation) so filter interpretation runs
+    // strictly AFTER releasing both `proc.lock()` and `PROCESS_TABLE.read()`.
+    let seccomp_eval_job = if exec_handoff {
+        None
     } else {
-        evaluate_seccomp_locked(&proc, syscall_num, args)
+        capture_seccomp_eval_job_locked(&proc)
     };
     let tgid = proc.tgid;
     let (creds, creds_extra) = match proc.credentials.try_read() {
@@ -20690,6 +20693,10 @@ pub fn syscall_entry_prepare(
                 (c, ntgid, ntid, ext, line2)
             });
         drop(table);
+        let verdict = match seccomp_eval_job {
+            Some(job) => job.evaluate(syscall_num, args),
+            None => SeccompVerdict::allow(),
+        };
         let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
             cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
         } else {
@@ -20746,6 +20753,10 @@ pub fn syscall_entry_prepare(
         (c, ntgid, ntid, ext, line2)
     });
     drop(table);
+    let verdict = match seccomp_eval_job {
+        Some(job) => job.evaluate(syscall_num, args),
+        None => SeccompVerdict::allow(),
+    };
     if let Some((group, released)) = retarget {
         retarget_shared_signals_mask(pid, &group, released);
     }
@@ -24533,6 +24544,84 @@ impl Process {
     }
 }
 
+/// Unlocked evaluation inputs snapshotted under `proc.lock()` so cBPF filter
+/// interpretation never holds `PROCESS_TABLE.read()` or `proc.lock()`.
+struct SeccompEvalJob {
+    pledge_state: Option<PledgeState>,
+    chain: Option<seccomp::SeccompChainSnapshot>,
+    log_violations: bool,
+    user_ip: u64,
+}
+
+#[cfg(test)]
+static SECCOMP_EVAL_TEST_HOOK: spin::Mutex<Option<fn()>> = spin::Mutex::new(None);
+
+#[inline]
+fn read_saved_user_ip_locked(proc: &Process) -> u64 {
+    let ptr = proc.saved_frame_ptr;
+    let lo = proc.kernel_stack.as_u64();
+    let hi = proc.kernel_stack_top.as_u64();
+    let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
+    if ptr != 0
+        && proc.saved_frame_owner == proc.pid as u64
+        && (ptr & 0x7) == 0
+        && lo != 0
+        && hi > lo
+        && ptr >= lo
+        && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
+    {
+        // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
+        unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn capture_seccomp_eval_job_locked(proc: &Process) -> Option<SeccompEvalJob> {
+    if !ANY_SECCOMP_OR_PLEDGE_ACTIVE.load(Ordering::Acquire)
+        || !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let pledge_state = proc.pledge_state.clone();
+    let chain = proc.seccomp_state.snapshot_chain();
+    if pledge_state.is_none() && chain.is_none() {
+        return None;
+    }
+    let user_ip = if chain.is_some() {
+        read_saved_user_ip_locked(proc)
+    } else {
+        0
+    };
+    Some(SeccompEvalJob {
+        pledge_state,
+        chain,
+        log_violations: proc.seccomp_state.log_violations,
+        user_ip,
+    })
+}
+
+impl SeccompEvalJob {
+    fn evaluate(self, syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
+        #[cfg(test)]
+        if let Some(hook) = *SECCOMP_EVAL_TEST_HOOK.lock() {
+            hook();
+        }
+        if let Some(ref pledge) = self.pledge_state {
+            if !pledge.allows(syscall_nr, args) {
+                return SeccompVerdict::kill(0);
+            }
+        }
+        match self.chain {
+            Some(chain) => {
+                chain.evaluate_with_ip(syscall_nr, args, self.user_ip, self.log_violations)
+            }
+            None => SeccompVerdict::allow(),
+        }
+    }
+}
+
 /// Evaluate seccomp/pledge filters for an already-locked `Process`, gated by
 /// the fail-closed `Acquire`/`Release` atomic fast-path flags.
 #[inline]
@@ -24555,39 +24644,9 @@ pub(crate) fn evaluate_seccomp_locked(
     }
 
     // Then evaluate seccomp filters
-    if proc.seccomp_state.has_filters() {
-        let user_ip = {
-            let ptr = proc.saved_frame_ptr;
-            let lo = proc.kernel_stack.as_u64();
-            let hi = proc.kernel_stack_top.as_u64();
-            let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
-            if ptr != 0
-                && proc.saved_frame_owner == proc.pid as u64
-                && (ptr & 0x7) == 0
-                && lo != 0
-                && hi > lo
-                && ptr >= lo
-                && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
-            {
-                // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
-                unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
-            } else {
-                0
-            }
-        };
-        let mut verdict = proc
-            .seccomp_state
-            .evaluate_with_ip(syscall_nr, args, user_ip);
-
-        // Honor log_violations flag
-        // When log_violations is set, convert Allow to Log for auditing
-        if proc.seccomp_state.log_violations {
-            if matches!(verdict.action, seccomp::SeccompAction::Allow) {
-                verdict.action = seccomp::SeccompAction::Log;
-            }
-        }
-
-        verdict
+    if let Some(chain) = proc.seccomp_state.snapshot_chain() {
+        let user_ip = read_saved_user_ip_locked(proc);
+        chain.evaluate_with_ip(syscall_nr, args, user_ip, proc.seccomp_state.log_violations)
     } else {
         SeccompVerdict::allow()
     }
@@ -24599,17 +24658,21 @@ pub fn evaluate_seccomp(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
         None => return SeccompVerdict::kill(0),
     };
 
-    // Use get_process() instead of holding PROCESS_TABLE lock
-    // for the entire seccomp evaluation.  get_process() briefly locks the
-    // table to clone the Arc, then releases.  Only the per-process Mutex is
-    // held during the O(n) filter evaluation, removing PROCESS_TABLE as a
-    // global contention point on every syscall.
+    // Clone the immutable seccomp chain Arc under `proc.lock()`, then drop
+    // both `proc.lock()` and `PROCESS_TABLE` before interpreting the chain.
     let proc_arc = match get_process(pid) {
         Some(p) => p,
         None => return SeccompVerdict::kill(0),
     };
-    let proc = proc_arc.lock();
-    evaluate_seccomp_locked(&proc, syscall_nr, args)
+    let job = {
+        let proc = proc_arc.lock();
+        capture_seccomp_eval_job_locked(&proc)
+    };
+    drop(proc_arc);
+    match job {
+        Some(job) => job.evaluate(syscall_nr, args),
+        None => SeccompVerdict::allow(),
+    }
 }
 
 /// 检查当前进程是否启用了 seccomp
@@ -26026,6 +26089,107 @@ mod thread_group_tests {
             SyscallEntryState::MissingProcess => {}
             other => panic!("expected MissingProcess, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn syscall_entry_prepare_evaluates_seccomp_after_dropping_table_and_pcb_locks() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+
+        static PROBE_RAN: AtomicBool = AtomicBool::new(false);
+        static TABLE_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static PCB_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+
+        fn probe_locks() {
+            let pid = TARGET_PID.load(Ordering::Acquire);
+            if pid == 0 {
+                return;
+            }
+            PROBE_RAN.store(true, Ordering::Release);
+            // Retry briefly in case a parallel hosted test momentarily holds
+            // PROCESS_TABLE.read(); if THIS thread held PROCESS_TABLE.read(),
+            // try_lock() would never succeed.
+            let mut got_table = false;
+            for _ in 0..256 {
+                if let Some(table) = PROCESS_TABLE.try_lock() {
+                    got_table = true;
+                    if let Some(Some(arc)) = table.get(pid) {
+                        if arc.try_lock().is_some() {
+                            PCB_UNLOCKED.store(true, Ordering::Release);
+                        }
+                    }
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if got_table {
+                TABLE_UNLOCKED.store(true, Ordering::Release);
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let pid = {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= 200 {
+                let need = 201 - table.len();
+                table.try_reserve(need).expect("reserve table");
+                for _ in 0..need {
+                    table
+                        .push_reserved(None)
+                        .unwrap_or_else(|_| panic!("table slot"));
+                }
+            }
+            let free_pid = (150..table.len())
+                .find(|&i| table.get(i).is_some_and(Option::is_none))
+                .unwrap_or_else(|| {
+                    let next = table.len();
+                    table.try_push(None).unwrap_or_else(|_| panic!("push slot"));
+                    next
+                });
+            let proc_arc = pcb(free_pid, 1);
+            {
+                let mut proc = proc_arc.lock();
+                proc.seccomp_state
+                    .add_filter(seccomp::strict_filter())
+                    .expect("strict filter");
+                proc.sync_seccomp_or_pledge_flag();
+            }
+            *table.get_mut(free_pid).unwrap() = Some(proc_arc);
+            free_pid
+        };
+
+        PROBE_RAN.store(false, Ordering::Release);
+        TABLE_UNLOCKED.store(false, Ordering::Release);
+        PCB_UNLOCKED.store(false, Ordering::Release);
+        TARGET_PID.store(pid, Ordering::Release);
+        *SECCOMP_EVAL_TEST_HOOK.lock() = Some(probe_locks);
+
+        let result = syscall_entry_prepare(pid, 57, &[0; 6], None, false);
+
+        *SECCOMP_EVAL_TEST_HOOK.lock() = None;
+        TARGET_PID.store(0, Ordering::Release);
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if let Some(slot) = table.get_mut(pid) {
+                *slot = None;
+            }
+        }
+
+        match result {
+            SyscallEntryState::Ready { verdict, .. } => {
+                assert_eq!(verdict.action, seccomp::SeccompAction::Kill);
+            }
+            other => panic!("expected Ready with Kill verdict, got {:?}", other),
+        }
+        assert!(PROBE_RAN.load(Ordering::Acquire), "eval hook must run");
+        assert!(
+            TABLE_UNLOCKED.load(Ordering::Acquire),
+            "PROCESS_TABLE.read() must be dropped before evaluating seccomp filters"
+        );
+        assert!(
+            PCB_UNLOCKED.load(Ordering::Acquire),
+            "proc.lock() must be dropped before evaluating seccomp filters"
+        );
     }
 
     #[test]

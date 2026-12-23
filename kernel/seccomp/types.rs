@@ -158,6 +158,7 @@ unsafe impl Allocator for SeccompArcAllocator {
 /// Building this wrapper outside `Process::inner` ensures that neither
 /// `Arc` allocation nor `SeccompFilter::drop` (which invokes the user-notif
 /// filter-drop callback) can ever run while a `Process` spinlock is held.
+#[derive(Debug)]
 pub struct PreparedSeccompFilter(SeccompFilterArc);
 
 impl PreparedSeccompFilter {
@@ -174,6 +175,7 @@ impl PreparedSeccompFilter {
 }
 
 pub(crate) type SeccompFilterArc = Arc<SeccompFilter, SeccompArcAllocator>;
+type SeccompChainArc = Arc<AdmittedVec<SeccompFilterArc>, SeccompArcAllocator>;
 
 fn try_new_filter_arc(value: SeccompFilter) -> Result<SeccompFilterArc, ()> {
     let bytes = arc_charge_bytes::<SeccompFilter>().map_err(|_| ())?;
@@ -188,6 +190,88 @@ fn try_new_filter_arc(value: SeccompFilter) -> Result<SeccompFilterArc, ()> {
             allocator.cancel_failed_allocation();
             Err(())
         }
+    }
+}
+
+/// Immutable, reference-counted snapshot of a process's installed seccomp
+/// filter chain.
+///
+/// Cloning this handle is O(1) and allocation-free, allowing syscall entry and
+/// `evaluate_seccomp()` to snapshot the chain under the PCB lock, drop both
+/// the PCB lock and `PROCESS_TABLE.read()`, and interpret the filter chain
+/// completely lock-free while concurrent `TSYNC` installs publish a new `Arc`.
+#[derive(Debug, Clone)]
+pub struct SeccompChainSnapshot {
+    filters: SeccompChainArc,
+}
+
+impl SeccompChainSnapshot {
+    /// Evaluate every filter in this immutable chain snapshot against a syscall.
+    ///
+    /// Returns the most restrictive verdict across all filters (breaking ties
+    /// in favor of newer filters). When `log_violations` is `true`, an `Allow`
+    /// result is converted to `Log`.
+    pub fn evaluate_with_ip(
+        &self,
+        syscall_nr: u64,
+        args: &[u64; 6],
+        ip: u64,
+        log_violations: bool,
+    ) -> SeccompVerdict {
+        let mut result = SeccompVerdict::allow();
+
+        for filter in self.filters.as_slice() {
+            let action = filter.evaluate_with_ip(syscall_nr, args, ip);
+
+            // Track the most restrictive action seen; break equal-severity ties
+            // in favor of the newer (more recently installed) filter, matching Linux.
+            if action.severity() >= result.action.severity() {
+                result = SeccompVerdict {
+                    action,
+                    filter_id: filter.id,
+                    notif_id: if matches!(action, SeccompAction::UserNotif) {
+                        filter.notif_id
+                    } else {
+                        None
+                    },
+                };
+            }
+
+            // Early exit on KillProcess (highest severity — can't be more restrictive).
+            // Do NOT exit early on Kill (KillThread) because a newer stacked filter
+            // may return KillProcess (severity 7 > 6).
+            if matches!(result.action, SeccompAction::KillProcess) {
+                break;
+            }
+        }
+
+        if log_violations && matches!(result.action, SeccompAction::Allow) {
+            result.action = SeccompAction::Log;
+        }
+
+        result
+    }
+
+    /// Number of filters in this snapshot.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.filters.len()
+    }
+
+    /// Returns `true` when this snapshot contains no filters.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[SeccompFilterArc] {
+        self.filters.as_slice()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.filters, &other.filters)
     }
 }
 
@@ -362,20 +446,23 @@ pub const MAX_TRUSTED_INSNS: usize = 256;
 /// Hard cap on the TOTAL number of BPF instructions across a
 /// process's ENTIRE seccomp filter chain (all installed filters combined).
 ///
-/// `MAX_INSNS` bounds a SINGLE filter, but `seccomp(SET_MODE_FILTER)` stacks
-/// filters (most-restrictive-wins) and `SeccompState::evaluate()` runs EVERY
-/// filter on EVERY syscall — while the per-process lock is held. Without a
-/// chain-total bound a process could loop `seccomp(SET_MODE_FILTER)` to grow the
-/// filter `Vec` without limit (kernel-heap exhaustion) AND inflate the per-syscall
-/// O(total-insns) evaluation cost (CPU DoS + an unbounded Process-lock hold time).
-/// 32 maximal filters' worth of instructions; Linux likewise rejects with ENOMEM
-/// once a process's cumulative filter instruction count is exceeded.
+/// `MAX_INSNS` bounds a SINGLE native filter, and `seccomp(SET_MODE_FILTER)`
+/// stacks filters (most-restrictive-wins) whose chain is evaluated on every
+/// syscall. Without a chain-total bound a process could loop
+/// `seccomp(SET_MODE_FILTER)` to grow the filter chain without limit
+/// (kernel-heap exhaustion) and inflate per-syscall CPU cost.
 ///
-/// LOCK-CLUSTER NOTE: this value is also the documented worst-case Process-lock
-/// hold-time bound (`evaluate()` runs under `proc.lock()`), which the IRQ-path
-/// `try_lock`-skip-and-retry convergence in the R171 proctable-tick / waitloop
-/// fixes relies on for forward progress.
+/// NOTE: Filter chains are snapshotted via an immutable `SeccompChainSnapshot`
+/// `Arc` and interpreted strictly AFTER releasing both `PROCESS_TABLE.read()`
+/// and `proc.lock()`, so neither native (`MAX_FILTER_INSNS_TOTAL = 2048`) nor
+/// Linux cBPF (`MAX_LINUX_FILTER_INSNS_TOTAL = 32768`) filter evaluation holds
+/// process-table or PCB locks.
 pub const MAX_FILTER_INSNS_TOTAL: usize = MAX_INSNS * 32; // = 2048
+
+/// Fixed per-filter instruction penalty charged towards the cumulative chain
+/// budget (`MAX_FILTER_INSNS_TOTAL` / `MAX_LINUX_FILTER_INSNS_TOTAL`),
+/// matching Linux `kernel/seccomp.c`'s `len + 4` accounting.
+pub const SECCOMP_FILTER_CHAIN_OVERHEAD: usize = 4;
 
 // ============================================================================
 // Seccomp Filter
@@ -1530,14 +1617,16 @@ impl PledgeState {
 /// Per-process seccomp state.
 #[derive(Debug)]
 pub struct SeccompState {
-    /// Stack of filters (evaluated in order, most restrictive wins).
+    /// Immutable `Arc` snapshot of the stacked filter chain (evaluated in order,
+    /// most restrictive wins).
     ///
-    /// PRIVATE so the only way to grow the chain is through
-    /// `add_filter`, which enforces `MAX_FILTER_INSNS_TOTAL`. Were this `pub`, an
-    /// out-of-crate caller could `state.filters.push(..)` directly and bypass the
-    /// per-process chain-instruction cap (the bound is now type-enforced, not just
-    /// convention). Read access is via the `filters()` accessor below.
-    filters: AdmittedVec<SeccompFilterArc>,
+    /// PRIVATE so the only way to grow the chain is through `try_add_prepared` /
+    /// `add_filter`, which enforces `MAX_FILTER_INSNS_TOTAL` /
+    /// `MAX_LINUX_FILTER_INSNS_TOTAL` (including `SECCOMP_FILTER_CHAIN_OVERHEAD`)
+    /// and publishes a fresh immutable `SeccompChainSnapshot`. Syscall entry
+    /// clones this `Arc` under the PCB lock and interprets it strictly outside
+    /// both `PROCESS_TABLE.read()` and `proc.lock()`.
+    chain: Option<SeccompChainSnapshot>,
     /// PR_SET_NO_NEW_PRIVS flag.
     pub no_new_privs: bool,
     /// Log all violations.
@@ -1548,10 +1637,17 @@ impl SeccompState {
     /// Create empty seccomp state.
     pub fn new() -> Self {
         Self {
-            filters: AdmittedVec::new(HeapClass::CoreProcess),
+            chain: None,
             no_new_privs: false,
             log_violations: false,
         }
+    }
+
+    /// Cheap O(1), allocation-free clone of the immutable filter-chain snapshot
+    /// so callers can evaluate filters after dropping `PROCESS_TABLE` and PCB locks.
+    #[inline]
+    pub fn snapshot_chain(&self) -> Option<SeccompChainSnapshot> {
+        self.chain.clone()
     }
 
     /// Evaluate all filters against a syscall.
@@ -1564,67 +1660,45 @@ impl SeccompState {
 
     /// Evaluate all filters against a syscall including user instruction pointer.
     pub fn evaluate_with_ip(&self, syscall_nr: u64, args: &[u64; 6], ip: u64) -> SeccompVerdict {
-        let mut result = SeccompVerdict::allow();
-
-        for filter in &self.filters {
-            let action = filter.evaluate_with_ip(syscall_nr, args, ip);
-
-            // Track the most restrictive action seen; break equal-severity ties
-            // in favor of the newer (more recently installed) filter, matching Linux.
-            if action.severity() >= result.action.severity() {
-                result = SeccompVerdict {
-                    action,
-                    filter_id: filter.id,
-                    notif_id: if matches!(action, SeccompAction::UserNotif) {
-                        filter.notif_id
-                    } else {
-                        None
-                    },
-                };
-            }
-
-            // Early exit on KillProcess (highest severity — can't be more restrictive).
-            // Do NOT exit early on Kill (KillThread) because a newer stacked filter
-            // may return KillProcess (severity 7 > 6).
-            if matches!(result.action, SeccompAction::KillProcess) {
-                break;
-            }
+        match &self.chain {
+            Some(chain) => chain.evaluate_with_ip(syscall_nr, args, ip, false),
+            None => SeccompVerdict::allow(),
         }
-
-        result
     }
 
     // Fallible filter addition. The old infallible push + Arc::new
     // could panic under OOM when a user installs many seccomp filters.
     //
-    // Enforce the per-process TOTAL-instruction cap BEFORE
-    // committing the filter, so the chain can never grow without bound (heap DoS)
-    // and the per-syscall `evaluate()` cost / Process-lock hold time stay bounded.
-    // The sum is O(chain), but the chain is itself bounded by this very cap and
-    // installs are rare. `Err(())` maps to ENOMEM at both call sites — matching
-    // Linux, which returns -ENOMEM when a process's cumulative filter instruction
-    // count is exceeded.
+    // Enforce the per-process TOTAL-instruction cap (plus per-filter overhead
+    // penalty, matching Linux) BEFORE committing the filter, so the chain can
+    // never grow without bound (heap DoS) and per-syscall CPU cost stays bounded.
+    // `Err(())` maps to ENOMEM at both call sites.
     pub fn add_filter(&mut self, filter: SeccompFilter) -> Result<(), ()> {
         let prepared = PreparedSeccompFilter::try_new(filter)?;
-        self.try_add_prepared(prepared).map_err(|_| ())
+        self.try_add_prepared(prepared).map(|_| ()).map_err(|_| ())
     }
 
-    /// Fallible filter insertion taking a pre-allocated [`PreparedSeccompFilter`]
-    /// and returning it on failure so the caller drops it strictly outside any
-    /// held `Process` spinlock.
+    /// Fallible filter insertion taking a pre-allocated [`PreparedSeccompFilter`].
+    ///
+    /// On success, publishes a new immutable [`SeccompChainSnapshot`] and returns
+    /// the previous snapshot (`Option<SeccompChainSnapshot>`) so the caller can
+    /// drop it (or restore it on rollback) strictly outside any held `Process`
+    /// spinlock. On failure, returns the untouched `PreparedSeccompFilter` so it
+    /// is never dropped while a `Process` spinlock is held.
     pub fn try_add_prepared(
         &mut self,
         prepared_filter: PreparedSeccompFilter,
-    ) -> Result<(), PreparedSeccompFilter> {
+    ) -> Result<Option<SeccompChainSnapshot>, PreparedSeccompFilter> {
         let filter_arc = prepared_filter.0;
+        let existing = self.filters();
         let has_linux_cbpf =
-            filter_arc.is_linux_cbpf() || self.filters.iter().any(|f| f.is_linux_cbpf());
+            filter_arc.is_linux_cbpf() || existing.iter().any(|f| f.is_linux_cbpf());
         let max_depth = if has_linux_cbpf {
             MAX_LINUX_FILTER_CHAIN_DEPTH
         } else {
             MAX_NATIVE_FILTER_CHAIN_DEPTH
         };
-        if self.filters.len() >= max_depth {
+        if existing.len() >= max_depth {
             return Err(PreparedSeccompFilter(filter_arc));
         }
         let max_total = if has_linux_cbpf {
@@ -1632,33 +1706,90 @@ impl SeccompState {
         } else {
             MAX_FILTER_INSNS_TOTAL
         };
-        let current_total: usize = self.filters.iter().map(|f| f.prog_len()).sum();
-        if current_total.saturating_add(filter_arc.prog_len()) > max_total {
+        let current_total: usize = existing
+            .iter()
+            .map(|f| f.prog_len().saturating_add(SECCOMP_FILTER_CHAIN_OVERHEAD))
+            .fold(0usize, usize::saturating_add);
+        let added_cost = filter_arc
+            .prog_len()
+            .saturating_add(SECCOMP_FILTER_CHAIN_OVERHEAD);
+        if current_total.saturating_add(added_cost) > max_total {
             return Err(PreparedSeccompFilter(filter_arc));
         }
-        let prepared = match self.filters.prepare_capacity_for(1) {
+
+        // Pre-reserve the `AdmittedVec` and the `SeccompArcAllocator` charge for
+        // the new immutable chain BEFORE moving `filter_arc` into the vector so
+        // an OOM failure can always return `PreparedSeccompFilter(filter_arc)`
+        // without dropping `filter_arc` under the caller's PCB lock.
+        let mut next = AdmittedVec::new(HeapClass::CoreProcess);
+        let prepared_cap = match next.prepare_capacity_for(existing.len() + 1) {
             Ok(p) => p,
             Err(_) => return Err(PreparedSeccompFilter(filter_arc)),
         };
-        if let Some(prepared) = prepared {
-            if self.filters.install_prepared(prepared).is_err() {
+        if let Some(prepared_cap) = prepared_cap {
+            if next.install_prepared(prepared_cap).is_err() {
                 return Err(PreparedSeccompFilter(filter_arc));
             }
         }
-        if let Err(filter_arc) = self.filters.push_reserved(filter_arc) {
+        let Ok(arc_bytes) = arc_charge_bytes::<AdmittedVec<SeccompFilterArc>>() else {
             return Err(PreparedSeccompFilter(filter_arc));
+        };
+        let Ok(reservation) = try_reserve_heap(HeapClass::CoreProcess, arc_bytes) else {
+            return Err(PreparedSeccompFilter(filter_arc));
+        };
+        let Ok(charge) = reservation.commit() else {
+            return Err(PreparedSeccompFilter(filter_arc));
+        };
+        let allocator = match SeccompArcAllocator::try_install(charge) {
+            Ok(a) => a,
+            Err(charge) => {
+                drop(charge);
+                return Err(PreparedSeccompFilter(filter_arc));
+            }
+        };
+
+        for f in existing {
+            if next.push_reserved(Arc::clone(f)).is_err() {
+                allocator.cancel_failed_allocation();
+                return Err(PreparedSeccompFilter(filter_arc));
+            }
         }
-        Ok(())
+        // Hold a backup clone while moving `filter_arc` into `next` so even if
+        // `Arc::try_new_in` fails and drops `next`, `filter_arc`'s refcount
+        // stays >= 1 and `SeccompFilter::drop` never runs under a PCB lock.
+        let filter_backup = Arc::clone(&filter_arc);
+        if next.push_reserved(filter_arc).is_err() {
+            allocator.cancel_failed_allocation();
+            return Err(PreparedSeccompFilter(filter_backup));
+        }
+        match Arc::try_new_in(next, allocator) {
+            Ok(filters) => {
+                // `filters` now holds a strong reference; dropping `filter_backup`
+                // only decrements refcount from 2 to 1 (never runs Drop).
+                drop(filter_backup);
+                let prev = self.chain.replace(SeccompChainSnapshot { filters });
+                Ok(prev)
+            }
+            Err(_) => {
+                allocator.cancel_failed_allocation();
+                Err(PreparedSeccompFilter(filter_backup))
+            }
+        }
     }
 
-    /// Pop and return the most recently added filter so callers can roll back an
-    /// uncommitted install and drop the `PreparedSeccompFilter` outside a PCB lock.
-    pub fn pop_last_filter(&mut self) -> Option<PreparedSeccompFilter> {
-        let len = self.filters.len();
-        if len == 0 {
-            return None;
-        }
-        self.filters.remove(len - 1).map(PreparedSeccompFilter)
+    /// Restore a previously captured `(chain, no_new_privs, log_violations)`
+    /// state on install/TSYNC rollback, returning the replaced chain snapshot
+    /// so the caller drops it strictly outside any PCB lock.
+    pub fn restore_snapshot(
+        &mut self,
+        prev_chain: Option<SeccompChainSnapshot>,
+        prev_no_new_privs: bool,
+        prev_log_violations: bool,
+    ) -> Option<SeccompChainSnapshot> {
+        let replaced = core::mem::replace(&mut self.chain, prev_chain);
+        self.no_new_privs = prev_no_new_privs;
+        self.log_violations = prev_log_violations;
+        replaced
     }
 
     /// Extract all installed filters into a separate `SeccompState` (preserving
@@ -1666,10 +1797,7 @@ impl SeccompState {
     /// outside a held `Process` lock (e.g. on `do_exit` / `terminate_process`).
     pub fn take_filters(&mut self) -> Self {
         Self {
-            filters: core::mem::replace(
-                &mut self.filters,
-                AdmittedVec::new(HeapClass::CoreProcess),
-            ),
+            chain: self.chain.take(),
             no_new_privs: false,
             log_violations: false,
         }
@@ -1679,87 +1807,80 @@ impl SeccompState {
     /// matching Linux `kernel/seccomp.c:is_ancestor()` via exact `Arc::ptr_eq` identity so
     /// FNV-1a hash collisions or flag differences can never spoof `TSYNC` ancestry.
     pub fn is_ancestor_of(&self, target: &Self) -> bool {
-        if self.filters.len() > target.filters.len() {
+        let mine = self.filters();
+        let theirs = target.filters();
+        if mine.len() > theirs.len() {
             return false;
         }
-        self.filters
-            .iter()
-            .zip(target.filters.iter())
+        mine.iter()
+            .zip(theirs.iter())
             .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     /// Return `true` if any filter in this chain currently carries a listener ID
     /// for which `is_live(id)` returns `true`.
     pub fn has_live_listener<F: FnMut(u64) -> bool>(&self, mut is_live: F) -> bool {
-        self.filters
+        self.filters()
             .iter()
             .filter_map(|f| f.notif_id)
             .any(&mut is_live)
     }
 
-    /// Synchronize `self` to match `source`'s filter chain (for `SECCOMP_FILTER_FLAG_TSYNC`).
+    /// Synchronize `self` to match `source`'s immutable filter chain snapshot
+    /// (for `SECCOMP_FILTER_FLAG_TSYNC`).
     ///
+    /// Allocation-free and O(1): replaces `self.chain` with an `Arc::clone` of
+    /// `source.chain` and returns the previous snapshot so callers can drop it
+    /// (or restore it on rollback) strictly outside PCB locks.
     /// Caller must verify `self.is_ancestor_of(source)` before invoking.
-    pub fn sync_from(&mut self, source: &Self) -> Result<(), ()> {
+    pub fn sync_from(&mut self, source: &Self) -> Result<Option<SeccompChainSnapshot>, ()> {
         if !self.is_ancestor_of(source) {
             return Err(());
         }
-        let delta = source.filters.len().saturating_sub(self.filters.len());
-        if delta > 0 {
-            let prepared = self.filters.prepare_capacity_for(delta).map_err(|_| ())?;
-            if let Some(prepared) = prepared {
-                self.filters.install_prepared(prepared).map_err(|_| ())?;
-            }
-            for f in &source.filters.as_slice()[self.filters.len()..] {
-                if self.filters.push_reserved(Arc::clone(f)).is_err() {
-                    return Err(());
-                }
-            }
-        }
+        let prev = core::mem::replace(&mut self.chain, source.chain.clone());
         self.no_new_privs = true;
         if source.log_violations {
             self.log_violations = true;
         }
-        Ok(())
+        Ok(prev)
     }
 
     /// Check if any filters are active.
     pub fn has_filters(&self) -> bool {
-        !self.filters.is_empty()
+        self.chain.as_ref().is_some_and(|c| !c.is_empty())
     }
 
-    /// read-only view of the installed filter chain. The backing
-    /// `Vec` is private (see the field doc) so the only mutation path is
-    /// `add_filter`, which enforces `MAX_FILTER_INSNS_TOTAL`.
+    /// Read-only view of the installed filter chain. The backing immutable
+    /// snapshot is private so the only mutation path is `try_add_prepared` /
+    /// `add_filter`, which enforces the cumulative instruction budget.
     #[inline]
     pub(crate) fn filters(&self) -> &[SeccompFilterArc] {
-        &self.filters
+        self.chain
+            .as_ref()
+            .map_or(&[], SeccompChainSnapshot::as_slice)
     }
 
     /// Number of installed filters without exposing the ownership-bearing Arc.
     #[inline]
     pub fn filter_count(&self) -> usize {
-        self.filters.len()
+        self.filters().len()
     }
 
     /// ID of the only filter, if the chain contains exactly one entry.
     #[inline]
     pub fn single_filter_id(&self) -> Option<u64> {
-        if self.filters.len() == 1 {
-            self.filters.first().map(|filter| filter.id())
+        let filters = self.filters();
+        if filters.len() == 1 {
+            filters.first().map(|filter| filter.id())
         } else {
             None
         }
     }
 
-    // Fallible clone for fork/clone path. The derived Clone
-    // uses infallible Vec::clone which panics under OOM. Arc<SeccompFilter>
-    // clone is just a refcount bump (cheap), but the Vec growth is the issue.
+    /// O(1), allocation-free clone for fork/clone and TSYNC snapshots.
     pub fn try_clone(&self) -> Result<Self, ()> {
-        let filters = AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, &self.filters)
-            .map_err(|_| ())?;
         Ok(Self {
-            filters,
+            chain: self.chain.clone(),
             no_new_privs: self.no_new_privs,
             log_violations: self.log_violations,
         })
@@ -2698,5 +2819,92 @@ mod invariant_tests {
         let f = SeccompFilter::new_linux_cbpf(&long_prog, SeccompFlags::empty()).unwrap();
         assert!(!f.fast_allows(39));
         assert_eq!(f.evaluate(39, &[0; 6]), SeccompAction::Allow);
+    }
+
+    #[test]
+    fn seccomp_chain_snapshot_is_immutable_across_tsync_and_rollback() {
+        let allow_prog = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        }];
+        let errno_prog = [LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | 1,
+        }];
+        let mut parent = SeccompState::new();
+        parent
+            .add_filter(SeccompFilter::new_linux_cbpf(&allow_prog, SeccompFlags::empty()).unwrap())
+            .unwrap();
+        let snap_before = parent.snapshot_chain().expect("initial snapshot");
+
+        // Cloning state shares the exact immutable chain Arc.
+        let mut sibling = parent.try_clone().expect("clone");
+        assert!(snap_before.ptr_eq(sibling.snapshot_chain().as_ref().unwrap()));
+
+        // Appending a new filter publishes a fresh Arc without mutating snap_before.
+        let prepared = PreparedSeccompFilter::try_new(
+            SeccompFilter::new_linux_cbpf(&errno_prog, SeccompFlags::empty()).unwrap(),
+        )
+        .unwrap();
+        let prev_parent = parent.try_add_prepared(prepared).unwrap();
+        assert!(snap_before.ptr_eq(prev_parent.as_ref().unwrap()));
+        assert_eq!(
+            snap_before.evaluate_with_ip(39, &[0; 6], 0, false).action,
+            SeccompAction::Allow
+        );
+        assert_eq!(parent.evaluate(39, &[0; 6]).action, SeccompAction::Errno(1));
+
+        // TSYNC shares parent's new Arc, and rollback restores sibling's exact prior state.
+        let prev_sib = sibling.sync_from(&parent).expect("tsync");
+        assert!(parent
+            .snapshot_chain()
+            .as_ref()
+            .unwrap()
+            .ptr_eq(sibling.snapshot_chain().as_ref().unwrap()));
+        let rolled = sibling.restore_snapshot(prev_sib, false, false);
+        drop(rolled);
+        assert_eq!(sibling.evaluate(39, &[0; 6]).action, SeccompAction::Allow);
+        assert!(!sibling.no_new_privs);
+        assert!(!sibling.log_violations);
+    }
+
+    #[test]
+    fn seccomp_chain_budget_charges_per_filter_overhead() {
+        // Each 4096-instruction cBPF filter costs 4096 + SECCOMP_FILTER_CHAIN_OVERHEAD (4) = 4100.
+        // 7 filters cost 28700 <= 32768 (accepted); the 8th costs 32800 > 32768 (rejected).
+        let mut max_prog = Vec::with_capacity(LINUX_BPF_MAXINSNS);
+        for _ in 0..(LINUX_BPF_MAXINSNS - 1) {
+            max_prog.push(LinuxSockFilter {
+                code: CBPF_LD_IMM,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            });
+        }
+        max_prog.push(LinuxSockFilter {
+            code: CBPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+
+        let mut state = SeccompState::new();
+        for i in 0..7 {
+            let f = SeccompFilter::new_linux_cbpf(&max_prog, SeccompFlags::empty()).unwrap();
+            assert!(
+                state.add_filter(f).is_ok(),
+                "filter {} should fit within 32768 budget",
+                i + 1
+            );
+        }
+        let eighth = SeccompFilter::new_linux_cbpf(&max_prog, SeccompFlags::empty()).unwrap();
+        assert!(
+            state.add_filter(eighth).is_err(),
+            "8th 4096-insn filter must be rejected because of per-filter overhead penalty"
+        );
     }
 }
