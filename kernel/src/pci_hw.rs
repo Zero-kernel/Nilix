@@ -68,6 +68,16 @@ fn free_dma_page(phys: u64) {
     }
 }
 
+/// Reclaim `pages` contiguous 4 KiB physical DMA frames once hardware DMA has stopped.
+fn free_contiguous_dma_pages(phys: u64, pages: usize) {
+    if phys != 0 && pages > 0 {
+        mm::buddy_allocator::free_physical_pages(
+            x86_64::structures::paging::PhysFrame::containing_address(PhysAddr::new(phys)),
+            pages,
+        );
+    }
+}
+
 /// Enable PCI Command register bits (e.g. `0x05` = IO + BusMaster, `0x06` = Mem + BusMaster).
 fn pci_enable_command_bits(bus: u8, dev: u8, func: u8, bits: u16) {
     let cur = drivers::bus::pci_config_read32(bus, dev, func, 0x04);
@@ -123,28 +133,47 @@ impl Drop for BusMasterRollbackGuard {
     }
 }
 
-/// Read a 32-bit or 64-bit PCI MMIO BAR physical base address.
-fn read_pci_mmio_bar(bus: u8, dev: u8, func: u8, bar_idx: u8) -> Option<u64> {
-    if bar_idx >= 6 {
-        return None;
+/// Probe each referenced BAR once, before enabling or accessing the device.
+/// A common BAR can host multiple independently bounded capabilities.
+struct VirtioBarProbe {
+    bdf: block::pcie::PciBdf,
+    bars: [Option<block::pcie::PciBarInfo>; 6],
+}
+
+impl VirtioBarProbe {
+    fn new(bus: u8, dev: u8, func: u8) -> Self {
+        Self {
+            bdf: block::pcie::PciBdf::new(0, bus, dev, func),
+            bars: [None; 6],
+        }
     }
-    let off = 0x10 + bar_idx * 4;
-    let lo = drivers::bus::pci_config_read32(bus, dev, func, off);
-    if (lo & 1) != 0 {
-        return None; // I/O BAR
-    }
-    let is_64 = (lo & 0x06) == 0x04;
-    let base_lo = (lo & !0xFu32) as u64;
-    let base = if is_64 && bar_idx + 1 < 6 {
-        let hi = drivers::bus::pci_config_read32(bus, dev, func, off + 4) as u64;
-        base_lo | (hi << 32)
-    } else {
-        base_lo
-    };
-    if base == 0 {
-        None
-    } else {
-        Some(base)
+
+    fn window(
+        &mut self,
+        cap: VirtioCapLoc,
+        required: u64,
+        alignment: u32,
+    ) -> Option<mm::memory::DeviceMmioWindow> {
+        if cap.offset % alignment != 0 {
+            return None;
+        }
+        let entry = self.bars.get_mut(usize::from(cap.bar))?;
+        let bar = match *entry {
+            Some(bar) => bar,
+            None => {
+                let bar = block::pcie::probe_mmio_bar(self.bdf, cap.bar)?;
+                *entry = Some(bar);
+                bar
+            }
+        };
+        mm::memory::checked_device_mmio_window(
+            bar.phys_base,
+            bar.size,
+            u64::from(cap.offset),
+            u64::from(cap.length),
+            required,
+            0x4000,
+        )
     }
 }
 
@@ -175,19 +204,10 @@ struct VringAvail {
     ring: [u16; VGPU_QUEUE_SIZE as usize],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct VringUsedElem {
-    id: u32,
-    len: u32,
-}
-
-#[repr(C)]
-struct VringUsed {
-    flags: u16,
-    idx: u16,
-    ring: [VringUsedElem; VGPU_QUEUE_SIZE as usize],
-}
+#[path = "virtio_inflight.rs"]
+mod virtio_inflight;
+use virtio_inflight::{CleanupQueue, GpuCommand, GpuResource, InFlight, VringUsed};
+const _: () = assert!(VGPU_QUEUE_SIZE as usize == virtio_inflight::RING_SIZE);
 
 struct VirtioGpuHw {
     bdf: (u8, u8, u8),
@@ -199,24 +219,24 @@ struct VirtioGpuHw {
     cmd_phys: u64,
     cmd_va: *mut u8,
     avail_idx: u16,
-    last_used_idx: u16,
+    control: InFlight<1, 2>,
+    pending: Option<GpuCommand>,
+    pending_fence: u64,
+    next_fence_id: u64,
     fb_phys: u64,
     fb_va: *mut u8,
     fb_bytes: usize,
-    active_resource_id: u32,
-    active_w: u32,
-    active_h: u32,
-    scanout_bound: bool,
+    resource: GpuResource,
     next_resource_id: u32,
-    /// Set permanently when a command times out and the device/queue has been
-    /// reset and quiesced so DMA buffers are never reused while in-flight.
+    /// Only invalid completion metadata retires the device.
     poisoned: bool,
 }
 
-// SAFETY: Access is serialized by `VIRTIO_GPU_HW` spinlock.
+// SAFETY: One owner, taken from the locked slot during presentation.
 unsafe impl Send for VirtioGpuHw {}
 
 static VIRTIO_GPU_HW: Mutex<Option<VirtioGpuHw>> = Mutex::new(None);
+static GPU_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Default)]
 struct VirtioCapLoc {
@@ -250,7 +270,25 @@ fn scan_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciCaps> {
         let cap_id = (dw0 & 0xFF) as u8;
         let next = ((dw0 >> 8) & 0xFC) as u8;
         let cfg_type = ((dw0 >> 24) & 0xFF) as u8;
-        if cap_id == 0x09 {
+        if cap_id == 0x09
+            && matches!(
+                cfg_type,
+                VIRTIO_PCI_CAP_COMMON_CFG
+                    | VIRTIO_PCI_CAP_NOTIFY_CFG
+                    | VIRTIO_PCI_CAP_ISR_CFG
+                    | VIRTIO_PCI_CAP_DEVICE_CFG
+            )
+        {
+            // Check the conventional config-space extent before using u8 offsets.
+            let cap_len = ((dw0 >> 16) & 0xff) as u16;
+            let required = if cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG {
+                20
+            } else {
+                16
+            };
+            if cap_ptr < 0x40 || cap_len < required || u16::from(cap_ptr) + cap_len > 256 {
+                return None;
+            }
             let dw1 = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 4);
             let bar = (dw1 & 0xFF) as u8;
             let offset = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 8);
@@ -298,8 +336,7 @@ unsafe fn virtio_reset_and_wait(common_va: u64) -> bool {
 }
 
 impl VirtioGpuHw {
-    /// Reset the VirtIO-GPU device, disable queue 0, clear PCI Bus Master, and mark
-    /// the transport poisoned so timed-out DMA buffers are never overwritten or freed.
+    /// A broken used ring leaves ownership ambiguous. Keep DMA pages pinned.
     unsafe fn quiesce_and_poison(&mut self) {
         self.poisoned = true;
         ptr::write_volatile((self.common_va + 0x16) as *mut u16, 0u16);
@@ -311,21 +348,89 @@ impl VirtioGpuHw {
         pci_disable_bus_master(bus, dev, func);
     }
 
-    unsafe fn submit_cmd(&mut self, req: &[u8], resp: &mut [u8]) -> bool {
-        if self.poisoned || req.len() > 2048 || resp.len() > 2048 {
+    /// Parse an immediate or late response via the same ordered transition.
+    unsafe fn complete_cmd(&mut self, resp: &mut [u8]) -> Option<bool> {
+        let cmd = self.pending?;
+        let used = self.ring_va.add(2048).cast::<VringUsed>();
+        if self.control.reap(used).is_err() {
+            self.pending = None;
+            self.pending_fence = 0;
+            self.quiesce_and_poison();
+            return Some(false);
+        }
+        let len = self.control.take(0)?;
+        self.pending = None;
+        let expected_fence = self.pending_fence;
+        self.pending_fence = 0;
+        let limit = if cmd == GpuCommand::Probe { 408 } else { 24 };
+        if !(24..=limit).contains(&len) {
+            self.quiesce_and_poison();
+            return Some(false);
+        }
+        let n = len.min(resp.len());
+        ptr::copy_nonoverlapping(self.cmd_va.add(2048), resp.as_mut_ptr(), n);
+        let Some(hdr) = drivers::drm_virtio_gpu::VirtioGpuCtrlHdr::decode(&resp[..24]) else {
+            self.quiesce_and_poison();
+            return Some(false);
+        };
+        // VirtIO §5.7.6.5: fenced commands must echo VIRTIO_GPU_FLAG_FENCE (1)
+        // and the exact fence_id once GPU execution is complete.
+        if expected_fence != 0 && ((hdr.flags & 1) == 0 || hdr.fence_id != expected_fence) {
+            self.quiesce_and_poison();
+            return Some(false);
+        }
+        let ok = if cmd == GpuCommand::Probe {
+            hdr.cmd_type == drivers::drm_virtio_gpu::VIRTIO_GPU_RESP_OK_DISPLAY_INFO && len == limit
+        } else {
+            hdr.cmd_type == drivers::drm_virtio_gpu::VIRTIO_GPU_RESP_OK_NODATA
+        };
+        self.resource.complete(cmd, ok);
+        Some(ok)
+    }
+
+    fn ready(&mut self) -> bool {
+        if self.pending.is_some() {
+            // No reader or command may touch the backing before this completes.
+            let _ = unsafe { self.complete_cmd(&mut [0u8; 24]) };
+        }
+        !self.poisoned && self.pending.is_none()
+    }
+
+    unsafe fn submit_cmd(&mut self, cmd: GpuCommand, req: &[u8], resp: &mut [u8]) -> bool {
+        if self.poisoned
+            || self.pending.is_some()
+            || req.len() < 24
+            || req.len() > 2048
+            || resp.len() != if cmd == GpuCommand::Probe { 408 } else { 24 }
+            || self.control.claim(false, 0).is_none()
+        {
             return false;
         }
+        self.pending = Some(cmd);
+        let fence_id = if cmd == GpuCommand::Probe {
+            0
+        } else {
+            let id = self.next_fence_id;
+            self.next_fence_id = self.next_fence_id.wrapping_add(1).max(1);
+            id
+        };
+        self.pending_fence = fence_id;
         let req_va = self.cmd_va;
         let resp_va = self.cmd_va.add(2048);
         let req_phys = self.cmd_phys;
         let resp_phys = self.cmd_phys + 2048;
 
         ptr::copy_nonoverlapping(req.as_ptr(), req_va, req.len());
+        if fence_id != 0 {
+            let flags = 1u32.to_le_bytes(); // VIRTIO_GPU_FLAG_FENCE
+            let fid = fence_id.to_le_bytes();
+            ptr::copy_nonoverlapping(flags.as_ptr(), req_va.add(4), 4);
+            ptr::copy_nonoverlapping(fid.as_ptr(), req_va.add(8), 8);
+        }
         ptr::write_bytes(resp_va, 0, resp.len());
 
         let descs = self.ring_va as *mut VringDesc;
         let avail = self.ring_va.add(512) as *mut VringAvail;
-        let used = self.ring_va.add(2048) as *mut VringUsed;
 
         // Descriptor 0: device-readable request, chained to descriptor 1.
         ptr::write_volatile(
@@ -361,29 +466,24 @@ impl VirtioGpuHw {
             as *mut u16;
         ptr::write_volatile(doorbell, 0u16);
 
-        // Bounded spin-poll for completion.
-        let mut spins = 0u32;
-        while ptr::read_volatile(&(*used).idx) == self.last_used_idx {
-            core::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins > 2_000_000 {
-                // Quiesce & retire the queue before returning so buffers are never reused.
-                self.quiesce_and_poison();
+        // DRM calls with its pixel lock held. Only poll briefly for a fast
+        // synchronous acknowledgement. Otherwise return failure to the
+        // caller and finish the command in deferred context, without reset.
+        let start = kernel_core::time::monotonic_ns();
+        let mut polls = 0;
+        loop {
+            if let Some(ok) = self.complete_cmd(resp) {
+                return ok;
+            }
+            polls += 1;
+            if virtio_inflight::gpu_poll_expired(
+                polls,
+                kernel_core::time::monotonic_ns().saturating_sub(start),
+            ) {
                 return false;
             }
+            core::hint::spin_loop();
         }
-        fence(Ordering::SeqCst);
-        let used_slot = (self.last_used_idx as usize) % (VGPU_QUEUE_SIZE as usize);
-        let used_elem = ptr::read_volatile(&(*used).ring[used_slot]);
-        self.last_used_idx = ptr::read_volatile(&(*used).idx);
-        if used_elem.id != 0 || (used_elem.len as usize) < 24 || resp.len() < 24 {
-            return false;
-        }
-        ptr::copy_nonoverlapping(resp_va, resp.as_mut_ptr(), resp.len());
-        let resp_type = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-        // VirtIO-GPU 1.1 Spec §5.7.6.7: success responses occupy 0x1100..0x1200;
-        // error responses occupy 0x1200.. (e.g. VIRTIO_GPU_RESP_ERR_UNSPEC = 0x1200).
-        (0x1100..0x1200).contains(&resp_type)
     }
 
     fn ensure_fb_dma(&mut self, needed: usize) -> bool {
@@ -394,7 +494,7 @@ impl VirtioGpuHw {
             return true;
         }
         // Only free the previous backing buffer once no device resource references it.
-        if self.active_resource_id != 0 {
+        if self.resource.id != 0 || self.pending.is_some() {
             return false;
         }
         let pages = needed.div_ceil(4096).next_power_of_two();
@@ -442,7 +542,7 @@ impl VirtioGpuHw {
         avail_bytes: usize,
         read_at: &mut dyn FnMut(usize, &mut [u8]) -> usize,
     ) -> bool {
-        if self.poisoned {
+        if !self.ready() {
             return false;
         }
         let row_bytes = (width as usize).saturating_mul(4);
@@ -452,65 +552,52 @@ impl VirtioGpuHw {
         }
         let mut resp = [0u8; 24];
         unsafe {
-            // Re-create 2D resource & scanout binding when dimensions change, or rebind
-            // scanout 0 after a prior disable when reusing the same active resource.
-            if self.active_resource_id == 0 || self.active_w != width || self.active_h != height {
-                self.scanout_bound = false;
-                if self.active_resource_id != 0 {
-                    let unref =
-                        drivers::drm_virtio_gpu::encode_gpu_resource_unref(self.active_resource_id);
-                    if !self.submit_cmd(&unref, &mut resp) {
-                        return false;
-                    }
-                    self.active_resource_id = 0;
+            // Each confirmed phase is resumable. An unconfirmed UNREF keeps
+            // the old backing pinned even if a different mode is requested.
+            if self.resource.id != 0
+                && (self.resource.width != width || self.resource.height != height)
+            {
+                let unref = drivers::drm_virtio_gpu::encode_gpu_resource_unref(self.resource.id);
+                if !self.submit_cmd(GpuCommand::Unref, &unref, &mut resp) {
+                    return false;
                 }
+            }
+            if self.resource.id == 0 {
                 if !self.ensure_fb_dma(needed) {
                     return false;
                 }
-                let res_id = self.next_resource_id;
+                let id = self.next_resource_id;
                 self.next_resource_id = self.next_resource_id.saturating_add(1);
                 let create = drivers::drm_virtio_gpu::encode_gpu_resource_create_2d(
-                    res_id,
+                    id,
                     drivers::drm_virtio_gpu::VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
                     width,
                     height,
                 );
-                if !self.submit_cmd(&create, &mut resp) {
+                if !self.submit_cmd(GpuCommand::Create(id, width, height), &create, &mut resp) {
                     return false;
                 }
-                // Track the newly created resource immediately so any subsequent failure
-                // in ATTACH_BACKING or SET_SCANOUT keeps `active_resource_id != 0` and
-                // prevents `ensure_fb_dma` from freeing `fb_phys` before RESOURCE_UNREF.
-                self.active_resource_id = res_id;
-                self.active_w = 0;
-                self.active_h = 0;
+            }
+            if !self.resource.attached {
                 let attach = drivers::drm_virtio_gpu::encode_gpu_resource_attach_backing(
-                    res_id,
+                    self.resource.id,
                     self.fb_phys,
                     needed as u32,
                 );
-                if !self.submit_cmd(&attach, &mut resp) {
+                if !self.submit_cmd(GpuCommand::Attach, &attach, &mut resp) {
                     return false;
                 }
-                let scanout =
-                    drivers::drm_virtio_gpu::encode_gpu_set_scanout(0, res_id, width, height);
-                if !self.submit_cmd(&scanout, &mut resp) {
-                    return false;
-                }
-                self.active_w = width;
-                self.active_h = height;
-                self.scanout_bound = true;
-            } else if !self.scanout_bound {
+            }
+            if !self.resource.bound {
                 let scanout = drivers::drm_virtio_gpu::encode_gpu_set_scanout(
                     0,
-                    self.active_resource_id,
+                    self.resource.id,
                     width,
                     height,
                 );
-                if !self.submit_cmd(&scanout, &mut resp) {
+                if !self.submit_cmd(GpuCommand::Scanout(true), &scanout, &mut resp) {
                     return false;
                 }
-                self.scanout_bound = true;
             }
 
             // Copy pixel rows (repacking pitch -> width*4) into DMA backing.
@@ -525,49 +612,46 @@ impl VirtioGpuHw {
             fence(Ordering::SeqCst);
 
             let xfer = drivers::drm_virtio_gpu::encode_gpu_transfer_to_host_2d(
-                self.active_resource_id,
+                self.resource.id,
                 width,
                 height,
                 0,
             );
-            if !self.submit_cmd(&xfer, &mut resp) {
+            if !self.submit_cmd(GpuCommand::Pixels, &xfer, &mut resp) {
                 return false;
             }
-            let flush = drivers::drm_virtio_gpu::encode_gpu_resource_flush(
-                self.active_resource_id,
-                width,
-                height,
-            );
-            self.submit_cmd(&flush, &mut resp)
+            let flush =
+                drivers::drm_virtio_gpu::encode_gpu_resource_flush(self.resource.id, width, height);
+            self.submit_cmd(GpuCommand::Pixels, &flush, &mut resp)
         }
     }
 }
 
-fn virtio_gpu_disable_scanout_callback() -> bool {
-    let mut guard = VIRTIO_GPU_HW.lock();
-    let Some(hw) = guard.as_mut() else {
+/// Take exclusive ownership across a sequence of dependent commands. A
+/// contending callback sees Busy. No transport spinlock covers a device wait.
+fn with_gpu(action: impl FnOnce(&mut VirtioGpuHw) -> bool) -> bool {
+    let Some(mut hw) = VIRTIO_GPU_HW.lock().take() else {
         return false;
     };
-    if hw.poisoned {
-        return false;
-    }
-    // VirtIO-GPU §5.7.6.8: SET_SCANOUT with resource_id = 0 disables scanout 0.
-    let cmd = drivers::drm_virtio_gpu::encode_gpu_set_scanout(0, 0, 0, 0);
-    let mut resp = [0u8; 24];
-    let ok = unsafe { hw.submit_cmd(&cmd, &mut resp) };
-    if ok {
-        hw.scanout_bound = false;
-    }
+    let ok = action(&mut hw);
+    let mut guard = VIRTIO_GPU_HW.lock();
+    GPU_PENDING.store(hw.pending.is_some(), Ordering::Release);
+    *guard = Some(hw);
     ok
 }
 
+fn virtio_gpu_disable_scanout_callback() -> bool {
+    with_gpu(|hw| {
+        if !hw.ready() {
+            return false;
+        }
+        let cmd = drivers::drm_virtio_gpu::encode_gpu_set_scanout(0, 0, 0, 0);
+        unsafe { hw.submit_cmd(GpuCommand::Scanout(false), &cmd, &mut [0u8; 24]) }
+    })
+}
+
 fn virtio_gpu_scanout_callback(width: u32, height: u32, pitch: u32, pixels: &[u8]) -> bool {
-    let mut guard = VIRTIO_GPU_HW.lock();
-    if let Some(hw) = guard.as_mut() {
-        hw.present_2d(width, height, pitch, pixels)
-    } else {
-        false
-    }
+    with_gpu(|hw| hw.present_2d(width, height, pitch, pixels))
 }
 
 fn virtio_gpu_scanout_reader_callback(
@@ -577,12 +661,7 @@ fn virtio_gpu_scanout_reader_callback(
     avail_bytes: usize,
     read_at: &mut dyn FnMut(usize, &mut [u8]) -> usize,
 ) -> bool {
-    let mut guard = VIRTIO_GPU_HW.lock();
-    if let Some(hw) = guard.as_mut() {
-        hw.present_2d_reader(width, height, pitch, avail_bytes, read_at)
-    } else {
-        false
-    }
+    with_gpu(|hw| hw.present_2d_reader(width, height, pitch, avail_bytes, read_at))
 }
 
 /// Initialize the live VirtIO-GPU 2D `controlq` DMA engine if a VirtIO-GPU PCI device exists
@@ -595,58 +674,39 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
     let caps = scan_virtio_pci_caps(bus, dev, func)?;
     let common_cap = caps.common;
     let notify_cap = caps.notify;
-    if common_cap.length < 0x38 || notify_cap.length < 2 {
-        return None;
-    }
-    let common_bar = read_pci_mmio_bar(bus, dev, func, common_cap.bar)?;
-    let notify_bar = read_pci_mmio_bar(bus, dev, func, notify_cap.bar)?;
-
-    // Map common_cfg and notify_cfg pages into VIRTIO_GPU_MMIO_VIRT_BASE before enabling bus master.
-    let common_phys = common_bar.checked_add(common_cap.offset as u64)?;
-    let common_page = common_phys & !0xFFF;
-    let common_in_page = common_phys & 0xFFF;
-    let notify_phys = notify_bar.checked_add(notify_cap.offset as u64)?;
-    let notify_page = notify_phys & !0xFFF;
-    let notify_in_page = notify_phys & 0xFFF;
-
-    if common_in_page + 0x38 > 0x4000 || notify_in_page + 2 > 0x4000 {
-        return None;
-    }
+    let mut probe = VirtioBarProbe::new(bus, dev, func);
+    let common = probe.window(common_cap, 0x38, 4)?;
+    let notify = probe.window(notify_cap, 2, 2)?;
+    let notify_in_page = notify.in_page;
+    let notify_mapped_len = notify.map_len as u64;
 
     let mut fa = mm::FrameAllocator::new();
     let common_map_va = VIRTIO_GPU_MMIO_VIRT_BASE;
+    let notify_map_va = VIRTIO_GPU_MMIO_VIRT_BASE + 0x1_0000;
     unsafe {
         mm::map_mmio(
             VirtAddr::new(common_map_va),
-            PhysAddr::new(common_page),
-            0x4000,
+            common.page,
+            common.map_len,
+            &mut fa,
+        )
+        .ok()?;
+        mm::map_mmio(
+            VirtAddr::new(notify_map_va),
+            notify.page,
+            notify.map_len,
             &mut fa,
         )
         .ok()?;
     }
-    let (notify_map_va, notify_mapped_len) =
-        if notify_page >= common_page && notify_page + 0x1000 <= common_page + 0x4000 {
-            let rel_page = notify_page - common_page;
-            (common_map_va + rel_page, 0x4000u64 - rel_page)
-        } else {
-            let va = VIRTIO_GPU_MMIO_VIRT_BASE + 0x1_0000;
-            unsafe {
-                mm::map_mmio(
-                    VirtAddr::new(va),
-                    PhysAddr::new(notify_page),
-                    0x4000,
-                    &mut fa,
-                )
-                .ok()?;
-            }
-            (va, 0x4000u64)
-        };
-
-    let common_va = common_map_va + common_in_page;
+    let common_va = common_map_va + common.in_page;
     let notify_va = notify_map_va + notify_in_page;
 
     let (ring_phys, ring_va) = alloc_zeroed_dma_page()?;
-    let (cmd_phys, cmd_va) = alloc_zeroed_dma_page()?;
+    let Some((cmd_phys, cmd_va)) = alloc_zeroed_dma_page() else {
+        free_dma_page(ring_phys);
+        return None;
+    };
 
     // Enable Memory Space + Bus Master under an RAII rollback guard.
     pci_enable_command_bits(bus, dev, func, 0x0006);
@@ -655,6 +715,9 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
     let queue_notify_off = unsafe {
         // Reset device and wait for status == 0 before reinitializing.
         if !virtio_reset_and_wait(common_va) {
+            drop(bm_guard);
+            free_dma_page(cmd_phys);
+            free_dma_page(ring_phys);
             return None;
         }
         // ACKNOWLEDGE (1) | DRIVER (2)
@@ -672,7 +735,12 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
         let st = ptr::read_volatile((common_va + 0x14) as *const u8);
         if (st & 8) == 0 {
-            ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+            let reset_ok = virtio_reset_and_wait(common_va);
+            drop(bm_guard);
+            if reset_ok {
+                free_dma_page(cmd_phys);
+                free_dma_page(ring_phys);
+            }
             return None;
         }
 
@@ -680,19 +748,39 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         ptr::write_volatile((common_va + 0x16) as *mut u16, 0u16);
         let max_q = ptr::read_volatile((common_va + 0x18) as *const u16);
         if max_q < VGPU_QUEUE_SIZE {
-            ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+            let reset_ok = virtio_reset_and_wait(common_va);
+            drop(bm_guard);
+            if reset_ok {
+                free_dma_page(cmd_phys);
+                free_dma_page(ring_phys);
+            }
             return None;
         }
         ptr::write_volatile((common_va + 0x18) as *mut u16, VGPU_QUEUE_SIZE);
         let q_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
         // Preserve advertised notify_off_multiplier verbatim (0 selects shared doorbell at offset 0).
         let notify_mul = notify_cap.extra as u64;
-        let notify_rel = (q_notify_off as u64).checked_mul(notify_mul)?;
-        let doorbell_off = notify_in_page.checked_add(notify_rel)?;
-        if notify_rel.checked_add(2)? > notify_cap.length as u64
-            || doorbell_off.checked_add(2)? > notify_mapped_len
-        {
-            ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+        let notify_valid = (q_notify_off as u64)
+            .checked_mul(notify_mul)
+            .and_then(|notify_rel| {
+                let doorbell_off = notify_in_page.checked_add(notify_rel)?;
+                if notify_rel & 1 != 0
+                    || notify_rel.checked_add(2)? > notify_cap.length as u64
+                    || doorbell_off.checked_add(2)? > notify_mapped_len
+                {
+                    None
+                } else {
+                    Some(())
+                }
+            })
+            .is_some();
+        if !notify_valid {
+            let reset_ok = virtio_reset_and_wait(common_va);
+            drop(bm_guard);
+            if reset_ok {
+                free_dma_page(cmd_phys);
+                free_dma_page(ring_phys);
+            }
             return None;
         }
 
@@ -722,32 +810,43 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         cmd_phys,
         cmd_va,
         avail_idx: 0,
-        last_used_idx: 0,
+        control: InFlight::new(),
+        pending: None,
+        pending_fence: 0,
+        next_fence_id: 1,
         fb_phys: 0,
         fb_va: ptr::null_mut(),
         fb_bytes: 0,
-        active_resource_id: 0,
-        active_w: 0,
-        active_h: 0,
-        scanout_bound: false,
+        resource: GpuResource::default(),
         next_resource_id: 1,
         poisoned: false,
     };
 
     let get_disp = drivers::drm_virtio_gpu::encode_gpu_get_display_info();
     let mut disp_resp = [0u8; 408];
-    let cmd_ok = unsafe { hw.submit_cmd(&get_disp, &mut disp_resp) };
-    if !cmd_ok {
-        // Initial GET_DISPLAY_INFO timed out; hw.quiesce_and_poison() already reset
-        // the device and cleared PCI Bus Master. Do not register scanout callback.
+    let cmd_ok = unsafe { hw.submit_cmd(GpuCommand::Probe, &get_disp, &mut disp_resp) };
+    if !cmd_ok && hw.pending.is_none() {
+        let reset_ok = !hw.poisoned && unsafe { virtio_reset_and_wait(common_va) };
+        drop(bm_guard);
+        if reset_ok {
+            free_dma_page(cmd_phys);
+            free_dma_page(ring_phys);
+        }
         return None;
     }
-    let dims = drivers::drm_virtio_gpu::decode_gpu_display_info(&disp_resp);
+    // A slow probe retains the pinned command page and the existing default
+    // mode. Deferred polling or the first scanout will collect its reply.
+    let dims = if cmd_ok {
+        drivers::drm_virtio_gpu::decode_gpu_display_info(&disp_resp)
+    } else {
+        None
+    };
     if let Some((w, h)) = dims {
         drivers::drm_virtio_gpu::with_drm_device(|drm| drm.set_preferred_mode(w, h));
     }
 
     bm_guard.disarm();
+    GPU_PENDING.store(hw.pending.is_some(), Ordering::Release);
     *VIRTIO_GPU_HW.lock() = Some(hw);
     drivers::drm_virtio_gpu::register_virtio_gpu_scanout_hook(virtio_gpu_scanout_callback);
     drivers::drm_virtio_gpu::register_virtio_gpu_scanout_reader_hook(
@@ -2433,21 +2532,27 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
     }
     let controllers = drivers::usb_xhci::xhci_controllers();
     let ctrl = controllers.first().copied()?;
-    if ctrl.mmio_base == 0 {
+    let xhci_bdf = block::pcie::PciBdf::new(0, ctrl.bus, ctrl.device, ctrl.function);
+    let bar = block::pcie::probe_mmio_bar(xhci_bdf, 0)?;
+    if ctrl.mmio_base != bar.phys_base {
         return None;
     }
-
-    let bar_page = ctrl.mmio_base & !0xFFF;
-    let bar_off = ctrl.mmio_base & 0xFFF;
-    if bar_off + 0x20 > 0x1_0000 {
-        return None;
-    }
+    let window = mm::memory::checked_device_mmio_window(
+        bar.phys_base,
+        bar.size,
+        0,
+        bar.size,
+        0x20,
+        0x1_0000,
+    )?;
+    let bar_off = window.in_page;
+    let mapped_len = window.map_len as u64;
     let mut fa = mm::FrameAllocator::new();
     unsafe {
         mm::map_mmio(
             VirtAddr::new(XHCI_MMIO_VIRT_BASE),
-            PhysAddr::new(bar_page),
-            0x1_0000, // 64 KiB covers Cap + Op + Ports + Runtime + Doorbells
+            window.page,
+            window.map_len,
             &mut fa,
         )
         .ok()?;
@@ -2459,7 +2564,6 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
     let (evt_phys, evt_va_u8) = alloc_zeroed_dma_page()?;
     let (erst_phys, erst_va_u8) = alloc_zeroed_dma_page()?;
 
-    let xhci_bdf = block::pcie::PciBdf::new(0, ctrl.bus, ctrl.device, ctrl.function);
     let preprobed_msix = block::pcie::preprobe_msix_bar(xhci_bdf);
 
     pci_enable_command_bits(ctrl.bus, ctrl.device, ctrl.function, 0x0006);
@@ -2481,17 +2585,20 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         let dboff = (ptr::read_volatile((cap_va + 0x14) as *const u32) & !0x3) as u64;
         let rtsoff = (ptr::read_volatile((cap_va + 0x18) as *const u32) & !0x1F) as u64;
 
-        // Validate all derived MMIO register offsets stay strictly within our 64 KiB map_mmio window.
+        // Validate all derived MMIO register offsets stay strictly within the actual BAR mapping.
         let ports_checked = (max_ports.min(32) as u64) * 0x10;
         let doorbells_checked = ((max_slots.min(32) as u64) + 1) * 4;
         if cap_len < 0x20
+            // CRCR and DCBAAP are accessed through 64-bit volatile stores.
+            || cap_len & 7 != 0
+            || max_slots == 0
             || bar_off
                 .checked_add(cap_len)?
                 .checked_add(0x400)?
                 .checked_add(ports_checked)?
-                > 0x1_0000
-            || bar_off.checked_add(rtsoff)?.checked_add(0x40)? > 0x1_0000
-            || bar_off.checked_add(dboff)?.checked_add(doorbells_checked)? > 0x1_0000
+                > mapped_len
+            || bar_off.checked_add(rtsoff)?.checked_add(0x40)? > mapped_len
+            || bar_off.checked_add(dboff)?.checked_add(doorbells_checked)? > mapped_len
         {
             return None;
         }
@@ -2659,7 +2766,7 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
 
         // Arm PCI MSI-X / MSI for xHCI Interrupter 0 so USB HID tablet & keyboard
         // reports wake evdev/X11 immediately (< 1 ms) instead of waiting on timer ticks.
-        let bar0_mapped = (bar_off == 0).then_some((bar_page, XHCI_MMIO_VIRT_BASE, 0x1_0000));
+        let bar0_mapped = Some((window.page.as_u64(), XHCI_MMIO_VIRT_BASE, window.map_len));
         match block::pcie::enable_device_msi(
             xhci_bdf,
             Some(xhci_msi_irq_handler),
@@ -2835,6 +2942,21 @@ const VFS_QUEUE_SIZE: u16 = 16;
 const VFS_DMA_BUF_PAGES: usize = 16; // 64 KiB request/response bounce buffers
 const VFS_DMA_BUF_BYTES: usize = VFS_DMA_BUF_PAGES * 4096;
 
+// Four independent pairs per mount. Keep one available for RELEASE on close.
+// FORGET uses 16 disjoint slots in the unused gap between avail and used.
+const FUSE_SLOTS: usize = 4;
+const FORGET_STRIDE: usize = 64;
+const FUSE_CLEANUP_CAP: usize = 256;
+const FUSE_SPIN_TIMEOUT_MS: u64 = 500;
+const FUSE_SPIN_MAX_POLLS: u32 = 4_000_000;
+const _: () = assert!(VFS_QUEUE_SIZE as usize == virtio_inflight::RING_SIZE);
+const _: () = assert!(512 + core::mem::size_of::<VringAvail>() + 2 <= 1024);
+const _: () = assert!(1024 + VFS_QUEUE_SIZE as usize * FORGET_STRIDE <= 2048);
+
+static FS_HW: [spin::Once<Arc<VirtioFsPciTransport>>; VIRTIO_FS_MAX_DEVICES] =
+    [const { spin::Once::new() }; VIRTIO_FS_MAX_DEVICES];
+static FS_HW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 struct VirtioFsPciInner {
     bdf: (u8, u8, u8),
     common_va: u64,
@@ -2843,7 +2965,14 @@ struct VirtioFsPciInner {
     hiprio_queue_notify_off: u16,
     hiprio_ring_va: *mut u8,
     hiprio_avail_idx: u16,
-    hiprio_last_used_idx: u16,
+    forget_phys: u64,
+    forget_va: *mut u8,
+    forgets: InFlight<{ VFS_QUEUE_SIZE as usize }, 1>,
+    pending_forgets: CleanupQueue<48, FUSE_CLEANUP_CAP>,
+    pending_releases: CleanupQueue<64, FUSE_CLEANUP_CAP>,
+    late: [Option<drivers::virtio_fs::FuseInHeader>; FUSE_SLOTS],
+    in_flight_fh: [Option<u64>; FUSE_SLOTS],
+    in_flight_nodeid: [Option<u64>; FUSE_SLOTS],
     queue_notify_off: u16,
     ring_va: *mut u8,
     req_phys: u64,
@@ -2851,7 +2980,7 @@ struct VirtioFsPciInner {
     resp_phys: u64,
     resp_va: *mut u8,
     avail_idx: u16,
-    last_used_idx: u16,
+    requests: InFlight<FUSE_SLOTS, 2>,
     poisoned: bool,
 }
 
@@ -2872,29 +3001,150 @@ impl VirtioFsPciInner {
         pci_disable_bus_master(bus, dev, func);
     }
 
-    unsafe fn submit_forget(&mut self, req_frame: &[u8]) -> Result<(), ()> {
-        if self.poisoned || req_frame.len() < 48 || req_frame.len() > VFS_DMA_BUF_BYTES {
+    /// Called from submitting CPUs, waiters and the existing deferred poll.
+    /// No DMA slot is recycled before its own used entry has been observed.
+    unsafe fn poll(&mut self) -> Result<bool, ()> {
+        if self.poisoned {
             return Err(());
         }
-        ptr::copy_nonoverlapping(req_frame.as_ptr(), self.req_va, req_frame.len());
+        let used = self.ring_va.add(2048).cast::<VringUsed>();
+        let hiprio = self.hiprio_ring_va.add(2048).cast::<VringUsed>();
+        let (Ok(changed), Ok(_)) = (self.requests.reap(used), self.forgets.reap(hiprio)) else {
+            self.quiesce_and_poison();
+            return Err(());
+        };
+        for i in 0..FUSE_SLOTS {
+            if !self.requests.is_device_owned(i) {
+                self.in_flight_fh[i] = None;
+                self.in_flight_nodeid[i] = None;
+            }
+            if let Some(header) = self.late[i] {
+                if let Some(len) = self.requests.take(i) {
+                    self.late[i] = None;
+                    self.settle_reference(i, len, header, true)?;
+                }
+            }
+        }
+        self.post_cleanup();
+        Ok(changed)
+    }
+
+    unsafe fn post_cleanup(&mut self) {
+        if self.requests.can_close() {
+            let active_fhs = self.in_flight_fh;
+            if let Some(frame) = self.pending_releases.pop_where(|frame| {
+                let fh = u64::from_le_bytes(frame[40..48].try_into().unwrap());
+                !active_fhs[..FUSE_SLOTS - 1].contains(&Some(fh))
+            }) {
+                let index = FUSE_SLOTS - 1;
+                let nodeid = u64::from_le_bytes(frame[16..24].try_into().unwrap());
+                self.requests.claim_fs(index);
+                self.in_flight_nodeid[index] = Some(nodeid);
+                self.post_request(&frame, index);
+            }
+        }
+        while self.forgets.can_claim(0) {
+            let active_nids = self.in_flight_nodeid;
+            let pending_releases = &self.pending_releases;
+            let Some(frame) = self.pending_forgets.pop_where(|forget| {
+                let nid = u64::from_le_bytes(forget[16..24].try_into().unwrap());
+                !active_nids.contains(&Some(nid))
+                    && !pending_releases
+                        .any(|rel| u64::from_le_bytes(rel[16..24].try_into().unwrap()) == nid)
+            }) else {
+                break;
+            };
+            let index = self.forgets.claim(true, 0).unwrap();
+            self.post_forget(&frame, index);
+        }
+    }
+
+    /// A successful OPEN/LOOKUP creates cleanup work even if its task has
+    /// already timed out. Use the completed request's now-retired wire ID to
+    /// close that reference. The host has returned both descriptors.
+    unsafe fn settle_reference(
+        &mut self,
+        i: usize,
+        len: usize,
+        mut header: drivers::virtio_fs::FuseInHeader,
+        late: bool,
+    ) -> Result<(), ()> {
+        use drivers::virtio_fs::*;
+        let lookup = header.opcode == FUSE_LOOKUP;
+        if !lookup && !matches!(header.opcode, FUSE_OPEN | FUSE_OPENDIR) {
+            return Ok(());
+        }
+        let min = if lookup { 144 } else { 32 };
+        // The slot remains serialized until both the header and first payload
+        // word have been copied. No reference escapes the critical section.
+        let src = self.resp_va.add(i * VFS_DMA_BUF_BYTES);
+        let mut bytes = [0u8; 24];
+        if (min..=VFS_DMA_BUF_BYTES).contains(&len) {
+            ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), bytes.len());
+        }
+        let reply = FuseOutHeader::decode(&bytes).ok_or(())?;
+        let value = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        if reply.unique != header.unique
+            || reply.error != 0
+            || !(min..=len).contains(&(reply.len as usize))
+            || (lookup && value <= 1)
+        {
+            if lookup {
+                self.pending_forgets.cancel();
+            } else {
+                self.pending_releases.cancel();
+            }
+        } else if late && lookup {
+            header.opcode = FUSE_FORGET;
+            header.len = 48;
+            header.nodeid = value;
+            let mut forget = [0u8; 48];
+            forget[..40].copy_from_slice(&header.encode());
+            forget[40..].copy_from_slice(&1u64.to_le_bytes());
+            self.pending_forgets.enqueue(forget, 1)?;
+        } else if late {
+            header.opcode = if header.opcode == FUSE_OPEN {
+                FUSE_RELEASE
+            } else {
+                FUSE_RELEASEDIR
+            };
+            header.len = 64;
+            let mut close = [0u8; 64];
+            close[..40].copy_from_slice(&header.encode());
+            close[40..48].copy_from_slice(&value.to_le_bytes());
+            ptr::copy_nonoverlapping(
+                self.req_va.add(i * VFS_DMA_BUF_BYTES + 40),
+                close[48..].as_mut_ptr(),
+                4,
+            );
+            self.pending_releases.enqueue(close, 1)?;
+        }
+        Ok(())
+    }
+
+    unsafe fn post_forget(&mut self, req_frame: &[u8; 48], index: usize) {
+        let offset = index * FORGET_STRIDE;
+        ptr::copy_nonoverlapping(
+            req_frame.as_ptr(),
+            self.forget_va.add(offset),
+            req_frame.len(),
+        );
 
         let descs = self.hiprio_ring_va as *mut VringDesc;
         let avail = self.hiprio_ring_va.add(512) as *mut VringAvail;
-        let used = self.hiprio_ring_va.add(2048) as *mut VringUsed;
 
-        // Single device-readable descriptor (FUSE_FORGET produces no reply).
         ptr::write_volatile(
-            descs.add(0),
+            descs.add(index),
             VringDesc {
-                addr: self.req_phys,
+                addr: self.forget_phys + offset as u64,
                 len: req_frame.len() as u32,
                 flags: 0,
                 next: 0,
             },
         );
 
-        let slot = (self.hiprio_avail_idx as usize) % (VFS_QUEUE_SIZE as usize);
-        ptr::write_volatile(&mut (*avail).ring[slot], 0u16);
+        let slot = self.hiprio_avail_idx as usize % VFS_QUEUE_SIZE as usize;
+        ptr::write_volatile(&mut (*avail).ring[slot], index as u16);
         fence(Ordering::SeqCst);
         self.hiprio_avail_idx = self.hiprio_avail_idx.wrapping_add(1);
         ptr::write_volatile(&mut (*avail).idx, self.hiprio_avail_idx);
@@ -2904,52 +3154,29 @@ impl VirtioFsPciInner {
             + (self.hiprio_queue_notify_off as u64) * (self.notify_off_mul as u64))
             as *mut u16;
         ptr::write_volatile(doorbell, 0u16);
-
-        let mut spins = 0u32;
-        while ptr::read_volatile(&(*used).idx) == self.hiprio_last_used_idx {
-            core::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins > 4_000_000 {
-                self.quiesce_and_poison();
-                return Err(());
-            }
-        }
-        fence(Ordering::SeqCst);
-        self.hiprio_last_used_idx = ptr::read_volatile(&(*used).idx);
-        Ok(())
     }
 
-    unsafe fn submit_fuse(&mut self, req_frame: &[u8]) -> Result<Vec<u8>, ()> {
-        if self.poisoned || req_frame.len() < 40 || req_frame.len() > VFS_DMA_BUF_BYTES {
-            return Err(());
-        }
-        // Pre-allocate the full reply buffer BEFORE submitting the FUSE request to
-        // the device so a state-changing request (e.g. FUSE_OPEN / FUSE_LOOKUP) can
-        // never complete remotely and then lose its handle/nodeid to post-reply OOM.
-        let mut resp = Vec::new();
-        resp.try_reserve_exact(VFS_DMA_BUF_BYTES).map_err(|_| ())?;
-        ptr::copy_nonoverlapping(req_frame.as_ptr(), self.req_va, req_frame.len());
-        ptr::write_bytes(self.resp_va, 0, 16);
-
+    unsafe fn post_request(&mut self, req_frame: &[u8], index: usize) {
+        let offset = index * VFS_DMA_BUF_BYTES;
+        let head = 2 * index;
+        ptr::copy_nonoverlapping(req_frame.as_ptr(), self.req_va.add(offset), req_frame.len());
+        ptr::write_bytes(self.resp_va.add(offset), 0, VFS_DMA_BUF_BYTES);
         let descs = self.ring_va as *mut VringDesc;
         let avail = self.ring_va.add(512) as *mut VringAvail;
-        let used = self.ring_va.add(2048) as *mut VringUsed;
 
-        // Descriptor 0: device-readable FUSE request, chained to descriptor 1.
         ptr::write_volatile(
-            descs.add(0),
+            descs.add(head),
             VringDesc {
-                addr: self.req_phys,
+                addr: self.req_phys + offset as u64,
                 len: req_frame.len() as u32,
                 flags: 1, // VRING_DESC_F_NEXT
-                next: 1,
+                next: (head + 1) as u16,
             },
         );
-        // Descriptor 1: device-writable FUSE response.
         ptr::write_volatile(
-            descs.add(1),
+            descs.add(head + 1),
             VringDesc {
-                addr: self.resp_phys,
+                addr: self.resp_phys + offset as u64,
                 len: VFS_DMA_BUF_BYTES as u32,
                 flags: 2, // VRING_DESC_F_WRITE
                 next: 0,
@@ -2957,7 +3184,7 @@ impl VirtioFsPciInner {
         );
 
         let slot = (self.avail_idx as usize) % (VFS_QUEUE_SIZE as usize);
-        ptr::write_volatile(&mut (*avail).ring[slot], 0u16);
+        ptr::write_volatile(&mut (*avail).ring[slot], head as u16);
         fence(Ordering::SeqCst);
         self.avail_idx = self.avail_idx.wrapping_add(1);
         ptr::write_volatile(&mut (*avail).idx, self.avail_idx);
@@ -2968,37 +3195,99 @@ impl VirtioFsPciInner {
             + (self.queue_notify_off as u64) * (self.notify_off_mul as u64))
             as *mut u16;
         ptr::write_volatile(doorbell, 1u16);
+    }
 
-        let mut spins = 0u32;
-        while ptr::read_volatile(&(*used).idx) == self.last_used_idx {
-            core::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins > 4_000_000 {
-                self.quiesce_and_poison();
-                return Err(());
-            }
-        }
-        fence(Ordering::SeqCst);
-        let used_slot = (self.last_used_idx as usize) % (VFS_QUEUE_SIZE as usize);
-        let used_elem = ptr::read_volatile(&(*used).ring[used_slot]);
-        self.last_used_idx = ptr::read_volatile(&(*used).idx);
-        let used_len = used_elem.len as usize;
-        if used_elem.id != 0 || used_len < 16 || used_len > VFS_DMA_BUF_BYTES {
+    /// The caller owns the returned slot under inner until the copy finishes.
+    unsafe fn copy_response(
+        &self,
+        index: usize,
+        used_len: usize,
+        unique: u64,
+        resp: &mut Vec<u8>,
+    ) -> Result<Option<mm::HeapReservation>, ()> {
+        if !(16..=VFS_DMA_BUF_BYTES).contains(&used_len) {
             return Err(());
         }
-
+        let source = self.resp_va.add(index * VFS_DMA_BUF_BYTES);
         let mut hdr_raw = [0u8; 16];
-        ptr::copy_nonoverlapping(self.resp_va, hdr_raw.as_mut_ptr(), 16);
+        ptr::copy_nonoverlapping(source, hdr_raw.as_mut_ptr(), 16);
         let out_hdr = drivers::virtio_fs::FuseOutHeader::decode(&hdr_raw).ok_or(())?;
+        if out_hdr.unique != unique {
+            return Err(());
+        }
         let frame_len = out_hdr.len as usize;
         if frame_len < 16 || frame_len > used_len {
             return Err(());
         }
-        // Capacity was pre-reserved to `VFS_DMA_BUF_BYTES >= frame_len`, so this
-        // resize performs zero heap allocation.
+        let extra_charge = if frame_len > resp.capacity() {
+            let growth =
+                mm::vec_growth_charge_bytes::<u8>(resp.capacity(), frame_len).map_err(|_| ())?;
+            let charge =
+                mm::try_reserve_heap(mm::HeapClass::FilesystemIo, growth).map_err(|_| ())?;
+            resp.try_reserve_exact(frame_len - resp.len())
+                .map_err(|_| ())?;
+            Some(charge)
+        } else {
+            None
+        };
         resp.resize(frame_len, 0);
-        ptr::copy_nonoverlapping(self.resp_va, resp.as_mut_ptr(), frame_len);
-        Ok(resp)
+        ptr::copy_nonoverlapping(source, resp.as_mut_ptr(), frame_len);
+        Ok(extra_charge)
+    }
+}
+
+fn fuse_request_fh(header: &drivers::virtio_fs::FuseInHeader, req_frame: &[u8]) -> Option<u64> {
+    use drivers::virtio_fs::*;
+    match header.opcode {
+        FUSE_READ | FUSE_WRITE | FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_READDIR => {
+            if req_frame.len() >= 48 {
+                Some(u64::from_le_bytes(req_frame[40..48].try_into().unwrap()))
+            } else {
+                None
+            }
+        }
+        FUSE_GETATTR => {
+            if req_frame.len() >= 56 {
+                let flags = u32::from_le_bytes(req_frame[40..44].try_into().unwrap());
+                if (flags & 1) != 0 {
+                    return Some(u64::from_le_bytes(req_frame[48..56].try_into().unwrap()));
+                }
+            }
+            None
+        }
+        FUSE_SETATTR => {
+            if req_frame.len() >= 56 {
+                let valid = u32::from_le_bytes(req_frame[40..44].try_into().unwrap());
+                if (valid & (1 << 4)) != 0 {
+                    return Some(u64::from_le_bytes(req_frame[48..56].try_into().unwrap()));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn fuse_response_reserve_bytes(
+    header: &drivers::virtio_fs::FuseInHeader,
+    req_frame: &[u8],
+) -> usize {
+    use drivers::virtio_fs::*;
+    match header.opcode {
+        FUSE_LOOKUP | FUSE_GETATTR | FUSE_SETATTR | FUSE_OPEN | FUSE_OPENDIR | FUSE_WRITE
+        | FUSE_RELEASE | FUSE_RELEASEDIR | FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_SYNCFS | FUSE_INIT => {
+            256
+        }
+        FUSE_READ | FUSE_READDIR => {
+            if req_frame.len() >= 60 {
+                let req_len = u32::from_le_bytes(req_frame[56..60].try_into().unwrap()) as usize;
+                req_len.saturating_add(16).clamp(256, VFS_DMA_BUF_BYTES)
+            } else {
+                VFS_DMA_BUF_BYTES
+            }
+        }
+        FUSE_READLINK => 4096 + 16,
+        _ => VFS_DMA_BUF_BYTES,
     }
 }
 
@@ -3006,6 +3295,33 @@ struct VirtioFsPciTransport {
     tag: String,
     num_request_queues: u32,
     inner: Mutex<VirtioFsPciInner>,
+    wait: net::WaitQueue,
+}
+
+fn can_park_for_device() -> bool {
+    kernel_core::scheduler_hook::process_deferred_work_ready()
+        && x86_64::instructions::interrupts::are_enabled()
+        && arch::current_cpu().preemptible()
+        && !arch::current_cpu().in_soft_progress()
+        && !kernel_core::softirq::in_softirq()
+        && kernel_core::current_pid().is_some()
+}
+
+fn poll_virtio_fs_deferred() {
+    for transport in FS_HW.iter().filter_map(|entry| entry.get()) {
+        let changed = {
+            let Some(mut inner) = transport.inner.try_lock() else {
+                continue;
+            };
+            if inner.poisoned {
+                continue;
+            }
+            unsafe { inner.poll() }.unwrap_or(true)
+        };
+        if changed {
+            transport.wait.wake_all();
+        }
+    }
 }
 
 impl drivers::virtio_fs::VirtioFsTransport for VirtioFsPciTransport {
@@ -3018,13 +3334,140 @@ impl drivers::virtio_fs::VirtioFsTransport for VirtioFsPciTransport {
     }
 
     fn submit_fuse_request(&self, req_frame: &[u8]) -> Result<Vec<u8>, ()> {
-        let mut inner = self.inner.lock();
-        unsafe { inner.submit_fuse(req_frame) }
+        use drivers::virtio_fs::*;
+        let header = FuseInHeader::decode(req_frame).ok_or(())?;
+        if req_frame.len() > VFS_DMA_BUF_BYTES || req_frame.len() != header.len as usize {
+            return Err(());
+        }
+        // Only park for operations with sleepable VFS callers. In particular
+        // GETATTR and LOOKUP can run under unrelated metadata/namespace locks.
+        let sleepable = matches!(
+            header.opcode,
+            FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_READ | FUSE_WRITE | FUSE_OPEN | FUSE_OPENDIR
+        ) && can_park_for_device();
+        let timeout_ms = option_env!("NILIX_VIRTIO_FS_TIMEOUT_MS")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|t| *t > 0)
+            .unwrap_or(120_000);
+        let effective_timeout_ms = if sleepable {
+            timeout_ms
+        } else {
+            timeout_ms.min(FUSE_SPIN_TIMEOUT_MS)
+        };
+        let deadline = kernel_core::time::monotonic_ns()
+            .saturating_add(effective_timeout_ms.saturating_mul(1_000_000));
+        let mut submitted = None;
+        let mut resp: Option<(Vec<u8>, mm::HeapReservation)> = None;
+        let mut last_clock = kernel_core::time::monotonic_ns();
+        let mut stalled = 0u32;
+        let mut spin_polls = 0u32;
+        loop {
+            let epoch = self.wait.wake_epoch();
+            {
+                let mut inner = self.inner.lock();
+                unsafe { inner.poll()? };
+                let now = kernel_core::time::monotonic_ns();
+                if now == last_clock {
+                    stalled += 1;
+                } else {
+                    stalled = 0;
+                    last_clock = now;
+                }
+                if !sleepable {
+                    spin_polls = spin_polls.saturating_add(1);
+                }
+                let expired = now >= deadline
+                    || stalled >= FUSE_SPIN_MAX_POLLS
+                    || (!sleepable && spin_polls >= FUSE_SPIN_MAX_POLLS);
+                if let Some(index) = submitted {
+                    if let Some(len) = inner.requests.take(index) {
+                        let (mut buf, _charge) = resp.take().ok_or(())?;
+                        unsafe {
+                            let copied = inner.copy_response(index, len, header.unique, &mut buf);
+                            match copied {
+                                Ok(_extra_charge) => {
+                                    inner.settle_reference(index, len, header, false)?;
+                                    return Ok(buf);
+                                }
+                                Err(()) => {
+                                    let _ = inner.settle_reference(index, len, header, true);
+                                    inner.post_cleanup();
+                                    return Err(());
+                                }
+                            }
+                        }
+                    }
+                    if expired {
+                        if matches!(header.opcode, FUSE_LOOKUP | FUSE_OPEN | FUSE_OPENDIR) {
+                            inner.late[index] = Some(header);
+                        } else {
+                            inner.requests.abandon(index);
+                        }
+                        return Err(());
+                    }
+                } else if expired {
+                    return Err(());
+                } else if let Some(index) = inner.requests.fs_slot(sleepable) {
+                    // Allocate the admitted response buffer only after claiming
+                    // a bounded slot so waiting callers consume zero heap and
+                    // valid replies need no post-publication allocation.
+                    let reserve_bytes = fuse_response_reserve_bytes(&header, req_frame);
+                    let charge_bytes = mm::vec_charge_bytes::<u8>(reserve_bytes).map_err(|_| ())?;
+                    let charge = mm::try_reserve_heap(mm::HeapClass::FilesystemIo, charge_bytes)
+                        .map_err(|_| ())?;
+                    let mut buf = Vec::new();
+                    buf.try_reserve_exact(reserve_bytes).map_err(|_| ())?;
+                    match header.opcode {
+                        FUSE_LOOKUP => inner.pending_forgets.reserve()?,
+                        FUSE_OPEN | FUSE_OPENDIR => inner.pending_releases.reserve()?,
+                        _ => {}
+                    }
+                    inner.requests.claim_fs(index);
+                    inner.in_flight_fh[index] = fuse_request_fh(&header, req_frame);
+                    inner.in_flight_nodeid[index] = Some(header.nodeid);
+                    unsafe { inner.post_request(req_frame, index) };
+                    resp = Some((buf, charge));
+                    submitted = Some(index);
+                    continue;
+                }
+            }
+            if sleepable && can_park_for_device() {
+                // Poll periodically even if a submitter consumed our completion
+                // or the device has no interrupt route. Never replay the request.
+                let result = self.wait.wait_since(epoch, Some(5_000_000));
+                if matches!(
+                    result,
+                    net::WaitOutcome::Interrupted | net::WaitOutcome::NoProcess
+                ) {
+                    kernel_core::scheduler_hook::yield_reschedule();
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
     }
 
     fn submit_fuse_forget(&self, req_frame: &[u8]) -> Result<(), ()> {
+        let frame: &[u8; 48] = req_frame.try_into().map_err(|_| ())?;
         let mut inner = self.inner.lock();
-        unsafe { inner.submit_forget(req_frame) }
+        unsafe { inner.poll()? };
+        inner.pending_forgets.enqueue(*frame, 1)?;
+        unsafe { inner.post_cleanup() };
+        Ok(())
+    }
+
+    fn release_duplicate_lookup(&self) {
+        let mut inner = self.inner.lock();
+        inner.pending_forgets.cancel();
+    }
+
+    fn submit_fuse_release(&self, req_frame: &[u8]) -> Result<(), ()> {
+        let frame: &[u8; 64] = req_frame.try_into().map_err(|_| ())?;
+        let mut inner = self.inner.lock();
+        unsafe { inner.poll()? };
+        inner.pending_releases.enqueue(*frame, 1)?;
+        unsafe { inner.post_cleanup() };
+        Ok(())
     }
 }
 
@@ -3059,42 +3502,17 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
         let Some(dev_cap) = caps.device else {
             continue;
         };
-        if caps.common.length < 0x38 || caps.notify.length < 2 || dev_cap.length < 40 {
-            continue;
-        }
-        let Some(common_bar) =
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.common.bar)
-        else {
-            continue;
-        };
-        let Some(notify_bar) =
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.notify.bar)
-        else {
-            continue;
-        };
-        let Some(dev_bar) = read_pci_mmio_bar(dev.bus, dev.device, dev.function, dev_cap.bar)
-        else {
-            continue;
-        };
-        let (Some(common_phys), Some(notify_phys), Some(dev_phys)) = (
-            common_bar.checked_add(caps.common.offset as u64),
-            notify_bar.checked_add(caps.notify.offset as u64),
-            dev_bar.checked_add(dev_cap.offset as u64),
+        let mut probe = VirtioBarProbe::new(dev.bus, dev.device, dev.function);
+        let (Some(common), Some(notify), Some(device)) = (
+            probe.window(caps.common, 0x38, 4),
+            probe.window(caps.notify, 2, 2),
+            probe.window(dev_cap, 40, 1),
         ) else {
             continue;
         };
-        let common_page = common_phys & !0xFFF;
-        let common_in_page = common_phys & 0xFFF;
-        let notify_page = notify_phys & !0xFFF;
-        let notify_in_page = notify_phys & 0xFFF;
-        let dev_page = dev_phys & !0xFFF;
-        let dev_in_page = dev_phys & 0xFFF;
-        if common_in_page + 0x38 > 0x4000
-            || notify_in_page + 2 > 0x4000
-            || dev_in_page + 40 > 0x4000
-        {
-            continue;
-        }
+        let common_in_page = common.in_page;
+        let notify_in_page = notify.in_page;
+        let dev_in_page = device.in_page;
 
         let base_va = VIRTIO_FS_MMIO_VIRT_BASE + (idx as u64) * VIRTIO_FS_MMIO_STRIDE;
         let common_map_va = base_va;
@@ -3103,22 +3521,22 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
         let map_ok = unsafe {
             mm::map_mmio(
                 VirtAddr::new(common_map_va),
-                PhysAddr::new(common_page),
-                0x4000,
+                common.page,
+                common.map_len,
                 &mut fa,
             )
             .is_ok()
                 && mm::map_mmio(
                     VirtAddr::new(notify_map_va),
-                    PhysAddr::new(notify_page),
-                    0x4000,
+                    notify.page,
+                    notify.map_len,
                     &mut fa,
                 )
                 .is_ok()
                 && mm::map_mmio(
                     VirtAddr::new(dev_map_va),
-                    PhysAddr::new(dev_page),
-                    0x4000,
+                    device.page,
+                    device.map_len,
                     &mut fa,
                 )
                 .is_ok()
@@ -3150,12 +3568,7 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
             continue;
         };
         let Some((ring_phys, ring_va)) = alloc_zeroed_dma_page() else {
-            continue;
-        };
-        let Some((req_phys, req_va)) = alloc_contiguous_dma_pages(VFS_DMA_BUF_PAGES) else {
-            continue;
-        };
-        let Some((resp_phys, resp_va)) = alloc_contiguous_dma_pages(VFS_DMA_BUF_PAGES) else {
+            free_dma_page(hiprio_ring_phys);
             continue;
         };
 
@@ -3163,99 +3576,110 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
         let mut bm_guard = BusMasterRollbackGuard::new(dev.bus, dev.device, dev.function);
 
         let notify_mul = caps.notify.extra as u64;
-        let (hiprio_queue_notify_off, queue_notify_off) = unsafe {
+        let setup_ok = unsafe {
             if !virtio_reset_and_wait(common_va) {
-                continue;
+                None
+            } else {
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
+                ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
+                let _f0 = ptr::read_volatile((common_va + 0x04) as *const u32);
+                ptr::write_volatile((common_va + 0x00) as *mut u32, 1u32);
+                let f1 = ptr::read_volatile((common_va + 0x04) as *const u32);
+                ptr::write_volatile((common_va + 0x08) as *mut u32, 0u32);
+                ptr::write_volatile((common_va + 0x0C) as *mut u32, 0u32);
+                ptr::write_volatile((common_va + 0x08) as *mut u32, 1u32);
+                ptr::write_volatile((common_va + 0x0C) as *mut u32, f1 & 1u32);
+                ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
+                if (ptr::read_volatile((common_va + 0x14) as *const u8) & 8) == 0 {
+                    None
+                } else {
+                    let config_fs_q = |q_idx: u16, q_ring_phys: u64| -> Option<u16> {
+                        ptr::write_volatile((common_va + 0x16) as *mut u16, q_idx);
+                        let max_q = ptr::read_volatile((common_va + 0x18) as *const u16);
+                        if max_q < VFS_QUEUE_SIZE {
+                            return None;
+                        }
+                        ptr::write_volatile((common_va + 0x18) as *mut u16, VFS_QUEUE_SIZE);
+                        let q_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
+                        let rel = (q_off as u64).checked_mul(notify_mul)?;
+                        let doorbell_off = notify_in_page.checked_add(rel)?;
+                        if rel & 1 != 0
+                            || rel.checked_add(2)? > caps.notify.length as u64
+                            || doorbell_off.checked_add(2)? > notify.map_len as u64
+                        {
+                            return None;
+                        }
+                        let desc_phys = q_ring_phys;
+                        let avail_phys = q_ring_phys + 512;
+                        let used_phys = q_ring_phys + 2048;
+                        ptr::write_volatile((common_va + 0x20) as *mut u32, desc_phys as u32);
+                        ptr::write_volatile(
+                            (common_va + 0x24) as *mut u32,
+                            (desc_phys >> 32) as u32,
+                        );
+                        ptr::write_volatile((common_va + 0x28) as *mut u32, avail_phys as u32);
+                        ptr::write_volatile(
+                            (common_va + 0x2C) as *mut u32,
+                            (avail_phys >> 32) as u32,
+                        );
+                        ptr::write_volatile((common_va + 0x30) as *mut u32, used_phys as u32);
+                        ptr::write_volatile(
+                            (common_va + 0x34) as *mut u32,
+                            (used_phys >> 32) as u32,
+                        );
+                        ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
+                        Some(q_off)
+                    };
+                    match (config_fs_q(0, hiprio_ring_phys), config_fs_q(1, ring_phys)) {
+                        (Some(q0), Some(q1)) => {
+                            ptr::write_volatile((common_va + 0x14) as *mut u8, 15u8); // DRIVER_OK
+                            Some((q0, q1))
+                        }
+                        _ => None,
+                    }
+                }
             }
-            ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
-            ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
-            let _f0 = ptr::read_volatile((common_va + 0x04) as *const u32);
-            ptr::write_volatile((common_va + 0x00) as *mut u32, 1u32);
-            let f1 = ptr::read_volatile((common_va + 0x04) as *const u32);
-            ptr::write_volatile((common_va + 0x08) as *mut u32, 0u32);
-            ptr::write_volatile((common_va + 0x0C) as *mut u32, 0u32);
-            ptr::write_volatile((common_va + 0x08) as *mut u32, 1u32);
-            ptr::write_volatile((common_va + 0x0C) as *mut u32, f1 & 1u32);
-            ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
-            if (ptr::read_volatile((common_va + 0x14) as *const u8) & 8) == 0 {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
+        };
+        let Some((hiprio_queue_notify_off, queue_notify_off)) = setup_ok else {
+            let reset_ok = unsafe { virtio_reset_and_wait(common_va) };
+            drop(bm_guard);
+            if reset_ok {
+                free_dma_page(ring_phys);
+                free_dma_page(hiprio_ring_phys);
             }
-
-            // Configure queue 0 (`hiprio`, required for FUSE_FORGET per VirtIO Spec §5.11.6).
-            ptr::write_volatile((common_va + 0x16) as *mut u16, 0u16);
-            let max_q0 = ptr::read_volatile((common_va + 0x18) as *const u16);
-            if max_q0 < VFS_QUEUE_SIZE {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            }
-            ptr::write_volatile((common_va + 0x18) as *mut u16, VFS_QUEUE_SIZE);
-            let q0_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
-            let Some(q0_notify_rel) = (q0_notify_off as u64).checked_mul(notify_mul) else {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            };
-            let Some(q0_doorbell_off) = notify_in_page.checked_add(q0_notify_rel) else {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            };
-            if q0_notify_rel.saturating_add(2) > caps.notify.length as u64
-                || q0_doorbell_off.saturating_add(2) > 0x4000
-            {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            }
-            let h_desc_phys = hiprio_ring_phys;
-            let h_avail_phys = hiprio_ring_phys + 512;
-            let h_used_phys = hiprio_ring_phys + 2048;
-            ptr::write_volatile((common_va + 0x20) as *mut u32, h_desc_phys as u32);
-            ptr::write_volatile((common_va + 0x24) as *mut u32, (h_desc_phys >> 32) as u32);
-            ptr::write_volatile((common_va + 0x28) as *mut u32, h_avail_phys as u32);
-            ptr::write_volatile((common_va + 0x2C) as *mut u32, (h_avail_phys >> 32) as u32);
-            ptr::write_volatile((common_va + 0x30) as *mut u32, h_used_phys as u32);
-            ptr::write_volatile((common_va + 0x34) as *mut u32, (h_used_phys >> 32) as u32);
-            ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
-
-            // Configure queue 1 (`requestq0`).
-            ptr::write_volatile((common_va + 0x16) as *mut u16, 1u16);
-            let max_q = ptr::read_volatile((common_va + 0x18) as *const u16);
-            if max_q < VFS_QUEUE_SIZE {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            }
-            ptr::write_volatile((common_va + 0x18) as *mut u16, VFS_QUEUE_SIZE);
-            let q_notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
-            let Some(notify_rel) = (q_notify_off as u64).checked_mul(notify_mul) else {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            };
-            let Some(doorbell_off) = notify_in_page.checked_add(notify_rel) else {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            };
-            if notify_rel.saturating_add(2) > caps.notify.length as u64
-                || doorbell_off.saturating_add(2) > 0x4000
-            {
-                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                continue;
-            }
-
-            let desc_phys = ring_phys;
-            let avail_phys = ring_phys + 512;
-            let used_phys = ring_phys + 2048;
-            ptr::write_volatile((common_va + 0x20) as *mut u32, desc_phys as u32);
-            ptr::write_volatile((common_va + 0x24) as *mut u32, (desc_phys >> 32) as u32);
-            ptr::write_volatile((common_va + 0x28) as *mut u32, avail_phys as u32);
-            ptr::write_volatile((common_va + 0x2C) as *mut u32, (avail_phys >> 32) as u32);
-            ptr::write_volatile((common_va + 0x30) as *mut u32, used_phys as u32);
-            ptr::write_volatile((common_va + 0x34) as *mut u32, (used_phys >> 32) as u32);
-            ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
-            ptr::write_volatile((common_va + 0x14) as *mut u8, 15u8); // DRIVER_OK
-            (q0_notify_off, q_notify_off)
+            continue;
         };
 
+        let (Ok(pending_forgets), Ok(pending_releases)) =
+            (CleanupQueue::try_new(), CleanupQueue::try_new())
+        else {
+            let reset_ok = unsafe { virtio_reset_and_wait(common_va) };
+            drop(bm_guard);
+            if reset_ok {
+                free_dma_page(ring_phys);
+                free_dma_page(hiprio_ring_phys);
+            }
+            continue;
+        };
+
+        // No head is published during setup. Allocate bounce pages only after
+        // validating the queue layout so a failed probe cannot strand the pool.
+        let Some((req_phys, req_va)) =
+            alloc_contiguous_dma_pages(2 * FUSE_SLOTS * VFS_DMA_BUF_PAGES)
+        else {
+            let reset_ok = unsafe { virtio_reset_and_wait(common_va) };
+            drop(bm_guard);
+            if reset_ok {
+                free_dma_page(ring_phys);
+                free_dma_page(hiprio_ring_phys);
+            }
+            continue;
+        };
+        let resp_phys = req_phys + (FUSE_SLOTS * VFS_DMA_BUF_BYTES) as u64;
+        let resp_va = unsafe { req_va.add(FUSE_SLOTS * VFS_DMA_BUF_BYTES) };
         bm_guard.disarm();
         let transport = Arc::new(VirtioFsPciTransport {
+            wait: net::WaitQueue::new_const(),
             tag: cfg.tag,
             num_request_queues: cfg.num_request_queues,
             inner: Mutex::new(VirtioFsPciInner {
@@ -3266,7 +3690,14 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
                 hiprio_queue_notify_off,
                 hiprio_ring_va,
                 hiprio_avail_idx: 0,
-                hiprio_last_used_idx: 0,
+                forget_phys: hiprio_ring_phys + 1024,
+                forget_va: unsafe { hiprio_ring_va.add(1024) },
+                forgets: InFlight::new(),
+                pending_forgets,
+                pending_releases,
+                late: [None; FUSE_SLOTS],
+                in_flight_fh: [None; FUSE_SLOTS],
+                in_flight_nodeid: [None; FUSE_SLOTS],
                 queue_notify_off,
                 ring_va,
                 req_phys,
@@ -3274,10 +3705,12 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
                 resp_phys,
                 resp_va,
                 avail_idx: 0,
-                last_used_idx: 0,
+                requests: InFlight::new(),
                 poisoned: false,
             }),
         });
+        FS_HW[idx].call_once(|| Arc::clone(&transport));
+        FS_HW_ACTIVE.store(true, Ordering::Release);
         drivers::virtio_fs::register_virtio_fs_transport(transport);
         registered += 1;
     }
@@ -3286,10 +3719,13 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
 }
 
 const VSOCK_QUEUE_SIZE: u16 = 16;
+const _: () = assert!(VSOCK_QUEUE_SIZE as usize == virtio_inflight::RING_SIZE);
 const VSOCK_RX_SLOTS: usize = 8;
 const VSOCK_EVENT_SLOTS: usize = 4;
 const VSOCK_EVENT_STRIDE: usize = 64;
 const VSOCK_PKT_BUF_BYTES: usize = 4096;
+const VSOCK_CONTROL_CAP: usize = 256;
+const VSOCK_NON_RST_CONTROL_LIMIT: usize = 128;
 const VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: u32 = 0;
 
 struct VirtioVsockPciState {
@@ -3313,7 +3749,8 @@ struct VirtioVsockPciState {
     rx_avail_idx: u16,
     rx_last_used_idx: u16,
     tx_avail_idx: u16,
-    tx_last_used_idx: u16,
+    tx: InFlight<{ VSOCK_QUEUE_SIZE as usize }, 1>,
+    controls: alloc::collections::VecDeque<drivers::virtio_vsock::VirtioVsockHdr>,
     event_avail_idx: u16,
     event_last_used_idx: u16,
     poisoned: bool,
@@ -3327,6 +3764,7 @@ static VIRTIO_VSOCK_HW: Mutex<Option<VirtioVsockPciState>> = Mutex::new(None);
 /// while keeping `VIRTIO_VSOCK_HW` unlocked during `deliver_host_vsock_packet`.
 static VSOCK_RX_DELIVER_LOCK: Mutex<()> = Mutex::new(());
 static VSOCK_HW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VSOCK_TX_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static VSOCK_RX_POLL_PENDING: AtomicBool = AtomicBool::new(false);
 static VSOCK_POLL_DIVIDER: AtomicU32 = AtomicU32::new(0);
 
@@ -3431,38 +3869,236 @@ impl VirtioVsockPciState {
         ptr::write_volatile(doorbell, 0u16);
     }
 
-    /// Submit one TX packet; returns `Err(true)` iff a TX timeout newly poisoned
-    /// the device so the caller can wake all established host sockets outside the lock.
+    /// Report terminal failure once so the caller can wake sockets unlocked.
+    unsafe fn reap_tx(&mut self) -> Result<(), bool> {
+        if self.poisoned {
+            return Err(false);
+        }
+        let used = self.tx_ring_va.add(2048).cast::<VringUsed>();
+        if self.tx.reap(used).is_err() {
+            self.quiesce_and_poison();
+            return Err(true);
+        }
+        while self.tx.can_claim(0) {
+            let Some(control) = self.controls.pop_front() else {
+                break;
+            };
+            let index = self.tx.claim(true, 0).unwrap();
+            self.post_tx(index, &control, &[]);
+        }
+        Ok(())
+    }
+
+    fn publish_writable(&self) {
+        let ready = !self.poisoned && self.tx.can_claim(2);
+        if kernel_core::syscall::vsock_sock::set_host_tx_ready(ready) {
+            VSOCK_TX_WAKE_PENDING.store(true, Ordering::Release);
+            VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
+            kernel_core::request_soft_progress_from_irq();
+        }
+    }
+
+    fn enqueue_control(
+        &mut self,
+        hdr: drivers::virtio_vsock::VirtioVsockHdr,
+    ) -> (bool, Option<drivers::virtio_vsock::VirtioVsockHdr>) {
+        use drivers::virtio_vsock::{
+            VIRTIO_VSOCK_OP_CREDIT_UPDATE, VIRTIO_VSOCK_OP_RST, VIRTIO_VSOCK_OP_SHUTDOWN,
+        };
+        let same_flow = |other: &drivers::virtio_vsock::VirtioVsockHdr| -> bool {
+            other.src_cid == hdr.src_cid
+                && other.dst_cid == hdr.dst_cid
+                && other.src_port == hdr.src_port
+                && other.dst_port == hdr.dst_port
+        };
+        let merge_newer_credit =
+            |dst: &mut drivers::virtio_vsock::VirtioVsockHdr,
+             existing: &drivers::virtio_vsock::VirtioVsockHdr| {
+                // Preserve the wrapping-forward maximum fwd_cnt so an out-of-order
+                // control retry can never regress advertised peer credit progress.
+                if (existing.fwd_cnt.wrapping_sub(dst.fwd_cnt) as i32) > 0 {
+                    dst.fwd_cnt = existing.fwd_cnt;
+                    dst.buf_alloc = existing.buf_alloc;
+                }
+            };
+        match hdr.op {
+            VIRTIO_VSOCK_OP_RST => {
+                // Remove any superseded non-RST control for this flow; deduplicate RST.
+                let mut already_queued = false;
+                self.controls.retain(|c| {
+                    if !same_flow(c) {
+                        return true;
+                    }
+                    if c.op == VIRTIO_VSOCK_OP_RST {
+                        already_queued = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if already_queued {
+                    return (true, None);
+                }
+                if self.controls.len() < VSOCK_CONTROL_CAP {
+                    debug_assert!(self.controls.len() < self.controls.capacity());
+                    self.controls.push_back(hdr);
+                    return (true, None);
+                }
+                // Evict only the oldest retryable CREDIT_UPDATE (never SHUTDOWN,
+                // which must not be re-applied across port reuse) so a terminal
+                // RST can still be queued; caller requeues PENDING_CREDIT outside
+                // the HW lock.
+                if let Some(pos) = self
+                    .controls
+                    .iter()
+                    .position(|c| c.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE)
+                {
+                    let evicted = self.controls.remove(pos);
+                    self.controls.push_back(hdr);
+                    return (true, evicted);
+                }
+                (false, None)
+            }
+            VIRTIO_VSOCK_OP_CREDIT_UPDATE => {
+                // Move coalesced credit updates to the tail with the newest
+                // wrapping-forward fwd_cnt across ALL queued controls for this
+                // flow so neither retries nor SHUTDOWN entries invert progress.
+                let mut merged = hdr;
+                let mut replaced = false;
+                self.controls.retain(|c| {
+                    if !same_flow(c) {
+                        return true;
+                    }
+                    merge_newer_credit(&mut merged, c);
+                    if c.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
+                        replaced = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if replaced || self.controls.len() < VSOCK_NON_RST_CONTROL_LIMIT {
+                    debug_assert!(self.controls.len() < self.controls.capacity());
+                    self.controls.push_back(merged);
+                    return (true, None);
+                }
+                (false, None)
+            }
+            VIRTIO_VSOCK_OP_SHUTDOWN => {
+                // Merge shutdown flags and move to the tail with the newest
+                // wrapping-forward counters across ALL queued controls for this
+                // flow so advertised fwd_cnt stays strictly monotonic.
+                let mut merged = hdr;
+                let mut replaced = false;
+                self.controls.retain(|c| {
+                    if !same_flow(c) {
+                        return true;
+                    }
+                    merge_newer_credit(&mut merged, c);
+                    if c.op == VIRTIO_VSOCK_OP_SHUTDOWN {
+                        merged.flags |= c.flags;
+                        replaced = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if replaced || self.controls.len() < VSOCK_NON_RST_CONTROL_LIMIT {
+                    debug_assert!(self.controls.len() < self.controls.capacity());
+                    self.controls.push_back(merged);
+                    return (true, None);
+                }
+                (false, None)
+            }
+            _ => {
+                // Preserve monotonic fwd_cnt across all queued controls for
+                // this flow (including CREDIT_REQUEST).
+                let mut merged = hdr;
+                for queued in self.controls.iter() {
+                    if same_flow(queued) {
+                        merge_newer_credit(&mut merged, queued);
+                    }
+                }
+                if self.controls.len() < VSOCK_NON_RST_CONTROL_LIMIT {
+                    debug_assert!(self.controls.len() < self.controls.capacity());
+                    self.controls.push_back(merged);
+                    return (true, None);
+                }
+                (false, None)
+            }
+        }
+    }
+
+    fn clear_non_rst_controls(&mut self, src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) {
+        self.controls.retain(|c| {
+            !(c.op != drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST
+                && c.src_cid == src_cid
+                && c.dst_cid == dst_cid
+                && c.src_port == src_port
+                && c.dst_port == dst_port)
+        });
+    }
+
+    /// Success means accepted into the queue. A full ring is transient.
     unsafe fn send_tx_packet(
         &mut self,
         hdr: &drivers::virtio_vsock::VirtioVsockHdr,
         payload: &[u8],
-    ) -> Result<(), bool> {
+    ) -> Result<(bool, Option<drivers::virtio_vsock::VirtioVsockHdr>), bool> {
         let total = 44usize.checked_add(payload.len()).ok_or(false)?;
-        if self.poisoned || total > VSOCK_PKT_BUF_BYTES {
+        if total > VSOCK_PKT_BUF_BYTES {
             return Err(false);
         }
-        let hdr_bytes = hdr.encode();
-        ptr::copy_nonoverlapping(hdr_bytes.as_ptr(), self.tx_buf_va, 44);
-        if !payload.is_empty() {
-            ptr::copy_nonoverlapping(payload.as_ptr(), self.tx_buf_va.add(44), payload.len());
+        self.reap_tx()?;
+        if matches!(
+            hdr.op,
+            drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST
+                | drivers::virtio_vsock::VIRTIO_VSOCK_OP_RESPONSE
+        ) {
+            // A fresh connection handshake supersedes any stale queued
+            // SHUTDOWN/CREDIT controls from an earlier connection on this tuple.
+            self.clear_non_rst_controls(hdr.src_cid, hdr.dst_cid, hdr.src_port, hdr.dst_port);
         }
+        // Reserve two heads for control packets even under data pressure.
+        let reserve = if payload.is_empty() { 0 } else { 2 };
+        let Some(index) = self.tx.claim(true, reserve) else {
+            // Keep control traffic in FIFO order until DMA space returns.
+            // Do not queue outgoing connect attempts past their caller's
+            // lifetime. Their admission failure can be retried by userspace.
+            if payload.is_empty() && hdr.op != drivers::virtio_vsock::VIRTIO_VSOCK_OP_REQUEST {
+                return Ok(self.enqueue_control(*hdr));
+            }
+            return Ok((false, None));
+        };
+        self.post_tx(index, hdr, payload);
+        Ok((true, None))
+    }
 
+    unsafe fn post_tx(
+        &mut self,
+        index: usize,
+        hdr: &drivers::virtio_vsock::VirtioVsockHdr,
+        payload: &[u8],
+    ) {
+        let total = 44 + payload.len();
+        let offset = index * VSOCK_PKT_BUF_BYTES;
+        let buffer = self.tx_buf_va.add(offset);
+        let hdr_bytes = hdr.encode();
+        ptr::copy_nonoverlapping(hdr_bytes.as_ptr(), buffer, 44);
+        ptr::copy_nonoverlapping(payload.as_ptr(), buffer.add(44), payload.len());
         let descs = self.tx_ring_va as *mut VringDesc;
         let avail = self.tx_ring_va.add(512) as *mut VringAvail;
-        let used = self.tx_ring_va.add(2048) as *mut VringUsed;
-
         ptr::write_volatile(
-            descs.add(0),
+            descs.add(index),
             VringDesc {
-                addr: self.tx_buf_phys,
+                addr: self.tx_buf_phys + offset as u64,
                 len: total as u32,
                 flags: 0, // device-readable TX packet
                 next: 0,
             },
         );
-        let slot = (self.tx_avail_idx as usize) % (VSOCK_QUEUE_SIZE as usize);
-        ptr::write_volatile(&mut (*avail).ring[slot], 0u16);
+        let slot = self.tx_avail_idx as usize % VSOCK_QUEUE_SIZE as usize;
+        ptr::write_volatile(&mut (*avail).ring[slot], index as u16);
         fence(Ordering::SeqCst);
         self.tx_avail_idx = self.tx_avail_idx.wrapping_add(1);
         ptr::write_volatile(&mut (*avail).idx, self.tx_avail_idx);
@@ -3471,19 +4107,6 @@ impl VirtioVsockPciState {
         let doorbell = (self.notify_va + (self.tx_notify_off as u64) * (self.notify_off_mul as u64))
             as *mut u16;
         ptr::write_volatile(doorbell, 1u16);
-
-        let mut spins = 0u32;
-        while ptr::read_volatile(&(*used).idx) == self.tx_last_used_idx {
-            core::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins > 2_000_000 {
-                self.quiesce_and_poison();
-                return Err(true);
-            }
-        }
-        fence(Ordering::SeqCst);
-        self.tx_last_used_idx = ptr::read_volatile(&(*used).idx);
-        Ok(())
     }
 
     unsafe fn drain_rx_packets(&mut self) -> Vec<(drivers::virtio_vsock::VirtioVsockHdr, Vec<u8>)> {
@@ -3539,6 +4162,16 @@ impl VirtioVsockPciState {
                     }
                     self.rx_last_used_idx = self.rx_last_used_idx.wrapping_add(1);
                     count += 1;
+                    if hdr.op == drivers::virtio_vsock::VIRTIO_VSOCK_OP_RST {
+                        // Drop any queued non-RST controls for the reset flow so
+                        // a later reconnection on the same port cannot inherit them.
+                        self.clear_non_rst_controls(
+                            hdr.dst_cid,
+                            hdr.src_cid,
+                            hdr.dst_port,
+                            hdr.src_port,
+                        );
+                    }
                     out.push((hdr, payload));
                     self.post_rx_slot(desc_idx);
                     continue;
@@ -3566,18 +4199,33 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
         hdr: &drivers::virtio_vsock::VirtioVsockHdr,
         payload: &[u8],
     ) -> Result<(), ()> {
+        self.try_send_packet(hdr, payload)?.then_some(()).ok_or(())
+    }
+
+    fn try_send_packet(
+        &self,
+        hdr: &drivers::virtio_vsock::VirtioVsockHdr,
+        payload: &[u8],
+    ) -> Result<bool, ()> {
         let res = {
             let mut guard = VIRTIO_VSOCK_HW.lock();
             let Some(hw) = guard.as_mut() else {
                 return Err(());
             };
-            unsafe { hw.send_tx_packet(hdr, payload) }
+            let sent = unsafe { hw.send_tx_packet(hdr, payload) };
+            hw.publish_writable();
+            sent
         };
         match res {
-            Ok(()) => Ok(()),
+            Ok((accepted, evicted)) => {
+                if let Some(evicted_hdr) = evicted {
+                    kernel_core::syscall::vsock_sock::requeue_evicted_control(&evicted_hdr);
+                }
+                Ok(accepted)
+            }
             Err(newly_poisoned) => {
                 if newly_poisoned {
-                    // Propagate terminal TX-timeout poison outside hardware lock so
+                    // Propagate malformed TX completions outside the lock so
                     // every sleeping host reader/writer wakes with ECONNRESET.
                     kernel_core::syscall::vsock_sock::notify_host_transport_reset(None);
                 }
@@ -3595,7 +4243,11 @@ impl drivers::virtio_vsock::VsockHostTransport for VirtioVsockPciTransport {
 /// draining without acquiring spinlocks or allocating inside interrupt context.
 pub fn signal_virtio_vsock_rx_irq_tick() {
     let hw_active = VSOCK_HW_ACTIVE.load(Ordering::Acquire);
-    if !hw_active && !kernel_core::syscall::vsock_sock::has_pending_host_connects() {
+    if !hw_active
+        && !GPU_PENDING.load(Ordering::Acquire)
+        && !FS_HW_ACTIVE.load(Ordering::Acquire)
+        && !kernel_core::syscall::vsock_sock::has_pending_host_connects()
+    {
         return;
     }
     if (VSOCK_POLL_DIVIDER.fetch_add(1, Ordering::Relaxed) % 5) == 0 {
@@ -3626,6 +4278,17 @@ pub fn poll_pci_hw_deferred() {
     }
     kernel_core::evdev::drain_pending_mouse_disconnects();
     poll_xhci_hotplug_deferred();
+    if GPU_PENDING.load(Ordering::Acquire) {
+        if let Some(mut guard) = VIRTIO_GPU_HW.try_lock() {
+            if let Some(hw) = guard.as_mut() {
+                hw.ready();
+                GPU_PENDING.store(hw.pending.is_some(), Ordering::Release);
+            }
+        }
+    }
+    if FS_HW_ACTIVE.load(Ordering::Acquire) {
+        poll_virtio_fs_deferred();
+    }
     poll_virtio_vsock_rx_deferred();
 }
 
@@ -3647,7 +4310,7 @@ fn drain_virtio_vsock_rx_process_context() {
         kernel_core::request_soft_progress_from_irq();
         return;
     };
-    let (reset_cid, packets) = {
+    let (reset_cid, packets, control_ready) = {
         let Some(mut guard) = VIRTIO_VSOCK_HW.try_lock() else {
             VSOCK_RX_POLL_PENDING.store(true, Ordering::Release);
             kernel_core::request_soft_progress_from_irq();
@@ -3656,7 +4319,22 @@ fn drain_virtio_vsock_rx_process_context() {
         let Some(hw) = guard.as_mut() else {
             return;
         };
-        unsafe { (hw.drain_event_queue(), hw.drain_rx_packets()) }
+        let reset_cid = unsafe { hw.drain_event_queue() };
+        if reset_cid.is_some() {
+            hw.controls.clear();
+        }
+        if let Err(newly_poisoned) = unsafe { hw.reap_tx() } {
+            drop(guard);
+            if newly_poisoned {
+                kernel_core::syscall::vsock_sock::notify_host_transport_reset(None);
+            }
+            return;
+        }
+        hw.publish_writable();
+        // A single free head or a preallocated FIFO position is enough to
+        // drain pending RSTs or retryable controls, even while data blocks.
+        let control_ready = hw.tx.can_claim(0) || hw.controls.len() < VSOCK_CONTROL_CAP;
+        (reset_cid, unsafe { hw.drain_rx_packets() }, control_ready)
     };
     if let Some(cid) = reset_cid {
         kernel_core::syscall::vsock_sock::notify_host_transport_reset(Some(cid));
@@ -3664,6 +4342,11 @@ fn drain_virtio_vsock_rx_process_context() {
     for (hdr, payload) in packets {
         kernel_core::syscall::vsock_sock::deliver_host_vsock_packet(&hdr, &payload);
     }
+    drop(_deliver_guard);
+    kernel_core::syscall::vsock_sock::service_host_tx(
+        VSOCK_TX_WAKE_PENDING.swap(false, Ordering::AcqRel),
+        control_ready,
+    );
 }
 
 /// Probe a VirtIO-vsock PCI (`0x1AF4:0x1053`) device: read its hypervisor-assigned
@@ -3677,23 +4360,25 @@ pub fn init_virtio_vsock_hw(iommu_required: bool) -> Option<u64> {
     let dev = found.first()?;
     let caps = scan_virtio_pci_caps(dev.bus, dev.device, dev.function)?;
     let dev_cap = caps.device?;
-    if dev_cap.length < 8 {
-        return None;
-    }
-    let dev_bar = read_pci_mmio_bar(dev.bus, dev.device, dev.function, dev_cap.bar)?;
-    let dev_phys = dev_bar.checked_add(dev_cap.offset as u64)?;
-    let dev_page = dev_phys & !0xFFF;
-    let dev_in_page = dev_phys & 0xFFF;
-    if dev_in_page + 8 > 0x4000 {
-        return None;
-    }
+    let mut probe = VirtioBarProbe::new(dev.bus, dev.device, dev.function);
+    let device = probe.window(dev_cap, 8, 4)?;
+    let dev_in_page = device.in_page;
+    // Preserve CID-only discovery when queue DMA is disallowed. Complete
+    // any additional sizing probes before touching the device config.
+    let queue_windows = if raw_pci_dma_permitted(iommu_required) {
+        probe
+            .window(caps.common, 0x38, 4)
+            .zip(probe.window(caps.notify, 2, 2))
+    } else {
+        None
+    };
     let mut fa = mm::FrameAllocator::new();
     let dev_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE;
     unsafe {
         mm::map_mmio(
             VirtAddr::new(dev_map_va),
-            PhysAddr::new(dev_page),
-            0x4000,
+            device.page,
+            device.map_len,
             &mut fa,
         )
         .ok()?;
@@ -3708,226 +4393,248 @@ pub fn init_virtio_vsock_hw(iommu_required: bool) -> Option<u64> {
     }
     drivers::virtio_vsock::set_local_cid(cid);
 
-    // Initialize RX (queue 0) and TX (queue 1) virtqueues when raw DMA is permitted.
-    if raw_pci_dma_permitted(iommu_required)
-        && caps.common.length >= 0x38
-        && caps.notify.length >= 2
-    {
-        if let (Some(common_bar), Some(notify_bar)) = (
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.common.bar),
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.notify.bar),
-        ) {
-            if let (Some(common_phys), Some(notify_phys)) = (
-                common_bar.checked_add(caps.common.offset as u64),
-                notify_bar.checked_add(caps.notify.offset as u64),
-            ) {
-                let common_page = common_phys & !0xFFF;
-                let common_in_page = common_phys & 0xFFF;
-                let notify_page = notify_phys & !0xFFF;
-                let notify_in_page = notify_phys & 0xFFF;
-                let common_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x1_0000;
-                let notify_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x2_0000;
-                if common_in_page + 0x38 <= 0x4000
-                    && notify_in_page + 2 <= 0x4000
-                    && unsafe {
-                        mm::map_mmio(
-                            VirtAddr::new(common_map_va),
-                            PhysAddr::new(common_page),
-                            0x4000,
-                            &mut fa,
-                        )
-                        .is_ok()
-                            && mm::map_mmio(
-                                VirtAddr::new(notify_map_va),
-                                PhysAddr::new(notify_page),
-                                0x4000,
-                                &mut fa,
-                            )
-                            .is_ok()
+    if let Some((common, notify)) = queue_windows {
+        let notify_in_page = notify.in_page;
+        let common_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x1_0000;
+        let notify_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x2_0000;
+        if unsafe {
+            mm::map_mmio(
+                VirtAddr::new(common_map_va),
+                common.page,
+                common.map_len,
+                &mut fa,
+            )
+            .is_ok()
+                && mm::map_mmio(
+                    VirtAddr::new(notify_map_va),
+                    notify.page,
+                    notify.map_len,
+                    &mut fa,
+                )
+                .is_ok()
+        } {
+            let common_va = common_map_va + common.in_page;
+            let notify_va = notify_map_va + notify_in_page;
+            let mut rx_ring = None;
+            let mut tx_ring = None;
+            let mut tx_buf = None;
+            let mut event_ring = None;
+            let mut event_buf = None;
+            let mut rx_buf_phys = [0u64; VSOCK_RX_SLOTS];
+            let mut rx_buf_va = [ptr::null_mut::<u8>(); VSOCK_RX_SLOTS];
+            let mut controls = alloc::collections::VecDeque::new();
+            let mut alloc_ok = controls.try_reserve_exact(VSOCK_CONTROL_CAP).is_ok();
+            if alloc_ok {
+                rx_ring = alloc_zeroed_dma_page();
+                alloc_ok = rx_ring.is_some();
+            }
+            if alloc_ok {
+                tx_ring = alloc_zeroed_dma_page();
+                alloc_ok = tx_ring.is_some();
+            }
+            if alloc_ok {
+                tx_buf = alloc_contiguous_dma_pages(VSOCK_QUEUE_SIZE as usize);
+                alloc_ok = tx_buf.is_some();
+            }
+            if alloc_ok {
+                event_ring = alloc_zeroed_dma_page();
+                alloc_ok = event_ring.is_some();
+            }
+            if alloc_ok {
+                event_buf = alloc_zeroed_dma_page();
+                alloc_ok = event_buf.is_some();
+            }
+            if alloc_ok {
+                for i in 0..VSOCK_RX_SLOTS {
+                    if let Some((p, v)) = alloc_zeroed_dma_page() {
+                        rx_buf_phys[i] = p;
+                        rx_buf_va[i] = v;
+                    } else {
+                        alloc_ok = false;
+                        break;
                     }
-                {
-                    let common_va = common_map_va + common_in_page;
-                    let notify_va = notify_map_va + notify_in_page;
-                    if let (
-                        Some((rx_ring_phys, rx_ring_va)),
-                        Some((tx_ring_phys, tx_ring_va)),
-                        Some((tx_buf_phys, tx_buf_va)),
-                        Some((event_ring_phys, event_ring_va)),
-                        Some((event_buf_phys, event_buf_va)),
-                    ) = (
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                    ) {
-                        let mut rx_buf_phys = [0u64; VSOCK_RX_SLOTS];
-                        let mut rx_buf_va = [ptr::null_mut::<u8>(); VSOCK_RX_SLOTS];
-                        let mut alloc_ok = true;
-                        for i in 0..VSOCK_RX_SLOTS {
-                            if let Some((p, v)) = alloc_zeroed_dma_page() {
-                                rx_buf_phys[i] = p;
-                                rx_buf_va[i] = v;
-                            } else {
-                                alloc_ok = false;
-                                break;
-                            }
-                        }
-                        if alloc_ok {
-                            pci_enable_command_bits(dev.bus, dev.device, dev.function, 0x0006);
-                            let mut bm_guard =
-                                BusMasterRollbackGuard::new(dev.bus, dev.device, dev.function);
-                            let notify_mul = caps.notify.extra as u64;
-                            let setup_ok = unsafe {
-                                if !virtio_reset_and_wait(common_va) {
-                                    None
-                                } else {
-                                    ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
-                                    ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
-                                    let _f0 = ptr::read_volatile((common_va + 0x04) as *const u32);
-                                    ptr::write_volatile((common_va + 0x00) as *mut u32, 1u32);
-                                    let f1 = ptr::read_volatile((common_va + 0x04) as *const u32);
-                                    ptr::write_volatile((common_va + 0x08) as *mut u32, 0u32);
-                                    ptr::write_volatile((common_va + 0x0C) as *mut u32, 0u32);
-                                    ptr::write_volatile((common_va + 0x08) as *mut u32, 1u32);
-                                    ptr::write_volatile((common_va + 0x0C) as *mut u32, f1 & 1u32);
-                                    ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
-                                    if (ptr::read_volatile((common_va + 0x14) as *const u8) & 8)
-                                        == 0
-                                    {
-                                        ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
-                                        None
-                                    } else {
-                                        let config_q =
-                                            |q_idx: u16, ring_phys: u64| -> Option<u16> {
-                                                ptr::write_volatile(
-                                                    (common_va + 0x16) as *mut u16,
-                                                    q_idx,
-                                                );
-                                                let max_q = ptr::read_volatile(
-                                                    (common_va + 0x18) as *const u16,
-                                                );
-                                                if max_q < VSOCK_QUEUE_SIZE {
-                                                    return None;
-                                                }
-                                                ptr::write_volatile(
-                                                    (common_va + 0x18) as *mut u16,
-                                                    VSOCK_QUEUE_SIZE,
-                                                );
-                                                let q_off = ptr::read_volatile(
-                                                    (common_va + 0x1E) as *const u16,
-                                                );
-                                                let rel = (q_off as u64).checked_mul(notify_mul)?;
-                                                if rel.checked_add(2)? > caps.notify.length as u64
-                                                    || notify_in_page
-                                                        .checked_add(rel)?
-                                                        .checked_add(2)?
-                                                        > 0x4000
-                                                {
-                                                    return None;
-                                                }
-                                                let desc_phys = ring_phys;
-                                                let avail_phys = ring_phys + 512;
-                                                let used_phys = ring_phys + 2048;
-                                                ptr::write_volatile(
-                                                    (common_va + 0x20) as *mut u32,
-                                                    desc_phys as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x24) as *mut u32,
-                                                    (desc_phys >> 32) as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x28) as *mut u32,
-                                                    avail_phys as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x2C) as *mut u32,
-                                                    (avail_phys >> 32) as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x30) as *mut u32,
-                                                    used_phys as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x34) as *mut u32,
-                                                    (used_phys >> 32) as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x1C) as *mut u16,
-                                                    1u16,
-                                                );
-                                                Some(q_off)
-                                            };
-                                        match (
-                                            config_q(0, rx_ring_phys),
-                                            config_q(1, tx_ring_phys),
-                                            config_q(2, event_ring_phys),
-                                        ) {
-                                            (Some(rx_off), Some(tx_off), Some(ev_off)) => {
-                                                ptr::write_volatile(
-                                                    (common_va + 0x14) as *mut u8,
-                                                    15u8,
-                                                );
-                                                Some((rx_off, tx_off, ev_off))
-                                            }
-                                            _ => {
-                                                ptr::write_volatile(
-                                                    (common_va + 0x14) as *mut u8,
-                                                    0u8,
-                                                );
-                                                None
-                                            }
-                                        }
-                                    }
+                }
+            }
+            let free_vsock_dma =
+                |rx_ring: Option<(u64, *mut u8)>,
+                 tx_ring: Option<(u64, *mut u8)>,
+                 tx_buf: Option<(u64, *mut u8)>,
+                 event_ring: Option<(u64, *mut u8)>,
+                 event_buf: Option<(u64, *mut u8)>,
+                 rx_buf_phys: &[u64; VSOCK_RX_SLOTS]| {
+                    for &p in rx_buf_phys {
+                        free_dma_page(p);
+                    }
+                    if let Some((p, _)) = event_buf {
+                        free_dma_page(p);
+                    }
+                    if let Some((p, _)) = event_ring {
+                        free_dma_page(p);
+                    }
+                    if let Some((p, _)) = tx_buf {
+                        free_contiguous_dma_pages(p, VSOCK_QUEUE_SIZE as usize);
+                    }
+                    if let Some((p, _)) = tx_ring {
+                        free_dma_page(p);
+                    }
+                    if let Some((p, _)) = rx_ring {
+                        free_dma_page(p);
+                    }
+                };
+            if !alloc_ok {
+                free_vsock_dma(
+                    rx_ring,
+                    tx_ring,
+                    tx_buf,
+                    event_ring,
+                    event_buf,
+                    &rx_buf_phys,
+                );
+            } else {
+                let (rx_ring_phys, rx_ring_va) = rx_ring.unwrap();
+                let (tx_ring_phys, tx_ring_va) = tx_ring.unwrap();
+                let (tx_buf_phys, tx_buf_va) = tx_buf.unwrap();
+                let (event_ring_phys, event_ring_va) = event_ring.unwrap();
+                let (event_buf_phys, event_buf_va) = event_buf.unwrap();
+                pci_enable_command_bits(dev.bus, dev.device, dev.function, 0x0006);
+                let mut bm_guard = BusMasterRollbackGuard::new(dev.bus, dev.device, dev.function);
+                let notify_mul = caps.notify.extra as u64;
+                let setup_ok = unsafe {
+                    if !virtio_reset_and_wait(common_va) {
+                        None
+                    } else {
+                        ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
+                        ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
+                        let _f0 = ptr::read_volatile((common_va + 0x04) as *const u32);
+                        ptr::write_volatile((common_va + 0x00) as *mut u32, 1u32);
+                        let f1 = ptr::read_volatile((common_va + 0x04) as *const u32);
+                        ptr::write_volatile((common_va + 0x08) as *mut u32, 0u32);
+                        ptr::write_volatile((common_va + 0x0C) as *mut u32, 0u32);
+                        ptr::write_volatile((common_va + 0x08) as *mut u32, 1u32);
+                        ptr::write_volatile((common_va + 0x0C) as *mut u32, f1 & 1u32);
+                        ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
+                        if (ptr::read_volatile((common_va + 0x14) as *const u8) & 8) == 0 {
+                            None
+                        } else {
+                            let config_q = |q_idx: u16, ring_phys: u64| -> Option<u16> {
+                                ptr::write_volatile((common_va + 0x16) as *mut u16, q_idx);
+                                let max_q = ptr::read_volatile((common_va + 0x18) as *const u16);
+                                if max_q < VSOCK_QUEUE_SIZE {
+                                    return None;
                                 }
+                                ptr::write_volatile(
+                                    (common_va + 0x18) as *mut u16,
+                                    VSOCK_QUEUE_SIZE,
+                                );
+                                let q_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
+                                let rel = (q_off as u64).checked_mul(notify_mul)?;
+                                if rel & 1 != 0
+                                    || rel.checked_add(2)? > caps.notify.length as u64
+                                    || notify_in_page.checked_add(rel)?.checked_add(2)?
+                                        > notify.map_len as u64
+                                {
+                                    return None;
+                                }
+                                let desc_phys = ring_phys;
+                                let avail_phys = ring_phys + 512;
+                                let used_phys = ring_phys + 2048;
+                                ptr::write_volatile(
+                                    (common_va + 0x20) as *mut u32,
+                                    desc_phys as u32,
+                                );
+                                ptr::write_volatile(
+                                    (common_va + 0x24) as *mut u32,
+                                    (desc_phys >> 32) as u32,
+                                );
+                                ptr::write_volatile(
+                                    (common_va + 0x28) as *mut u32,
+                                    avail_phys as u32,
+                                );
+                                ptr::write_volatile(
+                                    (common_va + 0x2C) as *mut u32,
+                                    (avail_phys >> 32) as u32,
+                                );
+                                ptr::write_volatile(
+                                    (common_va + 0x30) as *mut u32,
+                                    used_phys as u32,
+                                );
+                                ptr::write_volatile(
+                                    (common_va + 0x34) as *mut u32,
+                                    (used_phys >> 32) as u32,
+                                );
+                                ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
+                                Some(q_off)
                             };
-                            if let Some((rx_notify_off, tx_notify_off, event_notify_off)) = setup_ok
-                            {
-                                let mut state = VirtioVsockPciState {
-                                    bdf: (dev.bus, dev.device, dev.function),
-                                    common_va,
-                                    notify_va,
-                                    dev_va,
-                                    notify_off_mul: caps.notify.extra,
-                                    rx_notify_off,
-                                    tx_notify_off,
-                                    event_notify_off,
-                                    rx_ring_va,
-                                    tx_ring_va,
-                                    event_ring_va,
-                                    rx_buf_phys,
-                                    rx_buf_va,
-                                    tx_buf_phys,
-                                    tx_buf_va,
-                                    event_buf_phys,
-                                    event_buf_va,
-                                    rx_avail_idx: 0,
-                                    rx_last_used_idx: 0,
-                                    tx_avail_idx: 0,
-                                    tx_last_used_idx: 0,
-                                    event_avail_idx: 0,
-                                    event_last_used_idx: 0,
-                                    poisoned: false,
-                                };
-                                for i in 0..VSOCK_RX_SLOTS {
-                                    unsafe {
-                                        state.post_rx_slot(i);
-                                    }
+                            match (
+                                config_q(0, rx_ring_phys),
+                                config_q(1, tx_ring_phys),
+                                config_q(2, event_ring_phys),
+                            ) {
+                                (Some(rx_off), Some(tx_off), Some(ev_off)) => {
+                                    ptr::write_volatile((common_va + 0x14) as *mut u8, 15u8);
+                                    Some((rx_off, tx_off, ev_off))
                                 }
-                                for i in 0..VSOCK_EVENT_SLOTS {
-                                    unsafe {
-                                        state.post_event_slot(i);
-                                    }
-                                }
-                                bm_guard.disarm();
-                                *VIRTIO_VSOCK_HW.lock() = Some(state);
-                                VSOCK_HW_ACTIVE.store(true, Ordering::Release);
-                                drivers::virtio_vsock::register_host_transport(Arc::new(
-                                    VirtioVsockPciTransport,
-                                ));
+                                _ => None,
                             }
                         }
+                    }
+                };
+                if let Some((rx_notify_off, tx_notify_off, event_notify_off)) = setup_ok {
+                    let mut state = VirtioVsockPciState {
+                        bdf: (dev.bus, dev.device, dev.function),
+                        common_va,
+                        notify_va,
+                        dev_va,
+                        notify_off_mul: caps.notify.extra,
+                        rx_notify_off,
+                        tx_notify_off,
+                        event_notify_off,
+                        rx_ring_va,
+                        tx_ring_va,
+                        event_ring_va,
+                        rx_buf_phys,
+                        rx_buf_va,
+                        tx_buf_phys,
+                        tx_buf_va,
+                        event_buf_phys,
+                        event_buf_va,
+                        rx_avail_idx: 0,
+                        rx_last_used_idx: 0,
+                        tx_avail_idx: 0,
+                        tx: InFlight::new(),
+                        controls,
+                        event_avail_idx: 0,
+                        event_last_used_idx: 0,
+                        poisoned: false,
+                    };
+                    for i in 0..VSOCK_RX_SLOTS {
+                        unsafe {
+                            state.post_rx_slot(i);
+                        }
+                    }
+                    for i in 0..VSOCK_EVENT_SLOTS {
+                        unsafe {
+                            state.post_event_slot(i);
+                        }
+                    }
+                    bm_guard.disarm();
+                    *VIRTIO_VSOCK_HW.lock() = Some(state);
+                    VSOCK_HW_ACTIVE.store(true, Ordering::Release);
+                    drivers::virtio_vsock::register_host_transport(Arc::new(
+                        VirtioVsockPciTransport,
+                    ));
+                } else {
+                    let reset_ok = unsafe { virtio_reset_and_wait(common_va) };
+                    drop(bm_guard);
+                    if reset_ok {
+                        free_vsock_dma(
+                            rx_ring,
+                            tx_ring,
+                            tx_buf,
+                            event_ring,
+                            event_buf,
+                            &rx_buf_phys,
+                        );
                     }
                 }
             }
