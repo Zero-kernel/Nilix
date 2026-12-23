@@ -18,11 +18,11 @@ pub(crate) fn has_active_fuse_mounts() -> bool {
 }
 
 use kernel_core::fuse_channel::{
-    FuseChannel, FuseOpenFileState, FUSE_CREATE, FUSE_DESTROY, FUSE_DEV_IOC_CLONE, FUSE_FSYNC,
-    FUSE_GETATTR, FUSE_LINK, FUSE_LOOKUP, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR,
-    FUSE_READ, FUSE_READDIR, FUSE_READLINK, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_RENAME,
-    FUSE_RENAME2, FUSE_RMDIR, FUSE_ROOT_ID, FUSE_SETATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_UNLINK,
-    FUSE_WRITE,
+    FuseChannel, FuseForgetReservation, FuseOpenFileState, FUSE_CREATE, FUSE_DESTROY,
+    FUSE_DEV_IOC_CLONE, FUSE_FSYNC, FUSE_GETATTR, FUSE_LINK, FUSE_LOOKUP, FUSE_MKDIR, FUSE_MKNOD,
+    FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READLINK, FUSE_RELEASE, FUSE_RELEASEDIR,
+    FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR, FUSE_ROOT_ID, FUSE_SETATTR, FUSE_STATFS, FUSE_SYMLINK,
+    FUSE_UNLINK, FUSE_WRITE,
 };
 use kernel_core::process::{current_host_fsuid_fsgid_mapped, current_pid, FileDescriptor};
 use kernel_core::syscall::{SyscallError, SyscallResult};
@@ -394,14 +394,38 @@ impl FuseFs {
             .map_err(map_fuse_errno)
     }
 
+    fn reserve_forget_slot(&self) -> Result<FuseForgetReservation<'_>, FsError> {
+        self.channel.reserve_forget_slot().map_err(|e| match e {
+            SyscallError::EAGAIN => FsError::Again,
+            SyscallError::ENOMEM => FsError::NoMem,
+            _ => FsError::Io,
+        })
+    }
+
+    #[cfg(test)]
     fn get_or_create_inode(&self, nodeid: u64, ftype: FileType) -> Result<Arc<FuseInode>, FsError> {
+        let forget = self.reserve_forget_slot()?;
+        self.get_or_create_inode_with_reservation(nodeid, ftype, forget)
+    }
+
+    fn get_or_create_inode_with_reservation(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+        forget: FuseForgetReservation<'_>,
+    ) -> Result<Arc<FuseInode>, FsError> {
         if nodeid == FUSE_ROOT_ID {
             return Err(FsError::Io);
         }
         // The daemon has granted one lookup. If we cannot retain it,
-        // return it after leaving the cache critical section.
-        self.cache_lookup(nodeid, ftype)
-            .inspect_err(|_| self.channel.queue_forget(nodeid, 1))
+        // return it via the pre-reserved forget slot after leaving the cache lock.
+        match self.cache_lookup(nodeid, ftype) {
+            Ok(inode) => Ok(inode),
+            Err(err) => {
+                forget.commit_forget(nodeid, 1);
+                Err(err)
+            }
+        }
     }
 
     fn cache_lookup(&self, nodeid: u64, ftype: FileType) -> Result<Arc<FuseInode>, FsError> {
@@ -505,9 +529,11 @@ impl FileSystem for FuseFs {
             return Ok(parent.clone());
         }
         let payload = Self::make_cstr_payload(&[], name)?;
+        let forget = self.reserve_forget_slot()?;
         let reply = self.call_daemon(FUSE_LOOKUP, parent_id, &payload)?;
         let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-        let inode = self.get_or_create_inode(nodeid, stat.mode.file_type)?;
+        let inode =
+            self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?;
         Ok(inode)
     }
 
@@ -529,6 +555,7 @@ impl FileSystem for FuseFs {
                 let mut hdr = [0u8; 8];
                 hdr[0..4].copy_from_slice(&raw_mode.to_le_bytes());
                 let payload = Self::make_cstr_payload(&hdr, name)?;
+                let forget = self.reserve_forget_slot()?;
                 let reply = self.call_daemon_with_creds(
                     FUSE_MKDIR,
                     parent_id,
@@ -537,13 +564,18 @@ impl FileSystem for FuseFs {
                     &payload,
                 )?;
                 let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-                Ok(self.get_or_create_inode(nodeid, stat.mode.file_type)?)
+                Ok(self.get_or_create_inode_with_reservation(
+                    nodeid,
+                    stat.mode.file_type,
+                    forget,
+                )?)
             }
             FileType::Regular => {
                 let mut hdr = [0u8; 16];
                 hdr[0..4].copy_from_slice(&(0o102u32).to_le_bytes()); // O_RDWR | O_CREAT
                 hdr[4..8].copy_from_slice(&raw_mode.to_le_bytes());
                 let payload = Self::make_cstr_payload(&hdr, name)?;
+                let forget = self.reserve_forget_slot()?;
                 match self.call_daemon_with_creds(
                     FUSE_CREATE,
                     parent_id,
@@ -571,7 +603,11 @@ impl FileSystem for FuseFs {
                             current_pid().unwrap_or(0) as u32,
                             &rel,
                         );
-                        Ok(self.get_or_create_inode(nodeid, stat.mode.file_type)?)
+                        Ok(self.get_or_create_inode_with_reservation(
+                            nodeid,
+                            stat.mode.file_type,
+                            forget,
+                        )?)
                     }
                     Err(FsError::NotSupported) => {
                         let mut mhdr = [0u8; 16];
@@ -585,7 +621,11 @@ impl FileSystem for FuseFs {
                             &mpayload,
                         )?;
                         let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-                        Ok(self.get_or_create_inode(nodeid, stat.mode.file_type)?)
+                        Ok(self.get_or_create_inode_with_reservation(
+                            nodeid,
+                            stat.mode.file_type,
+                            forget,
+                        )?)
                     }
                     Err(e) => Err(e),
                 }
@@ -594,6 +634,7 @@ impl FileSystem for FuseFs {
                 let mut mhdr = [0u8; 16];
                 mhdr[0..4].copy_from_slice(&raw_mode.to_le_bytes());
                 let mpayload = Self::make_cstr_payload(&mhdr, name)?;
+                let forget = self.reserve_forget_slot()?;
                 let reply = self.call_daemon_with_creds(
                     FUSE_MKNOD,
                     parent_id,
@@ -602,7 +643,11 @@ impl FileSystem for FuseFs {
                     &mpayload,
                 )?;
                 let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-                Ok(self.get_or_create_inode(nodeid, stat.mode.file_type)?)
+                Ok(self.get_or_create_inode_with_reservation(
+                    nodeid,
+                    stat.mode.file_type,
+                    forget,
+                )?)
             }
         }
     }
@@ -785,6 +830,7 @@ impl FileSystem for FuseFs {
         payload.push(0);
         payload.extend_from_slice(target.as_bytes());
         payload.push(0);
+        let forget = self.reserve_forget_slot()?;
         let reply = self.call_daemon_with_creds(
             FUSE_SYMLINK,
             parent_id,
@@ -793,7 +839,7 @@ impl FileSystem for FuseFs {
             &payload,
         )?;
         let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-        Ok(self.get_or_create_inode(nodeid, stat.mode.file_type)?)
+        Ok(self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?)
     }
 
     fn link(
@@ -809,10 +855,11 @@ impl FileSystem for FuseFs {
         let parent_id = self.require_nodeid(parent)?;
         let oldnodeid = self.require_nodeid(target)?;
         let payload = Self::make_cstr_payload(&oldnodeid.to_le_bytes(), name)?;
+        let forget = self.reserve_forget_slot()?;
         let reply =
             self.call_daemon_with_creds(FUSE_LINK, parent_id, context.uid, context.gid, &payload)?;
         let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-        let _ = self.get_or_create_inode(nodeid, stat.mode.file_type)?;
+        let _ = self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?;
         Ok(())
     }
 
@@ -1467,21 +1514,20 @@ mod tests {
         ));
         assert_eq!(inode.nlookup.load(Ordering::Acquire), 2);
         drop((inode, same));
-        for count in [1u64, 2] {
-            let n = dev.read(req, true).expect("lookup forget");
-            assert_eq!(n, FUSE_IN_HEADER_LEN + 8);
-            assert_eq!(
-                u32::from_le_bytes(req[4..8].try_into().unwrap()),
-                FUSE_FORGET
-            );
-            assert_eq!(u64::from_le_bytes(req[16..24].try_into().unwrap()), 42);
-            assert_eq!(&req[FUSE_IN_HEADER_LEN..n], &count.to_le_bytes());
-        }
+        let n = dev.read(req, true).expect("coalesced lookup forget");
+        assert_eq!(n, FUSE_IN_HEADER_LEN + 8);
+        assert_eq!(
+            u32::from_le_bytes(req[4..8].try_into().unwrap()),
+            FUSE_FORGET
+        );
+        assert_eq!(u64::from_le_bytes(req[16..24].try_into().unwrap()), 42);
+        assert_eq!(&req[FUSE_IN_HEADER_LEN..n], &3u64.to_le_bytes());
 
         #[cfg(feature = "host_harness")]
         {
             // Fill the existing backing so the next lookup must allocate
-            // first the Arc, then a larger map. Fail each in turn.
+            // first the Arc, then a larger map. Fail each in turn and verify
+            // each OOM failure still emits a compensating FUSE_FORGET(42, 1).
             let capacity = fs.inodes.lock().capacity();
             let mut held = Vec::new();
             held.try_reserve_exact(capacity - 1).unwrap();
@@ -1499,8 +1545,17 @@ mod tests {
                 assert!(crate::allocation_probe::finish_failure());
                 assert!(matches!(result, Err(FsError::NoMem)));
                 assert!(!fs.inodes.lock().contains_key(&42));
+                let n = dev.read(req, true).expect("compensating oom forget");
+                assert_eq!(n, FUSE_IN_HEADER_LEN + 8);
+                assert_eq!(
+                    u32::from_le_bytes(req[4..8].try_into().unwrap()),
+                    FUSE_FORGET
+                );
+                assert_eq!(u64::from_le_bytes(req[16..24].try_into().unwrap()), 42);
+                assert_eq!(&req[FUSE_IN_HEADER_LEN..n], &1u64.to_le_bytes());
             }
             drop(held);
+            while dev.read(req, true).is_ok() {}
         }
 
         // Race the final owner against a different type for the same id.
