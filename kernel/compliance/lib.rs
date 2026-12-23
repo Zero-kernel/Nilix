@@ -425,6 +425,12 @@ pub enum FipsError {
 /// Returns `FipsError::SelfTestFailed` if cryptographic self-tests fail.
 /// Returns `FipsError::EnableFailed` if FIPS mode previously failed.
 pub fn enable_fips_mode() -> Result<(), FipsError> {
+    enable_fips_mode_for(audit::AuditSubject::kernel())
+}
+
+/// Record the subject captured by the syscall's host authorization check.
+/// Kernel-internal callers retain the kernel subject via `enable_fips_mode`.
+pub fn enable_fips_mode_for(subject: audit::AuditSubject) -> Result<(), FipsError> {
     // Fast-path: already enabled or permanently failed.
     match fips_state() {
         FipsState::Enabled => return Err(FipsError::AlreadyEnabled),
@@ -471,13 +477,13 @@ pub fn enable_fips_mode() -> Result<(), FipsError> {
     // Run self-tests (placeholder - real implementation would test crypto)
     if !run_fips_self_tests() {
         security::fips::set_fips_state(FipsState::Failed);
-        emit_fips_audit_event(false, "self-test failed");
+        emit_fips_audit_event(subject, false);
         return Err(FipsError::SelfTestFailed);
     }
 
     // Enable FIPS mode (sticky)
     security::fips::set_fips_state(FipsState::Enabled);
-    emit_fips_audit_event(true, "enabled");
+    emit_fips_audit_event(subject, true);
 
     Ok(())
 }
@@ -861,7 +867,7 @@ pub fn emit_deferred_policy_audit() {
 }
 
 /// Emit FIPS-related audit event.
-fn emit_fips_audit_event(success: bool, _message: &str) {
+fn emit_fips_audit_event(subject: audit::AuditSubject, success: bool) {
     // Use audit subsystem to log FIPS state changes
     let outcome = if success {
         audit::AuditOutcome::Success
@@ -880,7 +886,7 @@ fn emit_fips_audit_event(success: bool, _message: &str) {
     let _ = audit::emit(
         audit::AuditKind::Security,
         outcome,
-        audit::AuditSubject::kernel(),
+        subject,
         audit::AuditObject::None,
         &event_args,
         0, // No errno

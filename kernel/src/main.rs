@@ -60,8 +60,7 @@ extern crate trace;
 extern crate klog;
 
 // A.3 Audit capability gate imports
-use cap::CapRights;
-use kernel_core::process::{current_credentials, current_has_cap_rights, current_is_host_root};
+use kernel_core::process::{current_host_operation_allowed, HostOperation};
 // Observability: Counter integration for allocation failures
 use trace::counters::{increment_counter, TraceCounter};
 
@@ -80,13 +79,25 @@ static COUNTERS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 
 /// Flag to distinguish early-boot context from post-boot kernel threads.
 ///
-/// Set to `true` just before enabling interrupts (`sti`).  Audit authorizer
-/// closures use this flag to reject `current_credentials() == None` requests
-/// after boot completes.  Without this flag, kernel threads and interrupt
-/// handlers (which also have `None` credentials) would be granted audit
-/// snapshot/HMAC-key access, bypassing capability gates.
+/// Set before enabling interrupts. Only early initialization without a
+/// current task can access the audit and trace hooks without a grant.
 static BOOT_PHASE_COMPLETE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+fn boot_or_host_grant(op: HostOperation) -> bool {
+    (!BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+        && kernel_core::process::current_pid().is_none())
+        || current_host_operation_allowed(op)
+}
+
+fn boot_or_audit_grant(op: HostOperation) -> Result<(), audit::AuditError> {
+    if !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+        && kernel_core::process::current_pid().is_none()
+    {
+        return Ok(());
+    }
+    kernel_core::process::current_audit_authorization(op)
+}
 
 // The SYSRET/IRET user RFLAGS clear set and the
 // signal-return sanitizer must agree; neither crate depends on the other.
@@ -1966,59 +1977,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             );
             audit::register_background_drain_kick(arch::smp::kick_idle_peer_for_background_work);
 
-            // A.3: Register audit snapshot authorizer (capability gate)
-            // Policy: Allow root (euid == 0) OR holders of CAP_AUDIT_READ
-            // During early boot (no process context), allow kernel init code
-            audit::register_snapshot_authorizer(|| {
-                // Only allow credential-less access during the boot phase.
-                // Post-boot, kernel threads and interrupt handlers also have None
-                // credentials and must not bypass capability gates.
-                let creds = current_credentials();
-                if creds.is_none() {
-                    if !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire) {
-                        return Ok(()); // Still in boot phase
-                    }
-                    return Err(audit::AuditError::AccessDenied);
-                }
-
-                // Use host-mapped root check for host-global gate
-                if current_is_host_root() {
-                    return Ok(());
-                }
-                if current_has_cap_rights(CapRights::AUDIT_READ) {
-                    return Ok(());
-                }
-                // Deny all others
-                Err(audit::AuditError::AccessDenied)
-            });
+            audit::register_snapshot_authorizer(|| boot_or_audit_grant(HostOperation::ReadAudit));
             klog_always!("      ✓ Audit capability gate registered (CAP_AUDIT_READ)");
 
-            // Register HMAC key authorizer (capability gate for audit config)
-            // Policy: Allow root (euid == 0) OR holders of CAP_AUDIT_WRITE
-            // During early boot (no process context), allow kernel init code
             audit::register_hmac_key_authorizer(|| {
-                // Only allow credential-less access during the boot phase.
-                // Same rationale as snapshot authorizer above.
-                let creds = current_credentials();
-                if creds.is_none() {
-                    if !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire) {
-                        return Ok(()); // Still in boot phase
-                    }
-                    return Err(audit::AuditError::AccessDenied);
-                }
-
-                // Use host-mapped root check for host-global gate
-                if current_is_host_root() {
-                    return Ok(());
-                }
-                // Allow processes with CAP_AUDIT_WRITE capability
-                if current_has_cap_rights(CapRights::AUDIT_WRITE) {
-                    return Ok(());
-                }
-                // Deny all others
-                Err(audit::AuditError::AccessDenied)
+                boot_or_audit_grant(HostOperation::ConfigureAudit)
             });
-            klog_always!("      ✓ Audit HMAC key gate registered (CAP_AUDIT_WRITE)");
+            klog_always!("      ✓ Audit configuration gate registered (CAP_AUDIT_CONTROL)");
 
             // Install HMAC key BEFORE any audit events are emitted.
             // This ensures a uniform HMAC-SHA256 chain from the very first event,
@@ -2163,26 +2128,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // (when heap is available), not in alloc_error_handler where it could recurse.
     increment_counter(TraceCounter::Custom0, 0); // no-op increment to trigger init
     COUNTERS_READY.store(true, core::sync::atomic::Ordering::Release);
-    // Install read guard for metrics export (CAP_TRACE_READ or root).
+    // Metrics require a root-namespace trace or administration grant.
     // Export is fail-closed until this guard exists, and a guard
     // installed by anyone else first would be an unreviewed policy, so a
     // failed install halts boot instead of being ignored.
-    let guard_install = trace::install_read_guard(|| {
-        // Only allow credential-less access during the boot phase.
-        let creds = current_credentials();
-        if creds.is_none() {
-            return !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire);
-        }
-        // Use host-mapped root check for host-global gate
-        if current_is_host_root() {
-            return true;
-        }
-        // Allow processes with CAP_TRACE_READ capability
-        if current_has_cap_rights(CapRights::TRACE_READ) {
-            return true;
-        }
-        false
-    });
+    let guard_install = trace::install_read_guard(|| boot_or_host_grant(HostOperation::ReadTrace));
     if guard_install.is_err() {
         panic!("R190-9: trace metrics read guard was already installed");
     }

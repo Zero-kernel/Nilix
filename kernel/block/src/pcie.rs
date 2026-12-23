@@ -1138,45 +1138,28 @@ fn configure_msix(
         };
         (None, virt)
     } else if let Some(pre) = preprobed_msix_bar.filter(|p| p.bir == bir) {
-        let Some(table_end) = table_offset.checked_add(table_bytes as u64) else {
+        let table_len = table_bytes as u64;
+        let Some(map_limit) = table_len.checked_add(0x1FFF).map(|v| v & !0xFFFu64) else {
             return Err(ir_handle);
         };
-        if table_end > pre.bar.size {
-            return Err(ir_handle);
-        }
-        let Some(table_phys) = pre.bar.phys_base.checked_add(table_offset) else {
+        // Validate the separate MSI-X BAR against alignment, BAR bounds,
+        // architectural physical width, and usable-RAM disjointness before
+        // mapping or writing table entries.
+        let Some(window) = mm::memory::checked_device_mmio_window(
+            pre.bar.phys_base,
+            pre.bar.size,
+            table_offset,
+            table_len,
+            table_len,
+            map_limit,
+        ) else {
             return Err(ir_handle);
         };
-        let Some(bar_end) = pre.bar.phys_base.checked_add(pre.bar.size) else {
-            return Err(ir_handle);
-        };
-        let page_phys = table_phys & !0xFFFu64;
-        let page_off = table_phys - page_phys;
-        let Some(map_len_u64) = page_off
-            .checked_add(table_bytes as u64)
-            .and_then(|v| v.checked_add(4095))
-            .map(|v| v & !0xFFFu64)
+        let Ok(mapping) = crate::map_single_mmio_window(window.page.as_u64(), window.map_len)
         else {
             return Err(ir_handle);
         };
-        let Some(page_end) = page_phys.checked_add(map_len_u64) else {
-            return Err(ir_handle);
-        };
-        // Reject sub-page BARs whose page-rounded mapping would escape the BAR
-        // aperture into adjacent MMIO/RAM pages.
-        if page_phys < pre.bar.phys_base
-            || page_end > bar_end
-            || mm::checked_physical_range(page_phys, map_len_u64).is_none()
-        {
-            return Err(ir_handle);
-        }
-        let Ok(map_len) = usize::try_from(map_len_u64) else {
-            return Err(ir_handle);
-        };
-        let Ok(mapping) = crate::map_single_mmio_window(page_phys, map_len) else {
-            return Err(ir_handle);
-        };
-        let Some(virt) = mapping.virt_base().checked_add(page_off) else {
+        let Some(virt) = mapping.virt_base().checked_add(window.in_page) else {
             return Err(ir_handle);
         };
         (Some(mapping), virt)

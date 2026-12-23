@@ -5238,6 +5238,14 @@ fn syn_cookie_get_key() -> [u64; 2] {
     }
 }
 
+// Preserve the original IPv4 input byte-for-byte. IPv6 authenticates
+// both full addresses and the listener generation with a distinct length.
+#[derive(Clone, Copy)]
+enum CookieAddresses {
+    V4([u64; 1]),
+    V6([u64; 5]),
+}
+
 /// Parameters for SYN cookie MAC computation.
 ///
 /// Packs the namespace ID, 4-tuple, client ISN, and encoded cookie fields.
@@ -5246,7 +5254,7 @@ struct SynCookieMacParams {
     /// Network namespace ID for cross-namespace domain separation
     net_ns_id: u64,
     /// Packed local and remote IP addresses
-    tuple_ip: u64,
+    tuple_ip: CookieAddresses,
     /// Packed local/remote ports (high 32 bits) and client ISN (low 32 bits)
     ports_and_client_isn: u64,
     /// Time slot (6 bits)
@@ -5282,7 +5290,7 @@ impl SynCookieMacParams {
             ((local_port as u64) << 48) | ((remote_port as u64) << 32) | (client_isn as u64);
         Self {
             net_ns_id,
-            tuple_ip,
+            tuple_ip: CookieAddresses::V4([tuple_ip]),
             ports_and_client_isn,
             time_slot,
             mss_index,
@@ -5302,15 +5310,15 @@ fn syn_cookie_compute_mac(secret: [u64; 2], params: &SynCookieMacParams) -> u32 
     let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
     let mut v3 = k1 ^ 0x7465_6462_7974_6573;
 
-    // 26 bytes total: net_ns_id (8) + tuple_ip (8) + ports_and_client_isn (8) +
-    // time_slot (1) + mss_index (1); encode length byte 26 in top byte of last word.
-    let tail_word = ((26u64) << 56) | ((params.mss_index as u64) << 8) | (params.time_slot as u64);
-    let words = [
-        params.net_ns_id,
-        params.tuple_ip,
-        params.ports_and_client_isn,
-        tail_word,
-    ];
+    let addresses: &[u64] = match &params.tuple_ip {
+        CookieAddresses::V4(words) => words,
+        CookieAddresses::V6(words) => words,
+    };
+    let len = 18 + addresses.len() as u64 * 8;
+    let tail_word = (len << 56) | ((params.mss_index as u64) << 8) | params.time_slot as u64;
+    let words = core::iter::once(params.net_ns_id)
+        .chain(addresses.iter().copied())
+        .chain([params.ports_and_client_isn, tail_word]);
     for m in words {
         v3 ^= m;
         sipround(&mut v0, &mut v1, &mut v2, &mut v3);
@@ -5396,11 +5404,6 @@ pub fn generate_syn_cookie_isn(
     client_isn: u32,
     mss_index: u8,
 ) -> u32 {
-    // Compute current time slot (wrapping within 6-bit range)
-    let time_slot =
-        ((now_ms / TCP_SYN_COOKIE_TIME_GRANULARITY_MS) as u32) & TCP_SYN_COOKIE_TIME_MASK;
-
-    // Build MAC parameters
     let params = SynCookieMacParams::new(
         net_ns_id,
         local_ip,
@@ -5408,9 +5411,17 @@ pub fn generate_syn_cookie_isn(
         remote_ip,
         remote_port,
         client_isn,
-        time_slot as u8,
+        0,
         mss_index,
     );
+    generate_cookie(now_ms, params)
+}
+
+fn generate_cookie(now_ms: u64, mut params: SynCookieMacParams) -> u32 {
+    let time_slot =
+        ((now_ms / TCP_SYN_COOKIE_TIME_GRANULARITY_MS) as u32) & TCP_SYN_COOKIE_TIME_MASK;
+    params.time_slot = time_slot as u8;
+    let mss_index = params.mss_index;
 
     // Get current secret (with rotation check)
     let (current_secret, _) = {
@@ -5462,6 +5473,24 @@ pub fn validate_syn_cookie(
     remote_port: u16,
     client_isn: u32,
 ) -> Option<SynCookieData> {
+    let params = SynCookieMacParams::new(
+        net_ns_id,
+        local_ip,
+        local_port,
+        remote_ip,
+        remote_port,
+        client_isn,
+        0,
+        0,
+    );
+    validate_cookie(now_ms, cookie_isn, params)
+}
+
+fn validate_cookie(
+    now_ms: u64,
+    cookie_isn: u32,
+    mut params: SynCookieMacParams,
+) -> Option<SynCookieData> {
     // Extract encoded fields from cookie
     let mss_index = (cookie_isn & TCP_SYN_COOKIE_MSS_MASK) as usize;
     if mss_index >= TCP_SYN_COOKIE_MSS_TABLE.len() {
@@ -5484,18 +5513,8 @@ pub fn validate_syn_cookie(
         return None;
     }
 
-    // Build MAC parameters
-    let params = SynCookieMacParams::new(
-        net_ns_id,
-        local_ip,
-        local_port,
-        remote_ip,
-        remote_port,
-        client_isn,
-        time_slot as u8,
-        mss_index as u8,
-    );
-
+    params.time_slot = time_slot as u8;
+    params.mss_index = mss_index as u8;
     // Get both secrets for rotation grace period
     let (current_secret, previous_secret) = {
         let mut guard = syn_cookie_state(now_ms).lock();
@@ -5526,6 +5545,44 @@ pub fn validate_syn_cookie(
 
     // Invalid cookie
     None
+}
+
+/// IPv6 passive opens do not negotiate scaling or extra options. Reuse
+/// the cookie time, rotation and MSS rules with the complete IPv6 tuple.
+pub(crate) struct SynCookieV6(SynCookieMacParams);
+
+impl SynCookieV6 {
+    pub(crate) fn new(
+        ns: u64,
+        listener: u64,
+        local: ([u8; 16], u16),
+        remote: ([u8; 16], u16),
+        client_isn: u32,
+    ) -> Self {
+        let a = u128::from_be_bytes(local.0);
+        let b = u128::from_be_bytes(remote.0);
+        Self(SynCookieMacParams {
+            net_ns_id: ns,
+            tuple_ip: CookieAddresses::V6([
+                (a >> 64) as u64,
+                a as u64,
+                (b >> 64) as u64,
+                b as u64,
+                listener,
+            ]),
+            ports_and_client_isn: ((local.1 as u64) << 48)
+                | ((remote.1 as u64) << 32)
+                | client_isn as u64,
+            time_slot: 0,
+            mss_index: syn_cookie_select_mss(Some(1220)).0,
+        })
+    }
+    pub(crate) fn issue(&self, now_ms: u64) -> u32 {
+        generate_cookie(now_ms, self.0)
+    }
+    pub(crate) fn validate(&self, now_ms: u64, iss: u32) -> Option<SynCookieData> {
+        validate_cookie(now_ms, iss, self.0)
+    }
 }
 
 // ============================================================================

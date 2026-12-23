@@ -123,28 +123,47 @@ impl Drop for BusMasterRollbackGuard {
     }
 }
 
-/// Read a 32-bit or 64-bit PCI MMIO BAR physical base address.
-fn read_pci_mmio_bar(bus: u8, dev: u8, func: u8, bar_idx: u8) -> Option<u64> {
-    if bar_idx >= 6 {
-        return None;
+/// Probe each referenced BAR once, before enabling or accessing the device.
+/// A common BAR can host multiple independently bounded capabilities.
+struct VirtioBarProbe {
+    bdf: block::pcie::PciBdf,
+    bars: [Option<block::pcie::PciBarInfo>; 6],
+}
+
+impl VirtioBarProbe {
+    fn new(bus: u8, dev: u8, func: u8) -> Self {
+        Self {
+            bdf: block::pcie::PciBdf::new(0, bus, dev, func),
+            bars: [None; 6],
+        }
     }
-    let off = 0x10 + bar_idx * 4;
-    let lo = drivers::bus::pci_config_read32(bus, dev, func, off);
-    if (lo & 1) != 0 {
-        return None; // I/O BAR
-    }
-    let is_64 = (lo & 0x06) == 0x04;
-    let base_lo = (lo & !0xFu32) as u64;
-    let base = if is_64 && bar_idx + 1 < 6 {
-        let hi = drivers::bus::pci_config_read32(bus, dev, func, off + 4) as u64;
-        base_lo | (hi << 32)
-    } else {
-        base_lo
-    };
-    if base == 0 {
-        None
-    } else {
-        Some(base)
+
+    fn window(
+        &mut self,
+        cap: VirtioCapLoc,
+        required: u64,
+        alignment: u32,
+    ) -> Option<mm::memory::DeviceMmioWindow> {
+        if cap.offset % alignment != 0 {
+            return None;
+        }
+        let entry = self.bars.get_mut(usize::from(cap.bar))?;
+        let bar = match *entry {
+            Some(bar) => bar,
+            None => {
+                let bar = block::pcie::probe_mmio_bar(self.bdf, cap.bar)?;
+                *entry = Some(bar);
+                bar
+            }
+        };
+        mm::memory::checked_device_mmio_window(
+            bar.phys_base,
+            bar.size,
+            u64::from(cap.offset),
+            u64::from(cap.length),
+            required,
+            0x4000,
+        )
     }
 }
 
@@ -250,7 +269,25 @@ fn scan_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciCaps> {
         let cap_id = (dw0 & 0xFF) as u8;
         let next = ((dw0 >> 8) & 0xFC) as u8;
         let cfg_type = ((dw0 >> 24) & 0xFF) as u8;
-        if cap_id == 0x09 {
+        if cap_id == 0x09
+            && matches!(
+                cfg_type,
+                VIRTIO_PCI_CAP_COMMON_CFG
+                    | VIRTIO_PCI_CAP_NOTIFY_CFG
+                    | VIRTIO_PCI_CAP_ISR_CFG
+                    | VIRTIO_PCI_CAP_DEVICE_CFG
+            )
+        {
+            // Check the conventional config-space extent before using u8 offsets.
+            let cap_len = ((dw0 >> 16) & 0xff) as u16;
+            let required = if cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG {
+                20
+            } else {
+                16
+            };
+            if cap_ptr < 0x40 || cap_len < required || u16::from(cap_ptr) + cap_len > 256 {
+                return None;
+            }
             let dw1 = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 4);
             let bar = (dw1 & 0xFF) as u8;
             let offset = drivers::bus::pci_config_read32(bus, dev, func, cap_ptr + 8);
@@ -595,54 +632,32 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
     let caps = scan_virtio_pci_caps(bus, dev, func)?;
     let common_cap = caps.common;
     let notify_cap = caps.notify;
-    if common_cap.length < 0x38 || notify_cap.length < 2 {
-        return None;
-    }
-    let common_bar = read_pci_mmio_bar(bus, dev, func, common_cap.bar)?;
-    let notify_bar = read_pci_mmio_bar(bus, dev, func, notify_cap.bar)?;
-
-    // Map common_cfg and notify_cfg pages into VIRTIO_GPU_MMIO_VIRT_BASE before enabling bus master.
-    let common_phys = common_bar.checked_add(common_cap.offset as u64)?;
-    let common_page = common_phys & !0xFFF;
-    let common_in_page = common_phys & 0xFFF;
-    let notify_phys = notify_bar.checked_add(notify_cap.offset as u64)?;
-    let notify_page = notify_phys & !0xFFF;
-    let notify_in_page = notify_phys & 0xFFF;
-
-    if common_in_page + 0x38 > 0x4000 || notify_in_page + 2 > 0x4000 {
-        return None;
-    }
+    let mut probe = VirtioBarProbe::new(bus, dev, func);
+    let common = probe.window(common_cap, 0x38, 4)?;
+    let notify = probe.window(notify_cap, 2, 2)?;
+    let notify_in_page = notify.in_page;
+    let notify_mapped_len = notify.map_len as u64;
 
     let mut fa = mm::FrameAllocator::new();
     let common_map_va = VIRTIO_GPU_MMIO_VIRT_BASE;
+    let notify_map_va = VIRTIO_GPU_MMIO_VIRT_BASE + 0x1_0000;
     unsafe {
         mm::map_mmio(
             VirtAddr::new(common_map_va),
-            PhysAddr::new(common_page),
-            0x4000,
+            common.page,
+            common.map_len,
+            &mut fa,
+        )
+        .ok()?;
+        mm::map_mmio(
+            VirtAddr::new(notify_map_va),
+            notify.page,
+            notify.map_len,
             &mut fa,
         )
         .ok()?;
     }
-    let (notify_map_va, notify_mapped_len) =
-        if notify_page >= common_page && notify_page + 0x1000 <= common_page + 0x4000 {
-            let rel_page = notify_page - common_page;
-            (common_map_va + rel_page, 0x4000u64 - rel_page)
-        } else {
-            let va = VIRTIO_GPU_MMIO_VIRT_BASE + 0x1_0000;
-            unsafe {
-                mm::map_mmio(
-                    VirtAddr::new(va),
-                    PhysAddr::new(notify_page),
-                    0x4000,
-                    &mut fa,
-                )
-                .ok()?;
-            }
-            (va, 0x4000u64)
-        };
-
-    let common_va = common_map_va + common_in_page;
+    let common_va = common_map_va + common.in_page;
     let notify_va = notify_map_va + notify_in_page;
 
     let (ring_phys, ring_va) = alloc_zeroed_dma_page()?;
@@ -689,7 +704,8 @@ pub fn init_virtio_gpu_hw(bdf: (u8, u8, u8), iommu_required: bool) -> Option<(u3
         let notify_mul = notify_cap.extra as u64;
         let notify_rel = (q_notify_off as u64).checked_mul(notify_mul)?;
         let doorbell_off = notify_in_page.checked_add(notify_rel)?;
-        if notify_rel.checked_add(2)? > notify_cap.length as u64
+        if notify_rel & 1 != 0
+            || notify_rel.checked_add(2)? > notify_cap.length as u64
             || doorbell_off.checked_add(2)? > notify_mapped_len
         {
             ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
@@ -2433,21 +2449,27 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
     }
     let controllers = drivers::usb_xhci::xhci_controllers();
     let ctrl = controllers.first().copied()?;
-    if ctrl.mmio_base == 0 {
+    let xhci_bdf = block::pcie::PciBdf::new(0, ctrl.bus, ctrl.device, ctrl.function);
+    let bar = block::pcie::probe_mmio_bar(xhci_bdf, 0)?;
+    if ctrl.mmio_base != bar.phys_base {
         return None;
     }
-
-    let bar_page = ctrl.mmio_base & !0xFFF;
-    let bar_off = ctrl.mmio_base & 0xFFF;
-    if bar_off + 0x20 > 0x1_0000 {
-        return None;
-    }
+    let window = mm::memory::checked_device_mmio_window(
+        bar.phys_base,
+        bar.size,
+        0,
+        bar.size,
+        0x20,
+        0x1_0000,
+    )?;
+    let bar_off = window.in_page;
+    let mapped_len = window.map_len as u64;
     let mut fa = mm::FrameAllocator::new();
     unsafe {
         mm::map_mmio(
             VirtAddr::new(XHCI_MMIO_VIRT_BASE),
-            PhysAddr::new(bar_page),
-            0x1_0000, // 64 KiB covers Cap + Op + Ports + Runtime + Doorbells
+            window.page,
+            window.map_len,
             &mut fa,
         )
         .ok()?;
@@ -2459,7 +2481,6 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
     let (evt_phys, evt_va_u8) = alloc_zeroed_dma_page()?;
     let (erst_phys, erst_va_u8) = alloc_zeroed_dma_page()?;
 
-    let xhci_bdf = block::pcie::PciBdf::new(0, ctrl.bus, ctrl.device, ctrl.function);
     let preprobed_msix = block::pcie::preprobe_msix_bar(xhci_bdf);
 
     pci_enable_command_bits(ctrl.bus, ctrl.device, ctrl.function, 0x0006);
@@ -2481,17 +2502,20 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         let dboff = (ptr::read_volatile((cap_va + 0x14) as *const u32) & !0x3) as u64;
         let rtsoff = (ptr::read_volatile((cap_va + 0x18) as *const u32) & !0x1F) as u64;
 
-        // Validate all derived MMIO register offsets stay strictly within our 64 KiB map_mmio window.
+        // Validate all derived MMIO register offsets stay strictly within the actual BAR mapping.
         let ports_checked = (max_ports.min(32) as u64) * 0x10;
         let doorbells_checked = ((max_slots.min(32) as u64) + 1) * 4;
         if cap_len < 0x20
+            // CRCR and DCBAAP are accessed through 64-bit volatile stores.
+            || cap_len & 7 != 0
+            || max_slots == 0
             || bar_off
                 .checked_add(cap_len)?
                 .checked_add(0x400)?
                 .checked_add(ports_checked)?
-                > 0x1_0000
-            || bar_off.checked_add(rtsoff)?.checked_add(0x40)? > 0x1_0000
-            || bar_off.checked_add(dboff)?.checked_add(doorbells_checked)? > 0x1_0000
+                > mapped_len
+            || bar_off.checked_add(rtsoff)?.checked_add(0x40)? > mapped_len
+            || bar_off.checked_add(dboff)?.checked_add(doorbells_checked)? > mapped_len
         {
             return None;
         }
@@ -2659,7 +2683,7 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
 
         // Arm PCI MSI-X / MSI for xHCI Interrupter 0 so USB HID tablet & keyboard
         // reports wake evdev/X11 immediately (< 1 ms) instead of waiting on timer ticks.
-        let bar0_mapped = (bar_off == 0).then_some((bar_page, XHCI_MMIO_VIRT_BASE, 0x1_0000));
+        let bar0_mapped = Some((window.page.as_u64(), XHCI_MMIO_VIRT_BASE, window.map_len));
         match block::pcie::enable_device_msi(
             xhci_bdf,
             Some(xhci_msi_irq_handler),
@@ -3059,42 +3083,17 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
         let Some(dev_cap) = caps.device else {
             continue;
         };
-        if caps.common.length < 0x38 || caps.notify.length < 2 || dev_cap.length < 40 {
-            continue;
-        }
-        let Some(common_bar) =
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.common.bar)
-        else {
-            continue;
-        };
-        let Some(notify_bar) =
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.notify.bar)
-        else {
-            continue;
-        };
-        let Some(dev_bar) = read_pci_mmio_bar(dev.bus, dev.device, dev.function, dev_cap.bar)
-        else {
-            continue;
-        };
-        let (Some(common_phys), Some(notify_phys), Some(dev_phys)) = (
-            common_bar.checked_add(caps.common.offset as u64),
-            notify_bar.checked_add(caps.notify.offset as u64),
-            dev_bar.checked_add(dev_cap.offset as u64),
+        let mut probe = VirtioBarProbe::new(dev.bus, dev.device, dev.function);
+        let (Some(common), Some(notify), Some(device)) = (
+            probe.window(caps.common, 0x38, 4),
+            probe.window(caps.notify, 2, 2),
+            probe.window(dev_cap, 40, 1),
         ) else {
             continue;
         };
-        let common_page = common_phys & !0xFFF;
-        let common_in_page = common_phys & 0xFFF;
-        let notify_page = notify_phys & !0xFFF;
-        let notify_in_page = notify_phys & 0xFFF;
-        let dev_page = dev_phys & !0xFFF;
-        let dev_in_page = dev_phys & 0xFFF;
-        if common_in_page + 0x38 > 0x4000
-            || notify_in_page + 2 > 0x4000
-            || dev_in_page + 40 > 0x4000
-        {
-            continue;
-        }
+        let common_in_page = common.in_page;
+        let notify_in_page = notify.in_page;
+        let dev_in_page = device.in_page;
 
         let base_va = VIRTIO_FS_MMIO_VIRT_BASE + (idx as u64) * VIRTIO_FS_MMIO_STRIDE;
         let common_map_va = base_va;
@@ -3103,22 +3102,22 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
         let map_ok = unsafe {
             mm::map_mmio(
                 VirtAddr::new(common_map_va),
-                PhysAddr::new(common_page),
-                0x4000,
+                common.page,
+                common.map_len,
                 &mut fa,
             )
             .is_ok()
                 && mm::map_mmio(
                     VirtAddr::new(notify_map_va),
-                    PhysAddr::new(notify_page),
-                    0x4000,
+                    notify.page,
+                    notify.map_len,
                     &mut fa,
                 )
                 .is_ok()
                 && mm::map_mmio(
                     VirtAddr::new(dev_map_va),
-                    PhysAddr::new(dev_page),
-                    0x4000,
+                    device.page,
+                    device.map_len,
                     &mut fa,
                 )
                 .is_ok()
@@ -3199,8 +3198,9 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
                 ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
                 continue;
             };
-            if q0_notify_rel.saturating_add(2) > caps.notify.length as u64
-                || q0_doorbell_off.saturating_add(2) > 0x4000
+            if q0_notify_rel & 1 != 0
+                || q0_notify_rel.saturating_add(2) > caps.notify.length as u64
+                || q0_doorbell_off.saturating_add(2) > notify.map_len as u64
             {
                 ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
                 continue;
@@ -3233,8 +3233,9 @@ pub fn init_virtio_fs_hw(iommu_required: bool) -> usize {
                 ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
                 continue;
             };
-            if notify_rel.saturating_add(2) > caps.notify.length as u64
-                || doorbell_off.saturating_add(2) > 0x4000
+            if notify_rel & 1 != 0
+                || notify_rel.saturating_add(2) > caps.notify.length as u64
+                || doorbell_off.saturating_add(2) > notify.map_len as u64
             {
                 ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
                 continue;
@@ -3677,23 +3678,25 @@ pub fn init_virtio_vsock_hw(iommu_required: bool) -> Option<u64> {
     let dev = found.first()?;
     let caps = scan_virtio_pci_caps(dev.bus, dev.device, dev.function)?;
     let dev_cap = caps.device?;
-    if dev_cap.length < 8 {
-        return None;
-    }
-    let dev_bar = read_pci_mmio_bar(dev.bus, dev.device, dev.function, dev_cap.bar)?;
-    let dev_phys = dev_bar.checked_add(dev_cap.offset as u64)?;
-    let dev_page = dev_phys & !0xFFF;
-    let dev_in_page = dev_phys & 0xFFF;
-    if dev_in_page + 8 > 0x4000 {
-        return None;
-    }
+    let mut probe = VirtioBarProbe::new(dev.bus, dev.device, dev.function);
+    let device = probe.window(dev_cap, 8, 4)?;
+    let dev_in_page = device.in_page;
+    // Preserve CID-only discovery when queue DMA is disallowed. Complete
+    // any additional sizing probes before touching the device config.
+    let queue_windows = if raw_pci_dma_permitted(iommu_required) {
+        probe
+            .window(caps.common, 0x38, 4)
+            .zip(probe.window(caps.notify, 2, 2))
+    } else {
+        None
+    };
     let mut fa = mm::FrameAllocator::new();
     let dev_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE;
     unsafe {
         mm::map_mmio(
             VirtAddr::new(dev_map_va),
-            PhysAddr::new(dev_page),
-            0x4000,
+            device.page,
+            device.map_len,
             &mut fa,
         )
         .ok()?;
@@ -3708,226 +3711,187 @@ pub fn init_virtio_vsock_hw(iommu_required: bool) -> Option<u64> {
     }
     drivers::virtio_vsock::set_local_cid(cid);
 
-    // Initialize RX (queue 0) and TX (queue 1) virtqueues when raw DMA is permitted.
-    if raw_pci_dma_permitted(iommu_required)
-        && caps.common.length >= 0x38
-        && caps.notify.length >= 2
-    {
-        if let (Some(common_bar), Some(notify_bar)) = (
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.common.bar),
-            read_pci_mmio_bar(dev.bus, dev.device, dev.function, caps.notify.bar),
-        ) {
-            if let (Some(common_phys), Some(notify_phys)) = (
-                common_bar.checked_add(caps.common.offset as u64),
-                notify_bar.checked_add(caps.notify.offset as u64),
+    if let Some((common, notify)) = queue_windows {
+        let notify_in_page = notify.in_page;
+        let common_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x1_0000;
+        let notify_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x2_0000;
+        if unsafe {
+            mm::map_mmio(
+                VirtAddr::new(common_map_va),
+                common.page,
+                common.map_len,
+                &mut fa,
+            )
+            .is_ok()
+                && mm::map_mmio(
+                    VirtAddr::new(notify_map_va),
+                    notify.page,
+                    notify.map_len,
+                    &mut fa,
+                )
+                .is_ok()
+        } {
+            let common_va = common_map_va + common.in_page;
+            let notify_va = notify_map_va + notify_in_page;
+            if let (
+                Some((rx_ring_phys, rx_ring_va)),
+                Some((tx_ring_phys, tx_ring_va)),
+                Some((tx_buf_phys, tx_buf_va)),
+                Some((event_ring_phys, event_ring_va)),
+                Some((event_buf_phys, event_buf_va)),
+            ) = (
+                alloc_zeroed_dma_page(),
+                alloc_zeroed_dma_page(),
+                alloc_zeroed_dma_page(),
+                alloc_zeroed_dma_page(),
+                alloc_zeroed_dma_page(),
             ) {
-                let common_page = common_phys & !0xFFF;
-                let common_in_page = common_phys & 0xFFF;
-                let notify_page = notify_phys & !0xFFF;
-                let notify_in_page = notify_phys & 0xFFF;
-                let common_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x1_0000;
-                let notify_map_va = VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x2_0000;
-                if common_in_page + 0x38 <= 0x4000
-                    && notify_in_page + 2 <= 0x4000
-                    && unsafe {
-                        mm::map_mmio(
-                            VirtAddr::new(common_map_va),
-                            PhysAddr::new(common_page),
-                            0x4000,
-                            &mut fa,
-                        )
-                        .is_ok()
-                            && mm::map_mmio(
-                                VirtAddr::new(notify_map_va),
-                                PhysAddr::new(notify_page),
-                                0x4000,
-                                &mut fa,
-                            )
-                            .is_ok()
+                let mut rx_buf_phys = [0u64; VSOCK_RX_SLOTS];
+                let mut rx_buf_va = [ptr::null_mut::<u8>(); VSOCK_RX_SLOTS];
+                let mut alloc_ok = true;
+                for i in 0..VSOCK_RX_SLOTS {
+                    if let Some((p, v)) = alloc_zeroed_dma_page() {
+                        rx_buf_phys[i] = p;
+                        rx_buf_va[i] = v;
+                    } else {
+                        alloc_ok = false;
+                        break;
                     }
-                {
-                    let common_va = common_map_va + common_in_page;
-                    let notify_va = notify_map_va + notify_in_page;
-                    if let (
-                        Some((rx_ring_phys, rx_ring_va)),
-                        Some((tx_ring_phys, tx_ring_va)),
-                        Some((tx_buf_phys, tx_buf_va)),
-                        Some((event_ring_phys, event_ring_va)),
-                        Some((event_buf_phys, event_buf_va)),
-                    ) = (
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                        alloc_zeroed_dma_page(),
-                    ) {
-                        let mut rx_buf_phys = [0u64; VSOCK_RX_SLOTS];
-                        let mut rx_buf_va = [ptr::null_mut::<u8>(); VSOCK_RX_SLOTS];
-                        let mut alloc_ok = true;
-                        for i in 0..VSOCK_RX_SLOTS {
-                            if let Some((p, v)) = alloc_zeroed_dma_page() {
-                                rx_buf_phys[i] = p;
-                                rx_buf_va[i] = v;
+                }
+                if alloc_ok {
+                    pci_enable_command_bits(dev.bus, dev.device, dev.function, 0x0006);
+                    let mut bm_guard =
+                        BusMasterRollbackGuard::new(dev.bus, dev.device, dev.function);
+                    let notify_mul = caps.notify.extra as u64;
+                    let setup_ok = unsafe {
+                        if !virtio_reset_and_wait(common_va) {
+                            None
+                        } else {
+                            ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
+                            ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
+                            let _f0 = ptr::read_volatile((common_va + 0x04) as *const u32);
+                            ptr::write_volatile((common_va + 0x00) as *mut u32, 1u32);
+                            let f1 = ptr::read_volatile((common_va + 0x04) as *const u32);
+                            ptr::write_volatile((common_va + 0x08) as *mut u32, 0u32);
+                            ptr::write_volatile((common_va + 0x0C) as *mut u32, 0u32);
+                            ptr::write_volatile((common_va + 0x08) as *mut u32, 1u32);
+                            ptr::write_volatile((common_va + 0x0C) as *mut u32, f1 & 1u32);
+                            ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
+                            if (ptr::read_volatile((common_va + 0x14) as *const u8) & 8) == 0 {
+                                ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
+                                None
                             } else {
-                                alloc_ok = false;
-                                break;
-                            }
-                        }
-                        if alloc_ok {
-                            pci_enable_command_bits(dev.bus, dev.device, dev.function, 0x0006);
-                            let mut bm_guard =
-                                BusMasterRollbackGuard::new(dev.bus, dev.device, dev.function);
-                            let notify_mul = caps.notify.extra as u64;
-                            let setup_ok = unsafe {
-                                if !virtio_reset_and_wait(common_va) {
-                                    None
-                                } else {
-                                    ptr::write_volatile((common_va + 0x14) as *mut u8, 3u8);
-                                    ptr::write_volatile((common_va + 0x00) as *mut u32, 0u32);
-                                    let _f0 = ptr::read_volatile((common_va + 0x04) as *const u32);
-                                    ptr::write_volatile((common_va + 0x00) as *mut u32, 1u32);
-                                    let f1 = ptr::read_volatile((common_va + 0x04) as *const u32);
-                                    ptr::write_volatile((common_va + 0x08) as *mut u32, 0u32);
-                                    ptr::write_volatile((common_va + 0x0C) as *mut u32, 0u32);
-                                    ptr::write_volatile((common_va + 0x08) as *mut u32, 1u32);
-                                    ptr::write_volatile((common_va + 0x0C) as *mut u32, f1 & 1u32);
-                                    ptr::write_volatile((common_va + 0x14) as *mut u8, 11u8);
-                                    if (ptr::read_volatile((common_va + 0x14) as *const u8) & 8)
-                                        == 0
+                                let config_q = |q_idx: u16, ring_phys: u64| -> Option<u16> {
+                                    ptr::write_volatile((common_va + 0x16) as *mut u16, q_idx);
+                                    let max_q =
+                                        ptr::read_volatile((common_va + 0x18) as *const u16);
+                                    if max_q < VSOCK_QUEUE_SIZE {
+                                        return None;
+                                    }
+                                    ptr::write_volatile(
+                                        (common_va + 0x18) as *mut u16,
+                                        VSOCK_QUEUE_SIZE,
+                                    );
+                                    let q_off =
+                                        ptr::read_volatile((common_va + 0x1E) as *const u16);
+                                    let rel = (q_off as u64).checked_mul(notify_mul)?;
+                                    if rel & 1 != 0
+                                        || rel.checked_add(2)? > caps.notify.length as u64
+                                        || notify_in_page.checked_add(rel)?.checked_add(2)?
+                                            > notify.map_len as u64
                                     {
+                                        return None;
+                                    }
+                                    let desc_phys = ring_phys;
+                                    let avail_phys = ring_phys + 512;
+                                    let used_phys = ring_phys + 2048;
+                                    ptr::write_volatile(
+                                        (common_va + 0x20) as *mut u32,
+                                        desc_phys as u32,
+                                    );
+                                    ptr::write_volatile(
+                                        (common_va + 0x24) as *mut u32,
+                                        (desc_phys >> 32) as u32,
+                                    );
+                                    ptr::write_volatile(
+                                        (common_va + 0x28) as *mut u32,
+                                        avail_phys as u32,
+                                    );
+                                    ptr::write_volatile(
+                                        (common_va + 0x2C) as *mut u32,
+                                        (avail_phys >> 32) as u32,
+                                    );
+                                    ptr::write_volatile(
+                                        (common_va + 0x30) as *mut u32,
+                                        used_phys as u32,
+                                    );
+                                    ptr::write_volatile(
+                                        (common_va + 0x34) as *mut u32,
+                                        (used_phys >> 32) as u32,
+                                    );
+                                    ptr::write_volatile((common_va + 0x1C) as *mut u16, 1u16);
+                                    Some(q_off)
+                                };
+                                match (
+                                    config_q(0, rx_ring_phys),
+                                    config_q(1, tx_ring_phys),
+                                    config_q(2, event_ring_phys),
+                                ) {
+                                    (Some(rx_off), Some(tx_off), Some(ev_off)) => {
+                                        ptr::write_volatile((common_va + 0x14) as *mut u8, 15u8);
+                                        Some((rx_off, tx_off, ev_off))
+                                    }
+                                    _ => {
                                         ptr::write_volatile((common_va + 0x14) as *mut u8, 0u8);
                                         None
-                                    } else {
-                                        let config_q =
-                                            |q_idx: u16, ring_phys: u64| -> Option<u16> {
-                                                ptr::write_volatile(
-                                                    (common_va + 0x16) as *mut u16,
-                                                    q_idx,
-                                                );
-                                                let max_q = ptr::read_volatile(
-                                                    (common_va + 0x18) as *const u16,
-                                                );
-                                                if max_q < VSOCK_QUEUE_SIZE {
-                                                    return None;
-                                                }
-                                                ptr::write_volatile(
-                                                    (common_va + 0x18) as *mut u16,
-                                                    VSOCK_QUEUE_SIZE,
-                                                );
-                                                let q_off = ptr::read_volatile(
-                                                    (common_va + 0x1E) as *const u16,
-                                                );
-                                                let rel = (q_off as u64).checked_mul(notify_mul)?;
-                                                if rel.checked_add(2)? > caps.notify.length as u64
-                                                    || notify_in_page
-                                                        .checked_add(rel)?
-                                                        .checked_add(2)?
-                                                        > 0x4000
-                                                {
-                                                    return None;
-                                                }
-                                                let desc_phys = ring_phys;
-                                                let avail_phys = ring_phys + 512;
-                                                let used_phys = ring_phys + 2048;
-                                                ptr::write_volatile(
-                                                    (common_va + 0x20) as *mut u32,
-                                                    desc_phys as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x24) as *mut u32,
-                                                    (desc_phys >> 32) as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x28) as *mut u32,
-                                                    avail_phys as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x2C) as *mut u32,
-                                                    (avail_phys >> 32) as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x30) as *mut u32,
-                                                    used_phys as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x34) as *mut u32,
-                                                    (used_phys >> 32) as u32,
-                                                );
-                                                ptr::write_volatile(
-                                                    (common_va + 0x1C) as *mut u16,
-                                                    1u16,
-                                                );
-                                                Some(q_off)
-                                            };
-                                        match (
-                                            config_q(0, rx_ring_phys),
-                                            config_q(1, tx_ring_phys),
-                                            config_q(2, event_ring_phys),
-                                        ) {
-                                            (Some(rx_off), Some(tx_off), Some(ev_off)) => {
-                                                ptr::write_volatile(
-                                                    (common_va + 0x14) as *mut u8,
-                                                    15u8,
-                                                );
-                                                Some((rx_off, tx_off, ev_off))
-                                            }
-                                            _ => {
-                                                ptr::write_volatile(
-                                                    (common_va + 0x14) as *mut u8,
-                                                    0u8,
-                                                );
-                                                None
-                                            }
-                                        }
                                     }
                                 }
-                            };
-                            if let Some((rx_notify_off, tx_notify_off, event_notify_off)) = setup_ok
-                            {
-                                let mut state = VirtioVsockPciState {
-                                    bdf: (dev.bus, dev.device, dev.function),
-                                    common_va,
-                                    notify_va,
-                                    dev_va,
-                                    notify_off_mul: caps.notify.extra,
-                                    rx_notify_off,
-                                    tx_notify_off,
-                                    event_notify_off,
-                                    rx_ring_va,
-                                    tx_ring_va,
-                                    event_ring_va,
-                                    rx_buf_phys,
-                                    rx_buf_va,
-                                    tx_buf_phys,
-                                    tx_buf_va,
-                                    event_buf_phys,
-                                    event_buf_va,
-                                    rx_avail_idx: 0,
-                                    rx_last_used_idx: 0,
-                                    tx_avail_idx: 0,
-                                    tx_last_used_idx: 0,
-                                    event_avail_idx: 0,
-                                    event_last_used_idx: 0,
-                                    poisoned: false,
-                                };
-                                for i in 0..VSOCK_RX_SLOTS {
-                                    unsafe {
-                                        state.post_rx_slot(i);
-                                    }
-                                }
-                                for i in 0..VSOCK_EVENT_SLOTS {
-                                    unsafe {
-                                        state.post_event_slot(i);
-                                    }
-                                }
-                                bm_guard.disarm();
-                                *VIRTIO_VSOCK_HW.lock() = Some(state);
-                                VSOCK_HW_ACTIVE.store(true, Ordering::Release);
-                                drivers::virtio_vsock::register_host_transport(Arc::new(
-                                    VirtioVsockPciTransport,
-                                ));
                             }
                         }
+                    };
+                    if let Some((rx_notify_off, tx_notify_off, event_notify_off)) = setup_ok {
+                        let mut state = VirtioVsockPciState {
+                            bdf: (dev.bus, dev.device, dev.function),
+                            common_va,
+                            notify_va,
+                            dev_va,
+                            notify_off_mul: caps.notify.extra,
+                            rx_notify_off,
+                            tx_notify_off,
+                            event_notify_off,
+                            rx_ring_va,
+                            tx_ring_va,
+                            event_ring_va,
+                            rx_buf_phys,
+                            rx_buf_va,
+                            tx_buf_phys,
+                            tx_buf_va,
+                            event_buf_phys,
+                            event_buf_va,
+                            rx_avail_idx: 0,
+                            rx_last_used_idx: 0,
+                            tx_avail_idx: 0,
+                            tx_last_used_idx: 0,
+                            event_avail_idx: 0,
+                            event_last_used_idx: 0,
+                            poisoned: false,
+                        };
+                        for i in 0..VSOCK_RX_SLOTS {
+                            unsafe {
+                                state.post_rx_slot(i);
+                            }
+                        }
+                        for i in 0..VSOCK_EVENT_SLOTS {
+                            unsafe {
+                                state.post_event_slot(i);
+                            }
+                        }
+                        bm_guard.disarm();
+                        *VIRTIO_VSOCK_HW.lock() = Some(state);
+                        VSOCK_HW_ACTIVE.store(true, Ordering::Release);
+                        drivers::virtio_vsock::register_host_transport(Arc::new(
+                            VirtioVsockPciTransport,
+                        ));
                     }
                 }
             }
