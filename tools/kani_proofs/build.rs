@@ -246,6 +246,53 @@ fn run_jump(regs: &[u64; 11], insn: BpfInsn) -> bool {{
     )
 }
 
+/// The verifier's conditional jump, for the small state in `ebpf::jump`.
+fn ebpf_jump(source: &str) -> String {
+    let current_frame = section(
+        source,
+        "    #[inline]\n    fn cur_frame_idx(&self)",
+        "    #[inline]\n    fn is_stack_range_init(&self, frame: usize",
+    );
+    let references = section(
+        source,
+        "    fn release_ringbuf_ref(",
+        "#[inline]\nfn access_size_bytes(",
+    );
+    let width = section(
+        source,
+        "                    let is_64 = class == BPF_JMP;\n                    if op == BPF_EXIT {\n",
+        "                    if op == BPF_EXIT {\n",
+    );
+    let jump = section(
+        source,
+        "                    if !matches!(\n                        op,\n                        BPF_JEQ\n",
+        "                    if let Some(f_st) = fall_opt.take() {\n",
+    );
+    // `references` includes the end of the impl.
+    format!(
+        "impl VerifierState {{
+{current_frame}
+{references}
+/// The states after a jump at `cur_pc`: if it is taken, and if it is not.
+pub fn verify_jump(
+    mut state: VerifierState,
+    insn: BpfInsn,
+    cur_pc: usize,
+    (sub_start, sub_end): (usize, usize),
+    is_imm64_second: [u8; 6],
+) -> Result<[Option<VerifierState>; 2], SyscallError> {{
+    let mut log = ();
+    let class = insn.code & 0x07;
+    let op = insn.code & 0xf0;
+    let src_mode = insn.code & 0x08;
+{width}
+{jump}
+    Ok([taken_opt, fall_opt])
+}}
+"
+    )
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -279,6 +326,7 @@ fn main() {
     let filter = seccomp(&read("../../kernel/seccomp/types.rs"));
     fs::write(out.join("seccomp.rs"), filter).unwrap();
 
-    let ranges = ebpf(&read("../../kernel/kernel_core/ebpf.rs"));
-    fs::write(out.join("ebpf.rs"), ranges).unwrap();
+    let source = read("../../kernel/kernel_core/ebpf.rs");
+    fs::write(out.join("ebpf.rs"), ebpf(&source)).unwrap();
+    fs::write(out.join("ebpf_jump.rs"), ebpf_jump(&source)).unwrap();
 }

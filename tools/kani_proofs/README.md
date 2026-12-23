@@ -50,7 +50,7 @@ must run. The runner fails if one is missing, unlisted, fails or times out.
 | `exec_step_removes_only_cloexec` | Each `exec` step removes one CLOEXEC slot and leaves none behind it |
 | `reclaim_needs_an_unused_table` | Backing memory is reclaimed only when nothing is live or reserved |
 | `fork_copies_a_slot_verbatim` | `fork` copies generation, object, rights, flags and count unchanged |
-| `only_clofork_stops_inheritance`, `fork_inherits_exactly` | A child inherits every capability without CLOFORK, under the same id, and nothing else; if memory is refused it inherits nothing |
+| `only_clofork_stops_inheritance`, `fork_inherits_exactly` | A child inherits every capability without CLOFORK, under the same id, and nothing else; its cached rights are right or marked stale; if memory is refused it inherits nothing |
 | `fork_counts_the_childs_files` | A file-backed capability gets the number of files the child has open for it, and is revoked if there are none; others are left alone |
 | `recycling_clears_the_table` | A table kept for reuse holds nothing of the process that exited |
 
@@ -83,10 +83,12 @@ values, immediates and offsets.
 | Rule | Statement |
 | --- | --- |
 | `number_claims_hold` | After each accepted instruction on numbers (14 operations, 64 and 32 bits), the claimed range contains the value the interpreter computes |
-| `pointer_claims_hold` | A pointer moves by exactly the recorded offset and stays inside its object, or one past its end |
+| `pointer_claims_hold` | A pointer moves by exactly the recorded offset and stays inside its object, or one past its end; its object, size and permissions do not change |
 | `other_pointer_arithmetic_is_refused` | Any other arithmetic on a pointer or an uninitialized register is refused |
 | `r10_is_read_only` | No arithmetic instruction can write the frame pointer |
-| `branch_claims_hold` | A conditional jump never discards the path the interpreter takes, and the narrowed range on that path is still true (11 comparisons, 64 and 32 bits) |
+| `branch_claims_hold` | A conditional jump never discards the path the interpreter takes, the narrowed range on that path is still true, and the jump stays inside the subprogram (11 comparisons, 64 and 32 bits) |
+| `null_checks_are_exact` | A null check makes a pointer usable only on the path where it is not null, with the same object, size and permissions |
+| `other_pointer_comparisons_are_refused` | Any other comparison of a pointer or an uninitialized register is refused |
 | `checked_accesses_are_in_bounds` | The bounds checks accept exactly the accesses that lie inside the object |
 | `stack_reads_need_written_bytes` | A stack read is accepted only if every byte was written before |
 | `loads_stay_inside_the_object`, `stores_stay_inside_the_object`, `register_stores_stay_inside_the_object` | Each accepted load or store touches only the object its pointer refers to, for every offset and object address; loads read only written stack bytes, and stores never reach the context or a read-only map |
@@ -114,6 +116,9 @@ the capability, seccomp or eBPF code, or Nilix, is secure.
   whether the verifier visits every path, and the native code compiler. The
   interpreter is the reference, so a difference between it and the compiled code
   is not found. Loads and stores are proven with a call stack of two frames.
+- **eBPF jumps.** They are checked with two registers in each of two call frames,
+  because the code treats all registers alike. Refusing a program because
+  memory runs out is not modelled.
 - **eBPF stack sizes.** `check_stack_bounds` keeps 32 bits of the size. Its rule
   assumes at most 512 bytes, which its callers check first.
 - **Concurrency.** Kani treats atomics and locks as sequential. Races are out

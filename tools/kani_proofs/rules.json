@@ -38,7 +38,9 @@
       "pointer_claims_hold": ["stack", "ctx", "map_value", "ringbuf", "opaque"],
       "other_pointer_arithmetic_is_refused": [],
       "r10_is_read_only": [],
-      "branch_claims_hold": ["jeq", "jne", "jgt", "jge", "jlt", "jle", "jset", "jsgt", "jsge", "jslt", "jsle"],
+      "branch_claims_hold": ["known_imm", "known_known", "known_range", "range_imm", "range_known", "range_range", "known_imm32", "known_known32", "known_range32", "range_imm32", "range_known32", "range_range32"],
+      "null_checks_are_exact": ["map_value_eq", "map_value_ne", "ringbuf_eq", "ringbuf_ne"],
+      "other_pointer_comparisons_are_refused": ["uninitialized", "stack", "ctx", "map_value", "ringbuf", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf"],
       "checked_accesses_are_in_bounds": [],
       "stack_reads_need_written_bytes": [],
       "loads_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
@@ -190,6 +192,20 @@
       "caught_by": "cap::fork_inherits_exactly::recycled_small"
     },
     {
+      "bug": "the child's cached rights are empty but not marked stale",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            };\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            };\n",
+      "caught_by": "cap::fork_inherits_exactly::private_kept"
+    },
+    {
+      "bug": "the same for a recycled table",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            } else {\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            } else {\n",
+      "caught_by": "cap::fork_inherits_exactly::recycled_fits"
+    },
+    {
       "bug": "fork keeps a capability that the child has no file for",
       "file": "cap/lib.rs",
       "from": "if child_fd_count == 0 {",
@@ -257,14 +273,49 @@
       "file": "kernel_core/ebpf.rs",
       "from": "if !is_64 && umax > u64::from(u32::MAX) {",
       "to": "if false {",
-      "caught_by": "ebpf::branch_claims_hold::jeq"
+      "caught_by": "ebpf::branch_claims_hold::range_imm32"
     },
     {
       "bug": "\"less or equal\" excludes the equal value",
       "file": "kernel_core/ebpf.rs",
       "from": "let taken = mk(umin, umax.min(c));",
       "to": "let taken = mk(umin, umax.min(c.saturating_sub(1)));",
-      "caught_by": "ebpf::branch_claims_hold::jle"
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "moving a pointer makes a read-only map writable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "off: new_off,\n                                        can_write,\n",
+      "to": "off: new_off,\n                                        can_write: true,\n",
+      "caught_by": "ebpf::pointer_claims_hold::map_value"
+    },
+    {
+      "bug": "a jump compares with a negative constant as if it were positive",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm))",
+      "to": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm as u32))",
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "a null check makes the pointer usable on the wrong path",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if op == BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "to": "if op != BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "caught_by": "ebpf::null_checks_are_exact::map_value_eq"
+    },
+    {
+      "bug": "a null check of one ring buffer record makes all of them usable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if matches!(*r, RegState::PtrToRingbufMemOrNull { ref_id: id, .. } if id == ref_id)",
+      "to": "if matches!(*r, RegState::PtrToRingbufMemOrNull { .. })",
+      "caught_by": "ebpf::null_checks_are_exact::ringbuf_ne"
+    },
+    {
+      "bug": "a program may compare a pointer with a number",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !dst_state.is_scalar() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "to": "if false {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "caught_by": "ebpf::other_pointer_comparisons_are_refused::stack"
     },
     {
       "bug": "an access may end one byte past its object",
