@@ -11329,17 +11329,17 @@ impl Vfs {
     }
 
     /// Rollback helper for `AF_UNIX` `bind(2)` — unlink `input` ONLY if
-    /// the directory entry still refers to `expected_ino`. If another task has
+    /// the directory entry still matches the device and inode. If another task has
     /// already removed or replaced the path with a different inode, leave it
     /// untouched and return `Ok(())`.
     pub fn unlink_if_ino_at(
         &self,
         dirfd: i32,
         input: &str,
-        expected_ino: u64,
+        expected: kernel_core::unix_socket::FsSocketKey,
     ) -> Result<(), FsError> {
         let context = OperationContext::current()?;
-        self.unlink_if_ino_at_with_context(context, dirfd, input, expected_ino)
+        self.unlink_if_ino_at_with_context(context, dirfd, input, expected)
     }
 
     pub fn unlink_if_ino_at_for_process(
@@ -11347,11 +11347,11 @@ impl Vfs {
         process: &kernel_core::process::ProcessArc,
         dirfd: i32,
         input: &str,
-        expected_ino: u64,
+        expected: kernel_core::unix_socket::FsSocketKey,
     ) -> Result<(), FsError> {
         let pid = process.lock().pid;
         let context = OperationContext::from_process(pid, Arc::clone(process), None)?;
-        self.unlink_if_ino_at_with_context(context, dirfd, input, expected_ino)
+        self.unlink_if_ino_at_with_context(context, dirfd, input, expected)
     }
 
     fn unlink_if_ino_at_with_context(
@@ -11359,7 +11359,7 @@ impl Vfs {
         context: OperationContext,
         dirfd: i32,
         input: &str,
-        expected_ino: u64,
+        expected: kernel_core::unix_socket::FsSocketKey,
     ) -> Result<(), FsError> {
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let plan_locks = |locks: &mut path::ViewLock<'_>| {
@@ -11396,7 +11396,7 @@ impl Vfs {
                 Err(FsError::NotFound) => return Ok(()),
                 Err(e) => return Err(e),
             };
-        if victim.ino() != expected_ino {
+        if victim.fs_id() != expected.dev || victim.ino() != expected.ino {
             return Ok(());
         }
         lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
@@ -11415,7 +11415,7 @@ impl Vfs {
             parent
                 .mount
                 .fs
-                .unlink(&parent.inode, &name, expected_ino, Some(false), &mutation)?;
+                .unlink(&parent.inode, &name, expected.ino, Some(false), &mutation)?;
             topology::notify_unlocked_mutation();
             return Ok(());
         }
@@ -11440,7 +11440,11 @@ impl Vfs {
                 Err(e) => return Err(e),
             }
         };
-        if !current.same(&parent) || current_name != name || current_victim.ino() != expected_ino {
+        if !current.same(&parent)
+            || current_name != name
+            || current_victim.fs_id() != expected.dev
+            || current_victim.ino() != expected.ino
+        {
             return Ok(());
         }
         if self.covered_in_any_namespace(&current_victim) {
@@ -11454,7 +11458,7 @@ impl Vfs {
             &current.mount.fs,
             current.inode.ino(),
             &name,
-            expected_ino,
+            expected.ino,
             false,
         );
         drop(current_victim);
@@ -11462,7 +11466,7 @@ impl Vfs {
         current
             .mount
             .fs
-            .unlink(&current.inode, &name, expected_ino, Some(false), &mutation)
+            .unlink(&current.inode, &name, expected.ino, Some(false), &mutation)
     }
 
     pub fn create_at(
@@ -18434,6 +18438,40 @@ mod tests {
         let sub_fs = RamFs::try_new().unwrap();
         vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/sub", sub_fs)
             .unwrap();
+        // A failed bind must not remove a replacement on another filesystem
+        // just because the inode number matches.
+        let socket = vfs
+            .create_trusted("/sub/test.sock", FileMode::socket(0o700))
+            .unwrap();
+        let key = kernel_core::unix_socket::FsSocketKey {
+            dev: socket.fs_id(),
+            ino: socket.ino(),
+        };
+        let rollback = |expected| {
+            vfs.unlink_if_ino_at_with_context(
+                context_at(&vfs, "/", "/", 0),
+                -100,
+                "/sub/test.sock",
+                expected,
+            )
+        };
+        rollback(kernel_core::unix_socket::FsSocketKey {
+            dev: key.dev ^ 1,
+            ..key
+        })
+        .unwrap();
+        let ctx = context_at(&vfs, "/", "/", 0);
+        assert_eq!(
+            lookup(&vfs, "/sub/test.sock", &ctx).unwrap().inode.ino(),
+            key.ino
+        );
+        rollback(key).unwrap();
+        assert!(matches!(
+            lookup(&vfs, "/sub/test.sock", &ctx),
+            Err(FsError::NotFound)
+        ));
+        drop(socket);
+
         let file = vfs
             .create_trusted("/sub/probe.txt", FileMode::regular(0o644))
             .unwrap();
