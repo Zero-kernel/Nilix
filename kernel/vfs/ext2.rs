@@ -21232,12 +21232,10 @@ impl Ext2Inode {
             return;
         }
         let inode_id = self.cache_id;
-        let mut next = start / PAGE_SIZE as u64;
-        while let Some(page) =
-            PAGE_CACHE.next_inode_page(inode_id, next, (end - 1) / PAGE_SIZE as u64)
-        {
+        let first = start / PAGE_SIZE as u64;
+        let last = (end - 1) / PAGE_SIZE as u64;
+        for page in PAGE_CACHE.inode_pages(inode_id, first, last) {
             let page_index = page.index;
-            next = page_index + 1;
             let _io_lock = page.lock_io();
             if !page.is_uptodate() {
                 continue;
@@ -25311,24 +25309,10 @@ impl Inode for Ext2Inode {
         if self.cache_id != 0 && block_off != Some(offset) {
             let start_pg = offset / PAGE_SIZE as u64;
             let last_pg = (cur_size - 1) / PAGE_SIZE as u64;
-            let mut next_pg = start_pg;
-            while let Some(page) = PAGE_CACHE.next_inode_page(self.cache_id, next_pg, last_pg) {
-                let pg_idx = page.index;
-                let dirty = page.is_dirty();
-                page.put();
-                if dirty {
-                    cache_off = Some(if pg_idx == start_pg {
-                        offset
-                    } else {
-                        pg_idx.saturating_mul(PAGE_SIZE as u64)
-                    });
-                    break;
-                }
-                let Some(n) = pg_idx.checked_add(1) else {
-                    break;
-                };
-                next_pg = n;
-            }
+            cache_off = PAGE_CACHE
+                .inode_pages(self.cache_id, start_pg, last_pg)
+                .find(|page| page.is_dirty())
+                .map(|page| offset.max(page.index.saturating_mul(PAGE_SIZE as u64)));
         }
         let data_off = match (block_off, cache_off) {
             (Some(a), Some(b)) => a.min(b),
