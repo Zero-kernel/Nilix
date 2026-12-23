@@ -9,10 +9,11 @@ for Rust, on the kernel's real source, which `build.rs` reads at build time:
   and fast-allow code. Two edits make these provable: multiplication and
   division return arbitrary values, and the loop over 512 syscall numbers runs
   for one arbitrary number. Both cover at least every real behaviour.
-- From `kernel/kernel_core/ebpf.rs`, the verifier's arithmetic, branch and bounds
-  checks, and the interpreter's arithmetic and jumps. The match arms are lifted
-  unchanged into functions of their own. Multiplication, division and remainder
-  return arbitrary values, but the same value for the same inputs.
+- From `kernel/kernel_core/ebpf.rs`, the verifier's arithmetic, branch, load and
+  store checks, and the interpreter's code for the same instructions. The match
+  arms are lifted into functions of their own, with two edits: multiplication,
+  division and remainder return arbitrary values, but the same value for the same
+  inputs; and loads and stores record the access instead of performing it.
 
 Each edit must match exactly once, so a change to these seams stops the build.
 
@@ -84,6 +85,8 @@ values, immediates and offsets.
 | `branch_claims_hold` | A conditional jump never discards the path the interpreter takes, and the narrowed range on that path is still true (11 comparisons, 64 and 32 bits) |
 | `checked_accesses_are_in_bounds` | The bounds checks accept exactly the accesses that lie inside the object |
 | `stack_reads_need_written_bytes` | A stack read is accepted only if every byte was written before |
+| `loads_stay_inside_the_object`, `stores_stay_inside_the_object`, `register_stores_stay_inside_the_object` | Each accepted load or store touches only the object its pointer refers to, for every offset and object address; loads read only written stack bytes, and stores never reach the context or a read-only map |
+| `unsafe_accesses_are_refused` | A base that is a number, may be null, or is not a data pointer is refused; so is loading into the frame pointer or storing a pointer |
 
 ## What is not proven
 
@@ -101,10 +104,11 @@ the capability, seccomp or eBPF code, or Nilix, is secure.
   leaves out multiplication, division and remainder.
 - **The limit of 65535 slots.** Growth just below it takes a path that no rule
   reaches.
-- **eBPF.** The rules cover one instruction at a time. Not covered: loads and
-  stores as a whole, helper calls, maps, subprograms, loops, whether the verifier
-  visits every path, and the native code compiler. The interpreter is the
-  reference, so a difference between it and the compiled code is not found.
+- **eBPF.** The rules cover one instruction at a time. Not covered: helper calls,
+  how long a map value or ring buffer record stays valid, subprograms, loops,
+  whether the verifier visits every path, and the native code compiler. The
+  interpreter is the reference, so a difference between it and the compiled code
+  is not found. Loads and stores are proven with a call stack of two frames.
 - **eBPF stack sizes.** `check_stack_bounds` keeps 32 bits of the size. Its rule
   assumes at most 512 bytes, which its callers check first.
 - **Concurrency.** Kani treats atomics and locks as sequential. Races are out

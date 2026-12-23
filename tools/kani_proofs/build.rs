@@ -130,6 +130,7 @@ fn ebpf(source: &str) -> String {
             "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum RegState {",
             "struct VerifierState {",
         ),
+        ("fn access_size_bytes(", "#[inline]\nfn verify_log_write("),
         (
             "fn check_stack_bounds(",
             "/// Find the subprogram `(subprog_idx, start_pc, end_pc)`",
@@ -166,6 +167,28 @@ fn ebpf(source: &str) -> String {
             replace_exactly(2, code, &from, &format!("agreed::{to}({a}, {b})\n"));
         }
     }
+    let frames = section(
+        source,
+        "    #[inline]\n    fn cur_frame_idx(&self)",
+        "    fn alloc_ringbuf_ref(",
+    );
+    let verify_memory = section(
+        source,
+        "                BPF_LDX => {\n                    if (insn.code & 0xe0) != BPF_MEM || insn.imm != 0 {\n                        verify_log_write(",
+        "                BPF_ALU | BPF_ALU64 => {\n                    let is_64 = class == BPF_ALU64;\n                    if insn.dst_reg == 10 {\n                        verify_log_write(",
+    );
+    let mut run_memory = section(
+        source,
+        "\n            BPF_LDX => {\n                let addr = (regs[src] as i64)",
+        "\n            BPF_ALU64 => {\n",
+    );
+    // Record each access instead of performing it, so a rule can judge it.
+    for (from, to) in [
+        ("core::ptr::read_unaligned(", "memory.read("),
+        ("core::ptr::write_unaligned(", "memory.write("),
+    ] {
+        replace_exactly(4, &mut run_memory, from, to);
+    }
     // `continue` ends the instruction in both originals, hence the one-pass loops.
     format!(
         "{types}
@@ -190,6 +213,25 @@ fn run_alu(regs: &mut [u64; 11], insn: BpfInsn) {{
         match class {{{run_alu}
             _ => unreachable!(),
         }}
+    }}
+}}
+impl VerifierState {{
+{frames}}}
+fn verify_memory(state: &mut VerifierState, insn: BpfInsn) -> Result<(), SyscallError> {{
+    let mut log = ();
+    let class = insn.code & 0x07;
+    match class {{
+{verify_memory}
+        _ => unreachable!(),
+    }}
+    Ok(())
+}}
+fn run_memory(regs: &mut [u64; 11], insn: BpfInsn, memory: &mut Memory) {{
+    let class = insn.code & 0x07;
+    let (dst, src) = (insn.dst_reg as usize, insn.src_reg as usize);
+    let mut pc = 0usize;
+    match class {{{run_memory}
+        _ => unreachable!(),
     }}
 }}
 fn run_jump(regs: &[u64; 11], insn: BpfInsn) -> bool {{

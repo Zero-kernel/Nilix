@@ -38,7 +38,11 @@
       "r10_is_read_only": [],
       "branch_claims_hold": ["jeq", "jne", "jgt", "jge", "jlt", "jle", "jset", "jsgt", "jsge", "jslt", "jsle"],
       "checked_accesses_are_in_bounds": [],
-      "stack_reads_need_written_bytes": []
+      "stack_reads_need_written_bytes": [],
+      "loads_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
+      "stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
+      "register_stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
+      "unsafe_accesses_are_refused": ["uninitialized", "known_number", "unknown_number", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf", "missing_frame", "other_modes", "load_into_frame_pointer", "store_of_a_pointer"]
     }
   },
   "slow": ["seccomp::linux_fast_allow_agrees_with_the_filter::len4"],
@@ -252,6 +256,62 @@
       "from": "_ => RegState::scalar_range(0, full_max),\n                        }",
       "to": "_ => RegState::scalar_range(0, eff_umax),\n                        }",
       "caught_by": "ebpf::number_claims_hold::mul64"
+    },
+    {
+      "bug": "a program may read stack bytes that it never wrote",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !state.is_stack_range_init(frame, eff, size) {\n                                verify_log_write(&mut log, \"ebpf: read of uninitialized stack\\n\");",
+      "to": "if false {\n                                verify_log_write(&mut log, \"ebpf: read of uninitialized stack\\n\");",
+      "caught_by": "ebpf::loads_stay_inside_the_object::own_stack_8"
+    },
+    {
+      "bug": "a context load is checked without the offset in the instruction",
+      "file": "kernel_core/ebpf.rs",
+      "from": "check_range_bounds(eff, size, BPF_STATIC_CTX_SIZE)?;",
+      "to": "check_range_bounds(off, size, BPF_STATIC_CTX_SIZE)?;",
+      "caught_by": "ebpf::loads_stay_inside_the_object::ctx_4"
+    },
+    {
+      "bug": "a program may write to a read-only map",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !can_write {\n                                verify_log_write(\n                                    &mut log,\n                                    \"ebpf: store to read-only map value rejected\\n\",",
+      "to": "if false {\n                                verify_log_write(\n                                    &mut log,\n                                    \"ebpf: store to read-only map value rejected\\n\",",
+      "caught_by": "ebpf::stores_stay_inside_the_object::map_value_8"
+    },
+    {
+      "bug": "a store to the caller's stack marks the wrong frame as written",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if let Some(f) = self.frames.get_mut(frame) {",
+      "to": "if let Some(f) = self.frames.last_mut() {",
+      "caught_by": "ebpf::stores_stay_inside_the_object::caller_stack_2"
+    },
+    {
+      "bug": "a two-byte load is tracked as one byte",
+      "file": "kernel_core/ebpf.rs",
+      "from": "2 => u64::from(u16::MAX),",
+      "to": "2 => u64::from(u8::MAX),",
+      "caught_by": "ebpf::loads_stay_inside_the_object::ringbuf_2"
+    },
+    {
+      "bug": "the interpreter ignores the offset of a store",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let addr = (regs[dst] as i64).wrapping_add(i64::from(insn.off)) as usize;",
+      "to": "let addr = regs[dst] as usize;",
+      "caught_by": "ebpf::stores_stay_inside_the_object::ringbuf_1"
+    },
+    {
+      "bug": "a program may use a pointer that can be null",
+      "file": "kernel_core/ebpf.rs",
+      "from": "verify_log_write(&mut log, \"ebpf: dereference of nullable pointer\\n\");\n                            return Err(SyscallError::EACCES);",
+      "to": "verify_log_write(&mut log, \"ebpf: dereference of nullable pointer\\n\");",
+      "caught_by": "ebpf::unsafe_accesses_are_refused::maybe_null_map_value"
+    },
+    {
+      "bug": "a program may store a kernel address where user space can read it",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !state.cur().regs[insn.src_reg as usize].is_scalar() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: STX requires",
+      "to": "if !state.cur().regs[insn.src_reg as usize].is_init() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: STX requires",
+      "caught_by": "ebpf::unsafe_accesses_are_refused::store_of_a_pointer"
     }
   ]
 }
