@@ -3048,7 +3048,7 @@ fn sys_clone_with_extra(
             let child_files = Arc::clone(&child.files);
             for desc in child_files.lock().fd_table.values() {
                 if let Some(cid) = desc.cap_id() {
-                    child.capability_increment_refcount(cid);
+                    let _ = child.capability_increment_refcount(cid);
                 }
             }
         }

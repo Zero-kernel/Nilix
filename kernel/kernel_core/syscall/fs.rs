@@ -487,32 +487,15 @@ pub(super) fn sys_fcntl(
                 }
                 let min_fd = arg as i32;
 
-                // Get the source fd
-                let cloned_desc = proc
-                    .get_fd(fd)
-                    .ok_or(SyscallError::EBADF)?
-                    .try_clone_box()
-                    .map_err(|_| SyscallError::ENOMEM)?;
-                let cid = cloned_desc.cap_id();
-                // One Process transaction chooses the lowest non-published and
-                // non-reserved fd >= min_fd, admits both retained containers,
-                // charges files.max, and publishes CLOEXEC atomically.
-                let new_fd = match proc.allocate_fd_from_with_cloexec(
-                    cloned_desc,
+                // One FilesTable transaction clones the descriptor, acquires its
+                // capability refcount before publication, charges files.max, and
+                // installs the FD + CLOEXEC marker atomically.
+                let new_fd = proc.dup_fd_from_with_cloexec(
+                    fd,
                     min_fd,
                     cmd == F_DUPFD_CLOEXEC,
-                ) {
-                    Ok(fd) => fd,
-                    Err(rejected) => {
-                        rejected_fd = Some(rejected);
-                        return Err(SyscallError::EMFILE);
-                    }
-                };
-                // U.S3-A3 FIX: bump the shared CapEntry refcount for the installed
-                // copy only after publication succeeds.
-                if let Some(cid) = cid {
-                    proc.capability_increment_refcount(cid);
-                }
+                    &mut rejected_fd,
+                )?;
 
                 Ok(new_fd as usize)
             });
@@ -3717,8 +3700,11 @@ where
             } else {
                 None
             };
+            // Acquire the existing pipe's capability refcount strictly BEFORE
+            // publishing the FD so a sibling close() cannot observe an
+            // unreferenced descriptor or race revocation between lookup and bump.
             if let Some(cid) = existing_pipe_cap {
-                proc.capability_lookup(cid)
+                proc.capability_increment_refcount(cid)
                     .map_err(|_| SyscallError::EBADF)?;
             }
             let grant = if mode & S_IFMT == 0o100000
@@ -3750,9 +3736,6 @@ where
             };
             let pty_ep = descriptor.pty_endpoint();
             let fd = commit_fd(&mut proc, descriptor);
-            if let Some(cid) = existing_pipe_cap {
-                proc.capability_increment_refcount(cid);
-            }
             (fd, grant, pty_ep)
         };
         if let Some(grant) = grant {
@@ -3830,18 +3813,19 @@ where
         } else {
             None
         };
+        // Acquire existing pipe refcount and install any reserved capability
+        // strictly BEFORE `commit_fd` (which is infallible) so a sibling
+        // thread closing the new FD immediately after publication sees the
+        // live capability slot and never leaks it.
         if let Some(cid) = existing_pipe_cap {
-            if proc.capability_lookup(cid).is_err() {
+            if proc.capability_increment_refcount(cid).is_err() {
                 drop(prepared_cap);
                 return Err(SyscallError::EBADF);
             }
         }
+        let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
         let pty_ep = descriptor.pty_endpoint();
         let fd = commit_fd(&mut proc, descriptor);
-        if let Some(cid) = existing_pipe_cap {
-            proc.capability_increment_refcount(cid);
-        }
-        let grant = prepared_cap.map(|(reservation, entry)| reservation.install(entry));
         (fd, grant, pty_ep)
     };
     if let Some(grant) = grant {
@@ -5415,25 +5399,7 @@ pub(super) fn sys_dup(oldfd: i32, entry_proc: Option<&ProcessArc>) -> SyscallRes
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let mut dup_in_proc = |proc_arc: &ProcessArc| -> SyscallResult {
         let mut proc = proc_arc.lock();
-
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
-            Ok(fd) => fd,
-            Err(rejected) => {
-                // Defer drop strictly outside both PCB lock and `PROCESS_TABLE.read()`.
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        // U.S3-A3 FIX: bump CapEntry refcount under the already-held Process lock.
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let newfd = proc.dup_fd_from_with_cloexec(oldfd, 0, false, &mut rejected_fd)?;
         Ok(newfd as usize)
     };
     let res = if let Some(proc_arc) = entry_proc {
@@ -5477,25 +5443,7 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let mut dup2_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
-        if newfd >= proc.effective_fd_limit() {
-            return Err(SyscallError::EBADF);
-        }
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let displaced = match proc.replace_fd_charged_with_cloexec(newfd, cloned, false) {
-            Ok(displaced) => displaced,
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let displaced = proc.dup_fd_replace_with_cloexec(oldfd, newfd, false, &mut rejected_fd)?;
         let tgid = proc.tgid;
         let detach = if epoll_active {
             displaced.as_ref().and_then(|d| {
@@ -5509,7 +5457,7 @@ pub(super) fn sys_dup2(oldfd: i32, newfd: i32, entry_proc: Option<&ProcessArc>) 
         };
         Ok((displaced, detach, tgid))
     };
-    let outcome = if let Some(proc_arc) = entry_proc {
+    let outcome: Result<_, SyscallError> = if let Some(proc_arc) = entry_proc {
         dup2_in_proc(proc_arc)
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -5562,27 +5510,12 @@ pub(super) fn sys_dup3(
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let mut dup3_in_proc = |proc_arc: &ProcessArc| {
         let mut proc = proc_arc.lock();
-        if newfd >= proc.effective_fd_limit() {
-            return Err(SyscallError::EBADF);
-        }
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let removed =
-            match proc.replace_fd_charged_with_cloexec(newfd, cloned, flags & O_CLOEXEC != 0) {
-                Ok(removed) => removed,
-                Err(rejected) => {
-                    rejected_fd = Some(rejected);
-                    return Err(SyscallError::EMFILE);
-                }
-            };
-
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let removed = proc.dup_fd_replace_with_cloexec(
+            oldfd,
+            newfd,
+            flags & O_CLOEXEC != 0,
+            &mut rejected_fd,
+        )?;
 
         let tgid = proc.tgid;
         let detach = if epoll_active {
@@ -5597,7 +5530,7 @@ pub(super) fn sys_dup3(
         };
         Ok((removed, detach, tgid))
     };
-    let outcome = if let Some(proc_arc) = entry_proc {
+    let outcome: Result<_, SyscallError> = if let Some(proc_arc) = entry_proc {
         dup3_in_proc(proc_arc)
     } else {
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -8657,22 +8590,7 @@ pub(super) fn sys_dup_fast_on_cpu(
     }
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let res = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let newfd = match proc.allocate_fd_with_cloexec(cloned, false) {
-            Ok(fd) => fd,
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let newfd = proc.dup_fd_from_with_cloexec(oldfd, 0, false, &mut rejected_fd)?;
         Ok(newfd as usize)
     })?;
     drop(rejected_fd);
@@ -8791,25 +8709,8 @@ pub(super) fn sys_dup_target_fast_on_cpu(
     }
     let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
     let outcome = crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
-        if newfd >= proc.effective_fd_limit() {
-            return Err(SyscallError::EBADF);
-        }
-        let cloned = proc
-            .get_fd(oldfd)
-            .ok_or(SyscallError::EBADF)?
-            .try_clone_box()
-            .map_err(|_| SyscallError::ENOMEM)?;
-        let cid = cloned.cap_id();
-        let displaced = match proc.replace_fd_charged_with_cloexec(newfd, cloned, cloexec) {
-            Ok(d) => d,
-            Err(rejected) => {
-                rejected_fd = Some(rejected);
-                return Err(SyscallError::EMFILE);
-            }
-        };
-        if let Some(cid) = cid {
-            proc.capability_increment_refcount(cid);
-        }
+        let displaced =
+            proc.dup_fd_replace_with_cloexec(oldfd, newfd, cloexec, &mut rejected_fd)?;
         let owner_tgid = proc.tgid;
         let detach = if epoll_active {
             displaced.as_ref().and_then(|d| {

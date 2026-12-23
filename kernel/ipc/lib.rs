@@ -360,11 +360,10 @@ fn pipe_create_callback(
             .expect("prepared write descriptor")
             .finalize(write_handle.take().expect("private write handle"));
 
-        proc.install_reserved_fd_pair(read_fd, read_descriptor, write_fd, write_descriptor);
-
-        // Both descriptor publications are complete and all remaining work is
-        // allocation-free. Publish both reserved capabilities, then audit both
-        // grants while their credential authorization tokens are still owned.
+        // Publish both reserved capabilities strictly BEFORE installing the
+        // pipe FDs (which is infallible) so a concurrent sibling close() or
+        // fork() can never observe published pipe FDs whose CapIds are absent
+        // from CapTable.
         let read_grant = read_capability.install(cap::CapEntry::new(
             cap::CapObject::Pipe(cap::Pipe {
                 pipe_id,
@@ -379,6 +378,7 @@ fn pipe_create_callback(
             }),
             cap::CapRights::WRITE,
         ));
+        proc.install_reserved_fd_pair(read_fd, read_descriptor, write_fd, write_descriptor);
         let audited_read_cap = read_grant.audit();
         let audited_write_cap = write_grant.audit();
         debug_assert_eq!(audited_read_cap, read_cap);
