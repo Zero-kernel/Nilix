@@ -4206,9 +4206,9 @@ pub fn reclaim_for_page_fault_bounded(pid: ProcessId, fault_addr: usize) -> bool
 /// `GLOBAL_BUDDY`) with interrupts enabled (`IF=1`) after a `#PF` physical frame
 /// allocation returned `AllocError::Exhausted`.
 ///
-/// Returns `true` iff physical pages were actually reclaimed or freed so the
-/// caller may safely retry the faulting instruction without risking an infinite
-/// retry loop under genuine unrecoverable OOM.
+/// Returns `true` after reclaim or when the allocator observes that memory
+/// pressure has cleared. Waiting for a deferred exit is bounded independently
+/// of the instruction retry limit.
 pub fn reclaim_for_page_fault() -> bool {
     const MAX_PF_RECLAIM_ROUNDS: usize = 6;
 
@@ -4236,13 +4236,35 @@ pub fn reclaim_for_page_fault() -> bool {
         }
     }
 
-    // Final OOM-killer fallback when clean page cache, slabs, and swap yielded 0 pages.
-    mm::oom_killer::on_allocation_failure(1);
-    mm::oom_killer::poll_and_handle_oom();
-    let free_after = mm::buddy_allocator::free_and_total_pages_fast()
-        .map(|(free, _)| free)
-        .unwrap_or(0);
-    free_after > free_before
+    // The allocator only posts a fatal exit. On this lock-free path we
+    // can give it CPU time without burning additional fault retry slots.
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let tgid = crate::process::current_tgid().unwrap_or(pid);
+    let start = crate::time::monotonic_ns();
+    mm::oom_killer::wait_for_progress(
+        tgid,
+        || {
+            mm::oom_killer::on_allocation_failure(1);
+            mm::oom_killer::poll_and_handle_oom()
+        },
+        || {
+            mm::buddy_allocator::free_and_total_pages_fast()
+                .is_some_and(|(free, _)| free > free_before)
+        },
+        || {
+            crate::process::is_pending_irq_kill(pid)
+                || crate::process::try_with_process_ref(pid, |arc| {
+                    arc.try_lock()
+                        .is_some_and(|p| p.needs_exit_progress() || p.thread_group.is_oom_killed())
+                })
+                .flatten()
+                .unwrap_or(false)
+        },
+        || crate::time::monotonic_ns().saturating_sub(start),
+        crate::scheduler_hook::force_reschedule,
+    )
 }
 
 struct SharedFaultFrameAllocator<'a> {
@@ -5063,6 +5085,23 @@ pub fn handle_elf_demand_page_fault(
             if !still_valid {
                 InstallOutcome::Retry
             } else {
+                // Clear UNFAULTED before installing any demand-file PTE while
+                // `mm` is held so munmap/mprotect/IMA always observe resident pages.
+                if matches!(
+                    demand_source,
+                    DemandSource::PrivateFile { .. } | DemandSource::SharedFile { .. }
+                ) {
+                    let mut cleared_unfaulted = false;
+                    if let Some((&mb, slot)) = mm.mmap_regions.range_mut(..=page_base).next_back() {
+                        if page_base < mb.saturating_add(slot.len()) && slot.is_unfaulted() {
+                            slot.clear_unfaulted();
+                            cleared_unfaulted = true;
+                        }
+                    }
+                    if cleared_unfaulted {
+                        mm.mark_vma_dirty();
+                    }
+                }
                 let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
                 if prot_write {
                     flags |= PageTableFlags::WRITABLE;

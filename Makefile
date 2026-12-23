@@ -1621,6 +1621,18 @@ fuzz-qemu-parallel: build-fuzz-qemu-deps fuzz-qemu-seeds
 		-rss_limit_mb=4096 \
 		-print_final_stats=1
 
+# Kani proofs over production source (tools/kani_proofs/README.md).
+# KANI_RULE selects the rules whose name contains the text.
+.PHONY: kani kani-watch kani-mutations
+kani:
+	python3 tools/kani_proofs/run.py --rule "$(KANI_RULE)"
+
+kani-watch:
+	python3 tools/kani_proofs/run.py --watch --rule "$(KANI_RULE)"
+
+kani-mutations:
+	python3 tools/kani_proofs/run.py --mutations
+
 # List all available cargo-fuzz targets
 fuzz-list:
 	@echo "=== Available Cargo-Fuzz Targets ==="

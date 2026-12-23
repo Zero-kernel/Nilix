@@ -144,6 +144,8 @@ pub enum AuditError {
     Disabled,
     /// Missing capability to read/export the audit log (CAP_AUDIT_READ)
     AccessDenied,
+    /// Authorization check encountered transient credential-writer contention
+    Contended,
     /// HMAC key too small (below MIN_HMAC_KEY_SIZE)
     KeyTooSmall,
     /// HMAC key too large
