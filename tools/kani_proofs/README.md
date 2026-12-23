@@ -4,7 +4,8 @@ These proofs run [Kani](https://model-checking.github.io/kani/), a model checker
 for Rust, on the kernel's real source, which `build.rs` reads at build time:
 
 - `kernel/cap/lib.rs` and `types.rs`, without crate-level attributes and two
-  `extern crate` lines.
+  `extern crate` lines. The one direct allocator call goes through
+  `src/model.rs`, so that it can fail.
 - From `kernel/seccomp/types.rs`, the filter language, validators, interpreters
   and fast-allow code. Two edits make these provable: multiplication and
   division return arbitrary values, and the loop over 512 syscall numbers runs
@@ -28,7 +29,7 @@ make kani-mutations                        # plant known bugs; each must be caug
 ## What is proven
 
 Rules are in `src/*/proofs.rs`; `rules.json` lists every rule and case that
-must run. The runner fails if one is missing, fails or times out.
+must run. The runner fails if one is missing, unlisted, fails or times out.
 
 ### Capability table (`cap`)
 
@@ -37,8 +38,9 @@ must run. The runner fails if one is missing, fails or times out.
 | `a_new_table_is_valid`, `a_new_charged_table_is_valid` | A new table satisfies the table invariant |
 | `revoke_kills_the_id` | A revoked capability never resolves again |
 | `allocate_never_revives_an_old_id` | Reusing a slot does not bring an old id back |
-| `delegation_only_restricts` | Delegation never adds rights, never drops a flag, and refuses `NOXFER` and namespace capabilities |
+| `delegation_only_restricts` | Delegation never adds rights, drops a flag or reaches another object, and refuses `NOXFER` and namespace capabilities |
 | `reservation_is_invisible` | A reserved id is new and does not resolve before install |
+| `a_vector_is_ready_or_refused` | New backing memory has the room asked for, or the caller learns that the ledger or the allocator refused |
 | `growth_is_all_or_nothing` | If memory is refused at any point while the table grows, nothing changes |
 | `install_publishes_only_the_reservation` | Install publishes exactly the reserved id and entry |
 | `cancel_publishes_nothing` | Cancel returns the slot and publishes nothing |
@@ -47,14 +49,16 @@ must run. The runner fails if one is missing, fails or times out.
 | `ambient_check_is_exact` | The cached `has_rights` answer equals a full table scan |
 | `exec_step_removes_only_cloexec` | Each `exec` step removes one CLOEXEC slot and leaves none behind it |
 | `reclaim_needs_an_unused_table` | Backing memory is reclaimed only when nothing is live or reserved |
-| `fork_copies_a_slot_verbatim` | `fork` copies generation, rights, flags and count unchanged |
+| `fork_copies_a_slot_verbatim` | `fork` copies generation, object, rights, flags and count unchanged |
 | `only_clofork_stops_inheritance`, `fork_inherits_exactly` | A child inherits every capability without CLOFORK, under the same id, and nothing else; if memory is refused it inherits nothing |
 | `fork_counts_the_childs_files` | A file-backed capability gets the number of files the child has open for it, and is revoked if there are none; others are left alone |
 | `recycling_clears_the_table` | A table kept for reuse holds nothing of the process that exited |
 
 Most of these are inductive: they start from **any** table that satisfies the
 invariant, run one operation, and prove the invariant still holds. They
-therefore cover operation sequences of any length.
+therefore cover operation sequences of any length. They also compare what an
+arbitrary other id stands for (object, rights, flags and count) before and
+after, so an operation cannot affect an unrelated capability.
 
 ### Seccomp filters (`seccomp`)
 
@@ -64,7 +68,7 @@ instruction pointer.
 | Rule | Statement |
 | --- | --- |
 | `accepted_native_filter_ends_in_its_own_ret`, `accepted_linux_filter_ends_in_its_own_ret` | An accepted filter always stops, never runs past its end, and returns through one of its own `RET`s (4 instructions) |
-| `native_fast_allow_agrees_with_the_filter`, `linux_fast_allow_agrees_with_the_filter` | The fast path allows a syscall only if the full filter allows it for all arguments (native: 4 and 5 instructions; Linux: 3, and 4 in the slow run) |
+| `native_fast_allow_agrees_with_the_filter`, `linux_fast_allow_agrees_with_the_filter`, `linux_fast_allow_agrees_for_four_instructions` | The fast path allows a syscall only if the full filter allows it for all arguments (native: 4 and 5 instructions; Linux: 3, and 4 in the slow run) |
 | `fast_allow_bits_are_independent` | Setting one fast-allow bit changes no other |
 | `only_the_allow_action_allows` | A Linux return value allows only through `SECCOMP_RET_ALLOW` |
 | `data_loads_read_the_right_word` | Each load returns the word Linux defines at that offset, and refuses bad offsets |
@@ -94,8 +98,9 @@ A green run means these rules hold within these limits. It does not mean that
 the capability, seccomp or eBPF code, or Nilix, is secure.
 
 - **Table size.** Tables have 3 slots, or 2 for `ambient_check_is_exact` and the
-  rules for `fork` and recycling. The growth path is covered from 3 slots only.
-  Larger tables are not covered.
+  rules for `fork` and recycling. The growth path is covered from 3 slots only,
+  with and without spare capacity. The other rules start without spare capacity,
+  except that `fork` also reuses a table. Larger tables are not covered.
 - **Filter length.** Filters have 3 to 5 instructions. Longer filters are not
   covered, and neither are filter stacking, pledge, installation or user
   notification.

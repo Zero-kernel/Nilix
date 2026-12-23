@@ -8,7 +8,8 @@
       "allocate_never_revives_an_old_id": ["free1", "free2", "free3"],
       "delegation_only_restricts": ["endpoint_1", "endpoint_2", "socket_1", "socket_2", "namespace_1", "namespace_2"],
       "reservation_is_invisible": ["free1", "free2", "free3"],
-      "growth_is_all_or_nothing": ["full_yy", "full_nyy", "full_ynyy", "full_nn", "full_nyn", "full_ynn", "full_ynyn", "reserved_yy", "reserved_ynyn"],
+      "a_vector_is_ready_or_refused": [],
+      "growth_is_all_or_nothing": ["full_yy", "full_nyy", "full_ynyy", "full_nn", "full_nyn", "full_ynn", "full_ynyn", "reserved_yy", "reserved_ynyn", "room", "room_reserved", "slots_room_y", "slots_room_ny", "slots_room_nn", "free_room_y", "free_room_ny", "free_room_nn"],
       "install_publishes_only_the_reservation": ["free0", "free1", "free2"],
       "cancel_publishes_nothing": ["free0", "free1", "free2"],
       "increment_needs_a_live_id": ["free0", "free1", "free2"],
@@ -26,7 +27,8 @@
       "accepted_native_filter_ends_in_its_own_ret": [],
       "accepted_linux_filter_ends_in_its_own_ret": [],
       "native_fast_allow_agrees_with_the_filter": ["len4", "len5"],
-      "linux_fast_allow_agrees_with_the_filter": ["len3", "len4"],
+      "linux_fast_allow_agrees_with_the_filter": ["len3"],
+      "linux_fast_allow_agrees_for_four_instructions": [],
       "fast_allow_bits_are_independent": [],
       "only_the_allow_action_allows": [],
       "data_loads_read_the_right_word": []
@@ -45,7 +47,7 @@
       "unsafe_accesses_are_refused": ["uninitialized", "known_number", "unknown_number", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf", "missing_frame", "other_modes", "load_into_frame_pointer", "store_of_a_pointer"]
     }
   },
-  "slow": ["seccomp::linux_fast_allow_agrees_with_the_filter::len4"],
+  "slow": ["seccomp::linux_fast_allow_agrees_for_four_instructions"],
   "mutations": [
     {
       "bug": "a revoked slot can be found by an old id (generation ignored)",
@@ -102,6 +104,34 @@
       "from": "            .reserved_allocations\n            .checked_add(1)\n            .ok_or(CapError::OutOfMemory)?;",
       "to": "            .reserved_allocations\n            .checked_add(1)\n            .ok_or(CapError::OutOfMemory)?;\n        self.reserved_allocations = next_reserved;",
       "caught_by": "cap::growth_is_all_or_nothing::full_nn"
+    },
+    {
+      "bug": "delegation reaches another object",
+      "file": "cap/lib.rs",
+      "from": "let source_object = source_entry.object.clone();",
+      "to": "let mut source_object = source_entry.object.clone();\n        if let CapObject::Endpoint(id) = &mut source_object {\n            *id ^= 1;\n        }",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "revoking a capability changes its neighbour",
+      "file": "cap/lib.rs",
+      "from": "let old_slot = self.slots[index].take().unwrap();",
+      "to": "let old_slot = self.slots[index].take().unwrap();\n                if let Some(Some(next)) = self.slots.get_mut(index + 1) {\n                    next.entry.flags |= CapFlags::NOXFER;\n                }",
+      "caught_by": "cap::revoke_kills_the_id::free1"
+    },
+    {
+      "bug": "the free list does not grow if the slots have room",
+      "file": "cap/lib.rs",
+      "from": "let needs_free = self.free.capacity() < new_len;",
+      "to": "let needs_free = needs_slots;",
+      "caught_by": "cap::growth_is_all_or_nothing::slots_room_y"
+    },
+    {
+      "bug": "a failed allocation is ignored",
+      "file": "cap/lib.rs",
+      "from": "        .try_reserve_exact(capacity)\n        .map_err(|_| CapError::OutOfMemory)?;",
+      "to": "        .try_reserve_exact(capacity)\n        .ok();",
+      "caught_by": "cap::a_vector_is_ready_or_refused"
     },
     {
       "bug": "a Linux filter without a final RET is accepted",
