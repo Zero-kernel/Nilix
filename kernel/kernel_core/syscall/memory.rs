@@ -437,6 +437,38 @@ mod res_2_mremap_tests {
                 Err(SyscallError::EINVAL)
             );
         }
+
+        // The same VMA claim and chunk accounting serve mlock and MCL_CURRENT.
+        // Never re-enable the untouched shortcut when the next allocation fails.
+        use super::{
+            MlockPopulation, MmapEntry, MMAP_REGION_FLAG_LAZY_ANON, MMAP_REGION_FLAG_UNFAULTED,
+        };
+        use x86_64::{structures::paging::PhysFrame, PhysAddr};
+        const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
+        let mut entry = MmapEntry::from_len_flags(
+            (CHUNK + 1) * 0x1000,
+            MMAP_REGION_FLAG_LAZY_ANON | MMAP_REGION_FLAG_UNFAULTED,
+        );
+        entry.claim_for_mlock();
+        assert!(entry.is_pending_mprotect() && !entry.is_unfaulted());
+        let mut progress = MlockPopulation::default();
+        let table = PhysFrame::containing_address(PhysAddr::new(0x4000));
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        progress
+            .finish_anon_chunk(CHUNK, alloc::vec![table], Ok(()))
+            .unwrap();
+        // No successful completion for this VMA, but the first chunk is live.
+        entry.clear_pending_mprotect();
+        assert!(!entry.has_transient() && !entry.is_unfaulted() && !entry.is_mlocked());
+        assert_eq!(progress.anon_pages, CHUNK);
+        assert_eq!(progress.pt_frames.as_slice(), &[table]);
+        // A page-table allocation may also fail after a partial second chunk.
+        let next = PhysFrame::containing_address(PhysAddr::new(0x5000));
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let rc = progress.finish_anon_chunk(1, alloc::vec![next], Err(SyscallError::ENOMEM));
+        assert_eq!(rc, Err(SyscallError::ENOMEM));
+        assert_eq!(progress.anon_pages, CHUNK + 1);
+        assert_eq!(progress.pt_frames.as_slice(), &[table, next]);
     }
 
     #[test]
@@ -2665,6 +2697,15 @@ impl MmapEntry {
     #[inline]
     pub fn set_pending_mprotect(&mut self) {
         self.0 |= MMAP_REGION_FLAG_PENDING_MPROTECT;
+    }
+
+    /// Retire the untouched fast path under the mm lock, before any
+    /// population attempt. A later allocation failure can leave live PTEs.
+    fn claim_for_mlock(&mut self) {
+        self.set_pending_mprotect();
+        if self.is_lazy_anon() {
+            self.clear_unfaulted();
+        }
     }
 
     /// Clear PENDING_MPROTECT in place, preserving every other bit.
@@ -14680,21 +14721,71 @@ fn evict_map_fixed_overlaps(
     Ok(())
 }
 
+/// The mappings outlive a failed mlock. Both callers keep the ledger across
+/// every VMA, including the last, partially installed chunk.
+#[derive(Default)]
+struct MlockPopulation {
+    anon_pages: usize,
+    pt_frames: vec::Vec<x86_64::structures::paging::PhysFrame>,
+    unledgered_pt_frames: usize,
+}
+
+impl MlockPopulation {
+    /// Fold the recorder outside PT_LOCK before propagating a mapping error.
+    fn finish_anon_chunk(
+        &mut self,
+        mapped: usize,
+        tables: vec::Vec<x86_64::structures::paging::PhysFrame>,
+        result: Result<(), SyscallError>,
+    ) -> Result<(), SyscallError> {
+        self.anon_pages = self.anon_pages.saturating_add(mapped);
+        if self.pt_frames.try_reserve(tables.len()).is_ok() {
+            self.pt_frames.extend(tables);
+        } else {
+            self.unledgered_pt_frames = self.unledgered_pt_frames.saturating_add(tables.len());
+        }
+        result
+    }
+
+    /// Called once under the process and mm locks on both success and failure.
+    /// The anonymous VMA already owns its data charge. Only the page tables
+    /// need an additional cgroup charge.
+    fn account(&self, mm: &mut crate::process::MmState, cgroup_id: cgroup::CgroupId) {
+        mm.lazy_anon_resident_bytes = mm
+            .lazy_anon_resident_bytes
+            .saturating_add((self.anon_pages as u64).saturating_mul(0x1000));
+        let count = self
+            .pt_frames
+            .len()
+            .saturating_add(self.unledgered_pt_frames);
+        if count == 0 {
+            return;
+        }
+        cgroup::charge_memory_forced(cgroup_id, (count as u64).saturating_mul(0x1000));
+        mm.record_pt_charge(&self.pt_frames);
+        if self.unledgered_pt_frames > 0 {
+            let bytes = (self.unledgered_pt_frames as u64).saturating_mul(0x1000);
+            mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_add(bytes);
+            mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(bytes);
+            mm.pt_ledger_authoritative = true;
+        }
+    }
+}
+
 /// Populate any absent pages inside `[base, base + len)` with freshly zeroed
 /// frames (used by `sys_mlock` / `sys_mlockall(MCL_CURRENT)` on lazy anonymous VMAs).
 fn populate_absent_pages_in_range(
     base: usize,
     len: usize,
     page_flags: x86_64::structures::paging::PageTableFlags,
-) -> Result<(usize, vec::Vec<x86_64::structures::paging::PhysFrame>), SyscallError> {
+    progress: &mut MlockPopulation,
+) -> Result<(), SyscallError> {
     use mm::page_table::with_current_manager;
     use x86_64::structures::paging::{Page, PhysFrame};
     use x86_64::VirtAddr;
 
     const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
     let total_pages = len / 0x1000;
-    let mut newly_mapped = 0usize;
-    let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
     let mut cursor = 0usize;
 
     while cursor < total_pages {
@@ -14762,7 +14853,6 @@ fn populate_absent_pages_in_range(
                             return Err(SyscallError::ENOMEM);
                         }
                         next_frame += 1;
-                        newly_mapped += 1;
                     }
                     unused_start = next_frame;
                     Ok(())
@@ -14771,11 +14861,9 @@ fn populate_absent_pages_in_range(
             if unused_start < staged_len {
                 mm::buddy_allocator::free_physical_pages_batch(&staged[unused_start..staged_len]);
             }
-            let chunk_pt = recorder.take_pt_frames();
-            if all_pt_frames.try_reserve(chunk_pt.len()).is_ok() {
-                all_pt_frames.extend(chunk_pt);
-            }
-            map_res?;
+            // The consumed prefix contains precisely the newly installed
+            // frames, even when a concurrent fault filled some offsets.
+            progress.finish_anon_chunk(unused_start, recorder.take_pt_frames(), map_res)?;
         }
 
         cursor += batch;
@@ -14784,7 +14872,7 @@ fn populate_absent_pages_in_range(
         }
     }
 
-    Ok((newly_mapped, all_pt_frames))
+    Ok(())
 }
 
 /// Populate absent pages of a demand-paged `MAP_PRIVATE` file VMA `[base, base + len)`
@@ -15905,15 +15993,13 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
 
         // Claim covered VMAs while we swap in and fault absent lazy pages outside locks.
         for (_, slot) in mm.mmap_regions.range_mut(start..end) {
-            slot.set_pending_mprotect();
+            slot.claim_for_mlock();
         }
         drop(mm);
         (mm_arc, lazy_targets, file_targets)
     };
 
-    let mut populated_pages = 0usize;
-    let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
-    let mut unledgered_pt_frames = 0usize;
+    let mut progress = MlockPopulation::default();
     let mut pop_err: Option<SyscallError> = None;
 
     if !onfault && crate::swap::has_active_swap() {
@@ -15931,19 +16017,10 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                 pflags |= PageTableFlags::NO_EXECUTE;
             }
-            match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
-                Ok((mapped, pt_frames)) => {
-                    populated_pages = populated_pages.saturating_add(mapped);
-                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
-                        pt_frames_total.extend(pt_frames);
-                    } else {
-                        unledgered_pt_frames = unledgered_pt_frames.saturating_add(pt_frames.len());
-                    }
-                }
-                Err(e) => {
-                    pop_err = Some(e);
-                    break;
-                }
+            if let Err(e) = populate_absent_pages_in_range(vma_base, vma_len, pflags, &mut progress)
+            {
+                pop_err = Some(e);
+                break;
             }
         }
     }
@@ -15965,8 +16042,8 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
                 vma_len,
                 fr,
                 pflags,
-                &mut pt_frames_total,
-                &mut unledgered_pt_frames,
+                &mut progress.pt_frames,
+                &mut progress.unledgered_pt_frames,
                 &mut installed,
             );
             file_newly_installed = file_newly_installed.saturating_add(installed);
@@ -15991,41 +16068,17 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
                 .private_file_resident_pages
                 .saturating_sub(file_prev_resident as u32);
         }
-        if populated_pages > 0 {
-            mm.lazy_anon_resident_bytes = mm
-                .lazy_anon_resident_bytes
-                .saturating_add((populated_pages as u64).saturating_mul(0x1000));
-        }
-        let total_pt_count = pt_frames_total.len().saturating_add(unledgered_pt_frames);
-        if total_pt_count > 0 {
-            let pt_bytes = (total_pt_count as u64).saturating_mul(0x1000);
-            cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
-            if !pt_frames_total.is_empty() {
-                mm.record_pt_charge(&pt_frames_total);
-            }
-            if unledgered_pt_frames > 0 {
-                let unledgered_bytes = (unledgered_pt_frames as u64).saturating_mul(0x1000);
-                mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_add(unledgered_bytes);
-                mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(unledgered_bytes);
-                mm.pt_ledger_authoritative = true;
-            }
-        }
+        progress.account(&mut mm, proc.cgroup_id);
 
         if let Some(err) = pop_err {
             for (_, slot) in mm.mmap_regions.range_mut(start..end) {
                 slot.clear_pending_mprotect();
-                if populated_pages > 0 && slot.is_lazy_anon() {
-                    slot.clear_unfaulted();
-                }
             }
             Err(err)
         } else {
             let mut newly_locked = 0u64;
             for (_, slot) in mm.mmap_regions.range_mut(start..end) {
                 slot.clear_pending_mprotect();
-                if slot.is_lazy_anon() {
-                    slot.clear_unfaulted();
-                }
                 if !slot.is_mlocked() {
                     newly_locked = newly_locked.saturating_add(slot.len() as u64);
                     *slot = slot.with_mlocked();
@@ -16469,26 +16522,24 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
 
         for &(rb, _) in &swap_targets {
             if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
-                slot.set_pending_mprotect();
+                slot.claim_for_mlock();
             }
         }
         for &(rb, _, _) in &lazy_targets {
             if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
-                slot.set_pending_mprotect();
+                slot.claim_for_mlock();
             }
         }
         for &(rb, _, _, _) in &file_targets {
             if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
-                slot.set_pending_mprotect();
+                slot.claim_for_mlock();
             }
         }
         drop(mm);
         (mm_arc, swap_targets, lazy_targets, file_targets)
     };
 
-    let mut populated_pages = 0usize;
-    let mut pt_frames_total: vec::Vec<x86_64::structures::paging::PhysFrame> = vec::Vec::new();
-    let mut unledgered_pt_frames = 0usize;
+    let mut progress = MlockPopulation::default();
     let mut pop_err: Option<SyscallError> = None;
 
     for &(vma_base, vma_len) in &swap_targets {
@@ -16507,19 +16558,10 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
             if (vma_flags & MMAP_REGION_FLAG_PROT_EXEC) == 0 {
                 pflags |= PageTableFlags::NO_EXECUTE;
             }
-            match populate_absent_pages_in_range(vma_base, vma_len, pflags) {
-                Ok((mapped, pt_frames)) => {
-                    populated_pages = populated_pages.saturating_add(mapped);
-                    if pt_frames_total.try_reserve(pt_frames.len()).is_ok() {
-                        pt_frames_total.extend(pt_frames);
-                    } else {
-                        unledgered_pt_frames = unledgered_pt_frames.saturating_add(pt_frames.len());
-                    }
-                }
-                Err(e) => {
-                    pop_err = Some(e);
-                    break;
-                }
+            if let Err(e) = populate_absent_pages_in_range(vma_base, vma_len, pflags, &mut progress)
+            {
+                pop_err = Some(e);
+                break;
             }
         }
     }
@@ -16541,8 +16583,8 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                 vma_len,
                 fr,
                 pflags,
-                &mut pt_frames_total,
-                &mut unledgered_pt_frames,
+                &mut progress.pt_frames,
+                &mut progress.unledgered_pt_frames,
                 &mut installed,
             );
             file_newly_installed = file_newly_installed.saturating_add(installed);
@@ -16567,25 +16609,7 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                 .private_file_resident_pages
                 .saturating_sub(file_prev_resident as u32);
         }
-        if populated_pages > 0 {
-            mm.lazy_anon_resident_bytes = mm
-                .lazy_anon_resident_bytes
-                .saturating_add((populated_pages as u64).saturating_mul(0x1000));
-        }
-        let total_pt_count = pt_frames_total.len().saturating_add(unledgered_pt_frames);
-        if total_pt_count > 0 {
-            let pt_bytes = (total_pt_count as u64).saturating_mul(0x1000);
-            cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
-            if !pt_frames_total.is_empty() {
-                mm.record_pt_charge(&pt_frames_total);
-            }
-            if unledgered_pt_frames > 0 {
-                let unledgered_bytes = (unledgered_pt_frames as u64).saturating_mul(0x1000);
-                mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_add(unledgered_bytes);
-                mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(unledgered_bytes);
-                mm.pt_ledger_authoritative = true;
-            }
-        }
+        progress.account(&mut mm, proc.cgroup_id);
 
         for &(rb, _) in &swap_targets {
             if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
@@ -16595,9 +16619,6 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         for &(rb, _, _) in &lazy_to_populate {
             if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
                 slot.clear_pending_mprotect();
-                if populated_pages > 0 && slot.is_lazy_anon() {
-                    slot.clear_unfaulted();
-                }
             }
         }
         for &(rb, _, _, _) in &file_to_populate {
