@@ -764,6 +764,9 @@ pub fn run_ext2_mutation_scratch_self_test() {
             inode_cache: WeakArcCache::new(),
             orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
             orphan_retry: AtomicBool::new(false),
+            orphan_retry_epoch: AtomicU64::new(0),
+            orphan_scan_epoch: AtomicU64::new(0),
+            orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -6595,6 +6598,9 @@ pub fn run_ext2_inode_cache_self_test() {
         inode_cache: WeakArcCache::new(),
         orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
         orphan_retry: AtomicBool::new(false),
+        orphan_retry_epoch: AtomicU64::new(0),
+        orphan_scan_epoch: AtomicU64::new(0),
+        orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
         meta_lock: Mutex::new(()),
         journal: Mutex::new(None),
         has_journal: AtomicBool::new(false),
@@ -8773,6 +8779,14 @@ pub struct Ext2Fs {
     orphan_lock: Mutex<namespace::OrphanIndex>,
     /// A dropped dispatch or contended reaper needs the next explicit sync.
     orphan_retry: AtomicBool,
+    /// Monotonic counter bumped on every overflow or retryable reaper failure
+    /// so a concurrent release cannot be cleared by a finishing scan pass.
+    orphan_retry_epoch: AtomicU64,
+    /// Epoch of the active resumable scan pass across `orphan_lock`.
+    orphan_scan_epoch: AtomicU64,
+    /// Resumable scan cursor across `orphan_lock` links when searching for a
+    /// closed orphan behind open chain heads.
+    orphan_scan_cursor: core::sync::atomic::AtomicU32,
     /// Serialize metadata updates requiring read-modify-write
     meta_lock: Mutex<()>,
     /// Validated internal JBD2 journal. `None` is rigorously read-only: no
@@ -8983,6 +8997,9 @@ impl Ext2Fs {
             inode_cache: WeakArcCache::new(),
             orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
             orphan_retry: AtomicBool::new(false),
+            orphan_retry_epoch: AtomicU64::new(0),
+            orphan_scan_epoch: AtomicU64::new(0),
+            orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -11130,9 +11147,20 @@ impl Ext2Fs {
                 let delta = units
                     .checked_mul(intent.file_block)
                     .ok_or(FsError::Invalid)?;
+                let old_size = if kind == EXT2_S_IFREG {
+                    ((old.size_high_or_dir_acl as u64) << 32) | u64::from(old.size_lo)
+                } else {
+                    u64::from(old.size_lo)
+                };
+                let new_size = if kind == EXT2_S_IFREG {
+                    ((new.size_high_or_dir_acl as u64) << 32) | u64::from(new.size_lo)
+                } else {
+                    u64::from(new.size_lo)
+                };
                 if old.blocks_lo.checked_sub(delta) != Some(new.blocks_lo)
-                    || old.size_lo != new.size_lo
-                    || old.size_high_or_dir_acl != new.size_high_or_dir_acl
+                    || new_size > old_size
+                    || (kind != EXT2_S_IFREG
+                        && old.size_high_or_dir_acl != new.size_high_or_dir_acl)
                 {
                     return Err(FsError::Invalid);
                 }
@@ -19949,6 +19977,10 @@ impl FileSystem for Ext2Fs {
 struct ReclaimSlice {
     left: usize,
     restart: bool,
+    /// Optional range-local progress metric (e.g. lowest freed logical block
+    /// in a `punch_hole` range) so concurrent allocations outside the target
+    /// range do not trigger false stall aborts.
+    progress_metric: Option<u64>,
 }
 
 impl ReclaimSlice {
@@ -19956,7 +19988,15 @@ impl ReclaimSlice {
         Self {
             left: 4,
             restart: false,
+            progress_metric: None,
         }
+    }
+
+    fn note_progress_floor(&mut self, value: u64) {
+        self.progress_metric = Some(match self.progress_metric {
+            Some(prev) => prev.min(value),
+            None => value,
+        });
     }
 
     fn take(&mut self) -> bool {
@@ -19986,9 +20026,11 @@ impl ReclaimSlice {
             if !slice.restart {
                 return Ok(());
             }
-            let blocks = inode.raw.read().blocks_lo;
-            if low.is_none_or(|previous| blocks < previous) {
-                low = Some(blocks);
+            let metric = slice
+                .progress_metric
+                .unwrap_or_else(|| u64::from(inode.raw.read().blocks_lo));
+            if low.is_none_or(|previous| metric < previous) {
+                low = Some(metric);
                 stalled = 0;
             } else {
                 stalled += 1;
@@ -21872,9 +21914,13 @@ impl Ext2Inode {
         }
         *raw_guard = next_raw;
         self.discard_dirty_from_locked(fs, new_size);
-        self.size.store(new_size, Ordering::Release);
+        self.sync_dirty_ts_after_metadata_change(next_raw.ctime);
+        let prev_size = self.size.swap(new_size, Ordering::AcqRel);
         let (low, high) = (old_size.min(new_size), old_size.max(new_size));
         self.zero_cached_range(low, high, new_size < old_size);
+        if prev_size > high {
+            self.zero_cached_range(high.max(new_size), prev_size, true);
+        }
         match result {
             Ok(()) => Ok(()),
             Err(failure) => Err(failure.error),
@@ -22078,6 +22124,7 @@ impl Ext2Inode {
                     }
                 }
                 if !slice.take() {
+                    slice.note_progress_floor(u64::from(edge.logical));
                     return Ok(());
                 }
                 if edge.level == 0 && fs.block_size as usize == PAGE_SIZE {
@@ -25760,6 +25807,9 @@ mod barrier_tests {
             inode_cache: WeakArcCache::new(),
             orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
             orphan_retry: AtomicBool::new(false),
+            orphan_retry_epoch: AtomicU64::new(0),
+            orphan_scan_epoch: AtomicU64::new(0),
+            orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -28359,7 +28409,7 @@ mod ext2_fastpath_tests {
             "rule target number must stay reserved"
         );
         drop(domain);
-        fs.reap_orphans().unwrap();
+        fs.reap_orphans(false).unwrap();
         let recycled = {
             let topology = crate::topology::write();
             fs.create(
@@ -28942,7 +28992,7 @@ mod ext2_fastpath_tests {
             fs.unlink(&root, "a.sock", old.ino, Some(false), &topology.setup(0, 0))
                 .unwrap();
         }
-        fs.reap_orphans().unwrap();
+        fs.reap_orphans(false).unwrap();
         let second = socket(52);
         let b = create("b.sock");
         let new = key(&b);
@@ -28963,7 +29013,7 @@ mod ext2_fastpath_tests {
         assert_eq!(client.peer_cred(), Some(cred(52)));
         close_unix_socket(first.id);
         assert!(lookup_unix_by_fs_key(old).is_none());
-        fs.reap_orphans().unwrap();
+        fs.reap_orphans(false).unwrap();
         assert_eq!(create("c.sock").ino(), old.ino);
         close_unix_socket(client.id);
         close_unix_socket(second.id);

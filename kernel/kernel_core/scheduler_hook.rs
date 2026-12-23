@@ -685,7 +685,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     if claimed_bits & DEFERRED_BIT_IPC_RETIREMENT != 0 {
         crate::ipc_namespace::drain_ipc_retirements();
     }
-    if claimed_bits & DEFERRED_BIT_ORPHAN_DISPATCH != 0 {
+    if claimed_bits & (DEFERRED_BIT_ORPHAN_DISPATCH | DEFERRED_BIT_PERIODIC_TICK) != 0 {
         if let Some(dispatch) = ORPHAN_DISPATCH.get() {
             dispatch();
         }

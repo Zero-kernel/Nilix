@@ -1249,17 +1249,14 @@ impl ExtentTxBuilder {
     }
 
     /// Stage the inode table block as the final home (`index == count - 1`) and
-    /// commit atomically through JBD2 (`commit_metadata_transaction_with_data`).
-    #[allow(clippy::too_many_arguments)]
-    fn commit_with_inode(
-        mut self,
+    /// preflight journal / nojournal checkpoint capacity before any on-disk
+    /// ordered-data write occurs.
+    fn stage_inode_preflight(
+        &mut self,
         fs: &Ext2Fs,
-        journal: &mut Ext2Journal,
-        inode_no: u32,
+        journal: &Ext2Journal,
         inode_target: InodeWriteTarget,
-        raw_guard: &mut Ext2InodeRaw,
         new_raw: &Ext2InodeRaw,
-        ordered_data: Option<(u32, &[u8])>,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
         fs.read_physical_block(inode_target.block, scratch.block_mut())?;
@@ -1273,7 +1270,6 @@ impl ExtentTxBuilder {
         // Preflight the staged metadata block count (+ descriptor + commit) against
         // journal capacity before invoking the transactional writer so a too-small
         // journal fails cleanly with `NotSupported` without poisoning `io_faulted`.
-        // Skip under `-o nojournal`, which bypasses the redo ring entirely.
         if !fs.nojournal {
             let needed = u32::try_from(self.count)
                 .ok()
@@ -1282,8 +1278,26 @@ impl ExtentTxBuilder {
             if needed.is_none_or(|end| end > journal.max_len) {
                 return Err(FsError::NotSupported);
             }
+        } else {
+            fs.pending_checkpoint
+                .lock()
+                .prepare_slots(&self.homes[..self.count])?;
         }
+        Ok(())
+    }
 
+    /// Commit a previously staged inode transaction with zero heap allocation.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_inode(
+        self,
+        fs: &Ext2Fs,
+        journal: &mut Ext2Journal,
+        inode_no: u32,
+        raw_guard: &mut Ext2InodeRaw,
+        new_raw: &Ext2InodeRaw,
+        ordered_data: Option<(u32, &[u8])>,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
         let used_bytes = self.count * self.block_size;
         let plan = ExtentJournalPlan {
             inode_number: inode_no,
@@ -1328,6 +1342,32 @@ impl ExtentTxBuilder {
                 Err(failure.error)
             }
         }
+    }
+
+    /// Stage the inode table block as the final home (`index == count - 1`) and
+    /// commit atomically through JBD2 (`commit_metadata_transaction_with_data`).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_with_inode(
+        mut self,
+        fs: &Ext2Fs,
+        journal: &mut Ext2Journal,
+        inode_no: u32,
+        inode_target: InodeWriteTarget,
+        raw_guard: &mut Ext2InodeRaw,
+        new_raw: &Ext2InodeRaw,
+        ordered_data: Option<(u32, &[u8])>,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<(), FsError> {
+        self.stage_inode_preflight(fs, journal, inode_target, new_raw, scratch)?;
+        self.commit_staged_inode(
+            fs,
+            journal,
+            inode_no,
+            raw_guard,
+            new_raw,
+            ordered_data,
+            scratch,
+        )
     }
 }
 
@@ -2162,6 +2202,9 @@ impl Ext2Fs {
 
         let first_freed: u64 = new_size.div_ceil(block_size);
         let first_data = self.superblock.read().first_data_block;
+        let mut disk_size = old_size;
+        let mut cached_upper = prev_logical.max(old_size);
+        let mut committed_any_step = false;
 
         // Remove bounded rightmost data runs and empty external extent nodes.
         loop {
@@ -2319,11 +2362,19 @@ impl Ext2Fs {
                         };
                         encode_extent(&mut leaf_post, last, updated);
                     }
+                    let first_freed_blk = ext_end - u64::from(count);
+                    let step_size = disk_size
+                        .min(first_freed_blk.saturating_mul(block_size))
+                        .max(new_size);
                     let mut next_raw = *raw_guard;
                     next_raw.blocks_lo = next_raw
                         .blocks_lo
                         .checked_sub(freed_units)
                         .ok_or(FsError::Invalid)?;
+                    next_raw.size_lo = step_size as u32;
+                    next_raw.size_high_or_dir_acl = (step_size >> 32) as u32;
+                    next_raw.mtime = ts;
+                    next_raw.ctime = ts;
                     let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
                     tx.stage_block_free(self, freed_phys, u32::from(count), scratch)?;
                     tx.stage_home(lb, &leaf_pre, &leaf_post)?;
@@ -2340,6 +2391,16 @@ impl Ext2Fs {
                     );
                     if raw_guard.blocks_lo != before {
                         inode.publish_freed_run(self, ext_end, count);
+                        inode.discard_dirty_from_locked(self, step_size);
+                        inode.sync_dirty_ts_after_metadata_change(ts);
+                        let prev_size = inode.size.swap(step_size, Ordering::AcqRel);
+                        let clear_end = cached_upper.max(prev_size);
+                        if clear_end > step_size {
+                            inode.zero_cached_range(step_size, clear_end, true);
+                        }
+                        cached_upper = step_size;
+                        disk_size = step_size;
+                        committed_any_step = true;
                     }
                     result?;
                     continue;
@@ -2379,12 +2440,20 @@ impl Ext2Fs {
                     };
                     encode_extent(&mut root_buf, last, updated);
                 }
+                let first_freed_blk = ext_end - u64::from(count);
+                let step_size = disk_size
+                    .min(first_freed_blk.saturating_mul(block_size))
+                    .max(new_size);
                 let mut next_raw = *raw_guard;
                 write_root_bytes(&mut next_raw, &root_buf);
                 next_raw.blocks_lo = next_raw
                     .blocks_lo
                     .checked_sub(freed_units)
                     .ok_or(FsError::Invalid)?;
+                next_raw.size_lo = step_size as u32;
+                next_raw.size_high_or_dir_acl = (step_size >> 32) as u32;
+                next_raw.mtime = ts;
+                next_raw.ctime = ts;
                 let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
                 tx.stage_block_free(self, freed_phys, u32::from(count), scratch)?;
                 let before = raw_guard.blocks_lo;
@@ -2400,58 +2469,95 @@ impl Ext2Fs {
                 );
                 if raw_guard.blocks_lo != before {
                     inode.publish_freed_run(self, ext_end, count);
+                    inode.discard_dirty_from_locked(self, step_size);
+                    inode.sync_dirty_ts_after_metadata_change(ts);
+                    let prev_size = inode.size.swap(step_size, Ordering::AcqRel);
+                    let clear_end = cached_upper.max(prev_size);
+                    if clear_end > step_size {
+                        inode.zero_cached_range(step_size, clear_end, true);
+                    }
+                    cached_upper = step_size;
+                    disk_size = step_size;
+                    committed_any_step = true;
                 }
                 result?;
             }
         }
 
-        // Ordered-data rule: zero partial tail of the kept final block before shrinking size.
+        // Pre-allocate and stage the final inode transaction AND prepare any
+        // retained partial-block zeroed image BEFORE touching disk so NoMem,
+        // Busy, NotSupported, or VirtIO DMA precommit failure never corrupts
+        // bytes below the preserved EOF.
+        let need_final_tx = disk_size != new_size || !committed_any_step;
+        let mut tail_buf = None;
+        let mut tail_phys = 0u32;
         let offset_in_block = (new_size % block_size) as usize;
-        if offset_in_block != 0 && new_size < old_size {
+        if offset_in_block != 0 && new_size < disk_size {
             let file_block = u32::try_from(new_size / block_size).map_err(|_| FsError::Invalid)?;
             if let Some(phys) = self.map_extent_block(raw_guard, file_block, &[], &[], scratch)? {
-                self.read_block(phys, scratch.block_mut())?;
-                scratch.block_mut()[offset_in_block..].fill(0);
-                if let Err(error) = self
-                    .write_block(phys, scratch.block())
-                    .and_then(|()| self.flush_device())
-                {
-                    self.io_faulted.store(true, Ordering::Release);
-                    return Err(error);
-                }
-                // A retryable allocation failure in the final transaction
-                // leaves the old EOF visible, including this durable zero.
-                inode.zero_cached_range(new_size, first_freed * block_size, false);
+                let mut buf = Ext2BlockBuf::try_new_zeroed(block_size_usize)?;
+                self.read_block(phys, &mut buf)?;
+                buf[offset_in_block..].fill(0);
+                tail_phys = phys;
+                tail_buf = Some(buf);
             }
         }
+        let final_tx = if need_final_tx {
+            let mut next_raw = *raw_guard;
+            next_raw.size_lo = new_size as u32;
+            next_raw.size_high_or_dir_acl = (new_size >> 32) as u32;
+            next_raw.mtime = ts;
+            next_raw.ctime = ts;
+            let mut tx = ExtentTxBuilder::try_new(block_size_usize)?;
+            if self.nojournal {
+                // Flush pending checkpoint first if full so `prepare_slots`
+                // succeeds cleanly before touching the retained block.
+                if let Err(FsError::Busy) = self
+                    .pending_checkpoint
+                    .lock()
+                    .prepare_slots(&[inode_target.block])
+                {
+                    self.checkpoint_pending_journal(journal, scratch)?;
+                }
+            }
+            tx.stage_inode_preflight(self, journal, inode_target, &next_raw, scratch)?;
+            Some((tx, next_raw))
+        } else {
+            None
+        };
 
-        // Publish final size and timestamps atomically through JBD2.
-        let mut next_raw = *raw_guard;
-        next_raw.size_lo = new_size as u32;
-        next_raw.size_high_or_dir_acl = (new_size >> 32) as u32;
-        next_raw.mtime = ts;
-        next_raw.ctime = ts;
-        let tx = ExtentTxBuilder::try_new(block_size_usize)?;
-        let result = tx.commit_with_inode(
-            self,
-            journal,
-            inode.ino as u32,
-            inode_target,
-            raw_guard,
-            &next_raw,
-            None,
-            scratch,
-        );
-        if result.is_err()
-            && (old_size == new_size
-                || raw_guard.size_lo != next_raw.size_lo
-                || raw_guard.size_high_or_dir_acl != next_raw.size_high_or_dir_acl)
-        {
-            return result;
+        // Publish final size, timestamps, and ordered partial-block zeroing
+        // atomically through JBD2 (`ordered_data` writes the zeroed tail block
+        // before the ordering barrier and poisons on mid-write failure).
+        let result = if let Some((tx, next_raw)) = final_tx {
+            let ordered = tail_buf.as_deref().map(|bytes| (tail_phys, bytes));
+            let res = tx.commit_staged_inode(
+                self,
+                journal,
+                inode.ino as u32,
+                raw_guard,
+                &next_raw,
+                ordered,
+                scratch,
+            );
+            if res.is_err()
+                && (disk_size == new_size
+                    || raw_guard.size_lo != next_raw.size_lo
+                    || raw_guard.size_high_or_dir_acl != next_raw.size_high_or_dir_acl)
+            {
+                return res;
+            }
+            res
+        } else {
+            Ok(())
+        };
+        if tail_buf.is_some() {
+            inode.zero_cached_range(new_size, first_freed * block_size, false);
         }
         inode.discard_dirty_from_locked(self, new_size);
-        inode.size.store(new_size, Ordering::Release);
-        let zero_end = old_size.max(prev_logical);
+        inode.sync_dirty_ts_after_metadata_change(ts);
+        let prev_size = inode.size.swap(new_size, Ordering::AcqRel);
+        let zero_end = cached_upper.max(prev_size);
         if zero_end > new_size {
             inode.zero_cached_range(new_size, zero_end, true);
         }
@@ -2572,6 +2678,9 @@ impl Ext2Fs {
             }
 
             if !slice.take() {
+                let rem_blocks = full_end.saturating_sub(cut_start).min(u64::from(u32::MAX));
+                let ext_rem = cut_end.saturating_sub(cut_start).min(u64::from(u32::MAX));
+                slice.note_progress_floor((rem_blocks << 32) | ext_rem);
                 return Ok(());
             }
             let target_blk = u32::try_from(cut_start).map_err(|_| FsError::Invalid)?;
@@ -3430,8 +3539,8 @@ mod tests {
         });
         assert_eq!(
             sequence().wrapping_sub(before),
-            7,
-            "unlink, four runs, size, inode"
+            6,
+            "unlink, four runs with monotonic size, inode"
         );
         assert_eq!(fs.statfs().unwrap().f_bfree, free + 4096);
         assert_eq!(fs.superblock.read().last_orphan, 0);
@@ -3456,8 +3565,9 @@ mod tests {
         });
         assert_eq!(result, Err(FsError::Again));
         file.truncate(4096).unwrap();
-        // Reject only the final inode transaction after the retained block
-        // was zeroed. Old EOF remains valid and the cache must match the disk.
+        // Reject the final inode transaction in preflight BEFORE zeroing the
+        // retained block. Old EOF and original contents must remain intact on
+        // both cache and disk across remount.
         let saved_len = {
             let mut journal = fs.journal.lock();
             let state = journal.as_mut().unwrap();
@@ -3470,7 +3580,7 @@ mod tests {
         assert_eq!(file.stat().unwrap().size, 4096);
         let mut data = [0xff; 16];
         assert_eq!(file.read_at(0, &mut data), Ok(16));
-        assert_eq!(&data, b"EXT4-SEE\0\0\0\0\0\0\0\0");
+        assert_eq!(&data, b"EXT4-SEED-OKAY!!");
         drop(file);
         drop(fs);
         let fs = Ext2Fs::mount(dev).unwrap();
@@ -3492,8 +3602,8 @@ mod tests {
         let after = fs.journal.lock().as_ref().unwrap().next_sequence;
         assert_eq!(
             after.wrapping_sub(before),
-            5,
-            "four runs and size publication"
+            4,
+            "four runs with monotonic size publication"
         );
         assert_eq!(fs.statfs().unwrap().f_bfree, free + 4096);
         assert_eq!(file.stat().unwrap().blocks, 0);
@@ -3511,9 +3621,11 @@ mod tests {
             .lookup(&recovered.root_inode(), "seed.bin")
             .unwrap();
         assert_eq!(seed.stat().unwrap().blocks, 3072 * 8);
+        assert_eq!(seed.stat().unwrap().size, 3072 * 4096);
 
-        // Stop before the next allocation, as on a retryable NoMem. The freed
-        // tail must read as a hole even if writeback runs before the retry.
+        // Stop after one slice, as on a retryable NoMem or yield boundary.
+        // Monotonic i_size shrink must hide the freed tail behind EOF instead
+        // of exposing a zero hole, and writeback must never revive stale data.
         let inode = seed.as_any().downcast_ref::<Ext2Inode>().unwrap();
         let tail = 3000 * 4096;
         let keep = 1000 * 4096;
@@ -3524,6 +3636,7 @@ mod tests {
         let mut slice = ReclaimSlice {
             left: 1,
             restart: false,
+            progress_metric: None,
         };
         inode.truncate_slice(0, false, false, &mut slice).unwrap();
         assert!(slice.restart);
@@ -3532,11 +3645,11 @@ mod tests {
         assert!(recovered.meta_lock.try_lock().is_some());
         assert!(recovered.journal.try_lock().is_some());
         assert_eq!(recovered.dirty_pages_total.load(Ordering::Acquire), 1);
+        assert_eq!(seed.stat().unwrap().size, 2048 * 4096);
         let mut byte = [0xff];
         assert_eq!(seed.read_at(keep, &mut byte), Ok(1));
         assert_eq!(byte, [0x44]);
-        assert_eq!(seed.read_at(tail, &mut byte), Ok(1));
-        assert_eq!(byte, [0]);
+        assert_eq!(seed.read_at(tail, &mut byte), Ok(0));
         seed.flush_buffered().unwrap();
         assert_eq!(recovered.statfs().unwrap().f_bfree, free + 2048);
         drop(seed);
@@ -3545,8 +3658,8 @@ mod tests {
         let seed = recovered
             .lookup(&recovered.root_inode(), "seed.bin")
             .unwrap();
-        assert_eq!(seed.read_at(tail, &mut byte), Ok(1));
-        assert_eq!(byte, [0]);
+        assert_eq!(seed.stat().unwrap().size, 2048 * 4096);
+        assert_eq!(seed.read_at(tail, &mut byte), Ok(0));
         assert_eq!(seed.read_at(keep, &mut byte), Ok(1));
         assert_eq!(byte, [0x44]);
         seed.truncate(0).unwrap();

@@ -219,63 +219,210 @@ impl OrphanIndex {
 /// Record only the mount identity and inode number here. The durable orphan
 /// chain remains authoritative if this bounded queue or the worker is busy.
 const RELEASE_CAPACITY: usize = 128;
+const OVERFLOW_MOUNT_CAPACITY: usize = 16;
 struct ReleasedOrphans {
     entries: [Option<(Weak<Ext2Fs>, u32)>; RELEASE_CAPACITY],
     first: usize,
     len: usize,
+    overflow_mounts: [Option<Weak<Ext2Fs>>; OVERFLOW_MOUNT_CAPACITY],
+    overflow_first: usize,
+    overflow_len: usize,
 }
 
 static RELEASED: Mutex<ReleasedOrphans> = Mutex::new(ReleasedOrphans {
     entries: [const { None }; RELEASE_CAPACITY],
     first: 0,
     len: 0,
+    overflow_mounts: [const { None }; OVERFLOW_MOUNT_CAPACITY],
+    overflow_first: 0,
+    overflow_len: 0,
 });
+static RELEASED_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static WORKER_QUEUED: AtomicBool = AtomicBool::new(false);
 
+enum ReleasedWork {
+    Inode(Weak<Ext2Fs>, u32),
+    OverflowMount(Weak<Ext2Fs>),
+}
+
+enum OrphanScan {
+    Found(u32),
+    Incomplete,
+    PassDone(u64),
+}
+
 impl ReleasedOrphans {
+    fn sync_nonempty(&self) {
+        RELEASED_NONEMPTY.store(self.len != 0 || self.overflow_len != 0, Ordering::Release);
+    }
+
+    fn record_overflow_mount(&mut self, fs: &Arc<Ext2Fs>) {
+        let probe = Arc::downgrade(fs);
+        for offset in 0..self.overflow_len {
+            let idx = (self.overflow_first + offset) % OVERFLOW_MOUNT_CAPACITY;
+            if let Some(existing) = &self.overflow_mounts[idx] {
+                if Weak::ptr_eq(existing, &probe) {
+                    self.sync_nonempty();
+                    return;
+                }
+            }
+        }
+        if self.overflow_len == OVERFLOW_MOUNT_CAPACITY {
+            let mut kept = 0usize;
+            for offset in 0..self.overflow_len {
+                let idx = (self.overflow_first + offset) % OVERFLOW_MOUNT_CAPACITY;
+                if let Some(existing) = self.overflow_mounts[idx].take() {
+                    if existing.strong_count() != 0 {
+                        let dst = (self.overflow_first + kept) % OVERFLOW_MOUNT_CAPACITY;
+                        self.overflow_mounts[dst] = Some(existing);
+                        kept += 1;
+                    }
+                }
+            }
+            self.overflow_len = kept;
+            if self.overflow_len == OVERFLOW_MOUNT_CAPACITY {
+                self.sync_nonempty();
+                return;
+            }
+        }
+        let tail = (self.overflow_first + self.overflow_len) % OVERFLOW_MOUNT_CAPACITY;
+        self.overflow_mounts[tail] = Some(probe);
+        self.overflow_len += 1;
+        self.sync_nonempty();
+    }
+
     fn enqueue(&mut self, fs: &Arc<Ext2Fs>, ino: u32) -> bool {
+        let probe = Arc::downgrade(fs);
+        // Deduplicate by weak pointer identity (never upgrade/drop Arc under lock).
+        for offset in 0..self.len {
+            let idx = (self.first + offset) % RELEASE_CAPACITY;
+            if let Some((owner, queued_ino)) = &self.entries[idx] {
+                if *queued_ino == ino && Weak::ptr_eq(owner, &probe) {
+                    self.sync_nonempty();
+                    return true;
+                }
+            }
+        }
         if self.len == RELEASE_CAPACITY {
-            return false;
+            // Reclaim any slots owned by already-unmounted filesystems before
+            // declaring the queue full.
+            let mut kept = 0usize;
+            for offset in 0..self.len {
+                let idx = (self.first + offset) % RELEASE_CAPACITY;
+                let entry = self.entries[idx].take();
+                if let Some((owner, queued_ino)) = entry {
+                    if owner.strong_count() != 0 {
+                        let dst = (self.first + kept) % RELEASE_CAPACITY;
+                        self.entries[dst] = Some((owner, queued_ino));
+                        kept += 1;
+                    }
+                }
+            }
+            self.len = kept;
+            if self.len == RELEASE_CAPACITY {
+                self.record_overflow_mount(fs);
+                return false;
+            }
         }
         let tail = (self.first + self.len) % RELEASE_CAPACITY;
-        self.entries[tail] = Some((Arc::downgrade(fs), ino));
+        self.entries[tail] = Some((probe, ino));
         self.len += 1;
+        self.sync_nonempty();
         true
     }
 
-    fn pop(&mut self) -> Option<(Weak<Ext2Fs>, u32)> {
-        if self.len == 0 {
-            return None;
+    fn pop_work(&mut self) -> Option<ReleasedWork> {
+        if self.len != 0 {
+            let entry = self.entries[self.first].take();
+            self.first = (self.first + 1) % RELEASE_CAPACITY;
+            self.len -= 1;
+            self.sync_nonempty();
+            return entry.map(|(owner, ino)| ReleasedWork::Inode(owner, ino));
         }
-        let entry = self.entries[self.first].take();
-        self.first = (self.first + 1) % RELEASE_CAPACITY;
-        self.len -= 1;
-        entry
+        if self.overflow_len != 0 {
+            let mount = self.overflow_mounts[self.overflow_first].take();
+            self.overflow_first = (self.overflow_first + 1) % OVERFLOW_MOUNT_CAPACITY;
+            self.overflow_len -= 1;
+            self.sync_nonempty();
+            return mount.map(ReleasedWork::OverflowMount);
+        }
+        self.sync_nonempty();
+        None
     }
 }
 
 /// Process-context callback. Never start a kthread inside an inode destructor
 /// and never issue disk I/O from the deferred progress callback itself.
 pub fn dispatch_released_orphans() {
-    if RELEASED.lock().len == 0 || WORKER_QUEUED.swap(true, Ordering::AcqRel) {
+    if !RELEASED_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let queue = RELEASED.lock();
+        if queue.len == 0 && queue.overflow_len == 0 {
+            queue.sync_nonempty();
+            return;
+        }
+    }
+    if WORKER_QUEUED.swap(true, Ordering::AcqRel) {
         return;
     }
     if kernel_core::workqueue::schedule_work(reap_one, 0).is_err() {
-        // A later release can retry dispatch. Explicit sync and mount recovery
-        // visit the durable chain independently of this optimization.
+        // Leave RELEASED_NONEMPTY true and clear WORKER_QUEUED so the next
+        // periodic tick or drop retries dispatch without holding any Arc here.
         WORKER_QUEUED.store(false, Ordering::Release);
     }
 }
 
 fn reap_one(_: usize) {
-    let entry = RELEASED.lock().pop();
-    if let Some((owner, ino)) = entry {
-        if let Some(fs) = owner.upgrade() {
-            fs.reap_released_orphan(ino);
+    let work = RELEASED.lock().pop_work();
+    match work {
+        Some(ReleasedWork::Inode(owner, ino)) => {
+            if let Some(fs) = owner.upgrade() {
+                fs.reap_released_orphan(ino);
+            }
         }
+        Some(ReleasedWork::OverflowMount(owner)) => {
+            if let Some(fs) = owner.upgrade() {
+                if !fs.io_faulted.load(Ordering::Acquire) && fs.orphan_retry.load(Ordering::Acquire)
+                {
+                    match fs.find_reclaimable_orphan() {
+                        OrphanScan::Found(ino) => {
+                            let _ = fs.reap_released_orphan_status(ino, false);
+                            // Keep draining remaining links in this sweep even
+                            // if one inode hit an error, as long as the mount
+                            // itself is not poisoned; the resumable cursor
+                            // already moved past `ino` so it terminates.
+                            if !fs.io_faulted.load(Ordering::Acquire)
+                                && fs.orphan_scan_cursor.load(Ordering::Acquire) != 0
+                            {
+                                RELEASED.lock().record_overflow_mount(&fs);
+                            }
+                        }
+                        OrphanScan::Incomplete => {
+                            RELEASED.lock().record_overflow_mount(&fs);
+                        }
+                        OrphanScan::PassDone(done_epoch) => {
+                            if fs.orphan_retry_epoch.load(Ordering::Acquire) == done_epoch {
+                                fs.orphan_retry.store(false, Ordering::Release);
+                                // Re-check after clearing so a concurrent
+                                // release between the load and store is never lost.
+                                if fs.orphan_retry_epoch.load(Ordering::Acquire) != done_epoch {
+                                    fs.orphan_retry.store(true, Ordering::Release);
+                                    RELEASED.lock().record_overflow_mount(&fs);
+                                }
+                            } else {
+                                RELEASED.lock().record_overflow_mount(&fs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
     }
     WORKER_QUEUED.store(false, Ordering::Release);
-    if RELEASED.lock().len != 0 {
+    if RELEASED_NONEMPTY.load(Ordering::Acquire) {
         kernel_core::scheduler_hook::request_orphan_dispatch();
     }
 }
@@ -3834,29 +3981,114 @@ impl Ext2Fs {
         self.reap_chain(Reap::Recovery, &mut ReclaimSlice::new())
     }
 
+    fn mark_orphan_retry(&self) {
+        // lint-fetch-add: allow (monotonic epoch counter for orphan overflow sweeps)
+        self.orphan_retry_epoch.fetch_add(1, Ordering::AcqRel);
+        self.orphan_retry.store(true, Ordering::Release);
+    }
+
+    /// Find one orphan inode with zero live strong handles using only in-memory
+    /// metadata (zero disk I/O). Uses an epoch-scoped resumable cursor so an
+    /// arbitrary number of open head orphans terminates after one full sweep
+    /// while never missing a concurrent release.
+    fn find_reclaimable_orphan(&self) -> OrphanScan {
+        let Some(orphans) = self.orphan_lock.try_lock() else {
+            return OrphanScan::Incomplete;
+        };
+        let target_epoch = self.orphan_retry_epoch.load(Ordering::Acquire);
+        if orphans.links.is_empty() {
+            self.orphan_scan_cursor.store(0, Ordering::Release);
+            self.orphan_scan_epoch
+                .store(target_epoch, Ordering::Release);
+            return OrphanScan::PassDone(target_epoch);
+        }
+        let cache = self.inode_cache.entries.read();
+        let head = self.superblock.read().last_orphan;
+        let active_epoch = self.orphan_scan_epoch.load(Ordering::Acquire);
+        let saved = self.orphan_scan_cursor.load(Ordering::Acquire);
+        let mut cursor =
+            if active_epoch != target_epoch || saved == 0 || !orphans.links.contains_key(&saved) {
+                self.orphan_scan_epoch
+                    .store(target_epoch, Ordering::Release);
+                head
+            } else {
+                saved
+            };
+        let mut budget = 1024usize;
+        while cursor != 0 && budget != 0 {
+            budget -= 1;
+            let next = orphans.links.get(&cursor).map_or(0, |link| link.next);
+            let is_live = cache
+                .get(&cursor)
+                .is_some_and(|weak| weak.strong_count() != 0);
+            if !is_live {
+                self.orphan_scan_cursor.store(next, Ordering::Release);
+                return OrphanScan::Found(cursor);
+            }
+            cursor = next;
+        }
+        if cursor == 0 {
+            self.orphan_scan_cursor.store(0, Ordering::Release);
+            OrphanScan::PassDone(target_epoch)
+        } else {
+            self.orphan_scan_cursor.store(cursor, Ordering::Release);
+            OrphanScan::Incomplete
+        }
+    }
+
     pub(super) fn defer_released_orphan(self: &Arc<Self>, ino: u32) {
-        if kernel_core::workqueue::system_wq().is_none() || !RELEASED.lock().enqueue(self, ino) {
-            self.orphan_retry.store(true, Ordering::Release);
+        if kernel_core::workqueue::system_wq().is_none() {
+            self.mark_orphan_retry();
             return;
         }
+        if !RELEASED.lock().enqueue(self, ino) {
+            self.mark_orphan_retry();
+        }
+        // Always poke dispatch even when RELEASED is full so a prior failed
+        // schedule_work attempt is retried instead of wedging the full queue.
         kernel_core::scheduler_hook::request_orphan_dispatch();
     }
 
-    pub(super) fn reap_released_orphan(self: &Arc<Self>, ino: u32) {
-        let mut slice = ReclaimSlice::new();
-        if self.reap_chain(Reap::Released(ino), &mut slice).is_err() {
-            self.orphan_retry.store(true, Ordering::Release);
-        } else if slice.restart {
-            // Stack unwinding above dropped all guards, including orphan_lock.
-            self.defer_released_orphan(ino);
+    fn reap_released_orphan_status(self: &Arc<Self>, ino: u32, bump_epoch: bool) -> bool {
+        if self.io_faulted.load(Ordering::Acquire) {
+            return false;
         }
+        let mut slice = ReclaimSlice::new();
+        match self.reap_chain(Reap::Released(ino), &mut slice) {
+            Ok(()) => {
+                if slice.restart {
+                    // Stack unwinding above dropped all guards, including orphan_lock.
+                    self.defer_released_orphan(ino);
+                }
+                true
+            }
+            Err(err) => {
+                // Only retry transient failures; permanent errors (poisoned I/O,
+                // read-only, invalid/unsupported layout) must not spin the worker.
+                let retryable = !self.io_faulted.load(Ordering::Acquire)
+                    && matches!(err, FsError::Again | FsError::Busy | FsError::NoMem);
+                if retryable {
+                    if bump_epoch {
+                        self.mark_orphan_retry();
+                    } else {
+                        self.orphan_retry.store(true, Ordering::Release);
+                    }
+                }
+                retryable
+            }
+        }
+    }
+
+    pub(super) fn reap_released_orphan(self: &Arc<Self>, ino: u32) {
+        let _ = self.reap_released_orphan_status(ino, true);
     }
 
     pub(super) fn reap_orphans(self: &Arc<Self>, may_schedule: bool) -> Result<(), FsError> {
         // Walk only the chain present on entry. A busy worker may splice a
         // link while no guard is held. Revalidate before every slice and let
         // later releases or syncs collect any concurrent additions.
-        self.orphan_retry.store(false, Ordering::Release);
+        let start_epoch = self.orphan_retry_epoch.load(Ordering::Acquire);
+        let mut completed_cleanly = true;
         let (mut cursor, mut remaining) = {
             let sb = self.superblock.read();
             (sb.last_orphan, sb.inodes_count)
@@ -3874,7 +4106,12 @@ impl Ext2Fs {
                 // head without ever following a stale predecessor. Bound the
                 // total rescans under a continuous stream of concurrent unlinks.
                 if relocations == 0 {
-                    self.orphan_retry.store(true, Ordering::Release);
+                    completed_cleanly = false;
+                    self.mark_orphan_retry();
+                    if kernel_core::workqueue::system_wq().is_some() {
+                        RELEASED.lock().record_overflow_mount(self);
+                        kernel_core::scheduler_hook::request_orphan_dispatch();
+                    }
                     break;
                 }
                 relocations -= 1;
@@ -3885,7 +4122,13 @@ impl Ext2Fs {
             };
             let mut slice = ReclaimSlice::new();
             if let Err(error) = self.reap_chain(Reap::Sync(cursor), &mut slice) {
-                self.orphan_retry.store(true, Ordering::Release);
+                self.mark_orphan_retry();
+                if !self.io_faulted.load(Ordering::Acquire)
+                    && kernel_core::workqueue::system_wq().is_some()
+                {
+                    RELEASED.lock().record_overflow_mount(self);
+                    kernel_core::scheduler_hook::request_orphan_dispatch();
+                }
                 return Err(error);
             }
             if !slice.restart {
@@ -3894,6 +4137,12 @@ impl Ext2Fs {
             }
             if may_schedule && cursor != 0 {
                 kernel_core::reschedule_if_needed();
+            }
+        }
+        if completed_cleanly && self.orphan_retry_epoch.load(Ordering::Acquire) == start_epoch {
+            self.orphan_retry.store(false, Ordering::Release);
+            if self.orphan_retry_epoch.load(Ordering::Acquire) != start_epoch {
+                self.orphan_retry.store(true, Ordering::Release);
             }
         }
         Ok(())
@@ -4214,12 +4463,26 @@ impl Ext2Fs {
             return Err(FsError::CrossDev);
         }
         let fs = parent.fs.upgrade().ok_or(FsError::Invalid)?;
-        // After a full queue, give one durable orphan another chance in
-        // the worker. Never drain a mount-wide retry chain under topology.
-        if fs.orphan_retry.swap(false, Ordering::AcqRel) {
-            let head = fs.superblock.read().last_orphan;
-            if head != 0 {
-                fs.defer_released_orphan(head);
+        // After a full queue, find one actually-closed durable orphan (using a
+        // resumable scan cursor) and schedule it in the worker. Never drain a
+        // mount-wide chain under topology.
+        if fs.orphan_retry.load(Ordering::Acquire) && !fs.io_faulted.load(Ordering::Acquire) {
+            match fs.find_reclaimable_orphan() {
+                OrphanScan::Found(ino) => fs.defer_released_orphan(ino),
+                OrphanScan::Incomplete => {
+                    if kernel_core::workqueue::system_wq().is_some() {
+                        RELEASED.lock().record_overflow_mount(&fs);
+                        kernel_core::scheduler_hook::request_orphan_dispatch();
+                    }
+                }
+                OrphanScan::PassDone(done_epoch) => {
+                    if fs.orphan_retry_epoch.load(Ordering::Acquire) == done_epoch {
+                        fs.orphan_retry.store(false, Ordering::Release);
+                        if fs.orphan_retry_epoch.load(Ordering::Acquire) != done_epoch {
+                            fs.orphan_retry.store(true, Ordering::Release);
+                        }
+                    }
+                }
             }
         }
         let mut retired_orphan_capacity = None;
@@ -4266,18 +4529,19 @@ impl Ext2Fs {
             return Err(FsError::Invalid);
         }
         // A tiny volume can run out of free inodes before the worker
-        // gets a turn. Help with at most one bounded slice of the head.
-        // Never traverse the chain or wait on a live handle under topology.
-        let pressure_head = {
+        // gets a turn. Help with at most one bounded slice of a closed orphan
+        // (even if the chain head is still open).
+        let under_pressure = {
             let sb = self.superblock.read();
             let needs_block = directory || target.is_some_and(|value| value.len() >= 60);
-            (sb.free_inodes_count == 0 || (needs_block && sb.free_blocks_count == 0))
-                .then_some(sb.last_orphan)
-                .filter(|ino| *ino != 0)
+            sb.last_orphan != 0
+                && (sb.free_inodes_count == 0 || (needs_block && sb.free_blocks_count == 0))
         };
-        if let Some(ino) = pressure_head {
-            self.reap_released_orphan(ino);
-            self.ensure_io_healthy()?;
+        if under_pressure {
+            if let OrphanScan::Found(ino) = self.find_reclaimable_orphan() {
+                self.reap_released_orphan(ino);
+                self.ensure_io_healthy()?;
+            }
         }
         let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
         let mut orphans = self.orphan_lock.lock();
