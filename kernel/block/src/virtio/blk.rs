@@ -500,6 +500,9 @@ pub struct VirtioBlkDevice {
     /// PCI identity retained for fail-closed bus-master shutdown on reset failure.
     /// MMIO transports have no PCI command register and store `None`.
     pci_id: Option<PciDeviceId>,
+    /// Whether this PCI device was attached to the IOMMU during discovery so
+    /// unacknowledged reset / stuck-BME containment can retire its context entry.
+    iommu_attached: bool,
     /// Owned DMA buffer for virtqueue memory.
     /// Keeps the IOMMU mapping alive for the device's lifetime without mem::forget.
     /// Field is intentionally never read — held purely for RAII lifetime management.
@@ -555,7 +558,7 @@ impl LegacyDmaPool {
 }
 
 /// Buffer for a single request.
-struct RequestBuffer {
+struct RequestSlot<M = RequestMeta> {
     /// Request header.
     header: VirtioBlkReqHeader,
     /// Status byte.
@@ -563,8 +566,10 @@ struct RequestBuffer {
     /// In use flag.
     in_use: bool,
     /// In-flight tracking metadata for safe completion handling.
-    pending: Option<RequestMeta>,
+    pending: Option<M>,
 }
+
+type RequestBuffer = RequestSlot<RequestMeta>;
 
 /// Metadata tracked per in-flight request to safely pair completions.
 ///
@@ -649,13 +654,20 @@ impl VirtioBlkDevice {
                     return Err(BlockError::NotFound);
                 }
             };
-        Self::probe_with_transport(VirtioTransport::Mmio(transport), None, virt_offset, name)
+        Self::probe_with_transport(
+            VirtioTransport::Mmio(transport),
+            None,
+            false,
+            virt_offset,
+            name,
+        )
     }
 
     /// Probe for a virtio-blk device using virtio-pci modern transport.
     ///
     /// # Arguments
     /// * `pci_id` - PCI bus/device/function identity used for fail-closed shutdown
+    /// * `iommu_attached` - Whether `pci_id` is attached to an active IOMMU domain
     /// * `pci_addrs` - Parsed PCI capability addresses
     /// * `virt_offset` - Offset to add for virtual address conversion
     /// * `name` - Device name (e.g., "vda")
@@ -664,6 +676,7 @@ impl VirtioBlkDevice {
     /// Caller must ensure the MMIO windows are mapped (identity mapped low memory).
     pub unsafe fn probe_pci(
         pci_id: PciDeviceId,
+        iommu_attached: bool,
         pci_addrs: VirtioPciAddrs,
         virt_offset: u64,
         name: &str,
@@ -673,6 +686,7 @@ impl VirtioBlkDevice {
         Self::probe_with_transport(
             VirtioTransport::Pci(transport),
             Some(pci_id),
+            iommu_attached,
             virt_offset,
             name,
         )
@@ -682,6 +696,7 @@ impl VirtioBlkDevice {
     unsafe fn probe_with_transport(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
@@ -697,13 +712,14 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        Self::init_device(transport, pci_id, virt_offset, name)
+        Self::init_device(transport, pci_id, iommu_attached, virt_offset, name)
     }
 
     /// Initialize the device.
     unsafe fn init_device(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
@@ -711,7 +727,7 @@ impl VirtioBlkDevice {
         // function.  Do not negotiate against a device that merely accepted a
         // one-shot status=0 write: require the reset acknowledgement before any
         // queue ownership is constructed or published.
-        Self::reset_probe_transport(transport, pci_id, "initialization")?;
+        Self::reset_probe_transport(transport, pci_id, iommu_attached, "initialization")?;
 
         // Acknowledge device
         transport.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
@@ -725,7 +741,12 @@ impl VirtioBlkDevice {
 
         // Modern virtio devices (1.0+) MUST offer VIRTIO_F_VERSION_1.
         if device_features & VIRTIO_F_VERSION_1 == 0 {
-            Self::reset_probe_transport(transport, pci_id, "missing VIRTIO_F_VERSION_1")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "missing VIRTIO_F_VERSION_1",
+            )?;
             return Err(BlockError::NotSupported);
         }
         let mut driver_features = VIRTIO_F_VERSION_1;
@@ -749,7 +770,7 @@ impl VirtioBlkDevice {
         // Verify FEATURES_OK
         let status = transport.status();
         if status & VIRTIO_STATUS_FEATURES_OK == 0 {
-            Self::reset_probe_transport(transport, pci_id, "FEATURES_OK refusal")?;
+            Self::reset_probe_transport(transport, pci_id, iommu_attached, "FEATURES_OK refusal")?;
             return Err(BlockError::NotSupported);
         }
 
@@ -759,14 +780,24 @@ impl VirtioBlkDevice {
         // VIRTIO_BLK_F_BLK_SIZE was actually negotiated.
         let mut capacity_bytes = [0u8; 8];
         if !transport.read_config_bytes(0, &mut capacity_bytes) {
-            Self::reset_probe_transport(transport, pci_id, "capacity window too small")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "capacity window too small",
+            )?;
             return Err(BlockError::NotSupported);
         }
         let capacity = u64::from_le_bytes(capacity_bytes);
         let sector_size = if driver_features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
             let mut block_size_bytes = [0u8; 4];
             if !transport.read_config_bytes(20, &mut block_size_bytes) {
-                Self::reset_probe_transport(transport, pci_id, "block-size window too small")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "block-size window too small",
+                )?;
                 return Err(BlockError::NotSupported);
             }
             u32::from_le_bytes(block_size_bytes)
@@ -776,7 +807,12 @@ impl VirtioBlkDevice {
         let geometry = match BlockGeometry::from_virtio(capacity, sector_size) {
             Ok(geometry) => geometry,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "invalid logical block geometry")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "invalid logical block geometry",
+                )?;
                 return Err(error);
             }
         };
@@ -787,7 +823,7 @@ impl VirtioBlkDevice {
         let queue_size = queue_size_max.min(DEFAULT_QUEUE_SIZE);
 
         if queue_size == 0 {
-            Self::reset_probe_transport(transport, pci_id, "invalid queue size")?;
+            Self::reset_probe_transport(transport, pci_id, iommu_attached, "invalid queue size")?;
             return Err(BlockError::NotSupported);
         }
 
@@ -826,14 +862,24 @@ impl VirtioBlkDevice {
         let estimated_heap_bytes = match estimated_heap_bytes {
             Ok(bytes) => bytes,
             Err(_) => {
-                Self::reset_probe_transport(transport, pci_id, "heap estimate failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap estimate failure",
+                )?;
                 return Err(BlockError::NoMem);
             }
         };
         let mut heap_reservation = match try_reserve_heap(HeapClass::Device, estimated_heap_bytes) {
             Ok(reservation) => reservation,
             Err(_) => {
-                Self::reset_probe_transport(transport, pci_id, "heap admission failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap admission failure",
+                )?;
                 return Err(BlockError::NoMem);
             }
         };
@@ -844,14 +890,24 @@ impl VirtioBlkDevice {
         // descriptor return never need to grow them under pressure.
         let mut owned_name = String::new();
         if owned_name.try_reserve_exact(name.len()).is_err() {
-            Self::reset_probe_transport(transport, pci_id, "name allocation failure")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "name allocation failure",
+            )?;
             return Err(BlockError::NoMem);
         }
         owned_name.push_str(name);
 
         let mut req_buffers = Vec::new();
         if req_buffers.try_reserve_exact(MAX_PENDING).is_err() {
-            Self::reset_probe_transport(transport, pci_id, "request allocation failure")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "request allocation failure",
+            )?;
             return Err(BlockError::NoMem);
         }
         for _ in 0..MAX_PENDING {
@@ -870,7 +926,12 @@ impl VirtioBlkDevice {
         let virtqueue_dma = match Self::alloc_dma_memory(queue_mem_size) {
             Ok(dma) => dma,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "queue DMA allocation failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "queue DMA allocation failure",
+                )?;
                 return Err(error);
             }
         };
@@ -884,7 +945,12 @@ impl VirtioBlkDevice {
         let queue = match VirtQueue::try_new(queue_phys, queue_size, virt_offset, notify_off) {
             Ok(queue) => queue,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "virtqueue construction failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "virtqueue construction failure",
+                )?;
                 return Err(error);
             }
         };
@@ -915,18 +981,33 @@ impl VirtioBlkDevice {
         let actual_heap_bytes = match actual_heap_bytes {
             Ok(bytes) => bytes,
             Err(error) => {
-                Self::reset_probe_transport(transport, pci_id, "heap reconciliation failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap reconciliation failure",
+                )?;
                 return Err(error);
             }
         };
         if heap_reservation.resize(actual_heap_bytes).is_err() {
-            Self::reset_probe_transport(transport, pci_id, "heap reservation resize failure")?;
+            Self::reset_probe_transport(
+                transport,
+                pci_id,
+                iommu_attached,
+                "heap reservation resize failure",
+            )?;
             return Err(BlockError::NoMem);
         }
         let heap_charge = match heap_reservation.commit() {
             Ok(charge) => charge,
             Err(_) => {
-                Self::reset_probe_transport(transport, pci_id, "heap reservation commit failure")?;
+                Self::reset_probe_transport(
+                    transport,
+                    pci_id,
+                    iommu_attached,
+                    "heap reservation commit failure",
+                )?;
                 return Err(BlockError::NoMem);
             }
         };
@@ -940,6 +1021,7 @@ impl VirtioBlkDevice {
             name: owned_name,
             transport,
             pci_id,
+            iommu_attached,
             virtqueue_dma,
             queue,
             geometry,
@@ -956,6 +1038,7 @@ impl VirtioBlkDevice {
                 Self::reset_probe_transport(
                     reset_transport,
                     pci_id,
+                    iommu_attached,
                     "device owner allocation failure",
                 )?;
                 return Err(BlockError::NoMem);
@@ -988,15 +1071,17 @@ impl VirtioBlkDevice {
             let reset_acked = device.transport.reset_and_await_ack(INIT_RESET_ACK_SPINS);
             mb();
             if !reset_acked {
-                if let Some(pci_id) = device.pci_id {
-                    if !crate::pci::disable_bus_master(pci_id) {
-                        panic!(
-                            "R180-27: cannot fail closed: PCI BME remains set for {:02x}:{:02x}.{} after init reset timeout",
-                            pci_id.bus, pci_id.device, pci_id.function
-                        );
-                    }
-                }
+                contain_unacked_pci_reset(
+                    device.pci_id,
+                    device.iommu_attached,
+                    "initialization DRIVER_OK failure",
+                    crate::pci::disable_bus_master,
+                    |id| {
+                        let _ = iommu::detach_device(id);
+                    },
+                );
                 core::mem::forget(device);
+                return Err(BlockError::Offline);
             }
             return Err(BlockError::Io);
         }
@@ -1006,13 +1091,14 @@ impl VirtioBlkDevice {
 
     /// Quiesce a probe that has not returned a published device owner.
     ///
-    /// A failed reset on PCI is contained by disabling and read-back verifying
-    /// bus mastering before any staged allocation is allowed to drop.  MMIO
-    /// transports have no equivalent DMA gate, so continuing after an
-    /// unacknowledged reset cannot be made memory-safe and is terminal.
+    /// A failed reset on PCI is contained by clearing MSE/BME, detaching the
+    /// IOMMU context entry when attached, and returning `Offline` without
+    /// panicking the kernel. All call sites execute before `setup_queue`, so
+    /// no DMA rings have been exposed to the device yet.
     unsafe fn reset_probe_transport(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
+        iommu_attached: bool,
         phase: &'static str,
     ) -> Result<(), BlockError> {
         const PROBE_RESET_ACK_SPINS: u32 = 1_000_000;
@@ -1022,21 +1108,17 @@ impl VirtioBlkDevice {
             return Ok(());
         }
 
-        if let Some(pci_id) = pci_id {
-            if !crate::pci::disable_bus_master(pci_id) {
-                panic!(
-                    "RF180-21: cannot fail closed: PCI BME remains set for {:02x}:{:02x}.{} after {} reset timeout",
-                    pci_id.bus, pci_id.device, pci_id.function, phase
-                );
-            }
-            mb();
-            return Err(BlockError::Io);
-        }
-
-        panic!(
-            "RF180-21: MMIO virtio-blk {} reset was not acknowledged and no DMA gate exists",
-            phase
+        contain_unacked_pci_reset(
+            pci_id,
+            iommu_attached,
+            phase,
+            crate::pci::disable_bus_master,
+            |id| {
+                let _ = iommu::detach_device(id);
+            },
         );
+        mb();
+        Err(BlockError::Offline)
     }
 
     /// Allocate DMA-able memory using the unified DMA allocator with IOMMU mapping.
@@ -1201,42 +1283,33 @@ impl VirtioBlkDevice {
         let reset_acked = unsafe { self.transport.reset_and_await_ack(RESET_ACK_SPINS) };
         mb();
         if !reset_acked {
-            // A PCI device that ignores the VirtIO reset may remain capable of
-            // DMA. Clear and read back BME before quarantining the buffers so
-            // the failed device cannot issue new transactions into them.
-            if let Some(pci_id) = self.pci_id {
-                if !crate::pci::disable_bus_master(pci_id) {
-                    panic!(
-                        "R180-16/17: cannot fail closed: PCI BME remains set for {:02x}:{:02x}.{} after reset timeout",
-                        pci_id.bus, pci_id.device, pci_id.function
-                    );
-                }
-            }
+            // A failed or surprise-removed device that ignores the VirtIO reset
+            // must be contained without panicking the whole kernel: keep
+            // `device_failed` sticky, attempt PCI MSE/BME clear, retire its
+            // IOMMU context entry if attached, quarantine all in-flight DMA
+            // buffers permanently, and return `BlockError::Offline`.
+            let outcome = contain_unacked_pci_reset(
+                self.pci_id,
+                self.iommu_attached,
+                "runtime reset timeout",
+                crate::pci::disable_bus_master,
+                |id| {
+                    let _ = iommu::detach_device(id);
+                },
+            );
             klog!(
                 Error,
-                "[virtio-blk] R180-16: reset not acknowledged for {} — quarantining in-flight DMA",
-                self.name
+                "[virtio-blk] reset not acknowledged for {} (pci_teardown={:?}) — quarantining in-flight DMA and marking offline",
+                self.name,
+                outcome
             );
             // Quarantine: forget RequestMeta so DmaBuffers are never Drop'd into
             // the buddy. Leave in_use=true so slots are not refilled while the
             // device is sticky-failed (descriptor indices stay allocated too —
             // correct because device_failed blocks new I/O permanently here).
             let mut buffers = self.req_buffers.lock();
-            for buffer in buffers.iter_mut() {
-                if !buffer.in_use {
-                    continue;
-                }
-                if let Some(m) = buffer.pending.take() {
-                    // Intentionally leak DmaBuffers + descriptor accounting.
-                    core::mem::forget(m);
-                }
-                // Keep in_use=true: slot must not look free while descs/DMA are
-                // quarantined. device_failed stays sticky (no re-init below).
-            }
-            // Leave device_failed set and do not re-init. For PCI transports BME
-            // is now verified clear; leaked DMA remains the conservative floor
-            // because reset acknowledgement (and thus full quiescence) failed.
-            return Err(BlockError::Io);
+            quarantine_in_flight_buffers(&mut buffers);
+            return Err(BlockError::Offline);
         }
 
         // Reclaim all in-use request buffers and their DMA resources.
@@ -2570,12 +2643,92 @@ impl BlockDevice for VirtioBlkDevice {
         // posted DMA writes have drained. Reset acknowledgement is the only
         // ownership-release proof, so every unacknowledged reset returns an
         // error and makes the probe guard quarantine the final Arc. We still
-        // disable BME as defense in depth to stop further bus-master traffic.
-        if let Some(pci_id) = self.pci_id {
-            let _ = crate::pci::disable_bus_master(pci_id);
-        }
+        // disable BME and detach any IOMMU entry as defense in depth.
+        let _ = contain_unacked_pci_reset(
+            self.pci_id,
+            self.iommu_attached,
+            "unpublished rollback",
+            crate::pci::disable_bus_master,
+            |id| {
+                let _ = iommu::detach_device(id);
+            },
+        );
 
         Err(BlockError::Offline)
+    }
+}
+
+/// Fail-closed containment for an unacknowledged VirtIO reset.
+///
+/// Never panics: attempts to clear PCI MSE/BME, classifies `Cleared` /
+/// `DeviceGone` / `StillEnabled`, retires the IOMMU context entry when
+/// attached so DMA is cut off even if BME sticks on readback, and logs the
+/// failure for operators. Callers must keep `device_failed` sticky and
+/// quarantine any in-flight DMA buffers.
+fn contain_unacked_pci_reset<FDisable, FDetach>(
+    pci_id: Option<PciDeviceId>,
+    iommu_attached: bool,
+    phase: &'static str,
+    disable_bme: FDisable,
+    detach_iommu: FDetach,
+) -> Option<crate::pci::BusMasterDisableOutcome>
+where
+    FDisable: FnOnce(PciDeviceId) -> crate::pci::BusMasterDisableOutcome,
+    FDetach: FnOnce(PciDeviceId),
+{
+    let Some(pci_id) = pci_id else {
+        klog!(
+            Error,
+            "[virtio-blk] MMIO transport did not acknowledge reset during {}; marking device offline",
+            phase
+        );
+        return None;
+    };
+
+    let outcome = disable_bme(pci_id);
+    if iommu_attached {
+        detach_iommu(pci_id);
+    }
+    match outcome {
+        crate::pci::BusMasterDisableOutcome::Cleared => {}
+        crate::pci::BusMasterDisableOutcome::DeviceGone => {
+            klog!(
+                Warn,
+                "[virtio-blk] PCI {:02x}:{:02x}.{} vanished (0xFFFF) during {}; quarantining DMA and taking offline",
+                pci_id.bus,
+                pci_id.device,
+                pci_id.function,
+                phase
+            );
+        }
+        crate::pci::BusMasterDisableOutcome::StillEnabled => {
+            klog!(
+                Error,
+                "[virtio-blk] PCI {:02x}:{:02x}.{} kept MSE/BME set during {} (iommu_detached={}); quarantining DMA and taking offline",
+                pci_id.bus,
+                pci_id.device,
+                pci_id.function,
+                phase,
+                iommu_attached
+            );
+        }
+    }
+    Some(outcome)
+}
+
+/// Quarantine every in-flight request slot so its `DmaBuffer`s are never
+/// returned to the page allocator while a failed/unacked device might still
+/// hold stale references.
+fn quarantine_in_flight_buffers<T>(buffers: &mut [RequestSlot<T>]) {
+    for buffer in buffers.iter_mut() {
+        if !buffer.in_use {
+            continue;
+        }
+        if let Some(m) = buffer.pending.take() {
+            core::mem::forget(m);
+        }
+        // Keep in_use=true: slot must not look free while descs/DMA are
+        // quarantined.
     }
 }
 
@@ -2784,5 +2937,93 @@ mod tests {
             !wait_should_continue(true, queue.is_fatal(), wait.expired()),
             "an unreconcilable completion must end the wait instead of draining on"
         );
+    }
+
+    #[test]
+    fn block2_unacked_reset_device_gone_and_stuck_bme_contain_without_panic_or_dma_free() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct DropTrackedDma<'a>(&'a AtomicUsize);
+        impl Drop for DropTrackedDma<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let pci_id = PciDeviceId::from_bdf(0, 4, 0);
+
+        // Case (a): surprise-removed device whose PCI config reads return 0xFFFF.
+        let drops_gone = AtomicUsize::new(0);
+        let detached_gone = AtomicUsize::new(0);
+        let mut slots_gone = [RequestSlot {
+            header: VirtioBlkReqHeader::default(),
+            status: 0,
+            in_use: true,
+            pending: Some(DropTrackedDma(&drops_gone)),
+        }];
+        let outcome_gone = contain_unacked_pci_reset(
+            Some(pci_id),
+            true,
+            "test-device-gone",
+            |_id| crate::pci::classify_bus_master_readback(0xFFFF, 0xFFFF),
+            |_id| {
+                detached_gone.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        quarantine_in_flight_buffers(&mut slots_gone);
+        assert_eq!(
+            outcome_gone,
+            Some(crate::pci::BusMasterDisableOutcome::DeviceGone)
+        );
+        assert_eq!(detached_gone.load(Ordering::SeqCst), 1);
+        assert!(slots_gone[0].in_use);
+        assert!(slots_gone[0].pending.is_none());
+        assert_eq!(
+            drops_gone.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA handle must never drop back to allocator"
+        );
+
+        // Case (b): hostile/faulty device whose BME stays set on readback.
+        let drops_stuck = AtomicUsize::new(0);
+        let detached_stuck = AtomicUsize::new(0);
+        let mut slots_stuck = [RequestSlot {
+            header: VirtioBlkReqHeader::default(),
+            status: 0,
+            in_use: true,
+            pending: Some(DropTrackedDma(&drops_stuck)),
+        }];
+        let outcome_stuck = contain_unacked_pci_reset(
+            Some(pci_id),
+            true,
+            "test-bme-stuck",
+            |_id| crate::pci::classify_bus_master_readback(0x1AF4, 0x0004),
+            |_id| {
+                detached_stuck.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        quarantine_in_flight_buffers(&mut slots_stuck);
+        assert_eq!(
+            outcome_stuck,
+            Some(crate::pci::BusMasterDisableOutcome::StillEnabled)
+        );
+        assert_eq!(detached_stuck.load(Ordering::SeqCst), 1);
+        assert!(slots_stuck[0].in_use);
+        assert!(slots_stuck[0].pending.is_none());
+        assert_eq!(
+            drops_stuck.load(Ordering::SeqCst),
+            0,
+            "quarantined DMA handle must never drop back to allocator"
+        );
+
+        // Case (c): MMIO transport unacked reset does not panic either.
+        let outcome_mmio = contain_unacked_pci_reset(
+            None,
+            false,
+            "test-mmio-unacked",
+            |_id| unreachable!("MMIO has no PCI id"),
+            |_id| unreachable!("MMIO has no IOMMU PCI id"),
+        );
+        assert_eq!(outcome_mmio, None);
     }
 }

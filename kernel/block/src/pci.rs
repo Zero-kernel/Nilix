@@ -142,6 +142,38 @@ fn pci_config_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
     (pci_config_read32_locked(bus, dev, func, offset & 0xFC) >> shift) as u16
 }
 
+/// Outcome of clearing PCI Memory Space Enable (MSE) and Bus Master Enable
+/// (BME) and verifying the bits on config-space readback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusMasterDisableOutcome {
+    /// MSE and BME were cleared and verified zero on readback.
+    Cleared,
+    /// PCI vendor ID read back `0xFFFF`, indicating the function vanished
+    /// (surprise removal / link down / unresponsive config space).
+    DeviceGone,
+    /// PCI vendor ID is still present (`!= 0xFFFF`), yet MSE or BME remained
+    /// set on readback after writing zero to those bits.
+    StillEnabled,
+}
+
+/// Classify a PCI config-space `(vendor_id, command)` readback after clearing
+/// MSE and BME.
+#[inline]
+pub(crate) fn classify_bus_master_readback(
+    vendor_id: u16,
+    command: u16,
+) -> BusMasterDisableOutcome {
+    if vendor_id == 0xFFFF {
+        return BusMasterDisableOutcome::DeviceGone;
+    }
+    let disabled = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
+    if command & disabled == 0 {
+        BusMasterDisableOutcome::Cleared
+    } else {
+        BusMasterDisableOutcome::StillEnabled
+    }
+}
+
 /// Clear and verify PCI bus-master enable on refusal paths.
 /// Disable both address decode and DMA before a BAR sizing probe.
 ///
@@ -150,22 +182,47 @@ fn pci_config_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
 /// set can make the device claim the probe address. The caller holds the global
 /// PCI config lock; keep the clear and readback in that same transaction.
 #[must_use = "failure to disable PCI decoders must be handled fail-closed"]
-fn clear_memory_and_bus_master(bus: u8, dev: u8, func: u8) -> bool {
-    let cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
-    let disabled = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
-    pci_config_write16_locked(bus, dev, func, PCI_COMMAND_OFFSET, cmd & !disabled);
-    let verify = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
-    let cleared = verify & disabled == 0;
-    if !cleared {
+fn clear_memory_and_bus_master(bus: u8, dev: u8, func: u8) -> BusMasterDisableOutcome {
+    let initial_vendor = (pci_config_read32_locked(bus, dev, func, 0x00) & 0xFFFF) as u16;
+    if initial_vendor == 0xFFFF {
         klog!(
             Warn,
-            "    ! MSE/BME still set after clear for {:02x}:{:02x}.{}",
+            "    ! PCI device {:02x}:{:02x}.{} returned vendor 0xFFFF while clearing MSE/BME (device gone)",
             bus,
             dev,
             func
         );
+        return BusMasterDisableOutcome::DeviceGone;
     }
-    cleared
+    let cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
+    let disabled = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
+    pci_config_write16_locked(bus, dev, func, PCI_COMMAND_OFFSET, cmd & !disabled);
+    let verify_vendor = (pci_config_read32_locked(bus, dev, func, 0x00) & 0xFFFF) as u16;
+    let verify_cmd = (pci_config_read32_locked(bus, dev, func, PCI_COMMAND_OFFSET) & 0xFFFF) as u16;
+    let outcome = classify_bus_master_readback(verify_vendor, verify_cmd);
+    match outcome {
+        BusMasterDisableOutcome::Cleared => {}
+        BusMasterDisableOutcome::DeviceGone => {
+            klog!(
+                Warn,
+                "    ! PCI device {:02x}:{:02x}.{} disappeared during MSE/BME clear (vendor=0xFFFF)",
+                bus,
+                dev,
+                func
+            );
+        }
+        BusMasterDisableOutcome::StillEnabled => {
+            klog!(
+                Warn,
+                "    ! MSE/BME still set after clear for {:02x}:{:02x}.{} (cmd={:#06x})",
+                bus,
+                dev,
+                func,
+                verify_cmd
+            );
+        }
+    }
+    outcome
 }
 
 /// Disable and verify PCI bus mastering for a discovered block device.
@@ -173,13 +230,13 @@ fn clear_memory_and_bus_master(bus: u8, dev: u8, func: u8) -> bool {
 /// This wrapper owns the shared PCI-config lock and is safe to call from
 /// driver failure/recovery paths that are outside the initial PCI scan.
 #[must_use = "failure to clear PCI bus mastering must be handled fail-closed"]
-pub fn disable_bus_master(pci_id: PciDeviceId) -> bool {
+pub fn disable_bus_master(pci_id: PciDeviceId) -> BusMasterDisableOutcome {
     disable_memory_and_bus_master(pci_id)
 }
 
 /// Disable and verify both MMIO decode and DMA for a discovered device.
 #[must_use = "failure to clear PCI MSE/BME must be handled fail-closed"]
-pub fn disable_memory_and_bus_master(pci_id: PciDeviceId) -> bool {
+pub fn disable_memory_and_bus_master(pci_id: PciDeviceId) -> BusMasterDisableOutcome {
     // Legacy CF8/CFC configuration access can address only segment zero. Do
     // not report success after accidentally touching the same BDF elsewhere.
     if pci_id.segment != 0 {
@@ -188,7 +245,7 @@ pub fn disable_memory_and_bus_master(pci_id: PciDeviceId) -> bool {
             "    ! Cannot clear BME for unsupported PCI segment {}",
             pci_id.segment
         );
-        return false;
+        return BusMasterDisableOutcome::StillEnabled;
     }
     let _pci_lock = iommu::PCI_CONFIG_LOCK.lock();
     clear_memory_and_bus_master(pci_id.bus, pci_id.device, pci_id.function)
@@ -536,11 +593,28 @@ pub fn probe_virtio_blk(
                 // Firmware may leave both DMA and memory decode active.
                 // Disable and verify both before IOMMU attach and, critically,
                 // before the write-all-ones BAR sizing transaction below.
-                if !clear_memory_and_bus_master(bus, dev, func) {
-                    panic!(
-                        "R186-6: cannot fail closed: PCI MSE/BME remains set for {:02x}:{:02x}.{}",
-                        bus, dev, func
-                    );
+                match clear_memory_and_bus_master(bus, dev, func) {
+                    BusMasterDisableOutcome::Cleared => {}
+                    BusMasterDisableOutcome::DeviceGone => {
+                        klog!(
+                            Warn,
+                            "    ! virtio-blk {:02x}:{:02x}.{} vanished during scan; skipping",
+                            bus,
+                            dev,
+                            func
+                        );
+                        continue;
+                    }
+                    BusMasterDisableOutcome::StillEnabled => {
+                        klog!(
+                            Error,
+                            "    ! Refusing virtio-blk {:02x}:{:02x}.{} because PCI MSE/BME remained set",
+                            bus,
+                            dev,
+                            func
+                        );
+                        continue;
+                    }
                 }
 
                 // Attach device to IOMMU before enabling bus mastering (fail-closed)
@@ -602,10 +676,15 @@ pub fn probe_virtio_blk(
                         & 0xFFFF) as u16;
                     let required = PCI_COMMAND_MEMORY_SPACE | PCI_COMMAND_BUS_MASTER;
                     if enabled & required != required {
-                        if !clear_memory_and_bus_master(bus, dev, func) {
-                            panic!(
-                                "RF186-4: cannot restore fail-closed PCI command for {:02x}:{:02x}.{}",
-                                bus, dev, func
+                        let outcome = clear_memory_and_bus_master(bus, dev, func);
+                        if outcome != BusMasterDisableOutcome::Cleared {
+                            klog!(
+                                Error,
+                                "    ! PCI MSE/BME teardown after enable failure for {:02x}:{:02x}.{}: {:?}",
+                                bus,
+                                dev,
+                                func,
+                                outcome
                             );
                         }
                         if iommu_attached {
@@ -641,10 +720,15 @@ pub fn probe_virtio_blk(
                 } else {
                     // Keep both decoders disabled when capability validation
                     // fails; verify the fail-closed state before continuing.
-                    if !clear_memory_and_bus_master(bus, dev, func) {
-                        panic!(
-                            "R186-6: cannot fail closed: PCI MSE/BME remains set for {:02x}:{:02x}.{}",
-                            bus, dev, func
+                    let outcome = clear_memory_and_bus_master(bus, dev, func);
+                    if outcome != BusMasterDisableOutcome::Cleared {
+                        klog!(
+                            Error,
+                            "    ! PCI MSE/BME teardown for {:02x}:{:02x}.{} without modern caps: {:?}",
+                            bus,
+                            dev,
+                            func,
+                            outcome
                         );
                     }
                     let dev_type = if device == VIRTIO_BLK_MODERN {
@@ -653,8 +737,8 @@ pub fn probe_virtio_blk(
                         "transitional"
                     };
                     klog!(Warn,
-                        "    virtio-blk ({}) at PCI {:02x}:{:02x}.{} lacks modern capabilities (bus master disabled)",
-                        dev_type, bus, dev, func
+                        "    virtio-blk ({}) at PCI {:02x}:{:02x}.{} lacks modern capabilities (bus master teardown={:?})",
+                        dev_type, bus, dev, func, outcome
                     );
                     if iommu_attached {
                         drop(pci_lock);
@@ -666,4 +750,33 @@ pub fn probe_virtio_blk(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pci_bus_master_readback_classifies_cleared_gone_and_stuck() {
+        assert_eq!(
+            classify_bus_master_readback(0x1AF4, 0x0000),
+            BusMasterDisableOutcome::Cleared
+        );
+        assert_eq!(
+            classify_bus_master_readback(0xFFFF, 0xFFFF),
+            BusMasterDisableOutcome::DeviceGone
+        );
+        assert_eq!(
+            classify_bus_master_readback(0xFFFF, 0x0000),
+            BusMasterDisableOutcome::DeviceGone
+        );
+        assert_eq!(
+            classify_bus_master_readback(0x1AF4, PCI_COMMAND_BUS_MASTER),
+            BusMasterDisableOutcome::StillEnabled
+        );
+        assert_eq!(
+            classify_bus_master_readback(0x1AF4, PCI_COMMAND_MEMORY_SPACE),
+            BusMasterDisableOutcome::StillEnabled
+        );
+    }
 }
