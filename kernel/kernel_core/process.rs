@@ -919,13 +919,14 @@ pub trait FileOps: Send + Sync {
     }
 
     /// Retain the inode backing a Landlock rule without keeping its open
-    /// description or mount alive. Called after stat, outside process locks.
-    /// Descriptors without a matching VFS inode cannot anchor a path rule.
+    /// description or mount alive, returning `(generation, pin)`. Called after
+    /// stat, outside process locks. Descriptors without a stable VFS inode
+    /// identity cannot anchor a path rule.
     fn landlock_inode_pin(
         &self,
         _dev: u64,
         _ino: u64,
-    ) -> Result<Arc<dyn Any + Send + Sync>, SyscallError> {
+    ) -> Result<(u64, Arc<dyn Any + Send + Sync>), SyscallError> {
         Err(SyscallError::EBADF)
     }
 

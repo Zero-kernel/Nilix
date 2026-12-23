@@ -3075,8 +3075,14 @@ pub(crate) fn walk_landlock_ancestors(
     view: &MountView,
     eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
 ) {
-    let mut last_seen = (target.inode.fs_id(), target.inode.ino());
-    eval.visit_ancestor(last_seen.0, last_seen.1);
+    let mut last_seen = (
+        target.inode.fs_id(),
+        target.inode.ino(),
+        target.inode.landlock_generation(),
+    );
+    if let Some(gen) = last_seen.2 {
+        eval.visit_ancestor(last_seen.0, last_seen.1, gen);
+    }
 
     let mut cur = if target.inode.is_dir() {
         match view.canonical_same_mount(target) {
@@ -3088,9 +3094,15 @@ pub(crate) fn walk_landlock_ancestors(
             Ok(c) => c,
             Err(_) => parent_dir.clone(),
         };
-        let key = (p.inode.fs_id(), p.inode.ino());
+        let key = (
+            p.inode.fs_id(),
+            p.inode.ino(),
+            p.inode.landlock_generation(),
+        );
         if key != last_seen {
-            eval.visit_ancestor(key.0, key.1);
+            if let Some(gen) = key.2 {
+                eval.visit_ancestor(key.0, key.1, gen);
+            }
             last_seen = key;
         }
         p
@@ -3125,9 +3137,15 @@ pub(crate) fn walk_landlock_ancestors(
                 Ok(c) => c,
                 Err(_) => next,
             };
-            let key = (cur.inode.fs_id(), cur.inode.ino());
+            let key = (
+                cur.inode.fs_id(),
+                cur.inode.ino(),
+                cur.inode.landlock_generation(),
+            );
             if key != last_seen {
-                eval.visit_ancestor(key.0, key.1);
+                if let Some(gen) = key.2 {
+                    eval.visit_ancestor(key.0, key.1, gen);
+                }
                 last_seen = key;
             }
         }
@@ -3148,9 +3166,15 @@ pub(crate) fn walk_landlock_ancestors(
             inode: observed.inode,
             epoch: view.epoch,
         };
-        let key = (cur.inode.fs_id(), cur.inode.ino());
+        let key = (
+            cur.inode.fs_id(),
+            cur.inode.ino(),
+            cur.inode.landlock_generation(),
+        );
         if key != last_seen {
-            eval.visit_ancestor(key.0, key.1);
+            if let Some(gen) = key.2 {
+                eval.visit_ancestor(key.0, key.1, gen);
+            }
             last_seen = key;
         }
     }

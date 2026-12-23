@@ -27988,7 +27988,8 @@ mod ext2_fastpath_tests {
             descriptor.landlock_inode_pin(fs.fs_id(), ino + 1),
             Err(kernel_core::syscall::SyscallError::EBADF)
         ));
-        let rule = descriptor.landlock_inode_pin(fs.fs_id(), ino).unwrap();
+        let (rule_gen, rule) = descriptor.landlock_inode_pin(fs.fs_id(), ino).unwrap();
+        assert_eq!(rule_gen, 0);
         let domain = rule.clone();
         drop(rule);
         drop(descriptor);
