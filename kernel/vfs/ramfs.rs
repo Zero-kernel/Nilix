@@ -3754,52 +3754,6 @@ fn rename_decide(
     }
 }
 
-/// Does the directory `root` CONTAIN `target_ino` in its subtree (or IS it
-/// `target_ino`)? Iterative DFS holding AT MOST ONE `entries` read-lock at a time
-/// (snapshot-clone the child Arcs, DROP the lock, then descend) so it never lock-couples /
-/// ABBAs with create/unlink (each takes a single parent write). ino-based: inos are unique
-/// within the fs and never reused (`next_ino` is checked_add), so there is no ABA. Called
-/// UNDER RAMFS_TOPOLOGY_LOCK (all topology mutators quiescent) to reject moving a
-/// directory under its own subtree, which
-/// would commit a mutual `Arc<RamFsInode>` cycle detached from root. Fails CLOSED to NoSpace
-/// on heap exhaustion (a rename failing on genuine OOM is acceptable — never a panic, never a
-/// false negative that would let the cycle through).
-fn dir_subtree_contains_ino(root: &Arc<RamFsInode>, target_ino: u64) -> Result<bool, FsError> {
-    if root.ino() == target_ino {
-        return Ok(true);
-    }
-    let mut stack: alloc::vec::Vec<Arc<RamFsInode>> = alloc::vec::Vec::new();
-    stack.try_reserve(1).map_err(|_| FsError::NoMem)?;
-    stack.push(root.clone());
-    while let Some(node) = stack.pop() {
-        // Snapshot this directory's children under a TRANSIENT read, then drop the lock before
-        // descending (so at most one entries read is ever held).
-        let children: alloc::vec::Vec<Arc<RamFsInode>> = match node.dir_entries() {
-            Some(entries) => {
-                let guard = entries.read();
-                let mut v: alloc::vec::Vec<Arc<RamFsInode>> = alloc::vec::Vec::new();
-                v.try_reserve(guard.entries.len())
-                    .map_err(|_| FsError::NoMem)?;
-                for child in guard.entries.values() {
-                    v.push(child.target().clone());
-                }
-                v // guard dropped here
-            }
-            None => continue,
-        };
-        for child in children {
-            if child.ino() == target_ino {
-                return Ok(true);
-            }
-            if child.dir_entries().is_some() {
-                stack.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                stack.push(child);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// Post-commit nlink / timestamp fixups (separate `meta` locks; run AFTER the spanning
 /// `entries` guard(s) are released — lock order is always entries -> meta).
 fn rename_apply_accounting(
@@ -5787,6 +5741,54 @@ impl RamFs {
         RamFsInode::new_memfd(self.fs_id, ino, allow_sealing, noexec_seal, uid, gid)
     }
 
+    /// Check a directory move under RAMFS_TOPOLOGY_LOCK, before locking
+    /// either parent's entries. Only the destination's ancestry matters.
+    /// Return the number of parent links traversed for regression checks.
+    fn check_directory_move(
+        &self,
+        moved: &RamFsInode,
+        destination: &RamFsInode,
+    ) -> Result<usize, FsError> {
+        if moved.fs_id != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        let mut current = destination
+            .self_weak
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(FsError::NotFound)?;
+        let mut checkpoint = current.clone();
+        let mut hops = 0usize;
+        loop {
+            if core::ptr::eq(moved, current.as_ref()) {
+                return Err(FsError::Invalid);
+            }
+            if Arc::ptr_eq(&current, &self.root) {
+                return Ok(hops);
+            }
+            if current.fs_id != self.fs_id {
+                return Err(FsError::CrossDev);
+            }
+            current.ensure_attached_dir()?;
+            let next = current
+                .parent
+                .read()
+                .as_ref()
+                .and_then(|state| state.parent.upgrade())
+                .ok_or(FsError::NotFound)?;
+            // A broken parent cycle must fail without imposing a fixed
+            // depth limit. Checkpoints at powers of two need constant space.
+            if Arc::ptr_eq(&next, &checkpoint) {
+                return Err(FsError::Invalid);
+            }
+            hops = hops.checked_add(1).ok_or(FsError::Invalid)?;
+            if hops.is_power_of_two() {
+                checkpoint = next.clone();
+            }
+            current = next;
+        }
+    }
+
     /// Downcast an Inode to RamFsInode
     fn downcast_inode<'a>(&self, inode: &'a Arc<dyn Inode>) -> Result<&'a RamFsInode, FsError> {
         inode
@@ -6286,8 +6288,8 @@ impl FileSystem for RamFs {
         if matches!(decision, RenameDecision::NoOp) {
             return Ok(());
         }
-        if inode_is_dir && !same_parent && dir_subtree_contains_ino(&inode, new_parent.ino())? {
-            return Err(FsError::Invalid);
+        if inode_is_dir && !same_parent {
+            self.check_directory_move(&inode, new_parent)?;
         }
         // All name, parent metadata, and destination capacity allocations precede
         // the first map mutation. Moving the source edge preserves its admitted
@@ -6430,11 +6432,11 @@ impl FileSystem for RamFs {
         let a_is_dir = inode_a.is_dir();
         let b_is_dir = inode_b.is_dir();
         if !same_parent {
-            if a_is_dir && dir_subtree_contains_ino(&inode_a, new_parent.ino())? {
-                return Err(FsError::Invalid);
+            if a_is_dir {
+                self.check_directory_move(&inode_a, new_parent)?;
             }
-            if b_is_dir && dir_subtree_contains_ino(&inode_b, old_parent.ino())? {
-                return Err(FsError::Invalid);
+            if b_is_dir {
+                self.check_directory_move(&inode_b, old_parent)?;
             }
         }
         // Pre-allocate parent records fallibly BEFORE mutating directory entries.
@@ -6560,8 +6562,8 @@ impl FileSystem for RamFs {
         if matches!(decision, RenameDecision::NoOp) {
             return Ok(None);
         }
-        if inode_is_dir && !same_parent && dir_subtree_contains_ino(&inode, new_parent.ino())? {
-            return Err(FsError::Invalid);
+        if inode_is_dir && !same_parent {
+            self.check_directory_move(&inode, new_parent)?;
         }
 
         // Pre-allocate all directory metadata, whiteout inode/edge, and destination
@@ -6953,6 +6955,153 @@ mod tests {
         drop(fs);
         assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), class_before);
         assert_eq!(ramfs_bytes_used(), quota_before);
+    }
+
+    #[test]
+    fn directory_move_checks_destination_depth_without_allocating() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let before = mm::heap_class_snapshot(HeapClass::RamFs);
+        {
+            let fs = RamFs::try_new_tmpfs_with_root_attrs(0o755, 0, 0).unwrap();
+            let root = fs.root_inode();
+            let mkdir = |parent: &Arc<dyn Inode>, name: &str| {
+                fs.create(
+                    parent,
+                    name,
+                    FileMode::directory(0o755),
+                    &crate::topology::write().setup(0, 0),
+                )
+                .unwrap()
+            };
+            let tree = mkdir(&root, "tree");
+            let dst = mkdir(&root, "dst");
+            let below = mkdir(&dst, "below");
+            let moved = fs.downcast_inode(&tree).unwrap();
+            let destination = fs.downcast_inode(&below).unwrap();
+            let check = || {
+                let _topology = RAMFS_TOPOLOGY_LOCK.lock();
+                #[cfg(feature = "host_harness")]
+                crate::allocation_probe::begin_counting();
+                let result = fs.check_directory_move(moved, destination);
+                #[cfg(feature = "host_harness")]
+                assert_eq!(crate::allocation_probe::end_counting(), 0);
+                assert_eq!(result, Ok(2));
+            };
+            check();
+            for i in 0..128 {
+                mkdir(&tree, &std::format!("child-{i}"));
+            }
+            check();
+            fs.rename(
+                &root,
+                "tree",
+                &below,
+                "moved",
+                false,
+                tree.ino(),
+                None,
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+            assert_eq!(fs.lookup(&below, "moved").unwrap().ino(), tree.ino());
+            assert_eq!(
+                fs.directory_parent(&tree).unwrap().unwrap().inode.ino(),
+                below.ino()
+            );
+            // The next walk must observe the newly published parent chain.
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "dst",
+                    &tree,
+                    "loop",
+                    false,
+                    dst.ino(),
+                    None,
+                    &crate::topology::write().setup(0, 0)
+                ),
+                Err(FsError::Invalid)
+            );
+        }
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), before);
+    }
+
+    #[test]
+    fn directory_move_rejects_cycles_before_rename_exchange_or_whiteout() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let mkdir = |parent: &Arc<dyn Inode>, name: &str| {
+            fs.create(
+                parent,
+                name,
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap()
+        };
+        let top = mkdir(&root, "top");
+        let child = mkdir(&top, "child");
+        let leaf = mkdir(&child, "leaf");
+        let write = crate::topology::write();
+        let ctx = write.setup(0, 0);
+        assert_eq!(
+            fs.rename(&root, "top", &top, "cycle", false, top.ino(), None, &ctx),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            fs.rename_exchange(&root, "top", &child, "leaf", top.ino(), leaf.ino(), &ctx),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            fs.rename_exchange(&child, "leaf", &root, "top", leaf.ino(), top.ino(), &ctx),
+            Err(FsError::Invalid)
+        );
+        assert!(matches!(
+            fs.rename_whiteout(&root, "top", &leaf, "cycle", false, top.ino(), None, &ctx),
+            Err(FsError::Invalid)
+        ));
+        drop(write);
+        assert_eq!(fs.lookup(&root, "top").unwrap().ino(), top.ino());
+        assert_eq!(fs.lookup(&top, "child").unwrap().ino(), child.ino());
+        assert_eq!(fs.lookup(&child, "leaf").unwrap().ino(), leaf.ino());
+        assert!(matches!(fs.lookup(&leaf, "cycle"), Err(FsError::NotFound)));
+    }
+
+    #[test]
+    fn directory_move_requires_an_intact_chain_to_this_root() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let other = RamFs::try_new().unwrap();
+        let mkdir = |name: &str| {
+            fs.create(
+                &root,
+                name,
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap()
+        };
+        let src = mkdir("src");
+        let dst = mkdir("dst");
+        let moved = fs.downcast_inode(&src).unwrap();
+        let dest = fs.downcast_inode(&dst).unwrap();
+        let _topology = RAMFS_TOPOLOGY_LOCK.lock();
+        assert_eq!(fs.check_directory_move(moved, &fs.root), Ok(0));
+        assert_eq!(
+            fs.check_directory_move(moved, &other.root),
+            Err(FsError::CrossDev)
+        );
+        let saved = dest.parent.write().take().unwrap();
+        assert_eq!(fs.check_directory_move(moved, dest), Err(FsError::NotFound));
+        *dest.parent.write() = Some(dest.parent_record("self").unwrap());
+        assert_eq!(fs.check_directory_move(moved, dest), Err(FsError::Invalid));
+        *dest.parent.write() = Some(saved);
+        assert_eq!(fs.check_directory_move(moved, dest), Ok(1));
     }
 
     #[test]

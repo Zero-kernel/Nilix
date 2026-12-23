@@ -1,0 +1,145 @@
+# Kani proofs over production source
+
+These proofs run [Kani](https://model-checking.github.io/kani/), a model checker
+for Rust, on the kernel's real source, which `build.rs` reads at build time:
+
+- `kernel/cap/lib.rs` and `types.rs`, without crate-level attributes and two
+  `extern crate` lines. The one direct allocator call goes through
+  `src/model.rs`, so that it can fail.
+- From `kernel/seccomp/types.rs`, the filter language, validators, interpreters
+  and fast-allow code. Two edits make these provable: multiplication and
+  division return arbitrary values, and the loop over 512 syscall numbers runs
+  for one arbitrary number. Both cover at least every real behaviour.
+- From `kernel/kernel_core/ebpf.rs`, the verifier's arithmetic, branch, load and
+  store checks, and the interpreter's code for the same instructions. The match
+  arms are lifted into functions of their own, with two edits: multiplication,
+  division and remainder return arbitrary values, but the same value for the same
+  inputs; and loads and stores record the access instead of performing it.
+
+Each edit must match exactly once, so a change to these seams stops the build.
+
+```
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
+make kani                                  # every rule CI runs
+python3 tools/kani_proofs/run.py --slow    # also the cases too slow for CI
+make kani-watch KANI_RULE=delegation       # rerun matching rules on every save
+make kani-mutations                        # plant known bugs; each must be caught
+```
+
+## What is proven
+
+Rules are in `src/*/proofs.rs`; `rules.json` lists every rule and case that
+must run. The runner fails if one is missing, unlisted, fails or times out.
+
+### Capability table (`cap`)
+
+| Rule | Statement |
+| --- | --- |
+| `a_new_table_is_valid`, `a_new_charged_table_is_valid` | A new table satisfies the table invariant |
+| `revoke_kills_the_id` | A revoked capability never resolves again |
+| `allocate_never_revives_an_old_id` | Reusing a slot does not bring an old id back |
+| `delegation_only_restricts` | Delegation never adds rights, drops a flag or reaches another object, and refuses `NOXFER` and namespace capabilities |
+| `reservation_is_invisible` | A reserved id is new and does not resolve before install |
+| `a_vector_is_ready_or_refused` | New backing memory has the room asked for, or the caller learns that the ledger or the allocator refused |
+| `growth_is_all_or_nothing` | If memory is refused at any point while the table grows, nothing changes |
+| `install_publishes_only_the_reservation` | Install publishes exactly the reserved id and entry |
+| `cancel_publishes_nothing` | Cancel returns the slot and publishes nothing |
+| `increment_needs_a_live_id` | A new reference needs a live capability; zero is final |
+| `last_close_revokes` | Close revokes on the last reference, and only then |
+| `ambient_check_is_exact` | The cached `has_rights` answer equals a full table scan |
+| `exec_step_removes_only_cloexec` | Each `exec` step removes one CLOEXEC slot and leaves none behind it |
+| `reclaim_needs_an_unused_table` | Backing memory is reclaimed only when nothing is live or reserved |
+| `fork_copies_a_slot_verbatim` | `fork` copies generation, object, rights, flags and count unchanged |
+| `only_clofork_stops_inheritance`, `fork_inherits_exactly` | A child inherits every capability without CLOFORK, under the same id, and nothing else; its cached rights are right or marked stale; if memory is refused it inherits nothing |
+| `fork_counts_the_childs_files` | A file-backed capability gets the number of files the child has open for it, and is revoked if there are none; others are left alone |
+| `recycling_clears_the_table` | A table kept for reuse holds nothing of the process that exited |
+
+Most of these are inductive: they start from **any** table that satisfies the
+invariant, run one operation, and prove the invariant still holds. They
+therefore cover operation sequences of any length. They also compare what an
+arbitrary other id stands for (object, rights, flags and count) before and
+after, so an operation cannot affect an unrelated capability.
+
+### Seccomp filters (`seccomp`)
+
+These hold for every program of the stated length, syscall number, argument and
+instruction pointer.
+
+| Rule | Statement |
+| --- | --- |
+| `accepted_native_filter_ends_in_its_own_ret`, `accepted_linux_filter_ends_in_its_own_ret` | An accepted filter always stops, never runs past its end, and returns through one of its own `RET`s (4 instructions) |
+| `native_fast_allow_agrees_with_the_filter`, `linux_fast_allow_agrees_with_the_filter`, `linux_fast_allow_agrees_for_four_instructions` | The fast path allows a syscall only if the full filter allows it for all arguments (native: 4 and 5 instructions; Linux: 3, and 4 in the slow run) |
+| `fast_allow_bits_are_independent` | Setting one fast-allow bit changes no other |
+| `only_the_allow_action_allows` | A Linux return value allows only through `SECCOMP_RET_ALLOW` |
+| `data_loads_read_the_right_word` | Each load returns the word Linux defines at that offset, and refuses bad offsets |
+
+### eBPF verifier (`ebpf`)
+
+The verifier keeps a claim about each register: a range for a number, an offset
+for a pointer. Accepted programs run without further checks, so a claim that is
+too narrow lets a program reach kernel memory. These rules hold for all register
+values, immediates and offsets.
+
+| Rule | Statement |
+| --- | --- |
+| `number_claims_hold` | After each accepted instruction on numbers (14 operations, 64 and 32 bits), the claimed range contains the value the interpreter computes |
+| `pointer_claims_hold` | A pointer moves by exactly the recorded offset and stays inside its object, or one past its end; its object, size and permissions do not change |
+| `other_pointer_arithmetic_is_refused` | Any other arithmetic on a pointer or an uninitialized register is refused |
+| `r10_is_read_only` | No arithmetic instruction can write the frame pointer |
+| `branch_claims_hold` | A conditional jump never discards the path the interpreter takes, the narrowed range on that path is still true, and the jump stays inside the subprogram (11 comparisons, 64 and 32 bits) |
+| `null_checks_are_exact` | A null check makes a pointer usable only on the path where it is not null, with the same object, size and permissions |
+| `other_pointer_comparisons_are_refused` | Any other comparison of a pointer or an uninitialized register is refused |
+| `checked_accesses_are_in_bounds` | The bounds checks accept exactly the accesses that lie inside the object |
+| `stack_reads_need_written_bytes` | A stack read is accepted only if every byte was written before |
+| `loads_stay_inside_the_object`, `stores_stay_inside_the_object`, `register_stores_stay_inside_the_object` | Each accepted load or store touches only the object its pointer refers to, for every offset and object address; loads read only written stack bytes, and stores never reach the context or a read-only map |
+| `unsafe_accesses_are_refused` | A base that is a number, may be null, or is not a data pointer is refused; so is loading into the frame pointer or storing a pointer |
+
+## What is not proven
+
+A green run means these rules hold within these limits. It does not mean that
+the capability, seccomp or eBPF code, or Nilix, is secure.
+
+- **Table size.** Tables have 3 slots, or 2 for `ambient_check_is_exact` and the
+  rules for `fork` and recycling. The growth path is covered from 3 slots only,
+  with and without spare capacity. The other rules start without spare capacity,
+  except that `fork` also reuses a table. Larger tables are not covered.
+- **Filter length.** Filters have 3 to 5 instructions. Longer filters are not
+  covered, and neither are filter stacking, pledge, installation or user
+  notification.
+- **Filter instructions.** `accepted_linux_filter_ends_in_its_own_ret` leaves out
+  Linux filters that use `RET A`, `DIV X` or `MOD X`. The Linux fast-allow rule
+  leaves out multiplication, division and remainder.
+- **The limit of 65535 slots.** Growth just below it takes a path that no rule
+  reaches.
+- **eBPF.** The rules cover one instruction at a time. Not covered: helper calls,
+  how long a map value or ring buffer record stays valid, subprograms, loops,
+  whether the verifier visits every path, and the native code compiler. The
+  interpreter is the reference, so a difference between it and the compiled code
+  is not found. Loads and stores are proven with a call stack of two frames.
+- **eBPF jumps.** They are checked with two registers in each of two call frames,
+  because the code treats all registers alike. Refusing a program because
+  memory runs out is not modelled.
+- **eBPF stack sizes.** `check_stack_bounds` keeps 32 bits of the size. Its rule
+  assumes at most 512 bytes, which its callers check first.
+- **Concurrency.** Kani treats atomics and locks as sequential. Races are out
+  of scope; see `tools/concurrency_models`.
+- **Object kinds.** Symbolic entries are endpoints, sockets or namespaces
+  (endpoints only for `ambient_check_is_exact`, `growth_is_all_or_nothing` and
+  `recycling_clears_the_table`).
+  Object destructors are not examined.
+- **Fork.** The rules cover the capability table's side. That `fork.rs` counts
+  the child's files correctly is not proven.
+- **Exec.** The loop step and the reclaim are proven separately. That
+  `apply_cloexec` combines them correctly is argued by reading, not proven.
+- **Assumptions.** `src/model.rs` replaces the heap ledger. Requests may be
+  refused at any time; committing an admitted reservation always succeeds.
+  The compiler, Kani and CBMC are trusted.
+- **New code.** A new function has no proof until someone writes a rule for it.
+
+## Changing a rule
+
+Weakening a rule can turn a real failure green. Review changes to `proofs.rs`,
+`model.rs` and `rules.json` as carefully as the kernel code. For each new rule,
+add a mutation to `rules.json` that breaks the kernel logic it protects. A rule
+can pass because its programs or tables are too small to show the bug; only the
+mutation reveals that.

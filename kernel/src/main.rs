@@ -232,6 +232,8 @@ fn register_virtio_net_msi_hooks() {
     });
 }
 
+mod boot_program;
+
 // 演示模块
 mod demo;
 mod integration_test;
@@ -267,10 +269,12 @@ unsafe fn serial_write_str(s: &str) {
     }
 }
 
-/// Parsed Linux-style boot command line options (`selftest=0`, `init=<path>`,
+/// Parsed Linux-style boot command line options (`selftest=1`, `selftest_disk=vda`, `init=<path>`,
 /// `init_arg=<arg>`, `root=<dev>`).
 struct BootCmdlineOptions {
     selftest: bool,
+    // A disposable whole device selected separately from runtime selftests.
+    selftest_disk: Option<&'static str>,
     init_path: Option<alloc::string::String>,
     init_args: alloc::vec::Vec<alloc::string::String>,
     root_dev: Option<alloc::string::String>,
@@ -278,7 +282,8 @@ struct BootCmdlineOptions {
 
 fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOptions {
     let mut opts = BootCmdlineOptions {
-        selftest: true,
+        selftest: false,
+        selftest_disk: None,
         init_path: None,
         init_args: alloc::vec::Vec::new(),
         root_dev: None,
@@ -289,10 +294,13 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
     let Some(raw) = info.cmdline.get(..info.cmdline_len) else {
         return opts;
     };
-    let raw = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    if raw.contains(&0) {
+        return opts;
+    }
     let Ok(text) = core::str::from_utf8(raw) else {
         return opts;
     };
+    let mut scratch_seen = false;
     for tok in text.split_ascii_whitespace() {
         if tok.eq_ignore_ascii_case("selftest=0")
             || tok.eq_ignore_ascii_case("selftest=off")
@@ -302,6 +310,14 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
         } else if tok.eq_ignore_ascii_case("selftest=1") || tok.eq_ignore_ascii_case("selftest=on")
         {
             opts.selftest = true;
+        } else if let Some(val) = tok.strip_prefix("selftest_disk=") {
+            // Never guess a disk from an ambiguous or unsupported request.
+            opts.selftest_disk = match (scratch_seen, val) {
+                (false, "vda" | "/dev/vda") => Some("vda"),
+                (false, "nvme0n1" | "/dev/nvme0n1") => Some("nvme0n1"),
+                _ => None,
+            };
+            scratch_seen = true;
         } else if let Some(val) = tok.strip_prefix("init=") {
             if !val.is_empty() {
                 opts.init_path = Some(alloc::string::String::from(val));
@@ -334,7 +350,7 @@ fn parse_hardening_profile_from_cmdline(
 fn test_block_write(device: &alloc::sync::Arc<dyn block::BlockDevice>) -> bool {
     if device.is_read_only() {
         klog!(Info, "        [SKIP] Device is read-only");
-        return true;
+        return false;
     }
     let geometry = match device.geometry() {
         Ok(geometry) => geometry,
@@ -345,7 +361,7 @@ fn test_block_write(device: &alloc::sync::Arc<dyn block::BlockDevice>) -> bool {
     };
     if geometry.capacity_sectors() < 4 {
         klog!(Info, "        [SKIP] Device too small for write test");
-        return true;
+        return false;
     }
     let sector_size = geometry.sector_size() as usize;
     let test_sector = geometry.capacity_sectors() - 2;
@@ -1408,6 +1424,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         .expect("Workqueue deferred poll callback slots exhausted");
     kernel_core::register_timer_callback(kernel_core::workqueue::workqueue_timer_tick)
         .expect("Workqueue timer callback slots exhausted");
+    kernel_core::scheduler_hook::register_orphan_dispatch(vfs::ext2::dispatch_released_orphans);
     kernel_core::register_soft_progress_callback(vfs::devfs::drain_pending_drm_flip)
         .expect("DRM vblank deferred flip callback slots exhausted");
     kernel_core::register_timer_callback(vfs::devfs::drm_vblank_timer_tick_irq)
@@ -1606,7 +1623,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Probe virtio-blk and NVMe sequentially so each device commits or rolls
     // back its MMIO VA reservation before the next probe acquires HIGH_MMIO_OFFSET.
     let mut mnt_mounted = false;
-    let publish_block_device = |probed: block::ProbedBlockDevice, mnt_mounted: &mut bool| {
+    let mut scratch_mounted = false;
+    let mut publish_block_device = |probed: block::ProbedBlockDevice, mnt_mounted: &mut bool| {
         let name = probed.name();
         let device_for_registration = probed.device();
 
@@ -1642,7 +1660,22 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 // Discover GPT/MBR partitions on the whole disk and expose them in `/dev`.
                 // Optical drives (`/dev/sr*`, major 11) are whole-media devices in Linux
                 // and do not create child partition nodes.
-                let discovered_parts = if device.dev_major() == block::SR_DEV_MAJOR {
+                // Discovery for normal mounting tolerates I/O errors and may
+                // skip registrations. Only a successful strict scan can
+                // authorize the write probe on a named disposable fixture.
+                let scratch_selected = compliance::policy().debug_interfaces_enabled
+                    && boot_opts.selftest
+                    && boot_opts.selftest_disk == Some(name)
+                    && preferred_root.is_none()
+                    && boot_opts.init_path.is_none()
+                    && !*mnt_mounted
+                    && device.parent_name().is_none()
+                    && device.dev_major() != block::SR_DEV_MAJOR
+                    && !device.is_read_only()
+                    && block::partition::is_unpartitioned_disk_strict(device.as_ref()) == Ok(true);
+                let discovered_parts = if scratch_selected
+                    || device.dev_major() == block::SR_DEV_MAJOR
+                {
                     alloc::vec::Vec::new()
                 } else {
                     match block::partition::discover_and_register_partitions(&device) {
@@ -1683,24 +1716,21 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     Some(r) if r.eq_ignore_ascii_case("live") || r.eq_ignore_ascii_case("none")
                 );
 
-                // Phase C: Test block write path (uses last sectors, outside filesystem;
-                // restrict to primary virtual/NVMe block devices before root mount so
-                // AHCI SATA/fallback disks and read-only media like `sr0` are never modified).
-                if compliance::policy().debug_interfaces_enabled
-                    && boot_opts.selftest
-                    && !skip_root_mount
-                    && !*mnt_mounted
-                    && discovered_parts.is_empty()
-                    && !device.is_read_only()
-                    && matches!(name, "vda" | "nvme0n1")
-                {
+                // The last sectors can belong to a filesystem. Only exercise
+                // a named disposable fixture, before any mount, after a
+                // successful empty scan, never an explicitly requested root.
+                let scratch_verified = if scratch_selected {
                     klog_always!("      [TEST] Block device write/read verification:");
                     if test_block_write(&device) {
                         klog_always!("      ✓ Block write path verified");
+                        true
                     } else {
-                        klog!(Error, "      ! Block write test failed");
+                        klog_always!("      [FAIL] Block write test failed");
+                        false
                     }
-                }
+                } else {
+                    false
+                };
 
                 // Phase C: Mount the requested `root=<dev|PARTUUID=...|live>` (if specified
                 // on cmdline) or otherwise the first ext2-formatted partition / whole block
@@ -1772,6 +1802,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             ) {
                                 Ok(()) => {
                                     *mnt_mounted = true;
+                                    scratch_mounted = scratch_verified;
                                     klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", name);
                                 }
                                 Err(e) => klog!(
@@ -2160,14 +2191,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!("      ✓ Page table manager compiled");
     klog_always!("      ✓ mmap/munmap available");
 
-    // Gate debug test interfaces by PolicySurface.
-    // In Secure profile, debug_interfaces_enabled is false — skip integration,
-    // runtime, and Ring 3 usermode tests to reduce the attack surface and
-    // eliminate test-only code paths in production deployments.
-    let pending_usermode_process = if compliance::policy().debug_interfaces_enabled {
+    // A configured init is a normal boot program. Gate the diagnostics
+    // and embedded test image separately from VFS-backed PID 1.
+    let debug_enabled = compliance::policy().debug_interfaces_enabled;
+    if debug_enabled {
         if boot_opts.selftest {
             // 运行集成测试
-            integration_test::run_all_tests();
+            integration_test::run_all_tests(scratch_mounted);
 
             // 运行运行时功能测试
             let test_report = runtime_tests::run_all_runtime_tests();
@@ -2179,50 +2209,61 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 );
             }
         } else {
-            klog_always!("[8.5/9] Boot selftests skipped (cmdline selftest=0)");
+            klog_always!("[8.5/9] Boot selftests disabled");
         }
-
-        // 运行 Ring 3 用户态进程（支持 cmdline `init=<path>`、initramfs `/init` / `/sbin/nilix-init`，或回退到内嵌 ELF）
-        klog_always!("[9/9] Preparing Ring 3 user process...");
-        let pending = if let Some(ref init_path) = boot_opts.init_path {
-            let arg_refs: alloc::vec::Vec<&str> =
-                boot_opts.init_args.iter().map(|s| s.as_str()).collect();
-            let proc_opt = usermode_test::prepare_usermode_from_vfs(init_path.as_str(), &arg_refs);
-            if proc_opt.is_some() {
-                kernel_core::process::set_ring3_init_active(true);
-            }
-            proc_opt
-        } else if initramfs_loaded {
-            let auto_init = ["/init", "/sbin/nilix-init"]
-                .into_iter()
-                .find(|p| vfs::VFS.stat_trusted(p).is_ok());
-            if let Some(path) = auto_init {
-                let arg_refs: alloc::vec::Vec<&str> =
-                    boot_opts.init_args.iter().map(|s| s.as_str()).collect();
-                let proc_opt = usermode_test::prepare_usermode_from_vfs(path, &arg_refs);
-                if proc_opt.is_some() {
-                    kernel_core::process::set_ring3_init_active(true);
-                }
-                proc_opt
-            } else {
-                usermode_test::prepare_usermode_test()
-            }
-        } else {
-            usermode_test::prepare_usermode_test()
-        };
-        if pending.is_some() {
-            klog_always!("      ✓ Ring 3 user process prepared successfully");
-        } else {
-            klog!(Error, "      ! Ring 3 user process setup failed");
-        }
-        pending
     } else {
         klog_force!(
             "[POLICY] {} profile: debug/test interfaces disabled",
             compliance::policy().profile.name()
         );
-        None
+    }
+
+    use boot_program::BootProgram;
+    let program = BootProgram::select(
+        boot_opts.init_path.as_deref(),
+        initramfs_loaded,
+        debug_enabled,
+        |path| match vfs::VFS.stat_trusted(path) {
+            Ok(_) => Ok(true),
+            Err(vfs::FsError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        },
+    );
+    klog_always!("[9/9] Preparing Ring 3 user process...");
+    let pending_usermode_process = match program {
+        Ok(BootProgram::Init(path)) => {
+            let args: alloc::vec::Vec<&str> =
+                boot_opts.init_args.iter().map(|s| s.as_str()).collect();
+            let process = usermode_test::prepare_usermode_from_vfs(path, &args);
+            if process.is_some() {
+                kernel_core::process::set_ring3_init_active(true);
+            } else if !debug_enabled {
+                // Preserve Secure log redaction. Do not print paths or arguments.
+                klog_force!("[POLICY] Secure profile: cannot load init, halting");
+                panic!("Secure init load failed");
+            }
+            process
+        }
+        Ok(BootProgram::EmbeddedTest) => usermode_test::prepare_usermode_test(),
+        Ok(BootProgram::Idle) => {
+            klog_force!("[POLICY] Secure profile: no init configured or found, staying idle");
+            None
+        }
+        Err(error) => {
+            if !debug_enabled {
+                // Preserve Secure log redaction. Do not print paths or error details.
+                klog_force!("[POLICY] Secure profile: init discovery failed, halting");
+                panic!("Secure init discovery failed");
+            }
+            klog!(Error, "      ! Ring 3 init discovery failed: {:?}", error);
+            None
+        }
     };
+    if pending_usermode_process.is_some() {
+        klog_always!("      ✓ Ring 3 user process prepared successfully");
+    } else if debug_enabled {
+        klog!(Error, "      ! Ring 3 user process setup failed");
+    }
 
     klog_always!("=== System Ready ===");
     klog_always!();
@@ -2307,7 +2348,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     integration_test::test_bsp_tick_rate();
 
     #[cfg(feature = "namespace_probe")]
-    {
+    if debug_enabled {
         let mask = (0..64)
             .filter(|&cpu| mm::tlb_shootdown::is_cpu_online(cpu))
             .fold(0u64, |mask, cpu| mask | (1u64 << cpu));
@@ -2329,33 +2370,35 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     if let Some(process) = pending_usermode_process {
         let pid = process.lock().pid;
         #[cfg(feature = "syscall_test")]
-        kernel_core::fork::arm_shared_fault_busy_usercopy_probe();
-        #[cfg(feature = "syscall_test")]
-        kernel_core::usercopy::verify_nofault_bindings();
-        // One injected data-frame failure for the ring3-mm rollback leg.
-        #[cfg(feature = "syscall_test")]
-        kernel_core::syscall::arm_populate_fault_probe();
-        // The syscall oracle exercises real cgroup migration. create_process
-        // prepares this root PCB but leaves membership admission to its caller.
-        #[cfg(feature = "syscall_test")]
-        let fixture_cgroup = {
-            let root = kernel_core::cgroup::root_cgroup();
-            if let Err(error) = root.attach_task(pid as u64) {
-                kernel_core::process::cleanup_unscheduled_process(pid);
-                panic!("Ring-3 cgroup fixture admission failed: {:?}", error);
+        if debug_enabled {
+            kernel_core::fork::arm_shared_fault_busy_usercopy_probe();
+            kernel_core::usercopy::verify_nofault_bindings();
+            kernel_core::syscall::arm_populate_fault_probe();
+        }
+        // Attach PID 1 to the root cgroup unconditionally across all profiles
+        // (including Secure) so init and its descendants have valid cgroup
+        // membership and accounting from launch.
+        let root = kernel_core::cgroup::root_cgroup();
+        if let Err(error) = root.attach_task(pid as u64) {
+            kernel_core::process::cleanup_unscheduled_process(pid);
+            if !debug_enabled {
+                klog_force!("[POLICY] Secure profile: cannot attach init to root cgroup, halting");
+                panic!("Secure init cgroup admission failed");
             }
-            root
-        };
+            panic!("Ring-3 root cgroup admission failed: {:?}", error);
+        }
         match sched::enhanced_scheduler::Scheduler::add_process(process) {
             Ok(()) => {
                 klog_always!("      ✓ Ring 3 test process added to scheduler ready queue");
             }
             Err(error) => {
-                #[cfg(feature = "syscall_test")]
-                fixture_cgroup
-                    .detach_task(pid as u64)
-                    .expect("unscheduled Ring-3 cgroup fixture must detach");
+                root.detach_task(pid as u64)
+                    .expect("unscheduled Ring-3 root cgroup attachment must detach");
                 kernel_core::process::cleanup_unscheduled_process(pid);
+                if !debug_enabled {
+                    klog_force!("[POLICY] Secure profile: cannot schedule init, halting");
+                    panic!("Secure init admission failed");
+                }
                 klog!(
                     Error,
                     "      ! Ring 3 scheduler admission failed: {:?}",
