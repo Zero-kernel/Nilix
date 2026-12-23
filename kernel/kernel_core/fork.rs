@@ -2069,6 +2069,10 @@ fn fork_prepare_child_state(
     // `child` is unpublished and owns a freshly admitted, unshared
     // `Arc<SharedCredentials>` from `try_new_pcb`; overwrite it in place
     // instead of allocating and dropping a second `Arc`.
+    let mut child_credentials = child_credentials;
+    if clone_config.new_user_ns.is_some() {
+        child_credentials.inherit_dac_ids(&parent.user_ns);
+    }
     child.install_credentials_for_fork(child_credentials);
     // Re-check `CLONE_NEWUSER` chroot restriction under `parent` lock BEFORE
     // mutating `child.fs` so `displaced_fs_state` is never dropped under PCB locks.
