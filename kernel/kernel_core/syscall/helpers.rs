@@ -305,7 +305,7 @@ pub(super) fn stdin_finish_wait() -> bool {
 ///
 /// Called from syscall context with NO `Process`, `PROCESS_TABLE`, or
 /// `STDIN_WAITERS` lock held.
-pub(super) fn wake_all_stdin_waiters_on_handoff() {
+pub(crate) fn wake_all_stdin_waiters_on_handoff() {
     crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
     let _ = crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
 

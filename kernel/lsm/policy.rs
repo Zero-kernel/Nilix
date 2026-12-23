@@ -952,32 +952,16 @@ fn deny_user_wx(prot: u32) -> LsmResult {
 /// Each denial below is DEFENSE-IN-DEPTH: it backs an independent primary
 /// check, so a bug in that primary check no longer suffices to escalate.
 ///
-/// 1. **User W^X** (`memory_mmap`/`memory_mprotect`) — LIVE TODAY: both hooks
-///    are called from the mmap/mprotect syscall handlers
-///    (`kernel_core/syscall.rs`). No simultaneous PROT_WRITE|PROT_EXEC user
-///    mapping; kernel mappings are covered separately by `strict_wxorx`.
-/// 2. **Livepatch** — TRAIT-COMPLETE, dormant (R190-1 correction): inherits
-///    the trait's R104-6 default-DENY for all `kpatch_*` hooks, so the Secure
-///    profile would keep live-patching denied even for root (unlike
-///    PermissivePolicy, which overrides to allow). No production
-///    `livepatch::KernelOps` implementor exists to call these hooks, so today
-///    livepatch is closed by `SUPPORTED=false` and the KernelOps fail-closed
-///    defaults, not by this policy. The census lists the family as feature-absent.
-/// 3. **Root-minting** (`task_setuid`/`task_setresuid`) — TRAIT-COMPLETE,
-///    dormant: the kernel has no setuid-family syscalls yet, so these hooks
-///    currently have no caller. The arms are implemented now so the second
-///    layer exists the day the syscalls land (a DAC bypass bug then still
-///    cannot mint root); the self-test pins their semantics.
-/// 4. **Ptrace confinement** (Yama-like) — LIVE for `get_robust_list`:
-///    a non-root tracer may only inspect same-euid targets and never a root
-///    process. The syscall calls the hook for a target outside the caller's
-///    thread group after its ADMIN/host-root DAC check, so the arm is a second
-///    layer there. The ptrace, process_vm_readv/writev, kcmp and pidfd_getfd
-///    syscalls do not exist yet; `crate::PARTIALLY_WIRED_HOOKS` fences them.
+/// 1. User W^X is checked by memory_mmap and memory_mprotect. Ordinary
+///    file mappings also call file_mmap after acquiring the backing.
+/// 2. Livepatch delegates through kernel_core/livepatch_ops.rs. This policy
+///    inherits the default denial of the kpatch hooks.
+/// 3. Credential changes call task_setuid or task_setresuid. Non-root
+///    callers cannot acquire a root identity through these hooks.
+/// 4. The ptrace hook mediates tracing and cross-task inspection. Non-root
+///    tracers can only inspect same-euid targets with a non-root identity.
 ///
-/// The dormant families above (setuid, setresuid and livepatch) are all
-/// listed in `crate::FEATURE_ABSENT_HOOKS`. The hosted hook census proves
-/// every unlisted hook has a production caller (INV-SEC-02/03).
+/// The hosted hook census requires a production caller for each family.
 ///
 /// Everything else stays `Ok(())` — the policy is honest about being minimal:
 /// it denies only classes with a second independent check or with no

@@ -2655,7 +2655,7 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
     enum PostWait {
         ContinueWait,
         AbortToSyscallExit,
-        JobStop(u64, u8),
+        JobStop(u64, u8, u64),
     }
 
     let (post, fatal_post) = {
@@ -2697,13 +2697,15 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
             crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
                 proc.consume_ptrace_injected();
                 if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
-                    proc.thread_group.record_stop_event(deliver_sig.as_u8());
+                    let seq = proc.thread_group.record_stop_event(deliver_sig.as_u8());
                     crate::process::queue_seized_group_stop_locked(&mut proc, deliver_sig.as_u8());
+                    (
+                        PostWait::JobStop(proc.generation, deliver_sig.as_u8(), seq),
+                        crate::process::FatalExitPost::None,
+                    )
+                } else {
+                    (PostWait::ContinueWait, crate::process::FatalExitPost::None)
                 }
-                (
-                    PostWait::JobStop(proc.generation, deliver_sig.as_u8()),
-                    crate::process::FatalExitPost::None,
-                )
             }
             crate::signal::Disposition::Ignored
             | crate::signal::Disposition::Default(
@@ -2722,8 +2724,8 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
     match post {
         PostWait::ContinueWait => WaitPtraceAction::ContinueWait,
         PostWait::AbortToSyscallExit => WaitPtraceAction::AbortToSyscallExit,
-        PostWait::JobStop(gen, stop_sig) => {
-            let _ = crate::process::propagate_group_job_control(pid, false);
+        PostWait::JobStop(gen, stop_sig, seq) => {
+            let _ = crate::process::propagate_group_job_control(pid, false, Some(seq));
             crate::process::notify_parent_of_job_control_event(pid, true, stop_sig);
             crate::process::wait_for_job_control_resume(pid, gen);
             WaitPtraceAction::ContinueWait
@@ -3564,7 +3566,7 @@ fn finish_ring3_injected_signal(
     enum PostAction {
         None,
         Fatal(i32),
-        JobStop(u8),
+        JobStop(u8, u64),
         Handler,
     }
 
@@ -3618,13 +3620,15 @@ fn finish_ring3_injected_signal(
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
                         proc.consume_ptrace_injected();
                         if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
-                            proc.thread_group.record_stop_event(deliver_sig.as_u8());
+                            let seq = proc.thread_group.record_stop_event(deliver_sig.as_u8());
                             crate::process::queue_seized_group_stop_locked(
                                 &mut proc,
                                 deliver_sig.as_u8(),
                             );
+                            PostAction::JobStop(deliver_sig.as_u8(), seq)
+                        } else {
+                            PostAction::None
                         }
-                        PostAction::JobStop(deliver_sig.as_u8())
                     }
                     crate::signal::Disposition::Ignored
                     | crate::signal::Disposition::Default(
@@ -3657,14 +3661,14 @@ fn finish_ring3_injected_signal(
 
     match action {
         PostAction::Fatal(code) => return PtraceTrapOutcome::Fatal(pid, code),
-        PostAction::JobStop(stop_sig) => {
+        PostAction::JobStop(stop_sig, seq) => {
             #[cfg(target_os = "none")]
             if enable_irqs_while_parked {
                 x86_64::instructions::interrupts::enable();
             }
             // Propagate the job-control stop to sibling threads and wake any
             // parent waiting in `waitpid(WUNTRACED)` (matching `apply_default_at_safepoint`).
-            let _ = crate::process::propagate_group_job_control(pid, false);
+            let _ = crate::process::propagate_group_job_control(pid, false, Some(seq));
             crate::process::notify_parent_of_job_control_event(pid, true, stop_sig);
             crate::process::wait_for_job_control_resume(pid, generation);
             #[cfg(target_os = "none")]
