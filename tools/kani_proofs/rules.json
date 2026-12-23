@@ -46,7 +46,9 @@
       "loads_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
       "stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
       "register_stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
-      "unsafe_accesses_are_refused": ["uninitialized", "known_number", "unknown_number", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf", "missing_frame", "other_modes", "load_into_frame_pointer", "store_of_a_pointer"]
+      "unsafe_accesses_are_refused": ["uninitialized", "known_number", "unknown_number", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf", "missing_frame", "other_modes", "load_into_frame_pointer", "store_of_a_pointer"],
+      "helper_calls_are_safe": ["map_lookup", "map_lookup_irq", "map_update", "map_update_irq", "map_delete", "map_delete_irq", "tail_call", "get_current_comm", "probe_read_to_stack", "probe_read_to_map_value", "probe_read_to_ringbuf", "ringbuf_output", "ringbuf_output_irq", "ringbuf_reserve", "ringbuf_reserve_irq", "ringbuf_submit", "ringbuf_discard", "ringbuf_query"],
+      "wrong_arguments_are_refused": ["map_lookup", "map_update", "map_delete", "tail_call", "get_current_comm", "probe_read", "redirect", "redirect_map", "ringbuf_output", "ringbuf_reserve", "ringbuf_submit", "ringbuf_discard", "ringbuf_query"]
     }
   },
   "slow": ["seccomp::linux_fast_allow_agrees_for_four_instructions"],
@@ -393,6 +395,62 @@
       "from": "if !state.cur().regs[insn.src_reg as usize].is_scalar() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: STX requires",
       "to": "if !state.cur().regs[insn.src_reg as usize].is_init() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: STX requires",
       "caught_by": "ebpf::unsafe_accesses_are_refused::store_of_a_pointer"
+    },
+    {
+      "bug": "a map key may contain stack bytes that were never written",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !state.is_stack_range_init(frame, off, key_size as usize) {\n                                    verify_log_write(\n                                        &mut log,\n                                        \"ebpf: map_lookup key",
+      "to": "if false {\n                                    verify_log_write(\n                                        &mut log,\n                                        \"ebpf: map_lookup key",
+      "caught_by": "ebpf::helper_calls_are_safe::map_lookup"
+    },
+    {
+      "bug": "the value of a map update is checked with the size of its key",
+      "file": "kernel_core/ebpf.rs",
+      "from": "|| !state.is_stack_range_init(vf, voff, value_size as usize)",
+      "to": "|| !state.is_stack_range_init(vf, voff, key_size as usize)",
+      "caught_by": "ebpf::helper_calls_are_safe::map_update"
+    },
+    {
+      "bug": "a submitted record can still be used through its pointer",
+      "file": "kernel_core/ebpf.rs",
+      "from": "state.release_ringbuf_ref(ref_id, RegState::NotInit);\n                                state.cur_mut().regs[0]",
+      "to": "state.acquired_refs &= !(1u32 << (ref_id % 32));\n                                state.cur_mut().regs[0]",
+      "caught_by": "ebpf::helper_calls_are_safe::ringbuf_submit"
+    },
+    {
+      "bug": "probe_read may write to a read-only map",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !can_write {\n                                            return Err(SyscallError::EACCES);\n                                        }\n                                        check_range_bounds(off, sz, value_size as usize)?;\n                                    }\n                                    RegState::PtrToRingbufMem",
+      "to": "if false {\n                                            return Err(SyscallError::EACCES);\n                                        }\n                                        check_range_bounds(off, sz, value_size as usize)?;\n                                    }\n                                    RegState::PtrToRingbufMem",
+      "caught_by": "ebpf::helper_calls_are_safe::probe_read_to_map_value"
+    },
+    {
+      "bug": "a reserved record is claimed to be one byte larger",
+      "file": "kernel_core/ebpf.rs",
+      "from": "size: sz_raw as u32,",
+      "to": "size: sz_raw as u32 + 1,",
+      "caught_by": "ebpf::helper_calls_are_safe::ringbuf_reserve"
+    },
+    {
+      "bug": "a tail call may leave a reserved record behind",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if state.acquired_refs != 0 {\n                                    verify_log_write(\n                                        &mut log,\n                                        \"ebpf: bpf_tail_call with",
+      "to": "if false {\n                                    verify_log_write(\n                                        &mut log,\n                                        \"ebpf: bpf_tail_call with",
+      "caught_by": "ebpf::helper_calls_are_safe::tail_call"
+    },
+    {
+      "bug": "R1 stays usable after a helper call",
+      "file": "kernel_core/ebpf.rs",
+      "from": "for r in 1..=5 {\n                            state.cur_mut().regs[r] = RegState::NotInit;",
+      "to": "for r in 2..=5 {\n                            state.cur_mut().regs[r] = RegState::NotInit;",
+      "caught_by": "ebpf::helper_calls_are_safe::ringbuf_query"
+    },
+    {
+      "bug": "a program may pass a pointer as the flags of a map update",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !state.cur().regs[4].is_scalar() {\n                                    verify_log_write(\n                                        &mut log,\n                                        \"ebpf: map_update R4",
+      "to": "if false {\n                                    verify_log_write(\n                                        &mut log,\n                                        \"ebpf: map_update R4",
+      "caught_by": "ebpf::wrong_arguments_are_refused::map_update"
     }
   ]
 }
