@@ -10558,18 +10558,32 @@ impl Vfs {
     }
 
     /// Export an opaque `(fs_id, ino, mnt_id)` file handle for `name_to_handle_at(303)`
-    /// and cache its `(inode, mount, parent)` in the bounded VFS handle table.
+    /// and (when `register == true`) cache weak references in the bounded VFS handle table.
     pub fn export_file_handle(
         &self,
         dirfd: i32,
         path: Option<&str>,
         follow: bool,
         empty_path: bool,
+        register: bool,
     ) -> Result<(u64, u64, i32), kernel_core::syscall::SyscallError> {
         let name = path.unwrap_or("");
         let context = OperationContext::current_for_path(name)
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let base_handle = Self::target_base_handle(&context, dirfd, name, empty_path)
+        self.export_file_handle_using(dirfd, path, follow, empty_path, register, &context)
+    }
+
+    pub(crate) fn export_file_handle_using(
+        &self,
+        dirfd: i32,
+        path: Option<&str>,
+        follow: bool,
+        empty_path: bool,
+        register: bool,
+        context: &OperationContext,
+    ) -> Result<(u64, u64, i32), kernel_core::syscall::SyscallError> {
+        let name = path.unwrap_or("");
+        let base_handle = Self::target_base_handle(context, dirfd, name, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
         let final_link = if follow {
             FinalLink::Follow
@@ -10578,9 +10592,9 @@ impl Vfs {
         };
         let (resolved, parent_dir) = if empty_path && name.is_empty() {
             let resolved = self
-                .observe_locks(&context, |locks| {
+                .observe_locks(context, |locks| {
                     Self::resolve_target_in_locks(
-                        &context,
+                        context,
                         locks,
                         dirfd,
                         base_handle.as_ref(),
@@ -10595,7 +10609,7 @@ impl Vfs {
                 .and_then(|h| h.offset.parent_dir().cloned());
             (resolved, parent)
         } else {
-            self.observe_locks(&context, |locks| {
+            self.observe_locks(context, |locks| {
                 let base = match base_handle.as_ref() {
                     Some(h) => Some(h.resolved_path(locks.view())?),
                     None => None,
@@ -10606,7 +10620,7 @@ impl Vfs {
                         .as_deref()
                         .is_some_and(|d| d.has_fs_restrictions());
                 let (resolution, parent) = path::resolve_at_with_parent_opt_locks(
-                    &context,
+                    context,
                     locks,
                     base.as_ref(),
                     name,
@@ -10634,15 +10648,17 @@ impl Vfs {
         let fs_id = resolved.inode.fs_id();
         let ino = stat.ino;
         let mnt_id = resolved.mount.id as i32;
-        let export_inode = crate::devfs::unwrap_block_dev_inode(&resolved.inode)
-            .unwrap_or_else(|| Arc::clone(&resolved.inode));
-        crate::manager::register_exported_file_handle(
-            fs_id,
-            ino,
-            export_inode,
-            Arc::clone(&resolved.mount),
-            parent_dir,
-        )?;
+        if register {
+            let export_inode = crate::devfs::unwrap_block_dev_inode(&resolved.inode)
+                .unwrap_or_else(|| Arc::clone(&resolved.inode));
+            crate::manager::register_exported_file_handle(
+                fs_id,
+                ino,
+                export_inode,
+                Arc::clone(&resolved.mount),
+                parent_dir,
+            )?;
+        }
         Ok((fs_id, ino, mnt_id))
     }
 
@@ -24425,6 +24441,117 @@ mod tests {
                 false,
             ),
             Err(FsError::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn exported_file_handle_weak_refs_allow_unlink_reclaim_and_umount() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+
+        vfs.create_trusted("/hdl_mnt", FileMode::directory(0o755))
+            .expect("mkdir /hdl_mnt");
+        vfs.mount_syscall_with_context(
+            None,
+            "/hdl_mnt",
+            Some("tmpfs"),
+            0,
+            Some("size=65536"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount tmpfs at /hdl_mnt");
+
+        // 1) Size-probe export (`register == false`, matching handle_bytes < 16)
+        //    resolves identity without populating EXPORTED_FILE_HANDLES.
+        {
+            let probe_inode = vfs
+                .create_trusted("/hdl_mnt/probe", FileMode::regular(0o644))
+                .expect("create /hdl_mnt/probe");
+            let probe_ino = probe_inode.stat().unwrap().ino;
+            let probe_fs = probe_inode.fs_id();
+            drop(probe_inode);
+
+            let (fs_id, ino, _) = vfs
+                .export_file_handle_using(
+                    -100,
+                    Some("/hdl_mnt/probe"),
+                    true,
+                    false,
+                    false,
+                    &root_ctx(),
+                )
+                .expect("probe export_file_handle");
+            assert_eq!((fs_id, ino), (probe_fs, probe_ino));
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino).is_none(),
+                "probe export (register=false) must not insert into EXPORTED_FILE_HANDLES"
+            );
+            vfs.unlink_trusted("/hdl_mnt/probe", Some(false))
+                .expect("unlink probe");
+        }
+
+        // 2) Exporting a file handle (`register == true`) must NOT pin an unlinked
+        //    file's inode or blocks, and lookup returns None (ESTALE) after unlink.
+        let (file_fs, file_ino) = {
+            let file = vfs
+                .create_trusted("/hdl_mnt/data", FileMode::regular(0o644))
+                .expect("create /hdl_mnt/data");
+            let payload = [0xABu8; 4096];
+            assert_eq!(file.write_at(0, &payload).expect("write 4 KiB"), 4096);
+            let weak_file = Arc::downgrade(&file);
+            drop(file);
+
+            let (fs_id, ino, _) = vfs
+                .export_file_handle_using(
+                    -100,
+                    Some("/hdl_mnt/data"),
+                    true,
+                    false,
+                    true,
+                    &root_ctx(),
+                )
+                .expect("register export_file_handle");
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino).is_some(),
+                "live linked file handle must resolve via Weak::upgrade"
+            );
+
+            // Unlinking drops the directory's strong Arc; Weak table entry must NOT keep inode alive.
+            vfs.unlink_trusted("/hdl_mnt/data", Some(false))
+                .expect("unlink /hdl_mnt/data");
+            assert_eq!(
+                weak_file.strong_count(),
+                0,
+                "EXPORTED_FILE_HANDLES must not pin an unlinked inode"
+            );
+            assert!(
+                crate::manager::lookup_exported_file_handle(fs_id, ino).is_none(),
+                "lookup of unlinked inode must return None (ESTALE) and prune dead entry"
+            );
+            (fs_id, ino)
+        };
+        let _ = (file_fs, file_ino);
+
+        // 3) Exporting a file handle on a live file must NOT pin the mount:
+        //    ordinary umount (flags == 0) must succeed without EBUSY, and the
+        //    handle becomes stale afterwards.
+        let keep = vfs
+            .create_trusted("/hdl_mnt/keep", FileMode::regular(0o644))
+            .expect("create /hdl_mnt/keep");
+        drop(keep);
+        let (keep_fs, keep_ino, _) = vfs
+            .export_file_handle_using(-100, Some("/hdl_mnt/keep"), true, false, true, &root_ctx())
+            .expect("register handle on /hdl_mnt/keep");
+        assert!(crate::manager::lookup_exported_file_handle(keep_fs, keep_ino).is_some());
+
+        vfs.umount2_syscall_with_context("/hdl_mnt", 0, true, Some(root_ctx()))
+            .expect("ordinary umount must succeed without EBUSY despite exported file handle");
+        assert!(
+            crate::manager::lookup_exported_file_handle(keep_fs, keep_ino).is_none(),
+            "exported handle must return None (ESTALE) after its mount is unmounted"
         );
     }
 }

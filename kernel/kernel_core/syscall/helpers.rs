@@ -2740,8 +2740,12 @@ static VFS_POSIX_LOCK_CALLBACKS: spin::Once<VfsPosixLockCallbacks> = spin::Once:
 pub struct VfsLeaseHandleCallbacks {
     /// Handle `F_SETLEASE` (1024) or `F_GETLEASE` (1025) on `(fd, cmd, arg)`.
     pub fcntl_lease: fn(i32, i32, i32) -> Result<usize, SyscallError>,
-    /// Export `(fs_id, ino, mnt_id)` for `(dfd, path, follow, empty_path)`.
-    pub name_to_handle: fn(i32, Option<&str>, bool, bool) -> Result<(u64, u64, i32), SyscallError>,
+    /// Export `(fs_id, ino, mnt_id)` for `(dfd, path, follow, empty_path, register)`.
+    /// When `register == false` (caller buffer smaller than required handle size),
+    /// validates the path and returns its identity without inserting into the
+    /// handle table.
+    pub name_to_handle:
+        fn(i32, Option<&str>, bool, bool, bool) -> Result<(u64, u64, i32), SyscallError>,
     /// Reopen an exported `(fs_id, ino)` handle relative to `mount_fd` with `open_flags`.
     pub open_by_handle: fn(
         i32,

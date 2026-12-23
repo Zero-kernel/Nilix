@@ -890,15 +890,16 @@ pub(super) fn sys_name_to_handle_at(
 
     let follow = (flags & AT_SYMLINK_FOLLOW_I32) != 0;
     let empty_path = (flags & AT_EMPTY_PATH_I32) != 0;
+    let register = user_bytes >= HANDLE_PAYLOAD_BYTES;
     let cb = get_vfs_lease_handle_callbacks()?;
     let (fs_id, ino, mnt_id) = if name.is_null() {
         if !empty_path {
             return Err(SyscallError::EFAULT);
         }
-        (cb.name_to_handle)(dfd, None, follow, true)?
+        (cb.name_to_handle)(dfd, None, follow, true, register)?
     } else {
         with_user_path_str(name, |p| {
-            (cb.name_to_handle)(dfd, Some(p), follow, empty_path && p.is_empty())
+            (cb.name_to_handle)(dfd, Some(p), follow, empty_path && p.is_empty(), register)
         })?
     };
 
