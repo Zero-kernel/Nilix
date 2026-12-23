@@ -1033,13 +1033,30 @@ pub(crate) fn ptrace_cow_broken_flags(flags: PageTableFlags) -> PageTableFlags {
     new_flags
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedCacheWrite {
+    None,
+    MarkDirty,
+    Transient,
+}
+
 /// The direct-map store bypasses the user PTE. Carry its dirty bit into
-/// the normal msync/munmap harvest only for a shared page-cache mapping.
-fn shared_cache_mapping(mm: &crate::process::MmState, va: usize) -> bool {
-    mm.file_regions
+/// the normal msync/munmap harvest only for a stable shared page-cache
+/// mapping; reject mappings undergoing transient unmap/mprotect/mremap
+/// teardown so a remote store can never race past dirty-bit harvest.
+fn shared_cache_write_state(mm: &crate::process::MmState, va: usize) -> SharedCacheWrite {
+    let is_shared_file = mm
+        .file_regions
         .range(..=va)
         .next_back()
-        .is_some_and(|(&base, fr)| va - base < fr.len && fr.shared && fr.shared_pages.is_some())
+        .is_some_and(|(&base, fr)| va - base < fr.len && fr.shared && fr.shared_pages.is_some());
+    if !is_shared_file {
+        return SharedCacheWrite::None;
+    }
+    match mm.vma_containing(va) {
+        Some((_, entry)) if !entry.has_transient() => SharedCacheWrite::MarkDirty,
+        _ => SharedCacheWrite::Transient,
+    }
 }
 
 /// Write an 8-byte word into a stopped tracee's address space, breaking both
@@ -1259,8 +1276,14 @@ fn poke_tracee_word(
                                 if is_shared_ro {
                                     return (PresentCheck::Err(SyscallError::EIO), false);
                                 }
-                            } else if shared_cache_mapping(&mm_guard, page_base) {
-                                dirty_leaf = Some(leaf);
+                            } else {
+                                match shared_cache_write_state(&mm_guard, page_base) {
+                                    SharedCacheWrite::MarkDirty => dirty_leaf = Some(leaf),
+                                    SharedCacheWrite::Transient => {
+                                        return (PresentCheck::Err(SyscallError::EIO), false);
+                                    }
+                                    SharedCacheWrite::None => {}
+                                }
                             }
 
                             let phys = frame_out.start_address() + page_off as u64;
@@ -6582,8 +6605,14 @@ fn write_remote_vm_chunk(
                             if !force_write || is_shared_mapping {
                                 return (PresentCheck::Err(SyscallError::EFAULT), false);
                             }
-                        } else if shared_cache_mapping(&mm_guard, page_base) {
-                            dirty_leaf = Some(leaf);
+                        } else {
+                            match shared_cache_write_state(&mm_guard, page_base) {
+                                SharedCacheWrite::MarkDirty => dirty_leaf = Some(leaf),
+                                SharedCacheWrite::Transient => {
+                                    return (PresentCheck::Err(SyscallError::EFAULT), false);
+                                }
+                                SharedCacheWrite::None => {}
+                            }
                         }
 
                         let phys = frame_out.start_address() + page_off as u64;
@@ -8453,5 +8482,72 @@ mod ptrace_tests {
         let parsed = crate::signal::SigInfo::from_wire_bytes(Signal::SIGTRAP.as_i32(), &si_bytes);
         assert_eq!(parsed.code, TRAP_HWBKPT);
         assert_eq!(parsed.addr, 0x602000);
+    }
+
+    #[test]
+    fn shared_cache_write_state_rejects_transient_unmap_and_mprotect() {
+        struct DummySharedBacking;
+        impl crate::process::MmapFileBacking for DummySharedBacking {
+            fn dev_ino(&self) -> (u64, u64) {
+                (7, 7)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(0x2000)
+            }
+            fn read_at(&self, _off: u64, _dst: &mut [u8]) -> Result<usize, SyscallError> {
+                Ok(0)
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+        }
+
+        let mut mm = crate::process::MmState::new(0x1000);
+        let va = 0x5000_0000usize;
+        assert_eq!(shared_cache_write_state(&mm, va), SharedCacheWrite::None);
+
+        let backing: Arc<dyn crate::process::MmapFileBacking> =
+            Arc::try_new(DummySharedBacking).unwrap();
+        let sfp = Arc::try_new(
+            crate::process::SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).unwrap(),
+        )
+        .unwrap();
+        let fr =
+            crate::process::FileMmapRegion::new(backing, 0, 0x1000, true, 0x1000, Some(sfp), false);
+        mm.file_regions.try_insert(va, fr).unwrap();
+
+        // Missing VMA entry fails closed as Transient.
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::Transient
+        );
+
+        let base_flags = super::memory::MMAP_REGION_FLAG_SHARED
+            | super::memory::MMAP_REGION_FLAG_FILE
+            | super::memory::MMAP_REGION_FLAG_PROT_READ
+            | super::memory::MMAP_REGION_FLAG_PROT_WRITE;
+        let stable = super::memory::MmapEntry::from_len_flags(0x1000, base_flags);
+        mm.mmap_regions.try_insert(va, stable).unwrap();
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::MarkDirty
+        );
+
+        // Concurrent munmap / mprotect / mremap marks transient before harvesting dirty PTEs.
+        mm.mmap_regions
+            .try_insert(va, stable.with_pending_unmap())
+            .unwrap();
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::Transient
+        );
+
+        let mut mprotect_entry = stable;
+        mprotect_entry.set_pending_mprotect();
+        mm.mmap_regions.try_insert(va, mprotect_entry).unwrap();
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::Transient
+        );
     }
 }
