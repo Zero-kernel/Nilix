@@ -6958,7 +6958,7 @@ pub(super) fn apply_setuid_locked(
     } else {
         return Err(SyscallError::EPERM);
     }
-    let origin_changed = creds.dac_origins.uid.assign(
+    let origin_changed = creds.dac_origins.assign_uid(
         privileged,
         true,
         if privileged {
@@ -7002,7 +7002,7 @@ pub(super) fn apply_setgid_locked(
     } else {
         return Err(SyscallError::EPERM);
     }
-    let origin_changed = creds.dac_origins.gid.assign(
+    let origin_changed = creds.dac_origins.assign_gid(
         privileged,
         true,
         if privileged {
@@ -7055,7 +7055,7 @@ pub(super) fn apply_setreuid_locked(
     creds.euid = new_euid;
     creds.suid = new_suid;
     creds.fsuid = new_euid;
-    let origin_changed = creds.dac_origins.uid.assign(
+    let origin_changed = creds.dac_origins.assign_uid(
         ruid != u32::MAX,
         euid != u32::MAX,
         if copy_saved {
@@ -7108,7 +7108,7 @@ pub(super) fn apply_setregid_locked(
     creds.egid = new_egid;
     creds.sgid = new_sgid;
     creds.fsgid = new_egid;
-    let origin_changed = creds.dac_origins.gid.assign(
+    let origin_changed = creds.dac_origins.assign_gid(
         rgid != u32::MAX,
         egid != u32::MAX,
         if copy_saved {
@@ -7161,7 +7161,7 @@ pub(super) fn apply_setresuid_locked(
         creds.suid = suid;
     }
     creds.fsuid = creds.euid;
-    let origin_changed = creds.dac_origins.uid.assign(
+    let origin_changed = creds.dac_origins.assign_uid(
         ruid != u32::MAX,
         euid != u32::MAX,
         if suid != u32::MAX {
@@ -7214,7 +7214,7 @@ pub(super) fn apply_setresgid_locked(
         creds.sgid = sgid;
     }
     creds.fsgid = creds.egid;
-    let origin_changed = creds.dac_origins.gid.assign(
+    let origin_changed = creds.dac_origins.assign_gid(
         rgid != u32::MAX,
         egid != u32::MAX,
         if sgid != u32::MAX {
@@ -7257,7 +7257,7 @@ pub(super) fn apply_setfsuid_locked(
         || fsuid == saved
         || fsuid == fs;
     if allowed && fsuid != fs {
-        creds.dac_origins.uid.assign_fs();
+        creds.dac_origins.assign_fsuid();
         creds.fsuid = fsuid;
         if old == 0 && fsuid != 0 {
             creds.cap_effective &= !CAP_FS_MASK;
@@ -7287,7 +7287,7 @@ pub(super) fn apply_setfsgid_locked(
         || fsgid == saved
         || fsgid == fs;
     if allowed && fsgid != fs {
-        creds.dac_origins.gid.assign_fs();
+        creds.dac_origins.assign_fsgid();
         creds.fsgid = fsgid;
         return (old, true);
     }
@@ -7376,7 +7376,7 @@ fn apply_accounted_uid(
     apply: impl FnOnce(&mut crate::process::Credentials) -> Result<bool, SyscallError>,
 ) -> Result<bool, SyscallError> {
     let old = crate::process::FullCredentialsSnapshot::from_creds(creds);
-    let old_origins = creds.dac_origins.uid;
+    let old_origins = creds.dac_origins.uid();
     let old_host = creds.host_real_ids(user_ns).0;
     let result = apply(creds).and_then(|changed| {
         if creds.uid != old.uid || old_host != creds.host_real_ids(user_ns).0 {
@@ -7390,7 +7390,7 @@ fn apply_accounted_uid(
         Ok(changed)
     });
     if result.is_err() {
-        creds.dac_origins.uid = old_origins;
+        creds.dac_origins.set_uid(old_origins);
         creds.uid = old.uid;
         creds.euid = old.euid;
         creds.suid = old.suid;

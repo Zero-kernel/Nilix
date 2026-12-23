@@ -2360,12 +2360,10 @@ pub(super) fn apply_exec_ids(
     creds.fsgid = creds.egid;
     creds
         .dac_origins
-        .uid
-        .assign(false, uid.is_some(), crate::process::SavedId::Effective);
+        .assign_uid(false, uid.is_some(), crate::process::SavedId::Effective);
     creds
         .dac_origins
-        .gid
-        .assign(false, gid.is_some(), crate::process::SavedId::Effective);
+        .assign_gid(false, gid.is_some(), crate::process::SavedId::Effective);
 }
 
 /// Apply Linux post-`execve` credential and capability transitions for a
