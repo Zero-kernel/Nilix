@@ -4,6 +4,7 @@
 //! as native code without further checks, so each claim must hold for every
 //! value the program can really compute. A claim that is too narrow is the
 //! classic eBPF verifier vulnerability.
+use super::call::{program, run_call, verify_call, BpfExecEnv, Map};
 use super::jump::verify_jump;
 use super::*;
 
@@ -684,6 +685,7 @@ fn any_call_stack() -> VerifierState {
     }
     VerifierState {
         frames: Frames(frames),
+        acquired_refs: kani::any(),
     }
 }
 
@@ -922,4 +924,541 @@ mod unsafe_accesses_are_refused {
         }
         is_refused(&mut state, code, base, RegState::NotInit, 0);
     }
+}
+
+/// The largest value of a map: `BPF_MAX_VAL_BYTES` in `uring_security.rs`.
+const MAX_MAP_BYTES: u32 = 4096;
+/// The largest key: `BPF_MAX_KEY_BYTES`.
+const MAX_KEY_BYTES: u32 = 256;
+
+/// Only tracing programs with the right capability may read any address.
+fn is_probe_read(helper: i32) -> bool {
+    matches!(
+        helper,
+        BPF_FUNC_PROBE_READ
+            | BPF_FUNC_PROBE_READ_USER
+            | BPF_FUNC_PROBE_READ_KERNEL
+            | BPF_FUNC_PROBE_READ_USER_STR
+            | BPF_FUNC_PROBE_READ_KERNEL_STR
+    )
+}
+
+/// The types of map that a helper is for.
+fn is_for_map_type(helper: i32, map_type: u32) -> bool {
+    let hash = matches!(
+        map_type,
+        BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_HASH
+    );
+    let array = matches!(map_type, BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY);
+    match helper {
+        BPF_FUNC_MAP_LOOKUP_ELEM | BPF_FUNC_MAP_UPDATE_ELEM => hash || array,
+        BPF_FUNC_MAP_DELETE_ELEM => hash,
+        BPF_FUNC_TAIL_CALL => map_type == BPF_MAP_TYPE_PROG_ARRAY,
+        _ => map_type == BPF_MAP_TYPE_RINGBUF,
+    }
+}
+
+/// Rule 9: a helper reaches through the program's pointers only what the
+/// program may use itself, and what it returns is what the verifier claims.
+///
+/// `args` are the claims about R1 to R5. They may refer to map 1, to both stack
+/// frames and to one other object. A claim about a map is taken to be true.
+fn helper_call_is_safe(helper: i32, args: [RegState; 5], irq: bool) {
+    let mut state = any_call_stack();
+    for frame in &mut state.frames {
+        frame.is_callback = kani::any();
+    }
+    // Real memory: the two stack frames and the other object do not overlap.
+    let stacks: [u64; 2] = kani::any();
+    let (other_start, other_size): (u64, u64) = kani::any();
+    let areas = [
+        (stacks[0], BPF_STACK_SIZE as u64),
+        (stacks[1], BPF_STACK_SIZE as u64),
+        (other_start, other_size),
+    ];
+    for (start, size) in areas {
+        kani::assume(start != 0 && start.checked_add(size).is_some());
+    }
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        kani::assume(
+            areas[a].0 + areas[a].1 <= areas[b].0 || areas[b].0 + areas[b].1 <= areas[a].0,
+        );
+    }
+    let mut maps = [Map {
+        map_type: kani::any(),
+        key_size: kani::any(),
+        value_size: kani::any(),
+        can_write: kani::any(),
+    }; 2];
+    // The verifier looks at stack bytes one by one. More than 512 never fit.
+    let in_stack = args
+        .iter()
+        .any(|claim| matches!(claim, RegState::PtrToStack { .. }));
+    let is_covered = |size: i64| !in_stack || size <= 16 || size > BPF_STACK_SIZE as i64;
+    let needs_read = matches!(
+        helper,
+        BPF_FUNC_MAP_LOOKUP_ELEM | BPF_FUNC_TAIL_CALL | BPF_FUNC_RINGBUF_QUERY
+    );
+    let mut map_is_right = true;
+    let mut other_is_writable = true;
+    let mut values = [0u64; 11];
+    for i in 0..5 {
+        kani::assume(in_bounds(args[i]));
+        values[i + 1] = match args[i] {
+            RegState::PtrToStack { frame, off } => at(stacks[frame], off + BPF_STACK_SIZE as i32),
+            RegState::PtrToCtx { off } => {
+                kani::assume(other_size == BPF_STATIC_CTX_SIZE as u64);
+                other_is_writable = false;
+                at(other_start, off)
+            }
+            RegState::PtrToMapValue {
+                value_size,
+                off,
+                can_write,
+                ..
+            } => {
+                kani::assume(other_size == u64::from(value_size));
+                other_is_writable = can_write;
+                at(other_start, off)
+            }
+            RegState::PtrToRingbufMem { size, off, .. } => {
+                kani::assume(other_size == u64::from(size));
+                at(other_start, off)
+            }
+            RegState::ConstMapPtr {
+                map_idx,
+                map_type,
+                key_size,
+                value_size,
+                can_read,
+                can_write,
+            } => {
+                map_is_right = is_for_map_type(helper, map_type) && (can_read || !needs_read);
+                kani::assume(map_idx == 1);
+                // The `bpf` system call refuses to create larger maps.
+                kani::assume(key_size <= MAX_MAP_BYTES && value_size <= MAX_MAP_BYTES);
+                kani::assume(is_covered(key_size.into()));
+                // Only an update takes a value from the stack.
+                kani::assume(helper != BPF_FUNC_MAP_UPDATE_ELEM || is_covered(value_size.into()));
+                maps[1] = Map {
+                    map_type,
+                    key_size,
+                    value_size,
+                    can_write,
+                };
+                1
+            }
+            claim => {
+                let value = kani::any();
+                kani::assume(describes(claim, value, &any_bases()));
+                let is_size = matches!(
+                    claim,
+                    RegState::Scalar {
+                        const_val: Some(_),
+                        ..
+                    }
+                );
+                kani::assume(!is_size || is_covered(value as i64));
+                value
+            }
+        };
+        state.cur_mut().regs[i + 1] = args[i];
+    }
+    let kept = [any_scalar(), args[0]];
+    state.cur_mut().regs[6] = kept[0];
+    state.cur_mut().regs[7] = kept[1];
+    state.frames[0].regs[6] = kept[1];
+    let refs = state.acquired_refs;
+    // Any one address, and the stack byte there if there is one.
+    let address: u64 = kani::any();
+    let byte_of = |frame: usize| {
+        let byte = address.wrapping_sub(stacks[frame]);
+        (byte < BPF_STACK_SIZE as u64).then_some(byte as usize)
+    };
+    let bytes = [byte_of(0), byte_of(1)];
+    let is_written = |state: &VerifierState, frame: usize| {
+        bytes[frame].is_some_and(|byte| written(&state.frames[frame], byte))
+    };
+    let before = [is_written(&state, 0), is_written(&state, 1)];
+
+    let insn = BpfInsn {
+        code: BPF_JMP | BPF_CALL,
+        dst_reg: 0,
+        src_reg: 0,
+        off: 0,
+        imm: helper,
+    };
+    let may_probe = kani::any();
+    let Ok(has_tail_call) = verify_call(&mut state, insn, may_probe, kani::any()) else {
+        return;
+    };
+    assert!(map_is_right && (may_probe || !is_probe_read(helper)));
+    assert!(has_tail_call == (helper == BPF_FUNC_TAIL_CALL));
+    let mut env = BpfExecEnv::start(&maps, irq);
+    // The record that ends here was reserved by an earlier call.
+    let ends_record = matches!(helper, BPF_FUNC_RINGBUF_SUBMIT | BPF_FUNC_RINGBUF_DISCARD);
+    let mut position = 0;
+    if ends_record {
+        let record = env.hold_record(other_size as usize);
+        kani::assume(other_start == record.0);
+        position = record.1;
+    }
+    let result = run_call(&values, insn, &mut env);
+    kani::cover!(true, "the call is accepted and returns");
+    assert!(env.tail_call_is_allowed());
+    if ends_record {
+        let submitted = helper == BPF_FUNC_RINGBUF_SUBMIT;
+        assert!(env.record_ended(position, other_size as usize, submitted));
+    }
+
+    let mut overwritten = false;
+    let accesses = program::accesses();
+    for i in 0..3 {
+        let Some(access) = accesses[i] else {
+            continue;
+        };
+        if address.wrapping_sub(access.start) < access.size {
+            overwritten |= access.write;
+            let on_stack = bytes[0].is_some() || bytes[1].is_some();
+            let in_other = address.wrapping_sub(other_start) < other_size;
+            assert!(on_stack || in_other);
+            assert!(!on_stack || access.write || before[0] || before[1]);
+            assert!(!in_other || !access.write || other_is_writable);
+        }
+        // Whatever happens next, the program sees no old content there.
+        assert!(!access.write || program::is_cleared(access.size));
+    }
+    for frame in 0..2 {
+        assert!(!is_written(&state, frame) || before[frame] || overwritten);
+    }
+    let regs = &state.cur().regs;
+    match regs[0] {
+        RegState::PtrToMapValueOrNull {
+            map_idx,
+            value_size,
+            can_write,
+        } => {
+            assert!(map_idx == 1 && (!can_write || maps[1].can_write));
+            let is_buffer = |(start, size)| result == start && value_size as usize <= size;
+            assert!(result == 0 || env.looked_up().is_some_and(is_buffer));
+        }
+        RegState::PtrToRingbufMemOrNull {
+            ref_id,
+            map_idx,
+            size: claimed,
+        } => {
+            assert!(map_idx == 1);
+            let is_buffer = |(start, size)| result == start && claimed as usize <= size;
+            assert!(result == 0 || env.reserved().is_some_and(is_buffer));
+            // In task context the buffer is new, and allocated with zeros.
+            let is_clear = |(start, size)| start == result && size == claimed as usize;
+            assert!(result == 0 || !irq || program::cleared().is_some_and(is_clear));
+            assert!(ref_id < 32 && refs & (1 << ref_id) == 0);
+            assert!(state.acquired_refs == refs | (1 << ref_id));
+        }
+        claim => assert!(claim.is_scalar() && describes(claim, result, &any_bases())),
+    }
+    if helper == BPF_FUNC_TAIL_CALL {
+        assert!(refs == 0 && !state.frames.iter().any(|frame| frame.is_callback));
+    }
+    for claim in &regs[1..=5] {
+        assert!(!claim.is_init());
+    }
+    assert!(regs[6] == kept[0]);
+    // A record that was submitted or discarded cannot be used through a copy,
+    // neither here nor in the calling function.
+    let copies = [regs[7], state.frames[0].regs[6]];
+    if let (RegState::PtrToRingbufMem { ref_id, .. }, true) = (args[0], ends_record) {
+        assert!(!copies[0].is_init() && !copies[1].is_init());
+        assert!(ref_id >= 32 || state.acquired_refs == refs & !(1 << ref_id));
+    } else {
+        assert!(copies == [kept[1]; 2]);
+    }
+    assert!(state.cur().pc == 1);
+}
+
+mod helper_calls_are_safe {
+    use super::*;
+    const NONE: RegState = RegState::NotInit;
+    macro_rules! helper_calls {
+        ($($case:ident = $helper:ident($($arg:expr),+), $irq:literal;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(18)]
+            fn $case() {
+                helper_call_is_safe(super::$helper, [$($arg),+], $irq);
+            }
+        )+};
+    }
+    fn map() -> RegState {
+        any_opaque(1)
+    }
+    fn size() -> RegState {
+        any_number(Some(kani::any()))
+    }
+    fn number() -> RegState {
+        any_number(None)
+    }
+    helper_calls! {
+        map_lookup = BPF_FUNC_MAP_LOOKUP_ELEM(map(), stack_pointer(1), NONE, NONE, NONE), false;
+        map_lookup_irq = BPF_FUNC_MAP_LOOKUP_ELEM(map(), stack_pointer(0), NONE, NONE, NONE), true;
+        map_update = BPF_FUNC_MAP_UPDATE_ELEM(map(), stack_pointer(1), stack_pointer(0), number(), NONE), false;
+        map_update_irq = BPF_FUNC_MAP_UPDATE_ELEM(map(), stack_pointer(0), stack_pointer(1), number(), NONE), true;
+        map_delete = BPF_FUNC_MAP_DELETE_ELEM(map(), stack_pointer(1), NONE, NONE, NONE), false;
+        map_delete_irq = BPF_FUNC_MAP_DELETE_ELEM(map(), stack_pointer(0), NONE, NONE, NONE), true;
+        tail_call = BPF_FUNC_TAIL_CALL(any_pointer(Pointer::Ctx), map(), number(), NONE, NONE), false;
+        tail_call_irq = BPF_FUNC_TAIL_CALL(any_pointer(Pointer::Ctx), map(), number(), NONE, NONE), true;
+        get_current_comm = BPF_FUNC_GET_CURRENT_COMM(stack_pointer(1), size(), NONE, NONE, NONE), false;
+        probe_read_to_stack = BPF_FUNC_PROBE_READ(stack_pointer(0), size(), number(), NONE, NONE), false;
+        probe_read_to_map_value = BPF_FUNC_PROBE_READ_KERNEL(any_pointer(Pointer::MapValue), size(), number(), NONE, NONE), false;
+        probe_read_to_ringbuf = BPF_FUNC_PROBE_READ_USER_STR(any_pointer(Pointer::Ringbuf), size(), number(), NONE, NONE), false;
+        probe_read_user = BPF_FUNC_PROBE_READ_USER(any_pointer(Pointer::MapValue), size(), number(), NONE, NONE), false;
+        probe_read_kernel_str = BPF_FUNC_PROBE_READ_KERNEL_STR(any_pointer(Pointer::MapValue), size(), number(), NONE, NONE), false;
+        ringbuf_output = BPF_FUNC_RINGBUF_OUTPUT(map(), stack_pointer(1), size(), number(), NONE), false;
+        ringbuf_output_irq = BPF_FUNC_RINGBUF_OUTPUT(map(), stack_pointer(0), size(), number(), NONE), true;
+        ringbuf_reserve = BPF_FUNC_RINGBUF_RESERVE(map(), size(), number(), NONE, NONE), false;
+        ringbuf_reserve_irq = BPF_FUNC_RINGBUF_RESERVE(map(), size(), number(), NONE, NONE), true;
+        ringbuf_submit = BPF_FUNC_RINGBUF_SUBMIT(any_pointer(Pointer::Ringbuf), number(), NONE, NONE, NONE), false;
+        ringbuf_discard = BPF_FUNC_RINGBUF_DISCARD(any_pointer(Pointer::Ringbuf), number(), NONE, NONE, NONE), false;
+        ringbuf_submit_irq = BPF_FUNC_RINGBUF_SUBMIT(any_pointer(Pointer::Ringbuf), number(), NONE, NONE, NONE), true;
+        ringbuf_discard_irq = BPF_FUNC_RINGBUF_DISCARD(any_pointer(Pointer::Ringbuf), number(), NONE, NONE, NONE), true;
+        ringbuf_query = BPF_FUNC_RINGBUF_QUERY(map(), number(), NONE, NONE, NONE), false;
+    }
+}
+
+/// Rule 9, continued: the map helpers stay inside their own buffers for every
+/// key and value size that a map can have. This runs the helper alone, since the
+/// verifier looks at the bytes of a key one by one.
+fn map_sizes_are_safe(helper: i32, irq: bool) {
+    let map = Map {
+        map_type: kani::any(),
+        key_size: kani::any(),
+        value_size: kani::any(),
+        can_write: true,
+    };
+    kani::assume(map.key_size <= MAX_KEY_BYTES && map.value_size <= MAX_MAP_BYTES);
+    let maps = [map; 2];
+    let mut values: [u64; 11] = kani::any();
+    values[1] = 1;
+    let insn = BpfInsn {
+        code: BPF_JMP | BPF_CALL,
+        dst_reg: 0,
+        src_reg: 0,
+        off: 0,
+        imm: helper,
+    };
+    let mut env = BpfExecEnv::start(&maps, irq);
+    run_call(&values, insn, &mut env);
+    kani::cover!(program::accesses()[0].is_some_and(|key| key.size > 64));
+}
+
+mod map_sizes_are_safe {
+    use super::*;
+    macro_rules! map_sizes {
+        ($($case:ident = $helper:ident, $irq:literal;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(7)]
+            fn $case() {
+                super::map_sizes_are_safe(super::$helper, $irq);
+            }
+        )+};
+    }
+    map_sizes! {
+        lookup = BPF_FUNC_MAP_LOOKUP_ELEM, false;
+        update = BPF_FUNC_MAP_UPDATE_ELEM, false;
+        update_irq = BPF_FUNC_MAP_UPDATE_ELEM, true;
+        delete = BPF_FUNC_MAP_DELETE_ELEM, false;
+        delete_irq = BPF_FUNC_MAP_DELETE_ELEM, true;
+    }
+}
+
+/// An interrupt program finds no key above 64 bytes, so nothing is read.
+#[kani::proof]
+#[kani::unwind(7)]
+fn large_keys_are_not_found_in_interrupts() {
+    let map = Map {
+        map_type: kani::any(),
+        key_size: kani::any(),
+        value_size: kani::any(),
+        can_write: kani::any(),
+    };
+    kani::assume(map.key_size <= MAX_KEY_BYTES && map.value_size <= MAX_MAP_BYTES);
+    let maps = [map; 2];
+    let mut values: [u64; 11] = kani::any();
+    values[1] = 1;
+    let insn = BpfInsn {
+        code: BPF_JMP | BPF_CALL,
+        dst_reg: 0,
+        src_reg: 0,
+        off: 0,
+        imm: BPF_FUNC_MAP_LOOKUP_ELEM,
+    };
+    let mut env = BpfExecEnv::start(&maps, true);
+    let result = run_call(&values, insn, &mut env);
+    kani::cover!(result != 0);
+    if map.key_size as usize > 64 || map.value_size as usize > 256 {
+        assert!(result == 0 && program::accesses()[0].is_none());
+    }
+}
+
+/// The `kind`-th sort of claim. A fixed `kind` keeps the proofs small.
+fn claim_of(kind: usize) -> RegState {
+    match kind {
+        CONSTANT => any_number(Some(kani::any())),
+        RANGE => any_number(None),
+        STACK => any_pointer(Pointer::Stack),
+        CTX => any_pointer(Pointer::Ctx),
+        MAP_VALUE => any_pointer(Pointer::MapValue),
+        RINGBUF => any_pointer(Pointer::Ringbuf),
+        MAP => any_opaque(1),
+        7 => any_opaque(0),
+        8 => any_opaque(2),
+        9 => any_opaque(3),
+        _ => RegState::NotInit,
+    }
+}
+const CONSTANT: usize = 0;
+const RANGE: usize = 1;
+const STACK: usize = 2;
+const CTX: usize = 3;
+const MAP_VALUE: usize = 4;
+const RINGBUF: usize = 5;
+const MAP: usize = 6;
+const NOT_INIT: usize = 10;
+
+/// The same sort of claim, with a fixed size and place: a right argument.
+fn right_claim_of(kind: usize) -> RegState {
+    match kind {
+        CONSTANT => RegState::scalar_const(8),
+        STACK => RegState::PtrToStack { frame: 1, off: -16 },
+        MAP => RegState::ConstMapPtr {
+            map_idx: 1,
+            map_type: kani::any(),
+            key_size: 4,
+            value_size: 8,
+            can_read: kani::any(),
+            can_write: kani::any(),
+        },
+        _ => claim_of(kind),
+    }
+}
+
+/// Rule 10: a helper call with an argument of the wrong sort is refused. So no
+/// helper takes a number for a pointer, and no pointer leaks through a flag.
+///
+/// `accepted` lists the sorts that each of R1, R2, ... may have. One argument at
+/// a time gets any claim of any other sort; the others are right.
+fn wrong_arguments_are_refused(helper: i32, accepted: &[&[usize]]) {
+    let mut state = any_call_stack();
+    for i in 0..accepted.len() {
+        state.cur_mut().regs[i + 1] = right_claim_of(accepted[i][0]);
+    }
+    let insn = BpfInsn {
+        code: BPF_JMP | BPF_CALL,
+        dst_reg: 0,
+        src_reg: 0,
+        off: 0,
+        imm: helper,
+    };
+    // Alternatives, because calls in sequence carry earlier assumptions along.
+    let (position, wrong): (usize, usize) = kani::any();
+    if position == accepted.len() {
+        // The right arguments are accepted, so it is the wrong one that is
+        // refused below. Two sorts of helper also need permission.
+        let (may_probe, may_redirect) = kani::any();
+        let accepted = verify_call(&mut state, insn, may_probe, may_redirect).is_ok();
+        kani::cover!(accepted, "the right arguments are accepted");
+        assert!(!accepted || may_probe || !is_probe_read(helper));
+        let redirects = matches!(helper, BPF_FUNC_REDIRECT | BPF_FUNC_REDIRECT_MAP);
+        assert!(!accepted || may_redirect || !redirects);
+        return;
+    }
+    for i in 0..accepted.len() {
+        for kind in 0..=NOT_INIT {
+            if !accepted[i].contains(&kind) && position == i && wrong == kind {
+                state.cur_mut().regs[i + 1] = claim_of(kind);
+                assert!(verify_call(&mut state, insn, true, true).is_err());
+                return;
+            }
+        }
+    }
+}
+
+mod wrong_arguments_are_refused {
+    use super::*;
+    const SIZE: &[usize] = &[CONSTANT];
+    const NUMBER: &[usize] = &[RANGE, CONSTANT];
+    /// Any claim but `NOT_INIT`.
+    const ANY_INIT: &[usize] = &[
+        CONSTANT, RANGE, STACK, CTX, MAP_VALUE, RINGBUF, MAP, 7, 8, 9,
+    ];
+    macro_rules! refused {
+        ($($case:ident = $helper:ident($($sorts:expr),+);)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(12)]
+            fn $case() {
+                super::wrong_arguments_are_refused(super::$helper, &[$($sorts),+]);
+            }
+        )+};
+    }
+    refused! {
+        map_lookup = BPF_FUNC_MAP_LOOKUP_ELEM(&[MAP], &[STACK]);
+        map_update = BPF_FUNC_MAP_UPDATE_ELEM(&[MAP], &[STACK], &[STACK], NUMBER);
+        map_delete = BPF_FUNC_MAP_DELETE_ELEM(&[MAP], &[STACK]);
+        tail_call = BPF_FUNC_TAIL_CALL(&[CTX], &[MAP], NUMBER);
+        get_current_comm = BPF_FUNC_GET_CURRENT_COMM(&[STACK], SIZE);
+        probe_read = BPF_FUNC_PROBE_READ(&[STACK, MAP_VALUE, RINGBUF], SIZE, ANY_INIT);
+        redirect = BPF_FUNC_REDIRECT(NUMBER, NUMBER);
+        redirect_map = BPF_FUNC_REDIRECT_MAP(&[MAP], NUMBER, NUMBER);
+        ringbuf_output = BPF_FUNC_RINGBUF_OUTPUT(&[MAP], &[STACK], SIZE, NUMBER);
+        ringbuf_reserve = BPF_FUNC_RINGBUF_RESERVE(&[MAP], SIZE, NUMBER);
+        ringbuf_submit = BPF_FUNC_RINGBUF_SUBMIT(&[RINGBUF], NUMBER);
+        ringbuf_discard = BPF_FUNC_RINGBUF_DISCARD(&[RINGBUF], NUMBER);
+        ringbuf_query = BPF_FUNC_RINGBUF_QUERY(&[MAP], NUMBER);
+    }
+}
+
+/// Rule 10, continued: an id that is not a helper is refused.
+#[kani::proof]
+#[kani::unwind(12)]
+fn other_ids_are_refused() {
+    let id: i32 = kani::any();
+    kani::assume(!is_probe_read(id));
+    kani::assume(!matches!(
+        id,
+        BPF_FUNC_MAP_LOOKUP_ELEM
+            | BPF_FUNC_MAP_UPDATE_ELEM
+            | BPF_FUNC_MAP_DELETE_ELEM
+            | BPF_FUNC_KTIME_GET_NS
+            | BPF_FUNC_KTIME_GET_BOOT_NS
+            | BPF_FUNC_KTIME_GET_COARSE_NS
+            | BPF_FUNC_GET_PRANDOM_U32
+            | BPF_FUNC_GET_SMP_PROCESSOR_ID
+            | BPF_FUNC_TAIL_CALL
+            | BPF_FUNC_GET_CURRENT_PID_TGID
+            | BPF_FUNC_GET_CURRENT_UID_GID
+            | BPF_FUNC_GET_CURRENT_COMM
+            | BPF_FUNC_GET_CURRENT_CGROUP_ID
+            | BPF_FUNC_REDIRECT
+            | BPF_FUNC_REDIRECT_MAP
+            | BPF_FUNC_RINGBUF_OUTPUT
+            | BPF_FUNC_RINGBUF_RESERVE
+            | BPF_FUNC_RINGBUF_SUBMIT
+            | BPF_FUNC_RINGBUF_DISCARD
+            | BPF_FUNC_RINGBUF_QUERY
+            | BPF_FUNC_LOOP
+    ));
+    let mut state = any_call_stack();
+    for i in 1..=5 {
+        let kind: usize = kani::any();
+        kani::assume(kind <= NOT_INIT);
+        state.cur_mut().regs[i] = claim_of(kind);
+    }
+    let insn = BpfInsn {
+        code: BPF_JMP | BPF_CALL,
+        dst_reg: 0,
+        src_reg: 0,
+        off: 0,
+        imm: id,
+    };
+    assert!(verify_call(&mut state, insn, true, true).is_err());
 }
