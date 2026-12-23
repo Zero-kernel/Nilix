@@ -1435,6 +1435,9 @@ define_hw_irq_stub!(tlb_shootdown_ipi_stub, tlb_shootdown_ipi_handler);
 define_idt_stub_no_err!(panic_ipi_stub, panic_ipi_handler);
 define_idt_stub_no_err!(spurious_interrupt_stub, spurious_interrupt_handler);
 define_hw_irq_stub!(pmu_overflow_stub, pmu_overflow_handler);
+define_hw_irq_stub!(pic_irq7_stub, pic_irq7_handler);
+define_hw_irq_stub!(pic_irq15_stub, pic_irq15_handler);
+define_hw_irq_stub!(unexpected_vector_stub, unexpected_vector_handler);
 
 // PCI MSI / MSI-X vectors (0x40..0x50): 16 SWAPGS+KPTI-safe naked stubs with
 // per-CPU HARDIRQ_STACK switching, SMAP restoration (`clac_if_smap`), and IRQ
@@ -1475,15 +1478,9 @@ static mut IDT_STORAGE: InterruptDescriptorTable = InterruptDescriptorTable::new
 
 static IDT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Populate `IDT_STORAGE` once on the BSP before loading IDTR and before SMP.
-unsafe fn init_idt_storage() {
-    if IDT_INITIALIZED.load(Ordering::Acquire) {
-        return;
-    }
-    let idt = &mut *(&raw mut IDT_STORAGE);
-    *idt = InterruptDescriptorTable::new();
-
-    // Issue #109 §2.1: ALL 27+ IDT entries target naked SWAPGS/KPTI stubs in `.kpti.text`
+/// Populate CPU exception gates (0..32) on `idt`.
+unsafe fn populate_exception_idt_entries(idt: &mut InterruptDescriptorTable) {
+    // Issue #109 §2.1: ALL IDT entries target naked SWAPGS/KPTI stubs in `.kpti.text`
     // so `IA32_GS_BASE == &SYSCALL_PERCPU[cpu]` holds across every Ring-0 vector.
     // SAFETY: Every stub is a valid naked interrupt/exception entry in `.kpti.text`
     // that saves/restores all 15 GPRs, establishes kernel GS/KPTI CR3 on entry,
@@ -1538,6 +1535,19 @@ unsafe fn init_idt_storage() {
         .set_handler_addr(x86_64::VirtAddr::new(simd_floating_point_stub as u64));
     idt.virtualization
         .set_handler_addr(x86_64::VirtAddr::new(virtualization_stub as u64));
+}
+
+/// Populate all external interrupt gates (32..=255) on `idt`.
+///
+/// Every external vector `32..=255` receives at minimum the safe default
+/// `unexpected_vector_stub` so no unexpected or spurious vector can ever raise
+/// `#NP` (kernel panic at CPL0 or process death at CPL3).
+unsafe fn populate_external_idt_entries(idt: &mut InterruptDescriptorTable) {
+    // Default safe handler for all external vectors 32..=255 so no unallocated
+    // or spurious hardware vector can ever hit a not-present gate (#NP).
+    for vector in 32u8..=255u8 {
+        idt[vector].set_handler_addr(x86_64::VirtAddr::new(unexpected_vector_stub as u64));
+    }
 
     // 硬件中断处理器 (32-255)
     // IRQ 0: Timer (also passes &mut IrqGprFrame for preemptive signal delivery)
@@ -1548,8 +1558,12 @@ unsafe fn init_idt_storage() {
     idt[0x31].set_handler_addr(x86_64::VirtAddr::new(iommu_probe_irq_stub as u64));
     // IRQ 4: Serial COM1
     idt[36].set_handler_addr(x86_64::VirtAddr::new(serial_interrupt_stub as u64));
+    // IRQ 7: Master 8259 PIC spurious/LPT1 vector (32 + 7 = 39)
+    idt[PIC1_OFFSET + 7].set_handler_addr(x86_64::VirtAddr::new(pic_irq7_stub as u64));
     // IRQ 12: PS/2 Auxiliary Mouse (vector 32 + 12 = 44)
     idt[44].set_handler_addr(x86_64::VirtAddr::new(mouse_interrupt_stub as u64));
+    // IRQ 15: Slave 8259 PIC spurious/secondary IDE vector (40 + 7 = 47)
+    idt[PIC2_OFFSET + 7].set_handler_addr(x86_64::VirtAddr::new(pic_irq15_stub as u64));
 
     // PCI MSI / MSI-X vectors (0x40..0x50)
     let msi_stubs: [u64; crate::msi::MSI_VECTOR_COUNT] = [
@@ -1586,14 +1600,25 @@ unsafe fn init_idt_storage() {
     // Register PMU overflow handler (vector 0xF9)
     idt[crate::pmu::PMU_OVERFLOW_VECTOR]
         .set_handler_addr(x86_64::VirtAddr::new(pmu_overflow_stub as u64));
-    kernel_core::syscall::register_pmu_hw_callbacks(kernel_core::syscall::PmuHwCallbacks {
-        arm: crate::pmu::arm_pmu_overflow_irq,
-        disarm: crate::pmu::disarm_pmu_overflow_irq,
-    });
     // LAPIC Spurious Interrupt Vector (SIVR = 0xFF).
     // Per Intel SDM Vol. 3A Section 10.9, spurious interrupts must NOT
     // receive EOI. This handler is intentionally a no-op.
     idt[0xFF].set_handler_addr(x86_64::VirtAddr::new(spurious_interrupt_stub as u64));
+}
+
+/// Populate `IDT_STORAGE` once on the BSP before loading IDTR and before SMP.
+unsafe fn init_idt_storage() {
+    if IDT_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let idt = &mut *(&raw mut IDT_STORAGE);
+    *idt = InterruptDescriptorTable::new();
+    populate_exception_idt_entries(idt);
+    populate_external_idt_entries(idt);
+    kernel_core::syscall::register_pmu_hw_callbacks(kernel_core::syscall::PmuHwCallbacks {
+        arm: crate::pmu::arm_pmu_overflow_irq,
+        disarm: crate::pmu::disarm_pmu_overflow_irq,
+    });
 
     IDT_INITIALIZED.store(true, Ordering::Release);
 }
@@ -5113,6 +5138,77 @@ pub unsafe fn pic_init() {
     );
 }
 
+/// OCW3 command: read 8259 PIC In-Service Register (ISR).
+const PIC_OCW3_READ_ISR: u8 = 0x0B;
+
+/// Count of 8259 master spurious IRQ7 interrupts (vector 39, ISR bit 7 clear).
+static PIC_SPURIOUS_IRQ7_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Count of 8259 slave spurious IRQ15 interrupts (vector 47, ISR bit 7 clear).
+static PIC_SPURIOUS_IRQ15_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Count of unexpected external vectors (32..=255) hitting the default gate.
+static UNEXPECTED_VECTOR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of 8259 master spurious IRQ7 interrupts observed since boot.
+#[inline]
+pub fn pic_spurious_irq7_count() -> u64 {
+    PIC_SPURIOUS_IRQ7_COUNT.load(Ordering::Relaxed)
+}
+
+/// Number of 8259 slave spurious IRQ15 interrupts observed since boot.
+#[inline]
+pub fn pic_spurious_irq15_count() -> u64 {
+    PIC_SPURIOUS_IRQ15_COUNT.load(Ordering::Relaxed)
+}
+
+/// Number of unexpected external interrupts (vectors 32..=255) observed since boot.
+#[inline]
+pub fn unexpected_interrupt_count() -> u64 {
+    UNEXPECTED_VECTOR_COUNT.load(Ordering::Relaxed)
+}
+
+/// EOI decision for 8259 PIC IRQ7 (master) or IRQ15 (slave) based on OCW3 ISR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PicSpuriousDecision {
+    spurious: bool,
+    eoi_master: bool,
+    eoi_slave: bool,
+}
+
+/// Classify an 8259 PIC IRQ7 (vector 39) or IRQ15 (vector 47) interrupt from
+/// the controller's OCW3 In-Service Register byte.
+///
+/// - Master IRQ7 (`is_slave == false`): if bit 7 is clear it is spurious ->
+///   send NO EOI to either PIC. If bit 7 is set -> send master EOI only.
+/// - Slave IRQ15 (`is_slave == true`): if bit 7 is clear it is spurious ->
+///   send EOI to master PIC ONLY (cascade line IR2), NOT to slave PIC. If bit 7
+///   is set -> send EOI to both slave and master PIC.
+#[inline]
+const fn classify_pic_irq7_or_15(is_slave: bool, isr: u8) -> PicSpuriousDecision {
+    let real = (isr & 0x80) != 0;
+    if !is_slave {
+        PicSpuriousDecision {
+            spurious: !real,
+            eoi_master: real,
+            eoi_slave: false,
+        }
+    } else {
+        PicSpuriousDecision {
+            spurious: !real,
+            eoi_master: true,
+            eoi_slave: real,
+        }
+    }
+}
+
+/// Read the 8259 PIC In-Service Register (OCW3 = 0x0B) from `cmd_port`.
+#[inline]
+unsafe fn pic_read_isr(cmd_port: u16) -> u8 {
+    core::arch::asm!("out dx, al", in("dx") cmd_port, in("al") PIC_OCW3_READ_ISR, options(nostack, nomem));
+    let isr: u8;
+    core::arch::asm!("in al, dx", out("al") isr, in("dx") cmd_port, options(nostack, nomem));
+    isr
+}
+
 /// 发送 EOI (End of Interrupt) 到 PIC
 ///
 /// # Arguments
@@ -5124,6 +5220,82 @@ pub unsafe fn pic_send_eoi(irq: u8) {
         core::arch::asm!("out dx, al", in("dx") PIC2_CMD, in("al") 0x20u8, options(nostack, nomem));
     }
     core::arch::asm!("out dx, al", in("dx") PIC1_CMD, in("al") 0x20u8, options(nostack, nomem));
+}
+
+/// 8259 Master PIC IRQ7 handler (vector 39).
+///
+/// Checks the master PIC ISR (OCW3 0x0B): if bit 7 is clear the interrupt is
+/// spurious, so it increments `PIC_SPURIOUS_IRQ7_COUNT` and issues NO PIC EOI.
+extern "C" fn pic_irq7_handler(_stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+    current_cpu().irq_enter();
+    let decision = classify_pic_irq7_or_15(false, unsafe { pic_read_isr(PIC1_CMD) });
+    if decision.spurious {
+        // Pure diagnostic counter. lint-fetch-add: allow
+        PIC_SPURIOUS_IRQ7_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe {
+        if decision.eoi_master {
+            core::arch::asm!("out dx, al", in("dx") PIC1_CMD, in("al") 0x20u8, options(nostack, nomem));
+        }
+        if apic::lapic_is_vector_in_service(PIC1_OFFSET + 7) {
+            apic::lapic_eoi();
+        }
+    }
+    current_cpu().irq_exit();
+}
+
+/// 8259 Slave PIC IRQ15 handler (vector 47).
+///
+/// Checks the slave PIC ISR (OCW3 0x0B): if bit 7 is clear the interrupt is
+/// spurious, so it increments `PIC_SPURIOUS_IRQ15_COUNT` and issues EOI to the
+/// master PIC ONLY (because the master still latched cascade line IR2).
+extern "C" fn pic_irq15_handler(_stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+    current_cpu().irq_enter();
+    let decision = classify_pic_irq7_or_15(true, unsafe { pic_read_isr(PIC2_CMD) });
+    if decision.spurious {
+        // Pure diagnostic counter. lint-fetch-add: allow
+        PIC_SPURIOUS_IRQ15_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe {
+        if decision.eoi_slave {
+            core::arch::asm!("out dx, al", in("dx") PIC2_CMD, in("al") 0x20u8, options(nostack, nomem));
+        }
+        if decision.eoi_master {
+            core::arch::asm!("out dx, al", in("dx") PIC1_CMD, in("al") 0x20u8, options(nostack, nomem));
+        }
+        if apic::lapic_is_vector_in_service(PIC2_OFFSET + 7) {
+            apic::lapic_eoi();
+        }
+    }
+    current_cpu().irq_exit();
+}
+
+/// Default catch-all handler for unallocated external interrupt vectors (32..=255).
+///
+/// Counts occurrences, emits a rate-limited diagnostic warning, and issues a
+/// LAPIC EOI ONLY if the Local APIC In-Service Register actually has an
+/// external vector bit set (avoiding spurious EOI corruption).
+extern "C" fn unexpected_vector_handler(_stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+    current_cpu().irq_enter();
+    // Pure diagnostic counter. lint-fetch-add: allow
+    let count = UNEXPECTED_VECTOR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let in_service_vec = unsafe { apic::lapic_highest_in_service_vector() };
+    if count <= 8 || count.is_power_of_two() {
+        klog_always!(
+            "IRQ: unexpected interrupt vector (lapic_isr={:?}, count={})",
+            in_service_vec,
+            count
+        );
+    }
+    if in_service_vec.is_some() {
+        unsafe {
+            apic::lapic_eoi();
+        }
+    }
+    current_cpu().irq_exit();
 }
 
 // ============================================================================
@@ -5309,4 +5481,109 @@ extern "C" fn pmu_overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
         apic::lapic_eoi();
     }
     current_cpu().irq_exit();
+}
+
+#[cfg(test)]
+mod spurious_idt_tests {
+    use super::*;
+
+    #[test]
+    fn idt_vectors_32_to_255_all_have_present_gates_including_pic_spurious() {
+        let mut idt = InterruptDescriptorTable::new();
+        unsafe {
+            populate_external_idt_entries(&mut idt);
+        }
+
+        for vector in 32u8..=255u8 {
+            let entry = &idt[vector];
+            let raw: &[u16; 8] = unsafe { &*(entry as *const _ as *const [u16; 8]) };
+            // IDT gate descriptor bytes [4..6] = options, bit 15 = Present.
+            assert_ne!(
+                raw[2] & 0x8000,
+                0,
+                "IDT vector {} must have Present bit set",
+                vector
+            );
+            assert_ne!(
+                entry.handler_addr().as_u64(),
+                0,
+                "IDT vector {} must have non-zero handler address",
+                vector
+            );
+        }
+
+        // Master/slave 8259 spurious vectors (39 / 47) and LAPIC SIVR (0xFF).
+        assert_eq!(idt[39].handler_addr().as_u64(), pic_irq7_stub as u64);
+        assert_eq!(idt[47].handler_addr().as_u64(), pic_irq15_stub as u64);
+        assert_eq!(
+            idt[0xFF].handler_addr().as_u64(),
+            spurious_interrupt_stub as u64
+        );
+
+        // Unallocated vectors fall through to the safe default catch-all handler.
+        for unused in [34u8, 35, 37, 38, 40, 46, 0x50, 0xF0] {
+            assert_eq!(
+                idt[unused].handler_addr().as_u64(),
+                unexpected_vector_stub as u64,
+                "unallocated vector {} should use unexpected_vector_stub",
+                unused
+            );
+        }
+    }
+
+    #[test]
+    fn pic_spurious_irq7_and_irq15_eoi_policy() {
+        // Master IRQ7: ISR bit 7 clear => spurious, NO EOI.
+        assert_eq!(
+            classify_pic_irq7_or_15(false, 0x00),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: false,
+                eoi_slave: false,
+            }
+        );
+        assert_eq!(
+            classify_pic_irq7_or_15(false, 0x7F),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: false,
+                eoi_slave: false,
+            }
+        );
+        // Master IRQ7: ISR bit 7 set => real IRQ7, EOI to master only.
+        assert_eq!(
+            classify_pic_irq7_or_15(false, 0x80),
+            PicSpuriousDecision {
+                spurious: false,
+                eoi_master: true,
+                eoi_slave: false,
+            }
+        );
+        // Slave IRQ15: ISR bit 7 clear => spurious, EOI to master ONLY (cascade IR2).
+        assert_eq!(
+            classify_pic_irq7_or_15(true, 0x00),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: true,
+                eoi_slave: false,
+            }
+        );
+        assert_eq!(
+            classify_pic_irq7_or_15(true, 0x7F),
+            PicSpuriousDecision {
+                spurious: true,
+                eoi_master: true,
+                eoi_slave: false,
+            }
+        );
+        // Slave IRQ15: ISR bit 7 set => real IRQ15, EOI to both slave and master.
+        assert_eq!(
+            classify_pic_irq7_or_15(true, 0x80),
+            PicSpuriousDecision {
+                spurious: false,
+                eoi_master: true,
+                eoi_slave: true,
+            }
+        );
+    }
 }
