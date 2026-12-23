@@ -250,7 +250,7 @@ run_suite cgroup-access 1 0 \
 
 # Includes the C3 aligned TID store and concurrent word tests, the C3
 # work-stealing hint with its model, and P2 wake-affine / placement / voluntary-yield policy tests.
-run_suite kernel-core 611 0 \
+run_suite kernel-core 614 0 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -303,7 +303,7 @@ run_suite security-hardening 3 24 \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- kptr::tests rng::tests
 
-run_suite mitigation-mappings 5 611 \
+run_suite mitigation-mappings 5 614 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \

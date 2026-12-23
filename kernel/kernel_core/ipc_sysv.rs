@@ -267,19 +267,26 @@ fn now_unix_sec() -> i64 {
     (crate::time::realtime_ns() / 1_000_000_000) as i64
 }
 
-#[inline]
-fn next_i32_id(counter: &AtomicU64) -> Result<i32, SyscallError> {
-    let raw = counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            let next = v.checked_add(1)?;
-            if next > i32::MAX as u64 {
-                None
-            } else {
-                Some(next)
-            }
-        })
-        .map_err(|_| SyscallError::ENOSPC)?;
-    Ok(raw as i32)
+/// Allocate the lowest unused positive SysV IPC identifier (`1..=i32::MAX`)
+/// starting at `hint`, wrapping around cleanly under `table`'s write lock so
+/// create/remove loops recycle deleted IDs and failed cap/existence checks
+/// never consume an ID.
+fn alloc_sysv_id<V>(hint: &AtomicU64, table: &AdmittedMap<i32, V>) -> Result<i32, SyscallError> {
+    const MAX_ID: u64 = i32::MAX as u64;
+    let start = hint.load(Ordering::Relaxed).clamp(1, MAX_ID);
+    let mut cand = start;
+    // Live table size is bounded (`<= 32_000 << i32::MAX`), so at most
+    // `table.len() + 1` probes always find an unused ID.
+    for _ in 0..=table.len() {
+        let id = cand as i32;
+        if !table.contains_key(&id) {
+            let next = if cand < MAX_ID { cand + 1 } else { 1 };
+            hint.store(next, Ordering::Relaxed);
+            return Ok(id);
+        }
+        cand = if cand < MAX_ID { cand + 1 } else { 1 };
+    }
+    Err(SyscallError::ENOSPC)
 }
 
 #[inline]
@@ -376,10 +383,22 @@ struct ShmInner {
     backing: Arc<SharedAnonPages>,
 }
 
+#[cfg(test)]
+static SHM_SEGMENT_DROP_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
 pub struct ShmSegment {
     pub id: i32,
     inner: Mutex<ShmInner>,
     _arc_charge: HeapCharge,
+}
+
+#[cfg(test)]
+impl Drop for ShmSegment {
+    fn drop(&mut self) {
+        if let Some(hook) = *SHM_SEGMENT_DROP_HOOK.lock() {
+            hook();
+        }
+    }
 }
 
 static NEXT_SHM_ID: AtomicU64 = AtomicU64::new(1);
@@ -440,7 +459,6 @@ pub fn shm_get(
         .map(|v| v & !0xfff)
         .ok_or(SyscallError::EINVAL)?;
     let backing = SharedAnonPages::try_new(aligned_len).map_err(|_| SyscallError::ENOMEM)?;
-    let id = next_i32_id(&NEXT_SHM_ID)?;
     let bytes = arc_charge_bytes::<ShmSegment>().map_err(|_| SyscallError::ENOMEM)?;
     let charge = try_reserve_heap(HeapClass::CoreProcess, bytes)
         .map_err(|_| SyscallError::ENOMEM)?
@@ -455,11 +473,11 @@ pub fn shm_get(
         cuid: euid,
         cgid: egid,
         mode: mode_bits,
-        seq: (id as u16),
+        seq: 0,
         ..Default::default()
     };
-    let seg = Arc::try_new(ShmSegment {
-        id,
+    let mut seg = Arc::try_new(ShmSegment {
+        id: 0,
         inner: Mutex::new(ShmInner {
             ipc_ns_id,
             perm,
@@ -507,16 +525,24 @@ pub fn shm_get(
     if table.len() >= SHM_MAX_SEGMENTS {
         return Err(SyscallError::ENOSPC);
     }
-    if key != IPC_PRIVATE {
-        keys.try_insert((ipc_ns_id, key), id)
-            .map_err(|_| SyscallError::ENOMEM)?;
+    let id = alloc_sysv_id(&NEXT_SHM_ID, &table)?;
+    if let Some(inst) = Arc::get_mut(&mut seg) {
+        inst.id = id;
+        inst.inner.get_mut().perm.seq = id as u16;
     }
-    if table.try_insert(id, seg).is_err() {
-        if key != IPC_PRIVATE {
-            keys.remove(&(ipc_ns_id, key));
-        }
+    if table.ensure_capacity_for(1).is_err() {
+        drop(keys);
+        drop(table);
+        drop(seg);
         return Err(SyscallError::ENOMEM);
     }
+    if key != IPC_PRIVATE && keys.try_insert((ipc_ns_id, key), id).is_err() {
+        drop(keys);
+        drop(table);
+        drop(seg);
+        return Err(SyscallError::ENOMEM);
+    }
+    let _ = table.insert_unique_reserved(id, seg);
     Ok(id)
 }
 
@@ -593,14 +619,20 @@ pub fn shm_on_detach(shmid: i32) {
         inner.marked_rmid && inner.nattch == 0
     };
     if should_reap {
-        let mut table = SHM_TABLE.write();
-        if let Some(seg) = table.get(&shmid) {
-            let inner = seg.inner.lock();
-            if inner.marked_rmid && inner.nattch == 0 {
-                drop(inner);
-                table.remove(&shmid);
+        let removed = {
+            let mut table = SHM_TABLE.write();
+            let reap = table.get(&shmid).is_some_and(|seg| {
+                let inner = seg.inner.lock();
+                inner.marked_rmid && inner.nattch == 0
+            });
+            if reap {
+                table.remove(&shmid)
+            } else {
+                None
             }
-        }
+        };
+        // Drop the segment (and release all backing pages) strictly OUTSIDE `SHM_TABLE.write()`.
+        drop(removed);
     }
 }
 
@@ -673,27 +705,32 @@ pub fn shm_rmid(
     euid: u32,
     has_cap_sys_admin: bool,
 ) -> Result<(), SyscallError> {
-    let mut table = SHM_TABLE.write();
-    let mut keys = SHM_KEYS.write();
-    let seg = table.get(&shmid).cloned().ok_or(SyscallError::EINVAL)?;
-    let mut inner = seg.inner.lock();
-    if inner.ipc_ns_id != ipc_ns_id {
-        return Err(SyscallError::EINVAL);
-    }
-    check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
-    if inner.perm.key != IPC_PRIVATE {
-        if keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&shmid) {
-            keys.remove(&(ipc_ns_id, inner.perm.key));
+    let (seg, removed) = {
+        let mut table = SHM_TABLE.write();
+        let mut keys = SHM_KEYS.write();
+        let seg = table.get(&shmid).cloned().ok_or(SyscallError::EINVAL)?;
+        let mut inner = seg.inner.lock();
+        if inner.ipc_ns_id != ipc_ns_id {
+            return Err(SyscallError::EINVAL);
         }
-        inner.perm.key = IPC_PRIVATE;
-    }
-    inner.marked_rmid = true;
-    inner.perm.mode |= 0o1000; // SHM_DEST
-    let reap_now = inner.nattch == 0;
-    drop(inner);
-    if reap_now {
-        table.remove(&shmid);
-    }
+        check_ipc_owner(&inner.perm, euid, has_cap_sys_admin)?;
+        if inner.perm.key != IPC_PRIVATE {
+            if keys.get(&(ipc_ns_id, inner.perm.key)) == Some(&shmid) {
+                keys.remove(&(ipc_ns_id, inner.perm.key));
+            }
+            inner.perm.key = IPC_PRIVATE;
+        }
+        inner.marked_rmid = true;
+        inner.perm.mode |= 0o1000; // SHM_DEST
+        let reap_now = inner.nattch == 0;
+        drop(inner);
+        let removed = if reap_now { table.remove(&shmid) } else { None };
+        (seg, removed)
+    };
+    // Drop both Arc handles strictly AFTER releasing `SHM_KEYS.write()` and
+    // `SHM_TABLE.write()` so freeing backing pages never holds global SHM locks.
+    drop(seg);
+    drop(removed);
     Ok(())
 }
 
@@ -982,7 +1019,6 @@ pub fn sem_get(
     if nsems <= 0 {
         return Err(SyscallError::EINVAL);
     }
-    let id = next_i32_id(&NEXT_SEM_ID)?;
     let now = now_unix_sec();
     let new_perm = IpcPerm {
         key,
@@ -991,12 +1027,12 @@ pub fn sem_get(
         cuid: euid,
         cgid: egid,
         mode: mode_bits,
-        seq: id as u16,
+        seq: 0,
         ..Default::default()
     };
-    let arr = if let Some(mut reused) = try_pop_recycled_sysv(&SEM_RECYCLE_POOL) {
+    let mut arr = if let Some(mut reused) = try_pop_recycled_sysv(&SEM_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
-            inst.id = id;
+            inst.id = 0;
             let inner = inst.inner.get_mut();
             inner.ipc_ns_id = ipc_ns_id;
             inner.perm = new_perm;
@@ -1037,7 +1073,7 @@ pub fn sem_get(
             .commit()
             .map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(SemArray {
-            id,
+            id: 0,
             wait_q: net::WaitQueue::new(HeapClass::CoreProcess),
             inner: Mutex::new(SemInner {
                 ipc_ns_id,
@@ -1056,6 +1092,11 @@ pub fn sem_get(
         let mut table = SEM_TABLE.write();
         if table.len() >= SEM_MAX_ARRAYS {
             return Err(SyscallError::ENOSPC);
+        }
+        let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
+        if let Some(inst) = Arc::get_mut(&mut arr) {
+            inst.id = id;
+            inst.inner.get_mut().perm.seq = id as u16;
         }
         table
             .try_insert(id, arr)
@@ -1092,6 +1133,11 @@ pub fn sem_get(
     }
     if table.len() >= SEM_MAX_ARRAYS {
         return Err(SyscallError::ENOSPC);
+    }
+    let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
+    if let Some(inst) = Arc::get_mut(&mut arr) {
+        inst.id = id;
+        inst.inner.get_mut().perm.seq = id as u16;
     }
     if key != IPC_PRIVATE {
         keys.try_insert((ipc_ns_id, key), id)
@@ -2099,7 +2145,6 @@ pub fn msg_get(
         }
     }
 
-    let id = next_i32_id(&NEXT_MSG_ID)?;
     let now = now_unix_sec();
     let new_perm = IpcPerm {
         key,
@@ -2108,12 +2153,12 @@ pub fn msg_get(
         cuid: euid,
         cgid: egid,
         mode: mode_bits,
-        seq: id as u16,
+        seq: 0,
         ..Default::default()
     };
-    let q = if let Some(mut reused) = try_pop_recycled_sysv(&MSG_RECYCLE_POOL) {
+    let mut q = if let Some(mut reused) = try_pop_recycled_sysv(&MSG_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
-            inst.id = id;
+            inst.id = 0;
             let inner = inst.inner.get_mut();
             inner.ipc_ns_id = ipc_ns_id;
             inner.perm = new_perm;
@@ -2137,7 +2182,7 @@ pub fn msg_get(
             .commit()
             .map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(SysvMsgQueue {
-            id,
+            id: 0,
             rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
             tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
             inner: Mutex::new(MsgQueueInner {
@@ -2162,6 +2207,11 @@ pub fn msg_get(
         let mut table = MSG_TABLE.write();
         if table.len() >= MSG_MAX_QUEUES {
             return Err(SyscallError::ENOSPC);
+        }
+        let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
+        if let Some(inst) = Arc::get_mut(&mut q) {
+            inst.id = id;
+            inst.inner.get_mut().perm.seq = id as u16;
         }
         table.try_insert(id, q).map_err(|_| SyscallError::ENOMEM)?;
         return Ok(id);
@@ -2193,6 +2243,11 @@ pub fn msg_get(
     }
     if table.len() >= MSG_MAX_QUEUES {
         return Err(SyscallError::ENOSPC);
+    }
+    let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
+    if let Some(inst) = Arc::get_mut(&mut q) {
+        inst.id = id;
+        inst.inner.get_mut().perm.seq = id as u16;
     }
     if key != IPC_PRIVATE {
         keys.try_insert((ipc_ns_id, key), id)
@@ -4351,5 +4406,119 @@ mod tests {
         assert_eq!(MQ_MAX_QUEUES, 256);
         assert_eq!(MQ_HARD_MAXMSG, 65_536);
         assert_eq!(MQ_HARD_MSGSIZE, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sysv_ids_wrap_recycle_and_skip_live_ids() {
+        mm::publish_heap_budgets();
+        let hint = AtomicU64::new(i32::MAX as u64 - 2);
+        let mut table: AdmittedMap<i32, u8> = AdmittedMap::new(HeapClass::CoreProcess);
+
+        // Pin ID 1 as a live entry so wrap-around must skip it.
+        table.try_insert(1, 0).unwrap();
+
+        let id0 = alloc_sysv_id(&hint, &table).unwrap();
+        let id1 = alloc_sysv_id(&hint, &table).unwrap();
+        let id2 = alloc_sysv_id(&hint, &table).unwrap();
+        assert_eq!(id0, i32::MAX - 2);
+        assert_eq!(id1, i32::MAX - 1);
+        assert_eq!(id2, i32::MAX);
+
+        // Next allocation wraps past i32::MAX -> 1 (occupied) -> 2.
+        let wrapped = alloc_sysv_id(&hint, &table).unwrap();
+        assert_eq!(wrapped, 2);
+
+        // Create/remove 100 iterations past wrap-around never exhaust the ID space.
+        for _ in 0..100 {
+            let id = alloc_sysv_id(&hint, &table).unwrap();
+            assert_ne!(id, 1);
+            table.try_insert(id, 0).unwrap();
+            table.remove(&id);
+        }
+    }
+
+    #[test]
+    fn shm_rmid_drops_segment_outside_shm_table_and_keys_locks() {
+        use core::sync::atomic::AtomicBool;
+
+        static DROP_SAW_BOTH_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static DROP_HOOK_RAN: AtomicBool = AtomicBool::new(false);
+
+        fn drop_probe() {
+            DROP_HOOK_RAN.store(true, Ordering::Release);
+            let mut ok = false;
+            for _ in 0..128 {
+                if let Some(_t) = SHM_TABLE.try_write() {
+                    if let Some(_k) = SHM_KEYS.try_write() {
+                        ok = true;
+                        break;
+                    }
+                }
+                core::hint::spin_loop();
+            }
+            if ok {
+                DROP_SAW_BOTH_UNLOCKED.store(true, Ordering::Release);
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let ns = 88_439_12;
+        let id = shm_get(
+            ns,
+            IPC_PRIVATE,
+            4096,
+            IPC_CREAT | 0o600,
+            1,
+            1000,
+            1000,
+            false,
+        )
+        .expect("create shm segment");
+
+        DROP_HOOK_RAN.store(false, Ordering::Release);
+        DROP_SAW_BOTH_UNLOCKED.store(false, Ordering::Release);
+        *SHM_SEGMENT_DROP_HOOK.lock() = Some(drop_probe);
+
+        shm_rmid(ns, id, 1000, false).expect("shm_rmid");
+
+        *SHM_SEGMENT_DROP_HOOK.lock() = None;
+        assert!(
+            DROP_HOOK_RAN.load(Ordering::Acquire),
+            "ShmSegment::drop must run on final shm_rmid"
+        );
+        assert!(
+            DROP_SAW_BOTH_UNLOCKED.load(Ordering::Acquire),
+            "ShmSegment::drop must run strictly AFTER releasing SHM_TABLE.write() and SHM_KEYS.write()"
+        );
+    }
+
+    #[test]
+    fn shared_anon_resident_pages_tracks_slots_in_o1() {
+        mm::publish_heap_budgets();
+        let region = crate::fork::SharedAnonRegion::try_new(0x2000_0000, 3 * 0x1000, 3)
+            .expect("shared anon region");
+        assert_eq!(region.resident_pages(), 0);
+        region.with_slot_mut(0, |slot| {
+            *slot = Some(crate::fork::SharedPage {
+                phys_addr: 0,
+                owner: 0,
+                secret_aliases: 0,
+                is_alias: false,
+            });
+        });
+        assert_eq!(region.resident_pages(), 1);
+        region.with_slot_mut(2, |slot| {
+            *slot = Some(crate::fork::SharedPage {
+                phys_addr: 0,
+                owner: 0,
+                secret_aliases: 0,
+                is_alias: false,
+            });
+        });
+        assert_eq!(region.resident_pages(), 2);
+        // Clear slots before drop so synthetic phys_addr 0 is never passed to FrameAllocator.
+        region.with_slot_mut(0, |slot| *slot = None);
+        region.with_slot_mut(2, |slot| *slot = None);
+        assert_eq!(region.resident_pages(), 0);
     }
 }

@@ -11112,14 +11112,16 @@ mod cgroup_limit_tests {
         let shared =
             crate::fork::SharedAnonRegion::try_new(0x1000_0000, 0x2000, 3).expect("shared anon");
         try_charge_memory(c_id, 0x1000).expect("charge C shared anon");
-        shared.with_slots(|slots| {
-            slots[0] = Some(crate::fork::SharedPage {
+        shared.with_slot_mut(0, |slot| {
+            *slot = Some(crate::fork::SharedPage {
                 phys_addr: 0x0,
                 owner: c_id,
                 secret_aliases: 0,
                 is_alias: false,
             });
-            slots[1] = Some(crate::fork::SharedPage {
+        });
+        shared.with_slot_mut(1, |slot| {
+            *slot = Some(crate::fork::SharedPage {
                 phys_addr: 0x0,
                 owner: c_id,
                 secret_aliases: 0,
