@@ -7734,14 +7734,11 @@ pub struct ThreadGroup {
     /// Set by exit_group() before sibling marking begins;
     /// sys_clone(CLONE_THREAD) refuses while it is set.
     pub exiting: AtomicBool,
-    /// The leader is killing the other members before exec. Unlike `exiting`
-    /// it is cleared again when exec returns.
-    exec_draining: AtomicBool,
-    /// Set across the entire thread group while any member installs a seccomp
-    /// filter (from before `collect_thread_group_siblings` until all TSYNC
-    /// siblings are synced or rolled back). `sys_clone(CLONE_THREAD|CLONE_VM)`
-    /// rejects clones while set (linearized under `PROCESS_TABLE` and parent PCB lock).
-    seccomp_installing: AtomicBool,
+    /// A group exec owns this from before the non-leader snapshot until
+    /// the leader commits or aborts. Seccomp owns it from before sibling
+    /// collection until TSYNC commits or rolls back. A single compare-exchange
+    /// excludes both overlap orders without blocking the handoff recipient.
+    exec_or_seccomp: core::sync::atomic::AtomicU8,
     /// Tasks of this group present in PROCESS_TABLE, leader included. Changed
     /// only while PROCESS_TABLE is locked.
     members: core::sync::atomic::AtomicU32,
@@ -7816,6 +7813,10 @@ impl Drop for ThreadGroup {
 }
 
 impl ThreadGroup {
+    const IDLE: u8 = 0;
+    const EXEC_DRAIN: u8 = 1;
+    const SECCOMP_INSTALL: u8 = 2;
+
     pub fn new() -> Self {
         Self::try_new().expect("thread-group heap owner allocation")
     }
@@ -7835,8 +7836,7 @@ impl ThreadGroup {
             id: AtomicU64::new(next_thread_group_id()),
             heap_owner,
             exiting: AtomicBool::new(false),
-            exec_draining: AtomicBool::new(false),
-            seccomp_installing: AtomicBool::new(false),
+            exec_or_seccomp: core::sync::atomic::AtomicU8::new(Self::IDLE),
             members: core::sync::atomic::AtomicU32::new(1),
             parent_notified_pid: core::sync::atomic::AtomicU32::new(0),
             shared_pending: AtomicU64::new(0),
@@ -7876,7 +7876,7 @@ impl ThreadGroup {
     fn reset_for_recycle(&self) {
         self.id.store(next_thread_group_id(), Ordering::Release);
         self.exiting.store(false, Ordering::Release);
-        self.exec_draining.store(false, Ordering::Release);
+        self.exec_or_seccomp.store(Self::IDLE, Ordering::Release);
         self.members.store(1, Ordering::Release);
         self.parent_notified_pid.store(0, Ordering::Release);
         self.shared_pending.store(0, Ordering::Release);
@@ -8807,45 +8807,64 @@ impl ThreadGroup {
     /// the other members for exec. sys_clone(CLONE_THREAD) checks this at
     /// publication under PROCESS_TABLE.
     pub fn closed(&self) -> bool {
-        self.exiting.load(Ordering::Acquire) || self.exec_draining.load(Ordering::Acquire)
+        self.exiting.load(Ordering::Acquire) || self.exec_draining()
     }
 
-    /// The leader is ending the other members for exec.
+    /// The group is draining for exec, including a pending handoff.
     pub fn exec_draining(&self) -> bool {
-        self.exec_draining.load(Ordering::Acquire)
+        self.exec_or_seccomp.load(Ordering::Acquire) == Self::EXEC_DRAIN
     }
 
-    /// Acquire exclusive thread-group seccomp installation ownership.
-    /// Returns `false` if another member is already installing a filter.
+    /// Never wait here. The current task may be the leader that must pick
+    /// up a pending exec handoff on its return from sys_seccomp.
     #[inline]
     pub fn try_begin_seccomp_install(&self) -> bool {
-        self.seccomp_installing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.exec_or_seccomp
+            .compare_exchange(
+                Self::IDLE,
+                Self::SECCOMP_INSTALL,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
-    /// Release thread-group seccomp installation ownership.
     #[inline]
     pub fn end_seccomp_install(&self) {
-        self.seccomp_installing.store(false, Ordering::Release);
+        self.end_transition(Self::SECCOMP_INSTALL);
     }
 
-    /// True while any thread in this group is installing / TSYNC-ing a seccomp filter.
     #[inline]
     pub fn is_seccomp_installing(&self) -> bool {
-        self.seccomp_installing.load(Ordering::Acquire)
+        self.exec_or_seccomp.load(Ordering::Acquire) == Self::SECCOMP_INSTALL
     }
 
-    /// Claim the exec drain. Fails when another drain holds it.
+    /// A successful acquire observes all sibling filters installed before
+    /// the most recent seccomp guard was released.
     pub(crate) fn try_begin_exec_drain(&self) -> bool {
-        self.exec_draining
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.exec_or_seccomp
+            .compare_exchange(
+                Self::IDLE,
+                Self::EXEC_DRAIN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
-    /// Release a drain claimed by `try_begin_exec_drain`.
     pub(crate) fn end_exec_drain(&self) {
-        self.exec_draining.store(false, Ordering::Release);
+        self.end_transition(Self::EXEC_DRAIN);
+    }
+
+    fn end_transition(&self, owner: u8) {
+        // An abandoned handoff can race leader exit. A late release must
+        // never clear a claim of the other kind.
+        let _ = self.exec_or_seccomp.compare_exchange(
+            owner,
+            Self::IDLE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 
     /// Count a newly published member. Caller holds PROCESS_TABLE.
@@ -24992,6 +25011,26 @@ mod thread_group_tests {
         let thread = pcb(2, 0);
         let usr1 = crate::signal::Signal::SIGUSR1;
         let usr2 = crate::signal::Signal::SIGUSR2;
+        // Install first. A concurrent non-leader must wait until the
+        // sibling state is committed before it can take its snapshot.
+        let group = Arc::clone(&leader.lock().thread_group);
+        {
+            let mut t = thread.lock();
+            t.tgid = 1;
+            t.thread_group = Arc::clone(&group);
+        }
+        group.join_locked();
+        assert!(leader.lock().thread_group.try_begin_seccomp_install());
+        assert!(!thread.lock().thread_group.try_begin_exec_drain());
+        {
+            let mut t = thread.lock();
+            t.seccomp_state
+                .add_filter(seccomp::strict_filter())
+                .unwrap();
+            t.seccomp_state.no_new_privs = true;
+        }
+        group.end_seccomp_install();
+        assert!(thread.lock().thread_group.try_begin_exec_drain());
         let (thread_files, state) = {
             let mut t = thread.lock();
             t.blocked = usr2.bit();
@@ -25076,7 +25115,14 @@ mod thread_group_tests {
         assert!(matches!(poll_exec_handoff(&leader), HandoffPoll::Pending));
 
         // Taking it installs the exec'ing thread's state and fd table.
+        // A sibling attempting TSYNC after the clone is refused both
+        // before and after the leader takes the handoff, up to guard drop.
+        assert!(!leader.lock().thread_group.try_begin_seccomp_install());
         let taken = take_exec_handoff(&leader).expect("pending handoff");
+        assert!(!leader.lock().thread_group.try_begin_seccomp_install());
+        group.end_exec_drain();
+        assert!(group.try_begin_seccomp_install());
+        group.end_seccomp_install();
         assert!(taken.elf_data.is_empty());
         assert_eq!(
             taken.exe_path.as_ref().map(|p| p.entry.as_str()),
@@ -25092,9 +25138,15 @@ mod thread_group_tests {
             assert_eq!(l.rlimits[0].rlim_cur, 77);
             // Bumped past both tasks' generations, never back (review F9).
             assert_eq!(l.seccomp_generation, 6);
+            assert!(l.seccomp_state.no_new_privs);
+            assert_eq!(
+                evaluate_seccomp_locked(&l, 57, &[0; 6]).action,
+                seccomp::SeccompAction::Kill
+            );
             assert!(Arc::ptr_eq(&l.files, &thread_files));
         }
         assert_eq!(thread_files.lock().owners(), 2);
+        assert_eq!(group.leave_locked(), 1);
     }
 
     #[test]
@@ -25124,6 +25176,8 @@ mod thread_group_tests {
             }
         };
         let group = Arc::clone(&leader.lock().thread_group);
+        assert!(group.try_begin_exec_drain());
+        assert!(!group.try_begin_seccomp_install());
         {
             let mut l = leader.lock();
             assert!(leader_accepts_exec_handoff(&l, 1, &group));
@@ -25154,6 +25208,10 @@ mod thread_group_tests {
             }
             other => panic!("expected the handoff back, got {:?}", other),
         }
+        // The interrupted publisher drops its claim on the abandoned path.
+        group.end_exec_drain();
+        assert!(group.try_begin_seccomp_install());
+        group.end_seccomp_install();
         assert!(leader.lock().exec_handoff.is_none());
         assert!(!leader_accepts_exec_handoff(&leader.lock(), 1, &group));
         // Exit has removed the handoff, but has yet to leave the live set.
@@ -30062,12 +30120,6 @@ fn handle_namespace_init_death(
         if membership.ns.is_init(dying_pid) {
             // mark_shutting_down latches once: only the first init-death cascades.
             if membership.ns.mark_shutting_down() {
-                // Mark the whole descendant subtree shutting-down up
-                // front so a member joining a nested namespace mid-cascade is never
-                // adopted as a reaper by reparent_orphans (which skips is_shutting_down
-                // namespaces).
-                membership.ns.mark_descendants_shutting_down();
-
                 // Gate to prevent leaking namespace IDs + PIDs.
                 kprintln!(
                     "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
@@ -30075,40 +30127,13 @@ fn handle_namespace_init_death(
                     dying_pid
                 );
 
-                // Fallible enumeration — an OOM here must not panic and
-                // abandon teardown; log and skip the cascade (logged leak) instead.
-                let victims = match crate::pid_namespace::get_cascade_kill_pids_fallible(
-                    &membership.ns,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        klog_force!(
-                            "R171-S: cascade enumeration OOM for ns {} (init {}); members left un-cascaded (logged leak)",
-                            membership.ns.id().raw(),
-                            dying_pid
-                        );
-                        break;
-                    }
-                };
-
-                if !victims.is_empty() {
-                    // Gate namespace cascade logging.
-                    kprintln!(
-                        "[PID NS] Sending SIGKILL to {} processes in namespace {}",
-                        victims.len(),
-                        membership.ns.id().raw()
-                    );
-
-                    for victim_pid in victims {
-                        if victim_pid == dying_pid {
-                            continue;
-                        }
-                        // Deferred, no-return-free kill for EVERY victim
-                        // (including the current task, which is merely deferred — never
-                        // self-halted from inside this teardown).
+                // The latch excludes further publications in the whole
+                // subtree. Post deferred exits only after releasing map locks.
+                membership
+                    .ns
+                    .for_each_shutdown_victim(dying_pid, |victim_pid| {
                         force_remote_kill(victim_pid, sigkill_code, &membership.ns);
-                    }
-                }
+                    });
             }
             // Only one namespace can have this process as init
             // (processes are init only in their owning namespace)
@@ -30137,15 +30162,23 @@ fn force_remote_kill(
     };
     let post = {
         let mut proc = arc.lock();
-        // The namespace member list contains reusable numeric PIDs. Revalidate
-        // membership against the resolved PCB under the same guard that posts
-        // the fatal request, so PID recycling cannot kill an unrelated task.
-        if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
-            return;
-        }
-        request_process_exit_locked(&mut proc, exit_code, crate::get_ticks())
+        request_namespace_exit_locked(&mut proc, shutting_namespace, exit_code, crate::get_ticks())
     };
     let _ = finish_process_exit_request(post);
+}
+
+/// A detached task's PID may already refer to a different process. Match
+/// membership under the guard that posts the exit to the resolved PCB.
+pub(crate) fn request_namespace_exit_locked(
+    proc: &mut Process,
+    shutting_namespace: &crate::pid_namespace::PidNamespaceArc,
+    exit_code: i32,
+    now: u64,
+) -> FatalExitPost {
+    if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
+        return FatalExitPost::None;
+    }
+    request_process_exit_locked(proc, exit_code, now)
 }
 
 /// G8: claim zombie `pid` for one waiter; false when another waiter of

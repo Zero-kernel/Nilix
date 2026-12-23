@@ -616,6 +616,10 @@ pub fn bpf_net_hooks() -> Option<&'static dyn BpfNetHooks> {
 /// - Child namespaces own only devices explicitly added via NetNamespace::add_device/move_device.
 /// - Early boot (hook not yet registered): default to allowing ns_id == 0 only.
 pub trait NetNsDeviceHooks: Send + Sync {
+    /// Return the immutable child namespace charge owner. Implementations
+    /// must only copy the scalar and must never upgrade a namespace handle.
+    fn ns_quota_uid(&self, ns_id: u64) -> Option<u32>;
+
     /// Check if namespace ns_id owns device_index.
     /// Returns true iff the device was added to the namespace via add_device or move_device.
     fn ns_owns_device(&self, ns_id: u64, device_index: u32) -> bool;
@@ -723,6 +727,55 @@ pub fn register_netns_device_hooks(hooks: &'static dyn NetNsDeviceHooks) {
 #[inline]
 fn netns_device_hooks() -> Option<&'static dyn NetNsDeviceHooks> {
     NETNS_DEVICE_HOOKS.get().copied()
+}
+
+/// Only the initial network namespace is exempt. Missing registry entries
+/// share a single fallback budget, including during early boot.
+pub(crate) fn quota_owner(ns: u64) -> Option<u32> {
+    if ns == 0 {
+        return None;
+    }
+    // Standalone net tests use synthetic namespace numbers without a kernel.
+    #[cfg(test)]
+    if netns_device_hooks().is_none() {
+        return Some(u32::try_from(ns).unwrap_or(u32::MAX));
+    }
+    Some(
+        netns_device_hooks()
+            .and_then(|hooks| hooks.ns_quota_uid(ns))
+            .unwrap_or(u32::MAX),
+    )
+}
+
+/// Project non-root usage under the link registry write lock. For a move
+/// omit the old endpoint. A pair in sibling namespaces spends two slots
+/// against one UID. Callers separately enforce the global table size.
+pub(crate) fn link_share_fits(
+    current: impl Iterator<Item = Option<u32>>,
+    additions: [Option<u32>; 2],
+    per_uid: usize,
+    tenant_limit: usize,
+) -> bool {
+    if additions == [None, None] {
+        return true;
+    }
+    let mut tenants = 0;
+    let mut counts = [0usize; 2];
+    for owner in current.chain(additions).flatten() {
+        tenants += 1;
+        if tenants > tenant_limit {
+            return false;
+        }
+        for (index, target) in additions.iter().enumerate() {
+            if *target == Some(owner) {
+                counts[index] += 1;
+                if counts[index] > per_uid {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Single owner predicate for TX device-ownership decisions (used by stack.rs).
@@ -2903,10 +2956,6 @@ pub struct SocketState {
     opt_tcp_user_mss: AtomicU32,
     /// Canonical host UID of socket creator (`u32::MAX` = unmapped/unknown)
     owner_host_uid: AtomicU32,
-    /// Socket option: SO_BINDTODEVICE bound interface index (0 = unbound)
-    opt_bind_ifindex: AtomicU32,
-    /// Socket option: SO_BINDTODEVICE bound interface name `(buf, len)` (inline, 0 heap)
-    opt_bind_ifname: Mutex<([u8; 16], u8)>,
     /// Socket option: SO_ERROR (positive Linux errno, cleared on read)
     opt_pending_error: AtomicI32,
     /// Socket option: SO_RCVTIMEO in microseconds (0 = disabled)
@@ -3048,8 +3097,6 @@ impl SocketState {
             opt_tcp_window_clamp: AtomicU32::new(0),
             opt_tcp_user_mss: AtomicU32::new(0),
             owner_host_uid: AtomicU32::new(u32::MAX),
-            opt_bind_ifindex: AtomicU32::new(0),
-            opt_bind_ifname: Mutex::new(([0u8; 16], 0)),
             opt_pending_error: AtomicI32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
@@ -3515,30 +3562,24 @@ impl SocketState {
         self.opt_tcp_user_mss.store(mss, Ordering::Relaxed);
     }
 
-    /// `SO_BINDTODEVICE` bound interface index (`0` = unbound).
+    /// There is no interface constraint until both receive demultiplexing
+    /// and egress routing enforce it. Never report a display-only binding.
     #[inline]
     pub fn bind_ifindex(&self) -> u32 {
-        self.opt_bind_ifindex.load(Ordering::Acquire)
+        0
     }
 
-    /// Get bound device name (`([u8; 16], len)` where `len == 0` means unbound).
     pub fn bind_device(&self) -> ([u8; 16], usize) {
-        let g = self.opt_bind_ifname.lock();
-        (g.0, g.1 as usize)
+        ([0; 16], 0)
     }
 
-    /// Set or clear `SO_BINDTODEVICE` (`ifindex == 0` clears binding).
-    pub fn set_bind_device(&self, ifindex: u32, name: &[u8]) {
-        let mut g = self.opt_bind_ifname.lock();
-        g.0 = [0u8; 16];
-        if ifindex == 0 || name.is_empty() {
-            g.1 = 0;
-            self.opt_bind_ifindex.store(0, Ordering::Release);
+    /// Clearing the option is idempotent. A nonempty request must fail
+    /// until this socket can enforce device selection for every packet.
+    pub fn set_bind_device(&self, ifindex: u32, name: &[u8]) -> Result<(), SocketError> {
+        if ifindex == 0 && name.is_empty() {
+            Ok(())
         } else {
-            let n = name.len().min(15);
-            g.0[..n].copy_from_slice(&name[..n]);
-            g.1 = n as u8;
-            self.opt_bind_ifindex.store(ifindex, Ordering::Release);
+            Err(SocketError::InvalidProtocol)
         }
     }
 
@@ -27897,11 +27938,15 @@ mod tests {
         assert_eq!(sock.tcp_defer_accept(), 5);
         sock.set_tcp_window_clamp(32768);
         assert_eq!(sock.tcp_window_clamp(), 32768);
-        sock.set_bind_device(2, b"eth0");
-        assert_eq!(sock.bind_ifindex(), 2);
-        let (name_buf, name_len) = sock.bind_device();
-        assert_eq!(&name_buf[..name_len], b"eth0");
-        sock.set_bind_device(0, b"");
+        for (index, name) in [(1, b"lo".as_slice()), (2, b"eth0".as_slice())] {
+            assert_eq!(
+                sock.set_bind_device(index, name),
+                Err(SocketError::InvalidProtocol)
+            );
+            assert_eq!(sock.bind_ifindex(), 0);
+            assert_eq!(sock.bind_device(), ([0; 16], 0));
+        }
+        sock.set_bind_device(0, b"").expect("clear unbound device");
         assert_eq!(sock.bind_ifindex(), 0);
         assert_eq!(sock.bind_device().1, 0);
 

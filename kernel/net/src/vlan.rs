@@ -34,6 +34,8 @@ pub const MAX_VLANS_PER_NS: usize = 64;
 
 /// Maximum VLAN interfaces globally across all namespaces.
 pub const MAX_VLANS_TOTAL: usize = 256;
+/// Keep one full VLAN share available to the initial network namespace.
+pub const VLAN_ROOT_RESERVE: usize = MAX_VLANS_TOTAL / 4;
 
 /// Maximum IPv4 addresses assigned to a single VLAN interface.
 pub const MAX_VLAN_ADDRS: usize = 8;
@@ -117,6 +119,7 @@ pub struct VlanTxTarget {
 
 struct VlanEntry {
     ifindex: u32,
+    quota_owner: Option<u32>,
     net_ns_id: u64,
     parent_ifindex: u32,
     vlan_id: u16,
@@ -306,7 +309,16 @@ pub fn create_vlan(
             return Err(VlanError::AlreadyExists);
         }
     }
-    if ns_count >= MAX_VLANS_PER_NS {
+    let quota_owner = crate::socket::quota_owner(net_ns_id);
+    // Keep the existing per-namespace bound for root and DrainedVlans.
+    if ns_count >= MAX_VLANS_PER_NS
+        || !crate::socket::link_share_fits(
+            reg.by_index.values().map(|vlan| vlan.quota_owner),
+            [quota_owner, None],
+            MAX_VLANS_PER_NS,
+            MAX_VLANS_TOTAL - VLAN_ROOT_RESERVE,
+        )
+    {
         return Err(VlanError::NoMemory);
     }
 
@@ -330,6 +342,7 @@ pub fn create_vlan(
     let mtu = parent_mtu.clamp(MIN_ETH_MTU, MAX_ETH_MTU);
 
     let entry = VlanEntry {
+        quota_owner,
         ifindex,
         net_ns_id,
         parent_ifindex,
