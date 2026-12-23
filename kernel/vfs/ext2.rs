@@ -757,7 +757,8 @@ pub fn run_ext2_mutation_scratch_self_test() {
             inode_size: 256,
             root: RwLock::new(None),
             inode_cache: WeakArcCache::new(),
-            orphan_lock: Mutex::new(()),
+            orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
+            orphan_retry: AtomicBool::new(false),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -6587,7 +6588,8 @@ pub fn run_ext2_inode_cache_self_test() {
         inode_size: size_of::<Ext2InodeRaw>() as u16,
         root: RwLock::new(None),
         inode_cache: WeakArcCache::new(),
-        orphan_lock: Mutex::new(()),
+        orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
+        orphan_retry: AtomicBool::new(false),
         meta_lock: Mutex::new(()),
         journal: Mutex::new(None),
         has_journal: AtomicBool::new(false),
@@ -8756,7 +8758,9 @@ pub struct Ext2Fs {
     root: RwLock<Option<Arc<Ext2Inode>>>,
     /// Canonical `(filesystem, inode-number) -> Arc<Ext2Inode>` identity.
     inode_cache: WeakArcCache<Ext2Inode>,
-    orphan_lock: Mutex<()>,
+    orphan_lock: Mutex<namespace::OrphanIndex>,
+    /// Set on deferred final release so clean creates skip the orphan walk.
+    orphan_retry: AtomicBool,
     /// Serialize metadata updates requiring read-modify-write
     meta_lock: Mutex<()>,
     /// Validated internal JBD2 journal. `None` is rigorously read-only: no
@@ -8965,7 +8969,8 @@ impl Ext2Fs {
             inode_size,
             root: RwLock::new(None),
             inode_cache: WeakArcCache::new(),
-            orphan_lock: Mutex::new(()),
+            orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
+            orphan_retry: AtomicBool::new(false),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -8999,7 +9004,7 @@ impl Ext2Fs {
         // Recover an active internal journal before the root inode
         // or filesystem object can be published to VFS callers.
         fs.initialize_journal()?;
-        fs.reap_orphans()?;
+        fs.reap_recovered_orphans()?;
 
         // Load root inode
         let root = fs.load_inode(EXT2_ROOT_INO)?;
@@ -19930,7 +19935,7 @@ impl Drop for Ext2Inode {
             if self.unlinked.load(Ordering::Acquire) && self.raw.get_mut().mode != 0 {
                 // A busy metadata/orphan lane leaves a durable orphan for the
                 // next sync/mutation. Reentrant drops must never wait on it.
-                let _ = fs.reap_orphans();
+                fs.reap_released_orphan(self.ino);
             }
         }
     }
@@ -25522,7 +25527,8 @@ mod barrier_tests {
             inode_size: size_of::<Ext2InodeRaw>() as u16,
             root: RwLock::new(None),
             inode_cache: WeakArcCache::new(),
-            orphan_lock: Mutex::new(()),
+            orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
+            orphan_retry: AtomicBool::new(false),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -26118,6 +26124,61 @@ mod ext2_fastpath_tests {
         // Closing the final handle drops dirty pages cleanly and reaps the orphan.
         drop(opened);
         assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 0);
+        assert_eq!(fs.superblock.read().last_orphan, 0);
+
+        namespace::OrphanIndex::check_growth_and_splice();
+        // Hold open, unlinked files across operations by a second UID.
+        // Every unlink should have constant device work regardless of depth.
+        let mut held = Vec::new();
+        held.try_reserve_exact(12).unwrap();
+        let mut first_reads = 0;
+        for index in 0..12 {
+            let uid = if index == 11 { 2000 } else { 1000 };
+            let topology = crate::topology::write();
+            let ctx = topology.setup(uid, uid);
+            let child = fs
+                .create(&root, "next", FileMode::regular(0o600), &ctx)
+                .unwrap();
+            dev.reset_counters();
+            fs.unlink(&root, "next", child.ino(), Some(false), &ctx)
+                .unwrap();
+            let reads = dev.reads.load(Ordering::Acquire);
+            if index == 0 {
+                first_reads = reads;
+            }
+            assert!(
+                reads <= first_reads + 4,
+                "unlink at depth {index} read {reads} blocks (first {first_reads})"
+            );
+            // lint-fallible: PREALLOCATED(12 handles reserved before the loop)
+            held.push(child);
+        }
+        let head = held.last().unwrap().ino() as u32;
+        // Removing a middle node leaves a valid chain and updates its
+        // predecessor's cached dtime without changing the head.
+        drop(held.remove(5));
+        assert_eq!(fs.superblock.read().last_orphan, head);
+        assert_eq!(
+            fs.inode_cache
+                .get(held[5].ino() as u32)
+                .unwrap()
+                .raw
+                .read()
+                .dtime,
+            held[4].ino() as u32
+        );
+        {
+            let _busy = fs.orphan_lock.lock();
+            drop(held.remove(0));
+        }
+        assert!(fs.orphan_retry.load(Ordering::Acquire));
+        fs.reap_orphans().unwrap();
+        assert!(!fs.orphan_retry.load(Ordering::Acquire));
+        assert_eq!(fs.superblock.read().last_orphan, head);
+        drop(held);
+        fs.reap_orphans().unwrap();
+        assert_eq!(fs.superblock.read().last_orphan, 0);
+        assert_eq!(fs.superblock.read().free_inodes_count, 32 - 11);
     }
 
     #[test]
