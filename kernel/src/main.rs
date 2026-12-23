@@ -281,7 +281,9 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
     let Some(raw) = info.cmdline.get(..info.cmdline_len) else {
         return opts;
     };
-    let raw = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    if raw.contains(&0) {
+        return opts;
+    }
     let Ok(text) = core::str::from_utf8(raw) else {
         return opts;
     };
@@ -1656,8 +1658,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     && device.parent_name().is_none()
                     && device.dev_major() != block::SR_DEV_MAJOR
                     && !device.is_read_only()
-                    && block::partition::scan_partitions_strict(device.as_ref())
-                        .is_ok_and(|parts| parts.is_empty());
+                    && block::partition::is_unpartitioned_disk_strict(device.as_ref()) == Ok(true);
                 let discovered_parts = if scratch_selected
                     || device.dev_major() == block::SR_DEV_MAJOR
                 {
