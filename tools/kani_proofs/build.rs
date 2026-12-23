@@ -293,10 +293,20 @@ pub fn verify_jump(
     )
 }
 
+/// Every helper id in `ebpf.rs`. A new one stops the build: give it a case in
+/// `helper_calls_are_safe` and `wrong_arguments_are_refused`, then add it here.
+const HELPERS: &str = "MAP_LOOKUP_ELEM MAP_UPDATE_ELEM MAP_DELETE_ELEM PROBE_READ KTIME_GET_NS GET_PRANDOM_U32 GET_SMP_PROCESSOR_ID TAIL_CALL GET_CURRENT_PID_TGID GET_CURRENT_UID_GID GET_CURRENT_COMM REDIRECT REDIRECT_MAP GET_CURRENT_CGROUP_ID PROBE_READ_USER PROBE_READ_KERNEL PROBE_READ_USER_STR PROBE_READ_KERNEL_STR KTIME_GET_BOOT_NS RINGBUF_OUTPUT RINGBUF_RESERVE RINGBUF_SUBMIT RINGBUF_DISCARD RINGBUF_QUERY KTIME_GET_COARSE_NS LOOP";
+
 /// Both sides of a helper call: the verifier's checks, and the helpers that use
 /// the program's pointers. `bpf_loop` and the helpers that only return a number
 /// are left out.
 fn ebpf_call(source: &str) -> String {
+    let ids = source.lines().filter_map(|line| {
+        let id = line.strip_prefix("pub const BPF_FUNC_")?;
+        Some(id.split(':').next().unwrap())
+    });
+    let ids = ids.collect::<Vec<_>>().join(" ");
+    assert_eq!(ids, HELPERS, "a helper was added or removed");
     let join = |parts: &[(&str, &str)]| -> String {
         let parts = parts.iter().map(|(start, end)| section(source, start, end));
         parts.collect::<Vec<_>>().join("\n")
@@ -342,7 +352,7 @@ fn ebpf_call(source: &str) -> String {
         (7, "core::slice::from_raw_parts(", "program::read("),
         (3, "core::slice::from_raw_parts_mut(", "program::write("),
         (5, "core::ptr::copy_nonoverlapping(", "program::copy("),
-        // The rules judge addresses and sizes, never the bytes.
+        // The rules judge addresses and sizes, and what is cleared.
         (7, ".fill(0)", ".forget()"),
         (1, ".copy_from_slice(", ".forget_like("),
     ] {
@@ -372,19 +382,20 @@ fn ebpf_call(source: &str) -> String {
         "{slots}
 impl BpfExecEnv<'_> {{
 {helpers}
+/// Returns whether the program was marked as making tail calls.
 pub fn verify_call(
     state: &mut VerifierState,
     insn: BpfInsn,
     allow_probe_read: bool,
     allow_xdp_redirect: bool,
-) -> Result<(), SyscallError> {{
+) -> Result<bool, SyscallError> {{
     let mut log = ();
     let mut has_tail_call = false;
     for _ in 0..1 {{
         {{
 {verify_call}
     }}
-    Ok(())
+    Ok(has_tail_call)
 }}
 /// The value that the interpreter puts into R0.
 pub fn run_call(regs: &[u64; 11], insn: BpfInsn, env: &mut BpfExecEnv<'_>) -> u64 {{

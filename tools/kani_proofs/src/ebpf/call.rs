@@ -5,10 +5,27 @@ use super::*;
 /// is read or written there; each access is recorded, so a rule can judge it.
 pub mod program {
     use super::super::Access;
-    use super::BPF_STACK_SIZE;
 
     static mut ACCESSES: [Option<Access>; 3] = [None; 3];
-    static mut CONTENT: [u8; BPF_STACK_SIZE] = [0; BPF_STACK_SIZE];
+    /// As large as the largest map value.
+    static mut CONTENT: [u8; 4096] = [0; 4096];
+    /// Address and size of the last buffer that was filled with zeros.
+    static mut CLEARED: Option<(u64, usize)> = None;
+
+    pub fn clear(buffer: &[u8]) {
+        // SAFETY: each proof is single-threaded and keeps no reference.
+        unsafe { CLEARED = Some((buffer.as_ptr() as u64, buffer.len())) }
+    }
+
+    pub fn cleared() -> Option<(u64, usize)> {
+        // SAFETY: as above.
+        unsafe { CLEARED }
+    }
+
+    /// The last thing cleared is the whole destination of a `write`.
+    pub fn is_cleared(size: u64) -> bool {
+        cleared() == Some((core::ptr::addr_of!(CONTENT) as u64, size as usize))
+    }
 
     /// Every access so far.
     pub fn accesses() -> [Option<Access>; 3] {
@@ -49,15 +66,19 @@ pub mod program {
         unsafe { &mut (&mut *core::ptr::addr_of_mut!(CONTENT))[..size] }
     }
 
-    /// The bytes stay at zero in the kernel's copy. Only another active slot
-    /// would look at them, and the rules start without one.
-    pub unsafe fn copy(from: *const u8, _to: *mut u8, size: usize) {
+    /// Writes only the last byte, so that Kani checks the size of the copy. No
+    /// rule looks at the bytes.
+    pub unsafe fn copy(from: *const u8, to: *mut u8, size: usize) {
         record(from as usize, size, false);
+        if size > 0 {
+            // SAFETY: this is what the proof checks.
+            unsafe { to.add(size - 1).write(0) }
+        }
     }
 }
 
-/// Bytes that no rule looks at. Leaving them alone saves a lot of time, and the
-/// slices that these work on are still checked.
+/// Bytes that no rule looks at. Leaving them alone saves a lot of time. The
+/// slices are still checked, and what is cleared is recorded.
 trait Bytes {
     /// Stands for `fill(0)`.
     fn forget(&mut self);
@@ -66,7 +87,9 @@ trait Bytes {
 }
 
 impl Bytes for [u8] {
-    fn forget(&mut self) {}
+    fn forget(&mut self) {
+        program::clear(self);
+    }
     fn forget_like(&mut self, from: &[u8]) {
         assert!(self.len() == from.len());
     }
@@ -108,6 +131,18 @@ mod mm {
                 Err(())
             }
         }
+    }
+}
+
+/// How a ring buffer record ended: its position and size, and whether it was
+/// submitted. Each proof ends at most one.
+static mut ENDED: Option<(u64, usize, bool)> = None;
+
+fn end_record(position: u64, size: usize, submitted: bool) {
+    // SAFETY: each proof is single-threaded and keeps no reference.
+    unsafe {
+        assert!(ENDED.is_none(), "a record ended twice");
+        ENDED = Some((position, size, submitted));
     }
 }
 
@@ -175,10 +210,18 @@ impl Map {
     fn ringbuf_reserve_irq(&self, size: u32, flags: u64) -> Option<u64> {
         self.ringbuf_reserve(size, flags)
     }
-    fn ringbuf_commit(&self, _position: u64, _data: &[u8], _flags: u64) {}
-    fn ringbuf_commit_irq(&self, _position: u64, _data: &[u8], _flags: u64) {}
-    fn ringbuf_discard(&self, _position: u64, _size: u32, _flags: u64) {}
-    fn ringbuf_discard_irq(&self, _position: u64, _size: u32, _flags: u64) {}
+    fn ringbuf_commit(&self, position: u64, data: &[u8], _flags: u64) {
+        end_record(position, data.len(), true);
+    }
+    fn ringbuf_commit_irq(&self, position: u64, data: &[u8], _flags: u64) {
+        end_record(position, data.len(), true);
+    }
+    fn ringbuf_discard(&self, position: u64, size: u32, _flags: u64) {
+        end_record(position, size as usize, false);
+    }
+    fn ringbuf_discard_irq(&self, position: u64, size: u32, _flags: u64) {
+        end_record(position, size as usize, false);
+    }
     fn ringbuf_query(&self, _flags: u64) -> u64 {
         kani::any()
     }
@@ -259,6 +302,58 @@ impl<'a> BpfExecEnv<'a> {
 
     /// Writes the program's changes back to its maps. No program pointer is used.
     fn flush_lookup_writebacks(&mut self) {}
+
+    /// Reserves a record of `size` bytes, as an earlier call would. Returns its
+    /// address and its position in the ring buffer.
+    pub fn hold_record(&mut self, size: usize) -> (u64, u64) {
+        let (map_idx, rec_pos): (usize, u64) = kani::any();
+        kani::assume(map_idx < self.maps.len() && size > 0);
+        if self.is_irq_safe() {
+            kani::assume(size <= BPF_IRQ_RINGBUF_MAX_SIZE);
+            // SAFETY: each proof is single-threaded; the borrow ends here.
+            let slot = unsafe { &mut (*self.irq_scratch).ringbuf_slots[1] };
+            slot.map_idx = map_idx;
+            slot.rec_pos = rec_pos;
+            slot.len = size as u16;
+            slot.active = true;
+            return (slot.buf.as_ptr() as u64, rec_pos);
+        }
+        kani::assume(size <= BPF_MAX_RINGBUF_RESERVE as usize);
+        let buf = mm::AdmittedVec(vec![0; size]);
+        let address = buf.0.as_ptr() as u64;
+        self.ringbuf_slots.0.push(RingbufReserveSlot {
+            map_idx,
+            rec_pos,
+            buf,
+            active: true,
+        });
+        (address, rec_pos)
+    }
+
+    /// The record of `hold_record` ended this way, and its slot is free again.
+    pub fn record_ended(&self, position: u64, size: usize, submitted: bool) -> bool {
+        // SAFETY: each proof is single-threaded and keeps no reference.
+        let ended = unsafe { ENDED };
+        let active = if self.is_irq_safe() {
+            // SAFETY: as above.
+            unsafe { (*self.irq_scratch).ringbuf_slots[1].active }
+        } else {
+            self.ringbuf_slots.0[0].active
+        };
+        !active && ended == Some((position, size, submitted))
+    }
+
+    /// A tail call goes only to a program of the same type, or of none, and
+    /// never happens in an interrupt.
+    pub fn tail_call_is_allowed(&self) -> bool {
+        match &self.pending_tail_target {
+            None => self.tail_active == 0,
+            Some(Program(to)) => {
+                let from = self.caller_prog_type;
+                !self.is_irq_safe() && (from == 0 || *to == 0 || from == *to)
+            }
+        }
+    }
 
     /// The buffer that the last lookup returned: its address and size.
     pub fn looked_up(&self) -> Option<(u64, usize)> {
