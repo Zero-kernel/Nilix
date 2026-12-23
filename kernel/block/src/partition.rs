@@ -289,6 +289,7 @@ fn try_parse_gpt(
     }
 
     let my_lba = read_le_u64(&hdr_buf, 24);
+    let alternate_lba = read_le_u64(&hdr_buf, 32);
     let first_usable_lba = read_le_u64(&hdr_buf, 40);
     let last_usable_lba = read_le_u64(&hdr_buf, 48);
     let entries_lba = read_le_u64(&hdr_buf, 72);
@@ -297,6 +298,8 @@ fn try_parse_gpt(
     let expected_entries_crc = read_le_u32(&hdr_buf, 88);
 
     if my_lba != 1
+        || alternate_lba <= last_usable_lba
+        || alternate_lba >= total_sectors
         || first_usable_lba < 2
         || last_usable_lba < first_usable_lba
         || last_usable_lba >= total_sectors.saturating_sub(1)
@@ -304,7 +307,7 @@ fn try_parse_gpt(
         || num_entries > MAX_GPT_ENTRIES
         || entry_size < GPT_ENTRY_MIN_SIZE
         || entry_size > GPT_ENTRY_MAX_SIZE
-        || (entry_size % 8) != 0
+        || !entry_size.is_power_of_two()
     {
         return Ok(None);
     }
@@ -316,12 +319,14 @@ fn try_parse_gpt(
         return Ok(None);
     };
     let table_sectors = ((table_bytes + sector_size - 1) / sector_size) as u64;
-    let table_end = match entries_lba.checked_add(table_sectors) {
-        Some(end) if entries_lba >= 2 && end <= total_sectors => end,
-        _ => return Ok(None),
+    // UEFI §5.3.2: primary partition entry array must lie strictly between the
+    // primary GPT header (LBA 1) and `first_usable_lba`, and the usable range
+    // must end before the backup partition entry array + backup header.
+    let Some(table_end) = entries_lba.checked_add(table_sectors) else {
+        return Ok(None);
     };
-    // UEFI §5.3.2: usable partition area must not overlap the partition entry array.
-    if first_usable_lba < table_end && entries_lba <= last_usable_lba {
+    let backup_array_start = alternate_lba.saturating_sub(table_sectors);
+    if entries_lba < 2 || table_end > first_usable_lba || last_usable_lba >= backup_array_start {
         return Ok(None);
     }
 
@@ -363,16 +368,25 @@ fn try_parse_gpt(
                 let start_lba = read_le_u64(&entry_buf, 32);
                 let end_lba = read_le_u64(&entry_buf, 40);
 
-                if type_guid != [0u8; 16]
-                    && start_lba >= first_usable_lba
-                    && end_lba >= start_lba
-                    && end_lba <= last_usable_lba
-                {
-                    if let Some(sector_count) = end_lba
-                        .checked_sub(start_lba)
-                        .and_then(|d| d.checked_add(1))
-                    {
-                        if out.len() < MAX_PARTITIONS_PER_DISK
+                if type_guid != [0u8; 16] {
+                    let valid_range = start_lba >= first_usable_lba
+                        && end_lba >= start_lba
+                        && end_lba <= last_usable_lba;
+                    let sector_count = if valid_range {
+                        end_lba
+                            .checked_sub(start_lba)
+                            .and_then(|d| d.checked_add(1))
+                    } else {
+                        None
+                    };
+                    if let Some(sector_count) = sector_count {
+                        let duplicate_or_zero_guid = strict_io
+                            && (unique_guid == [0u8; 16]
+                                || out.iter().any(|p: &PartitionDescriptor| {
+                                    p.gpt_unique_guid == unique_guid
+                                }));
+                        if !duplicate_or_zero_guid
+                            && out.len() < MAX_PARTITIONS_PER_DISK
                             && !overlaps_existing(&out, start_lba, sector_count)
                         {
                             out.push(PartitionDescriptor {
@@ -384,7 +398,11 @@ fn try_parse_gpt(
                                 gpt_type_guid: type_guid,
                                 gpt_unique_guid: unique_guid,
                             });
+                        } else if strict_io {
+                            return Err(BlockError::Invalid);
                         }
+                    } else if strict_io {
+                        return Err(BlockError::Invalid);
                     }
                 }
                 entry_filled = 0;
@@ -539,13 +557,32 @@ fn parse_mbr(
     Ok(out)
 }
 
+/// Check whether LBA 1 or the backup GPT header at `total_sectors - 1` carries
+/// the `"EFI PART"` signature. Propagates underlying I/O errors in strict scans.
+fn has_gpt_signature_strict(
+    device: &dyn BlockDevice,
+    sector_size: usize,
+    total_sectors: u64,
+) -> Result<bool, BlockError> {
+    if total_sectors < 4 {
+        return Ok(false);
+    }
+    let mut buf = try_alloc_zeroed_buf(sector_size)?;
+    device.read_sync(1, &mut buf)?;
+    if buf.len() >= GPT_SIGNATURE.len() && buf[..GPT_SIGNATURE.len()] == GPT_SIGNATURE {
+        return Ok(true);
+    }
+    device.read_sync(total_sectors - 1, &mut buf)?;
+    Ok(buf.len() >= GPT_SIGNATURE.len() && buf[..GPT_SIGNATURE.len()] == GPT_SIGNATURE)
+}
+
 /// Scan a whole-disk [`BlockDevice`] for GPT or MBR partitions.
 ///
 /// Never scans partition devices recursively. Returns an empty `Vec` if no
 /// valid partition table is found (e.g., raw ext2 superblock directly on disk).
 fn scan_partitions_inner(
     device: &dyn BlockDevice,
-    strict_io: bool,
+    strict: bool,
 ) -> Result<Vec<PartitionDescriptor>, BlockError> {
     if device.parent_name().is_some() || device.dev_major() == crate::SR_DEV_MAJOR {
         return Ok(Vec::new());
@@ -558,23 +595,34 @@ fn scan_partitions_inner(
         || !sector_size.is_power_of_two()
         || total_sectors < 2
     {
-        return Ok(Vec::new());
+        return if strict {
+            Err(BlockError::Invalid)
+        } else {
+            Ok(Vec::new())
+        };
     }
 
     let mut mbr_buf = try_alloc_zeroed_buf(sector_size)?;
     if let Err(err) = device.read_sync(0, &mut mbr_buf) {
-        return if strict_io { Err(err) } else { Ok(Vec::new()) };
+        return if strict { Err(err) } else { Ok(Vec::new()) };
     }
 
     // Prefer validated GPT only when LBA 0 carries a protective/hybrid MBR (0xEE)
     // and LBA 1 carries a valid CRC32-verified GPT header and entry array.
+    // In strict mode, fail closed rather than falling back to MBR (which skips
+    // 0xEE and would misclassify a corrupted or unsupported GPT as empty).
     if has_protective_mbr(&mbr_buf) {
-        if let Some(gpt_parts) = try_parse_gpt(device, sector_size, total_sectors, strict_io)? {
+        if let Some(gpt_parts) = try_parse_gpt(device, sector_size, total_sectors, strict)? {
             return Ok(gpt_parts);
         }
+        if strict {
+            return Err(BlockError::Invalid);
+        }
+    } else if strict && has_gpt_signature_strict(device, sector_size, total_sectors)? {
+        return Err(BlockError::Invalid);
     }
 
-    parse_mbr(device, &mbr_buf, sector_size, total_sectors, strict_io)
+    parse_mbr(device, &mbr_buf, sector_size, total_sectors, strict)
 }
 
 pub fn scan_partitions(device: &dyn BlockDevice) -> Result<Vec<PartitionDescriptor>, BlockError> {
@@ -583,12 +631,44 @@ pub fn scan_partitions(device: &dyn BlockDevice) -> Result<Vec<PartitionDescript
 
 /// Strict partition scanner for live `BLKRRPART` rescans.
 ///
-/// Propagates underlying block read errors instead of treating unreadable disks
-/// as empty, while still returning an empty `Vec` for a readable blank disk.
+/// Propagates underlying block read errors and fails closed on corrupted,
+/// unsupported, or unlinked GPT headers instead of misclassifying them as
+/// empty, while still returning an empty `Vec` for a readable blank disk or a
+/// valid empty GPT.
 pub fn scan_partitions_strict(
     device: &dyn BlockDevice,
 ) -> Result<Vec<PartitionDescriptor>, BlockError> {
     scan_partitions_inner(device, true)
+}
+
+/// Strictly verify that a whole-disk [`BlockDevice`] carries no GPT or MBR
+/// partition table metadata (including valid empty GPTs, corrupted/unsupported
+/// GPTs, backup GPT headers, or MBR entries such as empty extended containers).
+pub fn is_unpartitioned_disk_strict(device: &dyn BlockDevice) -> Result<bool, BlockError> {
+    if device.parent_name().is_some() || device.dev_major() == crate::SR_DEV_MAJOR {
+        return Ok(false);
+    }
+    let geom = device.geometry()?;
+    let sector_size = geom.sector_size() as usize;
+    let total_sectors = geom.capacity_sectors();
+    if sector_size < 512
+        || sector_size > 4096
+        || !sector_size.is_power_of_two()
+        || total_sectors < 4
+    {
+        return Err(BlockError::Invalid);
+    }
+
+    let mut mbr_buf = try_alloc_zeroed_buf(sector_size)?;
+    device.read_sync(0, &mut mbr_buf)?;
+
+    if has_protective_mbr(&mbr_buf) || mbr_buf[MBR_TABLE_OFFSET..512].iter().any(|&b| b != 0) {
+        return Ok(false);
+    }
+    if has_gpt_signature_strict(device, sector_size, total_sectors)? {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 #[derive(Debug, Default)]
@@ -1211,12 +1291,124 @@ mod tests {
         let p1 = PartitionBlockDevice::try_new(dev.clone(), parts[0]).expect("wrap nvme0n1p1");
         assert_eq!(p1.name(), "nvme0n1p1");
         assert_eq!(p1.partition_uuid(), Some([0x11; 16]));
+        assert_eq!(
+            scan_partitions_strict(dev.as_ref())
+                .expect("strict valid gpt")
+                .len(),
+            2
+        );
+        assert_eq!(is_unpartitioned_disk_strict(dev.as_ref()), Ok(false));
 
         // Corrupt 1 byte in entry array -> CRC32 must reject GPT completely.
+        // Strict scan must fail closed instead of returning an empty partition list.
         entries[50] ^= 0x01;
         dev.write_sector_raw(2, &entries);
         let rejected = scan_partitions(dev.as_ref()).expect("scan corrupted gpt");
         assert!(rejected.is_empty());
+        assert_eq!(
+            scan_partitions_strict(dev.as_ref()),
+            Err(BlockError::Invalid)
+        );
+        assert_eq!(is_unpartitioned_disk_strict(dev.as_ref()), Ok(false));
+
+        // Unsupported GPT (> MAX_GPT_ENTRIES) with valid header CRC must also
+        // fail closed under strict scan and never look unpartitioned.
+        let mut unsupported_hdr = hdr;
+        unsupported_hdr[16..20].fill(0);
+        unsupported_hdr[80..84].copy_from_slice(&(MAX_GPT_ENTRIES + 1).to_le_bytes());
+        let unsupported_crc = crc32_ieee(&unsupported_hdr[..92]);
+        unsupported_hdr[16..20].copy_from_slice(&unsupported_crc.to_le_bytes());
+        dev.write_sector_raw(1, &unsupported_hdr);
+        assert_eq!(
+            scan_partitions_strict(dev.as_ref()),
+            Err(BlockError::Invalid)
+        );
+        assert_eq!(is_unpartitioned_disk_strict(dev.as_ref()), Ok(false));
+
+        // CRC-valid GPT with an out-of-bounds active entry must fail closed
+        // under strict scan instead of dropping the entry and returning Ok.
+        let mut oob_entries = [0u8; 512];
+        oob_entries[0..16].fill(0x44);
+        oob_entries[16..32].fill(0x55);
+        oob_entries[32..40].copy_from_slice(&64u64.to_le_bytes());
+        oob_entries[40..48].copy_from_slice(&4090u64.to_le_bytes()); // > last_usable_lba (4062)
+        dev.write_sector_raw(2, &oob_entries);
+        let mut oob_hdr = hdr;
+        oob_hdr[16..20].fill(0);
+        let oob_entries_crc = crc32_ieee(&oob_entries);
+        oob_hdr[88..92].copy_from_slice(&oob_entries_crc.to_le_bytes());
+        let oob_hdr_crc = crc32_ieee(&oob_hdr[..92]);
+        oob_hdr[16..20].copy_from_slice(&oob_hdr_crc.to_le_bytes());
+        dev.write_sector_raw(1, &oob_hdr);
+        assert_eq!(
+            scan_partitions_strict(dev.as_ref()),
+            Err(BlockError::Invalid)
+        );
+
+        // CRC-valid GPT with overlapping active entries must also fail closed
+        // under strict scan.
+        let mut overlap_entries = [0u8; 512];
+        overlap_entries[0..16].fill(0x44);
+        overlap_entries[16..32].fill(0x55);
+        overlap_entries[32..40].copy_from_slice(&100u64.to_le_bytes());
+        overlap_entries[40..48].copy_from_slice(&300u64.to_le_bytes());
+        overlap_entries[128..144].fill(0x66);
+        overlap_entries[144..160].fill(0x77);
+        overlap_entries[160..168].copy_from_slice(&200u64.to_le_bytes());
+        overlap_entries[168..176].copy_from_slice(&400u64.to_le_bytes());
+        dev.write_sector_raw(2, &overlap_entries);
+        let mut overlap_hdr = hdr;
+        overlap_hdr[16..20].fill(0);
+        let overlap_entries_crc = crc32_ieee(&overlap_entries);
+        overlap_hdr[88..92].copy_from_slice(&overlap_entries_crc.to_le_bytes());
+        let overlap_hdr_crc = crc32_ieee(&overlap_hdr[..92]);
+        overlap_hdr[16..20].copy_from_slice(&overlap_hdr_crc.to_le_bytes());
+        dev.write_sector_raw(1, &overlap_hdr);
+        assert_eq!(
+            scan_partitions_strict(dev.as_ref()),
+            Err(BlockError::Invalid)
+        );
+
+        // Valid empty GPT (0 active entries): strict rescan sees 0 partitions,
+        // while unpartitioned check still refuses destructive scratch writes.
+        let empty_entries = [0u8; 512];
+        dev.write_sector_raw(2, &empty_entries);
+        let mut empty_hdr = hdr;
+        empty_hdr[16..20].fill(0);
+        let empty_entries_crc = crc32_ieee(&empty_entries);
+        empty_hdr[88..92].copy_from_slice(&empty_entries_crc.to_le_bytes());
+        let empty_hdr_crc = crc32_ieee(&empty_hdr[..92]);
+        empty_hdr[16..20].copy_from_slice(&empty_hdr_crc.to_le_bytes());
+        dev.write_sector_raw(1, &empty_hdr);
+        assert!(scan_partitions_strict(dev.as_ref())
+            .expect("strict valid empty gpt")
+            .is_empty());
+        assert_eq!(is_unpartitioned_disk_strict(dev.as_ref()), Ok(false));
+
+        // Unlinked GPT header at LBA 1 or backup LBA without protective MBR
+        // must fail closed in strict scan and be rejected as partitioned.
+        let zero_sector = [0u8; 512];
+        dev.write_sector_raw(0, &zero_sector);
+        assert_eq!(
+            scan_partitions_strict(dev.as_ref()),
+            Err(BlockError::Invalid)
+        );
+        assert_eq!(is_unpartitioned_disk_strict(dev.as_ref()), Ok(false));
+
+        dev.write_sector_raw(1, &zero_sector);
+        dev.write_sector_raw(4095, &empty_hdr);
+        assert_eq!(
+            scan_partitions_strict(dev.as_ref()),
+            Err(BlockError::Invalid)
+        );
+        assert_eq!(is_unpartitioned_disk_strict(dev.as_ref()), Ok(false));
+
+        // Clean blank disk passes both strict scan and unpartitioned check.
+        dev.write_sector_raw(4095, &zero_sector);
+        assert!(scan_partitions_strict(dev.as_ref())
+            .expect("strict blank disk")
+            .is_empty());
+        assert_eq!(is_unpartitioned_disk_strict(dev.as_ref()), Ok(true));
     }
 
     #[test]
