@@ -9458,31 +9458,43 @@ impl Vfs {
 
     /// Prepare one coherent root, confinement flag and cwd for both pathname
     /// and descriptor entry points. Use the final locked mount view, including
-    /// the mount identity when the same inode is visible at multiple roots.
+    /// the mount identity when the same inode is visible at multiple roots, and
+    /// stamp the target handle with the active view's epoch so inherited
+    /// descriptors from another mount namespace cannot trigger stale pivot
+    /// transitions in this namespace.
     fn prepare_directory_change(
         context: &OperationContext,
         current: &ResolvedPath,
         locks: &mut path::ViewLock<'_>,
         change_root: bool,
     ) -> Result<kernel_core::fs_context::FsContextState, FsError> {
-        let handle = current.directory_handle()?;
         let mut replacement = context.fs.clone();
         replacement.generation = replacement
             .generation
             .checked_add(1)
             .ok_or(FsError::Again)?;
         if change_root {
+            let before_epoch = locks.view().epoch;
+            let cwd = path::handle_path(&context.fs.cwd, locks.view())?;
+            let cwd_beneath = path::is_beneath_locks(&cwd, current, locks, false)?;
+            if locks.view().epoch != before_epoch {
+                return Err(FsError::Again);
+            }
+            let mut stamped = locks.view().canonical_same_mount(current)?;
+            stamped.epoch = locks.view().epoch;
+            let handle = stamped.directory_handle()?;
             replacement.chrooted = !locks
                 .view()
                 .root_path()
-                .is_ok_and(|root| current.same(&root));
+                .is_ok_and(|root| stamped.same(&root));
             replacement.root = Some(handle.clone());
-            let cwd = path::handle_path(&context.fs.cwd, locks.view())?;
-            if !path::is_beneath_locks(&cwd, current, locks, false)? {
+            if !cwd_beneath {
                 replacement.cwd = Some(handle);
             }
         } else {
-            replacement.cwd = Some(handle);
+            let mut stamped = locks.view().canonical_same_mount(current)?;
+            stamped.epoch = locks.view().epoch;
+            replacement.cwd = Some(stamped.directory_handle()?);
         }
         Ok(replacement)
     }
@@ -13071,13 +13083,8 @@ impl Vfs {
                     }
                 }
             }
-            let dir_handle = current.directory_handle()?;
-            let mut replacement = context.fs.clone();
-            replacement.generation = replacement
-                .generation
-                .checked_add(1)
-                .ok_or(FsError::Again)?;
-            replacement.cwd = Some(dir_handle);
+            let replacement =
+                Self::prepare_directory_change(&context, &current, &mut locks, false)?;
             let published = context
                 .with_process(|process| {
                     let proc = process.lock();
@@ -21287,6 +21294,52 @@ mod tests {
                 .same(&jail));
             assert!(fs.replace_if_matches(&ctx.fs, restored).is_ok());
             assert!(!fs.is_chrooted());
+        }
+
+        // An inherited directory fd from a parent mount namespace resolves with
+        // the parent's pre-pivot epoch inside a pivoted child namespace. Stamping
+        // the target handle to the child's current epoch prevents `handle_path`
+        // from applying the child's past pivot transitions and diverging from
+        // `chrooted`.
+        {
+            let pivot_vfs = pivot_fixture();
+            let parent_fd = pivot_vfs
+                .open_trusted("/", OpenFlags::new(OpenFlags::O_RDONLY), 0)
+                .unwrap();
+            let child_ns = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+            pivot_vfs.materialize_namespace(&child_ns).unwrap();
+            pivot_vfs
+                .pivot_authorized(
+                    "/new",
+                    "/new/old",
+                    pivot_vfs.trusted_context(&child_ns).unwrap(),
+                    |_, _, _| Ok(()),
+                )
+                .unwrap();
+            let child_ctx = pivot_vfs.trusted_context(&child_ns).unwrap();
+            let child_table = pivot_vfs.ensure_namespace_table(&child_ns).unwrap();
+            let mut locks = path::ViewLock::new_releasable(&child_table);
+            let parent_handle = parent_fd
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .expect("parent root FileHandle");
+            let inherited = parent_handle.resolved_path(locks.view()).unwrap();
+            assert!(inherited.epoch < locks.view().epoch);
+            let child_root = locks.view().root_path().unwrap();
+            assert!(!inherited.same(&child_root));
+
+            let prepared_chroot =
+                Vfs::prepare_directory_change(&child_ctx, &inherited, &mut locks, true).unwrap();
+            assert!(prepared_chroot.chrooted);
+            let resolved_root = path::handle_path(&prepared_chroot.root, locks.view()).unwrap();
+            assert!(resolved_root.same(&inherited));
+            assert!(!resolved_root.same(&child_root));
+
+            let prepared_chdir =
+                Vfs::prepare_directory_change(&child_ctx, &inherited, &mut locks, false).unwrap();
+            let resolved_cwd = path::handle_path(&prepared_chdir.cwd, locks.view()).unwrap();
+            assert!(resolved_cwd.same(&inherited));
+            assert!(!resolved_cwd.same(&child_root));
         }
 
         // Root (uid=0) with CAP_SYS_ADMIN dropped must be rejected by pivot_root / umount.
