@@ -2611,8 +2611,12 @@ pub trait BpfMapRuntime: Send + Sync {
         self.delete_key(key)
     }
     /// Writes a program's copy `val` of a value back to its entry. `orig` is what
-    /// the lookup returned: only bytes that differ from it are written, so the
-    /// others keep what was stored since. A deleted entry stays deleted.
+    /// the lookup returned: only 8-byte words that differ from it are written, so
+    /// the others keep what was stored since. A deleted entry stays deleted.
+    ///
+    /// The entry is found by its key, so one that was deleted and created again
+    /// gets the changed words. A program that stores the value it looked up
+    /// changes nothing.
     ///
     /// The default writes the whole value.
     fn write_back(&self, key: &[u8], cpu_id: u32, _orig: &[u8], val: &[u8]) -> i64 {
