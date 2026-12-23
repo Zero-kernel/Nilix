@@ -3335,9 +3335,14 @@ impl PcpBuddyPool {
         if matches!(refill_result, Err(AllocError::Exhausted)) && run_oom {
             oom_killer::on_allocation_failure(1);
             if oom_killer::oom_context_safe() {
-                oom_killer::poll_and_handle_oom();
+                let outcome = oom_killer::poll_and_handle_oom();
                 let _ = self.drain_all_pcp(cpu_limit);
                 refill_result = self.refill_batch_from_buddy(cpu, &mut batch);
+                if outcome.retry_pending() && matches!(refill_result, Err(AllocError::Exhausted)) {
+                    return Err(AllocError::Busy);
+                }
+            } else {
+                return Err(AllocError::Busy);
             }
         }
 
@@ -3658,6 +3663,7 @@ impl PcpBuddyPool {
                     Err(AllocError::MetadataCorrupt | AllocError::AllocatorPoisoned) => {
                         return Err(AllocError::MetadataCorrupt);
                     }
+                    Err(AllocError::Busy) if filled == 0 => return Err(AllocError::Busy),
                     Err(_) => break,
                 }
                 break;
@@ -3746,9 +3752,18 @@ impl PcpBuddyPool {
             if matches!(result, Err(AllocError::Exhausted)) && run_oom {
                 oom_killer::on_allocation_failure(remaining);
                 if oom_killer::oom_context_safe() {
-                    oom_killer::poll_and_handle_oom();
+                    let outcome = oom_killer::poll_and_handle_oom();
                     let _ = self.drain_all_pcp(cpu_limit);
                     result = alloc_direct(target);
+                    // Preserve ownership of any batch prefix already delivered.
+                    if filled == 0
+                        && outcome.retry_pending()
+                        && matches!(result, Err(AllocError::Exhausted))
+                    {
+                        return Err(AllocError::Busy);
+                    }
+                } else if filled == 0 {
+                    return Err(AllocError::Busy);
                 }
             }
 
@@ -4025,11 +4040,11 @@ impl PcpBuddyPool {
 
         oom_killer::on_allocation_failure(pages_needed);
         if !oom_killer::oom_context_safe() {
-            return Err(AllocError::Exhausted);
+            return Err(AllocError::Busy);
         }
         // Run reclaim only after releasing BUDDY_ALLOCATOR so recovery
         // cannot recursively acquire the allocator guard.
-        oom_killer::poll_and_handle_oom();
+        let outcome = oom_killer::poll_and_handle_oom();
         let _ = self.drain_all_pcp(cpu_limit);
 
         let final_res = alloc_once();
@@ -4038,6 +4053,9 @@ impl PcpBuddyPool {
             && order <= HUGE_PAGE_2M_ORDER
         {
             crate::reclaim::request_kcompactd(order as u32);
+        }
+        if outcome.retry_pending() && matches!(final_res, Err(AllocError::Exhausted)) {
+            return Err(AllocError::Busy);
         }
         final_res
     }
@@ -5595,6 +5613,21 @@ pub fn try_alloc_physical_pages(count: usize) -> Result<PhysFrame, AllocError> {
     GLOBAL_BUDDY.try_alloc_multi_with(order, pages_needed, cpu_local::max_cpus(), true)
 }
 
+/// Explicit sleeping-context variant. The caller has released all spin
+/// locks and supplies a bounded, interruptible wait for reclaim progress.
+/// A single retry preserves the error if another allocator took the pages.
+pub fn try_alloc_physical_pages_with_wait(
+    count: usize,
+    wait: impl FnOnce() -> bool,
+) -> Result<PhysFrame, AllocError> {
+    match try_alloc_physical_pages(count) {
+        Err(AllocError::Busy) if oom_killer::oom_context_safe() && wait() => {
+            try_alloc_physical_pages(count)
+        }
+        result => result,
+    }
+}
+
 /// Strictly non-blocking order-0 allocation for exception paths (such as CoW
 /// `#PF`). Never spins on PCP, buddy, or transient-cache locks and propagates
 /// contention as `Err(AllocError::Busy)` so fault handlers can retry via `IRETQ`.
@@ -5719,6 +5752,13 @@ pub fn has_at_least_free_pages(required: usize) -> bool {
 /// Integer-only `(free_pages, total_pages)` snapshot including PCP cached pages.
 pub fn free_and_total_pages() -> Option<(usize, usize)> {
     GLOBAL_BUDDY.free_and_total_pages_with_pcp()
+}
+
+/// Managed capacity for OOM scoring. Victim selection may hold process
+/// locks, so read only the published total and never scan per-CPU caches.
+#[inline]
+pub(crate) fn managed_page_count() -> usize {
+    GLOBAL_BUDDY.buddy_total_pages.load(Ordering::Acquire)
 }
 
 /// Lock-free approximate `(free_pages, total_pages)` snapshot for `sysinfo(2)`.

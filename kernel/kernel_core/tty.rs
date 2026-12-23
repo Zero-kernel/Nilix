@@ -13,12 +13,12 @@
 //!   or heap allocations.
 //! - `drain_pending_tty_signals()` runs in deferred soft-progress context
 //!   (and at console read entry), scans `PROCESS_TABLE` into a fixed stack
-//!   array (`[ProcessId; 64]`, zero heap allocations), and delivers latched
+//!   array (32 process identities, zero heap allocations), and delivers latched
 //!   signals to the controlling terminal's foreground process group.
 
-use crate::process::{ProcessId, ProcessState, PROCESS_TABLE};
+use crate::process::{JobGroup, ProcessState, PROCESS_TABLE};
 use crate::signal::Signal;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 /// Linux x86_64 kernel UAPI `struct termios` wire size in bytes (`NCCS = 19`,
@@ -182,7 +182,6 @@ const DEFAULT_TERMIOS: ConsoleTermios = ConsoleTermios::posix_default();
 static CONSOLE_TERMIOS: Mutex<ConsoleTermios> = Mutex::new(DEFAULT_TERMIOS);
 static RX_CONFIG: AtomicU64 = AtomicU64::new(DEFAULT_TERMIOS.pack_rx_config());
 static PENDING_TTY_SIGNALS: AtomicU64 = AtomicU64::new(0);
-static CONSOLE_FG_PGID: AtomicUsize = AtomicUsize::new(1);
 
 /// Result of classifying one incoming serial/keyboard byte in IRQ context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,16 +193,9 @@ pub enum RxAction {
     Signal,
 }
 
-/// Update the cached foreground process group ID of the console TTY.
-#[inline]
-pub fn set_fg_pgid(pgid: ProcessId) {
-    CONSOLE_FG_PGID.store(pgid, Ordering::Release);
-}
-
-/// Read the cached foreground process group ID of the console TTY.
-#[inline]
-pub fn fg_pgid() -> ProcessId {
-    CONSOLE_FG_PGID.load(Ordering::Acquire)
+/// Called under the console ownership lock, including on a handoff.
+pub(crate) fn take_latched_signals() -> u64 {
+    PENDING_TTY_SIGNALS.swap(0, Ordering::AcqRel)
 }
 
 /// Query whether `TOSTOP` is enabled in the console termios `c_lflag`.
@@ -292,24 +284,31 @@ pub fn on_rx_byte_irq(byte: u8) -> RxAction {
     RxAction::Data(out)
 }
 
-/// Allocation-free delivery of a TTY job-control signal to all live thread
-/// groups in `pgid`. Safe to invoke from soft-progress context.
-pub(crate) fn deliver_signal_to_pgid(pgid: ProcessId, signal: Signal) {
-    deliver_signal_to_pgid_noalloc(pgid, signal);
+/// Preserve the terminal's snapshot through the table walk. The sender
+/// revalidates both process and job lifetimes after selecting a live thread.
+pub(crate) fn deliver_signal_to_job(job: JobGroup, signal: Signal) {
+    deliver_signal_to_job_with_pin(job, signal, None);
 }
 
-fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
-    if pgid == 0 {
+/// Deliver a TTY signal to `job`, optionally pinning `SIGTSTP` to an active
+/// console or PTY attachment epoch checked atomically under each target's PCB lock.
+pub(crate) fn deliver_signal_to_job_with_pin(
+    job: JobGroup,
+    signal: Signal,
+    attach_pin: Option<crate::signal::TtyAttachPin>,
+) {
+    if job.pgid == 0 || job.generation() == 0 {
         return;
     }
     let cur_pid = crate::process::current_pid();
-    let mut self_tgid: Option<ProcessId> = None;
+    let mut own_target = None;
     let mut next_slot = 0usize;
     // Scan PROCESS_TABLE in bounded allocation-free batches and deliver outside
-    // the table lock so jobs with >64 processes still signal every peer before
+    // the table lock so jobs with >32 processes still signal every peer before
     // stopping the calling thread group last.
     loop {
-        let mut targets = [0usize; 64];
+        // Keep the original 512-byte stack budget.
+        let mut targets = [(0usize, 0u64); 32];
         let mut count = 0usize;
         let done;
         {
@@ -334,12 +333,12 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
                 if p.tgid == slot_pid
                     && p.state != ProcessState::Terminated
                     && p.thread_group.live() > 0
-                    && p.thread_group.pgid() == pgid
+                    && p.thread_group.job() == job
                 {
                     if caller_tgid == Some(slot_pid) {
-                        self_tgid = Some(slot_pid);
+                        own_target = Some((slot_pid, p.thread_group.id()));
                     } else {
-                        targets[count] = slot_pid;
+                        targets[count] = (slot_pid, p.thread_group.id());
                         count += 1;
                         if count == targets.len() {
                             break;
@@ -352,34 +351,60 @@ fn deliver_signal_to_pgid_noalloc(pgid: ProcessId, signal: Signal) {
         // Deliver to sibling processes in the job BEFORE the calling thread group
         // so a synchronous self-stop (e.g. default SIGTTIN/SIGTTOU) does not leave
         // other pipeline members running until SIGCONT resumes the caller.
-        for &tgid in &targets[..count] {
-            let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
+        for &(tgid, identity) in &targets[..count] {
+            let _ = crate::signal::send_tty_signal_deferred_pinned(
+                tgid, signal, identity, job, attach_pin,
+            );
         }
         if done {
             break;
         }
     }
-    if let Some(tgid) = self_tgid {
-        let _ = crate::signal::send_signal_kernel_deferred(tgid, signal);
+    if let Some((tgid, identity)) = own_target {
+        let _ =
+            crate::signal::send_tty_signal_deferred_pinned(tgid, signal, identity, job, attach_pin);
     }
+}
+
+/// Deliver a bitmask of IRQ-latched console TTY signals (`LATCH_SIG*`) to `fg`
+/// strictly outside the `CONSOLE_TTY` lock. Console `SIGTSTP` is pinned to the
+/// non-reusable `attach_epoch` inside each target's PCB lock so a concurrent
+/// hangup (`SIGHUP` + `SIGCONT`), even followed by reattachment of the same
+/// session, can never admit a stale `SIGTSTP`.
+pub(crate) fn deliver_latched_signals(fg: JobGroup, bits: u64, attach_epoch: u64) {
+    if bits == 0 || fg.pgid == 0 || fg.generation() == 0 {
+        return;
+    }
+    if bits & LATCH_SIGINT != 0 {
+        deliver_signal_to_job_with_pin(fg, Signal::SIGINT, None);
+    }
+    if bits & LATCH_SIGQUIT != 0 {
+        deliver_signal_to_job_with_pin(fg, Signal::SIGQUIT, None);
+    }
+    if bits & LATCH_SIGTSTP != 0 && attach_epoch != 0 {
+        deliver_signal_to_job_with_pin(
+            fg,
+            Signal::SIGTSTP,
+            Some(crate::signal::TtyAttachPin::Console(attach_epoch)),
+        );
+    }
+}
+
+/// Deliver non-stop latched TTY signals (`SIGINT`/`SIGQUIT`) after a console
+/// hangup has already broadcast `SIGHUP` + `SIGCONT` (POSIX `SIGCONT` cancels
+/// any pending pre-hangup `SIGTSTP`, and delivering `SIGTSTP` before hangup
+/// could synchronously self-stop the session leader before `SIGHUP` runs).
+pub(crate) fn deliver_latched_signals_after_hangup(fg: JobGroup, bits: u64) {
+    deliver_latched_signals(fg, bits & !LATCH_SIGTSTP, 0);
 }
 
 /// Deferred soft-progress drain for TTY signals latched by `on_rx_byte_irq()`.
 pub fn drain_pending_tty_signals() {
-    let bits = PENDING_TTY_SIGNALS.swap(0, Ordering::AcqRel);
-    if bits == 0 {
+    if PENDING_TTY_SIGNALS.load(Ordering::Acquire) == 0 {
         return;
     }
-    let fg = CONSOLE_FG_PGID.load(Ordering::Acquire);
-    if bits & LATCH_SIGINT != 0 {
-        deliver_signal_to_pgid_noalloc(fg, Signal::SIGINT);
-    }
-    if bits & LATCH_SIGQUIT != 0 {
-        deliver_signal_to_pgid_noalloc(fg, Signal::SIGQUIT);
-    }
-    if bits & LATCH_SIGTSTP != 0 {
-        deliver_signal_to_pgid_noalloc(fg, Signal::SIGTSTP);
-    }
+    let (fg, bits, attach_epoch) = crate::process::console_tty_take_signals();
+    deliver_latched_signals(fg, bits, attach_epoch);
 }
 
 // ============================================================================

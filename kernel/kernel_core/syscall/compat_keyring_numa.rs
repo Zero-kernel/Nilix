@@ -299,14 +299,16 @@ pub(super) fn sys_vhangup() -> SyscallResult {
         return Err(SyscallError::EPERM);
     }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let sid = crate::process::with_process_ref(pid, |p| p.lock().thread_group.sid())
+    let job = crate::process::with_process_ref(pid, |p| p.lock().thread_group.job())
         .ok_or(SyscallError::ESRCH)?;
-    let _ = crate::pty::vhangup_session_ctty(sid);
-    if let Some(old_fg) = crate::process::console_tty_release_session(sid) {
-        if old_fg != 0 {
-            crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGHUP);
-            crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGCONT);
-        }
+    let _ = crate::pty::vhangup_session_ctty(job);
+    if let Some((old_fg, drained_bits)) =
+        crate::process::console_tty_release_session_for_hangup(job)
+    {
+        crate::syscall::helpers::wake_all_stdin_waiters_on_handoff();
+        crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGHUP);
+        crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGCONT);
+        crate::tty::deliver_latched_signals_after_hangup(old_fg, drained_bits);
     }
     Ok(0)
 }
