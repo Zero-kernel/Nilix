@@ -21275,6 +21275,84 @@ pub const CAP_AUDIT_READ: u32 = 37;
 pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_VALID_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
 
+/// Inherited IDs keep the single-write map in which they were assigned.
+/// A new user namespace can reuse the same numbers for unrelated IDs.
+/// The namespace chain is immutable. Store the ancestor level plus one
+/// so the current map (None) and root (1) both fit in a single byte.
+type IdSource = Option<core::num::NonZeroU8>;
+const _: () = assert!(crate::MAX_USER_NS_LEVEL < u8::MAX);
+
+fn id_source(ns: &crate::UserNamespace, source: IdSource) -> Option<&crate::UserNamespace> {
+    match source {
+        Some(level) => ns.ancestor_at_level(level.get() - 1),
+        None => Some(ns),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct IdOrigins {
+    real: IdSource,
+    effective: IdSource,
+    saved: IdSource,
+    fs: IdSource,
+}
+
+pub(crate) enum SavedId {
+    Keep,
+    Local,
+    Effective,
+}
+
+impl IdOrigins {
+    fn inherit(&mut self, source: IdSource) {
+        for origin in [
+            &mut self.real,
+            &mut self.effective,
+            &mut self.saved,
+            &mut self.fs,
+        ] {
+            *origin = origin.or(source);
+        }
+    }
+
+    // Only explicit assignments take their input from the current map.
+    // setre*id and exec can also copy the still-inherited effective ID.
+    pub(crate) fn assign(&mut self, real: bool, effective: bool, saved: SavedId) -> bool {
+        let mut changed = false;
+        if real {
+            changed |= self.real.take().is_some();
+        }
+        if effective {
+            changed |= self.effective.take().is_some();
+        }
+        if matches!(saved, SavedId::Local) {
+            changed |= self.saved.take().is_some();
+        }
+        if matches!(saved, SavedId::Effective) {
+            changed |= self.saved != self.effective;
+            self.saved = self.effective;
+        }
+        changed |= self.fs != self.effective;
+        self.fs = self.effective;
+        changed
+    }
+
+    fn needs_exec_reset(&self) -> bool {
+        self.saved != self.effective || self.fs != self.effective
+    }
+
+    pub(crate) fn assign_fs(&mut self) {
+        self.fs = None;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DacOrigins {
+    pub(crate) uid: IdOrigins,
+    pub(crate) gid: IdOrigins,
+    groups: IdSource,
+}
+
 /// 进程凭证结构
 #[derive(Debug)]
 pub struct Credentials {
@@ -21301,6 +21379,7 @@ pub struct Credentials {
     /// Sticky `/proc/<pid>/setgroups` = "deny" flag (required for unprivileged userns `gid_map`).
     pub setgroups_denied: bool,
     pub supplementary_groups: AdmittedVec<u32>,
+    pub(crate) dac_origins: DacOrigins,
 }
 
 impl Credentials {
@@ -21325,6 +21404,7 @@ impl Credentials {
             keepcaps: false,
             setgroups_denied: false,
             supplementary_groups: AdmittedVec::new(HeapClass::CoreProcess),
+            dac_origins: DacOrigins::default(),
         }
     }
 
@@ -21349,8 +21429,115 @@ impl Credentials {
             cap_ambient: src.cap_ambient,
             keepcaps: src.keepcaps,
             setgroups_denied: src.setgroups_denied,
+            dac_origins: src.dac_origins,
             supplementary_groups,
         })
+    }
+
+    /// Called only on private clone credentials or under the unshare writer.
+    pub fn inherit_dac_ids(&mut self, source: &crate::UserNamespace) {
+        let level = core::num::NonZeroU8::new(source.level() + 1);
+        self.dac_origins.uid.inherit(level);
+        self.dac_origins.gid.inherit(level);
+        self.dac_origins.groups = self.dac_origins.groups.or(level);
+    }
+
+    pub fn host_real_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
+        let d = &self.dac_origins;
+        (
+            id_source(ns, d.uid.real).and_then(|s| s.map_uid_from_ns(self.uid)),
+            id_source(ns, d.gid.real).and_then(|s| s.map_gid_from_ns(self.gid)),
+        )
+    }
+
+    pub fn host_effective_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
+        let d = &self.dac_origins;
+        (
+            id_source(ns, d.uid.effective).and_then(|s| s.map_uid_from_ns(self.euid)),
+            id_source(ns, d.gid.effective).and_then(|s| s.map_gid_from_ns(self.egid)),
+        )
+    }
+
+    pub fn host_fs_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
+        let d = &self.dac_origins;
+        (
+            id_source(ns, d.uid.fs).and_then(|s| s.map_uid_from_ns(self.fsuid)),
+            id_source(ns, d.gid.fs).and_then(|s| s.map_gid_from_ns(self.fsgid)),
+        )
+    }
+
+    pub(crate) fn needs_exec_id_reset(&self) -> bool {
+        self.suid != self.euid
+            || self.fsuid != self.euid
+            || self.sgid != self.egid
+            || self.fsgid != self.egid
+            || self.dac_origins.uid.needs_exec_reset()
+            || self.dac_origins.gid.needs_exec_reset()
+    }
+
+    pub(crate) fn namespace_owner(&self, ns: &crate::UserNamespace) -> Option<(u32, u32)> {
+        let (uid, gid) = self.host_effective_ids(ns);
+        Some((ns.map_uid_to_ns(uid?)?, ns.map_gid_to_ns(gid?)?))
+    }
+
+    // The all-ones value cannot be requested as an ID. It keeps
+    // unrepresentable inherited identities out of set*id comparisons.
+    pub(crate) fn local_uids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
+        let d = &self.dac_origins.uid;
+        let local = |origin: IdSource, id| match origin {
+            None => id,
+            Some(_) => id_source(ns, origin)
+                .and_then(|src| src.map_uid_from_ns(id))
+                .and_then(|v| ns.map_uid_to_ns(v))
+                .unwrap_or(u32::MAX),
+        };
+        [
+            local(d.real, self.uid),
+            local(d.effective, self.euid),
+            local(d.saved, self.suid),
+            local(d.fs, self.fsuid),
+        ]
+    }
+
+    pub(crate) fn local_gids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
+        let d = &self.dac_origins.gid;
+        let local = |origin: IdSource, id| match origin {
+            None => id,
+            Some(_) => id_source(ns, origin)
+                .and_then(|src| src.map_gid_from_ns(id))
+                .and_then(|v| ns.map_gid_to_ns(v))
+                .unwrap_or(u32::MAX),
+        };
+        [
+            local(d.real, self.gid),
+            local(d.effective, self.egid),
+            local(d.saved, self.sgid),
+            local(d.fs, self.fsgid),
+        ]
+    }
+
+    pub fn host_group(&self, ns: &crate::UserNamespace, gid: u32) -> Option<u32> {
+        id_source(ns, self.dac_origins.groups)?.map_gid_from_ns(gid)
+    }
+
+    // Incremental edits keep the rest of the list in its original namespace.
+    fn group_for_edit(&self, ns: &crate::UserNamespace, gid: u32) -> Result<u32, CredentialsError> {
+        let host = ns
+            .map_gid_from_ns(gid)
+            .ok_or(CredentialsError::UnmappedGroup)?;
+        id_source(ns, self.dac_origins.groups)
+            .and_then(|source| source.map_gid_to_ns(host))
+            .ok_or(CredentialsError::UnmappedGroup)
+    }
+
+    /// Only the userspace view may substitute an overflow ID.
+    pub(crate) fn visible_group(&self, ns: &crate::UserNamespace, gid: u32) -> u32 {
+        if self.dac_origins.groups.is_none() {
+            return gid;
+        }
+        self.host_group(ns, gid)
+            .and_then(|host| ns.map_gid_to_ns(host))
+            .unwrap_or(65534)
     }
 
     /// True if the effective Linux capability bit `cap` is currently raised.
@@ -21362,8 +21549,17 @@ impl Credentials {
     /// Linux `cap_emulate_setxuid`: update capability sets when transitioning
     /// UIDs across root (0) / non-root boundaries.
     pub fn apply_uid_cap_transition(&mut self, old_uid: u32, old_euid: u32, old_suid: u32) {
+        self.apply_uid_caps(
+            [old_uid, old_euid, old_suid, 0],
+            [self.uid, self.euid, self.suid, self.fsuid],
+        );
+    }
+
+    pub(crate) fn apply_uid_caps(&mut self, old: [u32; 4], new: [u32; 4]) {
+        let [old_uid, old_euid, old_suid, _] = old;
+        let [uid, euid, suid, _] = new;
         let had_root = old_uid == 0 || old_euid == 0 || old_suid == 0;
-        let has_root = self.uid == 0 || self.euid == 0 || self.suid == 0;
+        let has_root = uid == 0 || euid == 0 || suid == 0;
         if had_root && !has_root {
             if !self.keepcaps {
                 self.cap_permitted = 0;
@@ -21373,10 +21569,10 @@ impl Credentials {
                 self.cap_effective = 0;
                 self.cap_ambient = 0;
             }
-        } else if old_euid == 0 && self.euid != 0 {
+        } else if old_euid == 0 && euid != 0 {
             self.cap_effective = 0;
             self.cap_ambient = 0;
-        } else if old_euid != 0 && self.euid == 0 {
+        } else if old_euid != 0 && euid == 0 {
             self.cap_effective = self.cap_permitted;
         }
     }
@@ -21597,6 +21793,36 @@ impl SharedCredentials {
         let mut guard = self.credentials.write();
         body(&mut guard);
         self.publish_mutation();
+    }
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    pub fn hosted_inherit_dac_ids(
+        &self,
+        source: &crate::UserNamespace,
+        generation: u64,
+    ) -> Option<()> {
+        self.try_inherit_dac_ids(source, generation)
+    }
+
+    /// Called under the single-threaded unshare commit's PCB lock. Never
+    /// wait for a reader or another writer here. Nothing may fail after
+    /// this succeeds, and the caller must publish the namespace before unlock.
+    pub(crate) fn try_inherit_dac_ids(
+        &self,
+        source: &crate::UserNamespace,
+        expected_generation: u64,
+    ) -> Option<()> {
+        self.authorization_state
+            .compare_exchange(0, Self::AUTH_WRITER, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let _writer = CredentialMutationGuard { identity: self };
+        let mut credentials = self.credentials.try_write()?;
+        if self.generation() != expected_generation {
+            return None;
+        }
+        credentials.inherit_dac_ids(source);
+        self.publish_mutation();
+        Some(())
     }
 
     pub(crate) fn mutate<T>(
@@ -22376,6 +22602,7 @@ pub enum CredentialsError {
     NoCurrentProcess,
     PermissionDenied,
     TooManyGroups,
+    UnmappedGroup,
     OutOfMemory,
 }
 
@@ -22523,9 +22750,8 @@ pub fn current_host_fsuid_fsgid() -> Option<(u32, u32)> {
     };
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    let uid = user_ns.map_uid_from_ns(creds.fsuid).unwrap_or(65534);
-    let gid = user_ns.map_gid_from_ns(creds.fsgid).unwrap_or(65534);
-    Some((uid, gid))
+    let (uid, gid) = creds.host_fs_ids(&user_ns);
+    Some((uid.unwrap_or(65534), gid.unwrap_or(65534)))
 }
 
 /// Clear `ThreadGroup::ctty` on every live process in session `sid` whose
@@ -22563,7 +22789,7 @@ pub fn current_host_fsuid_mapped() -> Option<u32> {
     };
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    user_ns.map_uid_from_ns(creds.fsuid)
+    creds.host_fs_ids(&user_ns).0
 }
 
 /// Returns the host-mapped `(fsuid, fsgid)` of the current process, preserving
@@ -22579,10 +22805,7 @@ pub fn current_host_fsuid_fsgid_mapped() -> Option<(Option<u32>, Option<u32>)> {
     };
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    Some((
-        user_ns.map_uid_from_ns(creds.fsuid),
-        user_ns.map_gid_from_ns(creds.fsgid),
-    ))
+    Some(creds.host_fs_ids(&user_ns))
 }
 
 /// Snapshot of a process's non-reusable signal-delivery identity:
@@ -22908,25 +23131,28 @@ pub fn current_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, Creden
     let Some(proc) = get_process(pid) else {
         return Ok(None);
     };
-    let credentials = Arc::clone(&proc.lock().credentials);
+    let (credentials, ns) = {
+        let proc = proc.lock();
+        (proc.shared_credentials(), Arc::clone(&proc.user_ns))
+    };
     let creds = credentials
         .try_read()
         .ok_or(CredentialsError::PermissionDenied)?;
-    AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, &creds.supplementary_groups)
-        .map(Some)
-        .map_err(|_| CredentialsError::OutOfMemory)
+    let mut groups =
+        AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, &creds.supplementary_groups)
+            .map_err(|_| CredentialsError::OutOfMemory)?;
+    if creds.dac_origins.groups.is_some() {
+        for gid in groups.iter_mut() {
+            *gid = creds.visible_group(&ns, *gid);
+        }
+    }
+    Ok(Some(groups))
 }
 
 /// 获取当前进程的 host 级附属组列表（映射后的 supplementary groups）。
 ///
-/// 将当前进程的 namespace supplementary groups 通过
-/// UserNamespace::map_gid_from_ns() 转换为 host GID 列表。
-/// 对于 root namespace 进程，该映射为 identity（input == output）。
-///
-/// 未映射的 GID 将被替换为 OVERFLOW_GID (65534) 以确保 fail-closed。
+/// 使用附属组原有的映射，未映射的值不参与权限判断。
 pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, CredentialsError> {
-    const OVERFLOW_GID: u32 = 65534;
-
     let Some(pid) = current_pid() else {
         return Ok(None);
     };
@@ -22945,9 +23171,11 @@ pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, C
         .try_reserve_exact(creds.supplementary_groups.len())
         .map_err(|_| CredentialsError::OutOfMemory)?;
     for &group in creds.supplementary_groups.iter() {
-        host_groups
-            .push_reserved(user_ns.map_gid_from_ns(group).unwrap_or(OVERFLOW_GID))
-            .map_err(|_| CredentialsError::OutOfMemory)?;
+        if let Some(host_gid) = creds.host_group(&user_ns, group) {
+            host_groups
+                .push_reserved(host_gid)
+                .map_err(|_| CredentialsError::OutOfMemory)?;
+        }
     }
     drop(creds);
     normalize_groups(&mut host_groups);
@@ -22956,7 +23184,6 @@ pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, C
 
 /// allocation-free host-group authorization predicate.
 pub fn current_in_host_supplementary_group(host_gid: u32) -> Option<bool> {
-    const OVERFLOW_GID: u32 = 65534;
     let pid = current_pid()?;
     let process = get_process(pid)?;
     let proc = process.lock();
@@ -22966,7 +23193,7 @@ pub fn current_in_host_supplementary_group(host_gid: u32) -> Option<bool> {
         credentials
             .supplementary_groups
             .iter()
-            .any(|&group| user_ns.map_gid_from_ns(group).unwrap_or(OVERFLOW_GID) == host_gid),
+            .any(|&group| credentials.host_group(user_ns, group) == Some(host_gid)),
     )
 }
 
@@ -23042,13 +23269,22 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
             return Err(CredentialsError::PermissionDenied);
         }
 
+        if groups
+            .iter()
+            .any(|&gid| user_ns.map_gid_from_ns(gid).is_none())
+        {
+            return Err(CredentialsError::UnmappedGroup);
+        }
         // Complete the admitted replacement before publication.
         let mut replacement = AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, groups)
             .map_err(|_| CredentialsError::OutOfMemory)?;
         normalize_groups(&mut replacement);
-        if creds.supplementary_groups.as_slice() == replacement.as_slice() {
+        if creds.dac_origins.groups.is_none()
+            && creds.supplementary_groups.as_slice() == replacement.as_slice()
+        {
             return Ok(CredentialMutation::Unchanged(None));
         }
+        creds.dac_origins.groups = None;
         Ok(CredentialMutation::Changed(Some(core::mem::replace(
             &mut creds.supplementary_groups,
             replacement,
@@ -23078,6 +23314,7 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
             return Err(CredentialsError::PermissionDenied);
         }
 
+        let gid = creds.group_for_edit(&user_ns, gid)?;
         if creds.supplementary_groups.contains(&gid) {
             return Ok(CredentialMutation::Unchanged(()));
         }
@@ -23103,8 +23340,7 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
 ///
 /// # Security
 ///
-/// 只有 root 进程 (euid == 0) 可以移除附属组。
-/// 非特权进程调用此函数将静默失败（返回 None）。
+/// 与增加附属组相同，要求 CAP_SETGID 且允许变更组列表。
 ///
 /// # Arguments
 /// * `gid` - 要移除的组ID
@@ -23114,15 +23350,15 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
 pub fn remove_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
     let pid = current_pid().ok_or(CredentialsError::NoCurrentProcess)?;
     let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
-    let credentials = {
+    let (credentials, user_ns) = {
         let proc = process.lock();
-        Arc::clone(&proc.credentials)
+        (proc.shared_credentials(), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if creds.euid != 0 {
+        if creds.setgroups_denied || user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
-
+        let gid = creds.group_for_edit(&user_ns, gid)?;
         let old_len = creds.supplementary_groups.len();
         creds.supplementary_groups.retain(|&g| g != gid);
         if creds.supplementary_groups.len() != old_len {

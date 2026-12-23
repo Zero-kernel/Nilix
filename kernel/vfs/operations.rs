@@ -22983,6 +22983,103 @@ mod tests {
     }
 
     #[test]
+    fn new_user_namespace_keeps_dac_classes_before_and_after_group_mapping() {
+        use kernel_core::process::{Credentials, Process, ProcessNameSnapshot};
+        use kernel_core::user_namespace::{UidGidMapping, UserNamespace};
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/dac", FileMode::directory(0o777))
+            .unwrap();
+        for (name, group, mode) in [
+            ("member", 3000, 0o604),
+            ("primary", 2000, 0o604),
+            ("read", 3000, 0o640),
+            ("unrelated", 4000, 0o604),
+        ] {
+            let mut owner = context_at(&vfs, "/", "/dac", 5000);
+            owner.gid = Some(group);
+            owner.fsgid = Some(group);
+            owner.umask = 0;
+            vfs.create_using(name, FileMode::regular(mode), owner)
+                .unwrap();
+        }
+        let root = kernel_core::ROOT_USER_NAMESPACE.clone();
+        let pid = 0x2121;
+        let process =
+            Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("dac", ""), 120).unwrap();
+        let shared = {
+            let proc = process.lock();
+            proc.fs
+                .replace(vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap().fs);
+            proc.shared_credentials()
+        };
+        let check = || {
+            let ctx = || OperationContext::from_process(pid, process.clone(), None).unwrap();
+            for path in ["/dac/member", "/dac/primary"] {
+                assert_eq!(
+                    vfs.access_authorized(path, 4, ctx(), |_, _, _| Ok(()))
+                        .err(),
+                    Some(FsError::PermDenied),
+                    "{path}"
+                );
+            }
+            for path in ["/dac/read", "/dac/unrelated"] {
+                vfs.access_authorized(path, 4, ctx(), |_, _, _| Ok(()))
+                    .unwrap();
+            }
+            let ids = ctx();
+            assert_eq!((ids.fsuid, ids.fsgid), (Some(1000), Some(2000)));
+            assert_eq!(ids.groups.as_slice(), &[3000]);
+        };
+        for unshare in [false, true] {
+            let ns = UserNamespace::new_child_with_owner(root.clone(), Some((1000, 2000))).unwrap();
+            process.lock().user_ns = root.clone();
+            shared.hosted_mutate_credentials(|c| {
+                *c = Credentials::with_ids(1000, 2000, 1000, 2000);
+                c.supplementary_groups.try_push(3000).unwrap();
+            });
+            check();
+            let parent = shared.try_read().unwrap();
+            if unshare {
+                let generation = shared.generation();
+                assert!(shared.hosted_inherit_dac_ids(&root, generation).is_none());
+                drop(parent);
+                assert!(shared
+                    .hosted_inherit_dac_ids(&root, generation - 1)
+                    .is_none());
+                assert_eq!(shared.generation(), generation);
+                let mut proc = process.lock();
+                shared.hosted_inherit_dac_ids(&root, generation).unwrap();
+                proc.user_ns = ns.clone();
+            } else {
+                // Both clone paths snapshot private credentials before publication.
+                let mut child = Credentials::try_clone_from(&parent).unwrap();
+                child.inherit_dac_ids(&root);
+                assert_eq!(parent.host_fs_ids(&ns), (None, None));
+                drop(parent);
+                shared.hosted_mutate_credentials(|c| *c = child);
+                process.lock().user_ns = ns.clone();
+            }
+            check();
+            assert!(ns.set_setgroups_denied());
+            ns.set_gid_map_from_parent(
+                // lint-fallible: INFALLIBLE-OK(hosted unit test)
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 2000,
+                    count: 1
+                }],
+                &root,
+                2000,
+                false,
+                false,
+            )
+            .unwrap();
+            check();
+        }
+    }
+
+    #[test]
     fn unmapped_child_user_namespace_permits_world_paths_and_skips_unmapped_groups() {
         use kernel_core::process::{Process, ProcessNameSnapshot};
         use kernel_core::user_namespace::{UidGidMapping, UserNamespace};

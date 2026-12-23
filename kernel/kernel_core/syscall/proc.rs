@@ -1526,13 +1526,9 @@ fn sys_clone_with_extra(
             let (owner_euid, owner_egid) = {
                 let auth = creds_arc.begin_authorization();
                 let c = auth.read();
-                (c.euid, c.egid)
+                c.namespace_owner(&p_user_ns_for_children)
+                    .ok_or(SyscallError::EPERM)?
             };
-            if p_user_ns_for_children.map_uid_from_ns(owner_euid).is_none()
-                || p_user_ns_for_children.map_gid_from_ns(owner_egid).is_none()
-            {
-                return Err(SyscallError::EPERM);
-            }
             Some(
                 crate::user_namespace::clone_user_namespace_with_owner(
                     p_user_ns_for_children.clone(),
@@ -2074,17 +2070,9 @@ fn sys_clone_with_extra(
         let (owner_euid, owner_egid) = {
             let auth = parent_credentials_arc.begin_authorization();
             let c = auth.read();
-            (c.euid, c.egid)
+            c.namespace_owner(&parent_user_ns_for_children)
+                .ok_or(SyscallError::EPERM)?
         };
-        if parent_user_ns_for_children
-            .map_uid_from_ns(owner_euid)
-            .is_none()
-            || parent_user_ns_for_children
-                .map_gid_from_ns(owner_egid)
-                .is_none()
-        {
-            return Err(SyscallError::EPERM);
-        }
         match crate::user_namespace::clone_user_namespace_with_owner(
             parent_user_ns_for_children.clone(),
             Some((owner_euid, owner_egid)),
@@ -2561,8 +2549,11 @@ fn sys_clone_with_extra(
                     .try_rebind_host_uid(uid)
                     .map_err(|_| SyscallError::EAGAIN)?;
             }
-            let credentials = crate::process::Credentials::try_clone_from(&parent)
+            let mut credentials = crate::process::Credentials::try_clone_from(&parent)
                 .map_err(|_| SyscallError::ENOMEM)?;
+            if new_user_ns.is_some() {
+                credentials.inherit_dac_ids(&parent_user_ns);
+            }
             let reservation = mm::try_reserve_heap(
                 mm::HeapClass::CoreProcess,
                 mm::arc_charge_bytes::<crate::process::SharedCredentials>()
@@ -6887,7 +6878,8 @@ fn creds_err_to_syscall(err: crate::process::CredentialsError) -> SyscallError {
     match err {
         crate::process::CredentialsError::NoCurrentProcess => SyscallError::ESRCH,
         crate::process::CredentialsError::PermissionDenied => SyscallError::EPERM,
-        crate::process::CredentialsError::TooManyGroups => SyscallError::EINVAL,
+        crate::process::CredentialsError::TooManyGroups
+        | crate::process::CredentialsError::UnmappedGroup => SyscallError::EINVAL,
         crate::process::CredentialsError::OutOfMemory => SyscallError::ENOMEM,
     }
 }
@@ -6895,29 +6887,43 @@ fn creds_err_to_syscall(err: crate::process::CredentialsError) -> SyscallError {
 /// Pure POSIX/Linux `setuid(2)` transition on `Credentials`.
 pub(super) fn apply_setuid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     uid: u32,
 ) -> Result<bool, SyscallError> {
     if uid == u32::MAX {
         return Err(SyscallError::EINVAL);
     }
+    let old_local = creds.local_uids(ns);
+    let [real, _, saved, _] = old_local;
     let old_uid = creds.uid;
     let old_euid = creds.euid;
     let old_suid = creds.suid;
     let old_fsuid = creds.fsuid;
 
-    if creds.has_cap(crate::process::CAP_SETUID) {
+    let privileged = creds.has_cap(crate::process::CAP_SETUID);
+    if privileged {
         creds.uid = uid;
         creds.euid = uid;
         creds.suid = uid;
         creds.fsuid = uid;
-    } else if uid == old_uid || uid == old_suid {
+    } else if uid == real || uid == saved {
         creds.euid = uid;
         creds.fsuid = uid;
     } else {
         return Err(SyscallError::EPERM);
     }
-    creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
-    Ok(creds.uid != old_uid
+    let origin_changed = creds.dac_origins.uid.assign(
+        privileged,
+        true,
+        if privileged {
+            crate::process::SavedId::Local
+        } else {
+            crate::process::SavedId::Keep
+        },
+    );
+    creds.apply_uid_caps(old_local, creds.local_uids(ns));
+    Ok(origin_changed
+        || creds.uid != old_uid
         || creds.euid != old_euid
         || creds.suid != old_suid
         || creds.fsuid != old_fsuid)
@@ -6926,28 +6932,41 @@ pub(super) fn apply_setuid_locked(
 /// Pure POSIX/Linux `setgid(2)` transition on `Credentials`.
 pub(super) fn apply_setgid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     gid: u32,
 ) -> Result<bool, SyscallError> {
     if gid == u32::MAX {
         return Err(SyscallError::EINVAL);
     }
+    let [real, _, saved, _] = creds.local_gids(ns);
     let old_gid = creds.gid;
     let old_egid = creds.egid;
     let old_sgid = creds.sgid;
     let old_fsgid = creds.fsgid;
 
-    if creds.has_cap(crate::process::CAP_SETGID) {
+    let privileged = creds.has_cap(crate::process::CAP_SETGID);
+    if privileged {
         creds.gid = gid;
         creds.egid = gid;
         creds.sgid = gid;
         creds.fsgid = gid;
-    } else if gid == old_gid || gid == old_sgid {
+    } else if gid == real || gid == saved {
         creds.egid = gid;
         creds.fsgid = gid;
     } else {
         return Err(SyscallError::EPERM);
     }
-    Ok(creds.gid != old_gid
+    let origin_changed = creds.dac_origins.gid.assign(
+        privileged,
+        true,
+        if privileged {
+            crate::process::SavedId::Local
+        } else {
+            crate::process::SavedId::Keep
+        },
+    );
+    Ok(origin_changed
+        || creds.gid != old_gid
         || creds.egid != old_egid
         || creds.sgid != old_sgid
         || creds.fsgid != old_fsgid)
@@ -6956,9 +6975,12 @@ pub(super) fn apply_setgid_locked(
 /// Pure POSIX/Linux `setreuid(2)` transition on `Credentials`.
 pub(super) fn apply_setreuid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     ruid: u32,
     euid: u32,
 ) -> Result<bool, SyscallError> {
+    let old_local = creds.local_uids(ns);
+    let [real, effective, saved, _] = old_local;
     let old_uid = creds.uid;
     let old_euid = creds.euid;
     let old_suid = creds.suid;
@@ -6968,7 +6990,7 @@ pub(super) fn apply_setreuid_locked(
     let new_uid = if ruid == u32::MAX {
         old_uid
     } else {
-        if !privileged && ruid != old_uid && ruid != old_euid {
+        if !privileged && ruid != real && ruid != effective {
             return Err(SyscallError::EPERM);
         }
         ruid
@@ -6976,22 +6998,29 @@ pub(super) fn apply_setreuid_locked(
     let new_euid = if euid == u32::MAX {
         old_euid
     } else {
-        if !privileged && euid != old_uid && euid != old_euid && euid != old_suid {
+        if !privileged && euid != real && euid != effective && euid != saved {
             return Err(SyscallError::EPERM);
         }
         euid
     };
-    let new_suid = if ruid != u32::MAX || (euid != u32::MAX && new_euid != old_uid) {
-        new_euid
-    } else {
-        old_suid
-    };
+    let copy_saved = ruid != u32::MAX || (euid != u32::MAX && new_euid != real);
+    let new_suid = if copy_saved { new_euid } else { old_suid };
     creds.uid = new_uid;
     creds.euid = new_euid;
     creds.suid = new_suid;
     creds.fsuid = new_euid;
-    creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
-    Ok(creds.uid != old_uid
+    let origin_changed = creds.dac_origins.uid.assign(
+        ruid != u32::MAX,
+        euid != u32::MAX,
+        if copy_saved {
+            crate::process::SavedId::Effective
+        } else {
+            crate::process::SavedId::Keep
+        },
+    );
+    creds.apply_uid_caps(old_local, creds.local_uids(ns));
+    Ok(origin_changed
+        || creds.uid != old_uid
         || creds.euid != old_euid
         || creds.suid != old_suid
         || creds.fsuid != old_fsuid)
@@ -7000,9 +7029,11 @@ pub(super) fn apply_setreuid_locked(
 /// Pure POSIX/Linux `setregid(2)` transition on `Credentials`.
 pub(super) fn apply_setregid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     rgid: u32,
     egid: u32,
 ) -> Result<bool, SyscallError> {
+    let [real, effective, saved, _] = creds.local_gids(ns);
     let old_gid = creds.gid;
     let old_egid = creds.egid;
     let old_sgid = creds.sgid;
@@ -7012,7 +7043,7 @@ pub(super) fn apply_setregid_locked(
     let new_gid = if rgid == u32::MAX {
         old_gid
     } else {
-        if !privileged && rgid != old_gid && rgid != old_egid {
+        if !privileged && rgid != real && rgid != effective {
             return Err(SyscallError::EPERM);
         }
         rgid
@@ -7020,21 +7051,28 @@ pub(super) fn apply_setregid_locked(
     let new_egid = if egid == u32::MAX {
         old_egid
     } else {
-        if !privileged && egid != old_gid && egid != old_egid && egid != old_sgid {
+        if !privileged && egid != real && egid != effective && egid != saved {
             return Err(SyscallError::EPERM);
         }
         egid
     };
-    let new_sgid = if rgid != u32::MAX || (egid != u32::MAX && new_egid != old_gid) {
-        new_egid
-    } else {
-        old_sgid
-    };
+    let copy_saved = rgid != u32::MAX || (egid != u32::MAX && new_egid != real);
+    let new_sgid = if copy_saved { new_egid } else { old_sgid };
     creds.gid = new_gid;
     creds.egid = new_egid;
     creds.sgid = new_sgid;
     creds.fsgid = new_egid;
-    Ok(creds.gid != old_gid
+    let origin_changed = creds.dac_origins.gid.assign(
+        rgid != u32::MAX,
+        egid != u32::MAX,
+        if copy_saved {
+            crate::process::SavedId::Effective
+        } else {
+            crate::process::SavedId::Keep
+        },
+    );
+    Ok(origin_changed
+        || creds.gid != old_gid
         || creds.egid != old_egid
         || creds.sgid != old_sgid
         || creds.fsgid != old_fsgid)
@@ -7043,10 +7081,13 @@ pub(super) fn apply_setregid_locked(
 /// Pure Linux `setresuid(2)` transition on `Credentials`.
 pub(super) fn apply_setresuid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     ruid: u32,
     euid: u32,
     suid: u32,
 ) -> Result<bool, SyscallError> {
+    let old_local = creds.local_uids(ns);
+    let [real, effective, saved, _] = old_local;
     let old_uid = creds.uid;
     let old_euid = creds.euid;
     let old_suid = creds.suid;
@@ -7054,7 +7095,7 @@ pub(super) fn apply_setresuid_locked(
     let privileged = creds.has_cap(crate::process::CAP_SETUID);
 
     let check = |v: u32| -> Result<(), SyscallError> {
-        if v != u32::MAX && !privileged && v != old_uid && v != old_euid && v != old_suid {
+        if v != u32::MAX && !privileged && v != real && v != effective && v != saved {
             Err(SyscallError::EPERM)
         } else {
             Ok(())
@@ -7074,8 +7115,18 @@ pub(super) fn apply_setresuid_locked(
         creds.suid = suid;
     }
     creds.fsuid = creds.euid;
-    creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
-    Ok(creds.uid != old_uid
+    let origin_changed = creds.dac_origins.uid.assign(
+        ruid != u32::MAX,
+        euid != u32::MAX,
+        if suid != u32::MAX {
+            crate::process::SavedId::Local
+        } else {
+            crate::process::SavedId::Keep
+        },
+    );
+    creds.apply_uid_caps(old_local, creds.local_uids(ns));
+    Ok(origin_changed
+        || creds.uid != old_uid
         || creds.euid != old_euid
         || creds.suid != old_suid
         || creds.fsuid != old_fsuid)
@@ -7084,10 +7135,12 @@ pub(super) fn apply_setresuid_locked(
 /// Pure Linux `setresgid(2)` transition on `Credentials`.
 pub(super) fn apply_setresgid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     rgid: u32,
     egid: u32,
     sgid: u32,
 ) -> Result<bool, SyscallError> {
+    let [real, effective, saved, _] = creds.local_gids(ns);
     let old_gid = creds.gid;
     let old_egid = creds.egid;
     let old_sgid = creds.sgid;
@@ -7095,7 +7148,7 @@ pub(super) fn apply_setresgid_locked(
     let privileged = creds.has_cap(crate::process::CAP_SETGID);
 
     let check = |v: u32| -> Result<(), SyscallError> {
-        if v != u32::MAX && !privileged && v != old_gid && v != old_egid && v != old_sgid {
+        if v != u32::MAX && !privileged && v != real && v != effective && v != saved {
             Err(SyscallError::EPERM)
         } else {
             Ok(())
@@ -7115,7 +7168,17 @@ pub(super) fn apply_setresgid_locked(
         creds.sgid = sgid;
     }
     creds.fsgid = creds.egid;
-    Ok(creds.gid != old_gid
+    let origin_changed = creds.dac_origins.gid.assign(
+        rgid != u32::MAX,
+        egid != u32::MAX,
+        if sgid != u32::MAX {
+            crate::process::SavedId::Local
+        } else {
+            crate::process::SavedId::Keep
+        },
+    );
+    Ok(origin_changed
+        || creds.gid != old_gid
         || creds.egid != old_egid
         || creds.sgid != old_sgid
         || creds.fsgid != old_fsgid)
@@ -7126,6 +7189,7 @@ pub(super) fn apply_setresgid_locked(
 /// adjustments for `CAP_FS_MASK` when transitioning `fsuid` across `0`.
 pub(super) fn apply_setfsuid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     fsuid: u32,
     lsm_allowed: bool,
 ) -> (u32, bool) {
@@ -7136,16 +7200,18 @@ pub(super) fn apply_setfsuid_locked(
         | (1u64 << crate::process::CAP_FSETID)
         | (1u64 << crate::process::CAP_MKNOD)
         | (1u64 << crate::process::CAP_MAC_OVERRIDE);
-    let old = creds.fsuid;
+    let [real, effective, saved, fs] = creds.local_uids(ns);
+    let old = if fs == u32::MAX { 65534 } else { fs };
     if fsuid == u32::MAX || !lsm_allowed {
         return (old, false);
     }
     let allowed = creds.has_cap(crate::process::CAP_SETUID)
-        || fsuid == creds.uid
-        || fsuid == creds.euid
-        || fsuid == creds.suid
-        || fsuid == old;
-    if allowed && fsuid != old {
+        || fsuid == real
+        || fsuid == effective
+        || fsuid == saved
+        || fsuid == fs;
+    if allowed && fsuid != fs {
+        creds.dac_origins.uid.assign_fs();
         creds.fsuid = fsuid;
         if old == 0 && fsuid != 0 {
             creds.cap_effective &= !CAP_FS_MASK;
@@ -7160,19 +7226,22 @@ pub(super) fn apply_setfsuid_locked(
 /// Pure Linux `setfsgid(2)` transition: returns `(old_fsgid, changed)`.
 pub(super) fn apply_setfsgid_locked(
     creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
     fsgid: u32,
     lsm_allowed: bool,
 ) -> (u32, bool) {
-    let old = creds.fsgid;
+    let [real, effective, saved, fs] = creds.local_gids(ns);
+    let old = if fs == u32::MAX { 65534 } else { fs };
     if fsgid == u32::MAX || !lsm_allowed {
         return (old, false);
     }
     let allowed = creds.has_cap(crate::process::CAP_SETGID)
-        || fsgid == creds.gid
-        || fsgid == creds.egid
-        || fsgid == creds.sgid
-        || fsgid == old;
-    if allowed && fsgid != old {
+        || fsgid == real
+        || fsgid == effective
+        || fsgid == saved
+        || fsgid == fs;
+    if allowed && fsgid != fs {
+        creds.dac_origins.gid.assign_fs();
         creds.fsgid = fsgid;
         return (old, true);
     }
@@ -7261,8 +7330,10 @@ fn apply_accounted_uid(
     apply: impl FnOnce(&mut crate::process::Credentials) -> Result<bool, SyscallError>,
 ) -> Result<bool, SyscallError> {
     let old = crate::process::FullCredentialsSnapshot::from_creds(creds);
+    let old_origins = creds.dac_origins.uid;
+    let old_host = creds.host_real_ids(user_ns).0;
     let result = apply(creds).and_then(|changed| {
-        if creds.uid != old.uid {
+        if creds.uid != old.uid || old_host != creds.host_real_ids(user_ns).0 {
             let host = user_ns
                 .map_uid_from_ns(creds.uid)
                 .ok_or(SyscallError::EINVAL)?;
@@ -7273,6 +7344,7 @@ fn apply_accounted_uid(
         Ok(changed)
     });
     if result.is_err() {
+        creds.dac_origins.uid = old_origins;
         creds.uid = old.uid;
         creds.euid = old.euid;
         creds.suid = old.suid;
@@ -7320,11 +7392,14 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
-        let old = (creds.euid, creds.fsuid);
-        match apply_accounted_uid(creds, &user_ns, &owner, |c| apply_setuid_locked(c, uid)) {
+        let old = creds.local_uids(&user_ns);
+        match apply_accounted_uid(creds, &user_ns, &owner, |c| {
+            apply_setuid_locked(c, &user_ns, uid)
+        }) {
             Ok(true) => {
                 changed = true;
-                if (creds.euid, creds.fsuid) != old {
+                let new = creds.local_uids(&user_ns);
+                if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
@@ -7361,11 +7436,12 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
-        let old = (creds.egid, creds.fsgid);
-        match apply_setgid_locked(creds, gid) {
+        let old = creds.local_gids(&user_ns);
+        match apply_setgid_locked(creds, &user_ns, gid) {
             Ok(true) => {
                 changed = true;
-                if (creds.egid, creds.fsgid) != old {
+                let new = creds.local_gids(&user_ns);
+                if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
@@ -7400,13 +7476,14 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
-        let old = (creds.euid, creds.fsuid);
+        let old = creds.local_uids(&user_ns);
         match apply_accounted_uid(creds, &user_ns, &owner, |c| {
-            apply_setreuid_locked(c, ruid, euid)
+            apply_setreuid_locked(c, &user_ns, ruid, euid)
         }) {
             Ok(true) => {
                 changed = true;
-                if (creds.euid, creds.fsuid) != old {
+                let new = creds.local_uids(&user_ns);
+                if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
@@ -7441,11 +7518,12 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
-        let old = (creds.egid, creds.fsgid);
-        match apply_setregid_locked(creds, rgid, egid) {
+        let old = creds.local_gids(&user_ns);
+        match apply_setregid_locked(creds, &user_ns, rgid, egid) {
             Ok(true) => {
                 changed = true;
-                if (creds.egid, creds.fsgid) != old {
+                let new = creds.local_gids(&user_ns);
+                if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
@@ -7484,13 +7562,14 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
-        let old = (creds.euid, creds.fsuid);
+        let old = creds.local_uids(&user_ns);
         match apply_accounted_uid(creds, &user_ns, &owner, |c| {
-            apply_setresuid_locked(c, ruid, euid, suid)
+            apply_setresuid_locked(c, &user_ns, ruid, euid, suid)
         }) {
             Ok(true) => {
                 changed = true;
-                if (creds.euid, creds.fsuid) != old {
+                let new = creds.local_uids(&user_ns);
+                if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
@@ -7552,11 +7631,12 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
-        let old = (creds.egid, creds.fsgid);
-        match apply_setresgid_locked(creds, rgid, egid, sgid) {
+        let old = creds.local_gids(&user_ns);
+        match apply_setresgid_locked(creds, &user_ns, rgid, egid, sgid) {
             Ok(true) => {
                 changed = true;
-                if (creds.egid, creds.fsgid) != old {
+                let new = creds.local_gids(&user_ns);
+                if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
@@ -7609,7 +7689,8 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
         let prev = crate::process::with_process_ref(pid, |proc_arc| -> Result<u32, SyscallError> {
             let proc = proc_arc.lock();
             let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
-            Ok(creds.fsuid)
+            let id = creds.local_uids(&proc.user_ns)[3];
+            Ok(if id == u32::MAX { 65534 } else { id })
         })
         .ok_or(SyscallError::ESRCH)??;
         return Ok(prev as usize);
@@ -7625,7 +7706,7 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
     let mut did_change = false;
     let prev = shared
         .mutate(|creds| {
-            let (old, changed) = apply_setfsuid_locked(creds, fsuid, effective_allowed);
+            let (old, changed) = apply_setfsuid_locked(creds, &user_ns, fsuid, effective_allowed);
             if changed {
                 did_change = true;
                 mm_arc.lock().dumpable = false;
@@ -7650,7 +7731,8 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
         let prev = crate::process::with_process_ref(pid, |proc_arc| -> Result<u32, SyscallError> {
             let proc = proc_arc.lock();
             let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
-            Ok(creds.fsgid)
+            let id = creds.local_gids(&proc.user_ns)[3];
+            Ok(if id == u32::MAX { 65534 } else { id })
         })
         .ok_or(SyscallError::ESRCH)??;
         return Ok(prev as usize);
@@ -7666,7 +7748,7 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
     let mut did_change = false;
     let prev = shared
         .mutate(|creds| {
-            let (old, changed) = apply_setfsgid_locked(creds, fsgid, effective_allowed);
+            let (old, changed) = apply_setfsgid_locked(creds, &user_ns, fsgid, effective_allowed);
             if changed {
                 did_change = true;
                 mm_arc.lock().dumpable = false;
@@ -7704,7 +7786,12 @@ pub(super) fn sys_getgroups(
             .len()
             .min(crate::process::NGROUPS_MAX);
         if size != 0 && (size as usize) >= count && count > 0 && count <= INLINE_GROUPS {
-            inline_gids[..count].copy_from_slice(&creds.supplementary_groups[..count]);
+            for (out, &gid) in inline_gids[..count]
+                .iter_mut()
+                .zip(&creds.supplementary_groups[..count])
+            {
+                *out = creds.visible_group(&proc.user_ns, gid);
+            }
         }
         Ok(count)
     };
@@ -7749,7 +7836,7 @@ pub(super) fn sys_getgroups(
                 }
                 for &gid in &creds.supplementary_groups[..cur] {
                     staged
-                        .push_reserved(gid)
+                        .push_reserved(creds.visible_group(&proc.user_ns, gid))
                         .map_err(|_| SyscallError::ENOMEM)?;
                 }
                 Ok(FillOutcome::Done(cur))
@@ -8927,8 +9014,9 @@ mod waitid_oracle_tests {
         assert!(root.has_cap(crate::process::CAP_SETUID));
         assert!(root.has_cap(crate::process::CAP_SETGID));
 
+        let ns = crate::user_namespace::root_user_namespace();
         // Root setgid updates all four group IDs.
-        assert_eq!(apply_setgid_locked(&mut root, 2000), Ok(true));
+        assert_eq!(apply_setgid_locked(&mut root, &ns, 2000), Ok(true));
         assert_eq!(
             (root.gid, root.egid, root.sgid, root.fsgid),
             (2000, 2000, 2000, 2000)
@@ -8938,10 +9026,10 @@ mod waitid_oracle_tests {
         // change updates the same owner shared by CLONE_THREAD siblings.
         let owner = mm::heap_admission::HeapOwner::try_new_for_uid(0).unwrap();
         let sibling = Arc::clone(&owner);
-        let ns = crate::user_namespace::root_user_namespace();
         assert_eq!(
             apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setresuid_locked(
                 c,
+                &ns,
                 u32::MAX,
                 1000,
                 u32::MAX
@@ -8952,6 +9040,7 @@ mod waitid_oracle_tests {
         assert_eq!(
             apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setreuid_locked(
                 c,
+                &ns,
                 u32::MAX,
                 0
             )),
@@ -8959,7 +9048,9 @@ mod waitid_oracle_tests {
         );
         assert_eq!(sibling.host_uid(), Some(0));
         assert_eq!(
-            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setuid_locked(c, 1000)),
+            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setuid_locked(
+                c, &ns, 1000
+            )),
             Ok(true)
         );
         assert_eq!(sibling.host_uid(), Some(1000));
@@ -8971,14 +9062,20 @@ mod waitid_oracle_tests {
         assert_eq!(root.cap_permitted, 0);
 
         // Unprivileged setuid(0) and setgid(0) fail with EPERM; u32::MAX fails EINVAL.
-        assert_eq!(apply_setuid_locked(&mut root, 0), Err(SyscallError::EPERM));
-        assert_eq!(apply_setgid_locked(&mut root, 0), Err(SyscallError::EPERM));
         assert_eq!(
-            apply_setuid_locked(&mut root, u32::MAX),
+            apply_setuid_locked(&mut root, &ns, 0),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            apply_setgid_locked(&mut root, &ns, 0),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(
+            apply_setuid_locked(&mut root, &ns, u32::MAX),
             Err(SyscallError::EINVAL)
         );
         assert_eq!(
-            apply_setgid_locked(&mut root, u32::MAX),
+            apply_setgid_locked(&mut root, &ns, u32::MAX),
             Err(SyscallError::EINVAL)
         );
     }
@@ -8989,7 +9086,13 @@ mod waitid_oracle_tests {
 
         // Temporarily drop euid to 1000 while retaining uid=0, suid=0.
         assert_eq!(
-            apply_setresuid_locked(&mut c, u32::MAX, 1000, u32::MAX),
+            apply_setresuid_locked(
+                &mut c,
+                &crate::ROOT_USER_NAMESPACE,
+                u32::MAX,
+                1000,
+                u32::MAX
+            ),
             Ok(true)
         );
         assert_eq!((c.uid, c.euid, c.suid, c.fsuid), (0, 1000, 0, 1000));
@@ -8998,21 +9101,127 @@ mod waitid_oracle_tests {
 
         // Unprivileged swap back to saved/real 0 restores effective caps.
         assert_eq!(
-            apply_setresuid_locked(&mut c, u32::MAX, 0, u32::MAX),
+            apply_setresuid_locked(&mut c, &crate::ROOT_USER_NAMESPACE, u32::MAX, 0, u32::MAX),
             Ok(true)
         );
         assert_eq!(c.euid, 0);
         assert_eq!(c.cap_effective, crate::process::CAP_VALID_MASK);
 
         // setreuid(1000, 1000) updates saved UID too and drops capabilities.
-        assert_eq!(apply_setreuid_locked(&mut c, 1000, 1000), Ok(true));
+        assert_eq!(
+            apply_setreuid_locked(&mut c, &crate::ROOT_USER_NAMESPACE, 1000, 1000),
+            Ok(true)
+        );
         assert_eq!((c.uid, c.euid, c.suid), (1000, 1000, 1000));
         assert_eq!(c.cap_permitted, 0);
 
         // setfsuid returns previous fsuid and ignores disallowed changes.
-        assert_eq!(apply_setfsuid_locked(&mut c, 0, true), (1000, false));
-        assert_eq!(apply_setfsuid_locked(&mut c, u32::MAX, true), (1000, false));
+        assert_eq!(
+            apply_setfsuid_locked(&mut c, &crate::ROOT_USER_NAMESPACE, 0, true),
+            (1000, false)
+        );
+        assert_eq!(
+            apply_setfsuid_locked(&mut c, &crate::ROOT_USER_NAMESPACE, u32::MAX, true),
+            (1000, false)
+        );
         assert_eq!(c.fsuid, 1000);
+
+        // A child may map the old numbers to different host IDs. Neither
+        // an unprivileged setter nor a nested clone can reinterpret them.
+        mm::publish_heap_budgets();
+        let root = crate::user_namespace::root_user_namespace();
+        let ns = crate::UserNamespace::new_child(root.clone()).unwrap();
+        let mapping = |ns_id, host_id| crate::UidGidMapping {
+            ns_id,
+            host_id,
+            count: 1,
+        };
+        let mut c = crate::process::Credentials::with_ids(1000, 2000, 1000, 2000);
+        c.supplementary_groups.try_push(3000).unwrap();
+        c.inherit_dac_ids(&root);
+        assert_eq!(c.namespace_owner(&ns), None);
+        assert_eq!(c.visible_group(&ns, 3000), 65534);
+        ns.set_uid_map_from_parent(
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            alloc::vec![mapping(10, 1000), mapping(1000, 5000)],
+            &root,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        ns.set_gid_map_from_parent(
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            alloc::vec![mapping(20, 2000), mapping(30, 3000), mapping(2000, 4000)],
+            &root,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(c.namespace_owner(&ns), Some((10, 20)));
+        let mut exec = crate::process::Credentials::try_clone_from(&c).unwrap();
+        let [uid, euid, _, _] = exec.local_uids(&ns);
+        let [gid, egid, _, _] = exec.local_gids(&ns);
+        let (stack, transition) =
+            super::compute_exec_setid_transition(uid, euid, gid, egid, None, Some(2000), false);
+        assert!(stack.at_secure);
+        assert_eq!((stack.euid, stack.egid), (10, 2000));
+        let transition = transition.unwrap();
+        super::apply_exec_ids(&mut exec, transition.new_euid, transition.new_egid);
+        assert_eq!(exec.host_fs_ids(&ns), (Some(1000), Some(4000)));
+        assert_eq!(c.visible_group(&ns, 3000), 30);
+        assert_eq!(
+            apply_setgid_locked(&mut c, &ns, 2000),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(apply_setfsuid_locked(&mut c, &ns, 1000, true), (10, false));
+        assert_eq!(apply_setfsgid_locked(&mut c, &ns, 2000, true), (20, false));
+        c.cap_effective = (1 << crate::process::CAP_SETGID) | (1 << crate::process::CAP_SETUID);
+        assert_eq!(apply_setfsuid_locked(&mut c, &ns, 1000, true), (10, true));
+        assert_eq!(apply_setfsgid_locked(&mut c, &ns, 2000, true), (20, true));
+        assert_eq!(c.host_fs_ids(&ns), (Some(5000), Some(4000)));
+        let nested = crate::UserNamespace::new_child(ns.clone()).unwrap();
+        let mut child = crate::process::Credentials::try_clone_from(&c).unwrap();
+        child.inherit_dac_ids(&ns);
+        assert_eq!(child.host_fs_ids(&nested), (Some(5000), Some(4000)));
+        assert_eq!(child.host_group(&nested, 3000), Some(3000));
+        let owner = mm::heap_admission::HeapOwner::try_new_for_uid(1000).unwrap();
+        assert_eq!(
+            apply_accounted_uid(&mut c, &ns, &owner, |c| apply_setuid_locked(c, &ns, 1111)),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(c.host_real_ids(&ns).0, Some(1000));
+        assert_eq!(c.host_fs_ids(&ns).0, Some(5000));
+        assert_eq!(
+            apply_accounted_uid(&mut c, &ns, &owner, |c| apply_setuid_locked(c, &ns, 1000)),
+            Ok(true)
+        );
+        assert_eq!(owner.host_uid(), Some(5000));
+        // Raw fs and effective IDs match but refer to different hosts.
+        assert_eq!(child.fsuid, child.euid);
+        assert!(child.needs_exec_id_reset());
+        super::apply_post_exec_caps_locked(&mut child, &nested);
+        assert!(!child.needs_exec_id_reset());
+        assert_eq!(child.host_fs_ids(&nested), (Some(1000), Some(2000)));
+
+        // Reasserting a mapped local zero must not raise a permitted capability.
+        let zero = crate::UserNamespace::new_child(root.clone()).unwrap();
+        zero.set_uid_map_from_parent(
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            alloc::vec![mapping(0, 1000)],
+            &root,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        let mut inherited = crate::process::Credentials::with_ids(1000, 2000, 1000, 2000);
+        inherited.cap_permitted = 1 << crate::process::CAP_SETUID;
+        inherited.inherit_dac_ids(&root);
+        apply_setuid_locked(&mut inherited, &zero, 0).unwrap();
+        assert_eq!(inherited.cap_effective, 0);
+        assert_eq!(inherited.host_fs_ids(&zero).0, Some(1000));
     }
 
     #[test]
@@ -9062,8 +9271,8 @@ mod waitid_oracle_tests {
         assert_eq!(
             tr,
             Some(super::exec::ExecSetidTransition {
-                new_euid: 0,
-                new_egid: 42
+                new_euid: Some(0),
+                new_egid: Some(42)
             })
         );
 

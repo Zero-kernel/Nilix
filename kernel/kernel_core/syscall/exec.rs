@@ -5,8 +5,8 @@ use super::*;
 /// Post-exec effective/saved UID/GID transition computed before stack build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExecSetidTransition {
-    pub(super) new_euid: u32,
-    pub(super) new_egid: u32,
+    pub(super) new_euid: Option<u32>,
+    pub(super) new_egid: Option<u32>,
 }
 
 /// Pure POSIX/Linux setuid/setgid exec transition policy.
@@ -36,14 +36,20 @@ pub(super) fn compute_exec_setid_transition(
     };
     let changed = new_euid != euid || new_egid != egid;
     let at_secure = changed || new_euid != uid || new_egid != gid;
+    // Substitution belongs only at the ABI boundary. A mapped 65534
+    // and an unrepresentable inherited ID are distinct for the transition.
+    let visible = |id| if id == u32::MAX { 65534 } else { id };
     let stack_creds = crate::user_stack::StackCreds {
-        uid,
-        euid: new_euid,
-        gid,
-        egid: new_egid,
+        uid: visible(uid),
+        euid: visible(new_euid),
+        gid: visible(gid),
+        egid: visible(new_egid),
         at_secure,
     };
-    let transition = changed.then_some(ExecSetidTransition { new_euid, new_egid });
+    let transition = changed.then_some(ExecSetidTransition {
+        new_euid: (new_euid != euid).then_some(new_euid),
+        new_egid: (new_egid != egid).then_some(new_egid),
+    });
     (stack_creds, transition)
 }
 
@@ -1403,16 +1409,23 @@ pub(super) fn exec_from_bytes(
                 .setgid
                 .and_then(|host_gid| proc.user_ns.map_gid_to_ns(host_gid))
         };
-        let (sc, transition) = compute_exec_setid_transition(
-            creds.uid,
-            creds.euid,
-            creds.gid,
-            creds.egid,
+        let [uid, euid, _, _] = creds.local_uids(&proc.user_ns);
+        let [gid, egid, _, _] = creds.local_gids(&proc.user_ns);
+        let (mut sc, transition) = compute_exec_setid_transition(
+            uid,
+            euid,
+            gid,
+            egid,
             mapped_suid,
             mapped_sgid,
             suppress_setid,
         );
-        let creds_arc = transition.map(|t| (proc.shared_credentials(), t));
+        // Two distinct inherited IDs can both lack a local representation.
+        if uid == u32::MAX || gid == u32::MAX {
+            sc.at_secure |=
+                creds.host_real_ids(&proc.user_ns) != creds.host_effective_ids(&proc.user_ns);
+        }
+        let creds_arc = transition.map(|t| (proc.shared_credentials(), proc.user_ns.clone(), t));
         (sc, creds_arc)
     };
 
@@ -2055,17 +2068,15 @@ pub(super) fn exec_from_bytes(
         }
         let non_setid_creds_arc = if pending_exec_creds.is_none() {
             proc.try_credentials_read().and_then(|c| {
+                let euid = c.local_uids(&proc.user_ns)[1];
                 let needs_update = c.keepcaps
-                    || c.suid != c.euid
-                    || c.fsuid != c.euid
-                    || c.sgid != c.egid
-                    || c.fsgid != c.egid
-                    || (c.euid == 0
+                    || c.needs_exec_id_reset()
+                    || (euid == 0
                         && (c.cap_permitted & !c.cap_bounding != 0
                             || c.cap_effective & !c.cap_bounding != 0))
-                    || (c.euid != 0
+                    || (euid != 0
                         && (c.cap_permitted != 0 || c.cap_effective != 0 || c.cap_ambient != 0));
-                needs_update.then(|| proc.shared_credentials())
+                needs_update.then(|| (proc.shared_credentials(), proc.user_ns.clone()))
             })
         } else {
             None
@@ -2115,31 +2126,20 @@ pub(super) fn exec_from_bytes(
     // Commit post-exec saved/effective setuid/setgid credentials outside
     // the Process lock (past the point of no return, so failed execs never
     // leak escalated credentials).
-    if let Some((creds_arc, transition)) = pending_exec_creds {
+    if let Some((creds_arc, ns, transition)) = pending_exec_creds {
         let _ = creds_arc.mutate(|creds| {
-            let old_uid = creds.uid;
-            let old_euid = creds.euid;
-            let old_suid = creds.suid;
-            let old_egid = creds.egid;
-            let id_changed = old_euid != transition.new_euid || old_egid != transition.new_egid;
-            creds.euid = transition.new_euid;
-            creds.suid = transition.new_euid;
-            creds.fsuid = transition.new_euid;
-            creds.egid = transition.new_egid;
-            creds.sgid = transition.new_egid;
-            creds.fsgid = transition.new_egid;
+            let old = creds.local_uids(&ns);
+            apply_exec_ids(creds, transition.new_euid, transition.new_egid);
+            let new = creds.local_uids(&ns);
             creds.keepcaps = false;
-            if id_changed {
-                // Linux unconditionally clears ambient capabilities across any
-                // setuid or setgid execve transition.
-                creds.cap_ambient = 0;
-            }
-            if transition.new_euid == 0 {
+            // Every pending transition changes at least one effective ID.
+            creds.cap_ambient = 0;
+            if new[1] == 0 {
                 creds.cap_permitted = creds.cap_bounding & crate::process::CAP_VALID_MASK;
                 creds.cap_effective = creds.cap_permitted;
                 creds.cap_ambient = 0;
             } else {
-                creds.apply_uid_cap_transition(old_uid, old_euid, old_suid);
+                creds.apply_uid_caps(old, new);
                 let amb = creds.cap_ambient & creds.cap_bounding & creds.cap_inheritable;
                 creds.cap_ambient = amb;
                 creds.cap_permitted = amb;
@@ -2147,11 +2147,11 @@ pub(super) fn exec_from_bytes(
             }
             Ok(crate::process::CredentialMutation::Changed(()))
         });
-    } else if let Some(creds_arc) = non_setid_creds_arc {
+    } else if let Some((creds_arc, ns)) = non_setid_creds_arc {
         // Non-setuid execve: always clear keepcaps, enforce cap_bounding for root,
         // and apply ambient capability inheritance for non-root tasks.
         let _ = creds_arc.mutate(|creds| {
-            apply_post_exec_caps_locked(creds);
+            apply_post_exec_caps_locked(creds, &ns);
             Ok(crate::process::CredentialMutation::Changed(()))
         });
     }
@@ -2327,18 +2327,45 @@ pub(super) fn exec_from_bytes(
     Ok(0)
 }
 
+// Preserve the original source for each unchanged effective ID. Saved
+// and filesystem IDs always follow the resulting effective identity.
+pub(super) fn apply_exec_ids(
+    creds: &mut crate::process::Credentials,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) {
+    if let Some(id) = uid {
+        creds.euid = id;
+    }
+    if let Some(id) = gid {
+        creds.egid = id;
+    }
+    creds.suid = creds.euid;
+    creds.fsuid = creds.euid;
+    creds.sgid = creds.egid;
+    creds.fsgid = creds.egid;
+    creds
+        .dac_origins
+        .uid
+        .assign(false, uid.is_some(), crate::process::SavedId::Effective);
+    creds
+        .dac_origins
+        .gid
+        .assign(false, gid.is_some(), crate::process::SavedId::Effective);
+}
+
 /// Apply Linux post-`execve` credential and capability transitions for a
 /// non-setid execution: synchronize `suid`/`fsuid` to `euid` and `sgid`/`fsgid`
 /// to `egid` (POSIX `execve(2)`), always clear `keepcaps`, clamp root
 /// capabilities by `cap_bounding`, and reset non-root `cap_permitted` /
 /// `cap_effective` strictly to `cap_ambient` (no file caps).
-pub(super) fn apply_post_exec_caps_locked(creds: &mut crate::process::Credentials) {
-    creds.suid = creds.euid;
-    creds.fsuid = creds.euid;
-    creds.sgid = creds.egid;
-    creds.fsgid = creds.egid;
+pub(super) fn apply_post_exec_caps_locked(
+    creds: &mut crate::process::Credentials,
+    ns: &crate::UserNamespace,
+) {
+    apply_exec_ids(creds, None, None);
     creds.keepcaps = false;
-    if creds.euid == 0 {
+    if creds.local_uids(ns)[1] == 0 {
         let bound = creds.cap_bounding & crate::process::CAP_VALID_MASK;
         creds.cap_permitted &= bound;
         creds.cap_effective &= creds.cap_permitted;
