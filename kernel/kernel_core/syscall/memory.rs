@@ -15097,10 +15097,129 @@ pub(super) fn sys_madvise_on_cpu(
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
-    let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
-    let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
+    madvise_slow(
+        process,
+        pid,
+        addr,
+        end,
+        advice,
+        crate::scheduler_hook::force_reschedule,
+    )
+}
 
-    let (tgid, mm_root_phys, mm_arc, dontneed_targets) = {
+const MADVISE_MAX_RETRIES: usize = 128;
+
+#[cfg(test)]
+#[test]
+fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
+    use crate::process::{Process, ProcessNameSnapshot};
+    mm::publish_heap_budgets();
+    let pid = 9202;
+    let process =
+        Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("madvise", ""), 10).unwrap();
+    let mm_arc = Arc::clone(&process.lock().mm);
+    let base = 0x4000;
+    let flags = mmap_prot_to_flags(PROT_READ | PROT_WRITE)
+        | MMAP_REGION_FLAG_LAZY_ANON
+        | MMAP_REGION_FLAG_UNFAULTED;
+    let stable = MmapEntry::from_len_flags(0x3000, flags);
+    let pending = |bit| MmapEntry::from_len_flags(0x3000, flags | bit);
+    assert!(mm_arc.lock().mmap_regions.try_insert(base, stable).is_ok());
+
+    // Drive the real slow path with a deterministic sibling transition at
+    // the scheduling point. Cover both a VMA starting at addr and a prefix.
+    for (bit, start, advice) in [
+        (MMAP_REGION_FLAG_PENDING_MPROTECT, base, MADV_DONTNEED),
+        (MMAP_REGION_FLAG_PENDING_MAP, base + 0x1000, MADV_DONTNEED),
+        (
+            MMAP_REGION_FLAG_PENDING_UNMAP,
+            base + 0x1000,
+            MADV_DONTNEED_LOCKED,
+        ),
+    ] {
+        *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = pending(bit);
+        let mut waits = 0;
+        let result = madvise_slow(
+            Arc::clone(&process),
+            pid,
+            start,
+            base + 0x3000,
+            advice,
+            || {
+                let _proc = process.try_lock().expect("process held across reschedule");
+                let mut mm = mm_arc.try_lock_mut().expect("mm held across reschedule");
+                assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+                waits += 1;
+                if waits == 2 {
+                    *mm.mmap_regions.get_mut(&base).unwrap() = stable;
+                }
+            },
+        );
+        assert_eq!(result, Ok(0));
+        assert_eq!(waits, 2);
+    }
+    let advise = |wait: &mut dyn FnMut()| {
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            base,
+            base + 0x3000,
+            MADV_DONTNEED,
+            wait,
+        )
+    };
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() =
+        pending(MMAP_REGION_FLAG_PENDING_MPROTECT);
+    let mut waits = 0;
+    assert_eq!(
+        advise(&mut || {
+            waits += 1;
+            assert!(waits <= MADVISE_MAX_RETRIES);
+        }),
+        Err(SyscallError::EAGAIN)
+    );
+    assert_eq!(waits, MADVISE_MAX_RETRIES);
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            base,
+            base + 0x3000,
+            MADV_NORMAL,
+            || panic!("unrelated advice must not wait")
+        ),
+        Err(SyscallError::EBUSY)
+    );
+    assert_eq!(
+        advise(&mut || {
+            *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = stable.with_mlocked();
+        }),
+        Err(SyscallError::EINVAL)
+    );
+    *mm_arc.lock().mmap_regions.get_mut(&base).unwrap() = pending(MMAP_REGION_FLAG_PENDING_UNMAP);
+    assert_eq!(
+        advise(&mut || {
+            mm_arc.lock().mmap_regions.remove(&base);
+        }),
+        Err(SyscallError::ENOMEM)
+    );
+    let mm = mm_arc.lock();
+    assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+}
+
+fn madvise_slow(
+    process: ProcessArc,
+    pid: ProcessId,
+    addr: usize,
+    end: usize,
+    advice: i32,
+    mut reschedule: impl FnMut(),
+) -> SyscallResult {
+    let len_aligned = end - addr;
+    let mut retries = MADVISE_MAX_RETRIES;
+    let (tgid, mm_root_phys, mm_arc, dontneed_targets, _fork_guard, _swap_guard) = loop {
+        let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
+        let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
         let proc = process.lock();
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
@@ -15110,7 +15229,25 @@ pub(super) fn sys_madvise_on_cpu(
         if mm.fork_in_progress || mm.swap_out_in_progress {
             return Err(SyscallError::EAGAIN);
         }
-        verify_vma_coverage(&mm, addr, end)?;
+        match verify_vma_coverage(&mm, addr, end) {
+            Err(SyscallError::EBUSY) if matches!(advice, MADV_DONTNEED | MADV_DONTNEED_LOCKED) => {
+                // A sibling is editing the VMA with the mm lock dropped.
+                // Yield with no locks or inhibitors held, then revalidate
+                // the entire range before splitting or marking any target.
+                // Bound the wait if the owner cannot make progress.
+                if retries == 0 {
+                    return Err(SyscallError::EAGAIN);
+                }
+                retries -= 1;
+                drop(mm);
+                drop(proc);
+                drop(_swap_inhibit);
+                drop(_fork_inhibit);
+                reschedule();
+                continue;
+            }
+            result => result?,
+        }
         if matches!(
             advice,
             MADV_DONTNEED
@@ -15525,7 +15662,14 @@ pub(super) fn sys_madvise_on_cpu(
         }
 
         drop(mm);
-        (tgid, mm_root_phys, mm_arc, targets)
+        break (
+            tgid,
+            mm_root_phys,
+            mm_arc,
+            targets,
+            _fork_inhibit,
+            _swap_inhibit,
+        );
     };
 
     for idx in 0..dontneed_targets.len() {
