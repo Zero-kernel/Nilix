@@ -4525,7 +4525,9 @@ impl Inode for ProcPidCommInode {
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let caller = get_current_pid();
-        if caller != self.identity.pid && !kernel_core::current_is_host_root() {
+        if caller != self.identity.pid
+            && !kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SYS_PTRACE)
+        {
             return Err(FsError::PermDenied);
         }
         let trimmed = match data.iter().position(|&b| b == b'\n' || b == 0) {
@@ -4741,8 +4743,9 @@ impl Inode for ProcPidOomScoreAdjInode {
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let is_self_group = is_same_thread_group(self.identity.pid, &process);
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_RESOURCE,
+        );
         let (target_uid, _, target_unmapped) = get_process_owner_info(&process)?;
         let same_owner = !target_unmapped && kernel_core::current_host_euid() == Some(target_uid);
         if !is_self_group && !is_priv && !same_owner {
@@ -5019,8 +5022,9 @@ impl Inode for ProcUtsSysctlInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -8318,8 +8322,9 @@ impl Inode for ProcSysVmOvercommitInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -8475,8 +8480,9 @@ impl Inode for ProcSysVmSwappinessInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -8589,8 +8595,9 @@ impl Inode for ProcSysVmDirtyInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -9097,10 +9104,11 @@ impl Inode for ProcPressureFileInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        // Linux `psi_fop_write` requires CAP_SYS_RESOURCE (mapped to host root / ADMIN),
+        // Pressure triggers require initial-namespace CAP_SYS_RESOURCE or ADMIN,
         // offset == 0, and bounded payload size.
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_RESOURCE,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }

@@ -253,10 +253,8 @@ macro_rules! sched_affinity_debug {
 
 /// Check whether the calling task may SET another task's CPU affinity.
 ///
-/// Per Linux semantics, sched_setaffinity requires:
-/// - Target is self (always allowed)
-/// - OR caller has CAP_SYS_NICE (using ADMIN as closest equivalent)
-/// - OR caller is root (euid == 0)
+/// Self is always allowed. Foreign targets require an initial-namespace
+/// CAP_SYS_NICE or ADMIN grant.
 ///
 /// # Returns
 /// - Ok(true) if allowed
@@ -269,19 +267,8 @@ pub(super) fn can_set_affinity(target_pid: ProcessId) -> Result<bool, SyscallErr
         return Ok(true);
     }
 
-    // Check for CAP_SYS_NICE (using ADMIN capability as closest match)
-    let has_cap = current_has_cap_rights(cap::CapRights::ADMIN);
-    if has_cap {
-        return Ok(true);
-    }
-
-    // Use host-mapped root check instead of namespace euid==0.
-    // Namespace root must not be able to modify CPU affinity of host processes.
-    if crate::current_is_host_root() {
-        return Ok(true);
-    }
-
-    Ok(false)
+    crate::process::current_host_operation_check(crate::process::HostOperation::SetForeignAffinity)
+        .map_err(crate::process::HostAuthError::to_syscall_error)
 }
 
 /// Check whether the calling task may GET another task's CPU affinity.
@@ -3227,7 +3214,7 @@ pub(super) fn sys_compliance_status(buf: *mut ComplianceStatusBuf) -> Result<usi
 
 /// sys_fips_enable - Enable FIPS mode (sticky until reboot)
 ///
-/// Requires CAP_SYS_ADMIN capability. Once enabled, FIPS mode cannot be
+/// Requires initial-namespace CAP_SYS_ADMIN or ADMIN. Once enabled, FIPS mode cannot be
 /// disabled until the next reboot.
 ///
 /// # Returns
@@ -3237,18 +3224,10 @@ pub(super) fn sys_compliance_status(buf: *mut ComplianceStatusBuf) -> Result<usi
 ///   - EALREADY: FIPS mode already enabled
 ///   - EIO: FIPS self-test failed
 pub(super) fn sys_fips_enable() -> Result<usize, SyscallError> {
-    // Check privilege: require root or CAP_ADMIN capability
-    // Use host-mapped root check for host-global FIPS gate.
-    let _creds = crate::current_credentials().ok_or(SyscallError::ESRCH)?;
-    if !crate::current_is_host_root() {
-        // Check for CAP_ADMIN capability (system administration rights)
-        if !current_has_cap_rights(cap::CapRights::ADMIN) {
-            return Err(SyscallError::EPERM);
-        }
-    }
-
-    // Attempt to enable FIPS mode
-    match compliance::enable_fips_mode() {
+    let grant =
+        crate::process::current_host_authorization(crate::process::HostOperation::EnableFips)
+            .map_err(crate::process::HostAuthError::to_syscall_error)?;
+    match compliance::enable_fips_mode_for(grant.subject) {
         Ok(()) => Ok(0),
         Err(compliance::FipsError::AlreadyEnabled) => Err(SyscallError::EALREADY),
         Err(compliance::FipsError::EnableFailed) => Err(SyscallError::EIO),
@@ -3352,7 +3331,7 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 
 /// sys_audit_export — Export audit events to userspace buffer (cursor-based, non-draining)
 ///
-/// Requires CAP_AUDIT_READ capability or root privilege.
+/// Requires CAP_AUDIT_READ or AUDIT_READ in the initial user namespace.
 ///
 /// # Arguments
 /// * `buf`        — Pointer to destination buffer in userspace
@@ -3385,15 +3364,9 @@ pub(super) fn sys_audit_export(
 ) -> Result<usize, SyscallError> {
     use crate::usercopy::copy_to_user_safe;
 
-    // Check privilege: require root or CAP_AUDIT_READ.
-    // Use host-mapped root check for host-global audit gate.
-    let creds = crate::current_credentials().ok_or(SyscallError::ESRCH)?;
-    let caller_is_root = crate::current_is_host_root();
-    if !caller_is_root {
-        if !current_has_cap_rights(cap::CapRights::AUDIT_READ) {
-            return Err(SyscallError::EPERM);
-        }
-    }
+    let grant =
+        crate::process::current_host_authorization(crate::process::HostOperation::ReadAudit)
+            .map_err(crate::process::HostAuthError::to_syscall_error)?;
 
     if buf.is_null() {
         return Err(SyscallError::EFAULT);
@@ -3441,6 +3414,10 @@ pub(super) fn sys_audit_export(
     // Perform the non-draining export.
     let batch = match audit::export(cursor, reserved as usize) {
         Ok(b) => b,
+        Err(audit::AuditError::Contended) => {
+            AUDIT_EXPORT_LIMITER.lock().refund(reserved);
+            return Err(SyscallError::EAGAIN);
+        }
         Err(audit::AuditError::AccessDenied) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
             return Err(SyscallError::EPERM);
@@ -3473,8 +3450,8 @@ pub(super) fn sys_audit_export(
         return Err(SyscallError::EFAULT);
     }
 
-    // Write records. Non-root callers get redacted syscall args.
-    let redact_syscall_args = !caller_is_root;
+    // Use the same credential snapshot that admitted this export.
+    let redact_syscall_args = !grant.unredacted_args;
     for (i, event) in batch.events.iter().enumerate() {
         let record = audit::AuditExportRecord::from_event(event, redact_syscall_args);
         let record_bytes = record.to_bytes();

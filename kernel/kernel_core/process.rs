@@ -22224,6 +22224,119 @@ mod credential_gate_tests {
     }
 
     #[test]
+    fn host_operations_require_initial_namespace_and_specific_authority() {
+        use cap::CapRights;
+        use HostOperation::*;
+        let mut creds = Credentials::with_ids(0, 0, 0, 7);
+        for (op, bit, right) in [
+            (EnableFips, CAP_SYS_ADMIN, CapRights::ADMIN),
+            (ReadAudit, CAP_AUDIT_READ, CapRights::AUDIT_READ),
+            (ConfigureAudit, CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+            (ReadTrace, CAP_SYS_ADMIN, CapRights::TRACE_READ),
+            (SetForeignAffinity, CAP_SYS_NICE, CapRights::ADMIN),
+        ] {
+            // A uid-zero task with a full bounding set can drop its effective
+            // rights. Possession of an unrelated bit must not restore access.
+            for effective in [0, 1 << CAP_SETUID] {
+                creds.cap_effective = effective;
+                assert_eq!(
+                    authorize_host_operation(op, 42, true, Some(&creds), |_| false).err(),
+                    Some(HostAuthError::Denied)
+                );
+                assert_eq!(
+                    authorize_host_operation_allowed(op, true, Some(&creds), |_| false),
+                    Ok(false)
+                );
+            }
+            let native = |requested| right.allows(requested);
+            assert!(authorize_host_operation(op, 42, true, Some(&creds), native).is_ok());
+            assert_eq!(
+                authorize_host_operation(op, 42, false, Some(&creds), native).err(),
+                Some(HostAuthError::Denied)
+            );
+            // Credential-writer contention preserves native CapRights for boolean
+            // checks, while snapshot-requiring checks fail closed with EAGAIN
+            // rather than misreporting EPERM.
+            assert_eq!(
+                authorize_host_operation_allowed(op, true, None, native),
+                Ok(true)
+            );
+            assert_eq!(
+                authorize_host_operation_allowed(op, true, None, |_| false),
+                Err(HostAuthError::Contended)
+            );
+            assert_eq!(
+                authorize_host_operation_allowed(op, false, None, native),
+                Ok(false)
+            );
+            assert_eq!(
+                authorize_host_operation(op, 42, true, None, native).err(),
+                Some(HostAuthError::Contended)
+            );
+            assert_eq!(
+                authorize_host_operation(op, 42, false, None, native).err(),
+                Some(HostAuthError::Denied)
+            );
+
+            creds.cap_effective = 1 << bit;
+            assert_eq!(
+                authorize_host_operation(op, 42, false, Some(&creds), |_| false).err(),
+                Some(HostAuthError::Denied)
+            );
+            let allowed = authorize_host_operation(op, 42, true, Some(&creds), |_| false).unwrap();
+            assert_eq!(allowed.subject, audit::AuditSubject::new(42, 0, 7, None));
+            assert!(!allowed.unredacted_args);
+        }
+        assert_eq!(
+            HostAuthError::MissingProcess.to_syscall_error(),
+            crate::syscall::SyscallError::ESRCH
+        );
+        assert_eq!(
+            HostAuthError::Contended.to_syscall_error(),
+            crate::syscall::SyscallError::EAGAIN
+        );
+        assert_eq!(
+            HostAuthError::Denied.to_syscall_error(),
+            crate::syscall::SyscallError::EPERM
+        );
+        assert_eq!(audit_authorization_from_check(Ok(true)), Ok(()));
+        assert_eq!(
+            audit_authorization_from_check(Ok(false)),
+            Err(audit::AuditError::AccessDenied)
+        );
+        assert_eq!(
+            audit_authorization_from_check(Err(HostAuthError::Contended)),
+            Err(audit::AuditError::Contended)
+        );
+        assert_eq!(
+            audit_authorization_from_check(Err(HostAuthError::MissingProcess)),
+            Err(audit::AuditError::AccessDenied)
+        );
+        creds.cap_effective = (1 << CAP_AUDIT_READ) | (1 << CAP_AUDIT_CONTROL);
+        let read = |c: &Credentials| {
+            authorize_host_operation(ReadAudit, 42, true, Some(c), |_| false).unwrap()
+        };
+        assert!(read(&creds).unredacted_args);
+        creds.euid = 1000;
+        assert!(!read(&creds).unredacted_args);
+        assert_eq!(read(&creds).subject.uid, 1000);
+
+        // Live-process check: without an active current PID, current_host_*
+        // reports MissingProcess (ESRCH) instead of Denied (EPERM).
+        {
+            let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            assert_eq!(
+                current_host_authorization(EnableFips).err(),
+                Some(HostAuthError::MissingProcess)
+            );
+            assert_eq!(
+                current_host_operation_check(SetForeignAffinity),
+                Err(HostAuthError::MissingProcess)
+            );
+        }
+    }
+
+    #[test]
     fn credential_writer_claim_blocks_ordinary_reader_barging() {
         let identity = test_identity();
         let reader = identity.try_read().expect("initial ordinary reader");
@@ -22659,17 +22772,167 @@ pub fn current_has_root_cap_or_admin(cap_bit: u32) -> bool {
     if !proc.user_ns.is_root() {
         return false;
     }
-    let has_cap = proc
-        .try_credentials_read()
-        .is_some_and(|creds| creds.has_cap(cap_bit));
-    has_cap || proc.has_cap_rights(cap::CapRights::ADMIN)
+    if proc.has_cap_rights(cap::CapRights::ADMIN) {
+        return true;
+    }
+    proc.try_credentials_read()
+        .is_some_and(|creds| creds.has_cap(cap_bit))
 }
 
-/// 判断当前进程是否为 host root（host-mapped euid == 0）。
-///
-/// Host-global privilege gates (audit, FIPS, trace, cgroup governance,
-/// network device moves) MUST use this function instead of checking
-/// `euid == 0`, which only proves namespace-level root.
+/// Operations whose authority is scoped to the initial user namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostOperation {
+    EnableFips,
+    ReadAudit,
+    ConfigureAudit,
+    ReadTrace,
+    SetForeignAffinity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostAuthError {
+    MissingProcess,
+    Contended,
+    Denied,
+}
+
+impl HostAuthError {
+    #[inline]
+    pub(crate) const fn to_syscall_error(self) -> crate::syscall::SyscallError {
+        match self {
+            Self::MissingProcess => crate::syscall::SyscallError::ESRCH,
+            Self::Contended => crate::syscall::SyscallError::EAGAIN,
+            Self::Denied => crate::syscall::SyscallError::EPERM,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostAuthorization {
+    pub(crate) subject: audit::AuditSubject,
+    pub(crate) unredacted_args: bool,
+}
+
+#[inline]
+const fn host_operation_requirements(op: HostOperation) -> (u32, cap::CapRights) {
+    use cap::CapRights;
+    match op {
+        HostOperation::EnableFips => (CAP_SYS_ADMIN, CapRights::ADMIN),
+        HostOperation::ReadAudit => (CAP_AUDIT_READ, CapRights::AUDIT_READ),
+        HostOperation::ConfigureAudit => (CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+        HostOperation::ReadTrace => (CAP_SYS_ADMIN, CapRights::TRACE_READ),
+        HostOperation::SetForeignAffinity => (CAP_SYS_NICE, CapRights::ADMIN),
+    }
+}
+
+fn authorize_host_operation(
+    op: HostOperation,
+    pid: ProcessId,
+    initial_ns: bool,
+    creds: Option<&Credentials>,
+    has_right: impl FnOnce(cap::CapRights) -> bool,
+) -> Result<HostAuthorization, HostAuthError> {
+    if !initial_ns {
+        return Err(HostAuthError::Denied);
+    }
+    let (bit, right) = host_operation_requirements(op);
+    let Some(creds) = creds else {
+        return Err(HostAuthError::Contended);
+    };
+    if !creds.has_cap(bit) && !has_right(right) {
+        return Err(HostAuthError::Denied);
+    }
+    // A read grant alone only permits redacted arguments. Keep the existing
+    // root-only restriction on full records and require audit control too.
+    Ok(HostAuthorization {
+        subject: audit::AuditSubject::new(pid as u32, creds.euid, creds.egid, None),
+        unredacted_args: op == HostOperation::ReadAudit
+            && creds.euid == 0
+            && creds.has_cap(CAP_AUDIT_CONTROL),
+    })
+}
+
+fn authorize_host_operation_allowed(
+    op: HostOperation,
+    initial_ns: bool,
+    creds: Option<&Credentials>,
+    has_right: impl FnOnce(cap::CapRights) -> bool,
+) -> Result<bool, HostAuthError> {
+    if !initial_ns {
+        return Ok(false);
+    }
+    let (bit, right) = host_operation_requirements(op);
+    if has_right(right) {
+        return Ok(true);
+    }
+    let Some(creds) = creds else {
+        return Err(HostAuthError::Contended);
+    };
+    Ok(creds.has_cap(bit))
+}
+
+/// Take one snapshot for permission, actor and redaction. Drop the PCB and
+/// credential guards before invoking any audit hook or copying to userspace.
+pub(crate) fn current_host_authorization(
+    op: HostOperation,
+) -> Result<HostAuthorization, HostAuthError> {
+    let pid = current_pid().ok_or(HostAuthError::MissingProcess)?;
+    let process = get_process(pid).ok_or(HostAuthError::MissingProcess)?;
+    let proc = process.lock();
+    let initial_ns = proc.user_ns.is_root();
+    if !initial_ns {
+        return Err(HostAuthError::Denied);
+    }
+    let creds = proc.try_credentials_read();
+    authorize_host_operation(op, pid, initial_ns, creds.as_deref(), |right| {
+        proc.has_cap_rights(right)
+    })
+}
+
+/// Boolean host-operation check that distinguishes missing process (`ESRCH`)
+/// and credential-writer contention (`EAGAIN`) from denial, while allowing
+/// initial-namespace native `CapRights` even under sibling credential updates.
+pub(crate) fn current_host_operation_check(op: HostOperation) -> Result<bool, HostAuthError> {
+    let pid = current_pid().ok_or(HostAuthError::MissingProcess)?;
+    let process = get_process(pid).ok_or(HostAuthError::MissingProcess)?;
+    let proc = process.lock();
+    let initial_ns = proc.user_ns.is_root();
+    if !initial_ns {
+        return Ok(false);
+    }
+    let (_, right) = host_operation_requirements(op);
+    if proc.has_cap_rights(right) {
+        return Ok(true);
+    }
+    let creds = proc.try_credentials_read();
+    authorize_host_operation_allowed(op, initial_ns, creds.as_deref(), |_| false)
+}
+
+pub fn current_host_operation_allowed(op: HostOperation) -> bool {
+    matches!(current_host_operation_check(op), Ok(true))
+}
+
+#[inline]
+fn audit_authorization_from_check(
+    check: Result<bool, HostAuthError>,
+) -> Result<(), audit::AuditError> {
+    match check {
+        Ok(true) => Ok(()),
+        Err(HostAuthError::Contended) => Err(audit::AuditError::Contended),
+        Ok(false) | Err(HostAuthError::Denied) | Err(HostAuthError::MissingProcess) => {
+            Err(audit::AuditError::AccessDenied)
+        }
+    }
+}
+
+/// Audit authorizer gate preserving transient credential-writer contention
+/// (`AuditError::Contended` -> `EAGAIN`) instead of collapsing it to `EPERM`.
+pub fn current_audit_authorization(op: HostOperation) -> Result<(), audit::AuditError> {
+    audit_authorization_from_check(current_host_operation_check(op))
+}
+
+/// Identity test only. A host-mapped euid of zero does not imply that any
+/// effective capability survived a privilege drop.
 #[inline]
 pub fn current_is_host_root() -> bool {
     current_host_euid() == Some(0)
