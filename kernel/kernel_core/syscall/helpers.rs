@@ -305,7 +305,7 @@ pub(super) fn stdin_finish_wait() -> bool {
 ///
 /// Called from syscall context with NO `Process`, `PROCESS_TABLE`, or
 /// `STDIN_WAITERS` lock held.
-pub(super) fn wake_all_stdin_waiters_on_handoff() {
+pub(crate) fn wake_all_stdin_waiters_on_handoff() {
     crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
     let _ = crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
 
@@ -2374,8 +2374,10 @@ pub struct VfsExtendedCallbacks {
     pub stat_at: fn(i32, &str, bool, bool) -> Result<(VfsStat, u64), SyscallError>,
     pub create_at: fn(i32, &str, u32) -> Result<(), SyscallError>,
     pub mknod_at: fn(i32, &str, u32, u64) -> Result<(), SyscallError>,
-    pub create_socket_at: fn(i32, &str, u32) -> Result<VfsStat, SyscallError>,
-    pub unlink_if_ino_at: fn(i32, &str, u64) -> Result<(), SyscallError>,
+    pub create_socket_at:
+        fn(i32, &str, u32) -> Result<(VfsStat, crate::unix_socket::SocketInodePin), SyscallError>,
+    pub unlink_if_ino_at:
+        fn(i32, &str, crate::unix_socket::FsSocketKey) -> Result<(), SyscallError>,
     pub resolve_socket_at: fn(i32, &str) -> Result<VfsStat, SyscallError>,
     pub unlink_at: fn(i32, &str, Option<bool>) -> Result<(), SyscallError>,
     pub rename_at: fn(i32, &str, i32, &str, u32) -> Result<(), SyscallError>,
@@ -2562,10 +2564,19 @@ pub struct VfsProcessContextCallbacks {
         &str,
         Option<&mut [u8]>,
     ) -> Result<usize, SyscallError>,
-    pub create_socket_at:
-        fn(&crate::process::ProcessArc, i32, &str, u32) -> Result<VfsStat, SyscallError>,
-    pub unlink_if_ino_at:
-        fn(&crate::process::ProcessArc, i32, &str, u64) -> Result<(), SyscallError>,
+    pub create_socket_at: fn(
+        &crate::process::ProcessArc,
+        i32,
+        &str,
+        u32,
+    )
+        -> Result<(VfsStat, crate::unix_socket::SocketInodePin), SyscallError>,
+    pub unlink_if_ino_at: fn(
+        &crate::process::ProcessArc,
+        i32,
+        &str,
+        crate::unix_socket::FsSocketKey,
+    ) -> Result<(), SyscallError>,
 }
 
 static VFS_PROCESS_CONTEXT_CALLBACKS: spin::Once<VfsProcessContextCallbacks> = spin::Once::new();
