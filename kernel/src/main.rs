@@ -2244,11 +2244,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         boot_opts.init_path.as_deref(),
         initramfs_loaded,
         debug_enabled,
-        |path| vfs::VFS.stat_trusted(path).is_ok(),
+        |path| match vfs::VFS.stat_trusted(path) {
+            Ok(_) => Ok(true),
+            Err(vfs::FsError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        },
     );
     klog_always!("[9/9] Preparing Ring 3 user process...");
     let pending_usermode_process = match program {
-        BootProgram::Init(path) => {
+        Ok(BootProgram::Init(path)) => {
             let args: alloc::vec::Vec<&str> =
                 boot_opts.init_args.iter().map(|s| s.as_str()).collect();
             let process = usermode_test::prepare_usermode_from_vfs(path, &args);
@@ -2261,9 +2265,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
             process
         }
-        BootProgram::EmbeddedTest => usermode_test::prepare_usermode_test(),
-        BootProgram::Idle => {
+        Ok(BootProgram::EmbeddedTest) => usermode_test::prepare_usermode_test(),
+        Ok(BootProgram::Idle) => {
             klog_force!("[POLICY] Secure profile: no init configured or found, staying idle");
+            None
+        }
+        Err(error) => {
+            if !debug_enabled {
+                // Preserve Secure log redaction. Do not print paths or error details.
+                klog_force!("[POLICY] Secure profile: init discovery failed, halting");
+                panic!("Secure init discovery failed");
+            }
+            klog!(Error, "      ! Ring 3 init discovery failed: {:?}", error);
             None
         }
     };
@@ -2378,30 +2391,30 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     if let Some(process) = pending_usermode_process {
         let pid = process.lock().pid;
         #[cfg(feature = "syscall_test")]
-        let fixture_cgroup = if debug_enabled {
+        if debug_enabled {
             kernel_core::fork::arm_shared_fault_busy_usercopy_probe();
             kernel_core::usercopy::verify_nofault_bindings();
             kernel_core::syscall::arm_populate_fault_probe();
-            // The syscall oracle exercises real cgroup migration.
-            let root = kernel_core::cgroup::root_cgroup();
-            if let Err(error) = root.attach_task(pid as u64) {
-                kernel_core::process::cleanup_unscheduled_process(pid);
-                panic!("Ring-3 cgroup fixture admission failed: {:?}", error);
+        }
+        // Attach PID 1 to the root cgroup unconditionally across all profiles
+        // (including Secure) so init and its descendants have valid cgroup
+        // membership and accounting from launch.
+        let root = kernel_core::cgroup::root_cgroup();
+        if let Err(error) = root.attach_task(pid as u64) {
+            kernel_core::process::cleanup_unscheduled_process(pid);
+            if !debug_enabled {
+                klog_force!("[POLICY] Secure profile: cannot attach init to root cgroup, halting");
+                panic!("Secure init cgroup admission failed");
             }
-            Some(root)
-        } else {
-            None
-        };
+            panic!("Ring-3 root cgroup admission failed: {:?}", error);
+        }
         match sched::enhanced_scheduler::Scheduler::add_process(process) {
             Ok(()) => {
                 klog_always!("      ✓ Ring 3 test process added to scheduler ready queue");
             }
             Err(error) => {
-                #[cfg(feature = "syscall_test")]
-                if let Some(root) = fixture_cgroup {
-                    root.detach_task(pid as u64)
-                        .expect("unscheduled Ring-3 cgroup fixture must detach");
-                }
+                root.detach_task(pid as u64)
+                    .expect("unscheduled Ring-3 root cgroup attachment must detach");
                 kernel_core::process::cleanup_unscheduled_process(pid);
                 if !debug_enabled {
                     klog_force!("[POLICY] Secure profile: cannot schedule init, halting");
