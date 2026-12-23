@@ -11178,6 +11178,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn cgroup_effective_cpu_weight_scale_handles_32_level_deep_hierarchy() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         assert_eq!(MAX_CGROUP_DEPTH, 32);
@@ -11305,34 +11306,43 @@ mod cgroup_limit_tests {
 
         let mut proc = crate::process::Process::new(9001, 1, alloc::string::String::from("w"), 120);
         proc.cgroup_id = child.id();
-        proc.refresh_eevdf_weight();
-        let initial_weight = proc.eevdf.weight;
-        assert_eq!(
-            initial_weight,
-            crate::sched_policy::effective_fair_weight(0, 0, 300)
-        );
-
-        // Subsequent scheduling candidate refreshes must hit the PCB cache with
-        // zero CGROUP_REGISTRY read-lock acquisitions.
-        let reg_before = hotpath_test_counters::registry_reads();
-        for _ in 0..16 {
+        {
+            // Hold a shared read lock across the warm + cached probes so unrelated
+            // parallel tests calling create_cgroup()/delete_cgroup() cannot contend
+            // CGROUP_REGISTRY.try_read() or bump CGROUP_WEIGHT_GENERATION mid-probe.
+            let _registry_reader = CGROUP_REGISTRY.read();
             proc.refresh_eevdf_weight();
+            let initial_weight = proc.eevdf.weight;
+            assert_eq!(
+                initial_weight,
+                crate::sched_policy::effective_fair_weight(0, 0, 300)
+            );
+
+            // Subsequent scheduling candidate refreshes must hit the weight cache with
+            // zero CGROUP_REGISTRY read-lock acquisitions.
+            let reg_before = hotpath_test_counters::registry_reads();
+            for _ in 0..16 {
+                proc.refresh_eevdf_weight();
+            }
+            assert_eq!(
+                hotpath_test_counters::registry_reads(),
+                reg_before,
+                "cached refresh_eevdf_weight must not re-walk CGROUP_REGISTRY"
+            );
         }
-        assert_eq!(
-            hotpath_test_counters::registry_reads(),
-            reg_before,
-            "cached refresh_eevdf_weight must not re-walk CGROUP_REGISTRY"
-        );
 
         // Updating an ancestor's cpu.weight bumps CGROUP_WEIGHT_GENERATION and
-        // invalidates the PCB cache automatically.
+        // invalidates the weight cache automatically.
         parent
             .set_limit(CgroupLimits {
                 cpu_weight: Some(400),
                 ..Default::default()
             })
             .expect("bump parent weight");
-        proc.refresh_eevdf_weight();
+        {
+            let _registry_reader = CGROUP_REGISTRY.read();
+            proc.refresh_eevdf_weight();
+        }
         assert_eq!(
             proc.eevdf.weight,
             crate::sched_policy::effective_fair_weight(0, 0, 600)
