@@ -1162,6 +1162,8 @@ fn set_mapping(
     }
     *guard = built;
     flag.store(true, Ordering::Release);
+    drop(guard);
+    crate::process::bump_syscall_slow_event_seq();
     Ok(())
 }
 

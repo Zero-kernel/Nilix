@@ -427,6 +427,12 @@ pub trait VsockHostTransport: Send + Sync {
     /// to the host transport.
     fn send_packet(&self, hdr: &VirtioVsockHdr, payload: &[u8]) -> Result<(), ()>;
 
+    /// Ok(false) means no packet was accepted due to temporary queue pressure.
+    /// Existing synchronous transports only report success or failure.
+    fn try_send_packet(&self, hdr: &VirtioVsockHdr, payload: &[u8]) -> Result<bool, ()> {
+        self.send_packet(hdr, payload).map(|_| true)
+    }
+
     /// Optionally drain pending completed RX packets in safe process context.
     fn poll_rx(&self) {}
 }

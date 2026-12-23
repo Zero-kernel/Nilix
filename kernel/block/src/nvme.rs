@@ -21,6 +21,7 @@ use crate::pcie::{
     self, MsiAllocation, PciBdf, PCI_REG_CLASS_REV, PCI_REG_HEADER_TYPE, PCI_REG_SECONDARY_BUS,
     PCI_REG_VENDOR_ID,
 };
+use crate::request_wait::{RequestWait, REQUEST_WAIT_TIMEOUT_NS};
 use crate::{
     Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee, MappedMmioWindow,
     ProbedBlockDevice,
@@ -99,7 +100,7 @@ pub const NVME_IO_FLUSH: u8 = 0x00;
 pub const NVME_IO_WRITE: u8 = 0x01;
 pub const NVME_IO_READ: u8 = 0x02;
 
-/// Bounded wait loops for controller ready transitions and command completions.
+/// Early-boot fallback budgets before the kernel publishes its monotonic clock.
 const NVME_READY_POLL_LIMIT: u32 = 5_000_000;
 const NVME_CMD_POLL_LIMIT: u32 = 20_000_000;
 
@@ -342,6 +343,68 @@ pub fn build_prp_plan(
 // Queue Pair & Controller State
 // ============================================================================
 
+// CAP.TO is in units of 500 ms. Give controllers that advertise zero
+// one interval. Check for a missing MMIO mapping before using CAP.
+fn ready_timeout_ns(cap: u64) -> u64 {
+    ((cap >> 24) & 0xff).max(1) * 500_000_000
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandFailure {
+    Completed,
+    Timeout,
+    UnexpectedCompletion,
+}
+
+/// Observe only the phase tag until it changes. This acquire precedes
+/// reads of the remaining CQE fields and any device-written payload.
+fn wait_for_phase(
+    mut wait: RequestWait,
+    phase: bool,
+    mut read_status: impl FnMut() -> u16,
+) -> Result<u16, (BlockError, CommandFailure)> {
+    loop {
+        let status = read_status();
+        if ((status & 1) != 0) == phase {
+            fence(Ordering::Acquire);
+            return Ok(status);
+        }
+        if !wait.spend() {
+            return Err((BlockError::Io, CommandFailure::Timeout));
+        }
+        core::hint::spin_loop();
+    }
+}
+
+const NVME_NSFEAT_UIDREUSE: u8 = 1 << 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NvmeIdentity {
+    serial: [u8; 20],
+    namespace: [u8; 24],
+    /// `NSFEAT.UIDREUSE` (Identify Namespace byte 24 bit 3): true when the
+    /// controller guarantees non-zero NGUID/EUI-64 values are never reused
+    /// across namespace deletion/recreation (NVMe 1.4 §5.15.2.1 / §7.11).
+    uid_no_reuse: bool,
+}
+
+impl NvmeIdentity {
+    /// Live controller recovery may only resume I/O on a mounted namespace when
+    /// the controller serial is populated, the namespace identifier (NGUID or
+    /// EUI-64) is non-zero, and the controller guarantees non-reuse (`UIDREUSE`).
+    /// Otherwise a recreated namespace at NSID 1 with matching geometry could
+    /// silently receive writes meant for the original mounted disk.
+    fn supports_live_recovery(&self) -> bool {
+        self.uid_no_reuse
+            && self.serial.iter().any(|&b| b != 0 && b != b' ')
+            && self.namespace.iter().any(|&b| b != 0)
+    }
+
+    fn matches_for_recovery(&self, observed: &Self) -> bool {
+        self.supports_live_recovery() && self == observed
+    }
+}
+
 struct NvmeQueuePair {
     qid: u16,
     depth: u16,
@@ -378,6 +441,104 @@ impl NvmeQueuePair {
         })
     }
 
+    /// Both rings are one page each. This is only called after the
+    /// controller has acknowledged disable and all old DMA has stopped.
+    fn reset_disabled(&mut self) {
+        // SAFETY: exclusive ownership under io_state and CSTS.RDY == 0.
+        unsafe {
+            ptr::write_bytes(self.sq_dma.virt_ptr(), 0, NVME_PAGE_SIZE);
+            ptr::write_bytes(self.cq_dma.virt_ptr(), 0, NVME_PAGE_SIZE);
+        }
+        self.sq_tail = 0;
+        self.cq_head = 0;
+        self.cq_phase = true;
+        self.next_cid = 1;
+    }
+
+    fn program_admin(&self, bar: u64) {
+        let size = self.depth as u32 - 1;
+        NvmeNamespaceDevice::reg_write32(bar, NVME_REG_AQA, (size << 16) | size);
+        NvmeNamespaceDevice::reg_write64(bar, NVME_REG_ASQ, self.sq_dma.iova());
+        NvmeNamespaceDevice::reg_write64(bar, NVME_REG_ACQ, self.cq_dma.iova());
+    }
+
+    fn create_io_pair(
+        &mut self,
+        bar: u64,
+        stride: usize,
+        io: &Self,
+        irq_enable: bool,
+    ) -> Result<(), BlockError> {
+        let cq = NvmeSubmissionEntry::create_io_cq(
+            self.alloc_cid(),
+            io.qid,
+            io.depth,
+            io.cq_dma.iova(),
+            0,
+            irq_enable,
+        );
+        self.submit_and_wait(bar, stride, cq)
+            .map_err(|(err, _)| err)?;
+        let sq = NvmeSubmissionEntry::create_io_sq(
+            self.alloc_cid(),
+            io.qid,
+            io.depth,
+            io.qid,
+            io.sq_dma.iova(),
+        );
+        self.submit_and_wait(bar, stride, sq)
+            .map_err(|(err, _)| err)?;
+        Ok(())
+    }
+
+    fn identify_device(
+        &mut self,
+        bar: u64,
+        stride: usize,
+        scratch: &mut DmaBuffer,
+    ) -> Result<(NvmeIdentity, BlockGeometry, usize), BlockError> {
+        let mut identify = |nsid, cns| {
+            // SAFETY: there is no outstanding request when this page is
+            // cleared. No CPU view into it survives a new submission.
+            unsafe {
+                ptr::write_bytes(scratch.virt_ptr(), 0, NVME_PAGE_SIZE);
+            }
+            let cmd = NvmeSubmissionEntry::identify(self.alloc_cid(), nsid, cns, scratch.iova());
+            self.submit_and_wait(bar, stride, cmd)
+                .map_err(|(err, _)| err)?;
+            Ok::<(), BlockError>(())
+        };
+        identify(0, NVME_IDENTIFY_CNS_CONTROLLER)?;
+        // SAFETY: the command completed with the expected phase and CID.
+        let ctrl = unsafe { &*scratch.virt_ptr().cast::<[u8; NVME_PAGE_SIZE]>() };
+        let mdts = parse_identify_controller_mdts(ctrl);
+        let mut serial = [0; 20];
+        serial.copy_from_slice(&ctrl[4..24]);
+        identify(1, NVME_IDENTIFY_CNS_NAMESPACE)?;
+        // SAFETY: the namespace command has completed on the same page.
+        let ns = unsafe { &*scratch.virt_ptr().cast::<[u8; NVME_PAGE_SIZE]>() };
+        let parsed = parse_identify_namespace(ns)?;
+        let mut namespace = [0; 24];
+        namespace.copy_from_slice(&ns[104..128]); // NGUID followed by EUI64
+        let uid_no_reuse = (ns[24] & NVME_NSFEAT_UIDREUSE) != 0;
+        let geometry = BlockGeometry::from_logical(parsed.sector_size, parsed.capacity_sectors)?;
+        let sector = geometry.sector_size() as usize;
+        let max_bytes = mdts.map_or(NVME_IO_BOUNCE_BYTES, |m| NVME_IO_BOUNCE_BYTES.min(m));
+        let aligned = max_bytes - (max_bytes % sector);
+        if aligned < sector {
+            return Err(BlockError::NotSupported);
+        }
+        Ok((
+            NvmeIdentity {
+                serial,
+                namespace,
+                uid_no_reuse,
+            },
+            geometry,
+            aligned,
+        ))
+    }
+
     fn alloc_cid(&mut self) -> u16 {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1);
@@ -391,14 +552,14 @@ impl NvmeQueuePair {
     /// phase-first volatile polling followed by an Acquire fence before reading
     /// the remaining CQE fields or DMA payload.
     ///
-    /// Returns `Err((BlockError, timed_out))` so callers immediately take the
-    /// controller offline on command timeout (preventing DMA reuse races).
+    /// Distinguish completed errors from a deadline or an unexpected CQE.
+    /// The latter two require stopping DMA before any queue reuse.
     fn submit_and_wait(
         &mut self,
         bar0_virt: u64,
         doorbell_stride: usize,
         cmd: NvmeSubmissionEntry,
-    ) -> Result<NvmeCompletionEntry, (BlockError, bool)> {
+    ) -> Result<NvmeCompletionEntry, (BlockError, CommandFailure)> {
         let expected_cid = (cmd.cdw0 >> 16) as u16;
         let sq_idx = self.sq_tail as usize;
         let sq_ptr = unsafe { (self.sq_dma.virt_ptr() as *mut NvmeSubmissionEntry).add(sq_idx) };
@@ -411,7 +572,7 @@ impl NvmeQueuePair {
         let sq_db = bar0_virt
             .checked_add(NVME_REG_DOORBELL_BASE as u64)
             .and_then(|base| base.checked_add(((2 * self.qid as usize) * doorbell_stride) as u64))
-            .ok_or((BlockError::Invalid, false))?;
+            .ok_or((BlockError::Invalid, CommandFailure::UnexpectedCompletion))?;
         unsafe {
             write_volatile(sq_db as *mut u32, self.sq_tail as u32);
         }
@@ -422,21 +583,9 @@ impl NvmeQueuePair {
         let cq_idx = self.cq_head as usize;
         let cq_ptr = unsafe { (self.cq_dma.virt_ptr() as *const NvmeCompletionEntry).add(cq_idx) };
         let status_ptr = unsafe { ptr::addr_of!((*cq_ptr).status) };
-        let mut observed_status = 0u16;
-        let mut completed = false;
-        for _ in 0..NVME_CMD_POLL_LIMIT {
-            let st = unsafe { read_volatile(status_ptr) };
-            if ((st & 1) != 0) == self.cq_phase {
-                fence(Ordering::Acquire);
-                observed_status = st;
-                completed = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !completed {
-            return Err((BlockError::Io, true));
-        }
+        let wait = RequestWait::with_deadline(REQUEST_WAIT_TIMEOUT_NS, NVME_CMD_POLL_LIMIT);
+        let observed_status =
+            wait_for_phase(wait, self.cq_phase, || unsafe { read_volatile(status_ptr) })?;
 
         let cqe = unsafe {
             NvmeCompletionEntry {
@@ -460,20 +609,20 @@ impl NvmeQueuePair {
             .and_then(|base| {
                 base.checked_add(((2 * self.qid as usize + 1) * doorbell_stride) as u64)
             })
-            .ok_or((BlockError::Invalid, false))?;
+            .ok_or((BlockError::Invalid, CommandFailure::UnexpectedCompletion))?;
         unsafe {
             write_volatile(cq_db as *mut u32, self.cq_head as u32);
         }
 
-        if cqe.cid != expected_cid {
+        if cqe.cid != expected_cid || cqe.sq_id != self.qid {
             // A mismatched completion ID means the command we submitted may
             // still be executing DMA against our shared bounce/PRP buffers;
-            // signal `needs_quiesce = true` so callers immediately offline and
+            // callers must take the namespace offline and
             // disable the controller (`CC.EN = 0`) before reusing DMA memory.
-            return Err((BlockError::Io, true));
+            return Err((BlockError::Io, CommandFailure::UnexpectedCompletion));
         }
         if !cqe.is_success() {
-            return Err((BlockError::Io, false));
+            return Err((BlockError::Io, CommandFailure::Completed));
         }
         Ok(cqe)
     }
@@ -518,6 +667,8 @@ pub struct NvmeNamespaceDevice {
     bar0_virt: u64,
     doorbell_stride: usize,
     max_chunk_bytes: usize,
+    cap: u64,
+    identity: NvmeIdentity,
     nsid: u32,
     geometry: BlockGeometry,
     online: AtomicBool,
@@ -556,30 +707,43 @@ impl NvmeNamespaceDevice {
     }
 
     fn wait_csts_rdy(bar0_virt: u64, want_ready: bool) -> Result<(), BlockError> {
-        for _ in 0..NVME_READY_POLL_LIMIT {
+        let cap = Self::reg_read64(bar0_virt, NVME_REG_CAP);
+        if cap == u64::MAX {
+            return Err(BlockError::Io);
+        }
+        let mut wait = RequestWait::with_deadline(ready_timeout_ns(cap), NVME_READY_POLL_LIMIT);
+        loop {
             let csts = Self::reg_read32(bar0_virt, NVME_REG_CSTS);
-            if want_ready && (csts & NVME_CSTS_CFS) != 0 {
+            if csts == u32::MAX || (want_ready && (csts & NVME_CSTS_CFS) != 0) {
                 return Err(BlockError::Io);
             }
             let is_ready = (csts & NVME_CSTS_RDY) != 0;
             if is_ready == want_ready {
                 return Ok(());
             }
+            if !wait.spend() {
+                return Err(BlockError::Io);
+            }
             core::hint::spin_loop();
         }
-        Err(BlockError::Io)
     }
 
     /// Disable the NVMe controller per NVMe 1.4 §7.6.1: if `CC.EN == 1` and
     /// `CSTS.RDY == 0` (controller still transitioning ready from firmware), wait
-    /// for `CSTS.RDY == 1` (unless fatal `CSTS.CFS == 1`) before clearing `CC.EN`,
-    /// then wait for `CSTS.RDY == 0`.
+    /// for `CSTS.RDY == 1` before clearing `CC.EN`, then observe `RDY == 0`.
+    /// If startup never finishes, an unchanged zero cannot prove DMA stopped.
     fn disable_controller(bar0_virt: u64) -> Result<(), BlockError> {
         let cc = Self::reg_read32(bar0_virt, NVME_REG_CC);
+        if cc == u32::MAX {
+            return Err(BlockError::Io);
+        }
         if (cc & NVME_CC_ENABLE) != 0 {
             let csts = Self::reg_read32(bar0_virt, NVME_REG_CSTS);
-            if (csts & NVME_CSTS_RDY) == 0 && (csts & NVME_CSTS_CFS) == 0 {
-                let _ = Self::wait_csts_rdy(bar0_virt, true);
+            if csts == u32::MAX {
+                return Err(BlockError::Io);
+            }
+            if (csts & NVME_CSTS_RDY) == 0 {
+                Self::wait_csts_rdy(bar0_virt, true)?;
             }
             Self::reg_write32(bar0_virt, NVME_REG_CC, cc & !NVME_CC_ENABLE);
         }
@@ -607,6 +771,80 @@ impl NvmeNamespaceDevice {
             state.quarantine_all();
             Err(BlockError::Io)
         }
+    }
+
+    // MSI-X uses its own table. The controller interrupt mask registers
+    // may only be touched here when MSI-X is disabled.
+    fn enable_controller(bar: u64, msi: Option<pcie::MsiMode>) -> Result<(), BlockError> {
+        if msi != Some(pcie::MsiMode::MsiX) {
+            Self::reg_write32(bar, NVME_REG_INTMS, u32::MAX);
+        }
+        let cc = NVME_CC_ENABLE
+            | NVME_CC_CSS_NVM
+            | NVME_CC_MPS_4K
+            | NVME_CC_AMS_RR
+            | NVME_CC_SHN_NONE
+            | NVME_CC_IOSQES_64B
+            | NVME_CC_IOCQES_16B;
+        Self::reg_write32(bar, NVME_REG_CC, cc);
+        Self::wait_csts_rdy(bar, true)?;
+        if msi == Some(pcie::MsiMode::Msi) {
+            Self::reg_write32(bar, NVME_REG_INTMC, 1);
+        }
+        Ok(())
+    }
+
+    /// One outstanding command per controller, serialized by io_state.
+    /// Never resubmit it. A failed write or flush has an unknown outcome.
+    fn handle_failure_locked(&self, state: &mut NvmeIoState, failure: CommandFailure) {
+        match failure {
+            CommandFailure::Completed => return,
+            CommandFailure::Timeout if self.recover_locked(state).is_ok() => return,
+            _ => {}
+        }
+        // Ambiguous completions and failed resets keep the original
+        // offline and quarantine path. No other submitter can enter yet.
+        let _ = self.quiesce_locked(state);
+    }
+
+    fn recover_locked(&self, state: &mut NvmeIoState) -> Result<(), BlockError> {
+        if !self.identity.supports_live_recovery() {
+            return Err(BlockError::Io);
+        }
+        let bar = self.bar0_virt;
+        let mode = state.msi.as_ref().map(MsiAllocation::mode);
+        let admin = state.admin_q.as_mut().ok_or(BlockError::Offline)?;
+        let io = state.io_q.as_mut().ok_or(BlockError::Offline)?;
+        let scratch = state.prp_list_dma.as_mut().ok_or(BlockError::Offline)?;
+        if Self::reg_read32(bar, NVME_REG_CC) & NVME_CC_ENABLE == 0 {
+            return Err(BlockError::Io);
+        }
+        Self::disable_controller(bar)?;
+        if Self::reg_read64(bar, NVME_REG_CAP) != self.cap
+            || Self::reg_read32(bar, NVME_REG_CC) & NVME_CC_ENABLE != 0
+        {
+            return Err(BlockError::Io);
+        }
+        // The old commands can no longer DMA. Reuse only the original
+        // pinned mappings and keep PCI bus mastering and the domain intact.
+        fence(Ordering::SeqCst);
+        admin.reset_disabled();
+        io.reset_disabled();
+        fence(Ordering::SeqCst);
+        admin.program_admin(bar);
+        Self::enable_controller(bar, mode)?;
+
+        // No user I/O can reference the PRP list yet. It is one full page
+        // and can serve as a temporary Identify buffer without allocating.
+        let (identity, geometry, max_bytes) =
+            admin.identify_device(bar, self.doorbell_stride, scratch)?;
+        if !self.identity.matches_for_recovery(&identity)
+            || geometry != self.geometry
+            || max_bytes < self.max_chunk_bytes
+        {
+            return Err(BlockError::Io);
+        }
+        admin.create_io_pair(bar, self.doorbell_stride, io, mode.is_some())
     }
 
     fn execute_rw_locked(
@@ -682,11 +920,8 @@ impl NvmeNamespaceDevice {
                 io_q.submit_and_wait(self.bar0_virt, self.doorbell_stride, cmd)
             };
 
-            if let Err((err, timed_out)) = io_res {
-                if timed_out {
-                    // Fail closed: prevent any subsequent I/O from touching live DMA buffers.
-                    let _ = self.quiesce_locked(state);
-                }
+            if let Err((err, failure)) = io_res {
+                self.handle_failure_locked(state, failure);
                 return Err(err);
             }
 
@@ -865,10 +1100,8 @@ impl BlockDevice for NvmeNamespaceDevice {
             let cmd = NvmeSubmissionEntry::flush(cid, self.nsid);
             io_q.submit_and_wait(self.bar0_virt, self.doorbell_stride, cmd)
         };
-        if let Err((err, timed_out)) = io_res {
-            if timed_out {
-                let _ = self.quiesce_locked(&mut state);
-            }
+        if let Err((err, failure)) = io_res {
+            self.handle_failure_locked(&mut state, failure);
             return Err(err);
         }
         Ok(())
@@ -1204,35 +1437,13 @@ fn init_nvme_controller(
     // 7. Program Admin Queue attributes & base addresses, then enable Bus Master
     // and controller (`CC.EN = 1`) only after `CSTS.RDY == 0` and fresh ASQ/ACQ
     // addresses are installed.
-    let aqa = (((qdepth as u32 - 1) & 0x0FFF) << 16) | ((qdepth as u32 - 1) & 0x0FFF);
-    NvmeNamespaceDevice::reg_write32(bar0_virt, NVME_REG_AQA, aqa);
-    NvmeNamespaceDevice::reg_write64(
-        bar0_virt,
-        NVME_REG_ASQ,
-        guard.admin_q.as_ref().unwrap().sq_dma.iova(),
-    );
-    NvmeNamespaceDevice::reg_write64(
-        bar0_virt,
-        NVME_REG_ACQ,
-        guard.admin_q.as_ref().unwrap().cq_dma.iova(),
-    );
+    guard.admin_q.as_ref().unwrap().program_admin(bar0_virt);
     if !pcie::enable_memory_and_bus_master(bdf) {
         return Err(BlockError::Io);
     }
 
-    // Mask pin/MSI interrupts before enabling controller (MSI-X is not yet active).
-    NvmeNamespaceDevice::reg_write32(bar0_virt, NVME_REG_INTMS, u32::MAX);
-
-    let cc = NVME_CC_ENABLE
-        | NVME_CC_CSS_NVM
-        | NVME_CC_MPS_4K
-        | NVME_CC_AMS_RR
-        | NVME_CC_SHN_NONE
-        | NVME_CC_IOSQES_64B
-        | NVME_CC_IOCQES_16B;
-    NvmeNamespaceDevice::reg_write32(bar0_virt, NVME_REG_CC, cc);
     guard.controller_enabled = true;
-    NvmeNamespaceDevice::wait_csts_rdy(bar0_virt, true)?;
+    NvmeNamespaceDevice::enable_controller(bar0_virt, None)?;
 
     // 8. Enable PCI MSI-X (preferred) or MSI (fallback); never write INTMC under MSI-X (NVMe 1.4 §3.1.4).
     if let Ok(alloc) = pcie::enable_device_msi(
@@ -1247,63 +1458,19 @@ fn init_nvme_controller(
         guard.msi = Some(alloc);
     }
 
-    // 9. Identify Controller (`CNS = 1`) and extract `MDTS`.
-    let identify_iova = guard.identify_dma.as_ref().unwrap().iova();
-    {
-        let admin_q = guard.admin_q.as_mut().unwrap();
-        let cid_ctrl = admin_q.alloc_cid();
-        let cmd_ctrl =
-            NvmeSubmissionEntry::identify(cid_ctrl, 0, NVME_IDENTIFY_CNS_CONTROLLER, identify_iova);
-        admin_q
-            .submit_and_wait(bar0_virt, doorbell_stride, cmd_ctrl)
-            .map_err(|(e, _)| e)?;
-    }
-    let ctrl_page =
-        unsafe { &*(guard.identify_dma.as_ref().unwrap().virt_ptr() as *const [u8; 4096]) };
-    let mdts_limit = parse_identify_controller_mdts(ctrl_page);
-
-    // 10. Identify Namespace 1 (`NSID = 1, CNS = 0`).
-    {
-        let admin_q = guard.admin_q.as_mut().unwrap();
-        let cid_ns = admin_q.alloc_cid();
-        let cmd_ns =
-            NvmeSubmissionEntry::identify(cid_ns, 1, NVME_IDENTIFY_CNS_NAMESPACE, identify_iova);
-        admin_q
-            .submit_and_wait(bar0_virt, doorbell_stride, cmd_ns)
-            .map_err(|(e, _)| e)?;
-    }
-    let ns_page =
-        unsafe { &*(guard.identify_dma.as_ref().unwrap().virt_ptr() as *const [u8; 4096]) };
-    let ns_geom = parse_identify_namespace(ns_page)?;
-    let geometry = BlockGeometry::from_logical(ns_geom.sector_size, ns_geom.capacity_sectors)?;
-    let sector_size = geometry.sector_size() as usize;
-    let raw_max_chunk = mdts_limit
-        .map(|m| NVME_IO_BOUNCE_BYTES.min(m))
-        .unwrap_or(NVME_IO_BOUNCE_BYTES);
-    let max_chunk_bytes = raw_max_chunk - (raw_max_chunk % sector_size);
-    if max_chunk_bytes < sector_size {
-        return Err(BlockError::NotSupported);
-    }
-
-    // 11. Create I/O Completion Queue 1 & Submission Queue 1.
-    let irq_enable = guard.msi.is_some();
-    let io_cq_iova = guard.io_q.as_ref().unwrap().cq_dma.iova();
-    let io_sq_iova = guard.io_q.as_ref().unwrap().sq_dma.iova();
-    {
-        let admin_q = guard.admin_q.as_mut().unwrap();
-        let cid_cq = admin_q.alloc_cid();
-        let cmd_cq =
-            NvmeSubmissionEntry::create_io_cq(cid_cq, 1, qdepth as u16, io_cq_iova, 0, irq_enable);
-        admin_q
-            .submit_and_wait(bar0_virt, doorbell_stride, cmd_cq)
-            .map_err(|(e, _)| e)?;
-
-        let cid_sq = admin_q.alloc_cid();
-        let cmd_sq = NvmeSubmissionEntry::create_io_sq(cid_sq, 1, qdepth as u16, 1, io_sq_iova);
-        admin_q
-            .submit_and_wait(bar0_virt, doorbell_stride, cmd_sq)
-            .map_err(|(e, _)| e)?;
-    }
+    // 9-11. Keep discovery and recovery on the same command sequence.
+    let admin = guard.admin_q.as_mut().unwrap();
+    let (identity, geometry, max_chunk_bytes) = admin.identify_device(
+        bar0_virt,
+        doorbell_stride,
+        guard.identify_dma.as_mut().unwrap(),
+    )?;
+    admin.create_io_pair(
+        bar0_virt,
+        doorbell_stride,
+        guard.io_q.as_ref().unwrap(),
+        guard.msi.is_some(),
+    )?;
 
     let charge_bytes = arc_charge_bytes::<NvmeNamespaceDevice>().map_err(|_| BlockError::NoMem)?;
     let reservation =
@@ -1329,6 +1496,8 @@ fn init_nvme_controller(
         bar0_virt,
         doorbell_stride,
         max_chunk_bytes,
+        cap,
+        identity,
         nsid: 1,
         geometry,
         online: AtomicBool::new(false),
@@ -1391,6 +1560,93 @@ fn init_nvme_controller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvme_phase_wait_uses_elapsed_time_and_fallback_only_before_clock() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        fn now() -> u64 {
+            NOW.load(Ordering::Relaxed)
+        }
+        let start = || RequestWait::new(Some(now), REQUEST_WAIT_TIMEOUT_NS, NVME_CMD_POLL_LIMIT);
+        NOW.store(0, Ordering::Relaxed);
+        let mut polls = 0;
+        let mut cqe = NvmeCompletionEntry {
+            dw0: 0,
+            dw1: 0,
+            sq_head: 1,
+            sq_id: 1,
+            cid: 1,
+            status: 0,
+        };
+        let status = wait_for_phase(start(), true, || {
+            polls += 1;
+            if polls == NVME_CMD_POLL_LIMIT {
+                NOW.store(10_000_000_000, Ordering::Relaxed);
+            }
+            if polls > NVME_CMD_POLL_LIMIT + 4096 {
+                cqe.status = 1;
+            }
+            cqe.status
+        });
+        assert_eq!(status, Ok(1));
+        assert!(polls > NVME_CMD_POLL_LIMIT);
+        let mut steps = 0;
+        let expired = wait_for_phase(start(), false, || {
+            steps += 1;
+            NOW.store(40_000_000_000, Ordering::Relaxed);
+            cqe.status
+        });
+        assert_eq!(expired, Err((BlockError::Io, CommandFailure::Timeout)));
+        assert_eq!(steps, crate::request_wait::REQUEST_WAIT_CLOCK_CHECK_STRIDE);
+        let mut early = 0;
+        assert!(wait_for_phase(
+            RequestWait::new(None, REQUEST_WAIT_TIMEOUT_NS, 3),
+            false,
+            || {
+                early += 1;
+                1
+            }
+        )
+        .is_err());
+        assert_eq!(early, 3);
+    }
+
+    #[test]
+    fn nvme_ready_deadline_follows_cap_and_rejects_controller_fatal() {
+        assert_eq!(ready_timeout_ns(0), 500_000_000);
+        assert_eq!(ready_timeout_ns((12 << 24) | 0xffff), 6_000_000_000);
+        assert_eq!(ready_timeout_ns(255 << 24), 127_500_000_000);
+        // An aligned scratch register bank is sufficient for immediate
+        // transitions. These tests never map or touch a PCI controller.
+        let mut registers = [0u64; 8];
+        let bar = registers.as_mut_ptr() as u64;
+        NvmeNamespaceDevice::reg_write64(bar, NVME_REG_CAP, 1 << 24);
+        assert_eq!(NvmeNamespaceDevice::wait_csts_rdy(bar, false), Ok(()));
+        NvmeNamespaceDevice::reg_write32(bar, NVME_REG_CSTS, NVME_CSTS_RDY);
+        assert_eq!(NvmeNamespaceDevice::wait_csts_rdy(bar, true), Ok(()));
+        NvmeNamespaceDevice::reg_write32(bar, NVME_REG_CSTS, NVME_CSTS_CFS | NVME_CSTS_RDY);
+        assert_eq!(
+            NvmeNamespaceDevice::wait_csts_rdy(bar, true),
+            Err(BlockError::Io)
+        );
+        // RDY already clear on an enabled, failed controller is not a
+        // disable acknowledgment. The reuse path must stop before reset.
+        NvmeNamespaceDevice::reg_write32(bar, NVME_REG_CC, NVME_CC_ENABLE);
+        NvmeNamespaceDevice::reg_write32(bar, NVME_REG_CSTS, NVME_CSTS_CFS);
+        assert_eq!(
+            NvmeNamespaceDevice::disable_controller(bar),
+            Err(BlockError::Io)
+        );
+        assert_eq!(
+            NvmeNamespaceDevice::reg_read32(bar, NVME_REG_CC),
+            NVME_CC_ENABLE
+        );
+        NvmeNamespaceDevice::reg_write64(bar, NVME_REG_CAP, u64::MAX);
+        assert_eq!(
+            NvmeNamespaceDevice::wait_csts_rdy(bar, false),
+            Err(BlockError::Io)
+        );
+    }
 
     #[test]
     fn nvme_sqe_and_cqe_layout_and_status_decoding() {
@@ -1460,6 +1716,64 @@ mod tests {
         assert_eq!(parse_identify_controller_mdts(&ctrl), None);
         ctrl[77] = 2;
         assert_eq!(parse_identify_controller_mdts(&ctrl), Some(16384));
+
+        // Live recovery identity checks must fail closed on all-zero namespace
+        // identity (NGUID/EUI-64), blank controller serial, or missing
+        // NSFEAT.UIDREUSE non-reuse guarantee.
+        let mut valid_serial = [b' '; 20];
+        valid_serial[..6].copy_from_slice(b"SN1234");
+        let mut valid_ns = [0u8; 24];
+        valid_ns[0] = 0xAB; // NGUID non-zero
+
+        let no_ns_id = NvmeIdentity {
+            serial: valid_serial,
+            namespace: [0u8; 24],
+            uid_no_reuse: true,
+        };
+        assert!(!no_ns_id.supports_live_recovery());
+        assert!(!no_ns_id.matches_for_recovery(&no_ns_id));
+
+        let reusable_id = NvmeIdentity {
+            serial: valid_serial,
+            namespace: valid_ns,
+            uid_no_reuse: false,
+        };
+        assert!(!reusable_id.supports_live_recovery());
+        assert!(!reusable_id.matches_for_recovery(&reusable_id));
+
+        let blank_serial = NvmeIdentity {
+            serial: [b' '; 20],
+            namespace: valid_ns,
+            uid_no_reuse: true,
+        };
+        assert!(!blank_serial.supports_live_recovery());
+        assert!(!blank_serial.matches_for_recovery(&blank_serial));
+
+        let zero_serial = NvmeIdentity {
+            serial: [0u8; 20],
+            namespace: valid_ns,
+            uid_no_reuse: true,
+        };
+        assert!(!zero_serial.supports_live_recovery());
+
+        let valid = NvmeIdentity {
+            serial: valid_serial,
+            namespace: valid_ns,
+            uid_no_reuse: true,
+        };
+        assert!(valid.supports_live_recovery());
+        assert!(valid.matches_for_recovery(&valid));
+        assert!(!valid.matches_for_recovery(&reusable_id));
+
+        let mut eui64_only = NvmeIdentity {
+            serial: valid_serial,
+            namespace: [0u8; 24],
+            uid_no_reuse: true,
+        };
+        eui64_only.namespace[23] = 0x01; // EUI-64 non-zero
+        assert!(eui64_only.supports_live_recovery());
+        assert!(eui64_only.matches_for_recovery(&eui64_only));
+        assert!(!valid.matches_for_recovery(&eui64_only));
     }
 
     #[test]

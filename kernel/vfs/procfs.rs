@@ -998,6 +998,10 @@ impl Inode for ProcSelfSymlink {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         // Use namespace-local PID for symlink target display.
         let target = format!("{}", self.display_pid());
@@ -1101,6 +1105,10 @@ impl Inode for ProcThreadSelfSymlink {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -1418,6 +1426,10 @@ impl Inode for ProcPidDirInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         // Path traversal stats every intermediate directory before looking up
         // its final component.  A map-authorized parent therefore needs the
@@ -1546,6 +1558,10 @@ impl Inode for ProcPidIdMapInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -1686,6 +1702,10 @@ impl Inode for ProcPidStatusInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -2012,6 +2032,10 @@ impl Inode for ProcPidExeInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -2248,6 +2272,10 @@ impl Inode for ProcPidNsDirInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid, unmapped) = get_process_owner_info(&process)?;
@@ -2369,6 +2397,10 @@ impl Inode for ProcPidNsEntryInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -2534,6 +2566,10 @@ impl Inode for ProcPidCmdlineInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid, unmapped) = get_process_owner_info(&process)?;
@@ -2616,6 +2652,10 @@ impl Inode for ProcPidStatInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid, unmapped) = get_process_owner_info(&process)?;
@@ -2688,6 +2728,10 @@ impl Inode for ProcPidMapsInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -2775,6 +2819,10 @@ impl Inode for ProcPidMemInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid, unmapped) = get_process_owner_info(&process)?;
@@ -2856,6 +2904,10 @@ impl Inode for ProcPidMemOpenInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -2962,6 +3014,10 @@ impl Inode for ProcPidFdDirInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -3100,6 +3156,10 @@ impl Inode for ProcPidFdSymlink {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -3254,6 +3314,10 @@ impl Inode for ProcPidTimensOffsetsInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -3380,6 +3444,10 @@ impl Inode for ProcPidFdInfoDirInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid, unmapped) = get_process_owner_info(&process)?;
@@ -3478,6 +3546,10 @@ impl Inode for ProcPidFdInfoEntryInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let (exists, ns_creds, target_tgid, user_ns) =
             authorize_proc_ptrace_read(&self.identity, |target| {
@@ -3570,6 +3642,10 @@ impl Inode for ProcPidSmapsInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid, unmapped) = get_process_owner_info(&process)?;
@@ -3640,6 +3716,10 @@ impl Inode for ProcPidMountinfoInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -3713,6 +3793,10 @@ impl Inode for ProcPidCgroupInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -3777,6 +3861,10 @@ impl Inode for ProcPidLimitsInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -3888,6 +3976,10 @@ impl Inode for ProcPidTaskDirInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -3995,6 +4087,10 @@ impl Inode for ProcTaskTidDirInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.task.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -4478,6 +4574,10 @@ impl Inode for ProcPidCommInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -4525,7 +4625,9 @@ impl Inode for ProcPidCommInode {
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let caller = get_current_pid();
-        if caller != self.identity.pid && !kernel_core::current_is_host_root() {
+        if caller != self.identity.pid
+            && !kernel_core::process::current_has_root_cap(kernel_core::process::CAP_SYS_PTRACE)
+        {
             return Err(FsError::PermDenied);
         }
         let trimmed = match data.iter().position(|&b| b == b'\n' || b == 0) {
@@ -4567,6 +4669,10 @@ impl Inode for ProcPidSetgroupsInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -4698,6 +4804,10 @@ impl Inode for ProcPidOomScoreAdjInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -4741,8 +4851,9 @@ impl Inode for ProcPidOomScoreAdjInode {
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let is_self_group = is_same_thread_group(self.identity.pid, &process);
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_RESOURCE,
+        );
         let (target_uid, _, target_unmapped) = get_process_owner_info(&process)?;
         let same_owner = !target_unmapped && kernel_core::current_host_euid() == Some(target_uid);
         if !is_self_group && !is_priv && !same_owner {
@@ -5019,8 +5130,9 @@ impl Inode for ProcUtsSysctlInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -5964,6 +6076,10 @@ impl Inode for ProcPidPathLinkInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -6036,6 +6152,10 @@ impl Inode for ProcPidEnvironInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -6136,6 +6256,10 @@ impl Inode for ProcPidAttrDirInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let (uid, gid) = get_process_owner(&process)?;
@@ -6218,6 +6342,10 @@ impl Inode for ProcPidAttrFileInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -8318,8 +8446,9 @@ impl Inode for ProcSysVmOvercommitInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -8475,8 +8604,9 @@ impl Inode for ProcSysVmSwappinessInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -8589,8 +8719,9 @@ impl Inode for ProcSysVmDirtyInode {
     }
 
     fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_ADMIN,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -9097,10 +9228,11 @@ impl Inode for ProcPressureFileInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        // Linux `psi_fop_write` requires CAP_SYS_RESOURCE (mapped to host root / ADMIN),
+        // Pressure triggers require initial-namespace CAP_SYS_RESOURCE or ADMIN,
         // offset == 0, and bounded payload size.
-        let is_priv = kernel_core::current_is_host_root()
-            || kernel_core::current_has_cap_rights(kernel_core::CapRights::ADMIN);
+        let is_priv = kernel_core::process::current_has_root_cap_or_admin(
+            kernel_core::process::CAP_SYS_RESOURCE,
+        );
         if !is_priv {
             return Err(FsError::PermDenied);
         }
@@ -11712,6 +11844,23 @@ mod id_map_tests {
         assert_eq!(inode.write_at(0, &[]), Err(FsError::Invalid));
         let oversized = alloc::vec![b'0'; user_namespace::MAX_MAPPING_TEXT_BYTES + 1];
         assert_eq!(inode.write_at(0, &oversized), Err(FsError::Invalid));
+        // Dynamic procfs inodes expose their process generation to Landlock so
+        // PID reuse cannot match a rule pinned to an earlier process instance.
+        assert_eq!(inode.landlock_generation(), Some(inode.identity.generation));
+        let mut recycled_identity = inode.identity.clone();
+        recycled_identity.generation = recycled_identity.generation.wrapping_add(1);
+        let dir_old = ProcPidDirInode {
+            fs_id: inode.fs_id,
+            identity: inode.identity.clone(),
+            _heap_charge: None,
+        };
+        let dir_new = ProcPidDirInode {
+            fs_id: inode.fs_id,
+            identity: recycled_identity,
+            _heap_charge: None,
+        };
+        assert_eq!(dir_old.ino(), dir_new.ino());
+        assert_ne!(dir_old.landlock_generation(), dir_new.landlock_generation());
     }
 
     #[test]

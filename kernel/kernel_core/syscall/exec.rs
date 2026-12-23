@@ -9,9 +9,20 @@ pub(super) struct ExecSetidTransition {
     pub(super) new_egid: Option<u32>,
 }
 
+/// Called with the current PCB locked after the group drain. CLONE_FS can
+/// outlive a thread group and is independent of file table sharing. Treat
+/// even a temporary extra reference as shared, as in unshare and setns.
+pub(super) fn suppress_exec_setid(
+    fs: &Arc<crate::fs_context::FsContextHandle>,
+    no_new_privs: bool,
+    unprivileged_tracer: bool,
+) -> bool {
+    no_new_privs || unprivileged_tracer || Arc::strong_count(fs) > 1
+}
+
 /// Pure POSIX/Linux setuid/setgid exec transition policy.
 ///
-/// Honors `no_new_privs` (suppresses all S_ISUID/S_ISGID elevation), computes
+/// Honors suppression of both S_ISUID and S_ISGID changes, computes
 /// post-exec `StackCreds` (setting `AT_SECURE = 1` whenever effective IDs change
 /// or differ from real IDs), and returns `Some(ExecSetidTransition)` whenever
 /// the exec must mutate the process's `SharedCredentials` at commit time.
@@ -22,14 +33,14 @@ pub(super) fn compute_exec_setid_transition(
     egid: u32,
     mapped_setuid: Option<u32>,
     mapped_setgid: Option<u32>,
-    no_new_privs: bool,
+    suppress_setid: bool,
 ) -> (crate::user_stack::StackCreds, Option<ExecSetidTransition>) {
-    let new_euid = if no_new_privs {
+    let new_euid = if suppress_setid {
         euid
     } else {
         mapped_setuid.unwrap_or(euid)
     };
-    let new_egid = if no_new_privs {
+    let new_egid = if suppress_setid {
         egid
     } else {
         mapped_setgid.unwrap_or(egid)
@@ -1387,14 +1398,17 @@ pub(super) fn exec_from_bytes(
     // =========================================================================
 
     // Resolve any setuid/setgid transition (honoring `no_new_privs`,
-    // unprivileged ptrace attachment serialized via `exec_in_progress`, and
+    // shared fs state, ptrace attachment serialized via `exec_in_progress`, and
     // user-namespace ID mapping) and snapshot post-exec credentials for
     // AT_UID/EUID/GID/EGID/SECURE under a scoped lock released before stack build.
     let (stack_creds, pending_exec_creds) = {
         let proc = process.lock();
         let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-        let suppress_setid = proc.seccomp_state.no_new_privs
-            || (proc.tracer_pid.is_some() && !proc.ptrace_privileged_attach);
+        let suppress_setid = suppress_exec_setid(
+            &proc.fs,
+            proc.seccomp_state.no_new_privs,
+            proc.tracer_pid.is_some() && !proc.ptrace_privileged_attach,
+        );
         let mapped_suid = if suppress_setid {
             None
         } else {
