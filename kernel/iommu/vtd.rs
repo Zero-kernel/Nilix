@@ -2668,7 +2668,8 @@ impl VtdUnit {
             return Err(IommuError::NotInitialized);
         }
 
-        if !context_already_cleared {
+        let mut cleared_fpd = false;
+        if !context_already_cleared || previous_state == AttachmentState::FaultQuarantined {
             // Locate and validate the hardware context before the point of no
             // return. Structural inconsistency is itself ambiguous and poisonable.
             let root_phys = self.root_table_phys.load(Ordering::Acquire);
@@ -2714,6 +2715,21 @@ impl VtdUnit {
                         entry as *const ContextEntry as *const u8,
                         size_of::<ContextEntry>(),
                     );
+                } else if entry.is_fpd() {
+                    // Explicit detach after BME disable retires fault-quarantine
+                    // silencing (`FPD=1`) back to a clean absent context (`P=0, FPD=0`)
+                    // so any unexpected DMA from a detached device still reports an
+                    // initial context-not-present fault (reason 2) and re-quarantines.
+                    unsafe {
+                        write_volatile(&mut entry.lo, ContextEntry::empty().lo);
+                        core::sync::atomic::fence(Ordering::Release);
+                        write_volatile(&mut entry.hi, 0);
+                    }
+                    self.flush_cache_if_needed(
+                        entry as *const ContextEntry as *const u8,
+                        size_of::<ContextEntry>(),
+                    );
+                    cleared_fpd = true;
                 }
             }
             // An absent root/context entry is already in the cleared disposition;
@@ -2725,7 +2741,12 @@ impl VtdUnit {
         // Cache commands are retryable after a prior timeout once the command
         // register becomes idle. Run both and retain ClearedNeedsFlush on any
         // ambiguous acknowledgement.
-        let context_result = self.invalidate_context_device_raw(domain_id, device);
+        let mut context_result = self.invalidate_context_device_raw(domain_id, device);
+        if cleared_fpd && context_result.is_ok() {
+            // Quarantine wrote `hi = 0` (`did = 0`) with `FPD = 1`; retire any
+            // caching-mode context entry tagged with `did = 0` as well.
+            context_result = self.invalidate_context_device_raw(0, device);
+        }
         let iotlb_result = self.invalidate_iotlb_domain_raw(domain_id);
         if let Some(AttachmentState::Poisoned(disposition)) =
             detach_completion_state(context_result.is_ok(), iotlb_result.is_ok())
