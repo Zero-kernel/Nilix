@@ -899,6 +899,14 @@ impl FileState {
     }
 
     #[inline]
+    fn allocated_pages_in_range(&self, start_page: u64, end_page: u64) -> u64 {
+        if start_page >= end_page {
+            return 0;
+        }
+        self.pages.range(start_page..end_page).count() as u64
+    }
+
+    #[inline]
     fn page_target_len(page_idx: u64, total_len: u64) -> usize {
         let start = page_idx.saturating_mul(RAMFS_PAGE_SIZE as u64);
         total_len.saturating_sub(start).min(RAMFS_PAGE_SIZE as u64) as usize
@@ -1378,6 +1386,14 @@ impl FileState {
     #[inline]
     fn has_page(&self, page_idx: u64) -> bool {
         self.pages.contains_key(&page_idx)
+    }
+
+    #[inline]
+    fn allocated_pages_in_range(&self, start_page: u64, end_page: u64) -> u64 {
+        if start_page >= end_page {
+            return 0;
+        }
+        self.pages.range(start_page..end_page).count() as u64
     }
 
     #[inline]
@@ -2483,6 +2499,10 @@ pub struct RamFsInode {
     has_cached_pages: AtomicBool,
     /// Serialize shared PTE publication with removal of charged file pages.
     mmap_invalidate: spin::Mutex<()>,
+    /// Page index provisionally allocated by an in-flight `mmap_prepare_fault`
+    /// (`u64::MAX` when none). Serialized by `mmap_invalidate` and cleared on
+    /// commit, rollback, or any concurrent `write_at`/`fallocate` covering it.
+    provisional_fault_page: AtomicU64,
     /// Number of live writable `MAP_SHARED` mappings on this inode (all RamFS
     /// files, not just memfds) so `ExecImageCache` stays coherent across direct
     /// userspace stores.
@@ -2628,23 +2648,93 @@ impl RamFsInode {
         mut first: u64,
         end: u64,
     ) -> Result<Option<spin::MutexGuard<'_, ()>>, FsError> {
+        const MAX_INVALIDATE_RETRIES: usize = 64;
         let Some(lock) = self.mmap_fault_lock() else {
             return Ok(None);
         };
         if first >= end {
             return Ok(None);
         }
-        let guard = lock.try_lock().ok_or(FsError::Again)?;
+        let mut guard = None;
+        for _ in 0..MAX_INVALIDATE_RETRIES {
+            if let Some(g) = lock.try_lock() {
+                guard = Some(g);
+                break;
+            }
+            kernel_core::scheduler_hook::cond_resched();
+        }
+        let guard = guard.ok_or(FsError::Again)?;
         if self.has_cached_pages.load(Ordering::Acquire) {
             while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, first, end - 1) {
-                first = page.index + 1;
-                // The walk returns an Arc, not a get()/put() pin.
-                if !kernel_core::fork::invalidate_shared_file_page(&page) {
+                let mut revoked = false;
+                for _ in 0..MAX_INVALIDATE_RETRIES {
+                    // The walk returns an Arc, not a get()/put() pin.
+                    if kernel_core::fork::invalidate_shared_file_page(&page) {
+                        revoked = true;
+                        break;
+                    }
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+                if !revoked {
                     return Err(FsError::Again);
                 }
+                first = page.index + 1;
             }
         }
         Ok(Some(guard))
+    }
+
+    /// Phase 2 of discard: after `truncate`/`punch_hole` commits and zeroes
+    /// discarded pages (while `mmap_invalidate` is still held), release any
+    /// `SharedFilePages` owner pins and evict the now-clean pages from
+    /// `PAGE_CACHE` so their physical frames are immediately reclaimable.
+    fn release_discarded_mmap_pages(&self, mut first: u64, end: u64) {
+        if first >= end
+            || self.mount_quota.is_none()
+            || !self.has_cached_pages.load(Ordering::Acquire)
+            || self.cache_id == 0
+        {
+            return;
+        }
+        let range_first = first;
+        while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, first, end - 1) {
+            #[cfg(any(test, feature = "host_harness"))]
+            {
+                for _ in 0..64 {
+                    if kernel_core::fork::release_discarded_shared_file_page(&page) {
+                        break;
+                    }
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+            }
+            #[cfg(not(any(test, feature = "host_harness")))]
+            {
+                // `unmap_vma_pt_range` never acquires `mmap_invalidate`, so waiting
+                // for an in-flight unmap to finish its `PAGE_REF_COUNT.release` is
+                // deadlock-free and prevents abandoning a discarded frame pin.
+                while !kernel_core::fork::release_discarded_shared_file_page(&page) {
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+            }
+            first = page.index + 1;
+        }
+        let _ = mm::PAGE_CACHE.invalidate_range(self.cache_id, range_first, end - 1);
+    }
+
+    /// Mark any provisional shared-fault page covered by `[start_pg, end_pg)`
+    /// as permanently claimed by a concurrent `write_at`/`fallocate` so a
+    /// failing fault never rolls back user data or a successful preallocation.
+    #[inline]
+    fn claim_provisional_fault_range(&self, start_pg: u64, end_pg: u64) {
+        let prov = self.provisional_fault_page.load(Ordering::Acquire);
+        if prov != u64::MAX && prov >= start_pg && prov < end_pg {
+            let _ = self.provisional_fault_page.compare_exchange(
+                prov,
+                u64::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 
     /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate or punch-hole.
@@ -2742,6 +2832,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -2805,6 +2896,7 @@ impl RamFsInode {
             cache_id,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -2860,6 +2952,7 @@ impl RamFsInode {
             cache_id,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(meta),
@@ -3222,6 +3315,7 @@ impl RamFsInode {
             cache_id,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3275,6 +3369,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3325,6 +3420,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3386,6 +3482,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3454,6 +3551,7 @@ impl RamFsInode {
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
+            provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3752,52 +3850,6 @@ fn rename_decide(
     }
 }
 
-/// Does the directory `root` CONTAIN `target_ino` in its subtree (or IS it
-/// `target_ino`)? Iterative DFS holding AT MOST ONE `entries` read-lock at a time
-/// (snapshot-clone the child Arcs, DROP the lock, then descend) so it never lock-couples /
-/// ABBAs with create/unlink (each takes a single parent write). ino-based: inos are unique
-/// within the fs and never reused (`next_ino` is checked_add), so there is no ABA. Called
-/// UNDER RAMFS_TOPOLOGY_LOCK (all topology mutators quiescent) to reject moving a
-/// directory under its own subtree, which
-/// would commit a mutual `Arc<RamFsInode>` cycle detached from root. Fails CLOSED to NoSpace
-/// on heap exhaustion (a rename failing on genuine OOM is acceptable — never a panic, never a
-/// false negative that would let the cycle through).
-fn dir_subtree_contains_ino(root: &Arc<RamFsInode>, target_ino: u64) -> Result<bool, FsError> {
-    if root.ino() == target_ino {
-        return Ok(true);
-    }
-    let mut stack: alloc::vec::Vec<Arc<RamFsInode>> = alloc::vec::Vec::new();
-    stack.try_reserve(1).map_err(|_| FsError::NoMem)?;
-    stack.push(root.clone());
-    while let Some(node) = stack.pop() {
-        // Snapshot this directory's children under a TRANSIENT read, then drop the lock before
-        // descending (so at most one entries read is ever held).
-        let children: alloc::vec::Vec<Arc<RamFsInode>> = match node.dir_entries() {
-            Some(entries) => {
-                let guard = entries.read();
-                let mut v: alloc::vec::Vec<Arc<RamFsInode>> = alloc::vec::Vec::new();
-                v.try_reserve(guard.entries.len())
-                    .map_err(|_| FsError::NoMem)?;
-                for child in guard.entries.values() {
-                    v.push(child.target().clone());
-                }
-                v // guard dropped here
-            }
-            None => continue,
-        };
-        for child in children {
-            if child.ino() == target_ino {
-                return Ok(true);
-            }
-            if child.dir_entries().is_some() {
-                stack.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                stack.push(child);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// Post-commit nlink / timestamp fixups (separate `meta` locks; run AFTER the spanning
 /// `entries` guard(s) are released — lock order is always entries -> meta).
 fn rename_apply_accounting(
@@ -3905,6 +3957,7 @@ impl RamFsInode {
                     }
 
                     // Write data at EOF
+                    self.claim_provisional_fault_range(start_pg, end_pg);
                     self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
                     state.write_slice(offset, data_in);
                     state.len = required_len;
@@ -4885,6 +4938,7 @@ impl Inode for RamFsInode {
                     }
 
                     // Write data across 4 KiB sparse pages (in-place, no allocation)
+                    self.claim_provisional_fault_range(start_pg, end_pg);
                     self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
                     state.write_slice(offset, data_in);
                     if required_len > current_len {
@@ -4963,8 +5017,19 @@ impl Inode for RamFsInode {
                     return Err(FsError::Invalid);
                 }
 
-                let _invalidation =
-                    self.invalidate_mmap_pages(len.div_ceil(RAMFS_PAGE_SIZE as u64), u64::MAX)?;
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    let cur_len = state_lock.read().len();
+                    if len < cur_len && (seals & F_SEAL_SHRINK) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                    if len > cur_len && (seals & F_SEAL_GROW) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+
+                let first_discarded = len.div_ceil(RAMFS_PAGE_SIZE as u64);
+                let _invalidation = self.invalidate_mmap_pages(first_discarded, u64::MAX)?;
                 let mut state = loop {
                     let guard = state_lock.write();
                     let old_len = guard.len();
@@ -5016,6 +5081,13 @@ impl Inode for RamFsInode {
                 meta.mtime = now;
                 meta.ctime = now;
                 self.cached_write_ms.store(u64::MAX, Ordering::Release);
+                drop(meta);
+                drop(state);
+
+                if len < old_len {
+                    let last_discarded = old_len.div_ceil(RAMFS_PAGE_SIZE as u64);
+                    self.release_discarded_mmap_pages(first_discarded, last_discarded);
+                }
 
                 Ok(())
             }
@@ -5057,11 +5129,16 @@ impl Inode for RamFsInode {
                 if charge_cgroup_id != 0 && !punch_hole && len > 0 {
                     self.ensure_registered_for_cgroup_reparent()?;
                 }
+                if let Some(ref seal_lock) = self.memfd_seals {
+                    let seals = seal_lock.lock().seals;
+                    if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                        return Err(FsError::NotPermitted);
+                    }
+                }
+                let punch_first = offset.div_ceil(RAMFS_PAGE_SIZE as u64);
+                let punch_end = end_u64 / RAMFS_PAGE_SIZE as u64;
                 let _invalidation = if punch_hole {
-                    self.invalidate_mmap_pages(
-                        offset.div_ceil(RAMFS_PAGE_SIZE as u64),
-                        end_u64 / RAMFS_PAGE_SIZE as u64,
-                    )?
+                    self.invalidate_mmap_pages(punch_first, punch_end)?
                 } else {
                     None
                 };
@@ -5147,6 +5224,7 @@ impl Inode for RamFsInode {
                             self.mount_quota.as_deref(),
                             charge_cgroup_id,
                         )?;
+                        self.claim_provisional_fault_range(start_pg, end_pg);
                         let pages_after = state.allocated_pages();
                         if pages_after != pages_before {
                             self.allocated_pages
@@ -5179,6 +5257,9 @@ impl Inode for RamFsInode {
                     self.cached_write_ms.store(u64::MAX, Ordering::Release);
                 }
                 drop(state);
+                if punch_hole {
+                    self.release_discarded_mmap_pages(punch_first, punch_end);
+                }
                 if grew_pages {
                     self.ensure_registered_for_swap();
                 }
@@ -5334,7 +5415,7 @@ impl Inode for RamFsInode {
             .then_some(&self.mmap_invalidate)
     }
 
-    fn mmap_prepare_fault(&self, index: u64) -> Result<(), FsError> {
+    fn mmap_prepare_fault(&self, index: u64) -> Result<bool, FsError> {
         let NodeKind::File { state } = &self.kind else {
             return Err(FsError::NotSupported);
         };
@@ -5352,15 +5433,100 @@ impl Inode for RamFsInode {
         // The sparse file page is the single quota record. A second alias,
         // an ordinary write or later writeback must not charge it again.
         if file.has_page(index) {
-            return Ok(());
+            return Ok(false);
         }
         file.ensure_pages_allocated(index, index + 1, self.mount_quota.as_deref(), cgroup)?;
         self.allocated_pages
             .store(file.allocated_pages() as u64, Ordering::Release);
+        self.provisional_fault_page.store(index, Ordering::Release);
         self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
         drop(file);
         self.ensure_registered_for_swap();
+        Ok(true)
+    }
+
+    fn mmap_check_fault_range(&self, start_page: u64, page_count: usize) -> Result<(), FsError> {
+        if page_count == 0 {
+            return Ok(());
+        }
+        let NodeKind::File { state } = &self.kind else {
+            return Err(FsError::NotSupported);
+        };
+        let end_page = start_page
+            .checked_add(page_count as u64)
+            .ok_or(FsError::Invalid)?;
+        let last_offset = (end_page - 1)
+            .checked_mul(RAMFS_PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let file = state.read();
+        if last_offset >= file.len() {
+            return Err(FsError::Invalid);
+        }
+        let max_pages = runtime_max_file_size() / RAMFS_PAGE_SIZE;
+        let span = end_page - start_page;
+        let present = file.allocated_pages_in_range(start_page, end_page);
+        let missing =
+            usize::try_from(span.saturating_sub(present)).map_err(|_| FsError::NoSpace)?;
+        if file
+            .allocated_pages()
+            .checked_add(missing)
+            .is_none_or(|t| t > max_pages)
+        {
+            return Err(FsError::NoSpace);
+        }
+        if let Some(ref quota) = self.mount_quota {
+            let needed = missing
+                .checked_mul(RAMFS_PAGE_SIZE)
+                .ok_or(FsError::NoSpace)?;
+            if quota
+                .used_bytes
+                .load(Ordering::Acquire)
+                .checked_add(needed)
+                .is_none_or(|total| total > quota.max_bytes)
+            {
+                return Err(FsError::NoSpace);
+            }
+        }
         Ok(())
+    }
+
+    fn mmap_finish_fault(&self, index: u64, commit: bool) {
+        if commit {
+            let _ = self.provisional_fault_page.compare_exchange(
+                index,
+                u64::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return;
+        }
+        let NodeKind::File { state } = &self.kind else {
+            return;
+        };
+        let Some(offset) = index.checked_mul(RAMFS_PAGE_SIZE as u64) else {
+            return;
+        };
+        let Some(end) = offset.checked_add(RAMFS_PAGE_SIZE as u64) else {
+            return;
+        };
+        let mut file = state.write();
+        // Preserve the page if a concurrent write_at/fallocate claimed it
+        // after `mmap_prepare_fault` allocated this empty slot.
+        if self
+            .provisional_fault_page
+            .compare_exchange(index, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+        let (_, dropped_swapped) = file.punch_hole(offset, end, self.mount_quota.as_deref());
+        self.allocated_pages
+            .store(file.allocated_pages() as u64, Ordering::Release);
+        if dropped_swapped > 0 {
+            self.swapped_pages
+                .fetch_sub(dropped_swapped, Ordering::AcqRel);
+        }
     }
 
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
@@ -5830,6 +5996,54 @@ impl RamFs {
     ) -> Result<Arc<RamFsInode>, FsError> {
         let ino = self.alloc_ino()?;
         RamFsInode::new_memfd(self.fs_id, ino, allow_sealing, noexec_seal, uid, gid)
+    }
+
+    /// Check a directory move under RAMFS_TOPOLOGY_LOCK, before locking
+    /// either parent's entries. Only the destination's ancestry matters.
+    /// Return the number of parent links traversed for regression checks.
+    fn check_directory_move(
+        &self,
+        moved: &RamFsInode,
+        destination: &RamFsInode,
+    ) -> Result<usize, FsError> {
+        if moved.fs_id != self.fs_id {
+            return Err(FsError::CrossDev);
+        }
+        let mut current = destination
+            .self_weak
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(FsError::NotFound)?;
+        let mut checkpoint = current.clone();
+        let mut hops = 0usize;
+        loop {
+            if core::ptr::eq(moved, current.as_ref()) {
+                return Err(FsError::Invalid);
+            }
+            if Arc::ptr_eq(&current, &self.root) {
+                return Ok(hops);
+            }
+            if current.fs_id != self.fs_id {
+                return Err(FsError::CrossDev);
+            }
+            current.ensure_attached_dir()?;
+            let next = current
+                .parent
+                .read()
+                .as_ref()
+                .and_then(|state| state.parent.upgrade())
+                .ok_or(FsError::NotFound)?;
+            // A broken parent cycle must fail without imposing a fixed
+            // depth limit. Checkpoints at powers of two need constant space.
+            if Arc::ptr_eq(&next, &checkpoint) {
+                return Err(FsError::Invalid);
+            }
+            hops = hops.checked_add(1).ok_or(FsError::Invalid)?;
+            if hops.is_power_of_two() {
+                checkpoint = next.clone();
+            }
+            current = next;
+        }
     }
 
     /// Downcast an Inode to RamFsInode
@@ -6331,8 +6545,8 @@ impl FileSystem for RamFs {
         if matches!(decision, RenameDecision::NoOp) {
             return Ok(());
         }
-        if inode_is_dir && !same_parent && dir_subtree_contains_ino(&inode, new_parent.ino())? {
-            return Err(FsError::Invalid);
+        if inode_is_dir && !same_parent {
+            self.check_directory_move(&inode, new_parent)?;
         }
         // All name, parent metadata, and destination capacity allocations precede
         // the first map mutation. Moving the source edge preserves its admitted
@@ -6487,11 +6701,11 @@ impl FileSystem for RamFs {
         let a_is_dir = inode_a.is_dir();
         let b_is_dir = inode_b.is_dir();
         if !same_parent {
-            if a_is_dir && dir_subtree_contains_ino(&inode_a, new_parent.ino())? {
-                return Err(FsError::Invalid);
+            if a_is_dir {
+                self.check_directory_move(&inode_a, new_parent)?;
             }
-            if b_is_dir && dir_subtree_contains_ino(&inode_b, old_parent.ino())? {
-                return Err(FsError::Invalid);
+            if b_is_dir {
+                self.check_directory_move(&inode_b, old_parent)?;
             }
         }
         // Pre-allocate parent records fallibly BEFORE mutating directory entries.
@@ -6617,8 +6831,8 @@ impl FileSystem for RamFs {
         if matches!(decision, RenameDecision::NoOp) {
             return Ok(None);
         }
-        if inode_is_dir && !same_parent && dir_subtree_contains_ino(&inode, new_parent.ino())? {
-            return Err(FsError::Invalid);
+        if inode_is_dir && !same_parent {
+            self.check_directory_move(&inode, new_parent)?;
         }
 
         // Pre-allocate all directory metadata, whiteout inode/edge, and destination
@@ -7025,6 +7239,153 @@ mod tests {
         drop(fs);
         assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), class_before);
         assert_eq!(ramfs_bytes_used(), quota_before);
+    }
+
+    #[test]
+    fn directory_move_checks_destination_depth_without_allocating() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let before = mm::heap_class_snapshot(HeapClass::RamFs);
+        {
+            let fs = RamFs::try_new_tmpfs_with_root_attrs(0o755, 0, 0).unwrap();
+            let root = fs.root_inode();
+            let mkdir = |parent: &Arc<dyn Inode>, name: &str| {
+                fs.create(
+                    parent,
+                    name,
+                    FileMode::directory(0o755),
+                    &crate::topology::write().setup(0, 0),
+                )
+                .unwrap()
+            };
+            let tree = mkdir(&root, "tree");
+            let dst = mkdir(&root, "dst");
+            let below = mkdir(&dst, "below");
+            let moved = fs.downcast_inode(&tree).unwrap();
+            let destination = fs.downcast_inode(&below).unwrap();
+            let check = || {
+                let _topology = RAMFS_TOPOLOGY_LOCK.lock();
+                #[cfg(feature = "host_harness")]
+                crate::allocation_probe::begin_counting();
+                let result = fs.check_directory_move(moved, destination);
+                #[cfg(feature = "host_harness")]
+                assert_eq!(crate::allocation_probe::end_counting(), 0);
+                assert_eq!(result, Ok(2));
+            };
+            check();
+            for i in 0..128 {
+                mkdir(&tree, &std::format!("child-{i}"));
+            }
+            check();
+            fs.rename(
+                &root,
+                "tree",
+                &below,
+                "moved",
+                false,
+                tree.ino(),
+                None,
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+            assert_eq!(fs.lookup(&below, "moved").unwrap().ino(), tree.ino());
+            assert_eq!(
+                fs.directory_parent(&tree).unwrap().unwrap().inode.ino(),
+                below.ino()
+            );
+            // The next walk must observe the newly published parent chain.
+            assert_eq!(
+                fs.rename(
+                    &root,
+                    "dst",
+                    &tree,
+                    "loop",
+                    false,
+                    dst.ino(),
+                    None,
+                    &crate::topology::write().setup(0, 0)
+                ),
+                Err(FsError::Invalid)
+            );
+        }
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), before);
+    }
+
+    #[test]
+    fn directory_move_rejects_cycles_before_rename_exchange_or_whiteout() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let mkdir = |parent: &Arc<dyn Inode>, name: &str| {
+            fs.create(
+                parent,
+                name,
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap()
+        };
+        let top = mkdir(&root, "top");
+        let child = mkdir(&top, "child");
+        let leaf = mkdir(&child, "leaf");
+        let write = crate::topology::write();
+        let ctx = write.setup(0, 0);
+        assert_eq!(
+            fs.rename(&root, "top", &top, "cycle", false, top.ino(), None, &ctx),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            fs.rename_exchange(&root, "top", &child, "leaf", top.ino(), leaf.ino(), &ctx),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(
+            fs.rename_exchange(&child, "leaf", &root, "top", leaf.ino(), top.ino(), &ctx),
+            Err(FsError::Invalid)
+        );
+        assert!(matches!(
+            fs.rename_whiteout(&root, "top", &leaf, "cycle", false, top.ino(), None, &ctx),
+            Err(FsError::Invalid)
+        ));
+        drop(write);
+        assert_eq!(fs.lookup(&root, "top").unwrap().ino(), top.ino());
+        assert_eq!(fs.lookup(&top, "child").unwrap().ino(), child.ino());
+        assert_eq!(fs.lookup(&child, "leaf").unwrap().ino(), leaf.ino());
+        assert!(matches!(fs.lookup(&leaf, "cycle"), Err(FsError::NotFound)));
+    }
+
+    #[test]
+    fn directory_move_requires_an_intact_chain_to_this_root() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let other = RamFs::try_new().unwrap();
+        let mkdir = |name: &str| {
+            fs.create(
+                &root,
+                name,
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap()
+        };
+        let src = mkdir("src");
+        let dst = mkdir("dst");
+        let moved = fs.downcast_inode(&src).unwrap();
+        let dest = fs.downcast_inode(&dst).unwrap();
+        let _topology = RAMFS_TOPOLOGY_LOCK.lock();
+        assert_eq!(fs.check_directory_move(moved, &fs.root), Ok(0));
+        assert_eq!(
+            fs.check_directory_move(moved, &other.root),
+            Err(FsError::CrossDev)
+        );
+        let saved = dest.parent.write().take().unwrap();
+        assert_eq!(fs.check_directory_move(moved, dest), Err(FsError::NotFound));
+        *dest.parent.write() = Some(dest.parent_record("self").unwrap());
+        assert_eq!(fs.check_directory_move(moved, dest), Err(FsError::Invalid));
+        *dest.parent.write() = Some(saved);
+        assert_eq!(fs.check_directory_move(moved, dest), Ok(1));
     }
 
     #[test]
@@ -7612,10 +7973,39 @@ mod tests {
         file.truncate(0).unwrap();
         assert_eq!(fault(0), Err(FsError::Invalid));
         assert_eq!(free(), 16);
-        file.truncate(1).unwrap();
-        fault(0).unwrap();
-        assert_eq!(fault(1), Err(FsError::Invalid));
+        file.truncate(8192).unwrap();
+        assert!(fault(0).unwrap());
+        assert_eq!(fault(2), Err(FsError::Invalid));
         assert_eq!(free(), 15);
+        // Unrelated writes to another page must not block rolling back page 0.
+        file.write_at(4096, b"y").unwrap();
+        assert_eq!(free(), 14);
+        {
+            let _guard = file.mmap_fault_lock().unwrap().lock();
+            file.mmap_finish_fault(0, false);
+        }
+        assert_eq!(free(), 15);
+        // If a concurrent fallocate or write claims page 0, rollback preserves it.
+        assert!(fault(0).unwrap());
+        assert_eq!(free(), 14);
+        file.fallocate(0, 0, 4096).unwrap();
+        {
+            let _guard = file.mmap_fault_lock().unwrap().lock();
+            file.mmap_finish_fault(0, false);
+        }
+        assert_eq!(free(), 14);
+        assert!(!fault(0).unwrap());
+        file.truncate(0).unwrap();
+        assert_eq!(free(), 16);
+        // Read-only range precheck rejects a 17-page request on a 16-page mount
+        // without allocating or charging any pages, and accepts a 16-page request.
+        file.truncate(17 * 4096).unwrap();
+        assert_eq!(file.mmap_check_fault_range(0, 17), Err(FsError::NoSpace));
+        assert_eq!(free(), 16);
+        assert_eq!(file.mmap_check_fault_range(0, 16), Ok(()));
+        assert_eq!(free(), 16);
+        file.truncate(0).unwrap();
+        assert_eq!(free(), 16);
     }
 
     #[test]

@@ -292,6 +292,113 @@ impl ForkMmReservation {
 // child inherited an alias and its parent unmapped it during the walk.
 static FILE_FORK_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+const FAULT_SHARED_SHARDS: usize = 64;
+struct FaultSharedShard {
+    compact_gen: u64,
+    entries: alloc::vec::Vec<(u64, alloc::sync::Weak<crate::process::SharedFilePages>)>,
+}
+
+impl FaultSharedShard {
+    const fn new() -> Self {
+        Self {
+            compact_gen: 0,
+            entries: alloc::vec::Vec::new(),
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        let before = self.entries.len();
+        self.entries.retain(|(_, w)| w.strong_count() > 0);
+        if self.entries.len() != before {
+            self.compact_gen = self.compact_gen.wrapping_add(1);
+        }
+    }
+}
+
+static FAULT_SHARED_MAPPINGS: [spin::Mutex<FaultSharedShard>; FAULT_SHARED_SHARDS] =
+    [const { spin::Mutex::new(FaultSharedShard::new()) }; FAULT_SHARED_SHARDS];
+
+pub(crate) fn register_fault_shared_pages(
+    pages: &Arc<crate::process::SharedFilePages>,
+    cache_id: u64,
+) -> Result<(), ()> {
+    if cache_id == 0 {
+        return Ok(());
+    }
+    if pages.registered_cache_id.load(Ordering::Acquire) == cache_id {
+        return Ok(());
+    }
+    let shard = &FAULT_SHARED_MAPPINGS[(cache_id as usize) & (FAULT_SHARED_SHARDS - 1)];
+    let mut state = shard.lock();
+    state.prune_dead();
+    let weak = Arc::downgrade(pages);
+    if !state
+        .entries
+        .iter()
+        .any(|(id, w)| *id == cache_id && alloc::sync::Weak::ptr_eq(w, &weak))
+    {
+        state.entries.try_reserve(1).map_err(|_| ())?;
+        state.entries.push((cache_id, weak));
+    }
+    pages.registered_cache_id.store(cache_id, Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn unregister_fault_shared_pages(cache_id: u64) {
+    if cache_id == 0 {
+        return;
+    }
+    let shard = &FAULT_SHARED_MAPPINGS[(cache_id as usize) & (FAULT_SHARED_SHARDS - 1)];
+    shard.lock().prune_dead();
+}
+
+/// Visit every live `SharedFilePages` registered for `cache_id` using a
+/// fixed stack batch so Phase-2 discard never requires heap allocation.
+/// Returns `false` if the shard compacted concurrently so the caller restarts
+/// without skipping shifted entries.
+fn for_each_fault_shared_pages(
+    cache_id: u64,
+    mut f: impl FnMut(&Arc<crate::process::SharedFilePages>),
+) -> bool {
+    if cache_id == 0 {
+        return true;
+    }
+    let shard = &FAULT_SHARED_MAPPINGS[(cache_id as usize) & (FAULT_SHARED_SHARDS - 1)];
+    let mut cursor = 0usize;
+    let mut walk_gen = 0u64;
+    loop {
+        let mut batch: [Option<Arc<crate::process::SharedFilePages>>; 8] =
+            core::array::from_fn(|_| None);
+        let mut batch_len = 0usize;
+        {
+            let mut state = shard.lock();
+            if cursor == 0 {
+                state.prune_dead();
+                walk_gen = state.compact_gen;
+            } else if state.compact_gen != walk_gen {
+                return false;
+            }
+            while cursor < state.entries.len() && batch_len < batch.len() {
+                let (id, w) = &state.entries[cursor];
+                cursor += 1;
+                if *id == cache_id {
+                    if let Some(strong) = w.upgrade() {
+                        batch[batch_len] = Some(strong);
+                        batch_len += 1;
+                    }
+                }
+            }
+        }
+        if batch_len == 0 {
+            break;
+        }
+        for sfp in batch[..batch_len].iter().flatten() {
+            f(sfp);
+        }
+    }
+    true
+}
+
 impl Drop for ForkMmReservation {
     fn drop(&mut self) {
         let mut mm = self.mm.lock();
@@ -2169,6 +2276,18 @@ fn fork_prepare_child_state(
                     skip_lazy_ranges
                         .try_push((base, end | 1))
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                } else if entry.is_file()
+                    && entry.is_shared()
+                    && !entry.is_prot_none()
+                    && parent_mm.file_regions.get(&base).is_some_and(|fr| {
+                        fr.shared && fr.shared_pages.as_ref().is_some_and(|s| s.fault_on_access)
+                    })
+                {
+                    // Tag bit 1 on page-aligned `end` for fault-on-access shared
+                    // file VMAs skipped by DONTFORK.
+                    skip_lazy_ranges
+                        .try_push((base, end | 2))
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
                 }
                 dontfork_ranges
                     .try_push((base, end))
@@ -2199,6 +2318,18 @@ fn fork_prepare_child_state(
                     // private-file skips from lazy-anon skips without growing `PreparedForkState`.
                     skip_lazy_ranges
                         .try_push((base, end | 1))
+                        .map_err(|_| ForkError::MemoryAllocationFailed)?;
+                } else if entry.is_file()
+                    && entry.is_shared()
+                    && !entry.is_prot_none()
+                    && parent_mm.file_regions.get(&base).is_some_and(|fr| {
+                        fr.shared && fr.shared_pages.as_ref().is_some_and(|s| s.fault_on_access)
+                    })
+                {
+                    // Tag bit 1 on page-aligned `end` for fault-on-access shared
+                    // file VMAs skipped by DONTFORK.
+                    skip_lazy_ranges
+                        .try_push((base, end | 2))
                         .map_err(|_| ForkError::MemoryAllocationFailed)?;
                 }
                 if !entry.is_prot_none() {
@@ -2495,6 +2626,9 @@ fn fork_prepare_child_state(
         let child_has_demand_private_file = child_file_regions
             .values()
             .any(|fr| !fr.shared && fr.is_demand_paged());
+        let child_has_shared_fault_file = child_file_regions
+            .values()
+            .any(|fr| fr.shared && fr.shared_pages.as_ref().is_some_and(|s| s.fault_on_access));
         let mut child_mm = crate::process::MmState {
             // next-phase #11 / R165-14 (CLOSED, was AD-02 tech-debt): the
             // child's region map is now a `FallibleOrderedMap`, adopted in
@@ -2539,6 +2673,11 @@ fn fork_prepare_child_state(
             hiwater_rss_kb: 0,
             private_file_resident_pages: if child_has_demand_private_file {
                 parent_mm.private_file_resident_pages
+            } else {
+                0
+            },
+            shared_fault_resident_pages: if child_has_shared_fault_file {
+                parent_mm.shared_fault_resident_pages
             } else {
                 0
             },
@@ -2883,7 +3022,12 @@ fn fork_inner(
         debug_assert_table_zeroed(child_root_frame);
     }
     let child_memory_space = child_root_frame.start_address().as_u64() as usize;
-    let (child_user_memory_space, skipped_lazy_bytes, skipped_private_file_pages) = unsafe {
+    let (
+        child_user_memory_space,
+        skipped_lazy_bytes,
+        skipped_private_file_pages,
+        skipped_shared_fault_pages,
+    ) = unsafe {
         match copy_page_table_cow_with_shared_and_pool(
             parent_root,
             child_memory_space,
@@ -2920,6 +3064,11 @@ fn fork_inner(
             child_mm.private_file_resident_pages = child_mm
                 .private_file_resident_pages
                 .saturating_sub(skipped_private_file_pages);
+        }
+        if skipped_shared_fault_pages > 0 {
+            child_mm.shared_fault_resident_pages = child_mm
+                .shared_fault_resident_pages
+                .saturating_sub(skipped_shared_fault_pages);
         }
         let init_rss = child_mm.sample_hiwater_rss();
         child.thread_group.record_exit_maxrss_kb(init_rss);
@@ -3185,7 +3334,7 @@ pub unsafe fn copy_page_table_cow_with_shared(
         &[],
         &mut table_pool,
     )
-    .map(|(user_root, _, _)| user_root)
+    .map(|(user_root, _, _, _)| user_root)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3198,7 +3347,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
     skip_ranges: &[(usize, usize)],
     skip_lazy_ranges: &[(usize, usize)],
     table_pool: &mut CowTableFramePool,
-) -> Result<(usize, u64, u32), ForkError> {
+) -> Result<(usize, u64, u32, u32), ForkError> {
     // + Issue #109 §1.1: Hold only the parent address space's PT lock shard
     // during COW cloning so unrelated processes fork concurrently. The child PML4
     // is unpublished until this function returns. High-half PML4[256..512] copy
@@ -3440,6 +3589,7 @@ unsafe fn copy_page_table_cow_with_shared_and_pool(
             user_memory_space,
             plan.skipped_lazy_bytes,
             plan.skipped_private_file_pages,
+            plan.skipped_shared_fault_pages,
         ))
     })
 }
@@ -4215,9 +4365,9 @@ pub fn reclaim_for_page_fault_bounded(pid: ProcessId, fault_addr: usize) -> bool
 /// `GLOBAL_BUDDY`) with interrupts enabled (`IF=1`) after a `#PF` physical frame
 /// allocation returned `AllocError::Exhausted`.
 ///
-/// Returns `true` iff physical pages were actually reclaimed or freed so the
-/// caller may safely retry the faulting instruction without risking an infinite
-/// retry loop under genuine unrecoverable OOM.
+/// Returns `true` after reclaim or when the allocator observes that memory
+/// pressure has cleared. Waiting for a deferred exit is bounded independently
+/// of the instruction retry limit.
 pub fn reclaim_for_page_fault() -> bool {
     const MAX_PF_RECLAIM_ROUNDS: usize = 6;
 
@@ -4245,13 +4395,35 @@ pub fn reclaim_for_page_fault() -> bool {
         }
     }
 
-    // Final OOM-killer fallback when clean page cache, slabs, and swap yielded 0 pages.
-    mm::oom_killer::on_allocation_failure(1);
-    mm::oom_killer::poll_and_handle_oom();
-    let free_after = mm::buddy_allocator::free_and_total_pages_fast()
-        .map(|(free, _)| free)
-        .unwrap_or(0);
-    free_after > free_before
+    // The allocator only posts a fatal exit. On this lock-free path we
+    // can give it CPU time without burning additional fault retry slots.
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    let tgid = crate::process::current_tgid().unwrap_or(pid);
+    let start = crate::time::monotonic_ns();
+    mm::oom_killer::wait_for_progress(
+        tgid,
+        || {
+            mm::oom_killer::on_allocation_failure(1);
+            mm::oom_killer::poll_and_handle_oom()
+        },
+        || {
+            mm::buddy_allocator::free_and_total_pages_fast()
+                .is_some_and(|(free, _)| free > free_before)
+        },
+        || {
+            crate::process::is_pending_irq_kill(pid)
+                || crate::process::try_with_process_ref(pid, |arc| {
+                    arc.try_lock()
+                        .is_some_and(|p| p.needs_exit_progress() || p.thread_group.is_oom_killed())
+                })
+                .flatten()
+                .unwrap_or(false)
+        },
+        || crate::time::monotonic_ns().saturating_sub(start),
+        crate::scheduler_hook::force_reschedule,
+    )
 }
 
 struct SharedFaultFrameAllocator<'a> {
@@ -4753,27 +4925,51 @@ pub(crate) fn populate_locked_shared_file(
 ) -> Result<(), crate::syscall::SyscallError> {
     use crate::syscall::SyscallError;
     let pages = fr.shared_pages.as_ref().ok_or(SyscallError::EFAULT)?;
+    pages
+        .backing
+        .check_shared_fault_range(fr.file_offset / 4096, fr.len / 4096)
+        .map_err(|_| SyscallError::ENOMEM)?;
     let (exec_gen, cgroup) = {
         let proc = process.lock();
         let gen = proc.mm.lock().mm_exec_gen;
         (gen, proc.cgroup_id)
     };
+    const MAX_LOCKED_FAULT_RETRIES: usize = 64;
     for offset in (0..fr.len).step_by(4096) {
         let va = base + offset;
         let index = (fr.file_offset + offset as u64) / 4096;
-        fault_shared_file_page(
-            process,
-            pages,
-            va,
-            index,
-            exec_gen,
-            cgroup,
-            SharedCacheAccess::Mlock,
-        )
-        .map_err(|e| match e {
-            ElfDemandFaultError::Retry => SyscallError::EAGAIN,
-            _ => SyscallError::ENOMEM,
-        })?;
+        let mut last_err = ElfDemandFaultError::Retry;
+        let mut ok = false;
+        for _ in 0..MAX_LOCKED_FAULT_RETRIES {
+            match fault_shared_file_page(
+                process,
+                pages,
+                va,
+                index,
+                exec_gen,
+                cgroup,
+                SharedCacheAccess::Mlock,
+            ) {
+                Ok(_) => {
+                    ok = true;
+                    break;
+                }
+                Err(ElfDemandFaultError::Retry) => {
+                    last_err = ElfDemandFaultError::Retry;
+                    crate::scheduler_hook::cond_resched();
+                }
+                Err(err) => {
+                    last_err = err;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            return Err(match last_err {
+                ElfDemandFaultError::Retry => SyscallError::EAGAIN,
+                _ => SyscallError::ENOMEM,
+            });
+        }
         if offset % (64 * 4096) == 63 * 4096 {
             crate::scheduler_hook::cond_resched();
         }
@@ -4793,13 +4989,14 @@ fn fault_shared_file_page(
     access: SharedCacheAccess,
 ) -> Result<bool, ElfDemandFaultError> {
     use ElfDemandFaultError::{Bus, Fatal, Retry};
-    let slot = index
+    let slot_idx = index
         .checked_sub(pages.base_file_page)
-        .and_then(|i| pages.pages.get(i as usize))
+        .map(|i| i as usize)
+        .filter(|&i| i < pages.pages.len())
         .ok_or(Fatal)?;
     let backing = &pages.backing;
-    let candidate = match slot.get() {
-        Some(page) => Arc::clone(page),
+    let candidate = match pages.slot_get(slot_idx) {
+        Some(page) => page,
         None => {
             if index >= backing.file_size().map_err(|_| Bus)?.div_ceil(4096) {
                 return Err(Bus);
@@ -4812,108 +5009,121 @@ fn fault_shared_file_page(
         .ok_or(Fatal)?
         .try_lock()
         .ok_or(Retry)?;
+    register_fault_shared_pages(pages, candidate.inode_id).map_err(|_| Fatal)?;
     // Even a populated slot may have lost its storage to a hole punch.
-    backing
+    let newly_allocated = backing
         .prepare_shared_fault(index)
         .map_err(|err| match err {
             crate::syscall::SyscallError::EAGAIN => Retry,
             _ => Bus,
         })?;
 
-    let proc = process.try_lock().ok_or(Retry)?;
-    if proc.memory_space == 0 || proc.state == crate::process::ProcessState::Terminated {
-        return Err(Fatal);
-    }
-    let mut mm = proc.mm.try_lock_mut_for_fault().ok_or(Retry)?;
-    if mm.fork_in_progress || mm.mm_exec_gen != exec_gen || proc.cgroup_id != cgroup {
-        return Err(Retry);
-    }
-    let (&base, fr) = mm.file_regions.range(..=va).next_back().ok_or(Retry)?;
-    let (&start, &entry) = mm.mmap_regions.range(..=va).next_back().ok_or(Retry)?;
-    if va - base >= fr.len
-        || va - start >= entry.len()
-        || !fr.shared
-        || !fr
-            .shared_pages
-            .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, pages))
-        || fr.file_offset / 4096 + ((va - base) / 4096) as u64 != index
-        || entry.is_prot_none()
-        || (entry.prot_write() && !pages.is_writable())
-        || match access {
-            SharedCacheAccess::Fault { write, exec } => {
-                entry.has_transient()
-                    || (write && !entry.prot_write())
-                    || (exec && !entry.prot_exec())
-            }
-            SharedCacheAccess::Mlock => !entry.is_pending_mprotect(),
+    let outcome: Result<bool, ElfDemandFaultError> = (|| {
+        let proc = process.try_lock().ok_or(Retry)?;
+        if proc.memory_space == 0 || proc.state == crate::process::ProcessState::Terminated {
+            return Err(Fatal);
         }
-    {
-        return Err(Retry);
-    }
+        let mut mm = proc.mm.try_lock_mut_for_fault().ok_or(Retry)?;
+        if mm.fork_in_progress || mm.mm_exec_gen != exec_gen || proc.cgroup_id != cgroup {
+            return Err(Retry);
+        }
+        let (&base, fr) = mm.file_regions.range(..=va).next_back().ok_or(Retry)?;
+        let (&start, &entry) = mm.mmap_regions.range(..=va).next_back().ok_or(Retry)?;
+        if va - base >= fr.len
+            || va - start >= entry.len()
+            || !fr.shared
+            || !fr
+                .shared_pages
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, pages))
+            || fr.file_offset / 4096 + ((va - base) / 4096) as u64 != index
+            || entry.is_prot_none()
+            || (entry.prot_write() && !pages.is_writable())
+            || match access {
+                SharedCacheAccess::Fault { write, exec } => {
+                    entry.has_transient()
+                        || (write && !entry.prot_write())
+                        || (exec && !entry.prot_exec())
+                }
+                SharedCacheAccess::Mlock => !entry.is_pending_mprotect(),
+            }
+        {
+            return Err(Retry);
+        }
 
-    let page = slot.try_call_once(|| {
-        let phys = candidate.physical_address() as usize;
-        PAGE_REF_COUNT
-            .acquire_external_shared_pair(phys)
-            .map_err(|_| Fatal)?;
-        // Keep one owner reference in the slot. Each mapping below obtains
-        // its own reference, including a refault after invalidation.
-        let _ = PAGE_REF_COUNT.release(phys);
-        Ok::<_, ElfDemandFaultError>(Arc::clone(&candidate))
-    })?;
-    let phys = page.physical_address() as usize;
-    let virt = VirtAddr::new(va as u64);
-    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    if entry.prot_write() {
-        flags |= PageTableFlags::WRITABLE;
+        let (page, inserted_slot) = pages.try_pin_slot(slot_idx, &candidate, || {
+            let phys = candidate.physical_address() as usize;
+            PAGE_REF_COUNT
+                .acquire_external_shared_pair(phys)
+                .map_err(|_| Fatal)?;
+            // Keep one owner reference in the slot. Each mapping below obtains
+            // its own reference, including a refault after invalidation.
+            let _ = PAGE_REF_COUNT.release(phys);
+            Ok::<(), ElfDemandFaultError>(())
+        })?;
+        let phys = page.physical_address() as usize;
+        let virt = VirtAddr::new(va as u64);
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        if entry.prot_write() {
+            flags |= PageTableFlags::WRITABLE;
+        }
+        if !entry.prot_exec() {
+            flags |= PageTableFlags::NO_EXECUTE;
+        }
+        let mut pt = ElfDemandPtRecorder::new();
+        let result = unsafe {
+            mm::page_table::with_user_root_manager_sync(
+                proc.memory_space as u64,
+                proc.user_memory_space as u64,
+                |mgr| {
+                    if mgr.translate_with_flags(virt).is_some() {
+                        return (Ok(false), false);
+                    }
+                    if PAGE_REF_COUNT.acquire_shared_mapping(phys).is_err() {
+                        return (Err(Fatal), false);
+                    }
+                    if mgr
+                        .map_page_with_rmap_flags(
+                            Page::<Size4KiB>::containing_address(virt),
+                            PhysFrame::containing_address(PhysAddr::new(phys as u64)),
+                            flags,
+                            mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
+                            &mut pt,
+                        )
+                        .is_err()
+                    {
+                        let _ = PAGE_REF_COUNT.release(phys);
+                        return (Err(Fatal), false);
+                    }
+                    (Ok(true), true)
+                },
+            )
+        };
+        if pt.count > 0 {
+            let bytes = pt.count as u64 * 4096;
+            crate::cgroup::charge_memory_forced(cgroup, bytes);
+            mm.record_shared_fault_pt_charge(&pt.used, bytes);
+        }
+        if result == Some(Ok(true)) {
+            mm.shared_fault_resident_pages = mm.shared_fault_resident_pages.saturating_add(1);
+            mm::tlb_shootdown::flush_page_local(virt);
+        } else if inserted_slot {
+            // PTE was not installed; release the owner pin we just created so
+            // failed faults never leak a cache pin.
+            let _ = pages.evict_pinned_page(&page);
+        }
+        result.unwrap_or(Err(Retry))
+    })();
+
+    if newly_allocated {
+        backing.finish_shared_fault(index, outcome == Ok(true));
     }
-    if !entry.prot_exec() {
-        flags |= PageTableFlags::NO_EXECUTE;
-    }
-    let mut pt = ElfDemandPtRecorder::new();
-    let result = unsafe {
-        mm::page_table::with_user_root_manager_sync(
-            proc.memory_space as u64,
-            proc.user_memory_space as u64,
-            |mgr| {
-                if mgr.translate_with_flags(virt).is_some() {
-                    return (Ok(false), false);
-                }
-                if PAGE_REF_COUNT.acquire_shared_mapping(phys).is_err() {
-                    return (Err(Fatal), false);
-                }
-                if mgr
-                    .map_page_with_rmap_flags(
-                        Page::<Size4KiB>::containing_address(virt),
-                        PhysFrame::containing_address(PhysAddr::new(phys as u64)),
-                        flags,
-                        mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
-                        &mut pt,
-                    )
-                    .is_err()
-                {
-                    let _ = PAGE_REF_COUNT.release(phys);
-                    return (Err(Fatal), false);
-                }
-                (Ok(true), true)
-            },
-        )
-    };
-    if pt.count > 0 {
-        let bytes = pt.count as u64 * 4096;
-        crate::cgroup::charge_memory_forced(cgroup, bytes);
-        mm.record_shared_fault_pt_charge(&pt.used, bytes);
-    }
-    if result == Some(Ok(true)) {
-        mm::tlb_shootdown::flush_page_local(virt);
-    }
-    result.unwrap_or(Err(Retry))
+    outcome
 }
 
-/// Revoke aliases before the backing inode refunds a whole page. The caller
-/// pins the cache entry and excludes new faults. Fork can still copy a leaf
-/// before it is removed, so recheck the reverse map until it is empty.
+/// Phase 1 of discard: revoke PTE aliases before the backing inode refunds a
+/// whole page. Keeps `SharedFilePages` owner pins intact so an `EAGAIN` midway
+/// through a multi-page discard never drops a dirty detached cache entry.
 pub fn invalidate_shared_file_page(page: &Arc<mm::PageCacheEntry>) -> bool {
     let phys = page.physical_address();
     let mut aliases = [mm::RmapEntry::default(); 8];
@@ -4954,6 +5164,43 @@ pub fn invalidate_shared_file_page(page: &Arc<mm::PageCacheEntry>) -> bool {
         }
     }
     complete
+}
+
+/// Phase 2 of discard: called AFTER the backing inode has committed its
+/// truncate/hole-punch and zeroed discarded pages (still holding
+/// `shared_fault_lock`). Releases `SharedFilePages` owner pins once no
+/// in-flight `munmap` PTE release remains so discarded frames are reclaimable.
+pub fn release_discarded_shared_file_page(page: &Arc<mm::PageCacheEntry>) -> bool {
+    let phys = page.physical_address();
+    let mut pinned_count = 0usize;
+    if !for_each_fault_shared_pages(page.inode_id, |sfp| {
+        if sfp.pins_page(page) {
+            pinned_count += 1;
+        }
+    }) {
+        return false;
+    }
+    if PAGE_REF_COUNT.count(phys as usize) as usize > pinned_count {
+        // A concurrent munmap/mremap/exit unmapped its PTE before our rmap
+        // scan and has not yet called `PAGE_REF_COUNT.release`; retry after it
+        // finishes so releasing our owner pins never drives a racing release
+        // from 1 -> 0.
+        return false;
+    }
+    loop {
+        let mut evicted_any = false;
+        if !for_each_fault_shared_pages(page.inode_id, |sfp| {
+            if sfp.evict_pinned_page(page) {
+                evicted_any = true;
+            }
+        }) {
+            return false;
+        }
+        if !evicted_any {
+            break;
+        }
+    }
+    true
 }
 
 fn untracked_shared_alias(page: &Arc<mm::PageCacheEntry>) -> Result<Option<mm::RmapEntry>, ()> {
@@ -5014,7 +5261,7 @@ fn revoke_shared_alias(page: &Arc<mm::PageCacheEntry>, alias: &mm::RmapEntry) ->
     if proc.memory_space as u64 != alias.as_id {
         return false;
     }
-    let Some(mm) = proc.mm.try_lock_mut_for_fault() else {
+    let Some(mut mm) = proc.mm.try_lock_mut_for_fault() else {
         return false;
     };
     let va = alias.va;
@@ -5039,7 +5286,7 @@ fn revoke_shared_alias(page: &Arc<mm::PageCacheEntry>, alias: &mm::RmapEntry) ->
         return false;
     }
     let virt = VirtAddr::new(va as u64);
-    (unsafe {
+    let removed = (unsafe {
         mm::page_table::with_user_root_manager_sync(
             alias.as_id,
             proc.user_memory_space as u64,
@@ -5054,7 +5301,12 @@ fn revoke_shared_alias(page: &Arc<mm::PageCacheEntry>, alias: &mm::RmapEntry) ->
                 (removed, removed)
             },
         )
-    }) == Some(true)
+    }) == Some(true);
+    if removed {
+        let _ = mm.sample_hiwater_rss();
+        mm.shared_fault_resident_pages = mm.shared_fault_resident_pages.saturating_sub(1);
+    }
+    removed
 }
 
 /// Resolve one demand-paged ELF `PT_LOAD` page fault for `pid` at `page_base`.
@@ -5400,6 +5652,23 @@ pub fn handle_elf_demand_page_fault(
             if !still_valid {
                 InstallOutcome::Retry
             } else {
+                // Clear UNFAULTED before installing any demand-file PTE while
+                // `mm` is held so munmap/mprotect/IMA always observe resident pages.
+                if matches!(
+                    demand_source,
+                    DemandSource::PrivateFile { .. } | DemandSource::SharedFile { .. }
+                ) {
+                    let mut cleared_unfaulted = false;
+                    if let Some((&mb, slot)) = mm.mmap_regions.range_mut(..=page_base).next_back() {
+                        if page_base < mb.saturating_add(slot.len()) && slot.is_unfaulted() {
+                            slot.clear_unfaulted();
+                            cleared_unfaulted = true;
+                        }
+                    }
+                    if cleared_unfaulted {
+                        mm.mark_vma_dirty();
+                    }
+                }
                 let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
                 if prot_write {
                     flags |= PageTableFlags::WRITABLE;
@@ -7830,6 +8099,14 @@ impl PhysicalPageRefCount {
             .map_err(|_| ForkError::PageTableCopyFailed)
     }
 
+    /// Current reference count for `phys_addr` (0 if untracked or out of range).
+    #[inline]
+    pub fn count(&self, phys_addr: usize) -> u32 {
+        Self::slot(phys_addr)
+            .map(|slot| slot.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
     /// Acquire one additional PTE reference for a shared-anonymous frame.
     /// Shared frames are never converted to COW, so this operation accepts any
     /// positive tracked count (including a region-only count of one) and rejects
@@ -8513,6 +8790,9 @@ struct CowClonePlan {
     /// Resident 4 KiB pages belonging to demand-paged private-file VMAs skipped
     /// due to `VMA_MADV_DONTFORK` / `VMA_MADV_WIPEONFORK`.
     skipped_private_file_pages: u32,
+    /// Resident 4 KiB pages belonging to `fault_on_access` shared-file VMAs
+    /// skipped due to `VMA_MADV_DONTFORK`.
+    skipped_shared_fault_pages: u32,
 }
 
 impl CowClonePlan {
@@ -8527,6 +8807,7 @@ impl CowClonePlan {
             swap_dups: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             skipped_lazy_bytes: 0,
             skipped_private_file_pages: 0,
+            skipped_shared_fault_pages: 0,
         }
     }
 
@@ -8720,7 +9001,7 @@ fn first_fork_overlap(
         if start >= end {
             break;
         }
-        if raw_end & !usize::from(tagged) > base {
+        if raw_end & !(if tagged { 3usize } else { 0usize }) > base {
             return Some((start, raw_end));
         }
         *ranges = rest;
@@ -8838,6 +9119,9 @@ fn clone_leaf_pt(
                             if (raw_end & 1) != 0 {
                                 plan.skipped_private_file_pages =
                                     plan.skipped_private_file_pages.saturating_add(1);
+                            } else if (raw_end & 2) != 0 {
+                                plan.skipped_shared_fault_pages =
+                                    plan.skipped_shared_fault_pages.saturating_add(1);
                             } else {
                                 plan.skipped_lazy_bytes =
                                     plan.skipped_lazy_bytes.saturating_add(0x1000);
@@ -9020,13 +9304,17 @@ fn clone_child_level(
                     }
                     if !skip_lazy_ranges.is_empty() {
                         for &(start, raw_end) in skip_lazy_ranges {
-                            let end = raw_end & !1;
+                            let end = raw_end & !3usize;
                             let ov_s = start.max(entry_base);
                             let ov_e = end.min(leaf_end);
                             if ov_e > ov_s {
                                 if (raw_end & 1) != 0 {
                                     plan.skipped_private_file_pages = plan
                                         .skipped_private_file_pages
+                                        .saturating_add(((ov_e - ov_s) / 0x1000) as u32);
+                                } else if (raw_end & 2) != 0 {
+                                    plan.skipped_shared_fault_pages = plan
+                                        .skipped_shared_fault_pages
                                         .saturating_add(((ov_e - ov_s) / 0x1000) as u32);
                                 } else {
                                     plan.skipped_lazy_bytes = plan

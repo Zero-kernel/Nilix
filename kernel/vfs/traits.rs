@@ -564,6 +564,17 @@ pub trait Inode: Send + Sync {
         self.stat().map(|s| s.mode.is_dir()).unwrap_or(false)
     }
 
+    /// Optional Landlock object-identity generation for path rules.
+    ///
+    /// - `Some(0)`: holding `Arc<dyn Inode>` keeps `(fs_id, ino)` uniquely bound
+    ///   to this object for its lifetime (ext2, ramfs, static nodes).
+    /// - `Some(gen)` (`gen != 0`): `(fs_id, ino, gen)` distinguishes distinct
+    ///   dynamic instances that reuse `(fs_id, ino)` (e.g. `devpts`, `procfs`).
+    /// - `None`: unstable synthetic wrapper that cannot anchor a Landlock rule.
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(0)
+    }
+
     /// Check if this inode is a regular file
     fn is_file(&self) -> bool {
         self.stat().map(|s| s.mode.is_file()).unwrap_or(false)
@@ -781,6 +792,12 @@ pub trait Inode: Send + Sync {
         Err(FsError::NotSupported)
     }
 
+    /// Process-context truncate. Call only after releasing topology, mount
+    /// view and descriptor-table locks. Backends may reschedule between runs.
+    fn truncate_unlocked(&self, len: u64) -> Result<(), FsError> {
+        self.truncate(len)
+    }
+
     /// Linux `fallocate(2)` inode-level serialized allocation / hole-punch / zero-range.
     ///
     /// Implementations must serialize size checks against concurrent writers so
@@ -872,9 +889,20 @@ pub trait Inode: Send + Sync {
         None
     }
 
-    fn mmap_prepare_fault(&self, _index: u64) -> Result<(), FsError> {
+    fn mmap_prepare_fault(&self, _index: u64) -> Result<bool, FsError> {
         Err(FsError::NotSupported)
     }
+
+    /// Read-only precheck validating EOF and available tmpfs quota headroom
+    /// for `[start_page, start_page + page_count)` without allocating storage.
+    fn mmap_check_fault_range(&self, _start_page: u64, _page_count: usize) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Finalize a provisional sparse page newly allocated by `mmap_prepare_fault`:
+    /// `commit == true` keeps the page permanently, while `commit == false` rolls
+    /// it back if no concurrent `write_at`/`fallocate` claimed that page.
+    fn mmap_finish_fault(&self, _index: u64, _commit: bool) {}
 
     /// Load or fetch the shared `PageCacheEntry` backing `page_index`
     /// for a `MAP_SHARED` file mapping.
@@ -1073,6 +1101,32 @@ const MAX_SHARED_OFFSET_REFS: usize = isize::MAX as usize;
 /// Cold/special-endpoint fields for an open file description, allocated lazily
 /// only for special devices (FIFO, PTY, TUN/TAP, FUSE, evdev, loop, `/dev/fd`
 /// reopened peers), `O_PATH`/Landlock parent capture, or deferred `O_TRUNC`
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedLeafName {
+    bytes: [u8; 255],
+    len: u8,
+}
+
+impl PinnedLeafName {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        let leaf = path.trim_end_matches('/').rsplit('/').next()?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.len() > 255 {
+            return None;
+        }
+        let mut bytes = [0u8; 255];
+        bytes[..leaf.len()].copy_from_slice(leaf.as_bytes());
+        Some(Self {
+            bytes,
+            len: leaf.len() as u8,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(&self.bytes[..self.len as usize]).ok()
+    }
+}
+
 /// contexts. Regular file opens keep `SharedFileOffsetInner::extra == None`.
 struct SharedFileExtra {
     fifo_end: Option<crate::ramfs::FifoEnd>,
@@ -1084,6 +1138,7 @@ struct SharedFileExtra {
     loop_open: Option<crate::loopdev::LoopOpenGuard>,
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
+    parent_leaf: Option<PinnedLeafName>,
     pending_context: spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
     charge: MaybeUninit<HeapCharge>,
 }
@@ -1115,6 +1170,7 @@ impl OwnedSharedFileExtra {
             loop_open: None,
             endpoint_peer: None,
             parent_dir: None,
+            parent_leaf: None,
             pending_context: spin::Mutex::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -1645,6 +1701,18 @@ impl SharedFileOffset {
     #[inline]
     pub(crate) fn parent_dir(&self) -> Option<&Arc<dyn Inode>> {
         self.extra().and_then(|e| e.parent_dir.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn parent_leaf(&self) -> Option<&str> {
+        self.extra()
+            .and_then(|e| e.parent_leaf.as_ref())
+            .and_then(PinnedLeafName::as_str)
+    }
+
+    #[inline]
+    fn parent_leaf_raw(&self) -> Option<PinnedLeafName> {
+        self.extra().and_then(|e| e.parent_leaf)
     }
 
     #[inline]
@@ -2210,6 +2278,16 @@ impl PreparedFileHandle {
         Ok(self)
     }
 
+    pub(crate) fn try_with_parent_leaf(
+        mut self,
+        leaf: Option<PinnedLeafName>,
+    ) -> Result<Self, FsError> {
+        if let Some(leaf) = leaf {
+            self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn with_writer_guard(
         mut self,
         writer_guard: Option<crate::path::MountWriterGuard>,
@@ -2320,7 +2398,13 @@ impl PreparedFileHandle {
                                     ),
                                 FileLifetime::Filesystem(_) => {
                                     let mut eval = domain.fs_evaluator();
-                                    eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                    if let Some(gen) = src.inode.landlock_generation() {
+                                        eval.visit_ancestor(
+                                            src.inode.fs_id(),
+                                            src.inode.ino(),
+                                            gen,
+                                        );
+                                    }
                                     eval.permits(open_access)
                                 }
                             };
@@ -2340,7 +2424,13 @@ impl PreparedFileHandle {
                                     ),
                                 FileLifetime::Filesystem(_) => {
                                     let mut eval = domain.fs_evaluator();
-                                    eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                    if let Some(gen) = src.inode.landlock_generation() {
+                                        eval.visit_ancestor(
+                                            src.inode.fs_id(),
+                                            src.inode.ino(),
+                                            gen,
+                                        );
+                                    }
                                     eval.permits(kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE)
                                 }
                             };
@@ -2373,9 +2463,12 @@ impl PreparedFileHandle {
         }
         self.owner = Some(owner);
         if let Some(parent) = src.offset.parent_dir().cloned() {
-            self.ensure_extra()?.parent_dir = Some(parent);
+            let extra = self.ensure_extra()?;
+            extra.parent_dir = Some(parent);
+            extra.parent_leaf = src.offset.parent_leaf_raw();
         } else if let Some(ref mut extra) = self.extra {
             extra.as_mut().parent_dir = None;
+            extra.as_mut().parent_leaf = None;
         }
         Ok(self)
     }
@@ -2700,6 +2793,11 @@ impl FileHandle {
     #[inline(always)]
     pub(crate) fn pinned_parent(&self) -> Option<&Arc<dyn Inode>> {
         self.offset.parent_dir()
+    }
+
+    #[inline(always)]
+    pub(crate) fn pinned_leaf(&self) -> Option<&str> {
+        self.offset.parent_leaf()
     }
 
     #[inline(always)]
@@ -4464,6 +4562,27 @@ impl FileOps for FileHandle {
         self.set_cap_id(id);
     }
 
+    fn landlock_inode_pin(
+        &self,
+        dev: u64,
+        ino: u64,
+    ) -> Result<(u64, Arc<dyn Any + Send + Sync>), SyscallError> {
+        // Use exactly the identity compared by walk_landlock_ancestors.
+        // The canonical inode keeps an unlinked ext2 number unavailable
+        // until both the ruleset and all restricted domains release it, while
+        // `landlock_generation()` distinguishes dynamic recycled inodes (or
+        // rejects unstable synthetic wrappers).
+        if self.inode.fs_id() != dev || self.inode.ino() != ino {
+            return Err(SyscallError::EBADF);
+        }
+        let generation = self
+            .inode
+            .landlock_generation()
+            .ok_or(SyscallError::EBADF)?;
+        let pin = Arc::try_new(Arc::clone(&self.inode)).map_err(|_| SyscallError::ENOMEM)?;
+        Ok((generation, pin))
+    }
+
     /// Return actual inode metadata for fstat.
     /// MAC gate for fd-backed stat — prevents metadata probe
     /// via inherited/pre-policy fds that bypass path-based R153-2 check.
@@ -5271,8 +5390,19 @@ impl FileOps for FileHandle {
             .mmap_pin_backing(require_write)
             .map_err(SyscallError::from)?
             .unwrap_or_else(|| Arc::clone(&self.inode));
+        let ima_path_hash = if lsm::ima_mode() != lsm::ImaMode::Disabled
+            && inode_stat.mode.file_type == crate::types::FileType::Regular
+            && Arc::ptr_eq(&mmap_inode, &self.inode)
+        {
+            crate::context::OperationContext::current()
+                .and_then(|ctx| crate::manager::VFS.mmap_ima_identity(self, &ctx))
+                .ok()
+        } else {
+            None
+        };
         let backing = VfsMmapBacking {
             inode: mmap_inode,
+            ima_path_hash,
             _owner: self.offset.owner().clone(),
             writable: self.flags.is_writable(),
             allow_exec,
@@ -5348,6 +5478,7 @@ impl FileOps for FileHandle {
 /// Regular-file backing adapter bridging `vfs::Inode` + `FileLifetime`
 /// into `kernel_core::process::MmapFileBacking`.
 pub(crate) struct VfsMmapBacking {
+    ima_path_hash: Option<u64>,
     inode: Arc<dyn Inode>,
     _owner: FileLifetime,
     writable: bool,
@@ -5386,6 +5517,7 @@ impl VfsMmapBacking {
             allow_exec,
             cached_size: core::sync::atomic::AtomicU64::new(size),
             mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            ima_path_hash: None,
             exec_write_denied: true,
         };
         let arc: Arc<VfsMmapBacking> = Arc::try_new(backing).map_err(|_| SyscallError::ENOMEM)?;
@@ -5436,6 +5568,21 @@ impl Drop for VfsMmapBacking {
 }
 
 impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
+    fn ima_path_hash(&self) -> Option<u64> {
+        self.ima_path_hash
+    }
+
+    fn ima_exec_pin(&self) -> Result<Arc<dyn kernel_core::process::MmapFileBacking>, SyscallError> {
+        let FileLifetime::Mount(mount) = &self._owner else {
+            return Err(SyscallError::EACCES);
+        };
+        Self::try_new_exec_backing(
+            self.inode.clone(),
+            mount.clone(),
+            self.cached_size.load(Ordering::Acquire),
+        )
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
         self.inode.read_at(offset, buf).map_err(SyscallError::from)
     }
@@ -5486,10 +5633,24 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
         self.inode.mmap_fault_lock()
     }
 
-    fn prepare_shared_fault(&self, index: u64) -> Result<(), SyscallError> {
+    fn prepare_shared_fault(&self, index: u64) -> Result<bool, SyscallError> {
         self.inode
             .mmap_prepare_fault(index)
             .map_err(SyscallError::from)
+    }
+
+    fn check_shared_fault_range(
+        &self,
+        start_page: u64,
+        page_count: usize,
+    ) -> Result<(), SyscallError> {
+        self.inode
+            .mmap_check_fault_range(start_page, page_count)
+            .map_err(SyscallError::from)
+    }
+
+    fn finish_shared_fault(&self, index: u64, commit: bool) {
+        self.inode.mmap_finish_fault(index, commit);
     }
 
     fn remove_shared_range(&self, offset: u64, len: u64) -> Result<(), SyscallError> {

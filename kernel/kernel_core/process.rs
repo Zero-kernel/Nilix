@@ -620,19 +620,18 @@ pub fn console_input_allowed() -> bool {
     if ring0_debug_shell_owns_console {
         return false;
     }
+    let fg = console_tty_owner();
     let caller = current_pid().and_then(get_process).map(|proc| {
         let p = proc.lock();
+        let job = p.thread_group.job();
         (
             p.tgid,
-            p.thread_group.sid(),
-            p.thread_group.pgid(),
-            p.thread_group.has_console_ctty(),
+            job.sid,
+            job.pgid,
+            p.thread_group.has_console_ctty() && job == fg,
         )
     });
-    let tty_owner = {
-        let tty = CONSOLE_TTY.lock();
-        (tty.session_sid, tty.fg_pgid)
-    };
+    let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
     console_owner_allows(false, caller, tty_owner)
 }
 
@@ -915,6 +914,18 @@ pub trait FileOps: Send + Sync {
     /// FileHandle、Ext2File 应返回 inode 元数据，
     /// PipeHandle 应返回 S_IFIFO 模式。
     fn stat(&self) -> Result<VfsStat, SyscallError> {
+        Err(SyscallError::EBADF)
+    }
+
+    /// Retain the inode backing a Landlock rule without keeping its open
+    /// description or mount alive, returning `(generation, pin)`. Called after
+    /// stat, outside process locks. Descriptors without a stable VFS inode
+    /// identity cannot anchor a path rule.
+    fn landlock_inode_pin(
+        &self,
+        _dev: u64,
+        _ino: u64,
+    ) -> Result<(u64, Arc<dyn Any + Send + Sync>), SyscallError> {
         Err(SyscallError::EBADF)
     }
 
@@ -1379,6 +1390,17 @@ pub trait MmapFileBacking: Send + Sync {
     /// Return `(fs_id, ino)` for `/proc/[pid]/maps` and identity checks.
     fn dev_ino(&self) -> (u64, u64);
 
+    /// Canonical path identity captured for this backing at mmap time.
+    fn ima_path_hash(&self) -> Option<u64> {
+        None
+    }
+
+    /// Hold the underlying file stable for IMA-enforced executable mappings.
+    /// Backings without write exclusion cannot support this transition.
+    fn ima_exec_pin(&self) -> Result<Arc<dyn MmapFileBacking>, SyscallError> {
+        Err(SyscallError::EACCES)
+    }
+
     /// Lock-free / IRQ-safe cached file size snapshot for `#PF` SIGBUS checks.
     fn try_file_size(&self) -> Option<u64> {
         None
@@ -1401,9 +1423,27 @@ pub trait MmapFileBacking: Send + Sync {
     }
 
     /// Validate EOF and admit storage with the fault lock held and no MM locks.
-    fn prepare_shared_fault(&self, _index: u64) -> Result<(), SyscallError> {
+    /// Returns `Ok(true)` when this call newly allocated a provisional sparse
+    /// backing page that must be finalized via [`Self::finish_shared_fault`].
+    fn prepare_shared_fault(&self, _index: u64) -> Result<bool, SyscallError> {
         Err(SyscallError::EOPNOTSUPP)
     }
+
+    /// Read-only precheck validating EOF and available storage headroom for
+    /// `[start_page, start_page + page_count)` before `mlock` / `MCL_FUTURE`
+    /// prefaults it, without charging storage up front.
+    fn check_shared_fault_range(
+        &self,
+        _start_page: u64,
+        _page_count: usize,
+    ) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
+    /// Finalize a provisional sparse backing page newly allocated by
+    /// `prepare_shared_fault`: `commit == true` commits it; `commit == false`
+    /// rolls it back unless a concurrent write/fallocate already claimed it.
+    fn finish_shared_fault(&self, _index: u64, _commit: bool) {}
 
     /// Remove a complete byte range, including untouched sparse mapping slots.
     fn remove_shared_range(&self, _offset: u64, _len: u64) -> Result<(), SyscallError> {
@@ -1495,7 +1535,8 @@ pub struct SharedFilePages {
     writable_upgrade_state: spin::Mutex<WritableUpgradeState>,
     pub base_file_page: u64,
     pub(crate) fault_on_access: bool,
-    pub(crate) pages: Vec<spin::Once<Arc<mm::PageCacheEntry>>>,
+    pub(crate) registered_cache_id: core::sync::atomic::AtomicU64,
+    pub(crate) pages: Vec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
 }
 
 impl SharedFilePages {
@@ -1509,10 +1550,11 @@ impl SharedFilePages {
         pages
             .try_reserve_exact(page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
-        pages.resize_with(page_count, spin::Once::new);
+        pages.resize_with(page_count, || spin::Mutex::new(None));
         backing.try_on_shared_mmap_attach(writable)?;
         Ok(Self {
             fault_on_access: backing.shared_fault_lock().is_some(),
+            registered_cache_id: core::sync::atomic::AtomicU64::new(0),
             backing,
             writable: AtomicBool::new(writable),
             writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
@@ -1522,6 +1564,69 @@ impl SharedFilePages {
             base_file_page,
             pages,
         })
+    }
+
+    #[inline]
+    pub(crate) fn slot_get(&self, idx: usize) -> Option<Arc<mm::PageCacheEntry>> {
+        self.pages
+            .get(idx)
+            .and_then(|slot| slot.lock().as_ref().map(Arc::clone))
+    }
+
+    #[inline]
+    pub(crate) fn insert_initial_slot(&self, idx: usize, page: Arc<mm::PageCacheEntry>) {
+        if let Some(slot) = self.pages.get(idx) {
+            *slot.lock() = Some(page);
+        }
+    }
+
+    /// Pin `candidate` into slot `idx` if empty, running `acquire_pin` only on
+    /// insertion. Returns `(pinned_page, inserted_new)`.
+    pub(crate) fn try_pin_slot<E>(
+        &self,
+        idx: usize,
+        candidate: &Arc<mm::PageCacheEntry>,
+        acquire_pin: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(Arc<mm::PageCacheEntry>, bool), E> {
+        let mut guard = self.pages[idx].lock();
+        if let Some(existing) = guard.as_ref() {
+            return Ok((Arc::clone(existing), false));
+        }
+        acquire_pin()?;
+        let pinned = Arc::clone(candidate);
+        *guard = Some(Arc::clone(&pinned));
+        Ok((pinned, true))
+    }
+
+    /// Clear `page` from its slot if still pinned there, releasing its
+    /// `PAGE_REF_COUNT` owner pin and dropping the `Arc<PageCacheEntry>`
+    /// outside the slot lock so hole punch and truncate can reclaim the frame.
+    pub(crate) fn evict_pinned_page(&self, page: &Arc<mm::PageCacheEntry>) -> bool {
+        let Some(slot_idx) = page.index.checked_sub(self.base_file_page) else {
+            return false;
+        };
+        let Some(slot) = self.pages.get(slot_idx as usize) else {
+            return false;
+        };
+        let evicted = {
+            let mut guard = slot.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, page))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(evicted) = evicted {
+            let phys = evicted.physical_address() as usize;
+            let _ = crate::fork::PAGE_REF_COUNT.release(phys);
+            drop(evicted);
+            true
+        } else {
+            false
+        }
     }
 
     /// Return `true` when every in-EOF page of `[file_offset, file_offset + len)`
@@ -1545,7 +1650,7 @@ impl SharedFilePages {
         }
         for page_idx in 0..total_pages {
             let page_off = file_offset.saturating_add((page_idx as u64).saturating_mul(0x1000));
-            if page_off < file_size && self.pages[base_slot + page_idx].get().is_none() {
+            if page_off < file_size && self.pages[base_slot + page_idx].lock().is_none() {
                 return false;
             }
         }
@@ -1556,8 +1661,11 @@ impl SharedFilePages {
         page.index
             .checked_sub(self.base_file_page)
             .and_then(|i| self.pages.get(i as usize))
-            .and_then(spin::Once::get)
-            .is_some_and(|cached| Arc::ptr_eq(cached, page))
+            .is_some_and(|slot| {
+                slot.lock()
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, page))
+            })
     }
 
     /// Count materialized `PageCacheEntry` slots intersecting `[file_offset, file_offset + len)`.
@@ -1577,7 +1685,7 @@ impl SharedFilePages {
         let end_slot = (to - region_start) as usize;
         self.pages[start_slot..end_slot]
             .iter()
-            .filter(|slot| slot.get().is_some())
+            .filter(|slot| slot.lock().is_some())
             .count()
     }
 
@@ -1664,26 +1772,46 @@ impl SharedFilePages {
         if clipped_start >= clipped_end {
             return;
         }
-        const HARVEST_DIRTY_CHUNK_PAGES: usize = 256;
+        const HARVEST_DIRTY_CHUNK_PAGES: usize = 64;
         let mut flushed_any = false;
         let mut va = clipped_start & !0xfff;
         while va < clipped_end {
-            let mut dirty_slots = [0usize; HARVEST_DIRTY_CHUNK_PAGES];
-            let mut dirty_len = 0usize;
+            let chunk_start = va;
             let chunk_end = clipped_end.min(va.saturating_add(HARVEST_DIRTY_CHUNK_PAGES * 0x1000));
+            let chunk_count = (chunk_end - chunk_start) / 0x1000;
+            // Snapshot pinned pages outside IF=0 / PT_LOCK so slot mutexes are
+            // never acquired while page tables are locked.
+            let mut chunk_pages: [Option<Arc<mm::PageCacheEntry>>; HARVEST_DIRTY_CHUNK_PAGES] =
+                core::array::from_fn(|_| None);
+            let mut chunk_phys = [0u64; HARVEST_DIRTY_CHUNK_PAGES];
+            let mut any_pinned = false;
+            for i in 0..chunk_count {
+                let slot_idx = base_slot + (chunk_start - vma_base) / 0x1000 + i;
+                if let Some(page) = self.slot_get(slot_idx) {
+                    chunk_phys[i] = page.physical_address();
+                    chunk_pages[i] = Some(page);
+                    any_pinned = true;
+                }
+            }
+            if !any_pinned {
+                va = chunk_end;
+                continue;
+            }
+            let mut dirty_indices = [0usize; HARVEST_DIRTY_CHUNK_PAGES];
+            let mut dirty_len = 0usize;
 
             let walked = unsafe {
                 mm::page_table::with_user_root_manager(root_phys, |mgr| {
-                    while va < chunk_end {
-                        let slot_idx = base_slot + (va - vma_base) / 0x1000;
-                        if let Some(page) = self.pages.get(slot_idx).and_then(spin::Once::get) {
-                            let vaddr = x86_64::VirtAddr::new(va as u64);
+                    for i in 0..chunk_count {
+                        let cur_va = chunk_start.saturating_add(i * 0x1000);
+                        if chunk_pages[i].is_some() {
+                            let vaddr = x86_64::VirtAddr::new(cur_va as u64);
                             if let Some((phys, flags)) = mgr.translate_with_flags(vaddr) {
-                                if (phys.as_u64() & !0xfff) == page.physical_address()
+                                if (phys.as_u64() & !0xfff) == chunk_phys[i]
                                     && flags
                                         .contains(x86_64::structures::paging::PageTableFlags::DIRTY)
                                 {
-                                    dirty_slots[dirty_len] = slot_idx;
+                                    dirty_indices[dirty_len] = i;
                                     dirty_len += 1;
                                     if clear_dirty {
                                         let p =
@@ -1704,18 +1832,18 @@ impl SharedFilePages {
                                 }
                             }
                         }
-                        va = va.saturating_add(0x1000);
                     }
                 })
             };
+            va = chunk_end;
             if walked.is_none() {
                 break;
             }
 
             // Mark page-cache dirty state outside IF=0 / PT_LOCK so PAGE_CACHE locks
             // never execute with shootdown IPIs masked.
-            for &slot_idx in &dirty_slots[..dirty_len] {
-                if let Some(page) = self.pages.get(slot_idx).and_then(spin::Once::get) {
+            for &idx in &dirty_indices[..dirty_len] {
+                if let Some(ref page) = chunk_pages[idx] {
                     mm::PAGE_CACHE.mark_dirty(page);
                 }
             }
@@ -1755,9 +1883,9 @@ impl SharedFilePages {
         let to = file_page_end.min(region_end);
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
-            if let Some(page) = self.pages[slot_idx].get() {
+            if let Some(page) = self.slot_get(slot_idx) {
                 if force_all || page.is_dirty() {
-                    self.backing.sync_page(page_idx, page, sync_to_disk)?;
+                    self.backing.sync_page(page_idx, &page, sync_to_disk)?;
                 }
             }
             if slot_idx & 63 == 63 {
@@ -1784,14 +1912,14 @@ impl SharedFilePages {
         }
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
-            if let Some(page) = self.pages[slot_idx].get() {
+            if let Some(page) = self.slot_get(slot_idx) {
                 let virt =
                     mm::page_table::phys_to_virt(x86_64::PhysAddr::new(page.physical_address()));
                 unsafe {
                     core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 0x1000);
                 }
-                mm::PAGE_CACHE.mark_dirty(page);
-                self.backing.sync_page(page_idx, page, false)?;
+                mm::PAGE_CACHE.mark_dirty(&page);
+                self.backing.sync_page(page_idx, &page, false)?;
             }
         }
         Ok(())
@@ -1813,17 +1941,32 @@ impl SharedFilePages {
         let avail = self.pages.len() - start_slot;
         let count = page_count.min(avail);
         let writable = self.writable.load(Ordering::Acquire);
-        let next = Self::try_new(Arc::clone(&self.backing), writable, start_file_page, count)?;
+        let next = Arc::try_new(Self::try_new(
+            Arc::clone(&self.backing),
+            writable,
+            start_file_page,
+            count,
+        )?)
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let _fault_guard = if self.fault_on_access {
+            self.backing.shared_fault_lock().map(|l| l.lock())
+        } else {
+            None
+        };
         for idx in 0..count {
-            if let Some(page) = self.pages[start_slot + idx].get() {
+            if let Some(page) = self.slot_get(start_slot + idx) {
+                if next.fault_on_access {
+                    crate::fork::register_fault_shared_pages(&next, page.inode_id)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[idx].call_once(|| Arc::clone(page));
+                *next.pages[idx].lock() = Some(page);
             }
         }
-        Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
+        Ok(next)
     }
 
     /// Build a new `SharedFilePages` retaining the first `prefix_pages` slots
@@ -1841,41 +1984,59 @@ impl SharedFilePages {
             .checked_add(tail.pages.len())
             .ok_or(SyscallError::ENOMEM)?;
         let writable = self.writable.load(Ordering::Acquire);
-        let next = Self::try_new(
+        let next = Arc::try_new(Self::try_new(
             Arc::clone(&self.backing),
             writable,
             self.base_file_page,
             total,
-        )?;
-        for (idx, slot) in self.pages.iter().enumerate() {
-            if let Some(page) = slot.get() {
+        )?)
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let _fault_guard = if self.fault_on_access {
+            self.backing.shared_fault_lock().map(|l| l.lock())
+        } else {
+            None
+        };
+        for idx in 0..self.pages.len() {
+            if let Some(page) = self.slot_get(idx) {
+                if next.fault_on_access {
+                    crate::fork::register_fault_shared_pages(&next, page.inode_id)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[idx].call_once(|| Arc::clone(page));
+                *next.pages[idx].lock() = Some(page);
             }
         }
         let base_off = self.pages.len();
-        for (idx, slot) in tail.pages.iter().enumerate() {
-            if let Some(page) = slot.get() {
+        for idx in 0..tail.pages.len() {
+            if let Some(page) = tail.slot_get(idx) {
+                if next.fault_on_access {
+                    crate::fork::register_fault_shared_pages(&next, page.inode_id)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[base_off + idx].call_once(|| Arc::clone(page));
+                *next.pages[base_off + idx].lock() = Some(page);
             }
         }
-        Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
+        Ok(next)
     }
 }
 
 impl Drop for SharedFilePages {
     fn drop(&mut self) {
+        let cache_id = self.registered_cache_id.load(Ordering::Acquire);
+        if cache_id != 0 {
+            crate::fork::unregister_fault_shared_pages(cache_id);
+        }
         let was_writable = self.writable.load(Ordering::Acquire);
         if was_writable {
             for (idx, slot) in self.pages.iter().enumerate() {
-                if let Some(page) = slot.get() {
+                if let Some(ref page) = *slot.lock() {
                     if page.is_dirty() {
                         let page_idx = self.base_file_page.saturating_add(idx as u64);
                         let _ = self.backing.sync_page(page_idx, page, false);
@@ -1887,9 +2048,10 @@ impl Drop for SharedFilePages {
             }
         }
         for slot in self.pages.drain(..) {
-            if let Some(page) = slot.get() {
+            if let Some(page) = slot.into_inner() {
                 let phys_addr = page.physical_address() as usize;
                 let _ = crate::fork::PAGE_REF_COUNT.release(phys_addr);
+                drop(page);
             }
         }
         self.backing.on_shared_mmap_detach_with_mode(was_writable);
@@ -2171,6 +2333,8 @@ impl SharedFilePeerState {
 pub struct FileMmapRegion {
     /// Backing regular-file inode + filesystem lifetime anchor.
     pub backing: Arc<dyn MmapFileBacking>,
+    /// Enforced executable mappings retain write exclusion across splits and fork.
+    pub(crate) ima_pin: Option<Arc<dyn MmapFileBacking>>,
     /// Page-aligned byte offset into the backing file at this VMA's start.
     pub file_offset: u64,
     /// Page-aligned byte length of this VMA.
@@ -2223,6 +2387,7 @@ impl FileMmapRegion {
         }
         Self {
             backing,
+            ima_pin: None,
             file_offset,
             len,
             shared,
@@ -2244,6 +2409,7 @@ impl FileMmapRegion {
         }
         Self {
             backing: Arc::clone(&self.backing),
+            ima_pin: self.ima_pin.clone(),
             file_offset: self.file_offset,
             len: self.len,
             shared: self.shared,
@@ -2340,6 +2506,7 @@ impl Clone for FileMmapRegion {
         }
         Self {
             backing: Arc::clone(&self.backing),
+            ima_pin: self.ima_pin.clone(),
             file_offset: self.file_offset,
             len: self.len,
             shared: self.shared,
@@ -3766,6 +3933,11 @@ pub struct MmState {
     /// so untouched demand-paged file mappings do not inflate OOM RSS or `ru_maxrss`
     /// and VMA splits preserve exact process-wide resident counts without walking PTs.
     pub private_file_resident_pages: u32,
+
+    /// Materialized 4 KiB page count in THIS address space across `fault_on_access`
+    /// `MAP_SHARED` file VMAs (`SharedFilePages::fault_on_access`). Tracked per-MM
+    /// so faults in a forked sibling or revoked aliases never inflate RSS here.
+    pub shared_fault_resident_pages: u32,
 
     /// Total bytes of VMAs currently pinned with `mlock()`/`mlockall()`.
     /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
@@ -5319,6 +5491,7 @@ impl MmState {
             lazy_anon_resident_bytes: 0,
             hiwater_rss_kb: 0,
             private_file_resident_pages: 0,
+            shared_fault_resident_pages: 0,
             locked_vm_bytes: 0,
             mlockall_flags: 0,
             membarrier_state: 0,
@@ -7644,6 +7817,120 @@ impl FdState {
     }
 }
 
+/// A job-control identity is copied on fork and join. Neither leader
+/// exit nor later PID reuse can turn an old foreground into another job.
+/// Both generations come from the same checked, non-recycling ID space
+/// already used for thread-group lifetimes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobGroup {
+    pub(crate) sid: ProcessId,
+    pub(crate) pgid: ProcessId,
+    session: u64,
+    generation: u64,
+}
+
+impl JobGroup {
+    const NONE: Self = Self {
+        sid: 0,
+        pgid: 0,
+        session: 0,
+        generation: 0,
+    };
+
+    pub(crate) fn new_session(leader: ProcessId) -> Self {
+        let generation = next_thread_group_id();
+        Self {
+            sid: leader,
+            pgid: leader,
+            session: generation,
+            generation,
+        }
+    }
+
+    pub(crate) fn new_group(self, pgid: ProcessId) -> Self {
+        Self {
+            pgid,
+            generation: next_thread_group_id(),
+            ..self
+        }
+    }
+
+    pub(crate) fn same_session(self, other: Self) -> bool {
+        self.sid != 0 && self.sid == other.sid && self.session == other.session
+    }
+
+    #[inline]
+    pub(crate) fn session_generation(self) -> u64 {
+        self.session
+    }
+
+    pub(crate) fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+/// Keep the per-thread-group PCB charge within the original eight-byte
+/// job-control budget. One slot per possible live process, never indexed
+/// by a recyclable PID. A terminal only retains a value snapshot. No
+/// reference to the slot escapes a leaf lock, even on PCB recycle.
+const JOB_BANK_COUNT: usize = PROCESS_ARC_CHARGE_SLOTS / 64;
+const _: () = assert!(JOB_BANK_COUNT * 64 == PROCESS_ARC_CHARGE_SLOTS);
+
+struct JobBank {
+    occupied: u64,
+    jobs: [JobGroup; 64],
+}
+
+static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
+    Mutex::new(JobBank {
+        occupied: 0,
+        jobs: [JobGroup::NONE; 64],
+    })
+}; JOB_BANK_COUNT];
+
+#[derive(Debug)]
+struct JobSlot(u16);
+
+impl JobSlot {
+    fn try_new(id: u64) -> Result<Self, mm::HeapAdmissionError> {
+        let first = id as usize % JOB_BANK_COUNT;
+        for offset in 0..JOB_BANK_COUNT {
+            let bank = (first + offset) % JOB_BANK_COUNT;
+            let slot = with_irq_safe_lock(&JOB_BANKS[bank], |state| {
+                let bit = state.occupied.trailing_ones() as usize;
+                if bit == 64 {
+                    return None;
+                }
+                state.occupied |= 1u64 << bit;
+                Some(Self((bank * 64 + bit) as u16))
+            });
+            if let Some(slot) = slot {
+                return Ok(slot);
+            }
+        }
+        Err(mm::HeapAdmissionError::ClassLimit)
+    }
+
+    #[inline]
+    fn with_job<R>(&self, f: impl FnOnce(&mut JobGroup) -> R) -> R {
+        let index = self.0 as usize;
+        with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
+            f(&mut state.jobs[index % 64])
+        })
+    }
+}
+
+impl Drop for JobSlot {
+    fn drop(&mut self) {
+        let index = self.0 as usize;
+        with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
+            let bit = index % 64;
+            state.jobs[bit] = JobGroup::NONE;
+            state.occupied &= !(1u64 << bit);
+        });
+    }
+}
+
 static NEXT_THREAD_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_MM_EXEC_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -7771,6 +8058,15 @@ pub struct ThreadGroup {
     /// Set by exit_group() before sibling marking begins;
     /// sys_clone(CLONE_THREAD) refuses while it is set.
     pub exiting: AtomicBool,
+    /// Group-wide OOM lifecycle state (`OOM_GROUP_NONE`, `OOM_GROUP_GRACE_GRANTED`,
+    /// or `OOM_GROUP_KILLED`). Prevents sibling threads of an already-OOM-killed
+    /// or already-graced dying group from being re-selected or re-graced after
+    /// the single global `OOM_EXIT_GRACE` window expires or moves to another group.
+    oom_state: core::sync::atomic::AtomicU8,
+    /// PID targeted by `oom_kill()` for this group (0 if none). Used by
+    /// `cleanup_unscheduled_process()` to undo `OOM_GROUP_KILLED` if an
+    /// unscheduled `CLONE_THREAD` child is rolled back after being selected.
+    oom_victim_pid: core::sync::atomic::AtomicU32,
     /// A group exec owns this from before the non-leader snapshot until
     /// the leader commits or aborts. Seccomp owns it from before sibling
     /// collection until TSYNC commits or rolls back. A single compare-exchange
@@ -7803,10 +8099,9 @@ pub struct ThreadGroup {
     /// G8 (review D3): members inside a group-wide wait for children; a
     /// report scans for sleeping members only while this is non-zero.
     child_waiters: core::sync::atomic::AtomicU32,
-    /// Process group ID (global leader PID; 0 only before birth binding).
-    pgid: core::sync::atomic::AtomicU32,
-    /// Session ID (global session leader PID; 0 only before birth binding).
-    sid: core::sync::atomic::AtomicU32,
+    /// A leaf lock: only copy or replace the complete job snapshot here.
+    /// Never acquire a PCB, table or terminal lock while holding this lock.
+    job: JobSlot,
     /// True once this process has called `execve(2)` (POSIX `setpgid` EACCES gate).
     has_execed: AtomicBool,
     /// Controlling terminal binding: `0` = none, `1` = console, `>= 2` = PTY generation.
@@ -7814,7 +8109,12 @@ pub struct ThreadGroup {
     /// Bit-packed unreported job-control wait events:
     /// bits 0..8 = unreported stop signal (non-zero => WUNTRACED/WSTOPPED pending),
     /// bit 8     = unreported SIGCONT resume (1 => WCONTINUED pending).
-    job_wait_state: core::sync::atomic::AtomicU16,
+    /// Packed job-control wait state and monotonic transition sequence:
+    /// - bits 0..16: unreported wait event (`JOB_WAIT_STOP_MASK` / `JOB_WAIT_CONTINUED_BIT`)
+    /// - bits 16..64: monotonic 48-bit `job_control_seq` bumped atomically on
+    ///   every stop/continue transition so wait-event publication and sibling
+    ///   propagation sequencing can never disagree.
+    job_wait_state: AtomicU64,
     /// Single-winner atomic claim preventing concurrent SMP sibling threads from
     /// racing to write duplicate core dumps on the same thread group.
     core_dump_claimed: AtomicBool,
@@ -7853,6 +8153,16 @@ impl ThreadGroup {
     const IDLE: u8 = 0;
     const EXEC_DRAIN: u8 = 1;
     const SECCOMP_INSTALL: u8 = 2;
+    const OOM_GROUP_NONE: u8 = 0;
+    const OOM_GROUP_GRACE_GRANTED: u8 = 1;
+    const OOM_GROUP_KILLED: u8 = 2;
+
+    /// Return `true` once the OOM killer has posted a group-fatal exit against
+    /// any member of this thread group.
+    #[inline]
+    pub fn is_oom_killed(&self) -> bool {
+        self.oom_state.load(Ordering::Acquire) == Self::OOM_GROUP_KILLED
+    }
 
     pub fn new() -> Self {
         Self::try_new().expect("thread-group heap owner allocation")
@@ -7863,16 +8173,15 @@ impl ThreadGroup {
     }
 
     fn try_new_for_uid(host_uid: u32) -> Result<Self, mm::HeapAdmissionError> {
-        Ok(Self::with_heap_owner(
-            mm::heap_admission::HeapOwner::try_new_for_uid(host_uid)?,
-        ))
-    }
-
-    fn with_heap_owner(heap_owner: Arc<mm::heap_admission::HeapOwner>) -> Self {
-        Self {
-            id: AtomicU64::new(next_thread_group_id()),
+        let heap_owner = mm::heap_admission::HeapOwner::try_new_for_uid(host_uid)?;
+        let id = next_thread_group_id();
+        let job = JobSlot::try_new(id)?;
+        Ok(Self {
+            id: AtomicU64::new(id),
             heap_owner,
             exiting: AtomicBool::new(false),
+            oom_state: core::sync::atomic::AtomicU8::new(Self::OOM_GROUP_NONE),
+            oom_victim_pid: core::sync::atomic::AtomicU32::new(0),
             exec_or_seccomp: core::sync::atomic::AtomicU8::new(Self::IDLE),
             members: core::sync::atomic::AtomicU32::new(1),
             parent_notified_pid: core::sync::atomic::AtomicU32::new(0),
@@ -7881,11 +8190,10 @@ impl ThreadGroup {
             live: core::sync::atomic::AtomicU32::new(1),
             child_events: AtomicU64::new(0),
             child_waiters: core::sync::atomic::AtomicU32::new(0),
-            pgid: core::sync::atomic::AtomicU32::new(0),
-            sid: core::sync::atomic::AtomicU32::new(0),
+            job,
             has_execed: AtomicBool::new(false),
             ctty: AtomicU64::new(0),
-            job_wait_state: core::sync::atomic::AtomicU16::new(0),
+            job_wait_state: AtomicU64::new(0),
             core_dump_claimed: AtomicBool::new(false),
             group_term_sig: core::sync::atomic::AtomicU8::new(0),
             group_core_dumped: AtomicBool::new(false),
@@ -7898,7 +8206,7 @@ impl ThreadGroup {
             itimer_debt_ms: core::sync::atomic::AtomicU32::new(0),
             cpu_itimer_slot: core::sync::atomic::AtomicU8::new(CPU_ITIMER_SLOT_NONE),
             itimer_pending_sigs: core::sync::atomic::AtomicU8::new(0),
-        }
+        })
     }
 
     /// Globally unique monotonic ID for this thread-group lifetime.
@@ -7913,6 +8221,9 @@ impl ThreadGroup {
     fn reset_for_recycle(&self) {
         self.id.store(next_thread_group_id(), Ordering::Release);
         self.exiting.store(false, Ordering::Release);
+        self.oom_state
+            .store(Self::OOM_GROUP_NONE, Ordering::Release);
+        self.oom_victim_pid.store(0, Ordering::Release);
         self.exec_or_seccomp.store(Self::IDLE, Ordering::Release);
         self.members.store(1, Ordering::Release);
         self.parent_notified_pid.store(0, Ordering::Release);
@@ -7921,8 +8232,7 @@ impl ThreadGroup {
         self.live.store(1, Ordering::Release);
         self.child_events.store(0, Ordering::Release);
         self.child_waiters.store(0, Ordering::Release);
-        self.pgid.store(0, Ordering::Release);
-        self.sid.store(0, Ordering::Release);
+        self.job.with_job(|job| *job = JobGroup::NONE);
         self.has_execed.store(false, Ordering::Release);
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
@@ -8365,58 +8675,66 @@ impl ThreadGroup {
 
     // ── N2.5: Process group, session, ctty, and job-control wait ledger ──
 
-    const JOB_WAIT_STOP_MASK: u16 = 0xFF;
-    const JOB_WAIT_CONTINUED_BIT: u16 = 1 << 8;
+    const JOB_WAIT_STOP_MASK: u64 = 0xFF;
+    const JOB_WAIT_CONTINUED_BIT: u64 = 1 << 8;
+    /// Latched while the thread group is in a job-control stop (or a stop
+    /// propagation is in flight). Cleared atomically when `SIGCONT` resumes
+    /// the group so a `SIGCONT` hitting an unstopped sibling still transitions
+    /// the wait state from stopped to continued, while a redundant `SIGCONT`
+    /// on an already-running group leaves `job_control_seq` untouched.
+    const JOB_WAIT_IS_STOPPED_BIT: u64 = 1 << 9;
+    const JOB_WAIT_EVENT_MASK: u64 = Self::JOB_WAIT_STOP_MASK | Self::JOB_WAIT_CONTINUED_BIT;
+    const JOB_WAIT_STATE_MASK: u64 = Self::JOB_WAIT_EVENT_MASK | Self::JOB_WAIT_IS_STOPPED_BIT;
+    const JOB_CONTROL_SEQ_SHIFT: u32 = 16;
+    const JOB_CONTROL_SEQ_MASK: u64 = (1u64 << 48) - 1;
 
     /// Initialize default PGID/SID to `tgid` if not yet bound (boot/init/standalone PCB).
     #[inline]
     pub(crate) fn init_job_control(&self, tgid: ProcessId) {
-        let tgid32 = tgid.min(u32::MAX as usize) as u32;
-        let _ = self
-            .pgid
-            .compare_exchange(0, tgid32, Ordering::AcqRel, Ordering::Acquire);
-        let _ = self
-            .sid
-            .compare_exchange(0, tgid32, Ordering::AcqRel, Ordering::Acquire);
+        self.job.with_job(|job| {
+            if job.pgid == 0 {
+                *job = JobGroup::new_session(tgid);
+            }
+        });
     }
 
-    /// POSIX `fork(2)`: inherit parent's PGID, SID, and controlling-terminal
-    /// attachment; child starts with `has_execed == false` and no pending wait events.
+    /// Snapshot the parent before locking the child, even on a shared TG.
     pub(crate) fn inherit_job_control(&self, parent: &ThreadGroup) {
-        self.pgid.store(
-            parent.pgid().min(u32::MAX as usize) as u32,
-            Ordering::Release,
-        );
-        self.sid.store(
-            parent.sid().min(u32::MAX as usize) as u32,
-            Ordering::Release,
-        );
+        let inherited = parent.job();
+        self.job.with_job(|job| *job = inherited);
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         self.has_execed.store(false, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
     }
 
     #[inline]
-    pub fn pgid(&self) -> ProcessId {
-        self.pgid.load(Ordering::Acquire) as ProcessId
+    pub(crate) fn job(&self) -> JobGroup {
+        self.job.with_job(|job| *job)
     }
 
-    #[inline]
-    pub fn set_pgid(&self, pgid: ProcessId) {
-        self.pgid
-            .store(pgid.min(u32::MAX as usize) as u32, Ordering::Release);
+    pub(crate) fn set_job(&self, next: JobGroup) {
+        self.job.with_job(|job| *job = next);
         bump_syscall_slow_event_seq();
     }
 
     #[inline]
-    pub fn sid(&self) -> ProcessId {
-        self.sid.load(Ordering::Acquire) as ProcessId
+    pub fn pgid(&self) -> ProcessId {
+        self.job().pgid
     }
 
     #[inline]
+    pub fn sid(&self) -> ProcessId {
+        self.job().sid
+    }
+
+    #[cfg(test)]
+    pub fn set_pgid(&self, pgid: ProcessId) {
+        self.set_job(self.job().new_group(pgid));
+    }
+
+    #[cfg(test)]
     pub fn set_sid(&self, sid: ProcessId) {
-        self.sid
-            .store(sid.min(u32::MAX as usize) as u32, Ordering::Release);
+        self.set_job(JobGroup::new_session(sid).new_group(self.pgid()));
     }
 
     #[inline]
@@ -8514,19 +8832,125 @@ impl ThreadGroup {
     }
 
     /// Record an unreported job-control stop (cancels any stale continued flag).
+    /// Monotonic 48-bit job-control transition sequence packed with `job_wait_state`.
     #[inline]
-    pub fn record_stop_event(&self, stop_sig: u8) {
-        self.job_wait_state.store(
-            (stop_sig as u16) & Self::JOB_WAIT_STOP_MASK,
-            Ordering::Release,
-        );
+    pub fn job_control_seq(&self) -> u64 {
+        self.job_wait_state.load(Ordering::Acquire) >> Self::JOB_CONTROL_SEQ_SHIFT
+    }
+
+    #[inline]
+    fn update_job_wait_event(&self, state_bits: u64) -> u64 {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            let next_seq =
+                ((cur >> Self::JOB_CONTROL_SEQ_SHIFT).wrapping_add(1)) & Self::JOB_CONTROL_SEQ_MASK;
+            let next = (next_seq << Self::JOB_CONTROL_SEQ_SHIFT)
+                | (state_bits & Self::JOB_WAIT_STATE_MASK);
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next_seq,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn record_stop_event(&self, stop_sig: u8) -> u64 {
+        self.update_job_wait_event(
+            Self::JOB_WAIT_IS_STOPPED_BIT | ((stop_sig as u64) & Self::JOB_WAIT_STOP_MASK),
+        )
+    }
+
+    /// Restore a previously consumed wait-stop event after a failed copyout to
+    /// userspace (`EFAULT`), ONLY if no newer stop/continue transition has
+    /// occurred (`job_control_seq == expected_seq`) and no event bit is set.
+    /// Returns `true` iff the event was restored.
+    #[inline]
+    pub fn restore_stop_event_if_seq(&self, stop_sig: u8, expected_seq: u64) -> bool {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            if (cur >> Self::JOB_CONTROL_SEQ_SHIFT) != (expected_seq & Self::JOB_CONTROL_SEQ_MASK)
+                || (cur & Self::JOB_WAIT_EVENT_MASK) != 0
+            {
+                return false;
+            }
+            let next = cur | ((stop_sig as u64) & Self::JOB_WAIT_STOP_MASK);
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Record an unreported job-control continuation (clears any stale stop flag).
     #[inline]
-    pub fn record_continue_event(&self) {
-        self.job_wait_state
-            .store(Self::JOB_WAIT_CONTINUED_BIT, Ordering::Release);
+    pub fn record_continue_event(&self) -> u64 {
+        self.update_job_wait_event(Self::JOB_WAIT_CONTINUED_BIT)
+    }
+
+    /// Atomically apply a `SIGCONT` transition to the thread group.
+    ///
+    /// Uses the group-level stop latch (`JOB_WAIT_IS_STOPPED_BIT | JOB_WAIT_STOP_MASK`)
+    /// as the single source of truth so overlapping `SIGCONT`s hitting different
+    /// siblings transition stopped -> running + `WCONTINUED` at most once (never
+    /// publishing duplicate `WCONTINUED` events), while redundant `SIGCONT`s on
+    /// an already-running group leave `job_wait_state` and `job_control_seq`
+    /// untouched.
+    #[inline]
+    pub fn record_continue_on_sigcont(&self) -> Option<u64> {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            let group_was_stopped =
+                (cur & (Self::JOB_WAIT_IS_STOPPED_BIT | Self::JOB_WAIT_STOP_MASK)) != 0;
+            if !group_was_stopped {
+                return None;
+            }
+            let next_seq =
+                ((cur >> Self::JOB_CONTROL_SEQ_SHIFT).wrapping_add(1)) & Self::JOB_CONTROL_SEQ_MASK;
+            let next = (next_seq << Self::JOB_CONTROL_SEQ_SHIFT) | Self::JOB_WAIT_CONTINUED_BIT;
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next_seq),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Restore a previously consumed `WCONTINUED` event after a failed copyout
+    /// to userspace (`EFAULT`), ONLY if no newer transition has occurred.
+    /// Returns `true` iff the event was restored.
+    #[inline]
+    pub fn restore_continue_event_if_seq(&self, expected_seq: u64) -> bool {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            if (cur >> Self::JOB_CONTROL_SEQ_SHIFT) != (expected_seq & Self::JOB_CONTROL_SEQ_MASK)
+                || (cur & Self::JOB_WAIT_EVENT_MASK) != 0
+            {
+                return false;
+            }
+            let next = cur | Self::JOB_WAIT_CONTINUED_BIT;
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Peek unreported stop signal without consuming it (`WNOWAIT`).
@@ -8536,8 +8960,9 @@ impl ThreadGroup {
         (sig != 0).then_some(sig)
     }
 
-    /// Atomically consume an unreported stop signal (returns `Some(sig)` to at most one waiter).
-    pub fn take_stop_event(&self) -> Option<u8> {
+    /// Atomically consume an unreported stop signal, returning `(sig, seq)` so
+    /// a failed copyout can restore it iff `seq` has not advanced.
+    pub fn take_stop_event_with_seq(&self) -> Option<(u8, u64)> {
         let mut cur = self.job_wait_state.load(Ordering::Acquire);
         loop {
             let sig = (cur & Self::JOB_WAIT_STOP_MASK) as u8;
@@ -8551,10 +8976,15 @@ impl ThreadGroup {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(sig),
+                Ok(_) => return Some((sig, cur >> Self::JOB_CONTROL_SEQ_SHIFT)),
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Atomically consume an unreported stop signal (returns `Some(sig)` to at most one waiter).
+    pub fn take_stop_event(&self) -> Option<u8> {
+        self.take_stop_event_with_seq().map(|(sig, _)| sig)
     }
 
     /// Peek unreported `WCONTINUED` event without consuming it (`WNOWAIT`).
@@ -8563,19 +8993,39 @@ impl ThreadGroup {
         (self.job_wait_state.load(Ordering::Acquire) & Self::JOB_WAIT_CONTINUED_BIT) != 0
     }
 
-    /// Atomically consume an unreported `WCONTINUED` event.
-    pub fn take_continue_event(&self) -> bool {
-        (self
-            .job_wait_state
-            .fetch_and(!Self::JOB_WAIT_CONTINUED_BIT, Ordering::AcqRel)
-            & Self::JOB_WAIT_CONTINUED_BIT)
-            != 0
+    /// Atomically consume an unreported `WCONTINUED` event, returning its
+    /// packed `job_control_seq` so a failed copyout can restore it safely.
+    pub fn take_continue_event_with_seq(&self) -> Option<u64> {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            if (cur & Self::JOB_WAIT_CONTINUED_BIT) == 0 {
+                return None;
+            }
+            let next = cur & !Self::JOB_WAIT_CONTINUED_BIT;
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(cur >> Self::JOB_CONTROL_SEQ_SHIFT),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    /// Clear unreported stop/continue events (called on process exit).
+    /// Atomically consume an unreported `WCONTINUED` event.
+    pub fn take_continue_event(&self) -> bool {
+        self.take_continue_event_with_seq().is_some()
+    }
+
+    /// Clear unreported stop/continue events (called on process exit) while
+    /// preserving the monotonic `job_control_seq`.
     #[inline]
     pub fn clear_job_wait_events(&self) {
-        self.job_wait_state.store(0, Ordering::Release);
+        let _ = self
+            .job_wait_state
+            .fetch_and(!Self::JOB_WAIT_STATE_MASK, Ordering::AcqRel);
     }
 
     /// G8 (review D3): the child-report count a group-wide wait compares
@@ -10988,7 +11438,7 @@ impl Process {
         thread_group.init_job_control(pid);
         if pid == 1 {
             thread_group.set_has_ctty(true);
-            console_tty_init_root_session(1);
+            console_tty_init_root_session(thread_group.job());
         }
         addr_of_mut!((*dst).thread_group).write(thread_group);
         addr_of_mut!((*dst).group_fatal).write(false);
@@ -14097,6 +14547,7 @@ fn try_recycle_reaped_pcb(
     // Use `Arc::get_mut` to atomically prove both
     // `strong_count == 1` and `weak_count == 0` without racing a concurrent
     // `Weak::upgrade()` + `Weak::drop()` interleaving.
+    let mut landlock_to_drop = None;
     let mut seccomp_to_drop = SeccompState::new();
     let mut signal_frames_to_drop: Option<crate::signal_frame::SignalFrameStateBox> = None;
     let (eligible, charger_owner_key, child_host_uid, name_cap) = {
@@ -14176,7 +14627,9 @@ fn try_recycle_reaped_pcb(
             seccomp_to_drop = core::mem::replace(&mut proc.seccomp_state, SeccompState::new());
             signal_frames_to_drop = proc.signal_frames.take_heap_state_and_clear();
             proc.pledge_state = None;
-            proc.landlock_domain = None;
+            // A final rule pin can release a filesystem inode. Keep its
+            // destructor outside the recycled PCB lock, like the fd table.
+            landlock_to_drop = proc.landlock_domain.take();
             proc.lsm_attrs = None;
             proc.personality = 0;
             proc.ioprio = 0;
@@ -14289,6 +14742,7 @@ fn try_recycle_reaped_pcb(
         }
     };
 
+    drop(landlock_to_drop);
     drop(seccomp_to_drop);
     drop(signal_frames_to_drop);
     drop(fds_to_drop);
@@ -20605,6 +21059,7 @@ pub(crate) fn try_mark_ptrace_stopped_for_exit_locked(proc: &mut Process) -> boo
         || proc.tracer_pid.is_none()
         || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         || proc.exec_handoff.is_some()
+        || proc.thread_group.is_oom_killed()
     {
         return false;
     }
@@ -24542,6 +24997,17 @@ mod thread_group_tests {
         assert!(group.transfer_notified_parent_locked(1));
         assert!(!group.transfer_notified_parent_locked(1));
         assert_eq!(group.notified_parent_pid(), Some(1));
+
+        // PCB recycle retains the slot, never its old job identity.
+        group.init_job_control(30);
+        let former = group.job();
+        let slot = group.job.0;
+        group.reset_for_recycle();
+        assert_eq!(group.job.0, slot);
+        assert_eq!(group.job(), JobGroup::NONE);
+        group.init_job_control(30);
+        assert_ne!(former, group.job());
+        assert!(!former.same_session(group.job()));
     }
 
     #[test]
@@ -24704,16 +25170,10 @@ mod thread_group_tests {
         let job_pid = 902usize;
         let shell = pcb(shell_pid, 1);
         let job = pcb(job_pid, shell_pid);
-        {
-            let sg = &shell.lock().thread_group;
-            sg.set_pgid(shell_pid);
-            sg.set_sid(sid);
-        }
-        {
-            let jg = &job.lock().thread_group;
-            jg.set_pgid(job_pid);
-            jg.set_sid(sid);
-        }
+        let shell_job = JobGroup::new_session(sid);
+        let child_job = shell_job.new_group(job_pid);
+        shell.lock().thread_group.set_job(shell_job);
+        job.lock().thread_group.set_job(child_job);
         {
             let mut table = PROCESS_TABLE.lock();
             while table.len() <= job_pid {
@@ -24723,29 +25183,26 @@ mod thread_group_tests {
             *table.get_mut(job_pid).unwrap() = Some(job.clone());
         }
         // Parent (shell) is alive in same session `sid` but different pgrp -> NOT orphaned.
-        assert!(!is_orphaned_pgrp(job_pid, sid));
+        assert!(!is_orphaned_pgrp(child_job));
+
+        // Recycled session/pgrp identity with matching numeric IDs must NOT match.
+        let recycled_job = JobGroup::new_session(sid).new_group(job_pid);
+        assert!(is_orphaned_pgrp(recycled_job));
 
         // Moving parent to the same pgrp orphans the group.
-        shell.lock().thread_group.set_pgid(job_pid);
-        assert!(is_orphaned_pgrp(job_pid, sid));
+        shell.lock().thread_group.set_job(child_job);
+        assert!(is_orphaned_pgrp(child_job));
 
         // Moving parent to a different session also leaves the group orphaned.
-        {
-            let sg = &shell.lock().thread_group;
-            sg.set_pgid(shell_pid);
-            sg.set_sid(999);
-        }
-        assert!(is_orphaned_pgrp(job_pid, sid));
+        let foreign_session = JobGroup::new_session(999);
+        shell.lock().thread_group.set_job(foreign_session);
+        assert!(is_orphaned_pgrp(child_job));
 
         // Restoring same session + different pgrp, then marking parent Zombie -> orphaned.
-        {
-            let sg = &shell.lock().thread_group;
-            sg.set_pgid(shell_pid);
-            sg.set_sid(sid);
-        }
-        assert!(!is_orphaned_pgrp(job_pid, sid));
+        shell.lock().thread_group.set_job(shell_job);
+        assert!(!is_orphaned_pgrp(child_job));
         shell.lock().state = ProcessState::Zombie;
-        assert!(is_orphaned_pgrp(job_pid, sid));
+        assert!(is_orphaned_pgrp(child_job));
 
         {
             let mut table = PROCESS_TABLE.lock();
@@ -27306,8 +27763,20 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // if the exiting process was the controlling session leader.
             own_group.clear_job_wait_events();
             if tgid == own_group.sid() {
-                console_tty_release_session(tgid);
-                crate::pty::release_session_ctty(tgid);
+                if let Some((old_fg, drained_bits)) =
+                    console_tty_release_session_for_hangup(own_group.job())
+                {
+                    // Wake any blocked console readers after detaching ownership.
+                    crate::syscall::helpers::wake_all_stdin_waiters_on_handoff();
+                    // POSIX: send SIGHUP + SIGCONT to the detached foreground
+                    // job on controlling session-leader exit, then deliver
+                    // non-stop latched TTY signals so a pending Ctrl-Z cannot
+                    // leave surviving foreground members stopped indefinitely.
+                    crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGHUP);
+                    crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGCONT);
+                    crate::tty::deliver_latched_signals_after_hangup(old_fg, drained_bits);
+                }
+                crate::pty::release_session_ctty(own_group.job());
             }
             if let Some(info) = acct_exit_info.as_ref() {
                 crate::acct::record_process_exit(info);
@@ -28468,159 +28937,173 @@ pub fn wake_vfork_parent(vfork_parent_pid: ProcessId, child_pid: ProcessId) {
 // Console Controlling Terminal State & Parent Job-Control Notification
 // ============================================================================
 
-/// Console controlling terminal ownership (`TIOCSCTTY`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCNOTTY`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConsoleTtyState {
-    /// Owning session leader global PID (`None` if detached).
-    pub(crate) session_sid: Option<ProcessId>,
-    /// Current foreground process group global PGID (`0` if none).
-    pub(crate) fg_pgid: ProcessId,
-}
-
-impl ConsoleTtyState {
-    const fn new() -> Self {
-        Self {
-            session_sid: None,
-            fg_pgid: 0,
-        }
-    }
-}
-
-static CONSOLE_TTY: Mutex<ConsoleTtyState> = Mutex::new(ConsoleTtyState::new());
-/// Lock-free mirror of `CONSOLE_TTY.session_sid` (`0` = `None`) so routine
-/// process exits avoid acquiring the global `CONSOLE_TTY` spinlock.
+/// Console ownership and deferred input use the same job snapshot.
+/// The IRQ path only sets latch bits. Handoff clears pending bits under
+/// this lock so a drain can never pair old input with a new foreground.
+static CONSOLE_TTY: Mutex<JobGroup> = Mutex::new(JobGroup::NONE);
 static CONSOLE_TTY_SESSION_SID: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic attachment epoch for the active console controlling session.
+/// Cleared to `0` on detach/hangup and assigned a fresh non-reusable ID on
+/// every attach/steal (even if the same session reattaches after `TIOCNOTTY`).
+static CONSOLE_TTY_ATTACH_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Seed PID 1's initial session as the default console controlling terminal if
-/// no session owns it yet.
-pub(crate) fn console_tty_init_root_session(sid: ProcessId) {
-    let mut tty = CONSOLE_TTY.lock();
-    if tty.session_sid.is_none() {
-        tty.session_sid = Some(sid);
-        tty.fg_pgid = sid;
-        CONSOLE_TTY_SESSION_SID.store(sid, Ordering::Release);
-    }
+#[inline]
+pub(crate) fn console_tty_attach_epoch() -> u64 {
+    CONSOLE_TTY_ATTACH_EPOCH.load(Ordering::Acquire)
 }
 
-/// Release the console controlling terminal when its owning session leader exits.
-pub(crate) fn console_tty_release_session(sid: ProcessId) -> Option<ProcessId> {
-    if CONSOLE_TTY_SESSION_SID.load(Ordering::Acquire) != sid {
+/// Atomically publish a new console foreground job under `CONSOLE_TTY` and
+/// drain any IRQ-latched signals that belonged to the previous foreground job.
+/// Callers deliver the returned `(old_fg, bits, old_attach_epoch)` strictly
+/// after dropping `CONSOLE_TTY` so pre-handoff `Ctrl-C`/`Ctrl-Z`/`Ctrl-\`
+/// input is neither dropped nor misdirected to the new foreground job.
+fn publish_console_job(tty: &mut JobGroup, job: JobGroup) -> Option<(JobGroup, u64, u64)> {
+    if *tty == job {
         return None;
     }
-    let mut tty = CONSOLE_TTY.lock();
-    if tty.session_sid == Some(sid) {
-        let old_fg = tty.fg_pgid;
-        tty.session_sid = None;
-        tty.fg_pgid = 0;
-        CONSOLE_TTY_SESSION_SID.store(0, Ordering::Release);
-        return (old_fg != 0).then_some(old_fg);
+    let old = *tty;
+    let old_epoch = CONSOLE_TTY_ATTACH_EPOCH.load(Ordering::Acquire);
+    let bits = crate::tty::take_latched_signals();
+    *tty = job;
+    CONSOLE_TTY_SESSION_SID.store(job.sid, Ordering::Release);
+    if job.sid == 0 {
+        CONSOLE_TTY_ATTACH_EPOCH.store(0, Ordering::Release);
+    } else if !old.same_session(job) {
+        CONSOLE_TTY_ATTACH_EPOCH.store(next_thread_group_id(), Ordering::Release);
     }
-    None
+    (bits != 0 && old.pgid != 0 && old.generation() != 0).then_some((old, bits, old_epoch))
 }
 
-/// Pure `TIOCSCTTY` transition helper.
+fn console_tty_init_root_session(job: JobGroup) {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if tty.sid == 0 {
+            let _ = publish_console_job(tty, job);
+        }
+    });
+}
+
+pub(crate) fn console_tty_release_session_for_hangup(owner: JobGroup) -> Option<(JobGroup, u64)> {
+    if CONSOLE_TTY_SESSION_SID.load(Ordering::Acquire) != owner.sid {
+        return None;
+    }
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if !tty.same_session(owner) {
+            return None;
+        }
+        let old = *tty;
+        let drained_bits = publish_console_job(tty, JobGroup::NONE)
+            .map(|(_, bits, _)| bits)
+            .unwrap_or(0);
+        Some((old, drained_bits))
+    })
+}
+
+pub(crate) fn console_tty_release_session(owner: JobGroup) -> Option<JobGroup> {
+    let (old, drained_bits) = console_tty_release_session_for_hangup(owner)?;
+    if drained_bits != 0 {
+        // After detach, `CONSOLE_TTY_ATTACH_EPOCH` is 0 so non-stop signals
+        // (`SIGINT`/`SIGQUIT`) still deliver while pre-detach `SIGTSTP` cannot
+        // re-stop the detached session.
+        crate::tty::deliver_latched_signals_after_hangup(old, drained_bits);
+    }
+    Some(old)
+}
+
 pub(crate) fn console_tty_attach(
-    sid: ProcessId,
-    pgid: ProcessId,
+    job: JobGroup,
     steal: bool,
     is_privileged: bool,
 ) -> Result<(), crate::syscall::SyscallError> {
-    let mut tty = CONSOLE_TTY.lock();
-    match tty.session_sid {
-        None => {
-            tty.session_sid = Some(sid);
-            tty.fg_pgid = pgid;
-            CONSOLE_TTY_SESSION_SID.store(sid, Ordering::Release);
-            Ok(())
+    let drained = with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if tty.same_session(job) {
+            return Ok(None);
         }
-        Some(owner) if owner == sid => Ok(()),
-        Some(_) if steal && is_privileged => {
-            tty.session_sid = Some(sid);
-            tty.fg_pgid = pgid;
-            CONSOLE_TTY_SESSION_SID.store(sid, Ordering::Release);
-            Ok(())
+        if tty.sid != 0 && !(steal && is_privileged) {
+            return Err(crate::syscall::SyscallError::EPERM);
         }
-        Some(_) => Err(crate::syscall::SyscallError::EPERM),
+        Ok(publish_console_job(tty, job))
+    })?;
+    if let Some((old_fg, bits, old_epoch)) = drained {
+        crate::tty::deliver_latched_signals(old_fg, bits, old_epoch);
     }
-}
-
-/// Query foreground PGID for a caller attached to the console controlling terminal.
-pub(crate) fn console_tty_get_fg_pgid(
-    caller_sid: ProcessId,
-    has_ctty: bool,
-) -> Result<ProcessId, crate::syscall::SyscallError> {
-    if !has_ctty {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    let tty = CONSOLE_TTY.lock();
-    if tty.session_sid != Some(caller_sid) {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    Ok(tty.fg_pgid)
-}
-
-/// Update foreground PGID for a caller attached to the console controlling terminal.
-pub(crate) fn console_tty_set_fg_pgid(
-    caller_sid: ProcessId,
-    has_ctty: bool,
-    new_fg_pgid: ProcessId,
-) -> Result<(), crate::syscall::SyscallError> {
-    if !has_ctty {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    let mut tty = CONSOLE_TTY.lock();
-    if tty.session_sid != Some(caller_sid) {
-        return Err(crate::syscall::SyscallError::ENOTTY);
-    }
-    tty.fg_pgid = new_fg_pgid;
     Ok(())
 }
 
-/// Query owning session ID for a caller attached to the console controlling terminal.
-pub(crate) fn console_tty_get_sid(
-    caller_sid: ProcessId,
+pub(crate) fn console_tty_get_fg_pgid(
+    caller: JobGroup,
     has_ctty: bool,
 ) -> Result<ProcessId, crate::syscall::SyscallError> {
-    if !has_ctty {
+    let fg = console_tty_owner();
+    if !has_ctty || !fg.same_session(caller) {
         return Err(crate::syscall::SyscallError::ENOTTY);
     }
-    let tty = CONSOLE_TTY.lock();
-    if tty.session_sid != Some(caller_sid) {
-        return Err(crate::syscall::SyscallError::ENOTTY);
+    Ok(fg.pgid)
+}
+
+pub(crate) fn console_tty_set_fg_pgid(
+    caller: JobGroup,
+    has_ctty: bool,
+    target: JobGroup,
+) -> Result<(), crate::syscall::SyscallError> {
+    let drained = with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        if !has_ctty || !tty.same_session(caller) {
+            return Err(crate::syscall::SyscallError::ENOTTY);
+        }
+        if !tty.same_session(target) {
+            return Err(crate::syscall::SyscallError::EPERM);
+        }
+        Ok(publish_console_job(tty, target))
+    })?;
+    if let Some((old_fg, bits, attach_epoch)) = drained {
+        crate::tty::deliver_latched_signals(old_fg, bits, attach_epoch);
     }
-    Ok(caller_sid)
+    Ok(())
 }
 
-/// Snapshot `(session_sid, fg_pgid)` of the console controlling terminal for
-/// POSIX job-control checks outside `CONSOLE_TTY` lock.
-#[inline]
-pub(crate) fn console_tty_owner() -> (Option<ProcessId>, ProcessId) {
-    let tty = CONSOLE_TTY.lock();
-    (tty.session_sid, tty.fg_pgid)
+pub(crate) fn console_tty_get_sid(
+    caller: JobGroup,
+    has_ctty: bool,
+) -> Result<ProcessId, crate::syscall::SyscallError> {
+    console_tty_get_fg_pgid(caller, has_ctty).map(|_| caller.sid)
 }
 
-/// Check whether at least one live (non-zombie, non-terminated) process in
-/// session `sid` currently belongs to process group `pgid`.
-pub(crate) fn pgid_exists_in_session(pgid: ProcessId, sid: ProcessId) -> bool {
-    let table = PROCESS_TABLE.lock();
-    for slot in table.iter() {
-        let Some(arc) = slot else { continue };
+pub(crate) fn console_tty_owner() -> JobGroup {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| *tty)
+}
+
+pub(crate) fn console_tty_take_signals() -> (JobGroup, u64, u64) {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+        (
+            *tty,
+            crate::tty::take_latched_signals(),
+            CONSOLE_TTY_ATTACH_EPOCH.load(Ordering::Acquire),
+        )
+    })
+}
+
+/// TIOCSPGRP resolves to the existing job while the table is stable. A
+/// concurrent exit can make this snapshot empty, never retarget it.
+pub(crate) fn job_in_session(pgid: ProcessId, caller: JobGroup) -> Option<JobGroup> {
+    let table = PROCESS_TABLE.read();
+    for arc in table.iter().flatten() {
         let proc = arc.lock();
         if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
             continue;
         }
-        if proc.thread_group.sid() == sid && proc.thread_group.pgid() == pgid {
-            return true;
+        let job = proc.thread_group.job();
+        if job.pgid == pgid && job.same_session(caller) {
+            return Some(job);
         }
     }
-    false
+    None
 }
 
-/// POSIX orphaned process group check: a process group `pgid` in session `sid`
-/// is orphaned iff NO live member has a live parent in a DIFFERENT process group
-/// belonging to the SAME session `sid`.
-pub(crate) fn is_orphaned_pgrp(pgid: ProcessId, sid: ProcessId) -> bool {
-    if pgid == 0 || sid == 0 {
+/// POSIX orphaned process group check: a process group `job` is orphaned iff
+/// NO live member of `job` (matching session and process-group generations)
+/// has a live parent in a DIFFERENT process group belonging to the SAME
+/// session.
+pub(crate) fn is_orphaned_pgrp(job: JobGroup) -> bool {
+    if job.pgid == 0 || job.sid == 0 || job.generation() == 0 {
         return true;
     }
     let table = PROCESS_TABLE.lock();
@@ -28634,13 +29117,13 @@ pub(crate) fn is_orphaned_pgrp(pgid: ProcessId, sid: ProcessId) -> bool {
             // A thread-group leader that called `SYS_exit` while worker threads
             // remain alive stays in `PROCESS_TABLE` as a `Zombie` holding the
             // group's `ppid` (workers have `ppid == 0`). Count it as a live
-            // member of `pgid` whenever `thread_group.live() > 0`.
+            // member of `job` whenever `thread_group.live() > 0`.
             let alive_member = if proc.state == ProcessState::Zombie {
                 proc.tgid == slot_pid && proc.thread_group.live() > 0
             } else {
                 true
             };
-            if alive_member && proc.thread_group.sid() == sid && proc.thread_group.pgid() == pgid {
+            if alive_member && proc.thread_group.job() == job {
                 (true, proc.ppid)
             } else {
                 (false, 0)
@@ -28662,7 +29145,8 @@ pub(crate) fn is_orphaned_pgrp(pgid: ProcessId, sid: ProcessId) -> bool {
         ) {
             continue;
         }
-        if parent.thread_group.sid() == sid && parent.thread_group.pgid() != pgid {
+        let parent_job = parent.thread_group.job();
+        if parent_job.same_session(job) && parent_job != job {
             return false;
         }
     }
@@ -28680,15 +29164,48 @@ pub(crate) fn notify_parent_of_job_control_event(
     stopped: bool,
     event_sig: u8,
 ) {
+    notify_job_parent_if_current(child_pid, None, stopped, event_sig);
+}
+
+/// The selected task can be reaped after signal delivery drops its PCB
+/// lock. Do not resolve a replacement task's parent on its behalf, but if a
+/// non-leader worker was reaped while its thread group (`tgid`, `group_id`)
+/// still has live members, fall back to the group leader so the parent still
+/// receives `SIGCHLD` and wakes from `wait4(WUNTRACED/WCONTINUED)`.
+pub(crate) fn notify_job_parent_if_current(
+    child_pid: ProcessId,
+    expected: Option<&ProcessArc>,
+    stopped: bool,
+    event_sig: u8,
+) {
+    let expected_group = expected.map(|orig| {
+        let p = orig.lock();
+        (p.tgid, p.thread_group.id())
+    });
     let (leader_pid, parent_pid, parent_arc, child_host_uid, child_pid_ns_chain) = {
         let table = PROCESS_TABLE.lock();
-        let Some(child_arc) = table.get(child_pid).and_then(Option::as_ref) else {
+        let resolved_arc = match table.get(child_pid).and_then(Option::as_ref) {
+            Some(child_arc) if expected.is_none_or(|orig| Arc::ptr_eq(orig, child_arc)) => {
+                Some(Arc::clone(child_arc))
+            }
+            _ => expected_group.and_then(|(orig_tgid, orig_group_id)| {
+                let leader_arc = table.get(orig_tgid).and_then(Option::as_ref)?;
+                let leader = leader_arc.lock();
+                (leader.tgid == orig_tgid
+                    && leader.state != ProcessState::Terminated
+                    && leader.thread_group.id() == orig_group_id
+                    && leader.thread_group.live() > 0)
+                    .then(|| Arc::clone(leader_arc))
+            }),
+        };
+        let Some(child_arc) = resolved_arc else {
             return;
         };
-        let (tgid, mut ppid, mut child_user_ns, mut child_creds) = {
+        let (tgid, group_id, mut ppid, mut child_user_ns, mut child_creds) = {
             let child = child_arc.lock();
             (
                 child.tgid,
+                child.thread_group.id(),
                 child.ppid,
                 Arc::clone(&child.user_ns),
                 child.shared_credentials(),
@@ -28700,9 +29217,11 @@ pub(crate) fn notify_parent_of_job_control_event(
         if ppid == 0 && tgid != child_pid {
             if let Some(leader_arc) = table.get(tgid).and_then(Option::as_ref) {
                 let leader = leader_arc.lock();
-                ppid = leader.ppid;
-                child_user_ns = Arc::clone(&leader.user_ns);
-                child_creds = leader.shared_credentials();
+                if leader.thread_group.id() == group_id {
+                    ppid = leader.ppid;
+                    child_user_ns = Arc::clone(&leader.user_ns);
+                    child_creds = leader.shared_credentials();
+                }
             }
         }
         if ppid == 0 {
@@ -28714,11 +29233,13 @@ pub(crate) fn notify_parent_of_job_control_event(
         let leader_pid_identity = table
             .get(tgid)
             .and_then(Option::as_ref)
-            .map(|l| {
+            .and_then(|l| {
                 let lg = l.lock();
-                crate::pid_namespace::ExitPidIdentity::capture(
-                    lg.pid_ns_chain.iter().map(|m| (m.ns.id().raw(), m.pid)),
-                )
+                (lg.thread_group.id() == group_id).then(|| {
+                    crate::pid_namespace::ExitPidIdentity::capture(
+                        lg.pid_ns_chain.iter().map(|m| (m.ns.id().raw(), m.pid)),
+                    )
+                })
             })
             .unwrap_or_else(|| crate::pid_namespace::ExitPidIdentity::capture(core::iter::empty()));
         let parent_arc = table.get(ppid).and_then(Option::as_ref).map(Arc::clone);
@@ -28736,9 +29257,9 @@ pub(crate) fn notify_parent_of_job_control_event(
         }
         let parent_user_ns = Arc::clone(&parent.user_ns);
         let parent_pid_ns = crate::pid_namespace::owning_namespace(&parent.pid_ns_chain);
-        Some((parent_user_ns, parent_pid_ns))
+        Some((parent_user_ns, parent_pid_ns, parent.thread_group.id()))
     });
-    if let Some((parent_user_ns, parent_pid_ns)) = sigchld_target {
+    if let Some((parent_user_ns, parent_pid_ns, parent_id)) = sigchld_target {
         let view_pid = match parent_pid_ns {
             Some(ns) => child_pid_ns_chain.pid_in(ns.id().raw()).unwrap_or(0),
             None => leader_pid,
@@ -28763,10 +29284,12 @@ pub(crate) fn notify_parent_of_job_control_event(
         };
         let siginfo =
             crate::signal::SigInfo::sigchld(si_code, view_pid as i32, view_uid, si_status);
-        let _ = crate::signal::send_signal_kernel_with_info(
+        let _ = crate::signal::send_signal_kernel_with_info_for_identity(
             parent_pid,
             crate::signal::Signal::SIGCHLD,
             siginfo,
+            parent_id,
+            None,
         );
     }
 
@@ -28786,6 +29309,31 @@ pub(crate) fn notify_parent_of_job_control_event(
         if !single_member {
             wake_parent |= wake_group_child_waiters(&group, leader_pid);
         }
+    }
+    if wake_parent {
+        let _ = crate::signal::kernel_kick_published();
+    }
+}
+
+/// Wake any concurrent parent/sibling `wait` waiters after a failed copyout
+/// (`EFAULT`) restores a consumed stop/continue event so sleeping waiters do
+/// not remain stranded waiting on `child_events`.
+pub(crate) fn wake_parent_for_restored_wait_event(parent_pid: ProcessId, child_pid: ProcessId) {
+    let Some(parent_arc) = get_process(parent_pid) else {
+        return;
+    };
+    let (mut wake_parent, parent_group, single_member) = {
+        let mut parent_proc = parent_arc.lock();
+        let (woke, group, single) = notify_parent_pcb_for_child_exit(
+            &mut parent_proc,
+            child_pid,
+            crate::get_ticks(),
+            false,
+        );
+        (woke, group, single)
+    };
+    if !single_member {
+        wake_parent |= wake_group_child_waiters(&parent_group, child_pid);
     }
     if wake_parent {
         let _ = crate::signal::kernel_kick_published();
@@ -29460,7 +30008,11 @@ fn select_process_directed_target_locked(
 /// (`resume == false`) or a SIGCONT resume (`resume == true`) to every other
 /// live member of its group. Returns whether a reschedule kick is needed. A
 /// single-task group does nothing. Call with no lock held.
-pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool {
+pub(crate) fn propagate_group_job_control(
+    pid: ProcessId,
+    resume: bool,
+    expected_seq: Option<u64>,
+) -> bool {
     let Some(process) = get_process(pid) else {
         return false;
     };
@@ -29471,25 +30023,40 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
         }
         Arc::clone(&proc.thread_group)
     };
-    drop(process);
+    propagate_pinned_job_control(&process, &group, resume, expected_seq)
+}
 
+/// Carry the already authorized transition to siblings even if the
+/// selected PID no longer names the same process. `expected_seq` aborts
+/// the walk if a newer stop/continue transition has already superseded it.
+pub(crate) fn propagate_pinned_job_control(
+    selected: &ProcessArc,
+    group: &Arc<ThreadGroup>,
+    resume: bool,
+    expected_seq: Option<u64>,
+) -> bool {
+    // Check membership only while the selected PCB is still locked at
+    // the call site. A sole survivor here can be a different member.
     let table = PROCESS_TABLE.read();
     let mut kick = false;
     for (member, slot) in table.iter().enumerate() {
-        if member == pid {
-            continue;
-        }
         let Some(arc) = slot else {
             continue;
         };
+        if Arc::ptr_eq(arc, selected) {
+            continue;
+        }
         let mut proc = arc.lock();
-        if !Arc::ptr_eq(&proc.thread_group, &group)
+        if !Arc::ptr_eq(&proc.thread_group, group)
             || matches!(
                 proc.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
             )
         {
             continue;
+        }
+        if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+            break;
         }
         if resume {
             let generation = proc.generation;
@@ -30970,6 +31537,32 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 if core::mem::take(&mut proc.group_live) {
                     let _ = proc.thread_group.leave_live();
                 }
+                // If `oom_kill()` targeted this unscheduled `CLONE_THREAD` child
+                // while it briefly sat `Ready` before scheduler/cgroup admission
+                // failed, undo the group-wide OOM mark atomically under
+                // `OOM_EXIT_GRACE` so the surviving parent group is never
+                // permanently exempted from OOM selection.
+                if remaining >= 1
+                    && proc.thread_group.oom_victim_pid.load(Ordering::Acquire) == pid as u32
+                {
+                    let mut grace = OOM_EXIT_GRACE.lock();
+                    if proc
+                        .thread_group
+                        .oom_victim_pid
+                        .compare_exchange(pid as u32, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let _ = proc.thread_group.oom_state.compare_exchange(
+                            ThreadGroup::OOM_GROUP_KILLED,
+                            ThreadGroup::OOM_GROUP_NONE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        if grace.is_some_and(|g| g.group_id == proc.thread_group.id()) {
+                            *grace = None;
+                        }
+                    }
+                }
 
                 let memory_space = proc.memory_space;
                 // defense-in-depth: this is an error/OOM rollback path.
@@ -31367,6 +31960,7 @@ fn detach_sole_owner_mm_for_exit(
     mm.shared_fault_pt_frames.clear();
     mm.lazy_anon_resident_bytes = 0;
     mm.private_file_resident_pages = 0;
+    mm.shared_fault_resident_pages = 0;
     mm.locked_vm_bytes = 0;
     mm.mlockall_flags = 0;
     mm.membarrier_state = 0;
@@ -31516,6 +32110,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         mm.shared_fault_pt_frames.clear();
         mm.lazy_anon_resident_bytes = 0;
         mm.private_file_resident_pages = 0;
+        mm.shared_fault_resident_pages = 0;
         mm.locked_vm_bytes = 0;
         mm.mlockall_flags = 0;
         mm.membarrier_state = 0;
@@ -32782,6 +33377,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
                 } else if let Some(fr) = state.file_regions.get(&base) {
                     fr.shared_pages
                         .as_ref()
+                        .filter(|sfp| !sfp.fault_on_access)
                         .map(|sfp| sfp.resident_pages_for_range(fr.file_offset, fr.len))
                         .unwrap_or(0)
                 } else {
@@ -32816,6 +33412,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
         .saturating_sub(eager_mremap_uncharged)
         .saturating_add(state.lazy_anon_resident_bytes)
         .saturating_add((state.private_file_resident_pages as u64).saturating_mul(4096))
+        .saturating_add((state.shared_fault_resident_pages as u64).saturating_mul(4096))
         .saturating_add(heap_pages.saturating_mul(4096))
         .saturating_add(state.elf_charged_bytes)
         .saturating_add(state.pt_charged_bytes)
@@ -32836,6 +33433,252 @@ fn oom_counts_heap_image_and_page_tables() {
     state.exec_pending_bytes = 100 * 4096;
     state.stack_grow_pending_bytes = 100 * 4096;
     assert_eq!(oom_resident_pages(&state), 15);
+
+    // Regression: once a multi-threaded group A is OOM-killed, expiring the
+    // single global OOM_EXIT_GRACE and moving it to group B (or clearing it)
+    // must never allow a sibling thread of group A to be selected or killed a
+    // second time, even before group A reaches `terminate_process()`.
+    mm::publish_heap_budgets();
+    let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let saved_grace = *OOM_EXIT_GRACE.lock();
+    *OOM_EXIT_GRACE.lock() = None;
+
+    let make_proc =
+        |pid: ProcessId, tgid: ProcessId, tg: Arc<ThreadGroup>, pages: u64| -> ProcessArc {
+            let pcb =
+                Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("oom-test", ""), 120)
+                    .expect("create test pcb");
+            {
+                let mut p = pcb.lock();
+                p.tgid = tgid;
+                p.thread_group = tg;
+                p.memory_space = 0x2000;
+                p.is_kthread = false;
+                p.state = ProcessState::Ready;
+                p.mm.lock().elf_charged_bytes = pages * 4096;
+            }
+            pcb
+        };
+
+    let tg_a = Arc::new(ThreadGroup::new());
+    tg_a.members.store(2, Ordering::Release);
+    tg_a.live.store(2, Ordering::Release);
+    let tg_b = Arc::new(ThreadGroup::new());
+    let tg_c = Arc::new(ThreadGroup::new());
+
+    // Allocate four fresh PID slots at the tail of PROCESS_TABLE so this test
+    // works even before `process::init()` and never collides with live entries.
+    let [pid_a1, pid_a2, pid_b1, pid_c1] = {
+        let mut table = PROCESS_TABLE.write();
+        let base = table.len().max(2);
+        while table.len() < base + 4 {
+            table.try_push(None).expect("grow test PROCESS_TABLE");
+        }
+        [base, base + 1, base + 2, base + 3]
+    };
+    let proc_a1 = make_proc(pid_a1, pid_a1, Arc::clone(&tg_a), 500);
+    let proc_a2 = make_proc(pid_a2, pid_a1, Arc::clone(&tg_a), 500);
+    let proc_b1 = make_proc(pid_b1, pid_b1, Arc::clone(&tg_b), 300);
+    let proc_c1 = make_proc(pid_c1, pid_c1, Arc::clone(&tg_c), 100);
+    let gen_a1 = proc_a1.lock().generation;
+    let gen_a2 = proc_a2.lock().generation;
+    let gen_b1 = proc_b1.lock().generation;
+
+    {
+        let mut table = PROCESS_TABLE.write();
+        for (pid, arc) in [
+            (pid_a1, &proc_a1),
+            (pid_a2, &proc_a2),
+            (pid_b1, &proc_b1),
+            (pid_c1, &proc_c1),
+        ] {
+            table[pid] = Some(Arc::clone(arc));
+        }
+    }
+
+    // 1. Kill A1 -> group A is marked OOM_GROUP_KILLED and owns OOM_EXIT_GRACE.
+    assert!(oom_kill(pid_a1, gen_a1, -9));
+    assert!(tg_a.is_oom_killed());
+    // Immediate duplicate kill against sibling A2 is rejected.
+    assert!(!oom_kill(pid_a2, gen_a2, -9));
+
+    // 2. While A's grace is active, snapshot yields VictimPending for A.
+    let t_start = OOM_EXIT_GRACE
+        .lock()
+        .expect("oom_kill armed grace")
+        .since_ns;
+    assert!(matches!(
+        oom_snapshot_at(t_start + 1_000_000),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_a1
+    ));
+
+    // 3. After A's 250ms grace expires (while A1/A2 have not yet reached
+    //    terminate_process so tg_a.exiting is still false), snapshot skips
+    //    both A1 and A2 and selects B1.
+    let t_after_a = t_start.saturating_add(OomExitGrace::TIMEOUT_NS + 1);
+    assert!(matches!(
+        oom_snapshot_at(t_after_a),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
+    ));
+
+    // 4. Kill B1 (overwriting the single global OOM_EXIT_GRACE with B), then
+    //    clear OOM_EXIT_GRACE (simulating B finishing teardown while A is
+    //    still stuck before terminate_process).
+    assert!(oom_kill(pid_b1, gen_b1, -9));
+    assert!(tg_b.is_oom_killed());
+    *OOM_EXIT_GRACE.lock() = None;
+
+    // 5. Snapshot must STILL skip A2 (never re-select A2 and never re-arm a
+    //    fresh grace for A) and immediately select healthy group C1.
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
+    ));
+    assert!(OOM_EXIT_GRACE.lock().is_none());
+    // Direct oom_kill against sibling A2 remains rejected even with grace cleared.
+    assert!(!oom_kill(pid_a2, gen_a2, -9));
+
+    // 6. Recycling a ThreadGroup clears its OOM state back to OOM_GROUP_NONE.
+    tg_b.reset_for_recycle();
+    assert!(!tg_b.is_oom_killed());
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_NONE
+    );
+
+    // 7. An OOM-killed tracee must bypass PTRACE_EVENT_EXIT stop so a stalled
+    //    tracer cannot strand group teardown and memory reclamation.
+    {
+        let mut p_a2 = proc_a2.lock();
+        p_a2.tracer_pid = Some(1);
+        assert!(
+            !try_mark_ptrace_stopped_for_exit_locked(&mut p_a2),
+            "OOM-killed group must not park in ptrace exit stop"
+        );
+        p_a2.tracer_pid = None;
+    }
+
+    // 8. A `Provisioning` CLONE_THREAD child is unpublished and must never be
+    //    selected or OOM-killed (which would strand the live parent group if
+    //    the child later rolls back).
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Provisioning;
+        p_b1.pending_kill.store(false, Ordering::Release);
+        p_b1.group_fatal = false;
+        p_b1.mm.lock().elf_charged_bytes = 900 * 4096;
+    }
+    assert!(
+        !oom_kill(pid_b1, gen_b1, -9),
+        "Provisioning child must not be OOM-killed"
+    );
+    assert!(!tg_b.is_oom_killed());
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
+    ));
+
+    // 9. A first-time OOM scan observing a last-member Zombie whose address
+    //    space teardown has not completed (`!teardown_done`) must grant
+    //    OOM_EXIT_GRACE even after `memory_space` has been cleared to 0.
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Zombie;
+        p_b1.memory_space = 0;
+        p_b1.teardown_done.store(false, Ordering::Release);
+        p_b1.group_live = false;
+        tg_b.live.store(0, Ordering::Release);
+    }
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
+    ));
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_GRACE_GRANTED
+    );
+
+    // 10. A vanished grace owner's unexpired timestamp must not suppress grace
+    //     for another dying group seen in the same scan.
+    tg_b.oom_state
+        .store(ThreadGroup::OOM_GROUP_NONE, Ordering::Release);
+    *OOM_EXIT_GRACE.lock() = Some(OomExitGrace {
+        group_id: u64::MAX - 7,
+        since_ns: t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 4),
+    });
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
+    ));
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_GRACE_GRANTED
+    );
+
+    // 11. A ptrace-stalled fatal exit whose grace expired is NOT permanently
+    //     exempt from OOM selection/kill: OOM can still select and wake it.
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Ready;
+        p_b1.memory_space = 0x2000;
+        p_b1.group_live = true;
+        tg_b.live.store(1, Ordering::Release);
+        p_b1.group_fatal = true;
+        p_b1.ptrace_stopped = true;
+        p_b1.pending_kill.store(false, Ordering::Release);
+        p_b1.mm.lock().elf_charged_bytes = 900 * 4096;
+    }
+    let t_after_b = t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS * 3);
+    assert!(matches!(
+        oom_snapshot_at(t_after_b),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
+    ));
+    assert!(oom_kill(pid_b1, gen_b1, -9));
+    assert!(tg_b.is_oom_killed());
+
+    // 12. If an unscheduled CLONE_THREAD child was OOM-killed before failing
+    //     admission and rolling back via `cleanup_unscheduled_process`, the
+    //     surviving parent group must have `oom_state` and `OOM_EXIT_GRACE`
+    //     cleared so it is not permanently exempted from OOM.
+    let tg_d = Arc::new(ThreadGroup::new());
+    tg_d.members.store(2, Ordering::Release);
+    tg_d.live.store(2, Ordering::Release);
+    let [pid_d1, pid_d2] = {
+        let mut table = PROCESS_TABLE.write();
+        let base = table.len();
+        table.try_push(None).expect("grow table d1");
+        table.try_push(None).expect("grow table d2");
+        [base, base + 1]
+    };
+    let proc_d1 = make_proc(pid_d1, pid_d1, Arc::clone(&tg_d), 10);
+    let proc_d2 = make_proc(pid_d2, pid_d1, Arc::clone(&tg_d), 10);
+    let gen_d2 = proc_d2.lock().generation;
+    {
+        let mut table = PROCESS_TABLE.write();
+        table[pid_d1] = Some(Arc::clone(&proc_d1));
+        table[pid_d2] = Some(Arc::clone(&proc_d2));
+    }
+    assert!(oom_kill(pid_d2, gen_d2, -9));
+    assert!(tg_d.is_oom_killed());
+    assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), pid_d2 as u32);
+    // Clear memory_space before host rollback so cleanup_unscheduled_process
+    // does not touch real page tables.
+    proc_d2.lock().memory_space = 0;
+    cleanup_unscheduled_process(pid_d2);
+    assert!(!tg_d.is_oom_killed());
+    assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), 0);
+    assert!(OOM_EXIT_GRACE.lock().is_none());
+
+    // Clean up test entries and restore global grace state.
+    {
+        let mut table = PROCESS_TABLE.write();
+        for pid in [pid_a1, pid_a2, pid_b1, pid_c1, pid_d1, pid_d2] {
+            if let Some(slot) = table.get_mut(pid) {
+                *slot = None;
+            }
+        }
+    }
+    *OOM_EXIT_GRACE.lock() = saved_grace;
 }
 
 #[cfg(test)]
@@ -33004,11 +33847,47 @@ mod process_arc_freelist_tests {
     }
 }
 
+// One in-flight group gets a bounded chance to return pages. Keep only a
+// numeric identity. Holding its Arc here would delay the very teardown we need.
+#[derive(Clone, Copy)]
+struct OomExitGrace {
+    group_id: u64,
+    since_ns: u64,
+}
+
+impl OomExitGrace {
+    const TIMEOUT_NS: u64 = 250_000_000;
+
+    fn active(&self, now_ns: u64) -> bool {
+        now_ns.saturating_sub(self.since_ns) < Self::TIMEOUT_NS
+    }
+}
+
+static OOM_EXIT_GRACE: spin::Mutex<Option<OomExitGrace>> = spin::Mutex::new(None);
+
 /// Return the highest-scoring currently observable OOM victim without allocating.
-/// Every lock in this recovery scan is nonblocking: a contended table, PCB, mm,
-/// or credential object is deferred to a later allocator-failure poll.
-pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
-    let table = PROCESS_TABLE.try_lock()?;
+/// A failed try-lock does not establish that all candidates are protected.
+pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
+    oom_snapshot_at(crate::time::monotonic_ns())
+}
+
+fn oom_snapshot_at(now: u64) -> mm::oom_killer::OomSelection {
+    use mm::oom_killer::{OomExitState, OomSelection};
+    let Some(table) = PROCESS_TABLE.try_read() else {
+        return OomSelection::Contended;
+    };
+    let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
+        return OomSelection::Contended;
+    };
+    // Track the lifetime of the whole group. Completion of its first
+    // exiting thread must not restart the deadline for another member.
+    let mut saw_group = false;
+    let mut contended = false;
+    // If an unexpired grace owner has already vanished from PROCESS_TABLE,
+    // defer granting grace to a newly observed dying group until the end of
+    // this scan confirms `!saw_group` so we never skip it and kill a healthy
+    // process unnecessarily.
+    let mut deferred_grace: Option<(usize, u64, ProcessId)> = None;
     let mut best_unprotected: Option<mm::OomProcessInfo> = None;
     let mut best_unprotected_score = i64::MIN;
     let mut best_low_protected: Option<(mm::OomProcessInfo, crate::cgroup::CgroupId)> = None;
@@ -33016,12 +33895,88 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
     let mut best_min_protected: Option<mm::OomProcessInfo> = None;
     let mut best_min_protected_score = i64::MIN;
 
-    for process in table.iter().flatten() {
-        let proc = match process.try_lock() {
-            Some(proc) => proc,
-            None => continue,
+    for (slot_idx, slot) in table.iter().enumerate() {
+        let Some(process) = slot.as_ref() else {
+            continue;
         };
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        let Some(proc) = process.try_lock() else {
+            contended = true;
+            continue;
+        };
+        let group_id = proc.thread_group.id();
+        if let Some(exit) = grace.filter(|g| g.group_id == group_id) {
+            if !proc.teardown_done.load(Ordering::Acquire) {
+                saw_group = true;
+                if exit.active(now) {
+                    return OomSelection::VictimPending { tgid: proc.tgid };
+                }
+            }
+            // If this group was already OOM-killed, always skip it even after
+            // grace expiry. If it was only granted a normal-exit grace and is
+            // stalled in ptrace exit stop (or has live siblings while a member
+            // is ptrace-stalled), fall through after expiry so OOM can wake/kill
+            // it instead of leaving it permanently exempt.
+            if proc.thread_group.is_oom_killed()
+                || (!proc.ptrace_stopped
+                    && (matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                        || proc.needs_exit_progress()
+                        || proc.group_fatal
+                        || proc.thread_group.exiting.load(Ordering::Acquire)))
+            {
+                continue;
+            }
+        }
+        if proc.teardown_done.load(Ordering::Acquire) || proc.state == ProcessState::Provisioning {
+            continue;
+        }
+        let oom_state = proc.thread_group.oom_state.load(Ordering::Acquire);
+        // Once a thread group has been targeted by `oom_kill()`, never select
+        // a sibling thread or re-arm a fresh grace window after the global
+        // grace slot moves on or clears.
+        if oom_state == ThreadGroup::OOM_GROUP_KILLED {
+            continue;
+        }
+        // A normal worker's close/exit may block while siblings continue
+        // using this mm. Skip that worker, without excluding the group.
+        // A Zombie/Terminated task with `!teardown_done` is still releasing
+        // its address space (even after `memory_space` is zeroed); classify it
+        // as exiting so a first-time scan grants grace to a dying last-member
+        // group. A ptrace-stopped task whose normal-exit grace already expired
+        // (`OOM_GROUP_GRACE_GRANTED`) remains eligible so OOM can wake it.
+        let zombie_or_terminated =
+            matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated);
+        let stalled_in_ptrace_after_grace =
+            proc.ptrace_stopped && oom_state == ThreadGroup::OOM_GROUP_GRACE_GRANTED;
+        let group_dying = proc.group_fatal || proc.thread_group.exiting.load(Ordering::Acquire);
+        let exit = if stalled_in_ptrace_after_grace && !zombie_or_terminated {
+            OomExitState::Eligible
+        } else {
+            OomExitState::classify(
+                zombie_or_terminated || proc.needs_exit_progress(),
+                group_dying,
+                proc.thread_group.live(),
+                proc.group_live,
+            )
+        };
+        if exit != OomExitState::Eligible {
+            if oom_state == ThreadGroup::OOM_GROUP_NONE
+                && exit == OomExitState::GroupExiting
+                && (proc.memory_space != 0 || zombie_or_terminated)
+                && !proc.is_kthread
+            {
+                if grace.is_none_or(|g| !g.active(now)) {
+                    proc.thread_group
+                        .oom_state
+                        .store(ThreadGroup::OOM_GROUP_GRACE_GRANTED, Ordering::Release);
+                    *grace = Some(OomExitGrace {
+                        group_id,
+                        since_ns: now,
+                    });
+                    return OomSelection::VictimPending { tgid: proc.tgid };
+                } else if deferred_grace.is_none() {
+                    deferred_grace = Some((slot_idx, group_id, proc.tgid));
+                }
+            }
             continue;
         }
 
@@ -33032,7 +33987,10 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         let rss_pages = {
             let mm_state = match proc.mm.try_lock() {
                 Some(mm_state) => mm_state,
-                None => continue,
+                None => {
+                    contended = true;
+                    continue;
+                }
             };
             oom_resident_pages(&mm_state)
         };
@@ -33040,7 +33998,10 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         let (uid, gid) = {
             let creds = match proc.credentials.try_read() {
                 Some(creds) => creds,
-                None => continue,
+                None => {
+                    contended = true;
+                    continue;
+                }
             };
             (creds.uid, creds.gid)
         };
@@ -33081,13 +34042,52 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         }
     }
 
-    if best_unprotected.is_some() {
-        best_unprotected
+    if !saw_group {
+        // Never infer a pending identity from a contended PCB. A vanished
+        // group can only be forgotten after a complete scan. Retain an
+        // expired timestamp across contention without blocking other groups.
+        if !contended {
+            *grace = None;
+            if let Some((slot_idx, new_group_id, new_tgid)) = deferred_grace {
+                if let Some(Some(process)) = table.get(slot_idx) {
+                    if let Some(proc) = process.try_lock() {
+                        if !proc.teardown_done.load(Ordering::Acquire)
+                            && proc.thread_group.id() == new_group_id
+                            && proc.thread_group.oom_state.load(Ordering::Acquire)
+                                == ThreadGroup::OOM_GROUP_NONE
+                        {
+                            proc.thread_group
+                                .oom_state
+                                .store(ThreadGroup::OOM_GROUP_GRACE_GRANTED, Ordering::Release);
+                            *grace = Some(OomExitGrace {
+                                group_id: new_group_id,
+                                since_ns: now,
+                            });
+                            return OomSelection::VictimPending { tgid: new_tgid };
+                        }
+                    }
+                }
+                // The deferred dying candidate finished teardown or became
+                // contended during this pass; re-scan cleanly with `*grace == None`
+                // so any other dying group observed in this scan gets grace first.
+                return OomSelection::Contended;
+            }
+        } else if grace.is_some_and(|g| g.active(now)) {
+            return OomSelection::Contended;
+        }
+    }
+    drop(grace);
+    if let Some(candidate) = best_unprotected {
+        OomSelection::Candidate(candidate)
     } else if let Some((candidate, cgroup_id)) = best_low_protected {
         crate::cgroup::record_memory_low_event(cgroup_id);
-        Some(candidate)
+        OomSelection::Candidate(candidate)
+    } else if let Some(candidate) = best_min_protected {
+        OomSelection::Candidate(candidate)
+    } else if contended {
+        OomSelection::Contended
     } else {
-        best_min_protected
+        OomSelection::NoVictim
     }
 }
 
@@ -33103,17 +34103,45 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
         Some(proc) => proc,
         None => return false,
     };
-    if proc.pid != pid || proc.generation != generation {
+    let allow_ptrace_wake = proc.ptrace_stopped
+        && proc.thread_group.oom_state.load(Ordering::Acquire)
+            == ThreadGroup::OOM_GROUP_GRACE_GRANTED;
+    if proc.pid != pid
+        || proc.generation != generation
+        || proc.state == ProcessState::Provisioning
+        || proc.thread_group.is_oom_killed()
+        || (proc.needs_exit_progress() && !allow_ptrace_wake)
+        || ((proc.group_fatal || proc.thread_group.exiting.load(Ordering::Acquire))
+            && !allow_ptrace_wake)
+    {
         return false;
     }
-
+    let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
+        return false;
+    };
+    // Re-check under `OOM_EXIT_GRACE` so concurrent `oom_kill()` calls targeting
+    // sibling threads of the same `ThreadGroup` cannot both mark the group.
+    if proc.thread_group.is_oom_killed() {
+        return false;
+    }
     let victim_cgroup_id = proc.cgroup_id;
     let post = request_process_exit_locked(&mut proc, exit_code, crate::get_ticks());
     // The threads share the victim's memory, so killing one
     // frees nothing; its teardown ends the whole group.
     if post != FatalExitPost::None {
         proc.group_fatal = true;
+        proc.thread_group
+            .oom_victim_pid
+            .store(pid as u32, Ordering::Release);
+        proc.thread_group
+            .oom_state
+            .store(ThreadGroup::OOM_GROUP_KILLED, Ordering::Release);
+        *grace = Some(OomExitGrace {
+            group_id: proc.thread_group.id(),
+            since_ns: crate::time::monotonic_ns(),
+        });
     }
+    drop(grace);
     drop(proc);
     let killed = finish_process_exit_request(post);
     if killed {
@@ -33981,6 +35009,28 @@ mod process_hotpath_tests {
         assert!(fr.can_fault_file(true));
         assert!(fr.clone_for_fork().can_fault_file(true));
         assert_eq!(pages.resident_pages_for_range(0, 8192), 0);
+
+        // Per-MM fault_on_access RSS must ignore slots populated by another
+        // process sharing the same `Arc<SharedFilePages>`.
+        let mut parent_mm = MmState::new(0);
+        let mut child_mm = MmState::new(0);
+        let vma = crate::syscall::MmapEntry::from_len_flags(
+            8192,
+            crate::syscall::MMAP_REGION_FLAG_SHARED
+                | crate::syscall::MMAP_REGION_FLAG_FILE
+                | crate::syscall::MMAP_REGION_FLAG_PROT_READ
+                | crate::syscall::MMAP_REGION_FLAG_PROT_WRITE,
+        );
+        parent_mm.mmap_regions.try_insert(0x2000_0000, vma).unwrap();
+        parent_mm
+            .file_regions
+            .try_insert(0x2000_0000, fr.clone_for_fork())
+            .unwrap();
+        child_mm.mmap_regions.try_insert(0x2000_0000, vma).unwrap();
+        child_mm.file_regions.try_insert(0x2000_0000, fr).unwrap();
+        child_mm.shared_fault_resident_pages = 2;
+        assert_eq!(oom_resident_pages(&parent_mm), 0);
+        assert_eq!(oom_resident_pages(&child_mm), 2);
     }
 
     #[test]

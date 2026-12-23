@@ -496,8 +496,154 @@ mod res_2_mremap_tests {
         assert!(mm.is_range_sealed(0x30000, 0x40000));
     }
 
+    fn check_file_mapping_appraisal() {
+        use super::{
+            check_file_mapping, MappingAppraisals, MappingBacking, MmapEntry, MAP_PRIVATE,
+            PROT_EXEC, PROT_READ,
+        };
+        use crate::process::{FileMmapRegion, MmLock, MmState, MmapFileBacking};
+        use crate::syscall::SyscallError;
+        use alloc::sync::Arc;
+
+        struct Image(u64, u8);
+        impl MmapFileBacking for Image {
+            fn dev_ino(&self) -> (u64, u64) {
+                (7, 9)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(4097)
+            }
+            fn ima_path_hash(&self) -> Option<u64> {
+                Some(self.0)
+            }
+            fn ima_exec_pin(&self) -> Result<MappingBacking, SyscallError> {
+                Ok(Arc::new(Image(self.0, self.1)))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                if self.1 == 2 {
+                    return Err(SyscallError::EIO);
+                }
+                // Short reads, with the distinguishing byte outside the first page.
+                let n = buf
+                    .len()
+                    .min(513)
+                    .min(4097usize.saturating_sub(offset as usize));
+                buf[..n].fill(0);
+                if n > 0 && offset as usize + n == 4097 {
+                    buf[n - 1] = self.1;
+                }
+                Ok(n)
+            }
+        }
+        struct Restore(lsm::ImaMode);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                lsm::set_ima_mode(self.0);
+            }
+        }
+        let _restore = Restore(lsm::ima_mode());
+        let subject = || {
+            Some(lsm::ProcessCtx {
+                pid: 7,
+                tgid: 7,
+                uid: 0,
+                gid: 0,
+                euid: 0,
+                egid: 0,
+                cap: None,
+            })
+        };
+        let id = lsm::hash_ima_path("/lib/appraisal-test.so");
+        let image: MappingBacking = Arc::new(Image(id, 0));
+        let changed: MappingBacking = Arc::new(Image(id, 1));
+        let unreadable: MappingBacking = Arc::new(Image(id, 2));
+        let mm = Arc::new(MmLock::new(MmState::new(0x1000_0000)));
+        for addr in [0x1000, 0x2000] {
+            assert!(mm
+                .lock()
+                .mmap_regions
+                .try_insert(addr, MmapEntry::prot_none_file(4096))
+                .is_ok());
+            let fr = FileMmapRegion::new(image.clone(), 0, 4096, false, 4097, None, false);
+            assert!(mm.lock().file_regions.try_insert(addr, fr).is_ok());
+        }
+        let prepare = || MappingAppraisals::prepare(|| mm.clone(), 0x1000, 0x3000, PROT_EXEC);
+        lsm::set_ima_mode(lsm::ImaMode::Enforce);
+        assert!(matches!(
+            check_file_mapping(subject, &image, PROT_READ, MAP_PRIVATE),
+            Ok(None)
+        ));
+        assert!(matches!(
+            check_file_mapping(subject, &image, PROT_EXEC, MAP_PRIVATE),
+            Err(SyscallError::EACCES)
+        ));
+        assert!(matches!(prepare(), Err(SyscallError::EACCES)));
+        lsm::register_reference_hash(id, audit::crypto::sha256_digest(&[0; 4097])).unwrap();
+        assert!(matches!(
+            check_file_mapping(subject, &image, PROT_EXEC, MAP_PRIVATE),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            check_file_mapping(subject, &changed, PROT_EXEC, MAP_PRIVATE),
+            Err(SyscallError::EACCES)
+        ));
+        let checked = prepare().unwrap();
+        assert_eq!(checked.entries.len(), 1);
+        assert!(checked.allows(&image));
+        assert!(!checked.allows(&changed));
+        let resident = MmapEntry::from_len_flags(
+            4096,
+            super::MMAP_REGION_FLAG_FILE | super::mmap_prot_to_flags(PROT_READ),
+        );
+        {
+            let mm = mm.lock();
+            let fr = mm.file_regions.get(&0x1000).unwrap();
+            assert!(!checked.permits_region(fr, resident));
+            assert!(checked.permits_region(fr, MmapEntry::prot_none_file(4096)));
+        }
+        checked.commit(&mut mm.lock(), 0x1000, 0x3000, &[]);
+        let child = mm
+            .lock()
+            .file_regions
+            .get(&0x1000)
+            .unwrap()
+            .clone_for_fork();
+        assert!(child.ima_pin.is_some());
+        let retiring = [child.ima_pin.clone().unwrap()];
+        checked.commit(&mut mm.lock(), 0x1000, 0x2000, &retiring);
+        assert!(mm
+            .lock()
+            .file_regions
+            .get(&0x1000)
+            .unwrap()
+            .ima_pin
+            .is_none());
+        assert!(mm
+            .lock()
+            .file_regions
+            .get(&0x2000)
+            .unwrap()
+            .ima_pin
+            .is_some());
+        drop(checked);
+        assert!(matches!(
+            check_file_mapping(subject, &unreadable, PROT_EXEC, MAP_PRIVATE),
+            Err(SyscallError::EIO)
+        ));
+        lsm::set_ima_mode(lsm::ImaMode::Audit);
+        assert!(matches!(
+            check_file_mapping(subject, &unreadable, PROT_EXEC, MAP_PRIVATE),
+            Ok(None)
+        ));
+        assert!(matches!(
+            check_file_mapping(subject, &changed, PROT_EXEC, MAP_PRIVATE),
+            Ok(None)
+        ));
+    }
+
     #[test]
     fn file_mmap_flags_and_offset_validation_contract() {
+        check_file_mapping_appraisal();
         use super::{
             validate_file_mmap_offset, validate_mmap_flags, MmapEntry, MmapShape, MAP_FIXED,
             MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MMAP_REGION_FLAG_FILE,
@@ -5666,6 +5812,187 @@ pub(super) fn check_mprotect_wx_policy(
     Ok(())
 }
 
+type MappingBacking = Arc<dyn crate::process::MmapFileBacking>;
+
+/// Appraise the entire backing before publishing executable permissions.
+/// This routine can allocate and do I/O. Never call it under Process or MmState.
+#[inline(never)]
+fn appraise_mapping(
+    backing: &MappingBacking,
+    mode: lsm::ImaMode,
+) -> Result<Option<MappingBacking>, SyscallError> {
+    if mode == lsm::ImaMode::Disabled {
+        return Ok(None);
+    }
+    match measure_mapping(backing, mode) {
+        // Audit mode records successful measurements and mismatches. A read
+        // failure or an image over the measurement budget cannot deny access.
+        Err(_) if mode == lsm::ImaMode::Audit => Ok(None),
+        outcome => outcome,
+    }
+}
+
+#[inline(never)]
+fn measure_mapping(
+    backing: &MappingBacking,
+    mode: lsm::ImaMode,
+) -> Result<Option<MappingBacking>, SyscallError> {
+    let identity = match backing.ima_path_hash() {
+        Some(hash) => hash,
+        None if mode == lsm::ImaMode::Audit => lsm::hash_ima_path("[unresolved mmap]"),
+        None => return Err(SyscallError::EACCES),
+    };
+    let pin = if mode == lsm::ImaMode::Enforce {
+        Some(backing.ima_exec_pin().map_err(|err| match err {
+            SyscallError::ENOMEM => err,
+            _ => SyscallError::EACCES,
+        })?)
+    } else {
+        None
+    };
+    let size = backing.file_size()?;
+    if size > crate::MAX_EXEC_IMAGE_BYTES as u64 {
+        return Err(SyscallError::E2BIG);
+    }
+    let mut chunk = [0u8; 4096];
+    let mut hash = audit::crypto::StreamingSha256::new();
+    let mut off = 0;
+    while off < size {
+        let want = (size - off).min(chunk.len() as u64) as usize;
+        let n = backing.read_at(off, &mut chunk[..want])?;
+        if n == 0 || n > want {
+            return Err(SyscallError::EIO);
+        }
+        hash.update(&chunk[..n]);
+        off += n as u64;
+    }
+    if backing.file_size()? != size {
+        return Err(SyscallError::EIO);
+    }
+    lsm::ima_measure_and_appraise_digest(identity, hash.finalize(), None)
+        .map_err(|_| SyscallError::EACCES)?;
+    Ok(pin)
+}
+
+fn check_file_mapping(
+    subject: impl FnOnce() -> Option<lsm::ProcessCtx>,
+    backing: &MappingBacking,
+    prot: i32,
+    flags: i32,
+) -> Result<Option<MappingBacking>, SyscallError> {
+    if !lsm::is_permissive_noop() {
+        let ctx = subject().ok_or(SyscallError::EPERM)?;
+        lsm::hook_file_mmap(&ctx, backing.dev_ino().1, prot as u32, flags as u32)
+            .map_err(|_| SyscallError::EPERM)?;
+    }
+    if prot & PROT_EXEC == 0 {
+        return Ok(None);
+    }
+    if !backing.allows_exec() {
+        return Err(SyscallError::EPERM);
+    }
+    appraise_mapping(backing, lsm::ima_mode())
+}
+
+/// Keep each exact backing alive until commit. CLONE_VM siblings can change
+/// the VMA layout while the caller reads files outside the address-space lock.
+struct MappingAppraisals {
+    mode: lsm::ImaMode,
+    entries: vec::Vec<(MappingBacking, Option<MappingBacking>)>,
+}
+
+impl MappingAppraisals {
+    fn key(backing: &MappingBacking) -> *const () {
+        Arc::as_ptr(backing).cast::<()>()
+    }
+
+    fn prepare(
+        get_mm: impl FnOnce() -> Arc<crate::process::MmLock>,
+        addr: usize,
+        end: usize,
+        prot: i32,
+    ) -> Result<Self, SyscallError> {
+        let mode = lsm::ima_mode();
+        let mut entries = vec::Vec::new();
+        if prot & PROT_EXEC != 0 && mode != lsm::ImaMode::Disabled {
+            {
+                let mm_arc = get_mm();
+                let mm = mm_arc.lock();
+                mm.for_each_overlapping_vma(addr, end, |base, entry| {
+                    if entry.is_file() {
+                        let fr = mm.file_regions.get(&base).ok_or(SyscallError::EACCES)?;
+                        if !fr.backing.allows_exec() {
+                            return Err(SyscallError::EACCES);
+                        }
+                        entries.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+                        entries.push((fr.backing.clone(), None));
+                    }
+                    Ok(())
+                })?;
+            }
+            entries.sort_unstable_by_key(|(backing, _)| Self::key(backing));
+            entries.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
+            for (backing, pin) in &mut entries {
+                *pin = appraise_mapping(backing, mode)?;
+            }
+        }
+        Ok(Self { mode, entries })
+    }
+
+    fn lookup(&self, backing: &MappingBacking) -> Option<&Option<MappingBacking>> {
+        let index = self
+            .entries
+            .binary_search_by_key(&Self::key(backing), |(key, _)| Self::key(key))
+            .ok()?;
+        Some(&self.entries[index].1)
+    }
+
+    fn allows(&self, backing: &MappingBacking) -> bool {
+        backing.allows_exec()
+            && self.mode == lsm::ima_mode()
+            && (self.mode == lsm::ImaMode::Disabled || self.lookup(backing).is_some())
+    }
+
+    fn permits_region(&self, fr: &crate::process::FileMmapRegion, entry: MmapEntry) -> bool {
+        // Appraising the file does not authenticate a resident copy.
+        // Require either a live shared page-cache mapping (`shared_pages`),
+        // a fresh unfaulted population, or a continuously held exec pin.
+        self.allows(&fr.backing)
+            && (self.mode != lsm::ImaMode::Enforce
+                || (entry.is_shared() && fr.shared_pages.is_some())
+                || entry.is_prot_none()
+                || entry.is_unfaulted()
+                || (entry.prot_exec() && fr.ima_pin.is_some()))
+    }
+
+    fn retain_pin(&self, fr: &mut crate::process::FileMmapRegion) {
+        if fr.ima_pin.is_none() {
+            if let Some(Some(pin)) = self.lookup(&fr.backing) {
+                fr.ima_pin = Some(pin.clone());
+            }
+        }
+    }
+
+    fn commit(
+        &self,
+        mm: &mut crate::process::MmState,
+        addr: usize,
+        end: usize,
+        retiring: &[MappingBacking],
+    ) {
+        if !retiring.is_empty() {
+            // Path C keeps the last references in retiring until after unlock.
+            for (_, fr) in mm.file_regions.range_mut(addr..end) {
+                fr.ima_pin = None;
+            }
+        } else if !self.entries.is_empty() && self.mode == lsm::ImaMode::Enforce {
+            for (_, fr) in mm.file_regions.range_mut(addr..end) {
+                self.retain_pin(fr);
+            }
+        }
+    }
+}
+
 /// 使用当前进程的地址空间进行映射，确保进程隔离
 pub(super) fn sys_mmap(
     addr: usize,
@@ -5916,9 +6243,7 @@ pub(super) fn sys_mmap(
             None
         } else {
             let backing = cloned_fd.mmap_backing(require_write)?;
-            if (prot & PROT_EXEC) != 0 && !backing.allows_exec() {
-                return Err(SyscallError::EPERM);
-            }
+            let ima_pin = check_file_mapping(lsm_current_process_ctx, &backing, prot, flags)?;
             let file_size = backing.file_size()?;
             let peer_state = if is_shared && backing.mmio_phys_range().is_none() {
                 Some(crate::process::SharedFilePeerState::try_new()?)
@@ -5936,6 +6261,7 @@ pub(super) fn sys_mmap(
                 false,
             );
             region.peer_state = peer_state;
+            region.ima_pin = ima_pin;
             Some(region)
         }
     } else {
@@ -6129,8 +6455,12 @@ pub(super) fn sys_mmap(
             }
         };
 
-        let lock_future =
-            (mm.mlockall_flags & (MCL_FUTURE as u8)) != 0 && !is_prot_none && !is_shared;
+        let mcl_future = (mm.mlockall_flags & (MCL_FUTURE as u8)) != 0;
+        let is_fault_shared_file = is_shared
+            && file_region
+                .as_ref()
+                .is_some_and(|fr| fr.backing.shared_fault_lock().is_some());
+        let lock_future = mcl_future && !is_prot_none && (!is_shared || is_fault_shared_file);
         let lock_onfault = (mm.mlockall_flags & (MCL_ONFAULT as u8)) != 0;
         if lock_future {
             check_mlock_limit(&proc, &mm, length_aligned as u64)?;
@@ -6248,7 +6578,7 @@ pub(super) fn sys_mmap(
             };
             let committed_entry = MmapEntry::from_len_flags(
                 length_aligned,
-                prot_flags | MMAP_REGION_FLAG_FILE | mlock_bit,
+                prot_flags | MMAP_REGION_FLAG_FILE | MMAP_REGION_FLAG_UNFAULTED | mlock_bit,
             );
             debug_validate_mmap_entry(committed_entry);
             if mm.mmap_regions.try_insert(base, committed_entry).is_err() {
@@ -6318,6 +6648,9 @@ pub(super) fn sys_mmap(
         }
 
         // Reserve the region with PENDING_MAP flag before dropping locks.
+        // Carry MMAP_REGION_FLAG_MLOCKED when `lock_future` reserves
+        // `locked_vm_bytes` so a concurrent `munlockall()` clears this flag
+        // atomically alongside `locked_vm_bytes = 0`.
         let phase1_flags = MMAP_REGION_FLAG_PENDING_MAP
             | if is_prot_none {
                 MMAP_REGION_FLAG_PROT_NONE
@@ -6329,7 +6662,12 @@ pub(super) fn sys_mmap(
             } else {
                 0
             }
-            | if is_file { MMAP_REGION_FLAG_FILE } else { 0 };
+            | if is_file { MMAP_REGION_FLAG_FILE } else { 0 }
+            | if lock_future {
+                MMAP_REGION_FLAG_MLOCKED
+            } else {
+                0
+            };
         // next-phase #11: fallible insert. `base` is a new key (overlap-checked
         // above), so this allocates a slot. On OOM, roll back the cgroup charge
         // made for the non-PROT_NONE case before returning ENOMEM — otherwise the
@@ -6414,6 +6752,12 @@ pub(super) fn sys_mmap(
         if update_next {
             mm.next_mmap_addr = end;
         }
+        // Reserve `locked_vm_bytes` atomically in Phase 1 right after
+        // `check_mlock_limit` so concurrent `MCL_FUTURE` mmaps cannot race
+        // past `RLIMIT_MEMLOCK` while Phase 2 or eager prefault runs.
+        if lock_future {
+            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
+        }
 
         let cgroup_id = proc.cgroup_id;
         let mm_peer_id = mm.peer_mm_id();
@@ -6428,7 +6772,7 @@ pub(super) fn sys_mmap(
             mm_peer_id,
             shared_region,
             lock_future,
-            shape.populate || (lock_future && !lock_onfault),
+            shape.populate && !(lock_future && !lock_onfault),
         )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
 
@@ -6537,7 +6881,7 @@ pub(super) fn sys_mmap(
                 && !fr.backing.is_writable()
                 && fr.backing.shared_fault_lock().is_none()
                 && !shape.populate
-                && !lock_future
+                && !prefault_shared
                 && length_aligned > 2 * 1024 * 1024
             {
                 // Linux `mm/filemap.c` demand-paged read-only `MAP_SHARED` file
@@ -6598,8 +6942,12 @@ pub(super) fn sys_mmap(
                 let (rollback_cgroup_id, removed_file) = {
                     let proc = process.lock();
                     let mut mm = mm_arc.lock();
-                    mm.mmap_regions.remove(&base);
+                    let removed_entry = mm.mmap_regions.remove(&base);
                     let removed_file = mm.file_regions.remove(&base);
+                    if removed_entry.is_some_and(|e| e.is_mlocked()) {
+                        mm.locked_vm_bytes =
+                            mm.locked_vm_bytes.saturating_sub(length_aligned as u64);
+                    }
                     if update_next && mm.next_mmap_addr == end {
                         mm.next_mmap_addr = old_next_mmap_addr;
                     }
@@ -6635,7 +6983,11 @@ pub(super) fn sys_mmap(
                 let rollback_cgroup_id = {
                     let proc = process.lock();
                     let mut mm = mm_arc.lock();
-                    mm.mmap_regions.remove(&base);
+                    let removed_entry = mm.mmap_regions.remove(&base);
+                    if removed_entry.is_some_and(|e| e.is_mlocked()) {
+                        mm.locked_vm_bytes =
+                            mm.locked_vm_bytes.saturating_sub(length_aligned as u64);
+                    }
                     mm.clear_huge_policy_range(base, end);
                     mm.clear_madv_flags_range(base, end);
                     mm.clear_mbind_policies_range(base, end);
@@ -6687,7 +7039,11 @@ pub(super) fn sys_mmap(
                 let rollback_cgroup_id = {
                     let proc = process.lock();
                     let mut mm = mm_arc.lock();
-                    mm.mmap_regions.remove(&base);
+                    let removed_entry = mm.mmap_regions.remove(&base);
+                    if removed_entry.is_some_and(|e| e.is_mlocked()) {
+                        mm.locked_vm_bytes =
+                            mm.locked_vm_bytes.saturating_sub(length_aligned as u64);
+                    }
                     if update_next && mm.next_mmap_addr == end {
                         mm.next_mmap_addr = old_next_mmap_addr;
                     }
@@ -6736,6 +7092,12 @@ pub(super) fn sys_mmap(
     // over-count-safe / never-under-count direction — it cannot bypass memory.max.
     // Store protection bits so procfs /proc/[pid]/maps shows accurate perms.
     let prot_flags = mmap_prot_to_flags(prot);
+    let is_demand_shared_file = is_file
+        && is_shared
+        && shared_file_pages.is_none()
+        && file_region
+            .as_ref()
+            .is_some_and(|fr| fr.backing.mmio_phys_range().is_none());
     let committed_len_with_flags = MmapEntry::from_len_flags(
         length_aligned,
         prot_flags
@@ -6745,24 +7107,46 @@ pub(super) fn sys_mmap(
                 0
             }
             | if is_file { MMAP_REGION_FLAG_FILE } else { 0 }
+            | if is_demand_shared_file {
+                MMAP_REGION_FLAG_UNFAULTED
+            } else {
+                0
+            }
             | if lock_future {
                 MMAP_REGION_FLAG_MLOCKED
             } else {
                 0
             },
     );
-    {
+    let eager_mlock_fault_shared = lock_future
+        && (mm_arc.lock().mlockall_flags & (MCL_ONFAULT as u8)) == 0
+        && shared_file_pages
+            .as_ref()
+            .is_some_and(|sfp| sfp.fault_on_access);
+    let mlock_shared_fr = {
         let proc = process.lock();
         let mut mm = mm_arc.lock();
+        // Respect any concurrent `munlockall()` that cleared MLOCKED on the
+        // Phase-1 `PENDING_MAP` entry while Phase 2 ran.
+        let still_mlocked = mm.mmap_regions.get(&base).is_some_and(|e| e.is_mlocked());
+        let final_entry = if still_mlocked {
+            committed_len_with_flags
+        } else {
+            committed_len_with_flags.without_mlocked()
+        };
+        let run_eager_mlock = eager_mlock_fault_shared && still_mlocked;
         // next-phase #11: `base` is still present from Phase 1 (PENDING_MAP), so
         // this is an in-place replace clearing the flag — no allocation.
-        // Phase D: site tag (E8) — the Phase-3 commit `?` has NO rollback
-        // (PENDING entry, cgroup charge, next_mmap_addr, and mapped frames all
-        // survive an error here); annotated-unreachable, and the tag exists to
-        // falsify that annotation — if it EVER fires, the stuck-PENDING entry
-        // will also fail every later fork via ForkMmReservation.
+        let initial_entry = if run_eager_mlock {
+            MmapEntry::from_len_flags(
+                length_aligned,
+                final_entry.flags() | MMAP_REGION_FLAG_PENDING_MPROTECT,
+            )
+        } else {
+            final_entry
+        };
         mm.mmap_regions
-            .try_insert(base, committed_len_with_flags)
+            .try_insert(base, initial_entry)
             .map_err(|_| {
                 #[cfg(debug_assertions)]
                 kprintln!(
@@ -6771,11 +7155,15 @@ pub(super) fn sys_mmap(
                 );
                 SyscallError::ENOMEM
             })?;
+        let mut mlock_fr_clone = None;
         if let Some(sfp) = shared_file_pages {
             if let Some(fr) = mm.file_regions.get_mut(&base) {
                 let _ = fr.set_writable_peer_lease(shared_file_peer_lease);
                 fr.set_demand_paged(sfp.fault_on_access);
                 fr.shared_pages = Some(sfp);
+                if run_eager_mlock {
+                    mlock_fr_clone = Some(fr.clone());
+                }
             }
         } else if is_file && is_shared {
             if let Some(fr) = mm.file_regions.get_mut(&base) {
@@ -6784,34 +7172,12 @@ pub(super) fn sys_mmap(
                 }
             }
         }
-        // Track per-address-space cgroup DATA charge. Shared
-        // anonymous bytes are charged per materialized page by the fault
-        // receipt and released by the region owner, so they never enter this
-        // eager VMA-length scalar.
         if !is_shared {
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_add(length_aligned as u64);
-        }
-        if lock_future {
-            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(length_aligned as u64);
         }
         if !update_next && mm.next_mmap_addr < end {
             mm.next_mmap_addr = end;
         }
-        // Record the page-table-frame kmem (forced soft charge) under this
-        // same Process lock so the cgroup counter and the per-AS mirror move
-        // together and stay consistent with proc.cgroup_id (migration-atomic).
-        //
-        // BEFORE charging, record each PT frame's
-        // physical identity in the per-AS provenance ledger so a later munmap-prune
-        // uncharges a reclaimed frame IFF this mmap charged it — defeating the
-        // cross-origin memory.max bypass. The ledger insert runs under THIS same
-        // MmState lock that any concurrent munmap of this shared AS must also take,
-        // so a sibling cannot remove an entry mid-install. Reserve up front; on a
-        // reserve OOM (or the never-firing aliasing safety net) fall back to the
-        // untracked `pt_inherited_bytes` basis: those frames then reclaim only at
-        // teardown (over-count-safe — restricts the tenant further, never a bypass),
-        // and INVARIANT I' (pt_charged_bytes == pt_inherited_bytes +
-        // pt_charged_frames.len()*0x1000) is preserved on every branch.
         if pt_bytes > 0 {
             let ledgered = if mm.pt_charged_frames.try_reserve(pt_frames.len()).is_ok() {
                 let mut all_fresh = true;
@@ -6822,17 +7188,12 @@ pub(super) fn sys_mmap(
                     {
                         Ok(None) => {}
                         Ok(Some(_)) => {
-                            // A frame the allocator just handed out as is_unused()
-                            // CANNOT already be ledgered unless free-after-remove
-                            // (munmap step) were violated — a never-firing safety
-                            // net, NEVER a silent in-place replace.
                             debug_assert!(
                                 false,
                                 "pt ledger frame aliased — free-after-remove invariant violated"
                             );
                             all_fresh = false;
                         }
-                        // Unreachable after a successful try_reserve(len); defensive.
                         Err(_) => {
                             all_fresh = false;
                             break;
@@ -6846,21 +7207,76 @@ pub(super) fn sys_mmap(
             cgroup::charge_memory_forced(proc.cgroup_id, pt_bytes);
             mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_add(pt_bytes);
             if ledgered {
-                // This AS now authoritatively tracks its own PT charges by frame.
                 if !mm.pt_ledger_authoritative {
                     mm.pt_ledger_authoritative = true;
                 }
             } else {
-                // OOM / aliasing fallback: drop any partial inserts and carry the
-                // bytes in the untracked basis so the ledger stays consistent with
-                // INVARIANT I' (these frames reclaim wholesale at teardown).
                 for f in &pt_frames {
                     mm.pt_charged_frames.remove(&f.start_address().as_u64());
                 }
                 mm.pt_inherited_bytes = mm.pt_inherited_bytes.saturating_add(pt_bytes);
             }
         }
+        mlock_fr_clone
+    };
+
+    if let Some(ref mlock_fr) = mlock_shared_fr {
+        match crate::fork::populate_locked_shared_file(&process, base, mlock_fr) {
+            Ok(()) => {
+                let mut mm = mm_arc.lock();
+                if let Some(slot) = mm.mmap_regions.get_mut(&base) {
+                    *slot = if slot.is_mlocked() {
+                        committed_len_with_flags
+                    } else {
+                        committed_len_with_flags.without_mlocked()
+                    };
+                }
+            }
+            Err(err) => {
+                let (removed_leaves, table_frames) =
+                    unmap_vma_pt_range(base, length_aligned, true).unwrap_or((0, vec::Vec::new()));
+                let detached_fr = {
+                    let proc = process.lock();
+                    let mut mm = mm_arc.lock();
+                    let _ = mm.sample_hiwater_rss();
+                    let removed_entry = mm.mmap_regions.remove(&base);
+                    let detached = mm.file_regions.remove(&base);
+                    if removed_entry.is_some_and(|e| e.is_mlocked()) {
+                        mm.locked_vm_bytes =
+                            mm.locked_vm_bytes.saturating_sub(length_aligned as u64);
+                    }
+                    if removed_leaves > 0 {
+                        mm.shared_fault_resident_pages = mm
+                            .shared_fault_resident_pages
+                            .saturating_sub(removed_leaves as u32);
+                    }
+                    if mm.pt_ledger_authoritative {
+                        let pt_freed = mm.reclaim_pt_charges(
+                            table_frames.iter().map(|f| f.start_address().as_u64()),
+                        );
+                        if pt_freed > 0 {
+                            mm.pt_charged_bytes = mm.pt_charged_bytes.saturating_sub(pt_freed);
+                            cgroup::uncharge_memory(proc.cgroup_id, pt_freed);
+                        }
+                    }
+                    if update_next && mm.next_mmap_addr == end {
+                        mm.next_mmap_addr = old_next_mmap_addr;
+                    }
+                    mm.reclaim_empty_shared_fault_pt_capacity();
+                    detached
+                };
+                if !table_frames.is_empty() {
+                    mm::buddy_allocator::free_physical_pages_batch(&table_frames);
+                }
+                drop(detached_fr);
+                drop(mlock_shared_fr);
+                drop(shared_region);
+                drop(file_region);
+                return Err(err);
+            }
+        }
     }
+    drop(mlock_shared_fr);
 
     // sync_vm_siblings_add_mmap is no longer needed — all
     // The side-map owns the committed Arc; release this phase-local handle so
@@ -7092,7 +7508,9 @@ fn sys_munmap_impl(
         // Removing and uncharging here skips PT_LOCK, page-table walk, and TLB
         // shootdown completely while remaining linearizable with concurrent #PF.
         if (committed_flags & MMAP_REGION_FLAG_UNFAULTED) != 0
-            && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
+            && (committed_flags
+                & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
+                == 0
         {
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             let uffd_removed = if was_present {
@@ -7329,15 +7747,26 @@ fn sys_munmap_impl(
                     && (committed_flags & MMAP_REGION_FLAG_SHARED) != 0
                     && (committed_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
                     && removed_leaf_count > 0
-                    && file_region.as_ref().is_some_and(|fr| {
+                {
+                    if file_region.as_ref().is_some_and(|fr| {
                         fr.shared
                             && fr.shared_pages.is_none()
                             && fr.backing.mmio_phys_range().is_none()
-                    })
-                {
-                    let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
-                    mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
-                    total_uncharge = total_uncharge.saturating_add(demand_bytes);
+                    }) {
+                        let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
+                        mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
+                        total_uncharge = total_uncharge.saturating_add(demand_bytes);
+                    } else if file_region.as_ref().is_some_and(|fr| {
+                        fr.shared
+                            && fr
+                                .shared_pages
+                                .as_ref()
+                                .is_some_and(|sfp| sfp.fault_on_access)
+                    }) {
+                        mm.shared_fault_resident_pages = mm
+                            .shared_fault_resident_pages
+                            .saturating_sub(removed_leaf_count as u32);
+                    }
                 }
 
                 if mm.pt_ledger_authoritative {
@@ -7802,13 +8231,24 @@ fn sys_munmap_impl(
             && (committed_flags & MMAP_REGION_FLAG_SHARED) != 0
             && (committed_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
             && removed_leaf_count > 0
-            && file_region.as_ref().is_some_and(|fr| {
-                fr.shared && fr.shared_pages.is_none() && fr.backing.mmio_phys_range().is_none()
-            })
         {
-            let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
-            mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
-            total_uncharge = total_uncharge.saturating_add(demand_bytes);
+            if file_region.as_ref().is_some_and(|fr| {
+                fr.shared && fr.shared_pages.is_none() && fr.backing.mmio_phys_range().is_none()
+            }) {
+                let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
+                mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
+                total_uncharge = total_uncharge.saturating_add(demand_bytes);
+            } else if file_region.as_ref().is_some_and(|fr| {
+                fr.shared
+                    && fr
+                        .shared_pages
+                        .as_ref()
+                        .is_some_and(|sfp| sfp.fault_on_access)
+            }) {
+                mm.shared_fault_resident_pages = mm
+                    .shared_fault_resident_pages
+                    .saturating_sub(removed_leaf_count as u32);
+            }
         }
 
         // PT leg: reconcile the ledger with the frames prune reclaimed. Uncharge a
@@ -8438,6 +8878,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     }
 
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
+    let appraisals = MappingAppraisals::prepare(|| process.lock().mm.clone(), addr, end, prot)?;
     let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     // Hold `SwapOutInhibitGuard` across Phase 0, ELF/brk, and Paths A/B/C so
     // `kswapd`/`kcompactd`/`khugepaged` `PTE_SWAP_WP` quiescing drains before
@@ -8512,7 +8953,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 let Some(fr) = mm.file_regions.get(&base) else {
                     return Err(SyscallError::EACCES);
                 };
-                if !fr.backing.allows_exec() {
+                if !appraisals.permits_region(fr, entry) {
                     return Err(SyscallError::EACCES);
                 }
             }
@@ -8914,7 +9355,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                         let allows = mm
                             .file_regions
                             .get(&region_base)
-                            .is_some_and(|fr| fr.backing.allows_exec());
+                            .is_some_and(|fr| appraisals.permits_region(fr, entry_copy));
                         if !allows {
                             return Err(SyscallError::EACCES);
                         }
@@ -9419,18 +9860,30 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 match mm.mmap_regions.get(&region_base).copied() {
                     Some(old) if old.is_pending_mprotect() => {
                         // Entry present with our transient flag — commit.
-                        // Clear PROT_NONE + old prot bits + transient mprotect flag
-                        // + UNFAULTED (Eager Path A materialized real PTEs/frames).
+                        // Clear PROT_NONE + old prot bits + transient mprotect flag,
+                        // keeping UNFAULTED only when `demand_file` deferred PTE installation.
                         let preserved =
                             old.committed_flags_excluding_prot() & !MMAP_REGION_FLAG_UNFAULTED;
-                        let new_entry =
-                            MmapEntry::from_len_flags(region_len, preserved | new_prot_flags);
+                        let unfaulted_bit = if demand_file {
+                            MMAP_REGION_FLAG_UNFAULTED
+                        } else {
+                            0
+                        };
+                        let new_entry = MmapEntry::from_len_flags(
+                            region_len,
+                            preserved | new_prot_flags | unfaulted_bit,
+                        );
                         // next-phase #11: `region_base` is present (matched just
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
                         let _ = mm.sample_hiwater_rss();
                         if let Some(slot) = mm.mmap_regions.get_mut(&region_base) {
                             *slot = new_entry;
+                        }
+                        if old.is_file() && prot & PROT_EXEC != 0 {
+                            if let Some(fr) = mm.file_regions.get_mut(&region_base) {
+                                appraisals.retain_pin(fr);
+                            }
                         }
                         if let Some(eof) = refreshed_file_eof {
                             if let Some(fr) = mm.file_regions.get_mut(&region_base) {
@@ -9494,8 +9947,22 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             drop(shared_file_pages);
             drop(region_file);
 
-            let committed = match commit_result {
-                Ok(entry) => entry,
+            let (committed, prefault_shared_mprotect) = match commit_result {
+                Ok(entry) => {
+                    let should_prefault =
+                        entry.is_shared() && entry.is_file() && !entry.is_prot_none() && {
+                            let mm = mm_arc.lock();
+                            let mcl_eager = (mm.mlockall_flags & (MCL_FUTURE as u8)) != 0
+                                && (mm.mlockall_flags & (MCL_ONFAULT as u8)) == 0;
+                            (entry.is_mlocked() || mcl_eager)
+                                && mm.file_regions.get(&region_base).is_some_and(|fr| {
+                                    fr.shared_pages
+                                        .as_ref()
+                                        .is_some_and(|sfp| sfp.fault_on_access)
+                                })
+                        };
+                    (entry, should_prefault)
+                }
                 Err(()) => {
                     if charged_data {
                         // Rollback charge — entry was removed during PT ops.
@@ -9506,6 +9973,16 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     continue;
                 }
             };
+
+            if prefault_shared_mprotect {
+                let _ = madvise_populate_range(
+                    &mm_arc,
+                    pid,
+                    region_base,
+                    region_base.saturating_add(region_len),
+                    false,
+                );
+            }
 
             // sync_vm_siblings_mprotect_flags is no longer
             // needed — all CLONE_VM siblings share the same MmState.
@@ -9963,6 +10440,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // concurrent cgroup migration can never split the decrement from its
             // uncharge target. Write the LIVE entry length, not the
             // stale Phase-0 region_len.
+            let mut detached_ima_pin = None;
             let (transition, detached_sfp, detached_lease): (
                 Option<(u64, u64)>,
                 Option<Arc<crate::process::SharedFilePages>>,
@@ -9986,34 +10464,53 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                 MmapEntry::prot_none(live_len)
                             };
                         }
-                        let (detached_sfp, detached_lease, was_demand_shared_file) =
-                            if old.is_file() && old.is_shared() {
-                                mm.file_regions
-                                    .get_mut(&region_base)
-                                    .map(|fr| {
-                                        let was_demand = fr.shared
-                                            && fr.shared_pages.is_none()
-                                            && fr.backing.mmio_phys_range().is_none();
-                                        fr.set_demand_paged(false);
-                                        // All PTEs for this VMA have been unmapped and DIRTY bits
-                                        // harvested, so always retire our writable-peer lease here
-                                        // (preventing forced peer writeback on clean/sparse pages).
-                                        // Detach `shared_pages` only when staging succeeded; on
-                                        // staging failure keep `shared_pages` pinned so `known_sfps`
-                                        // can retry only genuinely dirty pages on the next `msync`.
-                                        let lease = fr.set_writable_peer_lease(None);
-                                        let detached = if shared_stage_ok {
-                                            fr.shared_pages.take()
-                                        } else {
-                                            None
-                                        };
-                                        (detached, lease, was_demand)
-                                    })
-                                    .unwrap_or((None, None, false))
-                            } else {
-                                (None, None, false)
-                            };
+                        if old.is_file() {
+                            detached_ima_pin = mm
+                                .file_regions
+                                .get_mut(&region_base)
+                                .and_then(|fr| fr.ima_pin.take());
+                        }
+                        let (
+                            detached_sfp,
+                            detached_lease,
+                            was_demand_shared_file,
+                            was_fault_shared_file,
+                        ) = if old.is_file() && old.is_shared() {
+                            mm.file_regions
+                                .get_mut(&region_base)
+                                .map(|fr| {
+                                    let was_demand = fr.shared
+                                        && fr.shared_pages.is_none()
+                                        && fr.backing.mmio_phys_range().is_none();
+                                    let was_fault_shared = fr
+                                        .shared_pages
+                                        .as_ref()
+                                        .is_some_and(|sfp| sfp.fault_on_access);
+                                    fr.set_demand_paged(false);
+                                    // All PTEs for this VMA have been unmapped and DIRTY bits
+                                    // harvested, so always retire our writable-peer lease here
+                                    // (preventing forced peer writeback on clean/sparse pages).
+                                    // Detach `shared_pages` only when staging succeeded; on
+                                    // staging failure keep `shared_pages` pinned so `known_sfps`
+                                    // can retry only genuinely dirty pages on the next `msync`.
+                                    let lease = fr.set_writable_peer_lease(None);
+                                    let detached = if shared_stage_ok {
+                                        fr.shared_pages.take()
+                                    } else {
+                                        None
+                                    };
+                                    (detached, lease, was_demand, was_fault_shared)
+                                })
+                                .unwrap_or((None, None, false, false))
+                        } else {
+                            (None, None, false, false)
+                        };
                         mm.invalidate_lazy_anon_cache();
+                        if was_fault_shared_file && removed_leaf_count > 0 {
+                            mm.shared_fault_resident_pages = mm
+                                .shared_fault_resident_pages
+                                .saturating_sub(removed_leaf_count as u32);
+                        }
                         if old.is_lazy_anon() && removed_leaf_count > 0 {
                             mm.lazy_anon_resident_bytes = mm
                                 .lazy_anon_resident_bytes
@@ -10068,6 +10565,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     }
                 }
             };
+            drop(detached_ima_pin);
             drop(detached_lease);
             drop(detached_sfp);
             drop(shared_file_sfp_hold);
@@ -10153,6 +10651,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
     }
 
+    let mut retiring_ima_pins = vec::Vec::new();
     let mut path_c_leases: vec::Vec<(usize, Arc<()>)> = vec::Vec::new();
     let mut downgraded_shared_files: vec::Vec<(
         usize,
@@ -10211,9 +10710,21 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     let allows = mm
                         .file_regions
                         .get(&region_base)
-                        .is_some_and(|fr| fr.backing.allows_exec());
+                        .is_some_and(|fr| appraisals.permits_region(fr, *entry));
                     if !allows {
                         return Err(SyscallError::EACCES);
+                    }
+                }
+                if entry.is_file() && prot & PROT_EXEC == 0 {
+                    if let Some(pin) = mm
+                        .file_regions
+                        .get(&region_base)
+                        .and_then(|fr| fr.ima_pin.as_ref())
+                    {
+                        retiring_ima_pins
+                            .try_reserve(1)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                        retiring_ima_pins.push(pin.clone());
                     }
                 }
                 if entry.is_shared() && !entry.is_file() {
@@ -10319,6 +10830,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     let _ = fr.set_writable_peer_lease(None);
                 }
             }
+            appraisals.commit(&mut mm, addr, end, &retiring_ima_pins);
             writable_upgrade_guard.commit();
             return Ok(0);
         }
@@ -10586,6 +11098,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 let _ = fr.set_writable_peer_lease(None);
             }
         }
+        appraisals.commit(&mut mm, addr, end, &retiring_ima_pins);
         writable_upgrade_guard.commit();
         pte_reservation.armed = false;
     }
@@ -11364,9 +11877,10 @@ fn sys_mremap_shared_file(
             Ok(None)
         };
 
-    let (new_pt_frames, mut old_pt_frames, new_sfp, new_peer_lease): (
+    let (new_pt_frames, mut old_pt_frames, removed_old_leaves, new_sfp, new_peer_lease): (
         vec::Vec<PhysFrame>,
         vec::Vec<PhysFrame>,
+        usize,
         Arc<crate::process::SharedFilePages>,
         Option<Arc<()>>,
     ) = match mode {
@@ -11412,10 +11926,9 @@ fn sys_mremap_shared_file(
                 old_base.saturating_add(old_len),
                 true,
             );
-            let old_pt = unmap_vma_pt_range(old_base, old_len, true)
-                .map(|(_, t)| t)
-                .unwrap_or_default();
-            (new_pt, old_pt, new_sfp, new_lease)
+            let (removed_leaves, old_pt) =
+                unmap_vma_pt_range(old_base, old_len, true).unwrap_or((0, vec::Vec::new()));
+            (new_pt, old_pt, removed_leaves, new_sfp, new_lease)
         }
         SharedFileMremapMode::ShrinkInPlace => {
             let new_sfp = match old_sfp.try_clone_subrange(file_offset / 0x1000, new_len / 0x1000) {
@@ -11450,10 +11963,9 @@ fn sys_mremap_shared_file(
                 tail_start.saturating_add(tail_len),
                 true,
             );
-            let old_pt = unmap_vma_pt_range(tail_start, tail_len, true)
-                .map(|(_, t)| t)
-                .unwrap_or_default();
-            (vec::Vec::new(), old_pt, new_sfp, new_lease)
+            let (removed_leaves, old_pt) =
+                unmap_vma_pt_range(tail_start, tail_len, true).unwrap_or((0, vec::Vec::new()));
+            (vec::Vec::new(), old_pt, removed_leaves, new_sfp, new_lease)
         }
         SharedFileMremapMode::GrowInPlace => {
             let tail_base = old_base + old_len;
@@ -11498,7 +12010,7 @@ fn sys_mremap_shared_file(
                 }
             };
             drop(tail_sfp);
-            (new_pt, vec::Vec::new(), merged_sfp, new_lease)
+            (new_pt, vec::Vec::new(), 0, merged_sfp, new_lease)
         }
     };
 
@@ -11520,6 +12032,11 @@ fn sys_mremap_shared_file(
             MmapEntry::from_len_flags(new_len, committed_flags),
         );
         let fault_on_access = new_sfp.fault_on_access;
+        if fault_on_access && removed_old_leaves > 0 {
+            mm.shared_fault_resident_pages = mm
+                .shared_fault_resident_pages
+                .saturating_sub(removed_old_leaves as u32);
+        }
         let mut replacement_fr = crate::process::FileMmapRegion::new(
             backing,
             file_offset,
@@ -11530,6 +12047,7 @@ fn sys_mremap_shared_file(
             fault_on_access,
         );
         replacement_fr.peer_state = old_peer_state;
+        replacement_fr.ima_pin = old_fr.as_ref().and_then(|fr| fr.ima_pin.clone());
         let _ = replacement_fr.set_writable_peer_lease(new_peer_lease);
         let _ = mm.file_regions.try_insert(new_base, replacement_fr);
         match mode {
@@ -14299,13 +14817,24 @@ fn evict_map_fixed_overlaps(
                 && (vma_flags & MMAP_REGION_FLAG_SHARED) != 0
                 && (vma_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
                 && removed_leaf_count > 0
-                && file_region.as_ref().is_some_and(|fr| {
-                    fr.shared && fr.shared_pages.is_none() && fr.backing.mmio_phys_range().is_none()
-                })
             {
-                let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
-                mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
-                cgroup::uncharge_memory(cgroup_id, demand_bytes);
+                if file_region.as_ref().is_some_and(|fr| {
+                    fr.shared && fr.shared_pages.is_none() && fr.backing.mmio_phys_range().is_none()
+                }) {
+                    let demand_bytes = (removed_leaf_count as u64).saturating_mul(0x1000);
+                    mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_sub(demand_bytes);
+                    cgroup::uncharge_memory(cgroup_id, demand_bytes);
+                } else if file_region.as_ref().is_some_and(|fr| {
+                    fr.shared
+                        && fr
+                            .shared_pages
+                            .as_ref()
+                            .is_some_and(|sfp| sfp.fault_on_access)
+                }) {
+                    mm.shared_fault_resident_pages = mm
+                        .shared_fault_resident_pages
+                        .saturating_sub(removed_leaf_count as u32);
+                }
             }
             if mm.pt_ledger_authoritative {
                 let pt_freed =
@@ -16704,7 +17233,7 @@ fn populate_file_shared_pages(
             // `PageTableFlags::DIRTY` on actual Ring-3 stores, which `msync` and
             // teardown harvest into `PAGE_CACHE.mark_dirty`.
             let _ = writable;
-            shared_pages.pages[page_idx].call_once(|| page_entry);
+            shared_pages.insert_initial_slot(page_idx, page_entry);
             staged_frames[staged_len] = PhysFrame::containing_address(PhysAddr::new(phys as u64));
             staged_vas[staged_len] = base + page_idx * 0x1000;
             staged_len += 1;
@@ -16833,11 +17362,7 @@ fn remap_existing_shared_file_pages(
             if file_page_copy_len(file_offset, page_idx, file_size).is_none() {
                 continue;
             }
-            let Some(page_entry) = shared_pages
-                .pages
-                .get(base_slot + page_idx)
-                .and_then(spin::Once::get)
-            else {
+            let Some(page_entry) = shared_pages.slot_get(base_slot + page_idx) else {
                 for idx in 0..staged_len {
                     let _ = crate::fork::PAGE_REF_COUNT
                         .release(staged_frames[idx].start_address().as_u64() as usize);
