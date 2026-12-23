@@ -1424,6 +1424,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         .expect("Workqueue deferred poll callback slots exhausted");
     kernel_core::register_timer_callback(kernel_core::workqueue::workqueue_timer_tick)
         .expect("Workqueue timer callback slots exhausted");
+    kernel_core::scheduler_hook::register_orphan_dispatch(vfs::ext2::dispatch_released_orphans);
     kernel_core::register_soft_progress_callback(vfs::devfs::drain_pending_drm_flip)
         .expect("DRM vblank deferred flip callback slots exhausted");
     kernel_core::register_timer_callback(vfs::devfs::drm_vblank_timer_tick_irq)
