@@ -54,6 +54,12 @@ pub(super) struct OrphanIndex {
     links: mm::AdmittedMap<u32, OrphanLink>,
 }
 
+struct OrphanHeadReservation {
+    ino: u32,
+    old: u32,
+    prepared: Option<mm::PreparedAdmittedMapCapacity<u32, OrphanLink>>,
+}
+
 impl OrphanIndex {
     pub(super) fn new() -> Self {
         Self {
@@ -66,12 +72,64 @@ impl OrphanIndex {
         let mut orphans = Self::new();
         let mut head = 0;
         for ino in 12..12 + 8193 {
-            orphans.reserve_head(ino, head).unwrap();
-            orphans.push_head(ino, head);
+            let res = orphans.reserve_head(ino, head).unwrap();
+            orphans.push_head(res);
             head = ino;
         }
         assert_eq!(orphans.links.len(), 8193);
-        assert_eq!(orphans.reserve_head(head, head), Err(FsError::Invalid));
+        assert!(orphans.reserve_head(head, head).is_err());
+
+        // Aborting a reservation at a growth boundary must not expand the
+        // shared map or leak the caller UID's HeapCharge.
+        struct OwnerReset;
+        impl Drop for OwnerReset {
+            fn drop(&mut self) {
+                mm::heap_admission::set_current_owner(None);
+            }
+        }
+        {
+            let _reset = OwnerReset;
+            let owner_a = mm::heap_admission::HeapOwner::try_new_for_uid(52515).unwrap();
+            let owner_b = mm::heap_admission::HeapOwner::try_new_for_uid(52516).unwrap();
+            let mut probe = Self::new();
+            let mut probe_head = 0u32;
+            let mut next_ino = 12u32;
+            mm::heap_admission::set_current_owner(Some(owner_a));
+            loop {
+                let res = probe.reserve_head(next_ino, probe_head).unwrap();
+                probe.push_head(res);
+                probe_head = next_ino;
+                next_ino += 1;
+                if probe.links.len() == probe.links.capacity() {
+                    break;
+                }
+            }
+            let cap_before = probe.links.capacity();
+            mm::heap_admission::set_current_owner(Some(owner_b.clone()));
+            let uid_before = owner_b.uid_snapshot().unwrap();
+            let aborted = probe.reserve_head(next_ino, probe_head).unwrap();
+            assert!(aborted.prepared.is_some());
+            assert_eq!(probe.links.capacity(), cap_before);
+            drop(aborted);
+            assert_eq!(probe.links.capacity(), cap_before);
+            assert_eq!(owner_b.uid_snapshot().unwrap(), uid_before);
+            let committed = probe.reserve_head(next_ino, probe_head).unwrap();
+            let retired = probe.push_head_deferred(committed);
+            assert!(retired.is_some());
+            assert_eq!(probe.links.len(), cap_before + 1);
+            // Removing the temporary head orphan and restoring retired capacity
+            // (as in create_namespace PUBLISH or post-reap rollback) returns
+            // the caller UID's HeapCharge to baseline even with other orphans live.
+            probe.remove(next_ino);
+            if let Some(retired) = retired {
+                probe.restore_retired(retired);
+            }
+            assert_eq!(probe.links.len(), cap_before);
+            assert_eq!(probe.links.capacity(), cap_before);
+            assert_eq!(owner_b.uid_snapshot().unwrap(), uid_before);
+            drop(probe);
+        }
+
         orphans.remove(4120);
         assert_eq!(orphans.links.get(&4121).unwrap().next, 4119);
         assert_eq!(orphans.links.get(&4119).unwrap().prev, 4121);
@@ -81,8 +139,9 @@ impl OrphanIndex {
         assert_eq!(orphans.links.get(&13).unwrap().next, 0);
     }
 
-    /// Reserve before journal submission so publication cannot allocate.
-    fn reserve_head(&mut self, ino: u32, old: u32) -> Result<(), FsError> {
+    /// Prepare detached capacity before journal submission so publication
+    /// cannot allocate and aborted transactions release caller UID charges.
+    fn reserve_head(&self, ino: u32, old: u32) -> Result<OrphanHeadReservation, FsError> {
         if ino == 0
             || self.links.contains_key(&ino)
             || (old == 0 && !self.links.is_empty())
@@ -90,18 +149,54 @@ impl OrphanIndex {
         {
             return Err(FsError::Invalid);
         }
-        self.links
-            .ensure_capacity_for(1)
-            .map_err(|_| FsError::NoMem)
+        let prepared = self
+            .links
+            .prepare_capacity_for(1)
+            .map_err(|_| FsError::NoMem)?;
+        Ok(OrphanHeadReservation { ino, old, prepared })
     }
 
-    fn push_head(&mut self, ino: u32, old: u32) {
+    fn push_head(&mut self, reservation: OrphanHeadReservation) {
+        drop(self.push_head_deferred(reservation));
+    }
+
+    fn push_head_deferred(
+        &mut self,
+        reservation: OrphanHeadReservation,
+    ) -> Option<mm::RetiredAdmittedMapCapacity<u32, OrphanLink>> {
         // The same exclusive guard spans reserve, commit and publication.
+        let retired = reservation.prepared.map(|prepared| {
+            self.links
+                .install_prepared_deferred(prepared)
+                .unwrap_or_else(|_| unreachable!("prepared orphan map capacity"))
+        });
         self.links
-            .insert_unique_reserved(ino, OrphanLink { prev: 0, next: old })
+            .insert_unique_reserved(
+                reservation.ino,
+                OrphanLink {
+                    prev: 0,
+                    next: reservation.old,
+                },
+            )
             .unwrap_or_else(|_| unreachable!("reserved orphan row"));
-        if old != 0 {
-            self.links.get_mut(&old).expect("reserved old head").prev = ino;
+        if reservation.old != 0 {
+            self.links
+                .get_mut(&reservation.old)
+                .expect("reserved old head")
+                .prev = reservation.ino;
+        }
+        retired
+    }
+
+    fn restore_retired(&mut self, retired: mm::RetiredAdmittedMapCapacity<u32, OrphanLink>) {
+        if self.links.is_empty() {
+            self.links.reclaim_empty_capacity();
+            drop(retired);
+            return;
+        }
+        match self.links.restore_retired_deferred(retired) {
+            Ok(displaced) => drop(displaced),
+            Err(retired) => drop(retired),
         }
     }
 
@@ -2529,9 +2624,11 @@ impl Ext2Fs {
                 ..NamespaceExtra::default()
             },
         };
-        if !use_unlink_free && next_child.links_count == 0 {
-            orphans.reserve_head(ino, old_head)?;
-        }
+        let orphan_reservation = if !use_unlink_free && next_child.links_count == 0 {
+            Some(orphans.reserve_head(ino, old_head)?)
+        } else {
+            None
+        };
         let mut plan = NamespacePlan::new(intent, next_child, next_parent);
         if let Err(error) = plan.prepare(self, journal, &mut scratch) {
             if use_unlink_free {
@@ -2568,8 +2665,8 @@ impl Ext2Fs {
             let became_orphan = next_child.links_count == 0;
             child.unlinked.store(became_orphan, Ordering::Release);
             self.superblock.write().last_orphan = plan.new_head();
-            if became_orphan {
-                orphans.push_head(ino, old_head);
+            if let Some(orphan_reservation) = orphan_reservation {
+                orphans.push_head(orphan_reservation);
                 self.unregister_dirty_inode(child.cache_id);
                 // If no open file descriptor still pins this unlinked inode, drop
                 // its buffered dirty pages immediately so final Drop + reap_orphans
@@ -2736,9 +2833,11 @@ impl Ext2Fs {
             0
         };
         next_dest.ctime = now;
-        if next_dest.links_count == 0 {
-            orphans.reserve_head(dest_ino, old_head)?;
-        }
+        let orphan_reservation = if next_dest.links_count == 0 {
+            Some(orphans.reserve_head(dest_ino, old_head)?)
+        } else {
+            None
+        };
 
         let mut next_parent = *parent_raw;
         if dir_overwrite {
@@ -2817,8 +2916,8 @@ impl Ext2Fs {
         let became_orphan = next_dest.links_count == 0;
         dest_inode.unlinked.store(became_orphan, Ordering::Release);
         self.superblock.write().last_orphan = plan.new_head();
-        if became_orphan {
-            orphans.push_head(dest_ino, old_head);
+        if let Some(orphan_reservation) = orphan_reservation {
+            orphans.push_head(orphan_reservation);
             self.unregister_dirty_inode(dest_inode.cache_id);
             if Arc::strong_count(&dest_inode) == 1 {
                 dest_inode.discard_dirty_locked(self);
@@ -3429,9 +3528,7 @@ impl Ext2Fs {
         next_dest.links_count = 0;
         next_dest.dtime = old_head;
         next_dest.ctime = now;
-        if next_dest.links_count == 0 {
-            orphans.reserve_head(dest_ino, old_head)?;
-        }
+        let orphan_reservation = orphans.reserve_head(dest_ino, old_head)?;
 
         let mut next_old_parent = *old_p_raw;
         next_old_parent.links_count = next_old_parent
@@ -3502,7 +3599,7 @@ impl Ext2Fs {
         *dest_raw = next_dest;
         dest_inode.unlinked.store(true, Ordering::Release);
         self.superblock.write().last_orphan = plan.new_head();
-        orphans.push_head(dest_ino, old_head);
+        orphans.push_head(orphan_reservation);
         self.unregister_dirty_inode(dest_inode.cache_id);
         if Arc::strong_count(&dest_inode) == 1 {
             dest_inode.discard_dirty_locked(self);
@@ -4005,12 +4102,23 @@ impl Ext2Fs {
         if fs.orphan_retry.load(Ordering::Acquire) {
             fs.reap_orphans()?;
         }
-        let result = fs.create_namespace_locked(parent, name, mode, target, context);
+        let mut retired_orphan_capacity = None;
+        let result = fs.create_namespace_locked(
+            parent,
+            name,
+            mode,
+            target,
+            context,
+            &mut retired_orphan_capacity,
+        );
         // A failed temporary allocation drops its unlinked child while
         // the lane is busy, setting orphan_retry. Early errors like EEXIST
         // do not require walking the existing live orphans.
         if result.is_err() && fs.orphan_retry.load(Ordering::Acquire) {
             let _ = fs.reap_orphans();
+        }
+        if let Some(retired) = retired_orphan_capacity {
+            fs.orphan_lock.lock().restore_retired(retired);
         }
         result
     }
@@ -4022,6 +4130,7 @@ impl Ext2Fs {
         mode: FileMode,
         target: Option<&str>,
         context: &crate::topology::MutationContext<'_>,
+        retired_orphan_capacity: &mut Option<mm::RetiredAdmittedMapCapacity<u32, OrphanLink>>,
     ) -> Result<Arc<dyn Inode>, FsError> {
         self.ensure_io_healthy()?;
         if self.dev.is_read_only() {
@@ -4129,7 +4238,7 @@ impl Ext2Fs {
                     ..NamespaceExtra::default()
                 },
             };
-            orphans.reserve_head(ino, sb.last_orphan)?;
+            let orphan_reservation = orphans.reserve_head(ino, sb.last_orphan)?;
             let mut plan = NamespacePlan::new(intent, raw, Ext2InodeRaw::default());
             plan.prepare(self, journal, &mut scratch)?;
             // Reserve the canonical object and cache entry before durable edits.
@@ -4149,7 +4258,7 @@ impl Ext2Fs {
                     return Err(failure.error);
                 }
             }
-            orphans.push_head(ino, sb.last_orphan);
+            *retired_orphan_capacity = orphans.push_head_deferred(orphan_reservation);
             plan.publish_counts(self)?;
             if let Err(failure) = result {
                 return Err(failure.error);
@@ -4269,6 +4378,9 @@ impl Ext2Fs {
         *child_raw = next_child;
         child.unlinked.store(false, Ordering::Release);
         orphans.remove(child.ino);
+        if let Some(retired) = retired_orphan_capacity.take() {
+            orphans.restore_retired(retired);
+        }
         plan.publish_counts(self)?;
         if let Err(failure) = result {
             return Err(failure.error);
