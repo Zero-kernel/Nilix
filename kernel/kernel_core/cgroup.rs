@@ -10421,6 +10421,15 @@ mod cgroup_limit_tests {
         })
     }
 
+    // Under contention `effective_cpu_weight_scale` returns its default of 100, so
+    // retry only that value. Tests must therefore expect some other scale.
+    fn weight_scale_with_retry(id: CgroupId) -> u64 {
+        retry_hosted_contention(|| match effective_cpu_weight_scale(id) {
+            100 => None,
+            scale => Some(scale),
+        })
+    }
+
     fn throttle_with_retry(id: CgroupId, now: u64, note_cpu: Option<usize>) -> Option<u64> {
         retry_hosted_contention(|| {
             let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
@@ -10540,25 +10549,6 @@ mod cgroup_limit_tests {
         delete_cgroup(parent.id()).expect("delete freeze parent");
     }
 
-    /// Assert the weight scale of `id`, retrying transient `CGROUP_REGISTRY.write()`
-    /// contention from parallel hosted tests (under contention
-    /// `effective_cpu_weight_scale` falls back to 100).
-    fn assert_weight_scale(id: CgroupId, expected: u64) {
-        let mut got = 0;
-        for attempt in 0..10_000 {
-            got = effective_cpu_weight_scale(id);
-            if got == expected {
-                break;
-            }
-            if attempt < 128 {
-                thread::yield_now();
-            } else {
-                thread::sleep(std::time::Duration::from_micros(200));
-            }
-        }
-        assert_eq!(got, expected);
-    }
-
     #[test]
     fn hierarchical_cpu_weight_quota_and_stat_replenishment() {
         let _throttle_serial = THROTTLE_TEST_LOCK.lock();
@@ -10576,7 +10566,7 @@ mod cgroup_limit_tests {
             .expect("set parent cpu limits");
         child
             .set_limit(CgroupLimits {
-                cpu_weight: Some(50),
+                cpu_weight: Some(75),
                 cpu_max: Some((20_000, 100_000)),
                 ..Default::default()
             })
@@ -10588,10 +10578,10 @@ mod cgroup_limit_tests {
             })
             .expect("set sibling cpu limits");
 
-        // Hierarchical weight: parent 200 * child 50 / 100 == 100; sibling == 400.
-        assert_weight_scale(parent.id(), 200);
-        assert_weight_scale(child.id(), 100);
-        assert_weight_scale(sibling.id(), 400);
+        // Hierarchical weight: parent 200 * child 75 / 100 == 150; sibling == 400.
+        assert_eq!(weight_scale_with_retry(parent.id()), 200);
+        assert_eq!(weight_scale_with_retry(child.id()), 150);
+        assert_eq!(weight_scale_with_retry(sibling.id()), 400);
 
         // Hierarchical CPU time accounting propagates to parent and root.
         let root_before = root_cgroup().get_stats().cpu_time_ns;
@@ -10658,7 +10648,7 @@ mod cgroup_limit_tests {
                 ..Default::default()
             })
             .expect("set grand weight 5000");
-        assert_weight_scale(grand.id(), 2_500);
+        assert_eq!(weight_scale_with_retry(grand.id()), 2_500);
 
         delete_cgroup(grand.id()).expect("delete grand");
         delete_cgroup(child.id()).expect("delete child");
@@ -11038,8 +11028,13 @@ mod cgroup_limit_tests {
             let node = create_cgroup(parent, CgroupControllers::CPU).expect("create deep cgroup");
             // Alternate extreme weights (10_000 = 100x, 1 = 0.01x) across all 32
             // levels so naive u128 multiplication (100^32 = 1e64) would overflow,
-            // while balanced pairs must evaluate back to ~100 (1.0x).
-            let w = if level % 2 == 0 { 10_000 } else { 1 };
+            // while balanced pairs must evaluate back to 1.0x. The leaf's 3 leaves
+            // a scale of 300, which differs from the default of 100.
+            let w = match level {
+                _ if level % 2 == 0 => 10_000,
+                _ if level == MAX_CGROUP_DEPTH - 1 => 3,
+                _ => 1,
+            };
             node.cpu_weight_atomic.store(w, Ordering::Release);
             parent = node.id();
             chain.push(node);
@@ -11050,19 +11045,19 @@ mod cgroup_limit_tests {
             Some(CgroupError::DepthLimit)
         );
         let leaf_id = chain.last().unwrap().id();
-        assert_weight_scale(leaf_id, 100);
+        assert_eq!(weight_scale_with_retry(leaf_id), 300);
 
         // Set all 32 levels to max weight (10_000): must saturate cleanly to 10_000.
         for node in &chain {
             node.cpu_weight_atomic.store(10_000, Ordering::Release);
         }
-        assert_weight_scale(leaf_id, 10_000);
+        assert_eq!(weight_scale_with_retry(leaf_id), 10_000);
 
         // Set all 32 levels to min weight (1): must saturate cleanly to 1.
         for node in &chain {
             node.cpu_weight_atomic.store(1, Ordering::Release);
         }
-        assert_weight_scale(leaf_id, 1);
+        assert_eq!(weight_scale_with_retry(leaf_id), 1);
 
         while let Some(node) = chain.pop() {
             delete_cgroup(node.id()).expect("delete deep cgroup");
