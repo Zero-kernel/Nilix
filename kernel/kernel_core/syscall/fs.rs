@@ -2601,31 +2601,37 @@ fn sys_writev_with_flags(
         | RwFdLookup::PidFd => {}
     }
 
-    // Pin the open description across a durability barrier or an atomic
-    // vectored write. A concurrent dup2 must not retarget the staged record.
+    // Pin the open description across a durability barrier or a FIFO vectored
+    // write (both short atomic records and large multi-iovec writes). A
+    // concurrent dup2 must not retarget the staged record or chunks.
     let needs_sync = rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0;
-    let pinned_fallback_fd: Option<crate::process::FileDescriptor> =
-        if needs_sync || matches!(fd_kind, RwFdLookup::Other { .. }) {
-            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-            crate::process::with_process_ref(pid, |p| {
-                let proc = p.lock();
-                let res = match proc.get_fd(fd) {
-                    Some(desc) if needs_sync || total_req <= desc.atomic_write_limit() => desc
-                        .try_clone_box()
+    let pinned_fallback_fd: Option<crate::process::FileDescriptor> = if needs_sync
+        || (total_req > 0 && matches!(fd_kind, RwFdLookup::Other { .. }))
+    {
+        let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+        crate::process::with_process_ref(pid, |p| {
+            let proc = p.lock();
+            let res = match proc.get_fd(fd) {
+                Some(desc) if needs_sync || (total_req > 0 && desc.atomic_write_limit() > 0) => {
+                    desc.try_clone_box()
                         .map(Some)
-                        .map_err(|_| SyscallError::ENOMEM),
-                    _ => Ok(None),
-                };
-                res
-            })
-            .ok_or(SyscallError::ESRCH)??
-        } else {
-            None
-        };
+                        .map_err(|_| SyscallError::ENOMEM)
+                }
+                _ => Ok(None),
+            };
+            res
+        })
+        .ok_or(SyscallError::ESRCH)??
+    } else {
+        None
+    };
 
+    let atomic_limit = pinned_fallback_fd
+        .as_ref()
+        .map_or(0, |f| f.atomic_write_limit());
     if let Some(file) = pinned_fallback_fd
         .as_ref()
-        .filter(|f| total_req <= f.atomic_write_limit())
+        .filter(|_| total_req > 0 && atomic_limit > 0 && total_req <= atomic_limit)
     {
         // A short FIFO writev is one record. Complete all fallible usercopy
         // before publishing any prefix to a reader.
@@ -2633,14 +2639,22 @@ fn sys_writev_with_flags(
             validate_user_ptr(entry.iov_base, entry.iov_len)?;
         }
         let record = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
-        let written = file
+        let written = match file
             .write_file(record.as_slice())
-            .ok_or(SyscallError::EIO)??;
+            .ok_or(SyscallError::EIO)?
+        {
+            Ok(w) => w,
+            Err(e) => {
+                deliver_sigpipe_if_epipe(e);
+                return Err(e);
+            }
+        };
         if written > 0 {
             fallback_fsync_pinned(file, rwf_flags)?;
         }
         return Ok(written);
     }
+    let large_nonatomic_write = atomic_limit > 0 && total_req > atomic_limit;
 
     // 逐个写入每个缓冲区
     const FALLBACK_WRITEV_CHUNK: usize = 32 * 1024;
@@ -2689,7 +2703,12 @@ fn sys_writev_with_flags(
                             return Err(e);
                         }
                     };
-                    match file.write_file(&buf.as_slice()[..copied]) {
+                    let write_res = if large_nonatomic_write {
+                        file.write_file_nonatomic(&buf.as_slice()[..copied])
+                    } else {
+                        file.write_file(&buf.as_slice()[..copied])
+                    };
+                    match write_res {
                         Some(Ok(w)) => {
                             let w = w.min(copied);
                             total_written = total_written

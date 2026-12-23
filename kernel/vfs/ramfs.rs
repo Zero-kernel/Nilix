@@ -2164,6 +2164,15 @@ impl FifoEnd {
     }
 
     pub(crate) fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, FsError> {
+        self.write_with_atomicity(data, nonblock, true)
+    }
+
+    pub(crate) fn write_with_atomicity(
+        &self,
+        data: &[u8],
+        nonblock: bool,
+        atomic_small: bool,
+    ) -> Result<usize, FsError> {
         if !self.is_writer {
             return Err(FsError::BadFd);
         }
@@ -2186,7 +2195,9 @@ impl FifoEnd {
             let cap = g.buf.len();
             let space = cap.saturating_sub(g.len);
             // Small records must fit in full, including across the wrap point.
-            if space >= data.len() || (data.len() > PIPE_BUF && space > 0) {
+            // Large vectored writes (total > PIPE_BUF) pass `atomic_small = false`
+            // so individual chunks preserve partial-progress semantics.
+            if space >= data.len() || ((!atomic_small || data.len() > PIPE_BUF) && space > 0) {
                 let n = data.len().min(space);
                 let write_pos = g.write_pos;
                 let first = n.min(cap - write_pos);
@@ -7536,9 +7547,13 @@ mod tests {
             Ok(record.len())
         );
         assert_eq!(&buf[..record.len()], record.as_slice());
-        // Larger writes can still make partial progress.
+        // Larger writes can still make partial progress, including when a
+        // large vectored write (e.g. [4096, 1]) is dispatched in chunks.
         assert_eq!(a.write(&filler, true), Ok(filler.len()));
         assert_eq!(b.write(&alloc::vec![1; 4097], true), Ok(100));
+        assert_eq!(a.read_with_commit(&mut buf, true, &mut |_| Ok(())), Ok(cap));
+        assert_eq!(a.write(&filler, true), Ok(filler.len()));
+        assert_eq!(b.write_with_atomicity(&record, true, false), Ok(100));
     }
 
     #[test]
