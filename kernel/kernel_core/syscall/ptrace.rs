@@ -1033,6 +1033,15 @@ pub(crate) fn ptrace_cow_broken_flags(flags: PageTableFlags) -> PageTableFlags {
     new_flags
 }
 
+/// The direct-map store bypasses the user PTE. Carry its dirty bit into
+/// the normal msync/munmap harvest only for a shared page-cache mapping.
+fn shared_cache_mapping(mm: &crate::process::MmState, va: usize) -> bool {
+    mm.file_regions
+        .range(..=va)
+        .next_back()
+        .is_some_and(|(&base, fr)| va - base < fr.len && fr.shared && fr.shared_pages.is_some())
+}
+
 /// Write an 8-byte word into a stopped tracee's address space, breaking both
 /// writable and read-only private CoW frames when needed, honoring concurrent
 /// `fork_in_progress` reservations, charging newly allocated page tables to the
@@ -1161,6 +1170,7 @@ fn poke_tracee_word(
                                 return (PresentCheck::Err(SyscallError::EIO), false);
                             }
                             let mut frame_out = leaf.frame();
+                            let mut dirty_leaf = None;
 
                             // Protect globally shared read-only `[vvar, vdso]` frames
                             // and direct-map-unmapped `memfd_secret(447)` pages.
@@ -1249,6 +1259,8 @@ fn poke_tracee_word(
                                 if is_shared_ro {
                                     return (PresentCheck::Err(SyscallError::EIO), false);
                                 }
+                            } else if shared_cache_mapping(&mm_guard, page_base) {
+                                dirty_leaf = Some(leaf);
                             }
 
                             let phys = frame_out.start_address() + page_off as u64;
@@ -1262,6 +1274,9 @@ fn poke_tracee_word(
                                 bytes.as_ptr().add(written),
                                 chunk,
                             );
+                            if let Some(leaf) = dirty_leaf {
+                                leaf.mark_dirty();
+                            }
                             (PresentCheck::Handled, false)
                         },
                     )
@@ -6486,6 +6501,7 @@ fn write_remote_vm_chunk(
                             return (PresentCheck::Err(SyscallError::EFAULT), false);
                         }
                         let mut frame_out = leaf.frame();
+                        let mut dirty_leaf = None;
                         if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
                             || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
                             || crate::vdso::is_shared_frame(frame_out)
@@ -6562,6 +6578,8 @@ fn write_remote_vm_chunk(
                             if !force_write || is_shared_mapping {
                                 return (PresentCheck::Err(SyscallError::EFAULT), false);
                             }
+                        } else if shared_cache_mapping(&mm_guard, page_base) {
+                            dirty_leaf = Some(leaf);
                         }
 
                         let phys = frame_out.start_address() + page_off as u64;
@@ -6573,6 +6591,9 @@ fn write_remote_vm_chunk(
                             src.as_ptr().add(written),
                             chunk,
                         );
+                        if let Some(leaf) = dirty_leaf {
+                            leaf.mark_dirty();
+                        }
                         (PresentCheck::Handled, false)
                     },
                 )

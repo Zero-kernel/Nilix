@@ -5841,6 +5841,16 @@ impl PresentLeafMut<'_> {
         self.entry.flags()
     }
 
+    /// Publish a store made through the kernel mapping of this user page.
+    /// Only set D: hardware may have set A since the walk read the flags.
+    /// The caller holds the address-space PT lock throughout the copy.
+    #[inline]
+    pub fn mark_dirty(self) {
+        // Same repr(transparent) and alignment contract as replace_present_leaf.
+        let slot = unsafe { &*(self.entry as *mut PageTableEntry).cast::<AtomicU64>() };
+        slot.fetch_or(PageTableFlags::DIRTY.bits(), Ordering::Release);
+    }
+
     #[inline]
     pub fn replace(
         self,
@@ -6694,6 +6704,28 @@ mod cow_replace_tests {
         replace_present_leaf(&mut entry, frame(0x1000), frame(0x2000), new).unwrap();
         assert_eq!(entry.frame().unwrap(), frame(0x2000));
         assert_eq!(entry.flags(), new);
+    }
+
+    #[test]
+    fn direct_map_store_publishes_only_dirty_on_the_existing_user_leaf() {
+        let mut entry = PageTableEntry::new();
+        let original = PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::ACCESSED
+            | PageTableFlags::BIT_10;
+        entry.set_frame(frame(0x3000), original);
+        for _ in 0..2 {
+            PresentLeafMut {
+                entry: &mut entry,
+                root_phys: 0x1000,
+                virt_addr: 0x2000,
+            }
+            .mark_dirty();
+            assert_eq!(entry.frame().unwrap(), frame(0x3000));
+            assert_eq!(entry.flags(), original | PageTableFlags::DIRTY);
+        }
     }
 
     #[test]
