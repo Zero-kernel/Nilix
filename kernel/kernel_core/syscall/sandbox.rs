@@ -1779,7 +1779,7 @@ mod segment_base_tests {
             apply_cap_ambient_locked(&mut c, PR_CAP_AMBIENT_RAISE, 12),
             Ok(true)
         );
-        super::exec::apply_post_exec_caps_locked(&mut c);
+        super::exec::apply_post_exec_caps_locked(&mut c, &crate::ROOT_USER_NAMESPACE);
         assert!(!c.keepcaps);
         assert_eq!(c.cap_ambient, 1u64 << 12);
         assert_eq!(c.cap_permitted, 1u64 << 12);
@@ -1789,7 +1789,7 @@ mod segment_base_tests {
         c.cap_ambient = 0;
         c.cap_permitted = 1u64 << 21; // CAP_SYS_ADMIN
         c.cap_effective = 1u64 << 21;
-        super::exec::apply_post_exec_caps_locked(&mut c);
+        super::exec::apply_post_exec_caps_locked(&mut c, &crate::ROOT_USER_NAMESPACE);
         assert_eq!(c.cap_permitted, 0);
         assert_eq!(c.cap_effective, 0);
     }
