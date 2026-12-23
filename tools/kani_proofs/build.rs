@@ -212,6 +212,12 @@ fn main() {
     // `mm` and `klog_always!` come from src/model.rs; `drivers` is link-only.
     replace_once(&mut cap, "\nextern crate drivers;\n", "\n");
     replace_once(&mut cap, "\n#[macro_use]\nextern crate klog;\n", "\n");
+    // The allocator may refuse too; see `mm::reserve_exact`.
+    replace_once(
+        &mut cap,
+        "    values\n        .try_reserve_exact(capacity)\n",
+        "    mm::reserve_exact(&mut values, capacity)\n",
+    );
     // Crate-level attributes are not allowed in an included module. Features
     // are declared by src/lib.rs instead.
     let cap: String = cap

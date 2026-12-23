@@ -67,16 +67,34 @@ def parse(output):
     return results
 
 
-def kani(names, args, target, extra_env=None):
+def filters(contract, names):
+    """What to ask Kani for: a whole rule if all its cases are wanted.
+
+    Kani then also runs a case that rules.json does not list, and `prove`
+    reports it. A slow case would run too, so it must be a rule of its own.
+    """
+    wanted = []
+    for module, group in contract["rules"].items():
+        for rule, cases in group.items():
+            full = harnesses({module: {rule: cases}})
+            if len(full) > 1 and set(full) & set(contract["slow"]):
+                sys.exit(f"{module}::{rule}: make the slow case a rule of its own")
+            if set(full) <= set(names):
+                wanted.append(f"{module}::{rule}" + ("::" if cases else ""))
+            else:
+                wanted += [name for name in full if name in names]
+    return wanted
+
+
+def kani(wanted, args, target, extra_env=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KANI_MUTATION_")}
     env.update(extra_env or {})
     command = ["cargo", "kani", "--target-dir", str(target), "-Z", "unstable-options",
-               "--harness-timeout", f"{args.timeout}s", "--output-format", "terse", "--exact"]
+               "--harness-timeout", f"{args.timeout}s", "--output-format", "terse"]
     if args.solver:
         command += ["--solver", args.solver]
-    if not extra_env:
-        command += ["-j", str(args.jobs)]
-    for name in names:
+    command += ["--exact"] if extra_env else ["-j", str(args.jobs)]
+    for name in wanted:
         command += ["--harness", path_of(name)]
     # Follow constants through heap objects of up to this many bytes. With the
     # default of 64, a table loses its known shape and proofs explode in size.
@@ -102,19 +120,22 @@ def prove(contract, args):
             print(f"{'skipped':>10}       -  {name} (slow; use --slow)")
     if not names:
         sys.exit(f"no rule matches {args.rule!r}")
-    code, output = kani(names, args, args.target_dir)
+    code, output = kani(filters(contract, names), args, args.target_dir)
     results = parse(output)
+    unlisted = sorted(set(results) - set(harnesses(contract["rules"])))
     for name in names:
         verdict, seconds = results.get(name, ("missing", None))
         print(f"{verdict:>10}  {seconds if seconds is not None else '-':>6}  {name}")
-    bad = [n for n in names if results.get(n, ("missing",))[0] != "proven"]
+    for name in unlisted:
+        print(f"{'unlisted':>10}       -  {name} (add it to rules.json)")
+    bad = [n for n in names if results.get(n, ("missing",))[0] != "proven"] + unlisted
     if bad or code:
         print(output[-6000:], file=sys.stderr)
     return not bad and code == 0, {n: results.get(n, ("missing", None)) for n in names}
 
 
 def undeclared(contract):
-    """Rules that only the source or only rules.json names."""
+    """Rules that only the source or only rules.json names. `prove` compares the cases."""
     drift = set()
     for module, group in contract["rules"].items():
         source = (HERE / f"src/{module}/proofs.rs").read_text()
