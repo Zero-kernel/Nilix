@@ -1799,6 +1799,8 @@ struct PageCacheIndex {
     grow_lock: Mutex<()>,
     total_len: AtomicUsize,
     total_capacity: AtomicUsize,
+    #[cfg(test)]
+    walk_visits: AtomicUsize,
     pfn_index_incomplete: AtomicBool,
 }
 
@@ -1810,6 +1812,8 @@ impl PageCacheIndex {
             grow_lock: Mutex::new(()),
             total_len: AtomicUsize::new(0),
             total_capacity: AtomicUsize::new(0),
+            #[cfg(test)]
+            walk_visits: AtomicUsize::new(0),
             pfn_index_incomplete: AtomicBool::new(false),
         }
     }
@@ -2061,55 +2065,56 @@ impl PageCacheIndex {
         ok
     }
 
-    fn next_inode_page(
+    /// Fill one batch in ascending page order. A bucket repeats after 128
+    /// stripes. Scan one cycle in file order, keeping the nearest hit from
+    /// a later cycle only if all the remaining stripes in this one are empty.
+    fn fill_inode_batch(
         &self,
         inode_id: InodeId,
         first: PageIndex,
         last: PageIndex,
-    ) -> Option<(PageIndex, Arc<PageCacheEntry>)> {
-        if first > last || self.len() == 0 {
-            return None;
+        out: &mut [Option<Arc<PageCacheEntry>>],
+    ) -> usize {
+        if first > last || out.is_empty() || self.len() == 0 {
+            return 0;
         }
-        let first_stripe = first >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
-        let last_stripe = last >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
-        if last_stripe - first_stripe < PAGE_CACHE_INDEX_BUCKETS as u64 {
-            for stripe in first_stripe..=last_stripe {
-                let stripe_lo = first.max(stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT);
-                let stripe_hi = last
-                    .min((stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT) | PAGE_CACHE_INDEX_STRIPE_MASK);
-                let bucket_idx = Self::bucket_index_for_stripe(inode_id, stripe);
-                let guard = self.buckets[bucket_idx].map.read();
-                let found = guard
-                    .range((inode_id, stripe_lo)..=(inode_id, stripe_hi))
-                    .next()
-                    .map(|(&(_, page_idx), page)| (page_idx, page.clone()));
-                if found.is_some() {
-                    return found;
+        let start = first >> PAGE_CACHE_INDEX_BUCKET_SHIFT;
+        let end = (last >> PAGE_CACHE_INDEX_BUCKET_SHIFT)
+            .min(start + PAGE_CACHE_INDEX_BUCKETS as u64 - 1);
+        let mut later: Option<Arc<PageCacheEntry>> = None;
+        for stripe in start..=end {
+            let lo = first.max(stripe << PAGE_CACHE_INDEX_BUCKET_SHIFT);
+            let stripe_end = lo | PAGE_CACHE_INDEX_STRIPE_MASK;
+            let bucket_idx = Self::bucket_index_for_stripe(inode_id, stripe);
+            #[cfg(test)]
+            self.walk_visits.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (test probe count)
+            let guard = self.buckets[bucket_idx].map.read();
+            let mut hits = guard.range((inode_id, lo)..=(inode_id, last));
+            let Some((&(_, index), page)) = hits.next() else {
+                continue;
+            };
+            if index > stripe_end {
+                if later.as_ref().is_none_or(|best| index < best.index) {
+                    later = Some(Arc::clone(page));
                 }
+                continue;
             }
-            None
-        } else {
-            let mut best: Option<(PageIndex, Arc<PageCacheEntry>)> = None;
-            for bucket in &self.buckets {
-                let guard = bucket.map.read();
-                if guard.is_empty() {
-                    continue;
+            out[0] = Some(Arc::clone(page));
+            let mut count = 1;
+            for (slot, (&(_, index), page)) in out[1..].iter_mut().zip(hits) {
+                if index > stripe_end {
+                    break;
                 }
-                let cand = guard
-                    .range((inode_id, first)..=(inode_id, last))
-                    .next()
-                    .map(|(&(_, page_idx), page)| (page_idx, page.clone()));
-                if let Some((page_idx, page)) = cand {
-                    if best
-                        .as_ref()
-                        .map_or(true, |(best_idx, _)| page_idx < *best_idx)
-                    {
-                        best = Some((page_idx, page));
-                    }
-                }
+                *slot = Some(Arc::clone(page));
+                count += 1;
             }
-            best
+            return count;
         }
+        if let Some(page) = later {
+            out[0] = Some(page);
+            return 1;
+        }
+        0
     }
 
     fn for_each_in_inode_range<F>(
@@ -3439,31 +3444,69 @@ impl GlobalPageCache {
         true
     }
 
-    /// Find the next resident page without retaining the cache index lock while
-    /// its caller takes the page I/O lock. Callers serialize fills/removal through
-    /// their inode guard; holes cost no work and require no temporary allocation.
+    /// Find the next resident page without pinning any following entries.
     pub fn next_inode_page(
         &self,
         inode_id: InodeId,
         first: PageIndex,
         last: PageIndex,
     ) -> Option<Arc<PageCacheEntry>> {
-        if first > last {
-            return None;
-        }
-        let indexed = self.index.next_inode_page(inode_id, first, last);
-        if let Some((i_idx, i_page)) = indexed {
-            if i_idx == first {
-                return Some(i_page);
+        self.inode_pages_inner::<1>(inode_id, first, last).next()
+    }
+
+    /// Walk an inclusive range under the caller's existing inode serialization.
+    /// At most 64 Arcs are held, with no heap allocation or bucket lock across
+    /// page I/O. Dropping the iterator releases any unconsumed entries.
+    pub fn inode_pages(
+        &self,
+        inode_id: InodeId,
+        first: PageIndex,
+        last: PageIndex,
+    ) -> impl Iterator<Item = Arc<PageCacheEntry>> + '_ {
+        self.inode_pages_inner::<64>(inode_id, first, last)
+    }
+
+    fn inode_pages_inner<const N: usize>(
+        &self,
+        inode_id: InodeId,
+        first: PageIndex,
+        last: PageIndex,
+    ) -> impl Iterator<Item = Arc<PageCacheEntry>> + '_ {
+        let mut cursor = Some(first);
+        let mut batch = [const { None }; N];
+        let mut pos = 0;
+        let mut len = 0;
+        let mut indexed_done = false;
+        core::iter::from_fn(move || {
+            let first = cursor?;
+            if first > last {
+                return None;
             }
-            if let Some((_, d_page)) = self.detached.next_inode_page(inode_id, first, i_idx - 1) {
-                return Some(d_page);
+            if pos == len && !indexed_done {
+                len = self
+                    .index
+                    .fill_inode_batch(inode_id, first, last, &mut batch);
+                indexed_done = len == 0;
+                pos = 0;
             }
-            return Some(i_page);
-        }
-        self.detached
-            .next_inode_page(inode_id, first, last)
-            .map(|(_, page)| page)
+            // Detached pages can sit in any gap, including the prefix before
+            // the first indexed page and the tail after the index is exhausted.
+            let gap_end = match batch[pos].as_ref() {
+                Some(page) if page.index == first => None,
+                Some(page) => Some(page.index - 1),
+                None => Some(last),
+            };
+            if let Some((index, page)) =
+                gap_end.and_then(|end| self.detached.next_inode_page(inode_id, first, end))
+            {
+                cursor = index.checked_add(1);
+                return Some(page);
+            }
+            let page = batch[pos].take()?;
+            pos += 1;
+            cursor = page.index.checked_add(1);
+            Some(page)
+        })
     }
 
     /// Evict clean, unpinned cached pages of `inode_id` in `[first, last]`
@@ -3742,9 +3785,7 @@ impl GlobalPageCache {
             return 0;
         }
         let mut cleared = 0usize;
-        let mut cursor = first;
-        while let Some(page) = self.next_inode_page(inode_id, cursor, last) {
-            let page_index = page.index;
+        for page in self.inode_pages(inode_id, first, last) {
             let _io = page.lock_io();
             if (page.dirty_state.fetch_and(!1u64, Ordering::AcqRel) & 1) != 0 {
                 page.dirty_since_ms.store(0, Ordering::Release);
@@ -3753,11 +3794,6 @@ impl GlobalPageCache {
                 }
                 cleared += 1;
             }
-            drop(_io);
-            let Some(next) = page_index.checked_add(1) else {
-                break;
-            };
-            cursor = next;
         }
         if cleared > 0 {
             self.sweep_epoch.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (sweep invalidation epoch)
@@ -8471,6 +8507,107 @@ mod tests {
         assert!(!cache.migrate_clean_page_frame_with(0x6102, 0x7202, |_, _| true));
         assert_eq!(p2_pinned.pfn(), 0x6102);
         drop(p2_pinned);
+    }
+
+    #[test]
+    fn wide_inode_walk_batches_dense_pages_without_rescanning_distant_buckets() {
+        const COUNT: u64 = 40_000;
+        const END: u64 = (1 << 30) / PAGE_SIZE as u64 - 1;
+        let cache = GlobalPageCache::new_with_explicit_cap(COUNT + 256);
+        let inode = 0x5500_0002;
+        for i in 0..COUNT {
+            let page = find_or_create_page_in(
+                &cache,
+                inode,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x1_0000 + i),
+            )
+            .unwrap();
+            page.set_state(PageState::Uptodate);
+            cache.mark_dirty(&page);
+        }
+        cache.index.walk_visits.store(0, Ordering::Relaxed);
+        assert_eq!(cache.clear_inode_dirty_range(inode, 0, END), COUNT as usize);
+        let visits = cache.index.walk_visits.load(Ordering::Relaxed);
+        std::println!("wide inode walk: {COUNT} pages, {visits} bucket reads");
+        // One read per 64 contiguous entries and one complete scan for the sparse tail.
+        assert!(
+            visits <= (COUNT as usize).div_ceil(64) + PAGE_CACHE_INDEX_BUCKETS,
+            "{visits}"
+        );
+        cache.index.walk_visits.store(0, Ordering::Relaxed);
+        assert_eq!(
+            cache.next_inode_page(inode, 257, u64::MAX).unwrap().index,
+            257
+        );
+        assert_eq!(cache.index.walk_visits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn wide_inode_walk_merges_detached_gaps_and_wrapped_stripes_in_order() {
+        let cache = GlobalPageCache::new(32);
+        let inode = 77;
+        let cycle = (PAGE_CACHE_INDEX_BUCKETS as u64) << PAGE_CACHE_INDEX_BUCKET_SHIFT;
+        let add = |index| {
+            let p = find_or_create_page_in(
+                &cache,
+                inode,
+                index,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x110 + index % 991),
+            )
+            .unwrap();
+            p.set_state(PageState::Uptodate);
+            p
+        };
+        let pinned = add(5);
+        pinned.get();
+        let refs = Arc::strong_count(&pinned);
+        for i in [2, 255, 256, cycle, cycle + 257, 2 * cycle, u64::MAX] {
+            drop(add(i));
+        }
+        let overflow = |i| {
+            read_detached_page_in(
+                &cache,
+                inode,
+                i,
+                0,
+                |_, _| true,
+                noop_uncharge,
+                || Some(0x600 + i),
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        let _detached = [overflow(0), overflow(3), overflow(257)];
+        assert_eq!(cache.inode_pages(inode, 0, 255).next().unwrap().index, 0);
+        assert_eq!(Arc::strong_count(&pinned), refs);
+        assert_eq!(pinned.refcount(), 1);
+        assert!(pinned.put());
+        let indices = |lo, hi| {
+            cache
+                .inode_pages(inode, lo, hi)
+                .map(|p| p.index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices(0, 257), [0, 2, 3, 5, 255, 256, 257]);
+        assert_eq!(indices(3, 5), [3, 5]);
+        assert!(indices(6, 4).is_empty());
+        assert_eq!(
+            indices(258, u64::MAX),
+            [cycle, cycle + 257, 2 * cycle, u64::MAX]
+        );
+        assert_eq!(indices(u64::MAX, u64::MAX), [u64::MAX]);
+        assert!(cache.inode_pages(inode + 1, 0, u64::MAX).next().is_none());
+        assert_eq!(
+            cache.next_inode_page(inode, 258, u64::MAX).unwrap().index,
+            cycle
+        );
     }
 
     #[test]
