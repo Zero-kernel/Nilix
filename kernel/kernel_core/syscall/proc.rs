@@ -5272,6 +5272,7 @@ where
         // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
         // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
+        let mut claimed_job_seq: Option<u64> = None;
         let mut reported_child: Option<(
             ProcessId,
             WaitEventKind,
@@ -5430,12 +5431,16 @@ where
                         && child.tgid == *child_pid
                     {
                         if opts.stopped {
-                            let stop_sig = if nowait {
-                                child.thread_group.peek_stop_event()
+                            let stop_ev = if nowait {
+                                child.thread_group.peek_stop_event().map(|sig| (sig, None))
                             } else {
-                                child.thread_group.take_stop_event()
+                                child
+                                    .thread_group
+                                    .take_stop_event_with_seq()
+                                    .map(|(sig, seq)| (sig, Some(seq)))
                             };
-                            if let Some(sig) = stop_sig {
+                            if let Some((sig, wait_seq)) = stop_ev {
+                                claimed_job_seq = wait_seq;
                                 let rusage = WaitChildRusage::from_child_locked(&child);
                                 reported_child = Some((
                                     *child_pid,
@@ -5450,12 +5455,13 @@ where
                             }
                         }
                         if opts.continued {
-                            let cont = if nowait {
-                                child.thread_group.peek_continue_event()
+                            let cont_ev = if nowait {
+                                child.thread_group.peek_continue_event().then_some(None)
                             } else {
-                                child.thread_group.take_continue_event()
+                                child.thread_group.take_continue_event_with_seq().map(Some)
                             };
-                            if cont {
+                            if let Some(wait_seq) = cont_ev {
+                                claimed_job_seq = wait_seq;
                                 let rusage = WaitChildRusage::from_child_locked(&child);
                                 reported_child = Some((
                                     *child_pid,
@@ -5529,7 +5535,14 @@ where
                                         }
                                     }
                                 } else if cg.generation == child_gen {
-                                    cg.thread_group.record_stop_event(sig);
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_stop_event_if_seq(sig, seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5579,7 +5592,17 @@ where
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             if let Some(c) = get_process(child_pid) {
-                                c.lock().thread_group.record_continue_event();
+                                let cg = c.lock();
+                                if cg.generation == child_gen {
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_continue_event_if_seq(seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         let mut proc = parent.lock();
@@ -5834,6 +5857,7 @@ where
         let mut transient = false;
         // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
+        let mut claimed_job_seq: Option<u64> = None;
         let mut found: Option<(
             ProcessId,
             WaitEventKind,
@@ -6054,12 +6078,16 @@ where
                     && child.tgid == child_pid
                 {
                     if opts.stopped {
-                        let stop_sig = if nowait {
-                            child.thread_group.peek_stop_event()
+                        let stop_ev = if nowait {
+                            child.thread_group.peek_stop_event().map(|sig| (sig, None))
                         } else {
-                            child.thread_group.take_stop_event()
+                            child
+                                .thread_group
+                                .take_stop_event_with_seq()
+                                .map(|(sig, seq)| (sig, Some(seq)))
                         };
-                        if let Some(sig) = stop_sig {
+                        if let Some((sig, wait_seq)) = stop_ev {
+                            claimed_job_seq = wait_seq;
                             let rusage = WaitChildRusage::from_child_locked(&child);
                             found = Some((
                                 child_pid,
@@ -6074,12 +6102,13 @@ where
                         }
                     }
                     if opts.continued {
-                        let cont = if nowait {
-                            child.thread_group.peek_continue_event()
+                        let cont_ev = if nowait {
+                            child.thread_group.peek_continue_event().then_some(None)
                         } else {
-                            child.thread_group.take_continue_event()
+                            child.thread_group.take_continue_event_with_seq().map(Some)
                         };
-                        if cont {
+                        if let Some(wait_seq) = cont_ev {
+                            claimed_job_seq = wait_seq;
                             let rusage = WaitChildRusage::from_child_locked(&child);
                             found = Some((
                                 child_pid,
@@ -6204,7 +6233,14 @@ where
                                         }
                                     }
                                 } else if cg.generation == child_gen {
-                                    cg.thread_group.record_stop_event(sig);
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_stop_event_if_seq(sig, seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6242,7 +6278,17 @@ where
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             if let Some(c) = get_process(child_pid) {
-                                c.lock().thread_group.record_continue_event();
+                                let cg = c.lock();
+                                if cg.generation == child_gen {
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_continue_event_if_seq(seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         return Err(e);
@@ -8260,8 +8306,7 @@ pub(super) fn sys_setsid() -> SyscallResult {
             return Err(SyscallError::ESRCH);
         };
         let tg = &caller_arc.lock().thread_group;
-        tg.set_sid(caller_tgid);
-        tg.set_pgid(caller_tgid);
+        tg.set_job(crate::process::JobGroup::new_session(caller_tgid));
         tg.set_has_ctty(false);
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -8307,37 +8352,27 @@ pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
     if pid < 0 || pgid < 0 {
         return Err(SyscallError::EINVAL);
     }
-    let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-    // Fast path for self (`pid == 0 && pgid == 0`): no PROCESS_TABLE scan needed.
-    if pid == 0 && pgid == 0 {
-        return crate::process::with_process_ref(caller, |arc| -> SyscallResult {
-            let p = arc.lock();
-            if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
-                return Err(SyscallError::ESRCH);
-            }
-            let tgid = p.tgid;
-            if tgid == p.thread_group.sid() {
-                return Err(SyscallError::EPERM);
-            }
-            if p.thread_group.pgid() != tgid {
-                p.thread_group.set_pgid(tgid);
-            }
-            Ok(0)
-        })
-        .ok_or(SyscallError::ESRCH)?;
-    }
-    let (caller_tgid, caller_sid, owning_ns) = {
+    setpgid_for_caller(current_pid().ok_or(SyscallError::ESRCH)?, pid, pgid)
+}
+
+fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
+    // Group creation and joins must agree on a single generation, even
+    // for setpgid(0, 0) if members of the old group outlive the leader.
+    let (caller_tgid, caller_job, owning_ns) = {
         let arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
         let p = arc.lock();
         (
             p.tgid,
-            p.thread_group.sid(),
+            p.thread_group.job(),
             crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
         )
     };
+    let caller_sid = caller_job.sid;
 
     let target_global = if pid == 0 {
-        caller_tgid
+        // The leader can already be a zombie while this thread is live.
+        // Resolve self through its own PCB, retaining the shared TGID.
+        caller
     } else {
         match &owning_ns {
             Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pid as ProcessId)
@@ -8369,29 +8404,30 @@ pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
         target_tgid
     } else {
         match &owning_ns {
+            Some(ns) if ns.is_root() => pgid as ProcessId,
             Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pgid as ProcessId)
                 .ok_or(SyscallError::EPERM)?,
             None => pgid as ProcessId,
         }
     };
 
-    let pgid_in_session = if new_pgid == target_tgid {
-        true
+    let current = target_group.job();
+    let mut existing = None;
+    if current.pgid == new_pgid {
+        existing = Some(current);
     } else {
-        let mut found = false;
-        for slot in table.iter() {
-            let Some(arc) = slot else { continue };
+        for arc in table.iter().flatten() {
             let p = arc.lock();
             if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
                 continue;
             }
-            if p.thread_group.sid() == caller_sid && p.thread_group.pgid() == new_pgid {
-                found = true;
+            let job = p.thread_group.job();
+            if job.pgid == new_pgid && job.same_session(caller_job) {
+                existing = Some(job);
                 break;
             }
         }
-        found
-    };
+    }
 
     validate_setpgid_rules(
         caller_tgid,
@@ -8401,10 +8437,15 @@ pub(super) fn sys_setpgid(pid: i32, pgid: i32) -> SyscallResult {
         target_sid,
         target_execed,
         new_pgid,
-        pgid_in_session,
+        existing.is_some(),
     )?;
 
-    target_group.set_pgid(new_pgid);
+    // Preserve ESRCH / EACCES precedence above. Equal numbers alone
+    // cannot authorize a join after the session leader's PID is reused.
+    if !current.same_session(caller_job) {
+        return Err(SyscallError::EPERM);
+    }
+    target_group.set_job(existing.unwrap_or_else(|| current.new_group(new_pgid)));
     Ok(0)
 }
 
@@ -8806,6 +8847,63 @@ mod waitid_oracle_tests {
         );
         // Moving un-exec'd child into existing PGID in same session succeeds.
         assert!(validate_setpgid_rules(10, 1, 20, 10, 1, false, 10, true).is_ok());
+
+        // setpgid(0, 0) from a surviving worker must not look up the
+        // zombie leader as its target. Repeating it preserves the job.
+        use crate::process::{JobGroup, Process, ProcessNameSnapshot, PROCESS_TABLE};
+        mm::publish_heap_budgets();
+        let leader = 918;
+        let worker = 919;
+        let name = || ProcessNameSnapshot::from_parts("jc-worker", "");
+        let main = Process::try_new_pcb(leader, 1, name(), 120).unwrap();
+        let thread = Process::try_new_pcb(worker, 0, name(), 120).unwrap();
+        let session = JobGroup::new_session(1);
+        let group = {
+            let mut p = main.lock();
+            p.state = ProcessState::Zombie;
+            p.thread_group.set_job(session);
+            Arc::clone(&p.thread_group)
+        };
+        {
+            let mut p = thread.lock();
+            p.tgid = leader;
+            p.thread_group = Arc::clone(&group);
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            while table.len() <= worker {
+                table.try_push(None).expect("grow table");
+            }
+            assert!(table[leader].is_none() && table[worker].is_none());
+            *table.get_mut(leader).unwrap() = Some(main);
+            *table.get_mut(worker).unwrap() = Some(thread);
+        }
+        assert_eq!(setpgid_for_caller(worker, 0, 0), Ok(0));
+        let created = group.job();
+        assert!(created.same_session(session));
+        assert_eq!(created.pgid, leader);
+        assert_eq!(setpgid_for_caller(worker, 0, 0), Ok(0));
+        assert_eq!(group.job(), created);
+        // Model a selected worker being reaped between the signal's
+        // locked transition and propagation. The sole survivor still
+        // needs the resume, even though members() is now one.
+        let (main, thread) = {
+            let mut table = PROCESS_TABLE.lock();
+            (
+                table[leader].as_ref().unwrap().clone(),
+                table.get_mut(worker).unwrap().take().unwrap(),
+            )
+        };
+        {
+            let mut p = main.lock();
+            p.state = ProcessState::Stopped;
+            p.stopped = true;
+        }
+        assert_eq!(group.members(), 1);
+        crate::process::propagate_pinned_job_control(&thread, &group, true, None);
+        assert!(!main.lock().stopped);
+        *PROCESS_TABLE.lock().get_mut(leader).unwrap() = None;
+        drop((main, thread));
     }
 
     #[test]
@@ -8854,45 +8952,188 @@ mod waitid_oracle_tests {
 
     #[test]
     fn console_tty_attach_fg_pgid_and_steal_rules() {
+        mm::publish_heap_budgets();
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         // Exercise console_tty transitions using an isolated high session ID.
         let sid_a = 880_001;
         let sid_b = 880_002;
-        let _ = crate::process::console_tty_release_session(sid_a);
-        let _ = crate::process::console_tty_release_session(sid_b);
+        let a = crate::process::JobGroup::new_session(sid_a);
+        let b = crate::process::JobGroup::new_session(sid_b);
+        let group = a.new_group(880_010);
 
         // Steal (privileged) establishes sid_a as owner with fg_pgid = sid_a.
-        assert!(crate::process::console_tty_attach(sid_a, sid_a, true, true).is_ok());
+        assert!(crate::process::console_tty_attach(a, true, true).is_ok());
+        assert_eq!(crate::process::console_tty_get_fg_pgid(a, true), Ok(sid_a));
         assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_a, true),
-            Ok(sid_a)
-        );
-        assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_a, false),
+            crate::process::console_tty_get_fg_pgid(a, false),
             Err(SyscallError::ENOTTY)
         );
         // Unprivileged foreign session cannot steal.
         assert_eq!(
-            crate::process::console_tty_attach(sid_b, sid_b, true, false),
+            crate::process::console_tty_attach(b, true, false),
             Err(SyscallError::EPERM)
         );
         assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_b, true),
+            crate::process::console_tty_get_fg_pgid(b, true),
             Err(SyscallError::ENOTTY)
         );
         // Foreground PGID update succeeds for owning session.
-        assert!(crate::process::console_tty_set_fg_pgid(sid_a, true, 880_010).is_ok());
+        assert!(crate::process::console_tty_set_fg_pgid(a, true, group).is_ok());
         assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_a, true),
+            crate::process::console_tty_get_fg_pgid(a, true),
             Ok(880_010)
         );
+        let recycled = crate::process::JobGroup::new_session(sid_a).new_group(880_010);
         assert_eq!(
-            crate::process::console_tty_release_session(sid_a),
-            Some(880_010)
-        );
-        assert_eq!(
-            crate::process::console_tty_get_sid(sid_a, true),
+            crate::process::console_tty_get_fg_pgid(recycled, true),
             Err(SyscallError::ENOTTY)
         );
+        assert_eq!(
+            crate::process::console_tty_get_sid(recycled, true),
+            Err(SyscallError::ENOTTY)
+        );
+        assert_eq!(
+            crate::process::console_tty_set_fg_pgid(a, true, recycled),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(crate::process::console_tty_release_session(recycled), None);
+        assert_eq!(crate::process::console_tty_release_session(a), Some(group));
+        assert_eq!(
+            crate::process::console_tty_get_sid(a, true),
+            Err(SyscallError::ENOTTY)
+        );
+
+        // Regression 1: Ctrl-C latched before TIOCSPGRP must be delivered to
+        // the outgoing foreground job rather than dropped or misdirected to
+        // the new foreground job.
+        let [pid_old, pid_new, pid_parent, pid_leader, pid_worker] = {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            let base = table.len().max(2);
+            while table.len() < base + 5 {
+                table.try_push(None).expect("grow PROCESS_TABLE");
+            }
+            [base, base + 1, base + 2, base + 3, base + 4]
+        };
+        let make_pcb =
+            |pid: usize, ppid: usize, tgid: usize, tg: Arc<crate::process::ThreadGroup>| {
+                let pcb = crate::process::Process::try_new_pcb(
+                    pid,
+                    ppid,
+                    crate::process::ProcessNameSnapshot::from_parts("tty-test", ""),
+                    120,
+                )
+                .expect("create pcb");
+                {
+                    let mut p = pcb.lock();
+                    p.tgid = tgid;
+                    p.thread_group = tg;
+                    p.state = crate::process::ProcessState::Ready;
+                }
+                pcb
+            };
+
+        let old_job = crate::process::JobGroup::new_session(pid_old);
+        let new_job = old_job.new_group(pid_new);
+        let tg_old = Arc::new(crate::process::ThreadGroup::new());
+        tg_old.set_job(old_job);
+        let tg_new = Arc::new(crate::process::ThreadGroup::new());
+        tg_new.set_job(new_job);
+        let p_old = make_pcb(pid_old, 1, pid_old, Arc::clone(&tg_old));
+        let p_new = make_pcb(pid_new, 1, pid_new, Arc::clone(&tg_new));
+        // Catch SIGINT on both processes so deferred delivery sets pending bit
+        // without terminating the host test thread.
+        let sigint = crate::signal::Signal::SIGINT;
+        let mut catch_action = crate::signal::SigAction::default_action();
+        catch_action.handler = 0x1000;
+        p_old
+            .lock()
+            .sigactions
+            .replace((sigint.as_u8() - 1) as usize, catch_action);
+        p_new
+            .lock()
+            .sigactions
+            .replace((sigint.as_u8() - 1) as usize, catch_action);
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            table[pid_old] = Some(Arc::clone(&p_old));
+            table[pid_new] = Some(Arc::clone(&p_new));
+        }
+        assert!(crate::process::console_tty_attach(old_job, true, true).is_ok());
+        let saved_termios = crate::tty::get_termios_bytes();
+        let _ = crate::tty::take_latched_signals();
+        assert_eq!(
+            crate::tty::on_rx_byte_irq(0x03),
+            crate::tty::RxAction::Signal
+        );
+        assert!(crate::process::console_tty_set_fg_pgid(old_job, true, new_job).is_ok());
+        assert!(
+            p_old.lock().pending_signals.is_pending(sigint)
+                || (tg_old.shared_pending() & sigint.bit() != 0),
+            "SIGINT latched before TIOCSPGRP must be delivered to outgoing fg job"
+        );
+        assert!(
+            !p_new.lock().pending_signals.is_pending(sigint)
+                && (tg_new.shared_pending() & sigint.bit() == 0),
+            "SIGINT latched before TIOCSPGRP must not leak to incoming fg job"
+        );
+        assert_eq!(crate::tty::take_latched_signals(), 0);
+        let _ = crate::process::console_tty_release_session(old_job);
+        crate::tty::set_termios_bytes(&saved_termios, false);
+
+        // Regression 2: If a non-leader worker selected for SIGSTOP is reaped
+        // before `notify_job_parent_if_current` runs, the surviving thread
+        // group's parent must still receive SIGCHLD / child_events wakeup.
+        let tg_parent = Arc::new(crate::process::ThreadGroup::new());
+        let tg_child = Arc::new(crate::process::ThreadGroup::new());
+        tg_child.set_job(crate::process::JobGroup::new_session(pid_leader));
+        let p_parent = make_pcb(pid_parent, 1, pid_parent, Arc::clone(&tg_parent));
+        let p_leader = make_pcb(pid_leader, pid_parent, pid_leader, Arc::clone(&tg_child));
+        let p_worker = make_pcb(pid_worker, 0, pid_leader, Arc::clone(&tg_child));
+        // Simulate worker already removed from PROCESS_TABLE while leader survives.
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            table[pid_parent] = Some(Arc::clone(&p_parent));
+            table[pid_leader] = Some(Arc::clone(&p_leader));
+            table[pid_worker] = None;
+        }
+        let events_before = tg_parent.child_events();
+        crate::process::notify_job_parent_if_current(
+            pid_worker,
+            Some(&p_worker),
+            true,
+            crate::signal::Signal::SIGSTOP.as_u8(),
+        );
+        assert!(
+            tg_parent.child_events() > events_before,
+            "parent must still be notified when selected worker is reaped before notification"
+        );
+        // If the entire group is gone (leader slot recycled to a different group),
+        // notification must NOT fire on the replacement group's parent.
+        let tg_other = Arc::new(crate::process::ThreadGroup::new());
+        let p_other = make_pcb(pid_leader, pid_parent, pid_leader, Arc::clone(&tg_other));
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            table[pid_leader] = Some(Arc::clone(&p_other));
+        }
+        let events_after_first = tg_parent.child_events();
+        crate::process::notify_job_parent_if_current(
+            pid_worker,
+            Some(&p_worker),
+            true,
+            crate::signal::Signal::SIGSTOP.as_u8(),
+        );
+        assert_eq!(
+            tg_parent.child_events(),
+            events_after_first,
+            "recycled leader slot belonging to another thread group must not notify parent"
+        );
+
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            for pid in [pid_old, pid_new, pid_parent, pid_leader, pid_worker] {
+                table[pid] = None;
+            }
+        }
     }
 
     #[test]
@@ -9088,6 +9329,92 @@ mod waitid_oracle_tests {
             (1000, 1000, 1000, 1000, false)
         );
         assert_eq!(tr_nnp, None);
+
+        // CLONE_FS alone shares the mutable root, cwd and umask. The same
+        // decision must govern the stack's IDs and the credential commit.
+        use super::exec::suppress_exec_setid;
+        use crate::fs_context::{FsContextHandle, FsContextState};
+        let fs = Arc::try_new(FsContextHandle::new(FsContextState::default(), 0o022))
+            .expect("fs handle");
+        let parent = Arc::clone(&fs);
+        let transition = |real_uid| {
+            super::exec::compute_exec_setid_transition(
+                real_uid,
+                1000,
+                1000,
+                1000,
+                Some(0),
+                Some(42),
+                suppress_exec_setid(&fs, false, false),
+            )
+        };
+        let (shared, change) = transition(1000);
+        assert_eq!(parent.set_umask(0o077), 0o022);
+        assert_eq!(fs.umask(), 0o077);
+        assert_eq!(
+            (shared.euid, shared.egid, shared.at_secure),
+            (1000, 1000, false)
+        );
+        assert_eq!(change, None);
+        // A preexisting real/effective mismatch still requires secure mode.
+        assert!(transition(1001).0.at_secure);
+
+        drop(parent);
+        let (private, change) = transition(1000);
+        assert_eq!(
+            (private.euid, private.egid, private.at_secure),
+            (0, 42, true)
+        );
+        assert_eq!(change, tr);
+        assert!(suppress_exec_setid(&fs, true, false));
+        assert!(suppress_exec_setid(&fs, false, true));
+
+        // An unreaped CLONE_FS zombie child must detach its shared `proc.fs`
+        // during `terminate_process` so the surviving parent's setuid/setgid
+        // exec is no longer suppressed while waiting to reap the zombie.
+        {
+            let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            mm::publish_heap_budgets();
+            let parent_pcb = crate::process::Process::try_new_pcb(
+                8801,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("clfs-parent", ""),
+                10,
+            )
+            .expect("parent PCB");
+            let child_pcb = crate::process::Process::try_new_pcb(
+                8802,
+                8801,
+                crate::process::ProcessNameSnapshot::from_parts("clfs-child", ""),
+                10,
+            )
+            .expect("child PCB");
+            let private_child = crate::process::Process::try_new_pcb(
+                8803,
+                8801,
+                crate::process::ProcessNameSnapshot::from_parts("priv-child", ""),
+                10,
+            )
+            .expect("private child PCB");
+            {
+                let shared_fs = Arc::clone(&parent_pcb.lock().fs);
+                child_pcb.lock().fs = shared_fs;
+            }
+            assert!(suppress_exec_setid(&parent_pcb.lock().fs, false, false));
+
+            // Simulate child exit into unreaped Zombie (child PCB stays alive).
+            crate::process::release_fs_on_exit_for_test(&child_pcb);
+            assert!(!suppress_exec_setid(&parent_pcb.lock().fs, false, false));
+
+            // Private-fs child keeps unique `Arc` ownership for PCB recycling.
+            crate::process::release_fs_on_exit_for_test(&private_child);
+            {
+                let mut priv_c = private_child.lock();
+                assert!(Arc::get_mut(&mut priv_c.fs).is_some());
+                let st = priv_c.fs.state();
+                assert!(st.root.is_none() && st.cwd.is_none());
+            }
+        }
     }
 
     #[test]

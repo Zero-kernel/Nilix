@@ -3953,6 +3953,10 @@ impl Inode for DevFdEntryInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        None
+    }
+
     fn is_dir(&self) -> bool {
         false
     }
@@ -4118,6 +4122,10 @@ impl Inode for DevFdPathInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        None
+    }
+
     fn is_dir(&self) -> bool {
         false
     }
@@ -4214,6 +4222,10 @@ impl Inode for DevFdSpecialTargetInode {
 
     fn fs_id(&self) -> u64 {
         self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        None
     }
 
     fn is_dir(&self) -> bool {
