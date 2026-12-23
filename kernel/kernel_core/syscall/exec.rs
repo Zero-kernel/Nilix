@@ -1825,6 +1825,7 @@ pub(super) fn exec_from_bytes(
             mm.vm_charged_bytes = 0;
             mm.lazy_anon_resident_bytes = 0;
             mm.private_file_resident_pages = 0;
+            mm.shared_fault_resident_pages = 0;
             mm.locked_vm_bytes = 0;
             mm.mlockall_flags = 0;
             mm.membarrier_state = 0;
