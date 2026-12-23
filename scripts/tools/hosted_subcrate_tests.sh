@@ -182,7 +182,7 @@ run_suite mm 185 0 \
     --features host_harness \
     --lib --locked
 
-run_suite block 54 0 \
+run_suite block 57 0 \
     --manifest-path kernel/block/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
