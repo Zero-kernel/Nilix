@@ -10,7 +10,17 @@ pub(crate) struct RegisterWindow {
 }
 
 pub(crate) fn decode(version: u32, capability: u64, extended: u64) -> Option<RegisterWindow> {
-    if version & !0xff != 0 || version >> 4 != 1 || capability == 0 || capability == u64::MAX {
+    decode_bounded(version, capability, extended, None)
+}
+
+pub(crate) fn decode_bounded(
+    version: u32,
+    capability: u64,
+    extended: u64,
+    declared_size_bytes: Option<u64>,
+) -> Option<RegisterWindow> {
+    let major = (version >> 4) & 0xf;
+    if version & !0xff != 0 || major == 0 || capability == 0 || capability == u64::MAX {
         return None;
     }
     let iotlb_offset = ((extended >> 8) & 0x3ff) as usize * 16;
@@ -33,8 +43,16 @@ pub(crate) fn decode(version: u32, capability: u64, extended: u64) -> Option<Reg
     if mapped_bytes > MAX_WINDOW_BYTES {
         return None;
     }
+    if let Some(declared) = declared_size_bytes {
+        if declared < PAGE_BYTES as u64
+            || declared & (PAGE_BYTES as u64 - 1) != 0
+            || (mapped_bytes as u64) > declared
+        {
+            return None;
+        }
+    }
     Some(RegisterWindow {
-        version: ((version >> 4) as u8, (version & 0xf) as u8),
+        version: (major as u8, (version & 0xf) as u8),
         iotlb_offset,
         fault_offset,
         mapped_bytes,
@@ -125,12 +143,40 @@ mod tests {
 
     #[test]
     fn rejects_absent_or_unsupported_registers() {
-        for version in [0, 0x20, 0x110, u32::MAX] {
+        for version in [0, 0x0f, 0x110, u32::MAX] {
             assert!(decode(version, capability(0x220, 1), extended(0xf0)).is_none());
         }
         assert!(decode(0x10, 0, extended(0xf0)).is_none());
         assert!(decode(0x10, u64::MAX, extended(0xf0)).is_none());
         assert!(decode(0x10, capability(0x220, 1), u64::MAX).is_none());
+    }
+
+    #[test]
+    fn accepts_higher_vtd_major_versions_with_valid_capabilities() {
+        let v4 = decode(0x40, capability(0x220, 1), extended(0xf0)).unwrap();
+        assert_eq!(v4.version, (4, 0));
+        assert_eq!(v4.mapped_bytes, PAGE_BYTES);
+
+        let v6 = decode(0x60, capability(0x220, 4), extended(0xf0)).unwrap();
+        assert_eq!(v6.version, (6, 0));
+        assert_eq!(v6.mapped_bytes, PAGE_BYTES);
+    }
+
+    #[test]
+    fn declared_drhd_register_size_bounds_register_window() {
+        let two_page_cap = capability(0xff0, 2);
+        let three_page_cap = capability(0x1ff0, 2);
+        let ext = extended(0x100);
+
+        let bounded_ok =
+            decode_bounded(0x40, two_page_cap, ext, Some(2 * PAGE_BYTES as u64)).unwrap();
+        assert_eq!(bounded_ok.mapped_bytes, 2 * PAGE_BYTES);
+        assert!(decode_bounded(0x40, three_page_cap, ext, Some(2 * PAGE_BYTES as u64)).is_none());
+        assert!(decode_bounded(0x40, two_page_cap, ext, Some(0)).is_none());
+        assert!(decode_bounded(0x40, two_page_cap, ext, Some(PAGE_BYTES as u64 + 1)).is_none());
+        let larger_ok =
+            decode_bounded(0x60, three_page_cap, ext, Some(16 * PAGE_BYTES as u64)).unwrap();
+        assert_eq!(larger_ok.mapped_bytes, 3 * PAGE_BYTES);
     }
 
     #[test]

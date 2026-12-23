@@ -568,6 +568,10 @@ const VTD_MMIO_VIRT_BASE: u64 = 0xffff_ffff_6000_0000;
 // LEAD-KSTACK-WINDOW-1: fixed windows stay above the kernel-stack region.
 const _: () = assert!(VTD_MMIO_VIRT_BASE >= mm::KSTACK_REGION_END);
 const VTD_MMIO_SLOT_BYTES: u64 = 0x1_0000;
+const _: () = assert!(
+    VTD_MMIO_VIRT_BASE + (crate::MAX_IOMMU_UNITS as u64) * VTD_MMIO_SLOT_BYTES
+        <= 0xffff_ffff_6200_0000
+);
 static VTD_MMIO_SLOTS: Mutex<[Option<(u64, usize)>; crate::MAX_IOMMU_UNITS]> =
     Mutex::new([None; crate::MAX_IOMMU_UNITS]);
 
@@ -1402,7 +1406,8 @@ impl VtdUnit {
         }
 
         let window =
-            register_window::decode(ver, cap, ecap).ok_or(VtdError::InvalidRegisterWindow)?;
+            register_window::decode_bounded(ver, cap, ecap, drhd.register_window_limit_bytes())
+                .ok_or(VtdError::InvalidRegisterWindow)?;
         register_mapping.extend(window.mapped_bytes)?;
         let version = window.version;
 

@@ -109,7 +109,8 @@ pub use vtd::{VtdError, VtdUnit};
 // ============================================================================
 
 /// Maximum number of IOMMU units supported.
-pub const MAX_IOMMU_UNITS: usize = 8;
+/// Large multi-socket servers can expose 10+ VT-d units per socket.
+pub const MAX_IOMMU_UNITS: usize = 64;
 
 /// Maximum number of domains per IOMMU unit.
 pub const MAX_DOMAINS: usize = 256;
