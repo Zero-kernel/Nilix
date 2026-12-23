@@ -109,7 +109,7 @@ impl HugeTlbFs {
             ino: 1,
             page_size,
             retirement: Retirement::try_new(HeapClass::Vfs)?,
-            children: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
+            children: RwLock::new(Some(AdmittedMap::new(HeapClass::Vfs))),
         })
         .map_err(|_| FsError::NoMem)?;
         Arc::try_new(Self {
@@ -157,7 +157,8 @@ impl FileSystem for HugeTlbFs {
             .ok_or(FsError::NotDir)?;
         let children = dir.children.read();
         children
-            .get(name)
+            .as_ref()
+            .and_then(|entries| entries.get(name))
             .map(|edge| Arc::clone(edge.target()))
             .ok_or(FsError::NotFound)
     }
@@ -177,7 +178,8 @@ impl FileSystem for HugeTlbFs {
             .downcast_ref::<HugeTlbDirInode>()
             .ok_or(FsError::NotDir)?;
         context.defer(&dir.retirement)?;
-        let mut children = dir.children.write();
+        let mut state = dir.children.write();
+        let children = state.as_mut().ok_or(FsError::NotFound)?;
         if children.contains_key(name) {
             return Err(FsError::Exists);
         }
@@ -192,7 +194,7 @@ impl FileSystem for HugeTlbFs {
                 ino,
                 page_size: self.page_size,
                 retirement: Arc::clone(&dir.retirement),
-                children: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
+                children: RwLock::new(Some(AdmittedMap::new(HeapClass::Vfs))),
             })
             .map_err(|_| FsError::NoMem)?
         } else {
@@ -223,7 +225,8 @@ impl FileSystem for HugeTlbFs {
             .downcast_ref::<HugeTlbDirInode>()
             .ok_or(FsError::NotDir)?;
         context.defer(&dir.retirement)?;
-        let mut children = dir.children.write();
+        let mut state = dir.children.write();
+        let children = state.as_mut().ok_or(FsError::NotFound)?;
         let Some(existing) = children.get(name) else {
             return Err(FsError::NotFound);
         };
@@ -235,11 +238,30 @@ impl FileSystem for HugeTlbFs {
             Some(false) if existing.is_dir() => return Err(FsError::IsDir),
             _ => {}
         }
+        // Only create installs children, and it cannot create a cycle.
+        // Lock parent before child. Detach the empty map under the same
+        // lock as create so a retained directory fd cannot repopulate it.
+        let detached = if existing.is_dir() {
+            let child = existing
+                .target()
+                .as_any()
+                .downcast_ref::<HugeTlbDirInode>()
+                .ok_or(FsError::Io)?;
+            let mut entries = child.children.write();
+            if !entries.as_ref().ok_or(FsError::NotFound)?.is_empty() {
+                return Err(FsError::NotEmpty);
+            }
+            entries.take()
+        } else {
+            None
+        };
+        // The name was checked under this same parent write guard.
         let removed = children
             .remove_entry_retaining_capacity(name)
             .ok_or(FsError::NotFound)?;
         let retired = children.take_empty_capacity();
-        drop(children);
+        drop(state);
+        drop(detached);
         drop(retired);
         // The topology guard releases its retirement hold after unlocking.
         drop(removed);
@@ -254,7 +276,8 @@ struct HugeTlbDirInode {
     // The entire tree shares a drainer. Each child edge supplies its own
     // worklist link, so dropping a subtree needs no allocation or recursion.
     retirement: Arc<Retirement<dyn Inode>>,
-    children: RwLock<AdmittedMap<HugeNameKey, Edge<dyn Inode>>>,
+    // None after rmdir, including while an open descriptor pins the inode.
+    children: RwLock<Option<AdmittedMap<HugeNameKey, Edge<dyn Inode>>>>,
 }
 
 impl Inode for HugeTlbDirInode {
@@ -271,7 +294,7 @@ impl Inode for HugeTlbDirInode {
             dev: self.fs_id,
             ino: self.ino,
             mode: FileMode::directory(0o1777),
-            nlink: 2,
+            nlink: if self.children.read().is_some() { 2 } else { 0 },
             uid: 0,
             gid: 0,
             rdev: 0,
@@ -302,7 +325,10 @@ impl Inode for HugeTlbDirInode {
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
         let children = self.children.read();
-        let Some((name, inode)) = children.iter().nth(offset) else {
+        let Some(entries) = children.as_ref() else {
+            return Ok(None);
+        };
+        let Some((name, inode)) = entries.iter().nth(offset) else {
             return Ok(None);
         };
         Ok(Some((
@@ -695,8 +721,11 @@ mod tests {
         let root = fs.root_inode();
         let guard = crate::topology::write();
         let ctx = guard.setup(0, 0);
+        let dir = fs
+            .create(&root, "d", FileMode::directory(0o700), &ctx)
+            .unwrap();
         let file = fs
-            .create(&root, "huge.bin", FileMode::regular(0o600), &ctx)
+            .create(&dir, "huge.bin", FileMode::regular(0o600), &ctx)
             .expect("create huge file");
         assert_eq!(file.write_at(0, b"hello hugepage"), Ok(14));
         let st = file.stat().expect("stat huge file");
@@ -711,13 +740,40 @@ mod tests {
         );
         assert_eq!(after_write.reserved, before.reserved);
 
+        for required in [Some(true), None] {
+            assert_eq!(
+                fs.unlink(&root, "d", dir.ino(), required, &ctx),
+                Err(FsError::NotEmpty)
+            );
+        }
+        assert_eq!(
+            fs.unlink(&root, "d", dir.ino(), Some(false), &ctx),
+            Err(FsError::IsDir)
+        );
+        let found = fs.lookup(&root, "d").unwrap();
+        assert_eq!(found.ino(), dir.ino());
+        assert_eq!(fs.lookup(&found, "huge.bin").unwrap().ino(), st.ino);
         let mut buf = [0u8; 32];
         assert_eq!(file.read_at(0, &mut buf), Ok(14));
         assert_eq!(&buf[..14], b"hello hugepage");
 
         // Unlink and drop releases the hugepage back to the pool/buddy cleanly.
-        fs.unlink(&root, "huge.bin", st.ino, Some(false), &ctx)
+        fs.unlink(&dir, "huge.bin", st.ino, Some(false), &ctx)
             .expect("unlink");
+        fs.unlink(&root, "d", dir.ino(), Some(true), &ctx).unwrap();
+        assert!(matches!(fs.lookup(&root, "d"), Err(FsError::NotFound)));
+        assert_eq!(dir.stat().unwrap().nlink, 0);
+        assert!(dir.readdir(0).unwrap().is_none());
+        let replacement = fs
+            .create(&root, "d", FileMode::directory(0o700), &ctx)
+            .unwrap();
+        assert_ne!(dir.ino(), replacement.ino());
+        assert!(matches!(
+            fs.create(&dir, "late", FileMode::regular(0o600), &ctx),
+            Err(FsError::NotFound)
+        ));
+        fs.unlink(&root, "d", replacement.ino(), Some(true), &ctx)
+            .unwrap();
         let pending = Arc::downgrade(&file);
         drop(file);
         assert!(pending.upgrade().is_some());

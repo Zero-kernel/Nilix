@@ -410,7 +410,7 @@ pub struct UserNamespace {
     setgroups_denied: AtomicBool,
 
     /// Creator's effective UID/GID in `parent` at `unshare(CLONE_NEWUSER)` /
-    /// `clone(CLONE_NEWUSER)` time. Used strictly to authorize single-extent
+    /// `clone(CLONE_NEWUSER)` time. Used to account for child network namespaces and authorize single-extent
     /// self-mapping (`uid_map` / `gid_map`) from inside the newly created
     /// namespace (matching Linux `user_namespace.owner`/`group` in
     /// `new_idmap_permitted()`). `None` for root and synthetic test fixtures.
@@ -589,6 +589,19 @@ impl UserNamespace {
     #[inline]
     pub fn is_root(&self) -> bool {
         self.parent.is_none()
+    }
+
+    /// Charge the creator recorded in the *parent* before the child's own
+    /// maps exist. CLONE_NEWUSER validates that this translation exists.
+    /// In the initial user namespace use the creating task's real host UID.
+    pub(crate) fn network_owner_uid(&self) -> u32 {
+        match self.parent.as_ref() {
+            None => mm::heap_admission::current_host_uid().unwrap_or(0),
+            Some(parent) => self
+                .owner_parent_uid
+                .and_then(|uid| parent.map_uid_from_ns(uid))
+                .unwrap_or(u32::MAX),
+        }
     }
 
     /// Return `true` iff `self` is the same user namespace as `target` or an ancestor of `target`.
@@ -1762,6 +1775,7 @@ mod tests {
         let child =
             UserNamespace::new_child_with_owner(root.clone(), Some((1000, 1000))).expect("child");
 
+        assert_eq!(child.network_owner_uid(), 1000);
         // Multi-extent or non-owner host_id must be rejected from inside `child`.
         assert_eq!(
             child.set_uid_map_from_parent(
@@ -1836,6 +1850,8 @@ mod tests {
             child.set_gid_map_from_parent(gid_self_map, &child, 1000, false, false),
             Ok(())
         );
+        let nested = UserNamespace::new_child_with_owner(child.clone(), Some((0, 0))).unwrap();
+        assert_eq!(nested.network_owner_uid(), 1000);
         // A sibling/unrelated user_ns still cannot self-map `child`.
         let sibling =
             UserNamespace::new_child_with_owner(root.clone(), Some((1000, 1000))).expect("sibling");

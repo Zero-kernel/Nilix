@@ -13,15 +13,18 @@
 //! - **Range operations**: exact inclusive `[start, end]` byte-range splitting,
 //!   adjacent/overlapping same-owner coalescing, atomic upgrade/downgrade, and
 //!   partial unlock.
-//! - **Deadlock detection**: blocking `F_SETLKW` / `F_OFD_SETLKW` requests
+//! - **Deadlock detection**: blocking process `F_SETLKW` requests
 //!   traverse the wait-for graph (bounded stack BFS, zero heap allocation) and
-//!   immediately return `EDEADLK` if waiting would form a cycle.
+//!   return `EDEADLK` on cycles or `ENOLCK` when the work bound is reached.
+//!   OFD locks are transferable and do not participate in this graph.
 
+use crate::flock::{shard_index, LockedInode, LOCK_SHARDS};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use kernel_core::wait_key::{self, PollWaitGuard, WaitKey};
 use kernel_core::SyscallError;
-use mm::{AdmittedVec, HeapClass};
-use spin::Mutex;
+use mm::heap_admission::FileLockCharge;
+use mm::{AdmittedMap, AdmittedVec, HeapClass};
+use spin::{Mutex, RwLock};
 
 /// Linux x86_64 `fcntl(2)` advisory record-lock commands (`uapi/asm-generic/fcntl.h`).
 pub const F_GETLK: i32 = 5;
@@ -122,7 +125,7 @@ impl LockKey {
 }
 
 /// Advisory lock owner identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockOwner {
     /// POSIX process-associated lock owned by thread group `tgid`.
     Process(u64),
@@ -213,7 +216,7 @@ pub fn normalize_byte_range(
 }
 
 struct InodeLockState {
-    key: LockKey,
+    _permit: LockedInode,
     ranges: AdmittedVec<ByteRangeLock>,
 }
 
@@ -234,27 +237,129 @@ enum ApplyOutcome {
     WouldBlock,
 }
 
+/// A request can leave at most two boundary fragments of this owner.
+/// Its existing ranges are disjoint, with adjacent equal kinds coalesced.
+/// Plan once, reserve the exact growth, compact once and insert at most
+/// three sorted pieces. No mutation or charge is visible on refusal.
+struct RangeEdit {
+    owner: LockOwner,
+    kind: Option<RangeLockKind>,
+    start: u64,
+    end: u64,
+    removed: usize,
+    pieces: [Option<ByteRangeLock>; 3],
+    wake: bool,
+}
+
+impl RangeEdit {
+    fn replaces(&self, r: &ByteRangeLock) -> bool {
+        self.owner == r.owner
+            && (r.overlaps(self.start, self.end)
+                || (self.kind == Some(r.kind)
+                    && r.end.saturating_add(1) >= self.start
+                    && self.end.saturating_add(1) >= r.start))
+    }
+
+    fn plan(
+        ranges: &[ByteRangeLock],
+        owner: LockOwner,
+        kind: Option<RangeLockKind>,
+        start: u64,
+        end: u64,
+    ) -> Option<Self> {
+        let mut edit = Self {
+            owner,
+            kind,
+            start,
+            end,
+            removed: 0,
+            wake: false,
+            pieces: [
+                None,
+                kind.map(|kind| ByteRangeLock {
+                    owner,
+                    kind,
+                    start,
+                    end,
+                }),
+                None,
+            ],
+        };
+        for &r in ranges {
+            if kind.is_some_and(|k| r.conflicts_with(owner, k, start, end)) {
+                return None;
+            }
+            if !edit.replaces(&r) {
+                continue;
+            }
+            edit.removed += 1;
+            if kind == Some(r.kind) {
+                let middle = edit.pieces[1].as_mut().expect("range lock kind");
+                middle.start = middle.start.min(r.start);
+                middle.end = middle.end.max(r.end);
+            } else {
+                edit.wake |= kind.is_none() || r.kind == RangeLockKind::Write;
+                if r.start < start {
+                    edit.pieces[0] = Some(ByteRangeLock {
+                        end: start - 1,
+                        ..r
+                    });
+                }
+                if r.end > end {
+                    edit.pieces[2] = Some(ByteRangeLock {
+                        start: end + 1,
+                        ..r
+                    });
+                }
+            }
+        }
+        Some(edit)
+    }
+
+    // Return the number of elements visited during compaction and rotation.
+    // The count is used by the full-size hosted regression.
+    fn commit(&self, ranges: &mut AdmittedVec<ByteRangeLock>) -> usize {
+        let mut touched = 0;
+        ranges.retain_capacity(|r| {
+            touched += 1;
+            !self.replaces(r)
+        });
+        for &r in self.pieces.iter().flatten() {
+            let pos = ranges.as_slice().partition_point(|e| e.start <= r.start);
+            ranges.try_push(r).expect("reserved range growth");
+            touched += ranges.len() - pos;
+            ranges.as_mut_slice()[pos..].rotate_right(1);
+        }
+        touched
+    }
+}
+
 struct PosixLockTable {
-    inodes: AdmittedVec<InodeLockState>,
-    waiters: AdmittedVec<WaitEdge>,
+    inodes: AdmittedMap<LockKey, InodeLockState>,
+    holds: AdmittedMap<(LockOwner, LockKey), FileLockCharge>,
     process_lock_count: usize,
 }
+
+static LOCKED_INODES: AtomicUsize = AtomicUsize::new(0);
 
 impl PosixLockTable {
     const fn new() -> Self {
         Self {
-            inodes: AdmittedVec::new(HeapClass::Vfs),
-            waiters: AdmittedVec::new(HeapClass::Vfs),
+            inodes: AdmittedMap::new(HeapClass::Vfs),
+            holds: AdmittedMap::new(HeapClass::Vfs),
             process_lock_count: 0,
         }
     }
 
-    #[inline]
-    fn sync_active_process_locks(&self) {
-        ACTIVE_PROCESS_LOCKS.store(self.process_lock_count, Ordering::Release);
+    fn publish_presence(&self, shard: usize) {
+        let bit = 1u64 << shard;
+        if self.process_lock_count == 0 {
+            ACTIVE_PROCESS_LOCKS.fetch_and(!bit, Ordering::Release);
+        } else {
+            ACTIVE_PROCESS_LOCKS.fetch_or(bit, Ordering::Release);
+        }
     }
 
-    /// Find the first lock conflicting with `(owner, kind, start, end)` on `key`.
     fn find_conflict(
         &self,
         key: LockKey,
@@ -263,98 +368,15 @@ impl PosixLockTable {
         start: u64,
         end: u64,
     ) -> Option<ByteRangeLock> {
-        let state = self.inodes.iter().find(|entry| entry.key == key)?;
-        state
+        self.inodes
+            .get(&key)?
             .ranges
             .iter()
-            .copied()
+            .take_while(|r| r.start <= end)
             .find(|r| r.conflicts_with(owner, kind, start, end))
+            .copied()
     }
 
-    /// Check whether `waiter` blocking on `(key, kind, start, end)` would create
-    /// a cycle in the wait-for graph (bounded stack BFS, zero heap allocation).
-    fn would_deadlock(
-        &self,
-        waiter: LockOwner,
-        key: LockKey,
-        kind: RangeLockKind,
-        start: u64,
-        end: u64,
-    ) -> bool {
-        let mut queue = [LockOwner::Process(0); MAX_DEADLOCK_VISITED];
-        let mut head = 0usize;
-        let mut tail = 0usize;
-
-        let push_owner =
-            |owner: LockOwner, q: &mut [LockOwner; MAX_DEADLOCK_VISITED], t: &mut usize| -> bool {
-                if owner == waiter {
-                    return true;
-                }
-                if q[..*t].contains(&owner) {
-                    return false;
-                }
-                if *t < MAX_DEADLOCK_VISITED {
-                    q[*t] = owner;
-                    *t += 1;
-                }
-                false
-            };
-
-        // Seed BFS with every owner currently blocking `waiter` on `key`.
-        if let Some(state) = self.inodes.iter().find(|e| e.key == key) {
-            for r in state.ranges.iter() {
-                if r.conflicts_with(waiter, kind, start, end)
-                    && push_owner(r.owner, &mut queue, &mut tail)
-                {
-                    return true;
-                }
-            }
-        }
-
-        while head < tail {
-            let blocker = queue[head];
-            head += 1;
-
-            for edge in self.waiters.iter() {
-                if edge.waiter != blocker {
-                    continue;
-                }
-                if let Some(state) = self.inodes.iter().find(|e| e.key == edge.target_key) {
-                    for r in state.ranges.iter() {
-                        if r.conflicts_with(edge.waiter, edge.kind, edge.start, edge.end)
-                            && push_owner(r.owner, &mut queue, &mut tail)
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        false
-    }
-
-    fn register_waiter(&mut self, edge: WaitEdge) -> Result<(), SyscallError> {
-        if self.waiters.len() >= MAX_ACTIVE_WAITERS {
-            return Err(SyscallError::ENOLCK);
-        }
-        self.waiters
-            .try_push(edge)
-            .map_err(|_| SyscallError::ENOLCK)
-    }
-
-    fn unregister_waiter(&mut self, waiter_id: u64) {
-        if let Some(pos) = self.waiters.iter().position(|w| w.waiter_id == waiter_id) {
-            let _ = self.waiters.remove_retaining_capacity(pos);
-        }
-        if self.waiters.is_empty() {
-            self.waiters.clear();
-        }
-    }
-
-    /// Atomically apply `(owner, desired, start, end)` on `key`.
-    ///
-    /// On `ENOMEM`, leaves the lock table completely unmodified.
     fn try_apply(
         &mut self,
         key: LockKey,
@@ -363,29 +385,52 @@ impl PosixLockTable {
         start: u64,
         end: u64,
     ) -> Result<ApplyOutcome, SyscallError> {
-        let Some(new_kind) = desired else {
-            let released = self.unlock_range(key, owner, start, end)?;
-            return Ok(ApplyOutcome::Done {
-                wake_waiters: released,
-            });
-        };
-
-        let Some(inode_idx) = self.inodes.iter().position(|e| e.key == key) else {
-            if self.inodes.len() >= MAX_LOCKED_INODES {
-                return Err(SyscallError::ENOLCK);
-            }
+        let hold = (owner, key);
+        let Some(state) = self.inodes.get_mut(&key) else {
+            let Some(kind) = desired else {
+                return Ok(ApplyOutcome::Done {
+                    wake_waiters: false,
+                });
+            };
+            let permit = LockedInode::reserve(&LOCKED_INODES, MAX_LOCKED_INODES)?;
+            let charge = FileLockCharge::try_new().ok_or(SyscallError::ENOLCK)?;
             let mut ranges = AdmittedVec::new(HeapClass::Vfs);
             ranges
                 .try_push(ByteRangeLock {
                     owner,
-                    kind: new_kind,
+                    kind,
                     start,
                     end,
                 })
                 .map_err(|_| SyscallError::ENOLCK)?;
-            self.inodes
-                .try_push(InodeLockState { key, ranges })
+            // Keep the new backing detached until the owner index admits the hold.
+            let capacity = self
+                .inodes
+                .prepare_capacity_for(1)
                 .map_err(|_| SyscallError::ENOLCK)?;
+            self.holds
+                .try_insert(hold, charge)
+                .map_err(|_| SyscallError::ENOLCK)?;
+            if let Some(prepared) = capacity {
+                if self.inodes.install_prepared(prepared).is_err() {
+                    self.holds.remove(&hold);
+                    return Err(SyscallError::ENOLCK);
+                }
+            }
+            if self
+                .inodes
+                .insert_unique_reserved(
+                    key,
+                    InodeLockState {
+                        _permit: permit,
+                        ranges,
+                    },
+                )
+                .is_err()
+            {
+                self.holds.remove(&hold);
+                return Err(SyscallError::ENOLCK);
+            }
             if matches!(owner, LockOwner::Process(_)) {
                 self.process_lock_count += 1;
             }
@@ -393,290 +438,202 @@ impl PosixLockTable {
                 wake_waiters: false,
             });
         };
-
-        // Check for conflicting locks held by any other owner.
-        if self.inodes[inode_idx]
-            .ranges
-            .iter()
-            .any(|r| r.conflicts_with(owner, new_kind, start, end))
-        {
+        let Some(edit) = RangeEdit::plan(state.ranges.as_slice(), owner, desired, start, end)
+        else {
             return Ok(ApplyOutcome::WouldBlock);
+        };
+        if desired.is_none() && edit.removed == 0 {
+            return Ok(ApplyOutcome::Done {
+                wake_waiters: false,
+            });
         }
-
-        // Compute exact additional range slots needed before mutating:
-        // Every overlapping same-owner range is removed during trimming, at most
-        // one left remnant (`r.start < start`) and one right remnant (`r.end > end`)
-        // can be produced, and one final range is pushed. Peak length at every step
-        // is bounded by `cur_len + (remnants + 1).saturating_sub(overlap_count)`.
-        let cur_len = self.inodes[inode_idx].ranges.len();
-        let mut overlap_count = 0usize;
-        let mut has_left_remnant = false;
-        let mut has_right_remnant = false;
-        for r in self.inodes[inode_idx].ranges.iter() {
-            if r.owner == owner && r.overlaps(start, end) {
-                overlap_count += 1;
-                if r.start < start {
-                    has_left_remnant = true;
-                }
-                if r.end > end {
-                    has_right_remnant = true;
-                }
-            }
-        }
-        let remnants = usize::from(has_left_remnant) + usize::from(has_right_remnant);
-        let extra_needed = (remnants + 1).saturating_sub(overlap_count);
-        if cur_len + extra_needed > MAX_RANGES_PER_INODE {
+        let added = edit.pieces.iter().flatten().count();
+        let new_len = state.ranges.len() - edit.removed + added;
+        if new_len > MAX_RANGES_PER_INODE {
             return Err(SyscallError::ENOLCK);
         }
-        if extra_needed > 0 {
-            self.inodes[inode_idx]
-                .ranges
-                .try_reserve(extra_needed)
-                .map_err(|_| SyscallError::ENOLCK)?;
-        }
-
-        let state = &mut self.inodes[inode_idx];
-        let is_proc = matches!(owner, LockOwner::Process(_));
-        let before_proc = if is_proc {
-            state.ranges.iter().filter(|r| r.owner == owner).count()
+        // A split may grow the vector under a different UID than the
+        // original holder. Keep the old backing until both budgets agree.
+        let capacity = state
+            .ranges
+            .prepare_capacity_for(new_len.saturating_sub(state.ranges.len()))
+            .map_err(|_| SyscallError::ENOLCK)?;
+        let previous = if let Some(charge) = self.holds.get_mut(&hold) {
+            let previous = charge.units();
+            let units = previous - edit.removed + added;
+            if units == 0 {
+                self.holds.remove(&hold);
+            } else if !charge.try_resize(units) {
+                return Err(SyscallError::ENOLCK);
+            }
+            previous
         } else {
+            debug_assert_eq!((edit.removed, added), (0, 1));
+            let charge = FileLockCharge::try_new().ok_or(SyscallError::ENOLCK)?;
+            self.holds
+                .try_insert(hold, charge)
+                .map_err(|_| SyscallError::ENOLCK)?;
             0
         };
-
-        let mut downgraded = false;
-        let mut idx = 0usize;
-        while idx < state.ranges.len() {
-            let ex = state.ranges[idx];
-            if ex.owner != owner || !ex.overlaps(start, end) {
-                idx += 1;
-                continue;
-            }
-            if ex.kind == RangeLockKind::Write && new_kind == RangeLockKind::Read {
-                downgraded = true;
-            }
-            // Remove `ex` and re-insert any non-overlapping left/right remnants.
-            let _ = state.ranges.remove_retaining_capacity(idx);
-            if ex.start < start {
-                let left = ByteRangeLock {
-                    owner,
-                    kind: ex.kind,
-                    start: ex.start,
-                    end: start - 1,
-                };
-                state
-                    .ranges
-                    .try_push(left)
-                    .expect("pre-reserved range capacity");
-            }
-            if ex.end > end {
-                let right = ByteRangeLock {
-                    owner,
-                    kind: ex.kind,
-                    start: end + 1,
-                    end: ex.end,
-                };
-                state
-                    .ranges
-                    .try_push(right)
-                    .expect("pre-reserved range capacity");
-            }
-        }
-
-        // Insert new range and coalesce with any adjacent/overlapping ranges
-        // belonging to the same `(owner, new_kind)`.
-        let mut merged_start = start;
-        let mut merged_end = end;
-        let mut merge_idx = 0usize;
-        while merge_idx < state.ranges.len() {
-            let ex = state.ranges[merge_idx];
-            if ex.owner == owner && ex.kind == new_kind {
-                let touches = (ex.end == OFFSET_MAX || ex.end + 1 >= merged_start)
-                    && (merged_end == OFFSET_MAX || merged_end + 1 >= ex.start);
-                if touches {
-                    merged_start = merged_start.min(ex.start);
-                    merged_end = merged_end.max(ex.end);
-                    let _ = state.ranges.remove_retaining_capacity(merge_idx);
-                    continue;
+        if let Some(prepared) = capacity {
+            if state.ranges.install_prepared(prepared).is_err() {
+                // Only positive growth can need capacity. Returning the
+                // extra units to the original UID cannot hit its limit.
+                if previous == 0 {
+                    self.holds.remove(&hold);
+                } else {
+                    let restored = self
+                        .holds
+                        .get_mut(&hold)
+                        .expect("range grew without owner")
+                        .try_resize(previous);
+                    debug_assert!(restored);
                 }
+                return Err(SyscallError::ENOLCK);
             }
-            merge_idx += 1;
         }
-        state
-            .ranges
-            .try_push(ByteRangeLock {
-                owner,
-                kind: new_kind,
-                start: merged_start,
-                end: merged_end,
-            })
-            .expect("pre-reserved range capacity");
-
-        if is_proc {
-            let after_proc = state.ranges.iter().filter(|r| r.owner == owner).count();
-            self.process_lock_count = self
-                .process_lock_count
-                .saturating_sub(before_proc)
-                .saturating_add(after_proc);
+        edit.commit(&mut state.ranges);
+        if matches!(owner, LockOwner::Process(_)) {
+            self.process_lock_count = self.process_lock_count - edit.removed + added;
         }
-
+        if new_len == 0 {
+            self.inodes.remove(&key);
+        }
         Ok(ApplyOutcome::Done {
-            wake_waiters: downgraded,
+            wake_waiters: edit.wake,
         })
     }
 
-    fn unlock_range(
-        &mut self,
-        key: LockKey,
-        owner: LockOwner,
-        start: u64,
-        end: u64,
-    ) -> Result<bool, SyscallError> {
-        let Some(inode_idx) = self.inodes.iter().position(|e| e.key == key) else {
-            return Ok(false);
-        };
-
-        // Splitting an existing lock in the middle can grow `ranges` by +1.
-        let needs_split = self.inodes[inode_idx]
-            .ranges
-            .iter()
-            .any(|r| r.owner == owner && r.start < start && r.end > end);
-        if needs_split {
-            if self.inodes[inode_idx].ranges.len() + 1 > MAX_RANGES_PER_INODE {
-                return Err(SyscallError::ENOLCK);
-            }
-            self.inodes[inode_idx]
-                .ranges
-                .try_reserve(1)
-                .map_err(|_| SyscallError::ENOLCK)?;
-        }
-
-        let state = &mut self.inodes[inode_idx];
-        let is_proc = matches!(owner, LockOwner::Process(_));
-        let before_proc = if is_proc {
-            state.ranges.iter().filter(|r| r.owner == owner).count()
-        } else {
-            0
-        };
-
-        let mut modified = false;
-        let mut idx = 0usize;
-        while idx < state.ranges.len() {
-            let ex = state.ranges[idx];
-            if ex.owner != owner || !ex.overlaps(start, end) {
-                idx += 1;
-                continue;
-            }
-            modified = true;
-            let _ = state.ranges.remove_retaining_capacity(idx);
-            if ex.start < start {
-                state
-                    .ranges
-                    .try_push(ByteRangeLock {
-                        owner,
-                        kind: ex.kind,
-                        start: ex.start,
-                        end: start - 1,
-                    })
-                    .expect("pre-reserved unlock split capacity");
-            }
-            if ex.end > end {
-                state
-                    .ranges
-                    .try_push(ByteRangeLock {
-                        owner,
-                        kind: ex.kind,
-                        start: end + 1,
-                        end: ex.end,
-                    })
-                    .expect("pre-reserved unlock split capacity");
-            }
-        }
-
-        let is_empty = state.ranges.is_empty();
-        if is_proc {
-            let after_proc = state.ranges.iter().filter(|r| r.owner == owner).count();
-            self.process_lock_count = self
-                .process_lock_count
-                .saturating_sub(before_proc)
-                .saturating_add(after_proc);
-        }
-
-        if is_empty {
-            let _ = self.inodes.remove_retaining_capacity(inode_idx);
-            if self.inodes.is_empty() {
-                self.inodes.clear();
-            }
-        }
-
-        Ok(modified)
-    }
-
     fn release_owner_on_inode(&mut self, key: LockKey, owner: LockOwner) -> bool {
-        let Some(inode_idx) = self.inodes.iter().position(|e| e.key == key) else {
+        let Some(charge) = self.holds.remove(&(owner, key)) else {
             return false;
         };
-        let state = &mut self.inodes[inode_idx];
-        let before = state.ranges.len();
+        let state = self
+            .inodes
+            .get_mut(&key)
+            .expect("record lock without inode");
         state.ranges.retain(|r| r.owner != owner);
-        let removed = before - state.ranges.len();
-        if removed == 0 {
-            return false;
-        }
-        let is_empty = state.ranges.is_empty();
         if matches!(owner, LockOwner::Process(_)) {
-            self.process_lock_count = self.process_lock_count.saturating_sub(removed);
+            self.process_lock_count -= charge.units();
         }
-        if is_empty {
-            let _ = self.inodes.remove_retaining_capacity(inode_idx);
-            if self.inodes.is_empty() {
-                self.inodes.clear();
-            }
+        if state.ranges.is_empty() {
+            self.inodes.remove(&key);
         }
         true
     }
 
-    /// Release locks held by `owner` in bounded batches of up to `wake_out.len()`
-    /// inodes per call. When `wake_out` is full and more matching inodes remain,
-    /// stops BEFORE mutating those remaining inodes and returns `overflowed = true`
-    /// so the caller's loop removes and wakes every inode without losing wakeups.
     fn release_owner_all(&mut self, owner: LockOwner, wake_out: &mut [LockKey]) -> (usize, bool) {
-        let mut wake_count = 0usize;
-        let mut overflowed = false;
-        let mut idx = 0usize;
-        while idx < self.inodes.len() {
-            let has_match = self.inodes[idx].ranges.iter().any(|r| r.owner == owner);
-            if !has_match {
-                idx += 1;
-                continue;
-            }
-            if wake_count >= wake_out.len() {
-                overflowed = true;
+        let first = (owner, LockKey { fs_id: 0, ino: 0 });
+        let last = (
+            owner,
+            LockKey {
+                fs_id: u64::MAX,
+                ino: u64::MAX,
+            },
+        );
+        let mut count = 0;
+        let mut more = false;
+        for ((_, key), _) in self.holds.range(first..=last) {
+            if count == wake_out.len() {
+                more = true;
                 break;
             }
-            let key = self.inodes[idx].key;
-            let before = self.inodes[idx].ranges.len();
-            self.inodes[idx].ranges.retain(|r| r.owner != owner);
-            let removed = before - self.inodes[idx].ranges.len();
-            if matches!(owner, LockOwner::Process(_)) {
-                self.process_lock_count = self.process_lock_count.saturating_sub(removed);
-            }
-            wake_out[wake_count] = key;
-            wake_count += 1;
-            if self.inodes[idx].ranges.is_empty() {
-                let _ = self.inodes.remove_retaining_capacity(idx);
-            } else {
-                idx += 1;
-            }
+            wake_out[count] = *key;
+            count += 1;
         }
-        if self.inodes.is_empty() {
-            self.inodes.clear();
+        for &key in &wake_out[..count] {
+            self.release_owner_on_inode(key, owner);
         }
-        (wake_count, overflowed)
+        (count, more)
     }
 }
 
-static POSIX_LOCK_TABLE: Mutex<PosixLockTable> = Mutex::new(PosixLockTable::new());
-static ACTIVE_PROCESS_LOCKS: AtomicUsize = AtomicUsize::new(0);
+// Ordinary mutations share this gate and lock one shard. A process enrolling
+// for blocking F_SETLKW takes it exclusively to see a coherent graph across
+// shards. No thread sleeps or calls out to a wake function with either held.
+struct WaitGraph {
+    edges: AdmittedMap<(LockOwner, u64), WaitEdge>,
+}
+
+impl WaitGraph {
+    const fn new() -> Self {
+        Self {
+            edges: AdmittedMap::new(HeapClass::Vfs),
+        }
+    }
+
+    fn register_waiter(&mut self, edge: WaitEdge) -> Result<(), SyscallError> {
+        if self.edges.len() >= MAX_ACTIVE_WAITERS {
+            return Err(SyscallError::ENOLCK);
+        }
+        self.edges
+            .try_insert((edge.waiter, edge.waiter_id), edge)
+            .map_err(|_| SyscallError::ENOLCK)?;
+        Ok(())
+    }
+
+    fn unregister_waiter(&mut self, owner: LockOwner, id: u64) {
+        self.edges.remove(&(owner, id));
+    }
+
+    /// Bound owners AND total work including multi-threaded waiters for
+    /// one owner. A truncated walk cannot establish the absence of a cycle.
+    fn would_deadlock(
+        &self,
+        request: WaitEdge,
+        shards: &[Mutex<PosixLockTable>],
+    ) -> Result<bool, SyscallError> {
+        let mut queue = [LockOwner::Process(0); MAX_DEADLOCK_VISITED];
+        let mut head = 0;
+        let mut tail = 0;
+        let mut work = 2 * MAX_RANGES_PER_INODE;
+        let mut visit = |edge: &WaitEdge,
+                         queue: &mut [LockOwner],
+                         tail: &mut usize|
+         -> Result<bool, SyscallError> {
+            work = work.checked_sub(1).ok_or(SyscallError::ENOLCK)?;
+            let key = edge.target_key;
+            let shard = shards[shard_index(key.fs_id, key.ino) % shards.len()].lock();
+            if let Some(state) = shard.inodes.get(&key) {
+                for r in state.ranges.iter().take_while(|r| r.start <= edge.end) {
+                    work = work.checked_sub(1).ok_or(SyscallError::ENOLCK)?;
+                    if !r.conflicts_with(edge.waiter, edge.kind, edge.start, edge.end) {
+                        continue;
+                    }
+                    if r.owner == request.waiter {
+                        return Ok(true);
+                    }
+                    if matches!(r.owner, LockOwner::Process(_))
+                        && !queue[..*tail].contains(&r.owner)
+                    {
+                        *queue.get_mut(*tail).ok_or(SyscallError::ENOLCK)? = r.owner;
+                        *tail += 1;
+                    }
+                }
+            }
+            Ok(false)
+        };
+        if visit(&request, &mut queue, &mut tail)? {
+            return Ok(true);
+        }
+        while head < tail {
+            let blocker = queue[head];
+            head += 1;
+            for (_, edge) in self.edges.range((blocker, 0)..=(blocker, u64::MAX)) {
+                if visit(edge, &mut queue, &mut tail)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+static POSIX_LOCK_TABLE: [Mutex<PosixLockTable>; LOCK_SHARDS] =
+    [const { Mutex::new(PosixLockTable::new()) }; LOCK_SHARDS];
+static WAIT_GRAPH: RwLock<WaitGraph> = RwLock::new(WaitGraph::new());
+static ACTIVE_PROCESS_LOCKS: AtomicU64 = AtomicU64::new(0);
+
 static POSIX_LOCK_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -688,11 +645,12 @@ pub fn has_active_process_locks() -> bool {
 }
 
 struct WaiterPresenceGuard {
+    owner: LockOwner,
     waiter_id: u64,
 }
 
 impl WaiterPresenceGuard {
-    fn enter() -> Result<Self, SyscallError> {
+    fn enter(owner: LockOwner) -> Result<Self, SyscallError> {
         let waiter_id = NEXT_WAITER_ID
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 cur.checked_add(1)
@@ -700,13 +658,17 @@ impl WaiterPresenceGuard {
             .map_err(|_| SyscallError::ENOMEM)?;
         // lint-fetch-add: allow (bounded waiter presence counter, paired with fetch_sub in Drop)
         POSIX_LOCK_WAITERS.fetch_add(1, Ordering::AcqRel);
-        Ok(Self { waiter_id })
+        Ok(Self { waiter_id, owner })
     }
 }
 
 impl Drop for WaiterPresenceGuard {
     fn drop(&mut self) {
-        POSIX_LOCK_TABLE.lock().unregister_waiter(self.waiter_id);
+        if matches!(self.owner, LockOwner::Process(_)) {
+            WAIT_GRAPH
+                .write()
+                .unregister_waiter(self.owner, self.waiter_id);
+        }
         POSIX_LOCK_WAITERS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -738,7 +700,7 @@ pub fn query_conflict(
     start: u64,
     end: u64,
 ) -> Option<ByteRangeLock> {
-    POSIX_LOCK_TABLE
+    POSIX_LOCK_TABLE[shard_index(key.fs_id, key.ino)]
         .lock()
         .find_conflict(key, owner, kind, start, end)
 }
@@ -752,73 +714,69 @@ pub fn apply_lock(
     end: u64,
     blocking: bool,
 ) -> Result<(), SyscallError> {
-    // Fast uncontended / non-blocking / unlock path.
-    {
-        let mut table = POSIX_LOCK_TABLE.lock();
-        match table.try_apply(key, owner, desired, start, end)? {
-            ApplyOutcome::Done { wake_waiters } => {
-                table.sync_active_process_locks();
-                drop(table);
-                if wake_waiters {
-                    notify_lock_waiters_if_any(key);
-                }
-                return Ok(());
-            }
-            ApplyOutcome::WouldBlock => {
-                if !blocking {
-                    return Err(SyscallError::EAGAIN);
-                }
-            }
+    let idx = shard_index(key.fs_id, key.ino);
+    let try_update = || {
+        let mut table = POSIX_LOCK_TABLE[idx].lock();
+        let result = table.try_apply(key, owner, desired, start, end)?;
+        if matches!(owner, LockOwner::Process(_)) {
+            table.publish_presence(idx);
         }
+        Ok::<_, SyscallError>(result)
+    };
+    let outcome = {
+        let _snapshot = WAIT_GRAPH.read();
+        try_update()?
+    };
+    if let ApplyOutcome::Done { wake_waiters } = outcome {
+        if wake_waiters {
+            notify_lock_waiters_if_any(key);
+        }
+        return Ok(());
+    }
+    if !blocking {
+        return Err(SyscallError::EAGAIN);
     }
 
-    let desired_kind = desired.expect("unlock never returns WouldBlock");
+    let _charge = FileLockCharge::try_waiter().ok_or(SyscallError::ENOLCK)?;
+    let waiter_guard = WaiterPresenceGuard::enter(owner)?;
+    let edge = WaitEdge {
+        waiter_id: waiter_guard.waiter_id,
+        waiter: owner,
+        target_key: key,
+        kind: desired.expect("unlock never blocks"),
+        start,
+        end,
+    };
     let wkey = key.wait_key();
-    let waiter_guard = WaiterPresenceGuard::enter()?;
     let wait_guard = PollWaitGuard::try_acquire(&[wkey]);
-
     loop {
         if let Some(ref guard) = wait_guard {
             guard.prepare_scan();
         }
-
-        {
-            let mut table = POSIX_LOCK_TABLE.lock();
-            table.unregister_waiter(waiter_guard.waiter_id);
-            match table.try_apply(key, owner, desired, start, end)? {
-                ApplyOutcome::Done { wake_waiters } => {
-                    table.sync_active_process_locks();
-                    drop(table);
-                    if wake_waiters {
-                        wait_key::notify_wait_key(wkey);
-                    }
-                    return Ok(());
+        let outcome = if matches!(owner, LockOwner::Process(_)) {
+            let mut graph = WAIT_GRAPH.write();
+            graph.unregister_waiter(owner, edge.waiter_id);
+            let outcome = try_update()?;
+            if outcome == ApplyOutcome::WouldBlock {
+                if graph.would_deadlock(edge, &POSIX_LOCK_TABLE)? {
+                    return Err(SyscallError::EDEADLK);
                 }
-                ApplyOutcome::WouldBlock => {
-                    // Per Linux `posix_locks_deadlock`, deadlock detection applies
-                    // exclusively to POSIX process locks, NEVER to OFD locks (whose
-                    // open file description can be shared and unlocked by another task).
-                    if matches!(owner, LockOwner::Process(_)) {
-                        if table.would_deadlock(owner, key, desired_kind, start, end) {
-                            return Err(SyscallError::EDEADLK);
-                        }
-                        table.register_waiter(WaitEdge {
-                            waiter_id: waiter_guard.waiter_id,
-                            waiter: owner,
-                            target_key: key,
-                            kind: desired_kind,
-                            start,
-                            end,
-                        })?;
-                    }
-                }
+                graph.register_waiter(edge)?;
             }
+            outcome
+        } else {
+            let _snapshot = WAIT_GRAPH.read();
+            try_update()?
+        };
+        if let ApplyOutcome::Done { wake_waiters } = outcome {
+            if wake_waiters {
+                notify_lock_waiters_if_any(key);
+            }
+            return Ok(());
         }
-
         if should_interrupt() {
             return Err(SyscallError::EINTR);
         }
-
         if let Some(ref guard) = wait_guard {
             let _ = guard.wait_with_timeout(None);
         } else {
@@ -827,21 +785,19 @@ pub fn apply_lock(
     }
 }
 
-/// Release all POSIX process locks held by `tgid` on `(fs_id, ino)`.
-///
-/// Called on ANY `close(2)`, `dup2`/`dup3` overwrite, `close_range`, or
-/// `O_CLOEXEC` close of a descriptor referencing `(fs_id, ino)` in `tgid`,
-/// strictly outside Process/FilesTable locks.
+/// Release this owner's POSIX locks when any descriptor for the inode closes.
 pub fn release_process_inode(tgid: u64, fs_id: u64, ino: u64) {
-    if !has_active_process_locks() {
+    let idx = shard_index(fs_id, ino);
+    if ACTIVE_PROCESS_LOCKS.load(Ordering::Acquire) & (1 << idx) == 0 {
         return;
     }
     let key = LockKey { fs_id, ino };
     let released = {
-        let mut table = POSIX_LOCK_TABLE.lock();
+        let _snapshot = WAIT_GRAPH.read();
+        let mut table = POSIX_LOCK_TABLE[idx].lock();
         let released = table.release_owner_on_inode(key, LockOwner::Process(tgid));
         if released {
-            table.sync_active_process_locks();
+            table.publish_presence(idx);
         }
         released
     };
@@ -850,45 +806,43 @@ pub fn release_process_inode(tgid: u64, fs_id: u64, ino: u64) {
     }
 }
 
-/// Release every POSIX process lock held by `tgid` across all inodes (on exit).
-pub fn release_process_all(tgid: u64) {
-    if !has_active_process_locks() {
-        return;
-    }
+fn release_all(owner: LockOwner) {
     let mut keys = [LockKey { fs_id: 0, ino: 0 }; 32];
-    loop {
-        let (count, overflowed) = {
-            let mut table = POSIX_LOCK_TABLE.lock();
-            let res = table.release_owner_all(LockOwner::Process(tgid), &mut keys);
-            table.sync_active_process_locks();
-            res
-        };
-        for key in &keys[..count] {
-            notify_lock_waiters_if_any(*key);
+    for (idx, shard) in POSIX_LOCK_TABLE.iter().enumerate() {
+        if matches!(owner, LockOwner::Process(_))
+            && ACTIVE_PROCESS_LOCKS.load(Ordering::Acquire) & (1 << idx) == 0
+        {
+            continue;
         }
-        if !overflowed {
-            break;
+        loop {
+            let (n, more) = {
+                let _snapshot = WAIT_GRAPH.read();
+                let mut table = shard.lock();
+                let result = table.release_owner_all(owner, &mut keys);
+                if matches!(owner, LockOwner::Process(_)) {
+                    table.publish_presence(idx);
+                }
+                result
+            };
+            for &key in &keys[..n] {
+                notify_lock_waiters_if_any(key);
+            }
+            if !more {
+                break;
+            }
         }
     }
 }
 
-/// Release every OFD byte-range lock held by `owner_id` (invoked automatically
-/// when the final strong reference to `SharedFileOffset` drops).
-pub fn release_ofd_owner(owner_id: u64) {
-    if owner_id == 0 {
-        return;
+pub fn release_process_all(tgid: u64) {
+    if has_active_process_locks() {
+        release_all(LockOwner::Process(tgid));
     }
-    let mut keys = [LockKey { fs_id: 0, ino: 0 }; 32];
-    loop {
-        let (count, overflowed) = POSIX_LOCK_TABLE
-            .lock()
-            .release_owner_all(LockOwner::Ofd(owner_id), &mut keys);
-        for key in &keys[..count] {
-            notify_lock_waiters_if_any(*key);
-        }
-        if !overflowed {
-            break;
-        }
+}
+
+pub fn release_ofd_owner(owner_id: u64) {
+    if owner_id != 0 {
+        release_all(LockOwner::Ofd(owner_id));
     }
 }
 
@@ -923,6 +877,83 @@ mod tests {
         );
     }
 
+    fn check_fragmented_edit(owner: LockOwner) {
+        // Synthetic input needs more than the small-boot VFS byte budget.
+        // Use a larger test buffer to exercise the full range limit.
+        let mut ranges = AdmittedVec::new(HeapClass::Exec);
+        ranges.try_reserve_exact(MAX_RANGES_PER_INODE).unwrap();
+        for i in 0..MAX_RANGES_PER_INODE as u64 {
+            ranges
+                .try_push(ByteRangeLock {
+                    owner,
+                    kind: RangeLockKind::Write,
+                    start: i * 2,
+                    end: i * 2,
+                })
+                .unwrap();
+        }
+        let ptr = ranges.as_ptr();
+        let edit =
+            RangeEdit::plan(&ranges, owner, Some(RangeLockKind::Write), 0, OFFSET_MAX).unwrap();
+        assert_eq!(edit.removed, MAX_RANGES_PER_INODE);
+        assert_eq!(edit.pieces.iter().flatten().count(), 1);
+        let touched = edit.commit(&mut ranges);
+        assert_eq!(touched, MAX_RANGES_PER_INODE + 1);
+        assert_eq!(ptr, ranges.as_ptr());
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].end), (0, OFFSET_MAX));
+    }
+
+    fn check_uid_quota_and_transfer(key: LockKey) {
+        use mm::heap_admission::{set_current_owner, HeapOwner};
+        let mut table = PosixLockTable::new();
+        let a = HeapOwner::try_new_for_uid(71101).unwrap();
+        let b = HeapOwner::try_new_for_uid(71102).unwrap();
+        let shared = LockOwner::Ofd(85);
+        set_current_owner(Some(a.clone()));
+        table
+            .try_apply(key, shared, Some(RangeLockKind::Read), 0, 99)
+            .unwrap();
+        let mut used = FileLockCharge::try_new().unwrap();
+        assert!(used.try_resize(FileLockCharge::MAX_UNITS - 1));
+        assert!(FileLockCharge::try_new().is_none());
+        let mut waits = FileLockCharge::try_waiter().unwrap();
+        assert!(waits.try_resize(FileLockCharge::MAX_WAITERS));
+        assert!(FileLockCharge::try_waiter().is_none());
+        set_current_owner(Some(b));
+        assert!(FileLockCharge::try_waiter().is_some());
+        let other = LockOwner::Process(901);
+        table
+            .try_apply(key, other, Some(RangeLockKind::Read), 0, 99)
+            .unwrap();
+        // Fill the current backing so a split really needs a new one.
+        let capacity = table.inodes.get(&key).unwrap().ranges.capacity();
+        for i in 2..capacity {
+            let pos = 100 + (2 * i) as u64;
+            table
+                .try_apply(key, other, Some(RangeLockKind::Read), pos, pos)
+                .unwrap();
+        }
+        let before = table.inodes.get(&key).unwrap().ranges.as_ptr();
+        // Splitting a transferred OFD still needs space under A's limit.
+        assert_eq!(
+            table.try_apply(key, shared, None, 30, 59),
+            Err(SyscallError::ENOLCK)
+        );
+        assert_eq!(table.holds.get(&(shared, key)).unwrap().units(), 1);
+        let after = &table.inodes.get(&key).unwrap().ranges;
+        assert_eq!(
+            (after.as_ptr(), after.len(), after.capacity()),
+            (before, capacity, capacity)
+        );
+        assert!(table.release_owner_on_inode(key, shared));
+        set_current_owner(Some(a));
+        drop(waits);
+        assert!(FileLockCharge::try_waiter().is_some());
+        assert!(FileLockCharge::try_new().is_some());
+        set_current_owner(None);
+    }
+
     #[test]
     fn split_coalesce_upgrade_downgrade_and_unlock() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
@@ -932,6 +963,8 @@ mod tests {
         let p1 = LockOwner::Process(100);
         let p2 = LockOwner::Process(200);
 
+        check_fragmented_edit(p1);
+        check_uid_quota_and_transfer(key);
         // p1 takes WRLCK on [0, 99].
         assert_eq!(
             table.try_apply(key, p1, Some(RangeLockKind::Write), 0, 99),
@@ -949,7 +982,7 @@ mod tests {
             table.try_apply(key, p1, None, 30, 59),
             Ok(ApplyOutcome::Done { wake_waiters: true })
         );
-        assert_eq!(table.inodes[0].ranges.len(), 2);
+        assert_eq!(table.inodes.get(&key).unwrap().ranges.len(), 2);
         // p2 can now read/write the unlocked hole [30, 59], but still conflicts on [29, 30].
         assert!(table
             .find_conflict(key, p2, RangeLockKind::Write, 30, 59)
@@ -965,9 +998,9 @@ mod tests {
                 wake_waiters: false
             })
         );
-        assert_eq!(table.inodes[0].ranges.len(), 1);
-        assert_eq!(table.inodes[0].ranges[0].start, 0);
-        assert_eq!(table.inodes[0].ranges[0].end, 99);
+        assert_eq!(table.inodes.get(&key).unwrap().ranges.len(), 1);
+        assert_eq!(table.inodes.get(&key).unwrap().ranges[0].start, 0);
+        assert_eq!(table.inodes.get(&key).unwrap().ranges[0].end, 99);
 
         // Downgrade [0, 49] to RDLCK wakes waiters and allows p2 shared read on [0, 49].
         assert_eq!(
@@ -1004,7 +1037,7 @@ mod tests {
                 wake_waiters: false
             })
         );
-        assert_eq!(table.inodes[0].ranges.len(), 2);
+        assert_eq!(table.inodes.get(&key).unwrap().ranges.len(), 2);
         assert!(table.release_owner_on_inode(key, p1));
         assert!(table.inodes.is_empty());
     }
@@ -1055,22 +1088,59 @@ mod tests {
                 wake_waiters: false
             })
         );
-        assert!(!table.would_deadlock(p1, f2, RangeLockKind::Write, 0, 10));
-        table
-            .register_waiter(WaitEdge {
-                waiter_id: 1,
-                waiter: p1,
-                target_key: f2,
-                kind: RangeLockKind::Write,
-                start: 0,
-                end: 10,
-            })
-            .unwrap();
-        assert!(table.would_deadlock(p2, f1, RangeLockKind::Write, 0, 10));
-
-        // Removing p1's wait edge clears the cycle.
-        table.unregister_waiter(1);
-        assert!(!table.would_deadlock(p2, f1, RangeLockKind::Write, 0, 10));
+        let shards: [Mutex<PosixLockTable>; LOCK_SHARDS] =
+            core::array::from_fn(|_| Mutex::new(PosixLockTable::new()));
+        let idx = |key: LockKey| shard_index(key.fs_id, key.ino);
+        assert_ne!(idx(f1), idx(f2));
+        for (k, o) in [(f1, p1), (f2, p2)] {
+            shards[idx(k)]
+                .lock()
+                .try_apply(k, o, Some(RangeLockKind::Write), 0, 10)
+                .unwrap();
+        }
+        let mut graph = WaitGraph::new();
+        let e1 = WaitEdge {
+            waiter_id: 1,
+            waiter: p1,
+            target_key: f2,
+            kind: RangeLockKind::Write,
+            start: 0,
+            end: 10,
+        };
+        let e2 = WaitEdge {
+            waiter_id: 2,
+            waiter: p2,
+            target_key: f1,
+            ..e1
+        };
+        assert_eq!(graph.would_deadlock(e1, &shards), Ok(false));
+        graph.register_waiter(e1).unwrap();
+        assert_eq!(graph.would_deadlock(e2, &shards), Ok(true));
+        graph.unregister_waiter(p1, 1);
+        assert_eq!(graph.would_deadlock(e2, &shards), Ok(false));
+        let many = LockKey { fs_id: 3, ino: 40 };
+        for pid in 500..=500 + MAX_DEADLOCK_VISITED as u64 {
+            shards[idx(many)]
+                .lock()
+                .try_apply(
+                    many,
+                    LockOwner::Process(pid),
+                    Some(RangeLockKind::Read),
+                    0,
+                    10,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            graph.would_deadlock(
+                WaitEdge {
+                    target_key: many,
+                    ..e1
+                },
+                &shards
+            ),
+            Err(SyscallError::ENOLCK)
+        );
 
         // Verify batched release_owner_all drains > wake_out.len() inodes without dropping keys.
         for ino in 100u64..140u64 {

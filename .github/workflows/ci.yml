@@ -160,6 +160,21 @@ jobs:
           name: ci-tools
           path: target/ci/tools/
           if-no-files-found: error
+      # Keep the version in step with tools/kani_proofs/rules.json.
+      - name: Install Kani
+        if: ${{ !cancelled() }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install --locked kani-verifier --version 0.68.0
+          cargo +stable kani setup
+      - run: bash scripts/ci/entrypoint.sh proofs
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ci-proofs
+          path: target/ci/proofs/
+          if-no-files-found: error
 
   build:
     name: Kernel / build and usercopy

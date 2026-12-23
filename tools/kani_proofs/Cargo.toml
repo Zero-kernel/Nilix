@@ -1,0 +1,17 @@
+[package]
+name = "nilix-kani-proofs"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Kani proof harnesses over unmodified Nilix production source"
+
+[workspace]
+members = ["."]
+
+[dependencies]
+bitflags = "=2.13.0"
+spin = "=0.9.9"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
