@@ -257,8 +257,21 @@ pub const DEFERRED_BIT_PERIODIC_TICK: u32 = 1 << 9;
 pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
 pub(crate) const DEFERRED_BIT_IPC_RETIREMENT: u32 = 1 << 12;
+const DEFERRED_BIT_ORPHAN_DISPATCH: u32 = 1 << 13;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
+
+// A first workqueue submission can start or wait for an executor. Dispatch
+// only from a full process-context boundary, never from IRQ/soft progress.
+static ORPHAN_DISPATCH: Once<fn()> = Once::new();
+
+pub fn register_orphan_dispatch(dispatch: fn()) {
+    ORPHAN_DISPATCH.call_once(|| dispatch);
+}
+
+pub fn request_orphan_dispatch() {
+    notify_deferred_work(DEFERRED_BIT_ORPHAN_DISPATCH);
+}
 
 /// Mark one or more coalesced deferred-work bits pending (`SeqCst`).
 /// Must be called AFTER setting the producer's subsystem flag so consumers that
@@ -671,6 +684,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // job control may park the claimant there for an arbitrary duration.
     if claimed_bits & DEFERRED_BIT_IPC_RETIREMENT != 0 {
         crate::ipc_namespace::drain_ipc_retirements();
+    }
+    if claimed_bits & (DEFERRED_BIT_ORPHAN_DISPATCH | DEFERRED_BIT_PERIODIC_TICK) != 0 {
+        if let Some(dispatch) = ORPHAN_DISPATCH.get() {
+            dispatch();
+        }
     }
     let run_all = post_drain.is_some();
 

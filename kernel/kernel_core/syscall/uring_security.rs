@@ -10104,11 +10104,17 @@ pub(crate) struct LandlockRulesetAttr {
     pub scoped: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LandlockPathRule {
     pub dev: u64,
     pub ino: u64,
+    pub generation: u64,
     pub allowed_access: u64,
+    // Numeric ancestor comparisons remain valid while the inode is pinned
+    // (and `generation` distinguishes dynamic generation-based inodes that
+    // reuse `(dev, ino)`, such as `devpts` PTYs and `procfs` PIDs).
+    // Share this reference with each immutable domain built from the rule.
+    pub(super) _inode: Arc<dyn core::any::Any + Send + Sync>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10253,14 +10259,14 @@ impl LandlockDomain {
     }
 
     /// Check whether `required_access` is permitted by EVERY layer in this domain
-    /// stack along the resolved `(dev, ino)` ancestor chain.
-    pub fn permits_fs_access(&self, required_access: u64, ancestors: &[(u64, u64)]) -> bool {
+    /// stack along the resolved `(dev, ino, generation)` ancestor chain.
+    pub fn permits_fs_access(&self, required_access: u64, ancestors: &[(u64, u64, u64)]) -> bool {
         if required_access == 0 {
             return true;
         }
         let mut eval = self.fs_evaluator();
-        for &(dev, ino) in ancestors {
-            eval.visit_ancestor(dev, ino);
+        for &(dev, ino, generation) in ancestors {
+            eval.visit_ancestor(dev, ino, generation);
         }
         eval.permits(required_access)
     }
@@ -10272,17 +10278,17 @@ impl LandlockDomain {
     /// strictly wider handled rights on destination than on source.
     pub fn permits_fs_reparent(
         &self,
-        src_ancestors: &[(u64, u64)],
-        dst_ancestors: &[(u64, u64)],
+        src_ancestors: &[(u64, u64, u64)],
+        dst_ancestors: &[(u64, u64, u64)],
         is_dir: bool,
     ) -> bool {
         let mut src_eval = self.fs_evaluator();
-        for &(dev, ino) in src_ancestors {
-            src_eval.visit_ancestor(dev, ino);
+        for &(dev, ino, generation) in src_ancestors {
+            src_eval.visit_ancestor(dev, ino, generation);
         }
         let mut dst_eval = self.fs_evaluator();
-        for &(dev, ino) in dst_ancestors {
-            dst_eval.visit_ancestor(dev, ino);
+        for &(dev, ino, generation) in dst_ancestors {
+            dst_eval.visit_ancestor(dev, ino, generation);
         }
         LandlockFsEvaluator::permits_reparent(&src_eval, &dst_eval, is_dir)
     }
@@ -10316,13 +10322,13 @@ pub struct LandlockFsEvaluator<'a> {
 }
 
 impl<'a> LandlockFsEvaluator<'a> {
-    /// Accumulate rights granted at ancestor `(dev, ino)` across every active layer.
+    /// Accumulate rights granted at ancestor `(dev, ino, generation)` across every active layer.
     #[inline]
-    pub fn visit_ancestor(&mut self, dev: u64, ino: u64) {
+    pub fn visit_ancestor(&mut self, dev: u64, ino: u64, generation: u64) {
         for i in 0..self.count {
             if let Some(layer) = self.layers[i] {
                 for rule in layer.path_rules.as_slice() {
-                    if rule.dev == dev && rule.ino == ino {
+                    if rule.dev == dev && rule.ino == ino && rule.generation == generation {
                         self.granted[i] |= rule.allowed_access;
                     }
                 }
@@ -10695,7 +10701,6 @@ pub(super) fn sys_landlock_add_rule(
                 })
                 .ok_or(SyscallError::ESRCH)??;
             let st = parent_clone.stat()?;
-            drop(parent_clone);
             // Reject anonymous/non-VFS descriptors (`dev == 0`) that cannot anchor a VFS hierarchy.
             if st.dev == 0 {
                 return Err(SyscallError::EBADF);
@@ -10707,16 +10712,19 @@ pub(super) fn sys_landlock_add_rule(
                 return Err(SyscallError::EINVAL);
             }
 
+            // Keep the descriptor until after the ruleset guard drops.
+            // Even on a failed insertion the last inode release may do I/O.
+            let (generation, pin) = parent_clone.landlock_inode_pin(st.dev, st.ino)?;
             let mut rs = state_arc.lock();
             if (allowed_access & !rs.handled_access_fs) != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            // Merge duplicate `(dev, ino)` rule entries instead of consuming extra rule slots.
+            // Merge duplicate `(dev, ino, generation)` rule entries instead of consuming extra rule slots.
             if let Some(existing) = rs
                 .path_rules
                 .as_mut_slice()
                 .iter_mut()
-                .find(|r| r.dev == st.dev && r.ino == st.ino)
+                .find(|r| r.dev == st.dev && r.ino == st.ino && r.generation == generation)
             {
                 existing.allowed_access |= allowed_access;
                 return Ok(0);
@@ -10728,7 +10736,9 @@ pub(super) fn sys_landlock_add_rule(
                 .try_push(LandlockPathRule {
                     dev: st.dev,
                     ino: st.ino,
+                    generation,
                     allowed_access,
+                    _inode: pin,
                 })
                 .map_err(|_| SyscallError::ENOMEM)?;
             Ok(0)
@@ -10810,8 +10820,10 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> Syscall
         path_rules
             .try_reserve(rs.path_rules.len())
             .map_err(|_| SyscallError::ENOMEM)?;
-        for &r in rs.path_rules.as_slice() {
-            path_rules.try_push(r).map_err(|_| SyscallError::ENOMEM)?;
+        for r in rs.path_rules.as_slice() {
+            path_rules
+                .try_push(r.clone())
+                .map_err(|_| SyscallError::ENOMEM)?;
         }
         let mut net_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         net_rules
@@ -10831,13 +10843,15 @@ pub(super) fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> Syscall
     let domain = LandlockDomain::try_new(prev_domain, next_depth, layer)
         .map_err(|_| SyscallError::ENOMEM)?;
 
-    crate::process::with_process_ref(pid, |process| {
+    let previous = crate::process::with_process_ref(pid, |process| {
         let mut proc = process.lock();
-        proc.landlock_domain = Some(domain);
+        let previous = proc.landlock_domain.replace(domain);
         crate::process::bump_fs_ctx_mutation_seq();
         crate::process::bump_syscall_slow_event_seq();
+        previous
     })
     .ok_or(SyscallError::ESRCH)?;
+    drop(previous);
     Ok(0)
 }
 

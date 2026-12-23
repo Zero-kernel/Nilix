@@ -110,7 +110,7 @@ run_smp_test() {
     timeoutlog="$(mktemp)"
 
     # Boot with specified CPU count
-    python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --source "$ESP" --output "$ser.inputs" \
+    python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --selftest runtime --source "$ESP" --output "$ser.inputs" \
         --firmware "$OVMF" --qemu "$(command -v "$QEMU")" || return 2
     "$QEMU" --version > "$ser.inputs/qemu.version" 2>&1 || return 2
 
