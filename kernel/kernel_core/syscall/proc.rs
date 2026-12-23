@@ -8905,6 +8905,8 @@ mod waitid_oracle_tests {
 
     #[test]
     fn setpgid_posix_rules() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         // Self creating its own PGID succeeds when not a session leader.
         assert!(validate_setpgid_rules(10, 1, 10, 1, 1, false, 10, true).is_ok());
         // Session leader cannot change its own PGID -> EPERM.
@@ -9093,14 +9095,8 @@ mod waitid_oracle_tests {
         // Regression 1: Ctrl-C latched before TIOCSPGRP must be delivered to
         // the outgoing foreground job rather than dropped or misdirected to
         // the new foreground job.
-        let [pid_old, pid_new, pid_parent, pid_leader, pid_worker] = {
-            let mut table = crate::process::PROCESS_TABLE.write();
-            let base = table.len().max(2);
-            while table.len() < base + 5 {
-                table.try_push(None).expect("grow PROCESS_TABLE");
-            }
-            [base, base + 1, base + 2, base + 3, base + 4]
-        };
+        let [pid_old, pid_new, pid_parent, pid_leader, pid_worker] =
+            crate::process::reserve_test_pids();
         let make_pcb =
             |pid: usize, ppid: usize, tgid: usize, tg: Arc<crate::process::ThreadGroup>| {
                 let pcb = crate::process::Process::try_new_pcb(
