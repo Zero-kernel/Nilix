@@ -4,6 +4,7 @@
 //! as native code without further checks, so each claim must hold for every
 //! value the program can really compute. A claim that is too narrow is the
 //! classic eBPF verifier vulnerability.
+use super::jump::verify_jump;
 use super::*;
 
 /// Real addresses behind the pointers that the verifier only knows by offset.
@@ -68,8 +69,12 @@ fn in_bounds(state: RegState) -> bool {
 }
 
 fn any_scalar() -> RegState {
+    any_number(kani::any())
+}
+
+fn any_number(const_val: Option<i64>) -> RegState {
     RegState::Scalar {
-        const_val: kani::any(),
+        const_val,
         umin: kani::any(),
         umax: kani::any(),
     }
@@ -104,29 +109,34 @@ fn any_pointer(kind: Pointer) -> RegState {
             size: kani::any(),
             off: kani::any(),
         },
-        Pointer::Opaque => match kani::any::<u8>() % 4 {
-            0 => RegState::PtrToFunc {
-                subprog_idx: kani::any(),
-                entry_pc: kani::any(),
-            },
-            1 => RegState::ConstMapPtr {
-                map_idx: kani::any(),
-                map_type: kani::any(),
-                key_size: kani::any(),
-                value_size: kani::any(),
-                can_read: kani::any(),
-                can_write: kani::any(),
-            },
-            2 => RegState::PtrToMapValueOrNull {
-                map_idx: kani::any(),
-                value_size: kani::any(),
-                can_write: kani::any(),
-            },
-            _ => RegState::PtrToRingbufMemOrNull {
-                ref_id: kani::any(),
-                map_idx: kani::any(),
-                size: kani::any(),
-            },
+        Pointer::Opaque => any_opaque(kani::any::<u8>() % 4),
+    }
+}
+
+/// The `kind`-th sort of pointer that a program may only copy.
+fn any_opaque(kind: u8) -> RegState {
+    match kind {
+        0 => RegState::PtrToFunc {
+            subprog_idx: kani::any(),
+            entry_pc: kani::any(),
+        },
+        1 => RegState::ConstMapPtr {
+            map_idx: kani::any(),
+            map_type: kani::any(),
+            key_size: kani::any(),
+            value_size: kani::any(),
+            can_read: kani::any(),
+            can_write: kani::any(),
+        },
+        2 => RegState::PtrToMapValueOrNull {
+            map_idx: kani::any(),
+            value_size: kani::any(),
+            can_write: kani::any(),
+        },
+        _ => RegState::PtrToRingbufMemOrNull {
+            ref_id: kani::any(),
+            map_idx: kani::any(),
+            size: kani::any(),
         },
     }
 }
@@ -146,8 +156,9 @@ fn any_non_scalar() -> RegState {
 /// One instruction on R0, with R0 or R1 as its source register.
 ///
 /// The registers are fixed because the code treats R0 to R9 alike;
-/// `r10_is_read_only` covers the exception.
-fn alu_step(code: u8, src: usize, claims: [RegState; 2]) -> bool {
+/// `r10_is_read_only` covers the exception. Returns the new claim about R0, or
+/// `None` if the verifier refuses the instruction.
+fn alu_step(code: u8, src: usize, claims: [RegState; 2]) -> Option<RegState> {
     let bases = any_bases();
     let mut frame = CallFrame::main_entry();
     let mut values = [0u64; 11];
@@ -165,15 +176,45 @@ fn alu_step(code: u8, src: usize, claims: [RegState; 2]) -> bool {
         imm: kani::any(),
     };
     let mut state = Registers(frame);
-    let accepted = verify_alu(&mut state, insn).is_ok();
-    if accepted {
-        run_alu(&mut values, insn);
-        let claim = state.0.regs[0];
-        assert!(claim.is_init() && describes(claim, values[0], &bases) && in_bounds(claim));
-        assert!(state.0.regs[1] == claims[1] && values[1] == before);
-        assert!(state.0.pc == 1);
+    verify_alu(&mut state, insn).ok()?;
+    run_alu(&mut values, insn);
+    let claim = state.0.regs[0];
+    assert!(claim.is_init() && describes(claim, values[0], &bases) && in_bounds(claim));
+    assert!(state.0.regs[1] == claims[1] && values[1] == before);
+    assert!(state.0.pc == 1);
+    Some(claim)
+}
+
+/// The claim about a pointer to the start of the same object. It still says
+/// which object that is, how large, and whether it may be written.
+fn at_start(claim: RegState) -> RegState {
+    match claim {
+        RegState::PtrToStack { frame, .. } => RegState::PtrToStack { frame, off: 0 },
+        RegState::PtrToCtx { .. } => RegState::PtrToCtx { off: 0 },
+        RegState::PtrToMapValue {
+            map_idx,
+            value_size,
+            can_write,
+            ..
+        } => RegState::PtrToMapValue {
+            map_idx,
+            value_size,
+            off: 0,
+            can_write,
+        },
+        RegState::PtrToRingbufMem {
+            ref_id,
+            map_idx,
+            size,
+            ..
+        } => RegState::PtrToRingbufMem {
+            ref_id,
+            map_idx,
+            size,
+            off: 0,
+        },
+        other => other,
     }
-    accepted
 }
 
 /// Rule 1: after any accepted arithmetic on numbers, the verifier's range still
@@ -219,19 +260,19 @@ mod number_claims_hold {
 }
 
 /// Rule 2: a pointer moves by exactly the offset that the verifier records, and
-/// never leaves its object by more than the one position past its end.
+/// never leaves its object by more than the one position past its end. Nothing
+/// else about the claim changes, and a copy has the same claim.
 fn pointer_claims_hold(kind: Pointer) {
     for op in [BPF_ADD, BPF_SUB] {
         for mode in [BPF_K, BPF_X] {
             let claims = [any_pointer(kind), any_scalar()];
-            alu_step(BPF_ALU64 | op | mode, (mode == BPF_X) as usize, claims);
+            let moved = alu_step(BPF_ALU64 | op | mode, (mode == BPF_X) as usize, claims);
+            assert!(moved.is_none_or(|claim| at_start(claim) == at_start(claims[0])));
         }
     }
-    alu_step(
-        BPF_ALU64 | BPF_MOV | BPF_X,
-        1,
-        [RegState::NotInit, any_pointer(kind)],
-    );
+    let claims = [RegState::NotInit, any_pointer(kind)];
+    let copy = alu_step(BPF_ALU64 | BPF_MOV | BPF_X, 1, claims);
+    assert!(copy.is_none_or(|claim| claim == claims[1]));
 }
 
 mod pointer_claims_hold {
@@ -311,63 +352,263 @@ fn r10_is_read_only() {
     assert!(verify_alu(&mut state, insn).is_err());
 }
 
-/// Rule 4: a conditional jump never discards the path that the interpreter
-/// takes, and the narrower claim on that path still holds.
-fn branch_claims_hold(op: u8) {
-    let bases = any_bases();
-    let class = if kani::any() { BPF_JMP } else { BPF_JMP32 };
-    let mut regs = [0u64; 11];
-    let (lhs, value): (_, u64) = (any_scalar(), kani::any());
-    kani::assume(describes(lhs, value, &bases));
-    regs[0] = value;
-    let imm: i32 = kani::any();
-    // The verifier compares against an immediate or a register known exactly.
-    let by_register: bool = kani::any();
-    let rhs: i64 = if by_register {
-        kani::any()
-    } else {
-        i64::from(imm)
+/// Where the jump of `jump_step` is, and the subprogram that it must stay in.
+const JUMP_PC: usize = 2;
+const SUBPROGRAM: (usize, usize) = (1, 5);
+
+/// A state in which both frames hold these claims about R0 and R1.
+fn jump_state(claims: [RegState; 2], acquired_refs: u32) -> jump::VerifierState {
+    let frame = jump::CallFrame {
+        pc: JUMP_PC,
+        regs: claims,
     };
-    regs[1] = rhs as u64;
-    let insn = BpfInsn {
-        code: class | op | if by_register { BPF_X } else { BPF_K },
-        dst_reg: 0,
-        src_reg: by_register as u8,
-        off: kani::any(),
-        imm,
-    };
-    let (taken, fallthrough) = refine_scalar_branch(op, class == BPF_JMP, lhs, rhs);
-    let real = if run_jump(&regs, insn) {
-        taken
-    } else {
-        fallthrough
-    };
-    assert!(real.is_some_and(|claim| describes(claim, value, &bases)));
+    jump::VerifierState {
+        frames: [frame; 2],
+        acquired_refs,
+    }
 }
 
+/// One conditional jump that compares R0 with R1 or an immediate. If the
+/// verifier accepts it, `check` judges the verifier's state on the path that the
+/// interpreter takes.
+fn jump_step(
+    code: u8,
+    state: jump::VerifierState,
+    values: [u64; 2],
+    check: impl Fn(&jump::VerifierState),
+) {
+    let mut regs = [0u64; 11];
+    regs[0] = values[0];
+    regs[1] = values[1];
+    let insn = BpfInsn {
+        code,
+        dst_reg: 0,
+        src_reg: (code & BPF_X != 0) as u8,
+        off: kani::any(),
+        imm: kani::any(),
+    };
+    // Nonzero for the second half of an instruction that takes two slots.
+    let second_half: [u8; 6] = kani::any();
+    let Ok([taken, fallthrough]) = verify_jump(state, insn, JUMP_PC, SUBPROGRAM, second_half)
+    else {
+        return;
+    };
+    let follow = |path: &Option<jump::VerifierState>, distance: isize| {
+        let pc = JUMP_PC as isize + 1 + distance;
+        assert!(SUBPROGRAM.0 as isize <= pc && pc < SUBPROGRAM.1 as isize);
+        assert!(second_half[pc as usize] == 0);
+        let Some(state) = path else {
+            panic!("the verifier discards the path that is taken");
+        };
+        assert!(state.frames[1].pc as isize == pc && state.frames[0].pc == JUMP_PC);
+        check(state);
+    };
+    if run_jump(&regs, insn) {
+        follow(&taken, insn.off as isize);
+    } else {
+        follow(&fallthrough, 0);
+    }
+}
+
+/// Rule 4: a conditional jump on numbers never discards the path that the
+/// interpreter takes, and the narrower claim on that path still holds. It stays
+/// inside the subprogram and never lands in the middle of an instruction.
+fn branch_claims_hold(class_and_mode: u8, claims: [RegState; 2]) {
+    let op = kani::any::<u8>();
+    kani::assume(matches!(
+        op,
+        BPF_JEQ
+            | BPF_JNE
+            | BPF_JGT
+            | BPF_JGE
+            | BPF_JLT
+            | BPF_JLE
+            | BPF_JSET
+            | BPF_JSGT
+            | BPF_JSGE
+            | BPF_JSLT
+            | BPF_JSLE
+    ));
+    let (bases, values): (_, [u64; 2]) = (any_bases(), kani::any());
+    kani::assume(describes(claims[0], values[0], &bases));
+    kani::assume(describes(claims[1], values[1], &bases));
+    let state = jump_state(claims, 0);
+    jump_step(class_and_mode | op, state, values, |state| {
+        let regs = &state.frames[1].regs;
+        assert!(describes(regs[0], values[0], &bases) && regs[1] == claims[1]);
+        assert!(state.frames[0].regs == claims);
+    });
+}
+
+/// Each case covers all 11 comparisons. Whether a number is known exactly
+/// shares its storage with the kind of claim: if it were symbolic, each number
+/// might be a pointer until the solver runs. So that gets a case of its own.
 mod branch_claims_hold {
     use super::*;
     macro_rules! branch {
-        ($($case:ident = $op:ident;)+) => {$(
+        ($($case:ident = $code:expr, $left:expr, $right:expr;)+) => {$(
             #[kani::proof]
-            #[kani::unwind(3)]
+            #[kani::unwind(7)]
             fn $case() {
-                super::branch_claims_hold($op);
+                super::branch_claims_hold($code, [$left, $right]);
             }
         )+};
     }
+    fn known() -> RegState {
+        any_number(Some(kani::any()))
+    }
+    fn range() -> RegState {
+        any_number(None)
+    }
     branch! {
-        jeq = BPF_JEQ;
-        jne = BPF_JNE;
-        jgt = BPF_JGT;
-        jge = BPF_JGE;
-        jlt = BPF_JLT;
-        jle = BPF_JLE;
-        jset = BPF_JSET;
-        jsgt = BPF_JSGT;
-        jsge = BPF_JSGE;
-        jslt = BPF_JSLT;
-        jsle = BPF_JSLE;
+        known_imm = BPF_JMP | BPF_K, known(), range();
+        known_known = BPF_JMP | BPF_X, known(), known();
+        known_range = BPF_JMP | BPF_X, known(), range();
+        range_imm = BPF_JMP | BPF_K, range(), range();
+        range_known = BPF_JMP | BPF_X, range(), known();
+        range_range = BPF_JMP | BPF_X, range(), range();
+        known_imm32 = BPF_JMP32 | BPF_K, known(), range();
+        known_known32 = BPF_JMP32 | BPF_X, known(), known();
+        known_range32 = BPF_JMP32 | BPF_X, known(), range();
+        range_imm32 = BPF_JMP32 | BPF_K, range(), range();
+        range_known32 = BPF_JMP32 | BPF_X, range(), known();
+        range_range32 = BPF_JMP32 | BPF_X, range(), range();
+    }
+}
+
+/// Rule 4, continued: a null check makes a pointer usable only where it is not
+/// null, at the start of its object and with the same size and permissions.
+///
+/// R1 holds another pointer of the same sort. For the ring buffer it may be a
+/// copy of R0, which the check covers too, or belong to another reservation,
+/// which it must not touch.
+fn null_checks_are_exact(op: u8, ringbuf: bool) {
+    let bases = any_bases();
+    let base = if ringbuf { bases.ringbuf } else { bases.map };
+    let sort = if ringbuf { 3 } else { 2 };
+    let claims = [any_opaque(sort), any_opaque(sort)];
+    let values = [if kani::any() { base } else { 0 }, kani::any()];
+    kani::assume(base != 0);
+    let refs: u32 = kani::any();
+    let usable = |claim| match claim {
+        RegState::PtrToMapValueOrNull {
+            map_idx,
+            value_size,
+            can_write,
+        } => RegState::PtrToMapValue {
+            map_idx,
+            value_size,
+            off: 0,
+            can_write,
+        },
+        RegState::PtrToRingbufMemOrNull {
+            ref_id,
+            map_idx,
+            size,
+        } => RegState::PtrToRingbufMem {
+            ref_id,
+            map_idx,
+            size,
+            off: 0,
+        },
+        _ => unreachable!(),
+    };
+    let ids = claims.map(|claim| match claim {
+        RegState::PtrToRingbufMemOrNull { ref_id, .. } => Some(ref_id),
+        _ => None,
+    });
+    // One reservation has one claim. The verifier hands out ids below 32.
+    let is_copy = ringbuf && ids[0] == ids[1];
+    kani::assume(!is_copy || claims[0] == claims[1]);
+    kani::assume(ids[0].is_none_or(|id| id < 32));
+    let state = jump_state(claims, refs);
+    jump_step(BPF_JMP | op | BPF_K, state, values, |state| {
+        let regs = &state.frames[1].regs;
+        let released = if values[0] == 0 {
+            assert!(regs[0].is_scalar() && describes(regs[0], 0, &bases));
+            ids[0].map_or(0, |id| 1 << id)
+        } else {
+            assert!(regs[0] == usable(claims[0]));
+            0
+        };
+        let other = if is_copy { regs[0] } else { claims[1] };
+        assert!(regs[1] == other);
+        // The caller holds copies of both.
+        let first = if ringbuf { regs[0] } else { claims[0] };
+        assert!(state.frames[0].regs == [first, other]);
+        assert!(state.acquired_refs == refs & !released);
+    });
+}
+
+mod null_checks_are_exact {
+    use super::*;
+    macro_rules! null_checks {
+        ($($case:ident = $op:ident, $ringbuf:literal;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(7)]
+            fn $case() {
+                super::null_checks_are_exact($op, $ringbuf);
+            }
+        )+};
+    }
+    null_checks! {
+        map_value_eq = BPF_JEQ, false;
+        map_value_ne = BPF_JNE, false;
+        ringbuf_eq = BPF_JEQ, true;
+        ringbuf_ne = BPF_JNE, true;
+    }
+}
+
+/// Rule 4, continued: every other comparison of a pointer or of an
+/// uninitialized register is refused, so no address leaks through a branch.
+fn comparison_is_refused(mode: u8, left: RegState, right: RegState) {
+    let wide: bool = kani::any();
+    let insn = BpfInsn {
+        code: kani::any::<u8>() & 0xf0 | if wide { BPF_JMP } else { BPF_JMP32 } | mode,
+        dst_reg: 0,
+        src_reg: (mode == BPF_X) as u8,
+        off: kani::any(),
+        imm: kani::any(),
+    };
+    let null_check = wide
+        && mode == BPF_K
+        && insn.imm == 0
+        && matches!(insn.code & 0xf0, BPF_JEQ | BPF_JNE)
+        && matches!(
+            left,
+            RegState::PtrToMapValueOrNull { .. } | RegState::PtrToRingbufMemOrNull { .. }
+        );
+    kani::assume(!null_check);
+    let state = jump_state([left, right], 0);
+    assert!(verify_jump(state, insn, JUMP_PC, SUBPROGRAM, [0; 6]).is_err());
+}
+
+mod other_pointer_comparisons_are_refused {
+    use super::*;
+    macro_rules! refused {
+        ($($case:ident = $claim:expr;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(7)]
+            fn $case() {
+                match kani::any::<u8>() {
+                    0 => comparison_is_refused(BPF_K, $claim, any_number(None)),
+                    1 => comparison_is_refused(BPF_X, $claim, any_number(None)),
+                    2 => comparison_is_refused(BPF_X, any_number(None), $claim),
+                    _ => comparison_is_refused(BPF_X, $claim, $claim),
+                }
+            }
+        )+};
+    }
+    refused! {
+        uninitialized = RegState::NotInit;
+        stack = any_pointer(Pointer::Stack);
+        ctx = any_pointer(Pointer::Ctx);
+        map_value = any_pointer(Pointer::MapValue);
+        ringbuf = any_pointer(Pointer::Ringbuf);
+        function = any_opaque(0);
+        map = any_opaque(1);
+        maybe_null_map_value = any_opaque(2);
+        maybe_null_ringbuf = any_opaque(3);
     }
 }
 

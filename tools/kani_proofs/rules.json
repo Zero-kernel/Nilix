@@ -38,7 +38,9 @@
       "pointer_claims_hold": ["stack", "ctx", "map_value", "ringbuf", "opaque"],
       "other_pointer_arithmetic_is_refused": [],
       "r10_is_read_only": [],
-      "branch_claims_hold": ["jeq", "jne", "jgt", "jge", "jlt", "jle", "jset", "jsgt", "jsge", "jslt", "jsle"],
+      "branch_claims_hold": ["known_imm", "known_known", "known_range", "range_imm", "range_known", "range_range", "known_imm32", "known_known32", "known_range32", "range_imm32", "range_known32", "range_range32"],
+      "null_checks_are_exact": ["map_value_eq", "map_value_ne", "ringbuf_eq", "ringbuf_ne"],
+      "other_pointer_comparisons_are_refused": ["uninitialized", "stack", "ctx", "map_value", "ringbuf", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf"],
       "checked_accesses_are_in_bounds": [],
       "stack_reads_need_written_bytes": []
     }
@@ -267,14 +269,49 @@
       "file": "kernel_core/ebpf.rs",
       "from": "if !is_64 && umax > u64::from(u32::MAX) {",
       "to": "if false {",
-      "caught_by": "ebpf::branch_claims_hold::jeq"
+      "caught_by": "ebpf::branch_claims_hold::range_imm32"
     },
     {
       "bug": "\"less or equal\" excludes the equal value",
       "file": "kernel_core/ebpf.rs",
       "from": "let taken = mk(umin, umax.min(c));",
       "to": "let taken = mk(umin, umax.min(c.saturating_sub(1)));",
-      "caught_by": "ebpf::branch_claims_hold::jle"
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "moving a pointer makes a read-only map writable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "off: new_off,\n                                        can_write,\n",
+      "to": "off: new_off,\n                                        can_write: true,\n",
+      "caught_by": "ebpf::pointer_claims_hold::map_value"
+    },
+    {
+      "bug": "a jump compares with a negative constant as if it were positive",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm))",
+      "to": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm as u32))",
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "a null check makes the pointer usable on the wrong path",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if op == BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "to": "if op != BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "caught_by": "ebpf::null_checks_are_exact::map_value_eq"
+    },
+    {
+      "bug": "a null check of one ring buffer record makes all of them usable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if matches!(*r, RegState::PtrToRingbufMemOrNull { ref_id: id, .. } if id == ref_id)",
+      "to": "if matches!(*r, RegState::PtrToRingbufMemOrNull { .. })",
+      "caught_by": "ebpf::null_checks_are_exact::ringbuf_ne"
+    },
+    {
+      "bug": "a program may compare a pointer with a number",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !dst_state.is_scalar() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "to": "if false {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "caught_by": "ebpf::other_pointer_comparisons_are_refused::stack"
     },
     {
       "bug": "an access may end one byte past its object",

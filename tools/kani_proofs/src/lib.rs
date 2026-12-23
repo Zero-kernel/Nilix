@@ -50,6 +50,35 @@ mod ebpf {
 
     include!(concat!(env!("OUT_DIR"), "/ebpf.rs"));
 
+    /// The verifier's conditional jump, and as much of its state as that uses.
+    mod jump {
+        use super::*;
+
+        /// R0 and R1 only. The code treats all registers alike, and each
+        /// further one costs a lot of time.
+        #[derive(Clone, Copy)]
+        pub struct CallFrame {
+            pub pc: usize,
+            pub regs: [RegState; 2],
+        }
+
+        /// The caller's frame and the current one.
+        pub struct VerifierState {
+            pub frames: [CallFrame; 2],
+            pub acquired_refs: u32,
+        }
+
+        impl VerifierState {
+            /// In the kernel this can run out of memory, which refuses the
+            /// program.
+            fn try_clone(&self) -> Result<Self, SyscallError> {
+                Ok(Self { ..*self })
+            }
+        }
+
+        include!(concat!(env!("OUT_DIR"), "/ebpf_jump.rs"));
+    }
+
     mod proofs;
 }
 

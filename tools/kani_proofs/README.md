@@ -82,10 +82,12 @@ values, immediates and offsets.
 | Rule | Statement |
 | --- | --- |
 | `number_claims_hold` | After each accepted instruction on numbers (14 operations, 64 and 32 bits), the claimed range contains the value the interpreter computes |
-| `pointer_claims_hold` | A pointer moves by exactly the recorded offset and stays inside its object, or one past its end |
+| `pointer_claims_hold` | A pointer moves by exactly the recorded offset and stays inside its object, or one past its end; its object, size and permissions do not change |
 | `other_pointer_arithmetic_is_refused` | Any other arithmetic on a pointer or an uninitialized register is refused |
 | `r10_is_read_only` | No arithmetic instruction can write the frame pointer |
-| `branch_claims_hold` | A conditional jump never discards the path the interpreter takes, and the narrowed range on that path is still true (11 comparisons, 64 and 32 bits) |
+| `branch_claims_hold` | A conditional jump never discards the path the interpreter takes, the narrowed range on that path is still true, and the jump stays inside the subprogram (11 comparisons, 64 and 32 bits) |
+| `null_checks_are_exact` | A null check makes a pointer usable only on the path where it is not null, with the same object, size and permissions |
+| `other_pointer_comparisons_are_refused` | Any other comparison of a pointer or an uninitialized register is refused |
 | `checked_accesses_are_in_bounds` | The bounds checks accept exactly the accesses that lie inside the object |
 | `stack_reads_need_written_bytes` | A stack read is accepted only if every byte was written before |
 
@@ -110,6 +112,9 @@ the capability, seccomp or eBPF code, or Nilix, is secure.
   stores as a whole, helper calls, maps, subprograms, loops, whether the verifier
   visits every path, and the native code compiler. The interpreter is the
   reference, so a difference between it and the compiled code is not found.
+- **eBPF jumps.** They are checked with two registers in each of two call frames,
+  because the code treats all registers alike. Refusing a program because
+  memory runs out is not modelled.
 - **eBPF stack sizes.** `check_stack_bounds` keeps 32 bits of the size. Its rule
   assumes at most 512 bytes, which its callers check first.
 - **Concurrency.** Kani treats atomics and locks as sequential. Races are out
