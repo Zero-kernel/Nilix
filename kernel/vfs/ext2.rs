@@ -754,6 +754,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             dev,
             superblock: RwLock::new(superblock),
             group_descs: RwLock::new(group_descs),
+            flex_metadata: FlexMetadata::default(),
             block_size: 1024,
             sector_size: 512,
             blocks_count: 8,
@@ -6588,6 +6589,7 @@ pub fn run_ext2_inode_cache_self_test() {
         dev,
         superblock: RwLock::new(superblock),
         group_descs: RwLock::new(Vec::new()),
+        flex_metadata: FlexMetadata::default(),
         block_size: 4096,
         sector_size: 512,
         blocks_count: 1,
@@ -8754,6 +8756,67 @@ pub struct Ext2MountOptions {
     pub async_commit: bool,
 }
 
+/// A flex group can put its bitmaps and inode tables in other groups.
+/// The descriptor loader validates the locations before indexing them.
+/// Journal recovery rejects any change to those locations or table sizes.
+#[derive(Default)]
+struct FlexMetadata {
+    /// Sorted, disjoint half-open ranges of physical blocks.
+    ranges: Vec<(u32, u32)>,
+    #[cfg(test)]
+    probes: AtomicUsize,
+}
+
+impl FlexMetadata {
+    fn new(
+        sb: &Ext2Superblock,
+        descs: &[Ext2GroupDesc],
+        block_size: u32,
+        inode_size: u16,
+    ) -> Result<Self, FsError> {
+        let mut index = Self::default();
+        if !sb.has_flex_bg() {
+            return Ok(index);
+        }
+        let table_bytes = u64::from(sb.inodes_per_group) * u64::from(inode_size);
+        let table_blocks = u32::try_from(table_bytes.div_ceil(u64::from(block_size)))
+            .map_err(|_| FsError::Invalid)?;
+        let capacity = descs.len().checked_mul(3).ok_or(FsError::Invalid)?;
+        index
+            .ranges
+            .try_reserve_exact(capacity)
+            .map_err(|_| FsError::NoMem)?;
+        for gd in descs {
+            for (start, len) in [
+                (gd.block_bitmap, 1),
+                (gd.inode_bitmap, 1),
+                (gd.inode_table, table_blocks),
+            ] {
+                let end = start.checked_add(len).ok_or(FsError::Invalid)?;
+                index.ranges.push((start, end));
+            }
+        }
+        index.ranges.sort_unstable();
+        index.ranges.dedup_by(|next, prev| {
+            if next.0 > prev.1 {
+                return false;
+            }
+            prev.1 = cmp::max(prev.1, next.1);
+            true
+        });
+        Ok(index)
+    }
+
+    fn contains(&self, block: u32) -> bool {
+        let next = self.ranges.partition_point(|&(start, _)| {
+            #[cfg(test)]
+            self.probes.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (test-only lookup count)
+            start <= block
+        });
+        next != 0 && block < self.ranges[next - 1].1
+    }
+}
+
 /// Ext2 filesystem instance
 pub struct Ext2Fs {
     fs_id: u64,
@@ -8762,6 +8825,7 @@ pub struct Ext2Fs {
     superblock: RwLock<Ext2Superblock>,
     /// Block group descriptor table
     group_descs: RwLock<Vec<Ext2GroupDesc>>,
+    flex_metadata: FlexMetadata,
     block_size: u32,
     /// Cached validated sector size.  Validated once at mount time
     /// to be non-zero and power-of-two.  Instance methods use this instead of
@@ -8979,6 +9043,7 @@ impl Ext2Fs {
         };
 
         let group_desc_size = superblock.desc_size()?;
+        let flex_metadata = FlexMetadata::new(&superblock, &group_descs, block_size, inode_size)?;
         // overflow-safe ID allocation (standardized per R105-5 pattern)
         let fs_id = crate::identity::allocate_fs_id()?;
 
@@ -8987,6 +9052,7 @@ impl Ext2Fs {
             dev,
             superblock: RwLock::new(superblock),
             group_descs: RwLock::new(group_descs),
+            flex_metadata,
             block_size,
             sector_size,
             blocks_count: superblock.blocks_count,
@@ -10188,14 +10254,27 @@ impl Ext2Fs {
     }
 
     fn is_structural_metadata_block(&self, block: u32) -> Result<bool, FsError> {
-        let sb = *self.superblock.read();
-        let group_descs = self.group_descs.read();
         if block >= self.blocks_count {
             return Err(FsError::Invalid);
         }
-        if block < sb.first_data_block {
+        let (first_data_block, sparse_super, reserved_gdt, flex_bg) = {
+            let sb = self.superblock.read();
+            let reserved = if sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0 {
+                sb.reserved_gdt_blocks as u32
+            } else {
+                0
+            };
+            (
+                sb.first_data_block,
+                sb.feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER != 0,
+                reserved,
+                sb.has_flex_bg(),
+            )
+        };
+        if block < first_data_block {
             return Ok(true);
         }
+        let group_descs = self.group_descs.read();
         let desc_bytes = group_descs
             .len()
             .checked_mul(self.group_desc_size)
@@ -10205,25 +10284,18 @@ impl Ext2Fs {
             .ok_or(FsError::Invalid)?
             / self.block_size as usize;
         let desc_blocks = u32::try_from(desc_blocks).map_err(|_| FsError::Invalid)?;
-        let sparse_super = sb.feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER != 0;
-        let reserved_gdt = if sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0 {
-            sb.reserved_gdt_blocks as u32
-        } else {
-            0
-        };
-
-        let relative = block - sb.first_data_block;
-        let group = relative / sb.blocks_per_group;
+        let relative = block - first_data_block;
+        let group = relative / self.blocks_per_group;
         let group_index = usize::try_from(group).map_err(|_| FsError::Invalid)?;
         let desc = group_descs
             .get(group_index)
             .copied()
             .ok_or(FsError::Invalid)?;
-        let group_start = sb
-            .first_data_block
+        drop(group_descs);
+        let group_start = first_data_block
             .checked_add(
                 group
-                    .checked_mul(sb.blocks_per_group)
+                    .checked_mul(self.blocks_per_group)
                     .ok_or(FsError::Invalid)?,
             )
             .ok_or(FsError::Invalid)?;
@@ -10239,26 +10311,18 @@ impl Ext2Fs {
             }
         }
 
-        let inode_table_bytes = (self.inodes_per_group as u64)
-            .checked_mul(self.inode_size as u64)
-            .ok_or(FsError::Invalid)?;
-        let inode_table_blocks = inode_table_bytes
-            .checked_add(self.block_size as u64 - 1)
-            .ok_or(FsError::Invalid)?
-            / self.block_size as u64;
-        if sb.has_flex_bg() {
-            for gd in group_descs.iter() {
-                if block == gd.block_bitmap || block == gd.inode_bitmap {
-                    return Ok(true);
-                }
-                let inode_end = (gd.inode_table as u64)
-                    .checked_add(inode_table_blocks)
-                    .ok_or(FsError::Invalid)?;
-                if block as u64 >= gd.inode_table as u64 && (block as u64) < inode_end {
-                    return Ok(true);
-                }
+        if flex_bg {
+            if self.flex_metadata.contains(block) {
+                return Ok(true);
             }
         } else {
+            let inode_table_bytes = (self.inodes_per_group as u64)
+                .checked_mul(self.inode_size as u64)
+                .ok_or(FsError::Invalid)?;
+            let inode_table_blocks = inode_table_bytes
+                .checked_add(self.block_size as u64 - 1)
+                .ok_or(FsError::Invalid)?
+                / self.block_size as u64;
             if block == desc.block_bitmap || block == desc.inode_bitmap {
                 return Ok(true);
             }
@@ -21392,12 +21456,10 @@ impl Ext2Inode {
             return;
         }
         let inode_id = self.cache_id;
-        let mut next = start / PAGE_SIZE as u64;
-        while let Some(page) =
-            PAGE_CACHE.next_inode_page(inode_id, next, (end - 1) / PAGE_SIZE as u64)
-        {
+        let first = start / PAGE_SIZE as u64;
+        let last = (end - 1) / PAGE_SIZE as u64;
+        for page in PAGE_CACHE.inode_pages(inode_id, first, last) {
             let page_index = page.index;
-            next = page_index + 1;
             let _io_lock = page.lock_io();
             if !page.is_uptodate() {
                 continue;
@@ -25660,24 +25722,10 @@ impl Inode for Ext2Inode {
         if self.cache_id != 0 && block_off != Some(offset) {
             let start_pg = offset / PAGE_SIZE as u64;
             let last_pg = (cur_size - 1) / PAGE_SIZE as u64;
-            let mut next_pg = start_pg;
-            while let Some(page) = PAGE_CACHE.next_inode_page(self.cache_id, next_pg, last_pg) {
-                let pg_idx = page.index;
-                let dirty = page.is_dirty();
-                page.put();
-                if dirty {
-                    cache_off = Some(if pg_idx == start_pg {
-                        offset
-                    } else {
-                        pg_idx.saturating_mul(PAGE_SIZE as u64)
-                    });
-                    break;
-                }
-                let Some(n) = pg_idx.checked_add(1) else {
-                    break;
-                };
-                next_pg = n;
-            }
+            cache_off = PAGE_CACHE
+                .inode_pages(self.cache_id, start_pg, last_pg)
+                .find(|page| page.is_dirty())
+                .map(|page| offset.max(page.index.saturating_mul(PAGE_SIZE as u64)));
         }
         let data_off = match (block_off, cache_off) {
             (Some(a), Some(b)) => a.min(b),
@@ -25863,6 +25911,7 @@ mod barrier_tests {
             dev,
             superblock: RwLock::new(superblock),
             group_descs: RwLock::new(Vec::new()),
+            flex_metadata: FlexMetadata::default(),
             block_size: 4096,
             sector_size: 512,
             blocks_count: 1,
@@ -25901,6 +25950,74 @@ mod barrier_tests {
         })
         .expect("synthetic ext2 filesystem");
         (device, fs)
+    }
+
+    #[test]
+    fn flex_bg_indexes_remote_metadata_and_bounds_negative_lookups() {
+        const GROUPS: u32 = 4096;
+        const STRIDE: u32 = 1024;
+        let (_, mut owner) = fixture(DurabilityGuarantee::FlushBarrier, false);
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let fs = Arc::get_mut(&mut owner).unwrap();
+        fs.blocks_count = GROUPS * STRIDE;
+        fs.blocks_per_group = STRIDE;
+        fs.inodes_per_group = 64; // two 4 KiB inode table blocks
+        let sb = fs.superblock.get_mut();
+        sb.blocks_count = fs.blocks_count;
+        sb.blocks_per_group = STRIDE;
+        sb.inodes_per_group = fs.inodes_per_group;
+        sb.feature_incompat = EXT4_FEATURE_INCOMPAT_FLEX_BG;
+        sb.feature_ro_compat = EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER;
+        sb.feature_compat = EXT2_FEATURE_COMPAT_RESIZE_INODE;
+        sb.reserved_gdt_blocks = 2;
+        let descs = fs.group_descs.get_mut();
+        descs.try_reserve_exact(GROUPS as usize).unwrap();
+        for group in 0..GROUPS {
+            // Swap placement within each pair. The two bitmaps touch, but
+            // a data block separates them from the inode table.
+            let base = (group ^ 1) * STRIDE;
+            descs.push(Ext2GroupDesc {
+                block_bitmap: base + 40,
+                inode_bitmap: base + 41,
+                inode_table: base + 43,
+                ..Ext2GroupDesc::default()
+            });
+        }
+        fs.resize_reserved_blocks
+            .get_mut()
+            .try_reserve_exact(1)
+            .unwrap();
+        fs.resize_reserved_blocks.get_mut().push(100);
+        fs.flex_metadata = FlexMetadata::new(sb, descs, fs.block_size, fs.inode_size).unwrap();
+        assert_eq!(fs.flex_metadata.ranges.len(), 2 * GROUPS as usize);
+        for group in 0..GROUPS {
+            assert_eq!(
+                fs.is_structural_metadata_block(group * STRIDE + 42),
+                Ok(false)
+            );
+        }
+        let visits = fs.flex_metadata.probes.load(Ordering::Relaxed);
+        assert!(
+            visits > 0 && visits <= GROUPS as usize * 16,
+            "{visits} probes"
+        );
+        for group in [0, 1, 2, GROUPS - 1] {
+            let base = group * STRIDE;
+            for offset in 39..=45 {
+                assert_eq!(
+                    fs.is_structural_metadata_block(base + offset),
+                    Ok(matches!(offset, 40 | 41 | 43 | 44))
+                );
+            }
+        }
+        assert_eq!(fs.is_structural_metadata_block(34), Ok(true));
+        assert_eq!(fs.is_structural_metadata_block(35), Ok(false));
+        assert_eq!(fs.is_structural_metadata_block(2 * STRIDE), Ok(false));
+        assert_eq!(fs.is_structural_metadata_block(100), Ok(true));
+        assert_eq!(
+            fs.is_structural_metadata_block(fs.blocks_count),
+            Err(FsError::Invalid)
+        );
     }
 
     fn poisoned(fs: &Ext2Fs) -> bool {
@@ -26535,6 +26652,32 @@ mod ext2_fastpath_tests {
         fs.reap_orphans(false).unwrap();
         assert_eq!(fs.superblock.read().last_orphan, 0);
         assert_eq!(fs.superblock.read().free_inodes_count, 32 - 11);
+    }
+
+    #[test]
+    fn flex_bg_mount_indexes_only_relocatable_metadata() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut image = synthetic_4k_ext3_image();
+        let base: Arc<dyn BlockDevice> =
+            Arc::try_new(CoalescingCrashDevice::new(image.clone())).unwrap();
+        let (mut sb, _) = Ext2Fs::read_super(&base).unwrap();
+        for flex in [false, true] {
+            if flex {
+                sb.feature_incompat |= EXT4_FEATURE_INCOMPAT_FLEX_BG;
+                copy_struct(&mut image, SUPERBLOCK_OFFSET as usize, &sb);
+            }
+            let dev = Arc::try_new(CoalescingCrashDevice::new(image.clone())).unwrap();
+            let fs = Ext2Fs::mount(dev).unwrap();
+            if flex {
+                assert_eq!(fs.flex_metadata.ranges.as_slice(), &[(2, 5)]);
+            } else {
+                assert_eq!(fs.flex_metadata.ranges.capacity(), 0);
+            }
+            for block in 0..=5 {
+                assert_eq!(fs.is_structural_metadata_block(block), Ok(block < 5));
+            }
+        }
     }
 
     #[test]

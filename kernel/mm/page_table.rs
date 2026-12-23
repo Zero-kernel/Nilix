@@ -185,6 +185,17 @@ pub const PTE_UFFD_WP: PageTableFlags = PageTableFlags::BIT_52;
 /// Uses bit 53 (distinct from `BIT_9` CoW, `BIT_10` CoW-RO, and `BIT_52` UFFD-WP).
 pub const PTE_SWAP_WP: PageTableFlags = PageTableFlags::BIT_53;
 
+/// A temporary mremap slot. Nonpresent, zero address, no swap signature.
+/// Only visible in a PENDING_MAP VMA while the source is PENDING_UNMAP.
+const MOVE_RESERVATION: u64 = 1 << 54;
+const _: () =
+    assert!(MOVE_RESERVATION & (PTE_ADDR_MASK | 1) == 0 && !is_swap_pte(MOVE_RESERVATION));
+
+fn movable_user_leaf(raw: u64) -> bool {
+    let flags = PageTableFlags::from_bits_truncate(raw);
+    flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) || is_swap_pte(raw)
+}
+
 /// Non-present Swap PTE signature bit (bit 11, with `PRESENT=0` and `USER=0`).
 ///
 /// Layout of a 64-bit Swap PTE:
@@ -2294,7 +2305,13 @@ impl PageTableManager {
     /// Translate one exact 4 KiB page. Huge-parent mappings are rejected.
     #[inline]
     pub fn translate_page_4k(&self, page: Page<Size4KiB>) -> Option<PhysFrame<Size4KiB>> {
-        self.mapper.translate_page(page).ok()
+        let frame = self.mapper.translate_page(page).ok()?;
+        if frame.start_address().as_u64() == 0
+            && self.read_raw_user_pte(page.start_address()) == Some(MOVE_RESERVATION)
+        {
+            return None;
+        }
+        Some(frame)
     }
 
     pub fn map_page(
@@ -3084,6 +3101,14 @@ impl PageTableManager {
     /// non-present entries such as Swap PTEs. Returns `None` if an intermediate
     /// table is absent or maps a 2 MiB / 1 GiB huge page.
     pub fn read_raw_user_pte(&self, addr: VirtAddr) -> Option<u64> {
+        let slot = self.user_pte_slot(addr)?;
+        // SAFETY: a checked user PT under the caller's page-table lock.
+        Some(unsafe { core::ptr::read_volatile(slot) })
+    }
+
+    // Derive the pointer from the direct map, never from a shared leaf
+    // reference. It is valid only while this page-table lock remains held.
+    fn user_pte_slot(&self, addr: VirtAddr) -> Option<*mut u64> {
         let addr_u = addr.as_u64();
         if addr_u >= USER_HALF_END {
             return None;
@@ -3117,9 +3142,107 @@ impl PageTableManager {
         {
             return None;
         }
-        let pt = unsafe { &*(phys_offset.wrapping_add(pde.addr().as_u64()) as *const PageTable) };
-        let pte = &pt[addr.p1_index()];
-        Some(unsafe { *(pte as *const PageTableEntry as *const u64) })
+        let pt = phys_offset.wrapping_add(pde.addr().as_u64()) as *mut u64;
+        Some(pt.wrapping_add(usize::from(addr.p1_index())))
+    }
+
+    /// Reserve an empty leaf without granting access or acquiring a second
+    /// frame / swap reference. The nonzero slot keeps its parents live even
+    /// when a sibling prunes the last mapping next to the destination.
+    ///
+    /// # Safety
+    /// Hold the AS page-table lock. The caller owns disjoint transient VMAs
+    /// through commit or cancellation and supplies preallocated table frames.
+    pub unsafe fn reserve_user_move_no_flush<A: FrameAllocator<Size4KiB>>(
+        &mut self,
+        src: VirtAddr,
+        dst: VirtAddr,
+        lazy: bool,
+        tables: &mut A,
+    ) -> Result<(), MapError> {
+        let raw = self.read_raw_user_pte(src).ok_or(MapError::InvalidRange)?;
+        if raw == 0 && lazy {
+            return Ok(());
+        }
+        if !movable_user_leaf(raw) {
+            return Err(MapError::InvalidRange);
+        }
+        if self.read_raw_user_pte(dst).is_some_and(|p| p != 0) {
+            return Err(MapError::PageAlreadyMapped);
+        }
+        self.write_raw_user_pte_alloc_no_flush(dst, MOVE_RESERVATION, tables)
+    }
+
+    /// Undo only our own nonpresent reservation. No positive translation
+    /// or reverse mapping ever existed for it.
+    ///
+    /// # Safety
+    /// Caller holds the AS page-table lock and owns the pending destination.
+    pub unsafe fn cancel_user_move_no_flush(&mut self, dst: VirtAddr) -> bool {
+        self.assert_domain_allows_mutation(Page::containing_address(dst));
+        let Some(slot) = self.user_pte_slot(dst) else {
+            return false;
+        };
+        if core::ptr::read_volatile(slot) != MOVE_RESERVATION {
+            return false;
+        }
+        core::ptr::write_volatile(slot, 0);
+        true
+    }
+
+    /// Commit one reserved slot. A hole has no marker and needs no work.
+    /// COW can replace a present source between the two passes, so transfer
+    /// its *current* value under this lock. A swap slot changes owners without
+    /// ever incrementing or dropping its reference.
+    ///
+    /// # Safety
+    /// Both VMAs remain claimed as in `reserve_user_move_no_flush`. No
+    /// structural edits can remove or create source leaves in that interval.
+    /// Hold the AS page-table lock through the source TLB shootdown.
+    pub unsafe fn commit_user_move_no_flush(
+        &mut self,
+        src: VirtAddr,
+        dst: VirtAddr,
+        writable: bool,
+    ) -> bool {
+        self.assert_domain_allows_mutation(Page::containing_address(src));
+        self.assert_domain_allows_mutation(Page::containing_address(dst));
+        let Some(to) = self.user_pte_slot(dst) else {
+            return false;
+        };
+        if core::ptr::read_volatile(to) != MOVE_RESERVATION {
+            return false;
+        }
+        // A live source PTE and its marker each pin their entire table path.
+        // Neither pointer survives this lock, including for a shared edge PT.
+        let from = self.user_pte_slot(src).expect("claimed mremap source PT");
+        // Only hardware A/D updates can race this transfer. Check the
+        // current value before clearing the slot, retaining those updates.
+        let mut raw = AtomicU64::from_ptr(from)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pte| {
+                movable_user_leaf(pte).then_some(0)
+            })
+            .expect("claimed mremap source leaf");
+        if !is_swap_pte(raw) {
+            // The destination does not inherit the UFFD registration. Never
+            // undo a concurrent COW, read-only COW or swap write barrier.
+            if raw & PTE_UFFD_WP.bits() != 0 {
+                raw &= !PTE_UFFD_WP.bits();
+                let protected = PageTableFlags::BIT_9 | PageTableFlags::BIT_10 | PTE_SWAP_WP;
+                if writable && raw & protected.bits() == 0 {
+                    raw |= PageTableFlags::WRITABLE.bits();
+                }
+            }
+            let phys = raw & PTE_ADDR_MASK;
+            let root = self.root_phys;
+            let va = src.as_u64() as usize;
+            let kind = crate::rmap::rmap_lookup_flags(phys, root, va)
+                .unwrap_or(crate::rmap::RMAP_FLAG_ANON);
+            let _ = crate::rmap::rmap_remove(phys, root, va);
+            let _ = crate::rmap::rmap_add(phys, root, dst.as_u64() as usize, kind);
+        }
+        core::ptr::write_volatile(to, raw);
+        true
     }
 
     /// Overwrite an existing user-half 4 KiB leaf PTE with a raw 64-bit value
@@ -5235,12 +5358,7 @@ impl PageTableManager {
     }
 
     pub fn translate_addr(&self, addr: VirtAddr) -> Option<PhysAddr> {
-        use x86_64::structures::paging::mapper::TranslateResult;
-
-        match self.mapper.translate(addr) {
-            TranslateResult::Mapped { frame, offset, .. } => Some(frame.start_address() + offset),
-            TranslateResult::NotMapped | TranslateResult::InvalidFrameAddress(_) => None,
-        }
+        self.translate_with_flags(addr).map(|(phys, _)| phys)
     }
 
     /// 转换虚拟地址到物理地址并返回页表标志
@@ -5248,6 +5366,13 @@ impl PageTableManager {
         use x86_64::structures::paging::mapper::TranslateResult;
 
         match self.mapper.translate(addr) {
+            // The mapper treats any nonzero final slot as mapped. A
+            // reservation is never a translation to physical page zero.
+            TranslateResult::Mapped { frame, flags, .. }
+                if flags.bits() == MOVE_RESERVATION && frame.start_address().as_u64() == 0 =>
+            {
+                None
+            }
             TranslateResult::Mapped {
                 frame,
                 offset,
@@ -9303,6 +9428,127 @@ mod tests {
         );
         assert_eq!(sup_err, Err((0, Ok(MapError::KernelOwned))));
         assert_eq!(sup_called, 0);
+    }
+
+    #[test]
+    fn mremap_reservations_never_alias_and_cancel_on_partial_failure() {
+        let mut arena = HostedPtArena::new();
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 6,
+        };
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        // Destination straddles a PT boundary. Exhaust the staged frames
+        // immediately after the first reservation, as a late failure would.
+        let src = VirtAddr::new(0x10_000);
+        let dst = VirtAddr::new(0x3f_f000);
+        let swap = encode_swap_pte(18, 357, true, true, false);
+        unsafe {
+            for i in 0u64..2 {
+                mgr.write_raw_user_pte_alloc_no_flush(src + i * 4096u64, swap, &mut alloc)
+                    .unwrap();
+            }
+            mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc)
+                .unwrap();
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(MOVE_RESERVATION));
+            assert_eq!(mgr.translate_page_4k(Page::containing_address(dst)), None);
+            assert_eq!(mgr.translate_with_flags(dst), None);
+            assert!(mgr.inspect_user_leaf(dst).is_none());
+            assert_eq!(mgr.translate_addr(dst), None);
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src + 4096u64, dst + 4096u64, false, &mut alloc),
+                Err(MapError::FrameAllocationFailed)
+            );
+            assert!(mgr.cancel_user_move_no_flush(dst));
+            assert!(!mgr.cancel_user_move_no_flush(dst));
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(0));
+            assert_eq!(mgr.read_raw_user_pte(src), Some(swap));
+            assert_eq!(mgr.read_raw_user_pte(src + 4096u64), Some(swap));
+
+            // The failing slot is neither overwritten nor cleared by rollback.
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src, src + 4096u64, false, &mut alloc),
+                Err(MapError::PageAlreadyMapped)
+            );
+            assert!(!mgr.cancel_user_move_no_flush(src + 4096u64));
+            assert_eq!(mgr.read_raw_user_pte(src + 4096u64), Some(swap));
+            mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc)
+                .unwrap();
+            assert!(mgr.commit_user_move_no_flush(src, dst, false));
+            assert_eq!(mgr.read_raw_user_pte(src), Some(0));
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(swap));
+            assert!(!mgr.commit_user_move_no_flush(src, dst, false));
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(swap));
+        }
+    }
+
+    #[test]
+    fn mremap_reloads_cow_leaf_and_preserves_write_barriers() {
+        use PageTableFlags as F;
+        let mut arena = HostedPtArena::new();
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 10,
+        };
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let src = VirtAddr::new(0xb0_000);
+        let dst = src + 4096u64; // distinct slots in the very same PT
+        let flags = F::PRESENT | F::USER_ACCESSIBLE | F::NO_EXECUTE;
+        let original = 0x3c10_0000 | (flags | F::BIT_9).bits();
+        unsafe {
+            for barrier in [F::empty(), F::BIT_9, F::BIT_10, PTE_SWAP_WP] {
+                mgr.write_raw_user_pte_alloc_no_flush(src, original, &mut alloc)
+                    .unwrap();
+                mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc)
+                    .unwrap();
+                assert_eq!(mgr.translate_addr(dst), None);
+                // Simulate a COW resolution under another PT lock hold.
+                let latest = 0x3c20_0000 | (flags | barrier | PTE_UFFD_WP).bits();
+                mgr.write_raw_user_pte_no_flush(src, latest).unwrap();
+                assert!(mgr.commit_user_move_no_flush(src, dst, true));
+                assert_eq!(mgr.read_raw_user_pte(src), Some(0));
+                let expected = (latest & !PTE_UFFD_WP.bits())
+                    | if barrier.is_empty() {
+                        F::WRITABLE.bits()
+                    } else {
+                        0
+                    };
+                assert_eq!(mgr.read_raw_user_pte(dst), Some(expected));
+                assert_eq!(
+                    crate::rmap::rmap_lookup_flags(
+                        0x3c20_0000,
+                        mgr.root_phys(),
+                        src.as_u64() as usize
+                    ),
+                    None
+                );
+                assert_eq!(
+                    crate::rmap::rmap_lookup_flags(
+                        0x3c20_0000,
+                        mgr.root_phys(),
+                        dst.as_u64() as usize
+                    ),
+                    Some(crate::rmap::RMAP_FLAG_ANON)
+                );
+                mgr.write_raw_user_pte_no_flush(dst, 0).unwrap();
+            }
+            mgr.reserve_user_move_no_flush(src, dst, true, &mut alloc)
+                .unwrap();
+            assert_eq!(mgr.read_raw_user_pte(dst), Some(0));
+            assert!(!mgr.commit_user_move_no_flush(src, dst, true));
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc),
+                Err(MapError::InvalidRange)
+            );
+            // An occupied, nonpresent retained frame is never a lazy hole.
+            mgr.write_raw_user_pte_no_flush(src, 0x3c30_0000 | F::NO_EXECUTE.bits())
+                .unwrap();
+            assert_eq!(
+                mgr.reserve_user_move_no_flush(src, dst, true, &mut alloc),
+                Err(MapError::InvalidRange)
+            );
+            mgr.write_raw_user_pte_no_flush(src, 0).unwrap();
+        }
     }
 
     #[test]
