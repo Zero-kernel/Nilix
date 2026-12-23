@@ -262,15 +262,10 @@ const BOOT_METADATA_RESERVATIONS: usize = 3;
 // the heap-stats path reference it), so only the global registration is gated.
 // The kernel build never enables `host_harness`, so its allocator is unchanged.
 //
-// R4: the global registration is the `InstrumentedKernelHeap` ZST shim
-// below (not `ALLOCATOR` directly) so every allocation updates the monotone
-// `HEAP_PEAK_USED_BYTES` high-water under the SAME lock it already takes.
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// R4: monotone high-water of normal-arena USED bytes
-/// (`early_used + slab_live`), updated on every allocation. Normal arena only;
-/// excludes the emergency arena.
-static HEAP_PEAK_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Peak before the switch to the slab allocator.
+static EARLY_PEAK_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Live used bytes currently held inside the early boot `ALLOCATOR`
 /// (`PML4[511]/PDPT[510]`). Updated inside `ALLOCATOR`'s lock so post-boot
@@ -312,13 +307,7 @@ unsafe impl GlobalAlloc for InstrumentedKernelHeap {
         if crate::slab::is_active() {
             let early_used = EARLY_USED_BYTES.load(Ordering::Acquire);
             match crate::slab::alloc(layout, early_used) {
-                Some(ptr) => {
-                    let used = early_used.saturating_add(crate::slab::live_bytes());
-                    if used > HEAP_PEAK_USED_BYTES.load(Ordering::Relaxed) {
-                        HEAP_PEAK_USED_BYTES.fetch_max(used, Ordering::Relaxed);
-                    }
-                    ptr.as_ptr()
-                }
+                Some(ptr) => ptr.as_ptr(),
                 None => core::ptr::null_mut(),
             }
         } else {
@@ -326,7 +315,7 @@ unsafe impl GlobalAlloc for InstrumentedKernelHeap {
                 Ok(ptr) => {
                     let used = NORMAL_HEAP_SIZE_BYTES.saturating_sub(heap.free());
                     EARLY_USED_BYTES.store(used, Ordering::Release);
-                    HEAP_PEAK_USED_BYTES.fetch_max(used, Ordering::Relaxed);
+                    EARLY_PEAK_USED_BYTES.fetch_max(used, Ordering::Relaxed);
                     ptr.as_ptr()
                 }
                 Err(_) => core::ptr::null_mut(),
@@ -2610,13 +2599,15 @@ pub fn reclaim_slab_caches_budgeted(max_pages: usize) -> usize {
     crate::slab::reclaim_empty_slabs_budgeted(max_pages)
 }
 
-/// R4: monotone peak of normal-arena USED bytes since allocator init.
-/// Normal arena only; excludes the emergency arena. The first real peak evidence
-/// for the boot-path residual (R4) — the integration checkpoint logs it as the
-/// calibration source and asserts it under `BOOT_PEAK_USED_MAX_BYTES`.
+/// Conservative high-water mark for the normal arena, excluding emergency memory.
+/// After slab activation, includes outstanding CPU credits and concurrent
+/// reservations. The boot checkpoint applies the same ceiling to this bound.
+/// Use `heap_free_bytes` for current usage net of unused credits.
 #[inline]
 pub fn heap_peak_used_bytes() -> usize {
-    HEAP_PEAK_USED_BYTES.load(Ordering::Relaxed)
+    EARLY_PEAK_USED_BYTES
+        .load(Ordering::Relaxed)
+        .max(crate::slab::peak_reserved_bytes())
 }
 
 /// Free bytes in the physically isolated emergency arena.

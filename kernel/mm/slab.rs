@@ -655,6 +655,15 @@ impl CpuSlab {
 const SLAB_CPU_CREDIT_CHUNK: usize = 16 * 1024;
 const SLAB_CPU_CREDIT_MAX: usize = 32 * 1024;
 
+/// Diagnostics can read a credit without invalidating the local hit counters.
+#[repr(align(64))]
+struct SlabCredit(AtomicUsize);
+
+enum LiveReservation {
+    Local,
+    Global(usize),
+}
+
 /// Cache-line-isolated bank of per-class active slabs and local accounting
 /// counters for a single CPU (eliminates cross-CPU false sharing and global
 /// counter cache-line bouncing on the fast path).
@@ -663,7 +672,7 @@ struct PerCpuSlabBank {
     classes: [Mutex<CpuSlab>; SLAB_CLASS_COUNT],
     alloc_hits: AtomicUsize,
     free_hits: AtomicUsize,
-    credit_bytes: AtomicUsize,
+    credit_bytes: SlabCredit,
     class_live_delta: [AtomicIsize; SLAB_CLASS_COUNT],
 }
 
@@ -673,7 +682,7 @@ impl PerCpuSlabBank {
             classes: [const { Mutex::new(CpuSlab::new()) }; SLAB_CLASS_COUNT],
             alloc_hits: AtomicUsize::new(0),
             free_hits: AtomicUsize::new(0),
-            credit_bytes: AtomicUsize::new(0),
+            credit_bytes: SlabCredit(AtomicUsize::new(0)),
             class_live_delta: [const { AtomicIsize::new(0) }; SLAB_CLASS_COUNT],
         }
     }
@@ -712,6 +721,11 @@ pub struct SlabHeap<B: PageBackend> {
     /// per-CPU `credit_bytes`). `live_bytes()` subtracts unspent credits so
     /// external reporting remains exact while fast-path alloc/dealloc stays local.
     live_bytes: AtomicUsize,
+    /// High-water mark including early boot allocations and outstanding
+    /// CPU credits. Only global reservations can increase it.
+    peak_reserved_bytes: AtomicUsize,
+    #[cfg(all(test, feature = "host_harness"))]
+    diagnostic_credit_reads: AtomicUsize,
     large_live_bytes: AtomicUsize,
     backing_pages: AtomicUsize,
     reclaimed_pages: AtomicUsize,
@@ -729,6 +743,9 @@ impl<B: PageBackend> SlabHeap<B> {
             active: AtomicBool::new(false),
             capacity_bytes: AtomicUsize::new(0),
             live_bytes: AtomicUsize::new(0),
+            peak_reserved_bytes: AtomicUsize::new(0),
+            #[cfg(all(test, feature = "host_harness"))]
+            diagnostic_credit_reads: AtomicUsize::new(0),
             large_live_bytes: AtomicUsize::new(0),
             backing_pages: AtomicUsize::new(0),
             reclaimed_pages: AtomicUsize::new(0),
@@ -760,7 +777,9 @@ impl<B: PageBackend> SlabHeap<B> {
         let reserved = self.live_bytes.load(Ordering::Acquire);
         let mut credits = 0usize;
         for bank in &self.per_cpu {
-            credits = credits.saturating_add(bank.credit_bytes.load(Ordering::Acquire));
+            #[cfg(all(test, feature = "host_harness"))]
+            self.diagnostic_credit_reads.fetch_add(1, Ordering::Relaxed);
+            credits = credits.saturating_add(bank.credit_bytes.0.load(Ordering::Acquire));
         }
         reserved.saturating_sub(credits)
     }
@@ -775,7 +794,7 @@ impl<B: PageBackend> SlabHeap<B> {
     fn drain_all_cpu_credits(&self) {
         let mut reclaimed = 0usize;
         for bank in &self.per_cpu {
-            let c = bank.credit_bytes.swap(0, Ordering::AcqRel);
+            let c = bank.credit_bytes.0.swap(0, Ordering::AcqRel);
             reclaimed = reclaimed.saturating_add(c);
         }
         if reclaimed > 0 {
@@ -789,18 +808,14 @@ impl<B: PageBackend> SlabHeap<B> {
         }
     }
 
-    fn try_reserve_global(&self, bytes: usize, early_used_bytes: usize) -> bool {
+    fn try_reserve_global(&self, bytes: usize, early_used_bytes: usize) -> Option<LiveReservation> {
         let cap = self.capacity_bytes.load(Ordering::Acquire);
         let mut cur = self.live_bytes.load(Ordering::Acquire);
         loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return false;
-            };
-            let Some(total) = next.checked_add(early_used_bytes) else {
-                return false;
-            };
+            let next = cur.checked_add(bytes)?;
+            let total = next.checked_add(early_used_bytes)?;
             if total > cap {
-                return false;
+                return None;
             }
             match self.live_bytes.compare_exchange_weak(
                 cur,
@@ -808,8 +823,17 @@ impl<B: PageBackend> SlabHeap<B> {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return Some(LiveReservation::Global(total)),
                 Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[inline]
+    fn record_peak(&self, reservation: LiveReservation) {
+        if let LiveReservation::Global(total) = reservation {
+            if total > self.peak_reserved_bytes.load(Ordering::Relaxed) {
+                self.peak_reserved_bytes.fetch_max(total, Ordering::Relaxed);
             }
         }
     }
@@ -817,9 +841,9 @@ impl<B: PageBackend> SlabHeap<B> {
     /// Reserve `bytes` against the runtime normal-heap cap (accounting for
     /// `early_used_bytes` still live in the boot `linked_list_allocator`),
     /// drawing from this CPU's local pre-reserved credit on the fast path.
-    fn try_reserve_live(&self, bytes: usize, early_used_bytes: usize) -> bool {
+    fn try_reserve_live(&self, bytes: usize, early_used_bytes: usize) -> Option<LiveReservation> {
         let cpu = current_slab_cpu();
-        let credit = &self.per_cpu[cpu].credit_bytes;
+        let credit = &self.per_cpu[cpu].credit_bytes.0;
 
         if bytes <= SLAB_CPU_CREDIT_MAX {
             let mut cur = credit.load(Ordering::Acquire);
@@ -830,23 +854,25 @@ impl<B: PageBackend> SlabHeap<B> {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => return true,
+                    Ok(_) => return Some(LiveReservation::Local),
                     Err(observed) => cur = observed,
                 }
             }
             // Refill a batch credit chunk from global `live_bytes` when possible.
-            if bytes < SLAB_CPU_CREDIT_CHUNK
-                && self.try_reserve_global(SLAB_CPU_CREDIT_CHUNK, early_used_bytes)
-            {
-                credit.fetch_add(SLAB_CPU_CREDIT_CHUNK - bytes, Ordering::AcqRel);
-                return true;
+            if bytes < SLAB_CPU_CREDIT_CHUNK {
+                if let Some(reservation) =
+                    self.try_reserve_global(SLAB_CPU_CREDIT_CHUNK, early_used_bytes)
+                {
+                    credit.fetch_add(SLAB_CPU_CREDIT_CHUNK - bytes, Ordering::AcqRel);
+                    return Some(reservation);
+                }
             }
         }
 
-        if self.try_reserve_global(bytes, early_used_bytes) {
-            return true;
+        if let Some(reservation) = self.try_reserve_global(bytes, early_used_bytes) {
+            return Some(reservation);
         }
-        // Near cap: reclaim unspent credits from all CPUs and retry exact `bytes`.
+        // Near cap: reclaim unspent credits from all CPUs and retry exact bytes.
         self.drain_all_cpu_credits();
         self.try_reserve_global(bytes, early_used_bytes)
     }
@@ -854,7 +880,7 @@ impl<B: PageBackend> SlabHeap<B> {
     fn release_live(&self, bytes: usize) {
         if bytes <= SLAB_CPU_CREDIT_CHUNK {
             let cpu = current_slab_cpu();
-            let credit = &self.per_cpu[cpu].credit_bytes;
+            let credit = &self.per_cpu[cpu].credit_bytes.0;
             let prev = credit.fetch_add(bytes, Ordering::AcqRel);
             if prev.saturating_add(bytes) > SLAB_CPU_CREDIT_MAX {
                 // Flush one chunk back to global `live_bytes`.
@@ -1000,9 +1026,9 @@ impl<B: PageBackend> SlabHeap<B> {
 
         if let Some(class_idx) = slab_class_index(layout) {
             let spec = SLAB_CLASSES[class_idx];
-            if !self.try_reserve_live(spec.slot_size, early_used_bytes) {
-                return None;
-            }
+            let reservation = self.try_reserve_live(spec.slot_size, early_used_bytes)?;
+            // Small reservations survive a failed refill as local credit.
+            self.record_peak(reservation);
 
             // Fast + medium path under `CpuSlab[cpu][class]` (and `SlabBin` only
             // when the active slab is missing or full).
@@ -1060,10 +1086,14 @@ impl<B: PageBackend> SlabHeap<B> {
         } else {
             let (raw_pages, buddy_pages) = large_alloc_pages(layout)?;
             let logical_bytes = raw_pages * SLAB_PAGE_SIZE;
-            if !self.try_reserve_live(logical_bytes, early_used_bytes) {
-                return None;
+            let reservation = self.try_reserve_live(logical_bytes, early_used_bytes)?;
+            let page = self.backend.alloc_pages(buddy_pages);
+            // Larger failed reservations go straight back to the global pool.
+            // Do not turn such a failed request into a new usage peak.
+            if page.is_some() || logical_bytes <= SLAB_CPU_CREDIT_CHUNK {
+                self.record_peak(reservation);
             }
-            let Some(ptr) = self.backend.alloc_pages(buddy_pages) else {
+            let Some(ptr) = page else {
                 self.release_live(logical_bytes);
                 return None;
             };
@@ -1370,6 +1400,11 @@ pub fn is_active() -> bool {
 #[inline]
 pub fn live_bytes() -> usize {
     KERNEL_SLAB.live_bytes()
+}
+
+#[inline]
+pub(crate) fn peak_reserved_bytes() -> usize {
+    KERNEL_SLAB.peak_reserved_bytes.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -1811,6 +1846,54 @@ mod tests {
         assert_eq!(heap.backing_pages(), 0);
         assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
         TEST_SLAB_CPU_ID.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn slab_peak_does_not_scan_other_cpus_on_credit_hits() {
+        let heap = SlabHeap::new(HostPageBackend::new());
+        let early = 8192;
+        let cap = early + 8 * SLAB_CPU_CREDIT_CHUNK;
+        heap.activate(cap);
+        let layout = Layout::from_size_align(64, 64).unwrap();
+        let mut ptrs = Vec::new();
+        for cpu in 0..2 {
+            TEST_SLAB_CPU_ID.with(|c| c.set(cpu));
+            ptrs.push(heap.alloc(layout, early).unwrap());
+            let before = heap.diagnostic_credit_reads.load(Ordering::Relaxed);
+            for _ in 0..64 {
+                ptrs.push(heap.alloc(layout, early).unwrap());
+            }
+            let reads = heap.diagnostic_credit_reads.load(Ordering::Relaxed) - before;
+            assert_eq!(reads, 0, "credit-bank reads on 64 local hits");
+        }
+        let peak = heap.peak_reserved_bytes.load(Ordering::Relaxed);
+        let expected = early + ptrs.len() * layout.size();
+        assert!((expected..=expected + 2 * SLAB_CPU_CREDIT_MAX).contains(&peak));
+        assert_eq!(heap.live_bytes(), expected - early);
+        assert_eq!(
+            heap.diagnostic_credit_reads.load(Ordering::Relaxed),
+            MAX_SLAB_CPUS
+        );
+        let large = Layout::from_size_align(64 * 1024, 4096).unwrap();
+        heap.backend.fail_alloc.store(true, Ordering::Release);
+        assert!(heap.alloc(large, early).is_none());
+        assert_eq!(heap.peak_reserved_bytes.load(Ordering::Relaxed), peak);
+        heap.backend.fail_alloc.store(false, Ordering::Release);
+        let data = heap.alloc(large, early).unwrap();
+        let high = heap.peak_reserved_bytes.load(Ordering::Relaxed);
+        assert!(high >= expected + large.size() && high <= cap);
+        assert!(heap.alloc(large, early).is_none());
+        assert_eq!(heap.peak_reserved_bytes.load(Ordering::Relaxed), high);
+        unsafe {
+            heap.dealloc(data.as_ptr(), large);
+            for ptr in ptrs {
+                heap.dealloc(ptr.as_ptr(), layout);
+            }
+        }
+        TEST_SLAB_CPU_ID.with(|c| c.set(0));
+        assert_eq!(heap.live_bytes(), 0);
+        assert_eq!(heap.peak_reserved_bytes.load(Ordering::Relaxed), high);
+        heap.reclaim_empty_slabs();
     }
 
     #[test]
