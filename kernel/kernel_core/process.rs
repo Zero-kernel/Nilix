@@ -1245,6 +1245,19 @@ pub trait FileOps: Send + Sync {
         None
     }
 
+    /// Nonzero for fallback descriptors that need a single `write_file` call
+    /// for short vectored writes. Called under the process lock, without I/O.
+    fn atomic_write_limit(&self) -> usize {
+        0
+    }
+
+    /// Non-atomic write variant for vectored writes whose total length exceeds
+    /// [`Self::atomic_write_limit`], so individual chunks preserve partial-progress
+    /// semantics instead of re-applying `PIPE_BUF` atomicity per iovec.
+    fn write_file_nonatomic(&self, data: &[u8]) -> Option<Result<usize, SyscallError>> {
+        self.write_file(data)
+    }
+
     /// Return `true` when this descriptor implements [`Self::write_file`].
     /// Callers skip allocating/copying a staging buffer when `false` (routing
     /// descriptors such as `eventfd` directly to `sys_write` without touching
@@ -1416,6 +1429,40 @@ pub trait MmapFileBacking: Send + Sync {
         true
     }
 
+    /// Opt in to shared page-cache faults. Serializes publication of a
+    /// shared PTE with revoking aliases before an inode releases storage.
+    fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        None
+    }
+
+    /// Validate EOF and admit storage with the fault lock held and no MM locks.
+    /// Returns `Ok(true)` when this call newly allocated a provisional sparse
+    /// backing page that must be finalized via [`Self::finish_shared_fault`].
+    fn prepare_shared_fault(&self, _index: u64) -> Result<bool, SyscallError> {
+        Err(SyscallError::EOPNOTSUPP)
+    }
+
+    /// Read-only precheck validating EOF and available storage headroom for
+    /// `[start_page, start_page + page_count)` before `mlock` / `MCL_FUTURE`
+    /// prefaults it, without charging storage up front.
+    fn check_shared_fault_range(
+        &self,
+        _start_page: u64,
+        _page_count: usize,
+    ) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
+    /// Finalize a provisional sparse backing page newly allocated by
+    /// `prepare_shared_fault`: `commit == true` commits it; `commit == false`
+    /// rolls it back unless a concurrent write/fallocate already claimed it.
+    fn finish_shared_fault(&self, _index: u64, _commit: bool) {}
+
+    /// Remove a complete byte range, including untouched sparse mapping slots.
+    fn remove_shared_range(&self, _offset: u64, _len: u64) -> Result<(), SyscallError> {
+        Err(SyscallError::EOPNOTSUPP)
+    }
+
     /// Load or fetch the shared `PageCacheEntry` backing `page_index`.
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
         let _ = page_index;
@@ -1475,7 +1522,7 @@ pub trait MmapFileBacking: Send + Sync {
 
 /// Pinned `PageCacheEntry` slots owned by a `MAP_SHARED` file mapping.
 ///
-/// Each `Some(entry)` slot carries one `PAGE_REF_COUNT` owner pin acquired via
+/// Each initialized slot carries one `PAGE_REF_COUNT` owner pin acquired via
 /// `acquire_external_shared_pair` alongside the initial PTE mapping reference.
 /// Shared across `fork()` and VMA boundary splits via `Arc<SharedFilePages>`,
 /// and ALWAYS dropped outside `Process`/`MmState`/`PT_LOCK` AFTER every PTE
@@ -1500,7 +1547,9 @@ pub struct SharedFilePages {
     pub writable: AtomicBool,
     writable_upgrade_state: spin::Mutex<WritableUpgradeState>,
     pub base_file_page: u64,
-    pub pages: Vec<Option<Arc<mm::PageCacheEntry>>>,
+    pub(crate) fault_on_access: bool,
+    pub(crate) registered_cache_id: core::sync::atomic::AtomicU64,
+    pub(crate) pages: Vec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
 }
 
 impl SharedFilePages {
@@ -1514,9 +1563,11 @@ impl SharedFilePages {
         pages
             .try_reserve_exact(page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
-        pages.resize(page_count, None);
+        pages.resize_with(page_count, || spin::Mutex::new(None));
         backing.try_on_shared_mmap_attach(writable)?;
         Ok(Self {
+            fault_on_access: backing.shared_fault_lock().is_some(),
+            registered_cache_id: core::sync::atomic::AtomicU64::new(0),
             backing,
             writable: AtomicBool::new(writable),
             writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
@@ -1526,6 +1577,69 @@ impl SharedFilePages {
             base_file_page,
             pages,
         })
+    }
+
+    #[inline]
+    pub(crate) fn slot_get(&self, idx: usize) -> Option<Arc<mm::PageCacheEntry>> {
+        self.pages
+            .get(idx)
+            .and_then(|slot| slot.lock().as_ref().map(Arc::clone))
+    }
+
+    #[inline]
+    pub(crate) fn insert_initial_slot(&self, idx: usize, page: Arc<mm::PageCacheEntry>) {
+        if let Some(slot) = self.pages.get(idx) {
+            *slot.lock() = Some(page);
+        }
+    }
+
+    /// Pin `candidate` into slot `idx` if empty, running `acquire_pin` only on
+    /// insertion. Returns `(pinned_page, inserted_new)`.
+    pub(crate) fn try_pin_slot<E>(
+        &self,
+        idx: usize,
+        candidate: &Arc<mm::PageCacheEntry>,
+        acquire_pin: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(Arc<mm::PageCacheEntry>, bool), E> {
+        let mut guard = self.pages[idx].lock();
+        if let Some(existing) = guard.as_ref() {
+            return Ok((Arc::clone(existing), false));
+        }
+        acquire_pin()?;
+        let pinned = Arc::clone(candidate);
+        *guard = Some(Arc::clone(&pinned));
+        Ok((pinned, true))
+    }
+
+    /// Clear `page` from its slot if still pinned there, releasing its
+    /// `PAGE_REF_COUNT` owner pin and dropping the `Arc<PageCacheEntry>`
+    /// outside the slot lock so hole punch and truncate can reclaim the frame.
+    pub(crate) fn evict_pinned_page(&self, page: &Arc<mm::PageCacheEntry>) -> bool {
+        let Some(slot_idx) = page.index.checked_sub(self.base_file_page) else {
+            return false;
+        };
+        let Some(slot) = self.pages.get(slot_idx as usize) else {
+            return false;
+        };
+        let evicted = {
+            let mut guard = slot.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, page))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(evicted) = evicted {
+            let phys = evicted.physical_address() as usize;
+            let _ = crate::fork::PAGE_REF_COUNT.release(phys);
+            drop(evicted);
+            true
+        } else {
+            false
+        }
     }
 
     /// Return `true` when every in-EOF page of `[file_offset, file_offset + len)`
@@ -1544,13 +1658,27 @@ impl SharedFilePages {
         if end_slot > self.pages.len() {
             return false;
         }
+        if self.fault_on_access {
+            return true;
+        }
         for page_idx in 0..total_pages {
             let page_off = file_offset.saturating_add((page_idx as u64).saturating_mul(0x1000));
-            if page_off < file_size && self.pages[base_slot + page_idx].is_none() {
+            if page_off < file_size && self.pages[base_slot + page_idx].lock().is_none() {
                 return false;
             }
         }
         true
+    }
+
+    pub(crate) fn pins_page(&self, page: &Arc<mm::PageCacheEntry>) -> bool {
+        page.index
+            .checked_sub(self.base_file_page)
+            .and_then(|i| self.pages.get(i as usize))
+            .is_some_and(|slot| {
+                slot.lock()
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, page))
+            })
     }
 
     /// Count materialized `PageCacheEntry` slots intersecting `[file_offset, file_offset + len)`.
@@ -1570,7 +1698,7 @@ impl SharedFilePages {
         let end_slot = (to - region_start) as usize;
         self.pages[start_slot..end_slot]
             .iter()
-            .filter(|slot| slot.is_some())
+            .filter(|slot| slot.lock().is_some())
             .count()
     }
 
@@ -1657,26 +1785,46 @@ impl SharedFilePages {
         if clipped_start >= clipped_end {
             return;
         }
-        const HARVEST_DIRTY_CHUNK_PAGES: usize = 256;
+        const HARVEST_DIRTY_CHUNK_PAGES: usize = 64;
         let mut flushed_any = false;
         let mut va = clipped_start & !0xfff;
         while va < clipped_end {
-            let mut dirty_slots = [0usize; HARVEST_DIRTY_CHUNK_PAGES];
-            let mut dirty_len = 0usize;
+            let chunk_start = va;
             let chunk_end = clipped_end.min(va.saturating_add(HARVEST_DIRTY_CHUNK_PAGES * 0x1000));
+            let chunk_count = (chunk_end - chunk_start) / 0x1000;
+            // Snapshot pinned pages outside IF=0 / PT_LOCK so slot mutexes are
+            // never acquired while page tables are locked.
+            let mut chunk_pages: [Option<Arc<mm::PageCacheEntry>>; HARVEST_DIRTY_CHUNK_PAGES] =
+                core::array::from_fn(|_| None);
+            let mut chunk_phys = [0u64; HARVEST_DIRTY_CHUNK_PAGES];
+            let mut any_pinned = false;
+            for i in 0..chunk_count {
+                let slot_idx = base_slot + (chunk_start - vma_base) / 0x1000 + i;
+                if let Some(page) = self.slot_get(slot_idx) {
+                    chunk_phys[i] = page.physical_address();
+                    chunk_pages[i] = Some(page);
+                    any_pinned = true;
+                }
+            }
+            if !any_pinned {
+                va = chunk_end;
+                continue;
+            }
+            let mut dirty_indices = [0usize; HARVEST_DIRTY_CHUNK_PAGES];
+            let mut dirty_len = 0usize;
 
             let walked = unsafe {
                 mm::page_table::with_user_root_manager(root_phys, |mgr| {
-                    while va < chunk_end {
-                        let slot_idx = base_slot + (va - vma_base) / 0x1000;
-                        if let Some(Some(ref page)) = self.pages.get(slot_idx) {
-                            let vaddr = x86_64::VirtAddr::new(va as u64);
+                    for i in 0..chunk_count {
+                        let cur_va = chunk_start.saturating_add(i * 0x1000);
+                        if chunk_pages[i].is_some() {
+                            let vaddr = x86_64::VirtAddr::new(cur_va as u64);
                             if let Some((phys, flags)) = mgr.translate_with_flags(vaddr) {
-                                if (phys.as_u64() & !0xfff) == page.physical_address()
+                                if (phys.as_u64() & !0xfff) == chunk_phys[i]
                                     && flags
                                         .contains(x86_64::structures::paging::PageTableFlags::DIRTY)
                                 {
-                                    dirty_slots[dirty_len] = slot_idx;
+                                    dirty_indices[dirty_len] = i;
                                     dirty_len += 1;
                                     if clear_dirty {
                                         let p =
@@ -1697,18 +1845,18 @@ impl SharedFilePages {
                                 }
                             }
                         }
-                        va = va.saturating_add(0x1000);
                     }
                 })
             };
+            va = chunk_end;
             if walked.is_none() {
                 break;
             }
 
             // Mark page-cache dirty state outside IF=0 / PT_LOCK so PAGE_CACHE locks
             // never execute with shootdown IPIs masked.
-            for &slot_idx in &dirty_slots[..dirty_len] {
-                if let Some(Some(ref page)) = self.pages.get(slot_idx) {
+            for &idx in &dirty_indices[..dirty_len] {
+                if let Some(ref page) = chunk_pages[idx] {
                     mm::PAGE_CACHE.mark_dirty(page);
                 }
             }
@@ -1748,9 +1896,9 @@ impl SharedFilePages {
         let to = file_page_end.min(region_end);
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
-            if let Some(ref page) = self.pages[slot_idx] {
+            if let Some(page) = self.slot_get(slot_idx) {
                 if force_all || page.is_dirty() {
-                    self.backing.sync_page(page_idx, page, sync_to_disk)?;
+                    self.backing.sync_page(page_idx, &page, sync_to_disk)?;
                 }
             }
             if slot_idx & 63 == 63 {
@@ -1770,16 +1918,21 @@ impl SharedFilePages {
         let region_end = region_start.saturating_add(self.pages.len() as u64);
         let from = file_page_start.max(region_start);
         let to = file_page_end.min(region_end);
+        if self.fault_on_access && from < to {
+            return self
+                .backing
+                .remove_shared_range(from * 4096, (to - from) * 4096);
+        }
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
-            if let Some(ref page) = self.pages[slot_idx] {
+            if let Some(page) = self.slot_get(slot_idx) {
                 let virt =
                     mm::page_table::phys_to_virt(x86_64::PhysAddr::new(page.physical_address()));
                 unsafe {
                     core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 0x1000);
                 }
-                mm::PAGE_CACHE.mark_dirty(page);
-                self.backing.sync_page(page_idx, page, false)?;
+                mm::PAGE_CACHE.mark_dirty(&page);
+                self.backing.sync_page(page_idx, &page, false)?;
             }
         }
         Ok(())
@@ -1801,17 +1954,32 @@ impl SharedFilePages {
         let avail = self.pages.len() - start_slot;
         let count = page_count.min(avail);
         let writable = self.writable.load(Ordering::Acquire);
-        let mut next = Self::try_new(Arc::clone(&self.backing), writable, start_file_page, count)?;
+        let next = Arc::try_new(Self::try_new(
+            Arc::clone(&self.backing),
+            writable,
+            start_file_page,
+            count,
+        )?)
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let _fault_guard = if self.fault_on_access {
+            self.backing.shared_fault_lock().map(|l| l.lock())
+        } else {
+            None
+        };
         for idx in 0..count {
-            if let Some(ref page) = self.pages[start_slot + idx] {
+            if let Some(page) = self.slot_get(start_slot + idx) {
+                if next.fault_on_access {
+                    crate::fork::register_fault_shared_pages(&next, page.inode_id)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[idx] = Some(Arc::clone(page));
+                *next.pages[idx].lock() = Some(page);
             }
         }
-        Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
+        Ok(next)
     }
 
     /// Build a new `SharedFilePages` retaining the first `prefix_pages` slots
@@ -1829,41 +1997,59 @@ impl SharedFilePages {
             .checked_add(tail.pages.len())
             .ok_or(SyscallError::ENOMEM)?;
         let writable = self.writable.load(Ordering::Acquire);
-        let mut next = Self::try_new(
+        let next = Arc::try_new(Self::try_new(
             Arc::clone(&self.backing),
             writable,
             self.base_file_page,
             total,
-        )?;
-        for (idx, slot) in self.pages.iter().enumerate() {
-            if let Some(ref page) = slot {
+        )?)
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let _fault_guard = if self.fault_on_access {
+            self.backing.shared_fault_lock().map(|l| l.lock())
+        } else {
+            None
+        };
+        for idx in 0..self.pages.len() {
+            if let Some(page) = self.slot_get(idx) {
+                if next.fault_on_access {
+                    crate::fork::register_fault_shared_pages(&next, page.inode_id)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[idx] = Some(Arc::clone(page));
+                *next.pages[idx].lock() = Some(page);
             }
         }
         let base_off = self.pages.len();
-        for (idx, slot) in tail.pages.iter().enumerate() {
-            if let Some(ref page) = slot {
+        for idx in 0..tail.pages.len() {
+            if let Some(page) = tail.slot_get(idx) {
+                if next.fault_on_access {
+                    crate::fork::register_fault_shared_pages(&next, page.inode_id)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[base_off + idx] = Some(Arc::clone(page));
+                *next.pages[base_off + idx].lock() = Some(page);
             }
         }
-        Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
+        Ok(next)
     }
 }
 
 impl Drop for SharedFilePages {
     fn drop(&mut self) {
+        let cache_id = self.registered_cache_id.load(Ordering::Acquire);
+        if cache_id != 0 {
+            crate::fork::unregister_fault_shared_pages(cache_id);
+        }
         let was_writable = self.writable.load(Ordering::Acquire);
         if was_writable {
             for (idx, slot) in self.pages.iter().enumerate() {
-                if let Some(ref page) = slot {
+                if let Some(ref page) = *slot.lock() {
                     if page.is_dirty() {
                         let page_idx = self.base_file_page.saturating_add(idx as u64);
                         let _ = self.backing.sync_page(page_idx, page, false);
@@ -1875,7 +2061,7 @@ impl Drop for SharedFilePages {
             }
         }
         for slot in self.pages.drain(..) {
-            if let Some(page) = slot {
+            if let Some(page) = slot.into_inner() {
                 let phys_addr = page.physical_address() as usize;
                 let _ = crate::fork::PAGE_REF_COUNT.release(phys_addr);
                 drop(page);
@@ -2185,6 +2371,18 @@ pub struct FileMmapRegion {
 }
 
 impl FileMmapRegion {
+    /// Legacy shared demand mappings use private read-only frames. Opt-in
+    /// mappings instead fault shared cache pages, including on writes.
+    pub(crate) fn can_fault_file(&self, write: bool) -> bool {
+        if !self.shared {
+            return self.is_demand_paged();
+        }
+        match &self.shared_pages {
+            None => !write,
+            Some(pages) => pages.fault_on_access && (!write || pages.is_writable()),
+        }
+    }
+
     /// Construct a new `FileMmapRegion`, updating `ACTIVE_DEMAND_FILE_REGIONS`
     /// when `demand_paged` is enabled.
     pub fn new(
@@ -3749,6 +3947,11 @@ pub struct MmState {
     /// and VMA splits preserve exact process-wide resident counts without walking PTs.
     pub private_file_resident_pages: u32,
 
+    /// Materialized 4 KiB page count in THIS address space across `fault_on_access`
+    /// `MAP_SHARED` file VMAs (`SharedFilePages::fault_on_access`). Tracked per-MM
+    /// so faults in a forked sibling or revoked aliases never inflate RSS here.
+    pub shared_fault_resident_pages: u32,
+
     /// Total bytes of VMAs currently pinned with `mlock()`/`mlockall()`.
     /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
     pub locked_vm_bytes: u64,
@@ -5301,6 +5504,7 @@ impl MmState {
             lazy_anon_resident_bytes: 0,
             hiwater_rss_kb: 0,
             private_file_resident_pages: 0,
+            shared_fault_resident_pages: 0,
             locked_vm_bytes: 0,
             mlockall_flags: 0,
             membarrier_state: 0,
@@ -5567,11 +5771,7 @@ impl MmState {
                     .mmap_regions
                     .get(&base)
                     .is_some_and(|e| e.is_prot_none())
-                && if fr.shared {
-                    fr.shared_pages.is_none()
-                } else {
-                    fr.is_demand_paged()
-                }
+                && fr.can_fault_file(false)
         })
     }
 
@@ -5596,11 +5796,7 @@ impl MmState {
                     .mmap_regions
                     .get(&base)
                     .is_some_and(|e| e.is_prot_none())
-                && if fr.shared {
-                    fr.shared_pages.is_none()
-                } else {
-                    fr.is_demand_paged()
-                };
+                && fr.can_fault_file(false);
             if demand_eligible && fr.len > 0 {
                 additional = additional
                     .checked_add(Self::shared_pt_bound(base, fr.len).ok_or(())?)
@@ -20259,25 +20455,29 @@ pub fn syscall_entry_prepare(
     };
     let tgid = proc.tgid;
     let (creds, creds_extra) = match proc.credentials.try_read() {
-        Some(c) => (
-            Some(CredentialIds {
-                uid: c.uid,
-                gid: c.gid,
-                euid: c.euid,
-                egid: c.egid,
-            }),
-            Some((
-                c.suid,
-                c.sgid,
-                c.cap_effective,
-                c.cap_permitted,
-                c.cap_inheritable,
-                c.supplementary_groups.is_empty(),
-                !c.setgroups_denied && !proc.user_ns.is_setgroups_denied(),
-                c.fsuid == c.euid,
-                c.fsgid == c.egid,
-            )),
-        ),
+        Some(c) => {
+            let [uid, euid, suid, fsuid] = c.visible_uids(&proc.user_ns);
+            let [gid, egid, sgid, fsgid] = c.visible_gids(&proc.user_ns);
+            (
+                Some(CredentialIds {
+                    uid,
+                    gid,
+                    euid,
+                    egid,
+                }),
+                Some((
+                    suid,
+                    sgid,
+                    c.cap_effective,
+                    c.cap_permitted,
+                    c.cap_inheritable,
+                    c.supplementary_groups.is_empty(),
+                    !c.setgroups_denied && !proc.user_ns.is_setgroups_denied(),
+                    fsuid == euid && c.dac_origins.uid().fs_matches_effective(),
+                    fsgid == egid && c.dac_origins.gid().fs_matches_effective(),
+                )),
+            )
+        }
         None => (None, None),
     };
     let ns_tid_opt = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain);
@@ -21593,6 +21793,253 @@ pub const CAP_AUDIT_READ: u32 = 37;
 pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_VALID_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
 
+/// Inherited IDs keep the single-write map in which they were assigned.
+/// A new user namespace can reuse the same numbers for unrelated IDs.
+/// The namespace chain is immutable. Store the ancestor level plus one
+/// so the current map (None) and root (1) both fit in a single byte.
+type IdSource = Option<core::num::NonZeroU8>;
+const _: () = assert!(crate::MAX_USER_NS_LEVEL < u8::MAX);
+
+fn id_source(ns: &crate::UserNamespace, source: IdSource) -> Option<&crate::UserNamespace> {
+    match source {
+        Some(level) => ns.ancestor_at_level(level.get() - 1),
+        None => Some(ns),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct IdOrigins {
+    real: IdSource,
+    effective: IdSource,
+    saved: IdSource,
+    fs: IdSource,
+}
+
+pub(crate) enum SavedId {
+    Keep,
+    Local,
+    Effective,
+}
+
+impl IdOrigins {
+    fn inherit(&mut self, source: IdSource) {
+        for origin in [
+            &mut self.real,
+            &mut self.effective,
+            &mut self.saved,
+            &mut self.fs,
+        ] {
+            *origin = origin.or(source);
+        }
+    }
+
+    // Only explicit assignments take their input from the current map.
+    // setre*id and exec can also copy the still-inherited effective ID.
+    pub(crate) fn assign(&mut self, real: bool, effective: bool, saved: SavedId) -> bool {
+        let mut changed = false;
+        if real {
+            changed |= self.real.take().is_some();
+        }
+        if effective {
+            changed |= self.effective.take().is_some();
+        }
+        if matches!(saved, SavedId::Local) {
+            changed |= self.saved.take().is_some();
+        }
+        if matches!(saved, SavedId::Effective) {
+            changed |= self.saved != self.effective;
+            self.saved = self.effective;
+        }
+        changed |= self.fs != self.effective;
+        self.fs = self.effective;
+        changed
+    }
+
+    fn needs_exec_reset(&self) -> bool {
+        self.saved != self.effective || self.fs != self.effective
+    }
+
+    #[inline]
+    pub(crate) fn fs_matches_effective(&self) -> bool {
+        self.fs == self.effective
+    }
+
+    pub(crate) fn assign_fs(&mut self) {
+        self.fs = None;
+    }
+}
+
+/// Base-34 packed encoding of 9 `IdSource` slots (`0` = local/None, `1..=33` =
+/// ancestor level + 1, covering `0..=MAX_USER_NS_LEVEL`).
+///
+/// `34^9 = 60_716_992_766_464 <= 2^48 - 1`, so all 9 origins fit in 6 bytes of
+/// existing padding next to `keepcaps` and `setgroups_denied` in `Credentials`,
+/// keeping `SharedCredentials` at 160 bytes within the 1x boot `CoreProcess` budget.
+const DAC_ORIGIN_RADIX: u64 = (crate::MAX_USER_NS_LEVEL as u64) + 2;
+const _: () = assert!((DAC_ORIGIN_RADIX as u128).pow(9) <= (1u128 << 48));
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DacOrigins {
+    packed: [u8; 6],
+}
+
+const _: () = assert!(core::mem::size_of::<DacOrigins>() == 6);
+const _: () = assert!(core::mem::align_of::<DacOrigins>() == 1);
+
+impl DacOrigins {
+    #[inline]
+    fn decode_u64(self) -> u64 {
+        u64::from_le_bytes([
+            self.packed[0],
+            self.packed[1],
+            self.packed[2],
+            self.packed[3],
+            self.packed[4],
+            self.packed[5],
+            0,
+            0,
+        ])
+    }
+
+    #[inline]
+    fn encode_u64(v: u64) -> Self {
+        let b = v.to_le_bytes();
+        debug_assert_eq!(b[6], 0);
+        debug_assert_eq!(b[7], 0);
+        Self {
+            packed: [b[0], b[1], b[2], b[3], b[4], b[5]],
+        }
+    }
+
+    #[inline]
+    fn unpack(self) -> (IdOrigins, IdOrigins, IdSource) {
+        if self.packed == [0; 6] {
+            return (IdOrigins::default(), IdOrigins::default(), None);
+        }
+        let mut v = self.decode_u64();
+        let mut next = || {
+            let digit = (v % DAC_ORIGIN_RADIX) as u8;
+            v /= DAC_ORIGIN_RADIX;
+            core::num::NonZeroU8::new(digit)
+        };
+        let uid = IdOrigins {
+            real: next(),
+            effective: next(),
+            saved: next(),
+            fs: next(),
+        };
+        let gid = IdOrigins {
+            real: next(),
+            effective: next(),
+            saved: next(),
+            fs: next(),
+        };
+        let groups = next();
+        (uid, gid, groups)
+    }
+
+    #[inline]
+    fn pack(uid: IdOrigins, gid: IdOrigins, groups: IdSource) -> Self {
+        let digits = [
+            uid.real,
+            uid.effective,
+            uid.saved,
+            uid.fs,
+            gid.real,
+            gid.effective,
+            gid.saved,
+            gid.fs,
+            groups,
+        ];
+        if digits.iter().all(Option::is_none) {
+            return Self::default();
+        }
+        let mut v = 0u64;
+        for &d in digits.iter().rev() {
+            let digit = d.map_or(0, core::num::NonZeroU8::get) as u64;
+            debug_assert!(digit < DAC_ORIGIN_RADIX);
+            v = v * DAC_ORIGIN_RADIX + digit.min(DAC_ORIGIN_RADIX - 1);
+        }
+        Self::encode_u64(v)
+    }
+
+    #[inline]
+    pub(crate) fn uid(self) -> IdOrigins {
+        self.unpack().0
+    }
+
+    #[inline]
+    pub(crate) fn gid(self) -> IdOrigins {
+        self.unpack().1
+    }
+
+    #[inline]
+    pub(crate) fn groups(self) -> IdSource {
+        self.unpack().2
+    }
+
+    #[inline]
+    pub(crate) fn set_uid(&mut self, uid: IdOrigins) {
+        let (_, gid, groups) = self.unpack();
+        *self = Self::pack(uid, gid, groups);
+    }
+
+    #[inline]
+    pub(crate) fn clear_groups(&mut self) {
+        if self.packed != [0; 6] {
+            let (uid, gid, _) = self.unpack();
+            *self = Self::pack(uid, gid, None);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inherit(&mut self, source: IdSource) {
+        let (mut uid, mut gid, mut groups) = self.unpack();
+        uid.inherit(source);
+        gid.inherit(source);
+        groups = groups.or(source);
+        *self = Self::pack(uid, gid, groups);
+    }
+
+    #[inline]
+    pub(crate) fn assign_uid(&mut self, real: bool, effective: bool, saved: SavedId) -> bool {
+        let (mut uid, gid, groups) = self.unpack();
+        let changed = uid.assign(real, effective, saved);
+        if changed {
+            *self = Self::pack(uid, gid, groups);
+        }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn assign_gid(&mut self, real: bool, effective: bool, saved: SavedId) -> bool {
+        let (uid, mut gid, groups) = self.unpack();
+        let changed = gid.assign(real, effective, saved);
+        if changed {
+            *self = Self::pack(uid, gid, groups);
+        }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn assign_fsuid(&mut self) {
+        if self.packed != [0; 6] {
+            let (mut uid, gid, groups) = self.unpack();
+            uid.assign_fs();
+            *self = Self::pack(uid, gid, groups);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn assign_fsgid(&mut self) {
+        if self.packed != [0; 6] {
+            let (uid, mut gid, groups) = self.unpack();
+            gid.assign_fs();
+            *self = Self::pack(uid, gid, groups);
+        }
+    }
+}
+
 /// 进程凭证结构
 #[derive(Debug)]
 pub struct Credentials {
@@ -21619,6 +22066,7 @@ pub struct Credentials {
     /// Sticky `/proc/<pid>/setgroups` = "deny" flag (required for unprivileged userns `gid_map`).
     pub setgroups_denied: bool,
     pub supplementary_groups: AdmittedVec<u32>,
+    pub(crate) dac_origins: DacOrigins,
 }
 
 impl Credentials {
@@ -21643,6 +22091,7 @@ impl Credentials {
             keepcaps: false,
             setgroups_denied: false,
             supplementary_groups: AdmittedVec::new(HeapClass::CoreProcess),
+            dac_origins: DacOrigins::default(),
         }
     }
 
@@ -21667,8 +22116,124 @@ impl Credentials {
             cap_ambient: src.cap_ambient,
             keepcaps: src.keepcaps,
             setgroups_denied: src.setgroups_denied,
+            dac_origins: src.dac_origins,
             supplementary_groups,
         })
+    }
+
+    /// Called only on private clone credentials or under the unshare writer.
+    pub fn inherit_dac_ids(&mut self, source: &crate::UserNamespace) {
+        let level = core::num::NonZeroU8::new(source.level().min(crate::MAX_USER_NS_LEVEL) + 1);
+        self.dac_origins.inherit(level);
+    }
+
+    pub fn host_real_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
+        let (uid, gid, _) = self.dac_origins.unpack();
+        (
+            id_source(ns, uid.real).and_then(|s| s.map_uid_from_ns(self.uid)),
+            id_source(ns, gid.real).and_then(|s| s.map_gid_from_ns(self.gid)),
+        )
+    }
+
+    pub fn host_effective_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
+        let (uid, gid, _) = self.dac_origins.unpack();
+        (
+            id_source(ns, uid.effective).and_then(|s| s.map_uid_from_ns(self.euid)),
+            id_source(ns, gid.effective).and_then(|s| s.map_gid_from_ns(self.egid)),
+        )
+    }
+
+    pub fn host_fs_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
+        let (uid, gid, _) = self.dac_origins.unpack();
+        (
+            id_source(ns, uid.fs).and_then(|s| s.map_uid_from_ns(self.fsuid)),
+            id_source(ns, gid.fs).and_then(|s| s.map_gid_from_ns(self.fsgid)),
+        )
+    }
+
+    pub(crate) fn needs_exec_id_reset(&self) -> bool {
+        let (uid, gid, _) = self.dac_origins.unpack();
+        self.suid != self.euid
+            || self.fsuid != self.euid
+            || self.sgid != self.egid
+            || self.fsgid != self.egid
+            || uid.needs_exec_reset()
+            || gid.needs_exec_reset()
+    }
+
+    pub(crate) fn namespace_owner(&self, ns: &crate::UserNamespace) -> Option<(u32, u32)> {
+        let (uid, gid) = self.host_effective_ids(ns);
+        Some((ns.map_uid_to_ns(uid?)?, ns.map_gid_to_ns(gid?)?))
+    }
+
+    // The all-ones value cannot be requested as an ID. It keeps
+    // unrepresentable inherited identities out of set*id comparisons.
+    pub(crate) fn local_uids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
+        let d = self.dac_origins.uid();
+        let local = |origin: IdSource, id| match origin {
+            None => id,
+            Some(_) => id_source(ns, origin)
+                .and_then(|src| src.map_uid_from_ns(id))
+                .and_then(|v| ns.map_uid_to_ns(v))
+                .unwrap_or(u32::MAX),
+        };
+        [
+            local(d.real, self.uid),
+            local(d.effective, self.euid),
+            local(d.saved, self.suid),
+            local(d.fs, self.fsuid),
+        ]
+    }
+
+    pub(crate) fn local_gids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
+        let d = self.dac_origins.gid();
+        let local = |origin: IdSource, id| match origin {
+            None => id,
+            Some(_) => id_source(ns, origin)
+                .and_then(|src| src.map_gid_from_ns(id))
+                .and_then(|v| ns.map_gid_to_ns(v))
+                .unwrap_or(u32::MAX),
+        };
+        [
+            local(d.real, self.gid),
+            local(d.effective, self.egid),
+            local(d.saved, self.sgid),
+            local(d.fs, self.fsgid),
+        ]
+    }
+
+    pub(crate) fn visible_uids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
+        self.local_uids(ns)
+            .map(|id| if id == u32::MAX { 65534 } else { id })
+    }
+
+    pub(crate) fn visible_gids(&self, ns: &crate::UserNamespace) -> [u32; 4] {
+        self.local_gids(ns)
+            .map(|id| if id == u32::MAX { 65534 } else { id })
+    }
+
+    pub fn host_group(&self, ns: &crate::UserNamespace, gid: u32) -> Option<u32> {
+        id_source(ns, self.dac_origins.groups())?.map_gid_from_ns(gid)
+    }
+
+    // Incremental edits keep the rest of the list in its original namespace.
+    fn group_for_edit(&self, ns: &crate::UserNamespace, gid: u32) -> Result<u32, CredentialsError> {
+        let host = ns
+            .map_gid_from_ns(gid)
+            .ok_or(CredentialsError::UnmappedGroup)?;
+        id_source(ns, self.dac_origins.groups())
+            .and_then(|source| source.map_gid_to_ns(host))
+            .ok_or(CredentialsError::UnmappedGroup)
+    }
+
+    /// Only the userspace view may substitute an overflow ID.
+    pub(crate) fn visible_group(&self, ns: &crate::UserNamespace, gid: u32) -> u32 {
+        if self.dac_origins.groups().is_none() {
+            return gid;
+        }
+        self.host_group(ns, gid)
+            .and_then(|host| ns.map_gid_to_ns(host))
+            .unwrap_or(65534)
     }
 
     /// True if the effective Linux capability bit `cap` is currently raised.
@@ -21680,8 +22245,17 @@ impl Credentials {
     /// Linux `cap_emulate_setxuid`: update capability sets when transitioning
     /// UIDs across root (0) / non-root boundaries.
     pub fn apply_uid_cap_transition(&mut self, old_uid: u32, old_euid: u32, old_suid: u32) {
+        self.apply_uid_caps(
+            [old_uid, old_euid, old_suid, 0],
+            [self.uid, self.euid, self.suid, self.fsuid],
+        );
+    }
+
+    pub(crate) fn apply_uid_caps(&mut self, old: [u32; 4], new: [u32; 4]) {
+        let [old_uid, old_euid, old_suid, _] = old;
+        let [uid, euid, suid, _] = new;
         let had_root = old_uid == 0 || old_euid == 0 || old_suid == 0;
-        let has_root = self.uid == 0 || self.euid == 0 || self.suid == 0;
+        let has_root = uid == 0 || euid == 0 || suid == 0;
         if had_root && !has_root {
             if !self.keepcaps {
                 self.cap_permitted = 0;
@@ -21691,10 +22265,10 @@ impl Credentials {
                 self.cap_effective = 0;
                 self.cap_ambient = 0;
             }
-        } else if old_euid == 0 && self.euid != 0 {
+        } else if old_euid == 0 && euid != 0 {
             self.cap_effective = 0;
             self.cap_ambient = 0;
-        } else if old_euid != 0 && self.euid == 0 {
+        } else if old_euid != 0 && euid == 0 {
             self.cap_effective = self.cap_permitted;
         }
     }
@@ -21731,6 +22305,27 @@ impl FullCredentialsSnapshot {
             sgid: c.sgid,
             fsuid: c.fsuid,
             fsgid: c.fsgid,
+            cap_effective: c.cap_effective,
+            cap_permitted: c.cap_permitted,
+            cap_inheritable: c.cap_inheritable,
+            cap_bounding: c.cap_bounding,
+            cap_ambient: c.cap_ambient,
+            keepcaps: c.keepcaps,
+            setgroups_denied: c.setgroups_denied,
+        }
+    }
+    pub fn from_creds_in_ns(c: &Credentials, ns: &crate::UserNamespace) -> Self {
+        let [uid, euid, suid, fsuid] = c.visible_uids(ns);
+        let [gid, egid, sgid, fsgid] = c.visible_gids(ns);
+        Self {
+            uid,
+            gid,
+            euid,
+            egid,
+            suid,
+            sgid,
+            fsuid,
+            fsgid,
             cap_effective: c.cap_effective,
             cap_permitted: c.cap_permitted,
             cap_inheritable: c.cap_inheritable,
@@ -21915,6 +22510,36 @@ impl SharedCredentials {
         let mut guard = self.credentials.write();
         body(&mut guard);
         self.publish_mutation();
+    }
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    pub fn hosted_inherit_dac_ids(
+        &self,
+        source: &crate::UserNamespace,
+        generation: u64,
+    ) -> Option<()> {
+        self.try_inherit_dac_ids(source, generation)
+    }
+
+    /// Called under the single-threaded unshare commit's PCB lock. Never
+    /// wait for a reader or another writer here. Nothing may fail after
+    /// this succeeds, and the caller must publish the namespace before unlock.
+    pub(crate) fn try_inherit_dac_ids(
+        &self,
+        source: &crate::UserNamespace,
+        expected_generation: u64,
+    ) -> Option<()> {
+        self.authorization_state
+            .compare_exchange(0, Self::AUTH_WRITER, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let _writer = CredentialMutationGuard { identity: self };
+        let mut credentials = self.credentials.try_write()?;
+        if self.generation() != expected_generation {
+            return None;
+        }
+        credentials.inherit_dac_ids(source);
+        self.publish_mutation();
+        Some(())
     }
 
     pub(crate) fn mutate<T>(
@@ -22807,6 +23432,7 @@ pub enum CredentialsError {
     NoCurrentProcess,
     PermissionDenied,
     TooManyGroups,
+    UnmappedGroup,
     OutOfMemory,
 }
 
@@ -22826,14 +23452,16 @@ pub fn current_subject_snapshot() -> Option<ProcessSubjectSnapshot> {
     let proc_arc = get_process(pid)?;
     let proc = proc_arc.lock();
     let creds = proc.credentials.try_read()?;
+    let [uid, euid, _, _] = creds.visible_uids(&proc.user_ns);
+    let [gid, egid, _, _] = creds.visible_gids(&proc.user_ns);
     Some(ProcessSubjectSnapshot {
         pid,
         tgid: proc.tgid,
         creds: CredentialIds {
-            uid: creds.uid,
-            gid: creds.gid,
-            euid: creds.euid,
-            egid: creds.egid,
+            uid,
+            gid,
+            euid,
+            egid,
         },
     })
 }
@@ -22844,7 +23472,10 @@ pub fn current_full_credentials() -> Option<FullCredentialsSnapshot> {
     let proc_arc = get_process(pid)?;
     let proc = proc_arc.lock();
     let creds = proc.credentials.try_read()?;
-    Some(FullCredentialsSnapshot::from_creds(&creds))
+    Some(FullCredentialsSnapshot::from_creds_in_ns(
+        &creds,
+        &proc.user_ns,
+    ))
 }
 
 /// 获取当前进程的共享凭证 Arc（在无锁环境下执行 `SharedCredentials::mutate`）。
@@ -22864,11 +23495,13 @@ pub fn current_credentials() -> Option<CredentialIds> {
     let proc_arc = get_process(pid)?;
     let proc = proc_arc.lock();
     let creds = proc.credentials.try_read()?;
+    let [uid, euid, _, _] = creds.visible_uids(&proc.user_ns);
+    let [gid, egid, _, _] = creds.visible_gids(&proc.user_ns);
     Some(CredentialIds {
-        uid: creds.uid,
-        gid: creds.gid,
-        euid: creds.euid,
-        egid: creds.egid,
+        uid,
+        gid,
+        euid,
+        egid,
     })
 }
 
@@ -22954,9 +23587,8 @@ pub fn current_host_fsuid_fsgid() -> Option<(u32, u32)> {
     };
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    let uid = user_ns.map_uid_from_ns(creds.fsuid).unwrap_or(65534);
-    let gid = user_ns.map_gid_from_ns(creds.fsgid).unwrap_or(65534);
-    Some((uid, gid))
+    let (uid, gid) = creds.host_fs_ids(&user_ns);
+    Some((uid.unwrap_or(65534), gid.unwrap_or(65534)))
 }
 
 /// Clear `ThreadGroup::ctty` on every live process in session `sid` whose
@@ -22994,7 +23626,7 @@ pub fn current_host_fsuid_mapped() -> Option<u32> {
     };
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    user_ns.map_uid_from_ns(creds.fsuid)
+    creds.host_fs_ids(&user_ns).0
 }
 
 /// Returns the host-mapped `(fsuid, fsgid)` of the current process, preserving
@@ -23010,10 +23642,7 @@ pub fn current_host_fsuid_fsgid_mapped() -> Option<(Option<u32>, Option<u32>)> {
     };
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    Some((
-        user_ns.map_uid_from_ns(creds.fsuid),
-        user_ns.map_gid_from_ns(creds.fsgid),
-    ))
+    Some(creds.host_fs_ids(&user_ns))
 }
 
 /// Snapshot of a process's non-reusable signal-delivery identity:
@@ -23489,25 +24118,28 @@ pub fn current_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, Creden
     let Some(proc) = get_process(pid) else {
         return Ok(None);
     };
-    let credentials = Arc::clone(&proc.lock().credentials);
+    let (credentials, ns) = {
+        let proc = proc.lock();
+        (proc.shared_credentials(), Arc::clone(&proc.user_ns))
+    };
     let creds = credentials
         .try_read()
         .ok_or(CredentialsError::PermissionDenied)?;
-    AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, &creds.supplementary_groups)
-        .map(Some)
-        .map_err(|_| CredentialsError::OutOfMemory)
+    let mut groups =
+        AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, &creds.supplementary_groups)
+            .map_err(|_| CredentialsError::OutOfMemory)?;
+    if creds.dac_origins.groups().is_some() {
+        for gid in groups.iter_mut() {
+            *gid = creds.visible_group(&ns, *gid);
+        }
+    }
+    Ok(Some(groups))
 }
 
 /// 获取当前进程的 host 级附属组列表（映射后的 supplementary groups）。
 ///
-/// 将当前进程的 namespace supplementary groups 通过
-/// UserNamespace::map_gid_from_ns() 转换为 host GID 列表。
-/// 对于 root namespace 进程，该映射为 identity（input == output）。
-///
-/// 未映射的 GID 将被替换为 OVERFLOW_GID (65534) 以确保 fail-closed。
+/// 使用附属组原有的映射，未映射的值不参与权限判断。
 pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, CredentialsError> {
-    const OVERFLOW_GID: u32 = 65534;
-
     let Some(pid) = current_pid() else {
         return Ok(None);
     };
@@ -23526,9 +24158,11 @@ pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, C
         .try_reserve_exact(creds.supplementary_groups.len())
         .map_err(|_| CredentialsError::OutOfMemory)?;
     for &group in creds.supplementary_groups.iter() {
-        host_groups
-            .push_reserved(user_ns.map_gid_from_ns(group).unwrap_or(OVERFLOW_GID))
-            .map_err(|_| CredentialsError::OutOfMemory)?;
+        if let Some(host_gid) = creds.host_group(&user_ns, group) {
+            host_groups
+                .push_reserved(host_gid)
+                .map_err(|_| CredentialsError::OutOfMemory)?;
+        }
     }
     drop(creds);
     normalize_groups(&mut host_groups);
@@ -23537,7 +24171,6 @@ pub fn current_host_supplementary_groups() -> Result<Option<AdmittedVec<u32>>, C
 
 /// allocation-free host-group authorization predicate.
 pub fn current_in_host_supplementary_group(host_gid: u32) -> Option<bool> {
-    const OVERFLOW_GID: u32 = 65534;
     let pid = current_pid()?;
     let process = get_process(pid)?;
     let proc = process.lock();
@@ -23547,7 +24180,7 @@ pub fn current_in_host_supplementary_group(host_gid: u32) -> Option<bool> {
         credentials
             .supplementary_groups
             .iter()
-            .any(|&group| user_ns.map_gid_from_ns(group).unwrap_or(OVERFLOW_GID) == host_gid),
+            .any(|&group| credentials.host_group(user_ns, group) == Some(host_gid)),
     )
 }
 
@@ -23623,13 +24256,22 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
             return Err(CredentialsError::PermissionDenied);
         }
 
+        if groups
+            .iter()
+            .any(|&gid| user_ns.map_gid_from_ns(gid).is_none())
+        {
+            return Err(CredentialsError::UnmappedGroup);
+        }
         // Complete the admitted replacement before publication.
         let mut replacement = AdmittedVec::try_copy_from_slice(HeapClass::CoreProcess, groups)
             .map_err(|_| CredentialsError::OutOfMemory)?;
         normalize_groups(&mut replacement);
-        if creds.supplementary_groups.as_slice() == replacement.as_slice() {
+        if creds.dac_origins.groups().is_none()
+            && creds.supplementary_groups.as_slice() == replacement.as_slice()
+        {
             return Ok(CredentialMutation::Unchanged(None));
         }
+        creds.dac_origins.clear_groups();
         Ok(CredentialMutation::Changed(Some(core::mem::replace(
             &mut creds.supplementary_groups,
             replacement,
@@ -23659,6 +24301,7 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
             return Err(CredentialsError::PermissionDenied);
         }
 
+        let gid = creds.group_for_edit(&user_ns, gid)?;
         if creds.supplementary_groups.contains(&gid) {
             return Ok(CredentialMutation::Unchanged(()));
         }
@@ -23684,8 +24327,7 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
 ///
 /// # Security
 ///
-/// 只有 root 进程 (euid == 0) 可以移除附属组。
-/// 非特权进程调用此函数将静默失败（返回 None）。
+/// 与增加附属组相同，要求 CAP_SETGID 且允许变更组列表。
 ///
 /// # Arguments
 /// * `gid` - 要移除的组ID
@@ -23695,15 +24337,15 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
 pub fn remove_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
     let pid = current_pid().ok_or(CredentialsError::NoCurrentProcess)?;
     let process = get_process(pid).ok_or(CredentialsError::NoCurrentProcess)?;
-    let credentials = {
+    let (credentials, user_ns) = {
         let proc = process.lock();
-        Arc::clone(&proc.credentials)
+        (proc.shared_credentials(), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if creds.euid != 0 {
+        if creds.setgroups_denied || user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
-
+        let gid = creds.group_for_edit(&user_ns, gid)?;
         let old_len = creds.supplementary_groups.len();
         creds.supplementary_groups.retain(|&g| g != gid);
         if creds.supplementary_groups.len() != old_len {
@@ -31777,6 +32419,7 @@ fn detach_sole_owner_mm_for_exit(
     mm.shared_fault_pt_frames.clear();
     mm.lazy_anon_resident_bytes = 0;
     mm.private_file_resident_pages = 0;
+    mm.shared_fault_resident_pages = 0;
     mm.locked_vm_bytes = 0;
     mm.mlockall_flags = 0;
     mm.membarrier_state = 0;
@@ -31926,6 +32569,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         mm.shared_fault_pt_frames.clear();
         mm.lazy_anon_resident_bytes = 0;
         mm.private_file_resident_pages = 0;
+        mm.shared_fault_resident_pages = 0;
         mm.locked_vm_bytes = 0;
         mm.mlockall_flags = 0;
         mm.membarrier_state = 0;
@@ -33192,6 +33836,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
                 } else if let Some(fr) = state.file_regions.get(&base) {
                     fr.shared_pages
                         .as_ref()
+                        .filter(|sfp| !sfp.fault_on_access)
                         .map(|sfp| sfp.resident_pages_for_range(fr.file_offset, fr.len))
                         .unwrap_or(0)
                 } else {
@@ -33226,6 +33871,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
         .saturating_sub(eager_mremap_uncharged)
         .saturating_add(state.lazy_anon_resident_bytes)
         .saturating_add((state.private_file_resident_pages as u64).saturating_mul(4096))
+        .saturating_add((state.shared_fault_resident_pages as u64).saturating_mul(4096))
         .saturating_add(heap_pages.saturating_mul(4096))
         .saturating_add(state.elf_charged_bytes)
         .saturating_add(state.pt_charged_bytes)
@@ -34786,6 +35432,67 @@ mod process_hotpath_tests {
     }
 
     #[test]
+    fn shared_cache_faults_keep_sparse_slots_across_protection_changes() {
+        struct Sparse(spin::Mutex<()>);
+        impl MmapFileBacking for Sparse {
+            fn dev_ino(&self) -> (u64, u64) {
+                (1, 2)
+            }
+            fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
+                Ok(8192)
+            }
+            fn read_at(
+                &self,
+                _off: u64,
+                _dst: &mut [u8],
+            ) -> Result<usize, crate::syscall::SyscallError> {
+                panic!("shared faults require the cache")
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+            fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+                Some(&self.0)
+            }
+        }
+        let backing: Arc<dyn MmapFileBacking> = Arc::new(Sparse(spin::Mutex::new(())));
+        let pages = Arc::new(SharedFilePages::try_new(Arc::clone(&backing), false, 0, 2).unwrap());
+        let fr = FileMmapRegion::new(backing, 0, 8192, true, 8192, Some(Arc::clone(&pages)), true);
+        assert!(fr.can_fault_file(false));
+        assert!(!fr.can_fault_file(true));
+        assert!(pages.covers_eof_range(0, 8192, 8192));
+        assert!(!pages.covers_eof_range(4096, 8192, 12288));
+        assert_eq!(pages.resident_pages_for_range(0, 8192), 0);
+        assert!(pages.try_mark_writable().unwrap());
+        pages.commit_writable();
+        assert!(fr.can_fault_file(true));
+        assert!(fr.clone_for_fork().can_fault_file(true));
+        assert_eq!(pages.resident_pages_for_range(0, 8192), 0);
+
+        // Per-MM fault_on_access RSS must ignore slots populated by another
+        // process sharing the same `Arc<SharedFilePages>`.
+        let mut parent_mm = MmState::new(0);
+        let mut child_mm = MmState::new(0);
+        let vma = crate::syscall::MmapEntry::from_len_flags(
+            8192,
+            crate::syscall::MMAP_REGION_FLAG_SHARED
+                | crate::syscall::MMAP_REGION_FLAG_FILE
+                | crate::syscall::MMAP_REGION_FLAG_PROT_READ
+                | crate::syscall::MMAP_REGION_FLAG_PROT_WRITE,
+        );
+        parent_mm.mmap_regions.try_insert(0x2000_0000, vma).unwrap();
+        parent_mm
+            .file_regions
+            .try_insert(0x2000_0000, fr.clone_for_fork())
+            .unwrap();
+        child_mm.mmap_regions.try_insert(0x2000_0000, vma).unwrap();
+        child_mm.file_regions.try_insert(0x2000_0000, fr).unwrap();
+        child_mm.shared_fault_resident_pages = 2;
+        assert_eq!(oom_resident_pages(&parent_mm), 0);
+        assert_eq!(oom_resident_pages(&child_mm), 2);
+    }
+
+    #[test]
     fn file_mmap_region_demand_paged_counter_lifecycle() {
         struct DummyBacking;
         impl MmapFileBacking for DummyBacking {
@@ -35223,6 +35930,10 @@ mod process_hotpath_tests {
         assert!(
             core::mem::size_of::<Process>() <= 3776,
             "Process PCB size must stay within the 3776-byte 1x boot CoreProcess budget"
+        );
+        assert!(
+            core::mem::size_of::<SharedCredentials>() <= 160,
+            "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
     }
 }

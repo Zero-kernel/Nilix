@@ -312,19 +312,26 @@ if [ "$markers" -ne "$clean" ]; then
     report_fail "population markers with a leaked data frame or no leak count: $((markers - clean)) of $markers"
 fi
 
-# 7. R192-RES-2a: exactly one large relocation, moved in one hold with every
-# page table staged before it. Each staged table was used (counted as the
+# 7. The pinned userspace fixture still calls this leg "one hold". That
+# string identifies the data/charge test only. Require bounded reservation
+# and commit holds from the kernel and retain the table accounting checks.
+# All page tables are staged before the first batch. Each staged table was used (counted as the
 # tables the hold recorded) or given back. The move built at least one table
 # per 2 MiB but one: the destination starts a page above the populated
 # blocking neighbour, and the grown tail populated before the hold, so the
 # PTs of both edge regions can already exist. With RING3_MM_MIN_RELOC_PAGES
 # (the large-memory lane) it moved at least that many pages.
-reloc=$(grep -oE 'R192-RES-2a mremap relocation pages=[0-9]+ staged=[0-9]+ used=[0-9]+ returned=[0-9]+ hold_tsc=[0-9]+ cycles_per_ms=[0-9]+ hold_us~=[0-9]+ result=[a-z]+' "$serial" || true)
+reloc=$(grep -oE 'R192-RES-2a mremap relocation pages=[0-9]+ staged=[0-9]+ used=[0-9]+ returned=[0-9]+ holds=[0-9]+ max_pages=[0-9]+ max_hold_tsc=[0-9]+ cycles_per_ms=[0-9]+ max_hold_us~=[0-9]+ result=[a-z]+' "$serial" || true)
 reloc_field() { printf '%s\n' "$reloc" | sed -E "s/.* $1=([0-9]+).*/\1/"; }
 if [ "$(printf '%s' "$reloc" | grep -c 'result=ok$' || true)" -ne 1 ] || [ "$(printf '%s' "$reloc" | grep -c . || true)" -ne 1 ]; then
     report_fail "expected exactly one R192-RES-2a relocation marker, with result=ok"
 else
     reloc_pages=$(reloc_field pages)
+    reloc_holds=$(reloc_field holds)
+    reloc_max=$(reloc_field max_pages)
+    if [ "$reloc_max" -lt 1 ] || [ "$reloc_max" -gt 64 ] || [ "$reloc_holds" -lt $((2 * ((reloc_pages + 63) / 64))) ]; then
+        report_fail "unbounded or incomplete mremap batches: pages=$reloc_pages holds=$reloc_holds max_pages=$reloc_max"
+    fi
     reloc_staged=$(reloc_field staged)
     reloc_used=$(reloc_field used)
     reloc_returned=$(reloc_field returned)

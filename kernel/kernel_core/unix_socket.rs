@@ -354,6 +354,14 @@ pub struct UnixMessage {
 }
 
 impl UnixMessage {
+    /// A staged stream receive carries a single set of sender credentials.
+    /// recvmsg samples SO_PASSCRED after staging, so keep this boundary even
+    /// when the option is disabled while we hold the queue lock.
+    #[inline]
+    fn continues_stream(&self, sender: UnixPeerCred) -> bool {
+        self.rights.is_empty() && self.sender_cred == sender
+    }
+
     #[inline]
     pub fn remaining_len(&self) -> usize {
         self.data.len().saturating_sub(self.offset)
@@ -975,7 +983,10 @@ impl UnixSocketState {
             data,
             offset: 0,
             sender_addr: inner.peer_addr,
-            sender_cred: inner.peer_cred.unwrap_or_default(),
+            // The plain stream ring carries no per-write credentials. A
+            // later SO_PASSCRED must not attribute those bytes to the peer
+            // that originally opened this (possibly shared) socket.
+            sender_cred: UnixPeerCred::default(),
             rights: AdmittedVec::new(HeapClass::SocketPayload),
         };
         let pushed = if push_front {
@@ -3922,8 +3933,8 @@ pub fn begin_unix_recv(
                         })
                     }
                 } else {
-                    // SOCK_STREAM: coalesce bytes up to max_len, stopping at any
-                    // subsequent message that carries SCM_RIGHTS.
+                    // SOCK_STREAM coalesces only bytes from the same sender
+                    // and stops at an SCM_RIGHTS boundary on both paths.
                     if is_peek {
                         let mut out = AdmittedVec::new(HeapClass::SocketPayload);
                         let mut sender_addr = UnixBoundAddr::Unbound;
@@ -3932,7 +3943,7 @@ pub fn begin_unix_recv(
                             if idx == 0 {
                                 sender_addr = msg.sender_addr;
                                 sender_cred = msg.sender_cred;
-                            } else if !msg.rights.is_empty() {
+                            } else if !msg.continues_stream(sender_cred) {
                                 break;
                             }
                             let rem = max_len.saturating_sub(out.len());
@@ -3977,7 +3988,7 @@ pub fn begin_unix_recv(
                         let mut alloc_failed = false;
 
                         while let Some(front) = inner.rx_queue.front() {
-                            if !first && !front.rights.is_empty() {
+                            if !first && !front.continues_stream(sender_cred) {
                                 break;
                             }
                             let rem_cap = max_len.saturating_sub(out.len());
@@ -4443,6 +4454,105 @@ mod tests {
 
         close_unix_socket(a.id);
         close_unix_socket(b.id);
+    }
+
+    #[test]
+    fn stream_sender_boundaries_apply_to_peek_commit_and_rollback() {
+        mm::publish_heap_budgets();
+        let first = test_cred(42, 101, 202);
+        let (tx, rx) = create_unix_socketpair(
+            UnixSockType::Stream,
+            cap::NamespaceId(0),
+            test_ctx(42),
+            first,
+        )
+        .expect("stream pair");
+        rx.set_passcred(true);
+        for other in [
+            test_cred(43, 101, 202),
+            test_cred(42, 102, 202),
+            test_cred(42, 101, 203),
+        ] {
+            for (cred, bytes) in [(first, b"ab"), (first, b"cd"), (other, b"ef")] {
+                send_unix_message(
+                    &tx,
+                    None,
+                    payload(bytes),
+                    AdmittedVec::new(HeapClass::SocketPayload),
+                    cred,
+                    Some(0),
+                )
+                .unwrap();
+            }
+            let peek = begin_unix_recv(&rx, 32, true, Some(0)).unwrap();
+            let seen = (peek.chunk().sender_cred, peek.chunk().data.len());
+            commit_unix_recv(&rx, peek);
+            // recvmsg reads the option after staging. Exercise a toggle
+            // in that window as well as a continuously enabled receiver.
+            if other.host_gid != first.host_gid {
+                rx.set_passcred(false);
+            }
+            let staged = begin_unix_recv(&rx, 32, false, Some(0)).unwrap();
+            rx.set_passcred(true);
+            let taken = (staged.chunk().sender_cred, staged.chunk().data.len());
+            rollback_unix_recv(&rx, staged);
+            assert_eq!([seen, taken], [(first, 4); 2]);
+            assert_eq!(rx.fionread_bytes(), Ok(6));
+            // A short read leaves one byte from the first sender. The next
+            // receive must stop there, even with a larger buffer.
+            for (limit, expected, cred) in [
+                (3, &b"abc"[..], first),
+                (32, b"d", first),
+                (32, b"ef", other),
+            ] {
+                let part = begin_unix_recv(&rx, limit, false, Some(0)).unwrap();
+                assert_eq!(part.chunk().data.as_slice(), expected);
+                assert_eq!(part.chunk().sender_cred, cred);
+                commit_unix_recv(&rx, part);
+            }
+            assert_eq!(rx.fionread_bytes(), Ok(0));
+        }
+        close_unix_socket(tx.id);
+        close_unix_socket(rx.id);
+    }
+
+    #[test]
+    fn stream_sender_untracked_ring_bytes_do_not_inherit_peer_credentials() {
+        mm::publish_heap_budgets();
+        let peer = test_cred(112, 1000, 1000);
+        let (tx, rx) = create_unix_socketpair(
+            UnixSockType::Stream,
+            cap::NamespaceId(0),
+            test_ctx(112),
+            peer,
+        )
+        .expect("stream pair");
+        let sent =
+            send_unix_stream_direct_non_yielding(&tx, 3, UnixPeerCred::default(), |off, dst| {
+                dst.copy_from_slice(&b"old"[off..off + dst.len()]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sent, Some(3));
+        rx.set_passcred(true);
+        send_unix_message(
+            &tx,
+            None,
+            payload(b"new"),
+            AdmittedVec::new(HeapClass::SocketPayload),
+            peer,
+            Some(0),
+        )
+        .unwrap();
+        for (bytes, cred) in [(b"old", UnixPeerCred::default()), (b"new", peer)] {
+            let part = begin_unix_recv(&rx, 32, false, Some(0)).unwrap();
+            assert_eq!(part.chunk().sender_cred, cred);
+            assert_eq!(part.chunk().data.as_slice(), bytes);
+            commit_unix_recv(&rx, part);
+        }
+        assert_eq!(rx.peer_cred(), Some(peer));
+        close_unix_socket(tx.id);
+        close_unix_socket(rx.id);
     }
 
     #[test]
