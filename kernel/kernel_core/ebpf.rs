@@ -2646,6 +2646,9 @@ pub struct BpfIrqLookupSlot {
     key: [u8; BPF_IRQ_MAX_KEY_SIZE],
     val: [u8; BPF_IRQ_MAX_VAL_SIZE],
     active: bool,
+    /// No longer written back, but the program may still hold a pointer to
+    /// `val`. Until the run ends, only the same entry may use the slot again.
+    retired: bool,
 }
 
 impl BpfIrqLookupSlot {
@@ -2659,6 +2662,7 @@ impl BpfIrqLookupSlot {
             key: [0u8; BPF_IRQ_MAX_KEY_SIZE],
             val: [0u8; BPF_IRQ_MAX_VAL_SIZE],
             active: false,
+            retired: false,
         }
     }
 
@@ -2709,11 +2713,20 @@ impl BpfIrqScratch {
     pub fn reset_slots(&mut self) {
         for s in self.lookup_slots.iter_mut() {
             s.active = false;
+            s.retired = false;
         }
         for r in self.ringbuf_slots.iter_mut() {
             r.active = false;
         }
     }
+}
+
+/// Whether an update or delete that returned `rc` settled the entry, so that an
+/// earlier lookup of it must not be written back. After any other error the
+/// entry is as before, and so are the program's writes to it.
+#[inline]
+fn ends_lookup_writeback(rc: i64) -> bool {
+    rc == 0 || rc == SyscallError::ENOENT as i64
 }
 
 struct LookupSlot {
@@ -3082,24 +3095,34 @@ impl<'a> BpfExecEnv<'a> {
                     return slot.val.as_mut_ptr() as u64;
                 }
             }
-            for slot in lookup_slots.iter_mut() {
-                if !slot.active {
-                    slot.key[..ksz].copy_from_slice(key_slice);
-                    slot.val[..vsz].fill(0);
-                    if !map.lookup_copy_cpu_irq(&slot.key[..ksz], self.cpu_id, &mut slot.val[..vsz])
-                    {
-                        return 0;
-                    }
-                    slot.map_idx = map_idx;
-                    slot.map_id = map_id;
-                    slot.cpu_id = self.cpu_id;
-                    slot.key_len = ksz as u16;
-                    slot.val_len = vsz as u16;
-                    slot.active = true;
-                    return slot.val.as_mut_ptr() as u64;
-                }
+            let same_entry = lookup_slots.iter().position(|slot| {
+                slot.retired
+                    && slot.matches_map(map_idx, map_id)
+                    && slot.cpu_id == self.cpu_id
+                    && slot.key_len as usize == ksz
+                    && &slot.key[..ksz] == key_slice
+            });
+            let Some(free) = same_entry.or_else(|| {
+                lookup_slots
+                    .iter()
+                    .position(|slot| !slot.active && !slot.retired)
+            }) else {
+                return 0;
+            };
+            let slot = &mut lookup_slots[free];
+            slot.key[..ksz].copy_from_slice(key_slice);
+            slot.val[..vsz].fill(0);
+            if !map.lookup_copy_cpu_irq(&slot.key[..ksz], self.cpu_id, &mut slot.val[..vsz]) {
+                return 0;
             }
-            return 0;
+            slot.map_idx = map_idx;
+            slot.map_id = map_id;
+            slot.cpu_id = self.cpu_id;
+            slot.key_len = ksz as u16;
+            slot.val_len = vsz as u16;
+            slot.active = true;
+            slot.retired = false;
+            return slot.val.as_mut_ptr() as u64;
         }
         let Ok(mut key_buf) = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, ksz) else {
             return 0;
@@ -3173,7 +3196,10 @@ impl<'a> BpfExecEnv<'a> {
             // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
             // borrowing `key_ptr`/`val_ptr` slices so a `PTR_TO_MAP_VALUE` argument
             // into `irq_scratch.lookup_slots` never aliases `&mut lookup_slots`.
-            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+            let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
+            let rc = map.update_copy_cpu_irq(key_slice, self.cpu_id, val_slice, flags);
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE && ends_lookup_writeback(rc) {
                 let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
                 core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
                 let key_tmp = &key_copy[..ksz];
@@ -3186,15 +3212,18 @@ impl<'a> BpfExecEnv<'a> {
                         && &slot.key[..ksz] == key_tmp
                     {
                         slot.active = false;
+                        slot.retired = true;
                     }
                 }
             }
-            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
-            let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
-            return map.update_copy_cpu_irq(key_slice, self.cpu_id, val_slice, flags) as u64;
+            return rc as u64;
         }
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
         let val_slice = core::slice::from_raw_parts(val_ptr, vsz);
+        let rc = map.update_copy_cpu(key_slice, self.cpu_id, val_slice, flags);
+        if !ends_lookup_writeback(rc) {
+            return rc as u64;
+        }
         // Deactivate any older lookup writeback for this exact `(map_id|map_idx, cpu_id, key)`.
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active
@@ -3205,7 +3234,7 @@ impl<'a> BpfExecEnv<'a> {
                 slot.active = false;
             }
         }
-        map.update_copy_cpu(key_slice, self.cpu_id, val_slice, flags) as u64
+        rc as u64
     }
 
     unsafe fn helper_map_delete(&mut self, map_idx: usize, key_ptr: *const u8) -> u64 {
@@ -3220,7 +3249,9 @@ impl<'a> BpfExecEnv<'a> {
         if !self.irq_scratch.is_null() {
             // Round-5 P1-1: Copy key to stack and drop `&mut lookup_slots` BEFORE
             // borrowing `key_ptr` slice.
-            if ksz <= BPF_IRQ_MAX_KEY_SIZE {
+            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+            let rc = map.delete_key_irq(key_slice);
+            if ksz <= BPF_IRQ_MAX_KEY_SIZE && ends_lookup_writeback(rc) {
                 let mut key_copy = [0u8; BPF_IRQ_MAX_KEY_SIZE];
                 core::ptr::copy_nonoverlapping(key_ptr, key_copy.as_mut_ptr(), ksz);
                 let key_tmp = &key_copy[..ksz];
@@ -3232,20 +3263,24 @@ impl<'a> BpfExecEnv<'a> {
                         && &slot.key[..ksz] == key_tmp
                     {
                         slot.active = false;
+                        slot.retired = true;
                     }
                 }
             }
-            let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
-            return map.delete_key_irq(key_slice) as u64;
+            return rc as u64;
         }
         let key_slice = core::slice::from_raw_parts(key_ptr, ksz);
+        let rc = map.delete_key(key_slice);
+        if !ends_lookup_writeback(rc) {
+            return rc as u64;
+        }
         for slot in self.lookup_slots.as_mut_slice().iter_mut() {
             if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice
             {
                 slot.active = false;
             }
         }
-        map.delete_key(key_slice) as u64
+        rc as u64
     }
 
     unsafe fn helper_tail_call(&mut self, ctx_ptr: *const u8, map_idx: usize, index: u64) -> u64 {
@@ -5986,7 +6021,11 @@ pub(crate) fn verify_socket_cbpf(raw: &[[u8; 8]]) -> Result<VerifiedEbpfProgram,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::boxed::Box;
     use spin::Mutex;
+
+    const NOEXIST: u64 = 1;
+    const EXIST: u64 = 2;
 
     struct MockHashMap {
         key_size: u32,
@@ -6023,14 +6062,23 @@ mod tests {
                 false
             }
         }
-        fn update_copy(&self, key: &[u8], val: &[u8], _flags: u64) -> i64 {
+        fn update_copy(&self, key: &[u8], val: &[u8], flags: u64) -> i64 {
             let mut guard = self.entries.lock();
             if let Some((_, existing)) = guard.iter_mut().find(|(k, _)| k.as_slice() == key) {
+                if flags == NOEXIST {
+                    return SyscallError::EEXIST as i64;
+                }
                 existing.copy_from_slice(val);
+            } else if flags == EXIST {
+                return SyscallError::ENOENT as i64;
             } else {
                 guard.push((key.to_vec(), val.to_vec()));
             }
             0
+        }
+        fn delete_key_irq(&self, _key: &[u8]) -> i64 {
+            // Like the real map, which never frees memory in an interrupt.
+            SyscallError::EAGAIN as i64
         }
         fn delete_key(&self, key: &[u8]) -> i64 {
             let mut guard = self.entries.lock();
@@ -6041,6 +6089,163 @@ mod tests {
                 -2
             }
         }
+    }
+
+    impl MockHashMap {
+        fn get(&self, key: u32) -> Option<u32> {
+            let mut out = [0u8; 4];
+            self.lookup_copy(&key.to_ne_bytes(), &mut out)
+                .then(|| u32::from_ne_bytes(out))
+        }
+        fn set(&self, key: u32, val: u32) {
+            assert_eq!(
+                self.update_copy(&key.to_ne_bytes(), &val.to_ne_bytes(), 0),
+                0
+            );
+        }
+    }
+
+    /// Calls the map helpers as one run of a program would, and then ends the
+    /// run, in task context (`irq == false`) or with the interrupt scratchpad.
+    fn with_map_helpers(
+        irq: bool,
+        maps: &[Arc<MockHashMap>],
+        run: impl FnOnce(&mut MapHelpers<'_, '_>),
+    ) {
+        let maps: Vec<Arc<dyn BpfMapRuntime>> = maps
+            .iter()
+            .map(|m| m.clone() as Arc<dyn BpfMapRuntime>)
+            .collect();
+        let mut scratch = Box::new(BpfIrqScratch::empty());
+        let mut env = BpfExecEnv::new(&maps, 0, 0, 0);
+        if irq {
+            // SAFETY: `scratch` outlives `env`, and nothing else uses it.
+            env = unsafe { env.with_irq_scratch(&mut *scratch) };
+        }
+        run(&mut MapHelpers(&mut env));
+        env.flush_lookup_writebacks();
+    }
+
+    struct MapHelpers<'a, 'm>(&'a mut BpfExecEnv<'m>);
+
+    impl MapHelpers<'_, '_> {
+        fn lookup(&mut self, map: usize, key: u32) -> *mut u32 {
+            // SAFETY: every map here has 4-byte keys.
+            unsafe { self.0.helper_map_lookup(map, (&raw const key).cast()) as *mut u32 }
+        }
+        fn update(&mut self, map: usize, key: u32, val: u32, flags: u64) -> i64 {
+            let (key, val) = ((&raw const key).cast(), (&raw const val).cast());
+            // SAFETY: every map here has 4-byte keys and values.
+            unsafe { self.0.helper_map_update(map, key, val, flags) as i64 }
+        }
+        fn delete(&mut self, map: usize, key: u32) -> i64 {
+            // SAFETY: every map here has 4-byte keys.
+            unsafe { self.0.helper_map_delete(map, (&raw const key).cast()) as i64 }
+        }
+    }
+
+    #[test]
+    fn ebpf_failed_update_or_delete_keeps_the_earlier_write() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        for irq in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(irq, &[map.clone()], |env| {
+                let value = env.lookup(0, 1);
+                // SAFETY: a successful lookup returns the 4-byte value.
+                unsafe { value.write_unaligned(11) };
+                assert_eq!(env.update(0, 1, 99, NOEXIST), SyscallError::EEXIST as i64);
+            });
+            assert_eq!(map.get(1), Some(11), "update, irq={irq}");
+        }
+        with_map_helpers(true, &[map.clone()], |env| {
+            let value = env.lookup(0, 1);
+            // SAFETY: as above.
+            unsafe { value.write_unaligned(12) };
+            assert_eq!(env.delete(0, 1), SyscallError::EAGAIN as i64);
+        });
+        assert_eq!(map.get(1), Some(12), "delete in an interrupt");
+    }
+
+    #[test]
+    fn ebpf_update_or_delete_replaces_the_earlier_write() {
+        mm::publish_heap_budgets();
+        let map = MockHashMap::new(4, 4);
+        for irq in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(irq, &[map.clone()], |env| {
+                let value = env.lookup(0, 1);
+                // SAFETY: a successful lookup returns the 4-byte value.
+                unsafe { value.write_unaligned(11) };
+                assert_eq!(env.update(0, 1, 99, EXIST), 0);
+            });
+            assert_eq!(map.get(1), Some(99), "irq={irq}");
+        }
+        with_map_helpers(false, &[map.clone()], |env| {
+            assert!(!env.lookup(0, 1).is_null());
+            assert_eq!(env.delete(0, 1), 0);
+        });
+        assert_eq!(map.get(1), None);
+
+        // The entry goes away between the lookup and the call that fails. The
+        // end of the run must not bring it back.
+        for update in [false, true] {
+            map.set(1, 10);
+            with_map_helpers(false, &[map.clone()], |env| {
+                assert!(!env.lookup(0, 1).is_null());
+                assert_eq!(map.delete_key(&1u32.to_ne_bytes()), 0);
+                let rc = if update {
+                    env.update(0, 1, 99, EXIST)
+                } else {
+                    env.delete(0, 1)
+                };
+                assert_eq!(rc, SyscallError::ENOENT as i64);
+            });
+            assert_eq!(map.get(1), None, "update={update}");
+        }
+    }
+
+    #[test]
+    fn ebpf_irq_lookup_buffer_serves_one_entry_per_run() {
+        mm::publish_heap_budgets();
+        let (a, b) = (MockHashMap::new(4, 4), MockHashMap::new(4, 4));
+        for key in 0..8 {
+            a.set(key, 10 + key);
+            b.set(key, 20 + key);
+        }
+        with_map_helpers(true, &[a.clone(), b.clone()], |env| {
+            let old = env.lookup(0, 1);
+            assert_eq!(env.update(0, 1, 99, 0), 0);
+            let other = env.lookup(1, 2);
+            assert!(!old.is_null() && !other.is_null() && old != other);
+            // SAFETY: a successful lookup returns the 4-byte value, and the
+            // verifier lets a program keep using it after the update.
+            unsafe { old.write_unaligned(77) };
+            // SAFETY: as above.
+            assert_eq!(unsafe { other.read_unaligned() }, 22);
+
+            // The same entry gets its buffer back, with the current value.
+            assert_eq!(env.lookup(0, 1), old);
+            // SAFETY: as above.
+            assert_eq!(unsafe { old.read_unaligned() }, 99);
+        });
+        assert_eq!((a.get(1), b.get(2)), (Some(99), Some(22)));
+
+        // A run that needs more buffers than there are finds nothing, instead
+        // of taking one that the program can still write to.
+        with_map_helpers(true, &[a.clone()], |env| {
+            for key in 0..BPF_IRQ_LOOKUP_SLOTS as u32 {
+                assert!(!env.lookup(0, key).is_null());
+                assert_eq!(env.update(0, key, 50 + key, 0), 0);
+            }
+            assert!(env.lookup(0, 7).is_null());
+            assert!(!env.lookup(0, 0).is_null());
+        });
+        // The next run starts with all of them.
+        with_map_helpers(true, &[a.clone()], |env| {
+            assert!(!env.lookup(0, 7).is_null());
+        });
+        assert_eq!((a.get(0), a.get(7)), (Some(50), Some(17)));
     }
 
     fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
