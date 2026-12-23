@@ -27598,6 +27598,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             if let Some(info) = acct_exit_info.as_ref() {
                 crate::acct::record_process_exit(info);
             }
+            crate::syscall::uring_security::detach_perf_events_for_exit(pid, generation);
             if tgid == pid {
                 handle_namespace_init_death(pid, &pid_ns_chain);
             } else {

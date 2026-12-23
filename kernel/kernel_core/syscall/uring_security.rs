@@ -11773,6 +11773,9 @@ static ACTIVE_PERF_REGISTER_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 fn register_active_perf_sampler(state: &Arc<PerfEventState>) -> Result<(), SyscallError> {
     let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+    if state.target_dead.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if state.registered.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -11819,6 +11822,111 @@ fn unregister_active_perf_sampler(id: u64) {
     drop(removed);
 }
 
+/// Disarm hardware PMU / probe resources for a detached `PerfEventState`
+/// strictly outside `ACTIVE_PERF_SAMPLERS` slot locks and IRQ-disabled sections.
+fn disarm_detached_perf_event(st: &PerfEventState) {
+    let armed_cpu = st.hw_pmu_cpu.swap(-1, Ordering::AcqRel);
+    if armed_cpu >= 0 {
+        if let Some(cb) = PMU_HW_CALLBACKS.get() {
+            (cb.disarm)(armed_cpu as usize);
+        }
+    }
+    let probe_slot = st.probe_slot_id.swap(0, Ordering::AcqRel);
+    if probe_slot != 0 {
+        match st.ev_type {
+            PERF_TYPE_KPROBE => {
+                let _ = crate::probes::remove_int3_kprobe(probe_slot);
+            }
+            PERF_TYPE_UPROBE => {
+                let _ = crate::probes::remove_int3_uprobe(probe_slot);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn detach_matching_perf_samplers(mut should_detach: impl FnMut(&PerfEventState) -> bool) -> usize {
+    let _reg_guard = ACTIVE_PERF_REGISTER_LOCK.lock();
+    let mut detached: [Option<Arc<PerfEventState>>; MAX_ACTIVE_PERF_SAMPLERS] =
+        core::array::from_fn(|_| None);
+    let mut count = 0usize;
+    perf_without_irqs(|| {
+        for slot in ACTIVE_PERF_SAMPLERS.iter() {
+            let mut g = slot.lock();
+            if let Some(ref st) = *g {
+                if should_detach(st) {
+                    st.target_dead.store(true, Ordering::Release);
+                    st.enabled.store(false, Ordering::Release);
+                    st.registered.store(false, Ordering::Release);
+                    let removed = g.take();
+                    if count < detached.len() {
+                        detached[count] = removed;
+                        count += 1;
+                    }
+                    let _ = ACTIVE_PERF_SAMPLERS_COUNT.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |c| Some(c.saturating_sub(1)),
+                    );
+                }
+            }
+        }
+    });
+    for st in detached.iter().take(count).flatten() {
+        disarm_detached_perf_event(st);
+    }
+    drop(detached);
+    count
+}
+
+/// Detach unprivileged per-task perf samplers when the target commits a
+/// privileged (`setuid`/`setgid`) or nondumpable (`AT_SECURE`) `execve`,
+/// preventing pre-exec holders from reading post-exec RIPs or counters.
+pub(super) fn detach_perf_events_for_exec(
+    pid: ProcessId,
+    generation: u64,
+    privileged_or_nondumpable: bool,
+) {
+    if !privileged_or_nondumpable {
+        return;
+    }
+    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let _ = detach_matching_perf_samplers(|st| {
+        !st.opener_has_perfmon
+            && st.target_pid == Some(pid)
+            && st.target_generation.is_none_or(|g| g == generation)
+    });
+}
+
+/// Detach and mark dead all perf samplers targeting an exiting task so no
+/// event can continue sampling an unrelated process that later reuses `pid`.
+pub(crate) fn detach_perf_events_for_exit(pid: ProcessId, generation: u64) {
+    if ACTIVE_PERF_SAMPLERS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let _ = detach_matching_perf_samplers(|st| {
+        st.target_pid == Some(pid) && st.target_generation.is_none_or(|g| g == generation)
+    });
+}
+
+/// Best-effort IRQ-safe lookup of `(generation, mm_exec_gen, dumpable)` for `pid`.
+/// Uses `try_with_process_ref` + `try_lock` so zero `Arc` clones/drops occur in IRQ.
+fn try_live_perf_target_identity(pid: ProcessId) -> Option<(u64, u64, bool)> {
+    crate::process::try_with_process_ref(pid, |proc_arc| {
+        let proc = proc_arc.try_lock()?;
+        if matches!(
+            proc.state,
+            crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+        ) {
+            return None;
+        }
+        let dumpable = proc.mm.try_lock().map(|m| m.dumpable).unwrap_or(false);
+        Some((proc.generation, proc.mm.exec_gen(), dumpable))
+    })??
+}
+
 /// IRQ-safe timer-tick sampling callback called from `arch::interrupts::timer_interrupt_handler`.
 /// Borrows sampler state strictly under `slot.try_lock()` (zero `Arc` clone/drop in IRQ).
 pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32) {
@@ -11826,6 +11934,7 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         return;
     }
     let is_user_ip = rip < 0x0000_8000_0000_0000;
+    let mut cached_identity: Option<Option<(u64, u64, bool)>> = None;
     for slot in ACTIVE_PERF_SAMPLERS.iter() {
         let Some(g) = slot.try_lock() else {
             continue;
@@ -11846,10 +11955,17 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
             continue;
         }
-        if let Some(tpid) = st.target_pid {
-            if tpid as u64 != pid {
-                continue;
-            }
+        let live_id = if st.target_pid.is_some() && st.target_generation.is_some() {
+            *cached_identity.get_or_insert_with(|| {
+                (pid != 0)
+                    .then(|| try_live_perf_target_identity(pid as ProcessId))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if !st.matches_target_identity(pid, live_id) {
+            continue;
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
@@ -11906,6 +12022,7 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         return;
     }
     let is_user_ip = rip < 0x0000_8000_0000_0000;
+    let mut cached_identity: Option<Option<(u64, u64, bool)>> = None;
     for slot in ACTIVE_PERF_SAMPLERS.iter() {
         let Some(g) = slot.try_lock() else {
             continue;
@@ -11919,10 +12036,17 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         if (is_user_ip && st.exclude_user) || (!is_user_ip && st.exclude_kernel) {
             continue;
         }
-        if let Some(tpid) = st.target_pid {
-            if tpid as u64 != pid {
-                continue;
-            }
+        let live_id = if st.target_pid.is_some() && st.target_generation.is_some() {
+            *cached_identity.get_or_insert_with(|| {
+                (pid != 0)
+                    .then(|| try_live_perf_target_identity(pid as ProcessId))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if !st.matches_target_identity(pid, live_id) {
+            continue;
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
@@ -11970,6 +12094,7 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         return;
     }
     let pid = current_pid().unwrap_or(0) as u64;
+    let mut cached_identity: Option<Option<(u64, u64, bool)>> = None;
     for slot in ACTIVE_PERF_SAMPLERS.iter() {
         let Some(g) = slot.try_lock() else {
             continue;
@@ -11983,10 +12108,17 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         {
             continue;
         }
-        if let Some(tpid) = st.target_pid {
-            if tpid as u64 != pid {
-                continue;
-            }
+        let live_id = if st.target_pid.is_some() && st.target_generation.is_some() {
+            *cached_identity.get_or_insert_with(|| {
+                (pid != 0)
+                    .then(|| try_live_perf_target_identity(pid as ProcessId))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if !st.matches_target_identity(pid, live_id) {
+            continue;
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
             continue;
@@ -12070,9 +12202,18 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
         {
             continue;
         }
+        if st.target_dead.load(Ordering::Acquire) {
+            continue;
+        }
         if let Some(tpid) = st.target_pid {
             if tpid as u64 != tid && tpid as u64 != tgid {
                 continue;
+            }
+            if st.target_generation.is_some() {
+                let live_id = try_live_perf_target_identity(tpid);
+                if !st.matches_target_identity(tpid as u64, live_id) {
+                    continue;
+                }
             }
         }
         if st.target_cpu >= 0 && st.target_cpu as u32 != cpu {
@@ -12111,6 +12252,16 @@ pub struct PerfEventState {
     pub ev_type: u32,
     pub config: u64,
     pub target_pid: Option<ProcessId>,
+    /// Process generation of `target_pid` captured at `perf_event_open`, so a
+    /// recycled PID can never be sampled or queried by an earlier event FD.
+    pub target_generation: Option<u64>,
+    /// Target `mm_exec_gen` captured at `perf_event_open`.
+    pub target_exec_gen: Option<u64>,
+    /// Whether the opener held root `CAP_PERFMON` or `CAP_SYS_ADMIN` at open time.
+    pub opener_has_perfmon: bool,
+    /// Permanently latched `true` once the target exits or undergoes a
+    /// privileged/nondumpable `exec` that revokes an unprivileged event.
+    pub target_dead: AtomicBool,
     pub target_cpu: i32,
     pub read_format: u64,
     pub exclude_user: bool,
@@ -12180,12 +12331,77 @@ impl Drop for PerfEventFdOwner {
 }
 
 impl PerfEventState {
+    /// Verify whether a live sample for `pid` with `(generation, exec_gen, dumpable)`
+    /// still belongs to this event's target identity and privilege boundary.
+    fn matches_target_identity(&self, pid: u64, live: Option<(u64, u64, bool)>) -> bool {
+        if self.target_dead.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(tpid) = self.target_pid else {
+            return true;
+        };
+        if tpid as u64 != pid {
+            return false;
+        }
+        if let Some(expected_gen) = self.target_generation {
+            let Some((live_gen, live_exec_gen, live_dumpable)) = live else {
+                return false;
+            };
+            if live_gen != expected_gen {
+                return false;
+            }
+            if !self.opener_has_perfmon {
+                if let Some(expected_exec_gen) = self.target_exec_gen {
+                    if live_exec_gen != expected_exec_gen && !live_dumpable {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn sample_task_clock_ns(&self) -> u64 {
+        if self.target_dead.load(Ordering::Acquire) {
+            return self.base_task_ns.load(Ordering::Acquire);
+        }
         let Some(tpid) = self.target_pid else {
             return crate::time::monotonic_ns();
         };
-        crate::process::with_process_ref(tpid, |p| p.lock().cpu_time.saturating_mul(1_000_000))
-            .unwrap_or(0)
+        let live = crate::process::with_process_ref(tpid, |p| {
+            let proc = p.lock();
+            if matches!(
+                proc.state,
+                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            ) {
+                return None;
+            }
+            if let Some(expected_gen) = self.target_generation {
+                if proc.generation != expected_gen {
+                    return None;
+                }
+                if !self.opener_has_perfmon {
+                    if let Some(expected_exec_gen) = self.target_exec_gen {
+                        let live_exec_gen = proc.mm.exec_gen();
+                        if live_exec_gen != expected_exec_gen && !proc.mm.lock().dumpable {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(proc.cpu_time.saturating_mul(1_000_000))
+        })
+        .flatten();
+        match live {
+            Some(ns) => ns,
+            None => {
+                // Target exited, PID was recycled, or target transitioned to a
+                // nondumpable privileged image: freeze future reads.
+                self.target_dead.store(true, Ordering::Release);
+                self.enabled.store(false, Ordering::Release);
+                self.base_task_ns.load(Ordering::Acquire)
+            }
+        }
     }
 
     fn sample_raw_counter(&self) -> u64 {
@@ -12295,6 +12511,9 @@ impl PerfEventState {
     }
 
     fn enable(&self) {
+        if self.target_dead.load(Ordering::Acquire) {
+            return;
+        }
         if !self.enabled.swap(true, Ordering::AcqRel) {
             self.base_ns
                 .store(crate::time::monotonic_ns(), Ordering::Release);
@@ -12844,8 +13063,9 @@ pub(super) fn sys_perf_event_open(
                 PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK | PERF_COUNT_SW_DUMMY
             ))
         || !exclude_kernel;
-    if needs_perfmon && !current_has_root_cap(CAP_PERFMON)? && !current_has_root_cap(CAP_SYS_ADMIN)?
-    {
+    let opener_has_perfmon =
+        current_has_root_cap(CAP_PERFMON)? || current_has_root_cap(CAP_SYS_ADMIN)?;
+    if needs_perfmon && !opener_has_perfmon {
         return Err(SyscallError::EACCES);
     }
 
@@ -13009,11 +13229,27 @@ pub(super) fn sys_perf_event_open(
         }
         _ => return Err(SyscallError::ENOENT),
     }
-    let init_task_ns = target_pid
-        .and_then(|tpid| {
-            crate::process::with_process_ref(tpid, |p| p.lock().cpu_time.saturating_mul(1_000_000))
+    let (target_generation, target_exec_gen, init_task_ns) = if let Some(tpid) = target_pid {
+        let (gen, exec_gen, cpu_ns) = crate::process::with_process_ref(tpid, |p| {
+            let proc = p.lock();
+            if matches!(
+                proc.state,
+                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            ) {
+                return None;
+            }
+            Some((
+                proc.generation,
+                proc.mm.exec_gen(),
+                proc.cpu_time.saturating_mul(1_000_000),
+            ))
         })
-        .unwrap_or(0);
+        .flatten()
+        .ok_or(SyscallError::ESRCH)?;
+        (Some(gen), Some(exec_gen), cpu_ns)
+    } else {
+        (None, None, 0)
+    };
 
     let init_raw = match ev_type {
         PERF_TYPE_HARDWARE => {
@@ -13096,6 +13332,10 @@ pub(super) fn sys_perf_event_open(
         ev_type,
         config,
         target_pid,
+        target_generation,
+        target_exec_gen,
+        opener_has_perfmon,
+        target_dead: AtomicBool::new(false),
         target_cpu: cpu,
         read_format,
         exclude_user,
@@ -21176,6 +21416,10 @@ mod uring_wave4_tests {
                     ev_type: PERF_TYPE_SOFTWARE,
                     config: PERF_COUNT_SW_CPU_CLOCK,
                     target_pid: None,
+                    target_generation: None,
+                    target_exec_gen: None,
+                    opener_has_perfmon: true,
+                    target_dead: AtomicBool::new(false),
                     target_cpu: -1,
                     read_format: PERF_FORMAT_GROUP | PERF_FORMAT_ID,
                     exclude_user: false,
@@ -21760,6 +22004,10 @@ mod uring_wave4_tests {
             ev_type: PERF_TYPE_KPROBE,
             config: 0,
             target_pid: None,
+            target_generation: None,
+            target_exec_gen: None,
+            opener_has_perfmon: true,
+            target_dead: AtomicBool::new(false),
             target_cpu: -1,
             read_format: 0,
             exclude_user: false,
@@ -21834,6 +22082,10 @@ mod uring_wave4_tests {
             ev_type: PERF_TYPE_UPROBE,
             config: 0,
             target_pid: Some(7777),
+            target_generation: None,
+            target_exec_gen: None,
+            opener_has_perfmon: true,
+            target_dead: AtomicBool::new(false),
             target_cpu: -1,
             read_format: 0,
             exclude_user: false,
@@ -21897,6 +22149,10 @@ mod uring_wave4_tests {
             ev_type: PERF_TYPE_TRACEPOINT,
             config: 0x333,
             target_pid: None,
+            target_generation: None,
+            target_exec_gen: None,
+            opener_has_perfmon: true,
+            target_dead: AtomicBool::new(false),
             target_cpu: -1,
             read_format: 0,
             exclude_user: false,
@@ -24000,5 +24256,124 @@ mod uring_wave4_tests {
             "N-27: dead Weak entry must be pruned on subsequent registration"
         );
         drop(btf2);
+    }
+
+    fn make_test_perf_event(
+        id: u64,
+        target_pid: Option<ProcessId>,
+        target_generation: Option<u64>,
+        target_exec_gen: Option<u64>,
+        opener_has_perfmon: bool,
+    ) -> Arc<PerfEventState> {
+        Arc::try_new(PerfEventState {
+            id,
+            ev_type: PERF_TYPE_SOFTWARE,
+            config: PERF_COUNT_SW_CPU_CLOCK,
+            target_pid,
+            target_generation,
+            target_exec_gen,
+            opener_has_perfmon,
+            target_dead: AtomicBool::new(false),
+            target_cpu: -1,
+            read_format: 0,
+            exclude_user: false,
+            exclude_kernel: true,
+            sample_period: AtomicU64::new(1),
+            sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_TIME,
+            sample_ticks: AtomicU64::new(0),
+            enabled: AtomicBool::new(true),
+            registered: AtomicBool::new(false),
+            hw_pmu_cpu: AtomicI32::new(-1),
+            base_ns: AtomicU64::new(0),
+            accumulated_ns: AtomicU64::new(0),
+            base_task_ns: AtomicU64::new(0),
+            accumulated_task_ns: AtomicU64::new(0),
+            base_raw_counter: AtomicU64::new(0),
+            accumulated_raw_counter: AtomicU64::new(0),
+            tp_hits: AtomicU64::new(0),
+            probe_slot_id: AtomicU64::new(0),
+            ring: spin::Once::new(),
+            attached_bpf: spin::Mutex::new(None),
+            is_group_leader: true,
+            group_leader: None,
+            paused_output: AtomicBool::new(false),
+            group_members: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+        })
+        .expect("test perf state")
+    }
+
+    #[test]
+    fn perf_event_detaches_on_privileged_exec_and_preserves_perfmon_opener() {
+        mm::publish_heap_budgets();
+        let pid: ProcessId = 9101;
+        let gen: u64 = 42;
+        let exec_gen: u64 = 7;
+
+        let unpriv = make_test_perf_event(99101, Some(pid), Some(gen), Some(exec_gen), false);
+        let priv_ev = make_test_perf_event(99102, Some(pid), Some(gen), Some(exec_gen), true);
+
+        register_active_perf_sampler(&unpriv).expect("register unpriv");
+        register_active_perf_sampler(&priv_ev).expect("register priv");
+
+        // Pre-exec matching identity succeeds for both.
+        assert!(unpriv.matches_target_identity(pid as u64, Some((gen, exec_gen, true))));
+        assert!(priv_ev.matches_target_identity(pid as u64, Some((gen, exec_gen, true))));
+
+        // Ordinary (dumpable) exec leaves both attached and matching.
+        detach_perf_events_for_exec(pid, gen, false);
+        assert!(unpriv.registered.load(Ordering::Acquire));
+        assert!(!unpriv.target_dead.load(Ordering::Acquire));
+        assert!(unpriv.matches_target_identity(pid as u64, Some((gen, exec_gen + 1, true))));
+
+        // Even before detach runs, a nondumpable post-exec identity is rejected
+        // for the unprivileged opener while allowed for CAP_PERFMON.
+        assert!(!unpriv.matches_target_identity(pid as u64, Some((gen, exec_gen + 1, false))));
+        assert!(priv_ev.matches_target_identity(pid as u64, Some((gen, exec_gen + 1, false))));
+
+        // Privileged / nondumpable exec detaches and kills the unprivileged
+        // event, cannot be re-enabled, while preserving the CAP_PERFMON event.
+        detach_perf_events_for_exec(pid, gen, true);
+        assert!(unpriv.target_dead.load(Ordering::Acquire));
+        assert!(!unpriv.enabled.load(Ordering::Acquire));
+        assert!(!unpriv.registered.load(Ordering::Acquire));
+        unpriv.enable();
+        assert!(!unpriv.enabled.load(Ordering::Acquire));
+        register_active_perf_sampler(&unpriv).expect("dead register no-op");
+        assert!(!unpriv.registered.load(Ordering::Acquire));
+
+        assert!(!priv_ev.target_dead.load(Ordering::Acquire));
+        assert!(priv_ev.enabled.load(Ordering::Acquire));
+        assert!(priv_ev.registered.load(Ordering::Acquire));
+
+        unregister_active_perf_sampler(priv_ev.id);
+    }
+
+    #[test]
+    fn perf_event_detaches_on_exit_and_blocks_pid_reuse_samples() {
+        mm::publish_heap_budgets();
+        let pid: ProcessId = 9102;
+        let old_gen: u64 = 100;
+        let reused_gen: u64 = 101;
+
+        let ev_unpriv = make_test_perf_event(99103, Some(pid), Some(old_gen), Some(1), false);
+        let ev_priv = make_test_perf_event(99104, Some(pid), Some(old_gen), Some(1), true);
+        register_active_perf_sampler(&ev_unpriv).expect("register unpriv");
+        register_active_perf_sampler(&ev_priv).expect("register priv");
+
+        // A recycled PID with a new process generation must NEVER match, even
+        // for a CAP_PERFMON opener and even before exit detachment runs.
+        assert!(!ev_unpriv.matches_target_identity(pid as u64, Some((reused_gen, 1, true))));
+        assert!(!ev_priv.matches_target_identity(pid as u64, Some((reused_gen, 1, true))));
+        assert!(!ev_unpriv.matches_target_identity(pid as u64, None));
+
+        // Task exit detaches BOTH unprivileged and privileged events targeting
+        // `(pid, old_gen)`.
+        detach_perf_events_for_exit(pid, old_gen);
+        for ev in [&ev_unpriv, &ev_priv] {
+            assert!(ev.target_dead.load(Ordering::Acquire));
+            assert!(!ev.enabled.load(Ordering::Acquire));
+            assert!(!ev.registered.load(Ordering::Acquire));
+            assert!(!ev.matches_target_identity(pid as u64, Some((old_gen, 1, true))));
+        }
     }
 }

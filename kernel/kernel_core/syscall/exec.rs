@@ -1613,6 +1613,8 @@ pub(super) fn exec_from_bytes(
         old_uffd_ranges,
         exec_tgid,
         exec_group_id,
+        exec_proc_gen,
+        exec_dumpable,
         displaced_exe_path,
         displaced_environ,
         displaced_cmdline,
@@ -2086,6 +2088,8 @@ pub(super) fn exec_from_bytes(
         };
         let vfork_parent_to_wake = proc.vfork_parent.take();
         let exec_group_id = proc.thread_group.id();
+        let exec_proc_gen = proc.generation;
+        let exec_dumpable = proc.mm.lock().dumpable;
 
         (
             cloexec_cgroup_id,
@@ -2096,6 +2100,8 @@ pub(super) fn exec_from_bytes(
             old_uffd_ranges,
             exec_tgid,
             exec_group_id,
+            exec_proc_gen,
+            exec_dumpable,
             displaced_exe_path,
             displaced_environ,
             displaced_cmdline,
@@ -2120,6 +2126,13 @@ pub(super) fn exec_from_bytes(
         process_pid,
         old_mm_ptr_for_uring,
         old_mm_exec_gen_for_uring,
+    );
+    // Detach any unprivileged perf_event samplers targeting this task before
+    // publishing a setuid/setgid or nondumpable post-exec image.
+    super::uring_security::detach_perf_events_for_exec(
+        process_pid,
+        exec_proc_gen,
+        pending_exec_creds.is_some() || stack_creds.at_secure || !exec_dumpable,
     );
     // P-1: Disarm any POSIX mq_notify registrations owned by this process
     // before committing post-exec credentials so an unprivileged pre-exec
