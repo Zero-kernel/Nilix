@@ -232,6 +232,8 @@ fn register_virtio_net_msi_hooks() {
     });
 }
 
+mod boot_program;
+
 // 演示模块
 mod demo;
 mod integration_test;
@@ -2188,11 +2190,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     klog_always!("      ✓ Page table manager compiled");
     klog_always!("      ✓ mmap/munmap available");
 
-    // Gate debug test interfaces by PolicySurface.
-    // In Secure profile, debug_interfaces_enabled is false — skip integration,
-    // runtime, and Ring 3 usermode tests to reduce the attack surface and
-    // eliminate test-only code paths in production deployments.
-    let pending_usermode_process = if compliance::policy().debug_interfaces_enabled {
+    // A configured init is a normal boot program. Gate the diagnostics
+    // and embedded test image separately from VFS-backed PID 1.
+    let debug_enabled = compliance::policy().debug_interfaces_enabled;
+    if debug_enabled {
         if boot_opts.selftest {
             // 运行集成测试
             integration_test::run_all_tests(scratch_mounted);
@@ -2209,48 +2210,59 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         } else {
             klog_always!("[8.5/9] Boot selftests disabled");
         }
-
-        // 运行 Ring 3 用户态进程（支持 cmdline `init=<path>`、initramfs `/init` / `/sbin/nilix-init`，或回退到内嵌 ELF）
-        klog_always!("[9/9] Preparing Ring 3 user process...");
-        let pending = if let Some(ref init_path) = boot_opts.init_path {
-            let arg_refs: alloc::vec::Vec<&str> =
-                boot_opts.init_args.iter().map(|s| s.as_str()).collect();
-            let proc_opt = usermode_test::prepare_usermode_from_vfs(init_path.as_str(), &arg_refs);
-            if proc_opt.is_some() {
-                kernel_core::process::set_ring3_init_active(true);
-            }
-            proc_opt
-        } else if initramfs_loaded {
-            let auto_init = ["/init", "/sbin/nilix-init"]
-                .into_iter()
-                .find(|p| vfs::VFS.stat_trusted(p).is_ok());
-            if let Some(path) = auto_init {
-                let arg_refs: alloc::vec::Vec<&str> =
-                    boot_opts.init_args.iter().map(|s| s.as_str()).collect();
-                let proc_opt = usermode_test::prepare_usermode_from_vfs(path, &arg_refs);
-                if proc_opt.is_some() {
-                    kernel_core::process::set_ring3_init_active(true);
-                }
-                proc_opt
-            } else {
-                usermode_test::prepare_usermode_test()
-            }
-        } else {
-            usermode_test::prepare_usermode_test()
-        };
-        if pending.is_some() {
-            klog_always!("      ✓ Ring 3 user process prepared successfully");
-        } else {
-            klog!(Error, "      ! Ring 3 user process setup failed");
-        }
-        pending
     } else {
         klog_force!(
             "[POLICY] {} profile: debug/test interfaces disabled",
             compliance::policy().profile.name()
         );
-        None
+    }
+
+    use boot_program::BootProgram;
+    let program = BootProgram::select(
+        boot_opts.init_path.as_deref(),
+        initramfs_loaded,
+        debug_enabled,
+        |path| match vfs::VFS.stat_trusted(path) {
+            Ok(_) => Ok(true),
+            Err(vfs::FsError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        },
+    );
+    klog_always!("[9/9] Preparing Ring 3 user process...");
+    let pending_usermode_process = match program {
+        Ok(BootProgram::Init(path)) => {
+            let args: alloc::vec::Vec<&str> =
+                boot_opts.init_args.iter().map(|s| s.as_str()).collect();
+            let process = usermode_test::prepare_usermode_from_vfs(path, &args);
+            if process.is_some() {
+                kernel_core::process::set_ring3_init_active(true);
+            } else if !debug_enabled {
+                // Preserve Secure log redaction. Do not print paths or arguments.
+                klog_force!("[POLICY] Secure profile: cannot load init, halting");
+                panic!("Secure init load failed");
+            }
+            process
+        }
+        Ok(BootProgram::EmbeddedTest) => usermode_test::prepare_usermode_test(),
+        Ok(BootProgram::Idle) => {
+            klog_force!("[POLICY] Secure profile: no init configured or found, staying idle");
+            None
+        }
+        Err(error) => {
+            if !debug_enabled {
+                // Preserve Secure log redaction. Do not print paths or error details.
+                klog_force!("[POLICY] Secure profile: init discovery failed, halting");
+                panic!("Secure init discovery failed");
+            }
+            klog!(Error, "      ! Ring 3 init discovery failed: {:?}", error);
+            None
+        }
     };
+    if pending_usermode_process.is_some() {
+        klog_always!("      ✓ Ring 3 user process prepared successfully");
+    } else if debug_enabled {
+        klog!(Error, "      ! Ring 3 user process setup failed");
+    }
 
     klog_always!("=== System Ready ===");
     klog_always!();
@@ -2335,7 +2347,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     integration_test::test_bsp_tick_rate();
 
     #[cfg(feature = "namespace_probe")]
-    {
+    if debug_enabled {
         let mask = (0..64)
             .filter(|&cpu| mm::tlb_shootdown::is_cpu_online(cpu))
             .fold(0u64, |mask, cpu| mask | (1u64 << cpu));
@@ -2357,33 +2369,35 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     if let Some(process) = pending_usermode_process {
         let pid = process.lock().pid;
         #[cfg(feature = "syscall_test")]
-        kernel_core::fork::arm_shared_fault_busy_usercopy_probe();
-        #[cfg(feature = "syscall_test")]
-        kernel_core::usercopy::verify_nofault_bindings();
-        // One injected data-frame failure for the ring3-mm rollback leg.
-        #[cfg(feature = "syscall_test")]
-        kernel_core::syscall::arm_populate_fault_probe();
-        // The syscall oracle exercises real cgroup migration. create_process
-        // prepares this root PCB but leaves membership admission to its caller.
-        #[cfg(feature = "syscall_test")]
-        let fixture_cgroup = {
-            let root = kernel_core::cgroup::root_cgroup();
-            if let Err(error) = root.attach_task(pid as u64) {
-                kernel_core::process::cleanup_unscheduled_process(pid);
-                panic!("Ring-3 cgroup fixture admission failed: {:?}", error);
+        if debug_enabled {
+            kernel_core::fork::arm_shared_fault_busy_usercopy_probe();
+            kernel_core::usercopy::verify_nofault_bindings();
+            kernel_core::syscall::arm_populate_fault_probe();
+        }
+        // Attach PID 1 to the root cgroup unconditionally across all profiles
+        // (including Secure) so init and its descendants have valid cgroup
+        // membership and accounting from launch.
+        let root = kernel_core::cgroup::root_cgroup();
+        if let Err(error) = root.attach_task(pid as u64) {
+            kernel_core::process::cleanup_unscheduled_process(pid);
+            if !debug_enabled {
+                klog_force!("[POLICY] Secure profile: cannot attach init to root cgroup, halting");
+                panic!("Secure init cgroup admission failed");
             }
-            root
-        };
+            panic!("Ring-3 root cgroup admission failed: {:?}", error);
+        }
         match sched::enhanced_scheduler::Scheduler::add_process(process) {
             Ok(()) => {
                 klog_always!("      ✓ Ring 3 test process added to scheduler ready queue");
             }
             Err(error) => {
-                #[cfg(feature = "syscall_test")]
-                fixture_cgroup
-                    .detach_task(pid as u64)
-                    .expect("unscheduled Ring-3 cgroup fixture must detach");
+                root.detach_task(pid as u64)
+                    .expect("unscheduled Ring-3 root cgroup attachment must detach");
                 kernel_core::process::cleanup_unscheduled_process(pid);
+                if !debug_enabled {
+                    klog_force!("[POLICY] Secure profile: cannot schedule init, halting");
+                    panic!("Secure init admission failed");
+                }
                 klog!(
                     Error,
                     "      ! Ring 3 scheduler admission failed: {:?}",
