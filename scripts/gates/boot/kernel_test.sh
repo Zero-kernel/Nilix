@@ -113,6 +113,7 @@ trap 'exit 131' QUIT
 trap 'exit 143' TERM
 
 disk_args=()
+selftest=runtime
 if [[ -n "${KERNEL_TEST_DISK:-}" ]]; then
     logical_block_size="${KERNEL_TEST_BLOCK_SIZE:-512}"
     if [[ "$logical_block_size" != 512 && "$logical_block_size" != 4096 ]]; then
@@ -124,11 +125,13 @@ if [[ -n "${KERNEL_TEST_DISK:-}" ]]; then
         echo "KERNEL-TEST BLOCKED: journaled test disk not found: $KERNEL_TEST_DISK"
         exit 2
     fi
+    # KERNEL_TEST_DISK is a disposable whole-disk fixture, attached as vda.
+    selftest=vda
     disk_args=(-drive "if=none,file=$KERNEL_TEST_DISK,format=raw,id=vdisk0,cache=writeback,discard=unmap"
                -device "virtio-blk-pci,drive=vdisk0,logical_block_size=$logical_block_size,physical_block_size=$logical_block_size")
 fi
 
-python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --source "$ESP" --output "$ser.inputs" \
+python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --selftest "$selftest" --source "$ESP" --output "$ser.inputs" \
     --firmware "$OVMF" --qemu "$(command -v "$QEMU")" || exit 2
 "$QEMU" --version > "$ser.inputs/qemu.version" 2>&1 || exit 2
 

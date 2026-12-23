@@ -1185,6 +1185,9 @@ const MAX_USABLE_RAM_SPANS: usize = 128;
 static USABLE_RAM_SPANS: spin::Mutex<([(u64, u64); MAX_USABLE_RAM_SPANS], usize)> =
     spin::Mutex::new(([(0, 0); MAX_USABLE_RAM_SPANS], 0));
 static USABLE_RAM_INITIALIZED: AtomicBool = AtomicBool::new(false);
+// A partial map is usable for positive containment checks only. It cannot
+// prove that a device aperture is disjoint from all writable RAM.
+static USABLE_RAM_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` if a UEFI memory descriptor type represents ordinary writable
 /// physical RAM suitable for OS/kexec image relocation (never MMIO, ACPI,
@@ -1210,17 +1213,24 @@ pub fn is_range_covered_by_spans(start: u64, end: u64, spans: &[(u64, u64)]) -> 
 fn record_usable_ram_ranges(boot_info: &BootInfo) {
     let map_info = &boot_info.memory_map;
     let Some(desc_count) = validate_memory_map(map_info) else {
+        USABLE_RAM_COMPLETE.store(false, Ordering::Release);
         return;
     };
 
     let mut spans = [(0u64, 0u64); MAX_USABLE_RAM_SPANS];
     let mut span_count = 0usize;
+    // A trailing partial descriptor (`size % descriptor_size != 0`) means the
+    // memory map is truncated/malformed; never advertise RAM coverage as
+    // complete for device MMIO disjointness checks.
+    let mut complete = map_info.size % map_info.descriptor_size == 0;
 
     for i in 0..desc_count {
         let Some(offset) = i.checked_mul(map_info.descriptor_size) else {
+            complete = false;
             break;
         };
         let Some(addr) = map_info.buffer.checked_add(offset as u64) else {
+            complete = false;
             break;
         };
         // SAFETY: validate_memory_map proved every descriptor prefix fits.
@@ -1229,10 +1239,12 @@ fn record_usable_ram_ranges(boot_info: &BootInfo) {
             continue;
         }
         let Some(bytes) = desc.page_count.checked_mul(PAGE_SIZE) else {
+            complete = false;
             continue;
         };
         let start = desc.phys_start;
         let Some(end) = start.checked_add(bytes) else {
+            complete = false;
             continue;
         };
         if end <= start {
@@ -1267,6 +1279,8 @@ fn record_usable_ram_ranges(boot_info: &BootInfo) {
                 }
                 spans[insert_at] = (start, end);
                 span_count += 1;
+            } else {
+                complete = false;
             }
         }
 
@@ -1287,7 +1301,10 @@ fn record_usable_ram_ranges(boot_info: &BootInfo) {
     if span_count > 0 {
         let mut guard = USABLE_RAM_SPANS.lock();
         *guard = (spans, span_count);
+        USABLE_RAM_COMPLETE.store(complete, Ordering::Release);
         USABLE_RAM_INITIALIZED.store(true, Ordering::Release);
+    } else {
+        USABLE_RAM_COMPLETE.store(false, Ordering::Release);
     }
 }
 
@@ -1301,6 +1318,63 @@ pub fn is_usable_ram_range(start: u64, end: u64) -> bool {
     let guard = USABLE_RAM_SPANS.lock();
     let (ref spans, count) = *guard;
     is_range_covered_by_spans(start, end, &spans[..count])
+}
+
+/// A page-aligned device mapping and the byte offset of its registers.
+#[derive(Clone, Copy)]
+pub struct DeviceMmioWindow {
+    pub page: PhysAddr,
+    pub in_page: u64,
+    pub map_len: usize,
+}
+
+/// Validate a capability inside a sized BAR before mapping it. Validate the
+/// full reported range even if the caller maps only a small register prefix.
+pub fn checked_device_mmio_window(
+    base: u64,
+    size: u64,
+    offset: u64,
+    length: u64,
+    required: u64,
+    map_limit: u64,
+) -> Option<DeviceMmioWindow> {
+    if base == 0
+        || !size.is_power_of_two()
+        || base & (size - 1) != 0
+        || required == 0
+        || length < required
+        || offset.checked_add(length)? > size
+        || map_limit % PAGE_SIZE != 0
+    {
+        return None;
+    }
+    crate::checked_physical_range(base, size)?;
+    let end = base.checked_add(size)?;
+    {
+        let guard = USABLE_RAM_SPANS.lock();
+        let (ref spans, count) = *guard;
+        if !USABLE_RAM_COMPLETE.load(Ordering::Acquire)
+            || count == 0
+            || spans[..count]
+                .iter()
+                .any(|&(lo, hi)| half_open_ranges_overlap(base, end, lo, hi))
+        {
+            return None;
+        }
+    }
+    let addr = base.checked_add(offset)?;
+    let page = addr & !(PAGE_SIZE - 1);
+    let in_page = addr - page;
+    let rounded = in_page.checked_add(length)?.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+    let len = rounded.min(map_limit);
+    if page < base || page.checked_add(len)? > end || in_page.checked_add(required)? > len {
+        return None;
+    }
+    Some(DeviceMmioWindow {
+        page: crate::checked_physical_range(page, len)?,
+        in_page,
+        map_len: usize::try_from(len).ok()?,
+    })
 }
 
 /// Copy up to `out.len()` merged writable physical RAM spans `(start, end)`
@@ -3024,6 +3098,46 @@ mod tests {
         assert!(!is_usable_ram_range(3 * gib - 0x1000, 3 * gib + 0x1000));
         // Address beyond installed 5 GiB RAM rejected.
         assert!(!is_usable_ram_range(5 * gib, 5 * gib + 0x1000));
+
+        let window = |base, off, len| checked_device_mmio_window(base, 0x4000, off, len, 2, 0x4000);
+        let last = window(3 * gib, 0x3ffe, 2).expect("last valid register");
+        assert_eq!(last.page.as_u64(), 3 * gib + 0x3000);
+        assert_eq!((last.in_page, last.map_len), (4094, 4096));
+        assert!(window(3 * gib, 0x3ffe, 3).is_none());
+        assert!(window(3 * gib, 0, 1).is_none());
+        assert!(window(3 * gib, u64::MAX, 2).is_none());
+        assert!(window(1 << 52, 0, 2).is_none());
+        assert!(window(4 * gib, 0, 2).is_none());
+        assert!(checked_device_mmio_window(2 * gib, 2 * gib, gib, 2, 2, 4096).is_none());
+        assert!(checked_device_mmio_window(3 * gib, 256, 0, 2, 2, 4096).is_none());
+        assert!(checked_device_mmio_window(3 * gib, 8192, 4094, 4, 4, 4096).is_none());
+        let bounded = checked_device_mmio_window(3 * gib, 8192, 4094, 4, 2, 4096).unwrap();
+        assert_eq!(bounded.map_len, 4096);
+
+        // Trailing partial descriptor (`size % descriptor_size != 0`) must mark
+        // `USABLE_RAM_COMPLETE = false` so MMIO window validation fails closed.
+        let mut truncated_buf = [0u8; core::mem::size_of::<EfiMemoryDescriptor>() * 4 + 8];
+        // SAFETY: `descriptors` is a plain POD array whose length is 4 descriptors.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                descriptors.as_ptr() as *const u8,
+                truncated_buf.as_mut_ptr(),
+                core::mem::size_of_val(&descriptors),
+            );
+        }
+        let saved_map = boot_info.memory_map;
+        let mut boot_info = boot_info;
+        boot_info.memory_map.buffer = truncated_buf.as_ptr() as u64;
+        boot_info.memory_map.size = core::mem::size_of_val(&descriptors) + 8;
+        record_usable_ram_ranges(&boot_info);
+        assert!(!USABLE_RAM_COMPLETE.load(Ordering::Acquire));
+        assert!(checked_device_mmio_window(3 * gib, 0x4000, 0, 2, 2, 0x4000).is_none());
+
+        // Restore complete RAM spans for any subsequent tests.
+        boot_info.memory_map = saved_map;
+        record_usable_ram_ranges(&boot_info);
+        assert!(USABLE_RAM_COMPLETE.load(Ordering::Acquire));
+        assert!(checked_device_mmio_window(3 * gib, 0x4000, 0, 2, 2, 0x4000).is_some());
     }
 
     #[test]
