@@ -6519,7 +6519,13 @@ impl Vfs {
                             if domain.has_fs_restrictions() {
                                 let required = Self::landlock_open_access(flags, false);
                                 let mut eval = domain.fs_evaluator();
-                                eval.visit_ancestor(src_fh.inode.fs_id(), src_fh.inode.ino());
+                                if let Some(gen) = src_fh.inode.landlock_generation() {
+                                    eval.visit_ancestor(
+                                        src_fh.inode.fs_id(),
+                                        src_fh.inode.ino(),
+                                        gen,
+                                    );
+                                }
                                 if !eval.permits(required) {
                                     return Err(FsError::PermDenied);
                                 }
@@ -9024,10 +9030,17 @@ impl Vfs {
             } else {
                 // Enforce Landlock `EXECUTE` on unmounted anonymous FDs (e.g. `memfd_create`).
                 if let Some(ref domain) = context.landlock_domain {
-                    if !domain.permits_fs_access(
-                        kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
-                        &[(handle.inode.fs_id(), handle.inode.ino())],
-                    ) {
+                    let permitted = match handle.inode.landlock_generation() {
+                        Some(gen) => domain.permits_fs_access(
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                            &[(handle.inode.fs_id(), handle.inode.ino(), gen)],
+                        ),
+                        None => domain.permits_fs_access(
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                            &[],
+                        ),
+                    };
+                    if !permitted {
                         return Err(SyscallError::EACCES);
                     }
                 }
@@ -9072,13 +9085,36 @@ impl Vfs {
                             ResolveFlags::empty(),
                             final_link,
                         )?;
-                    Self::landlock_check_path(
-                        &context,
-                        locks.view(),
-                        &resolved,
-                        parent_dir.as_ref(),
-                        kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
-                    )?;
+                    if let Some(unmounted) = resolved
+                        .inode
+                        .as_any()
+                        .downcast_ref::<crate::devfs::DevFdSpecialTargetInode>()
+                        .and_then(|special| special.unmounted_regular_inode())
+                    {
+                        if let Some(ref domain) = context.landlock_domain {
+                            let permitted = match unmounted.landlock_generation() {
+                                Some(gen) => domain.permits_fs_access(
+                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                                    &[(unmounted.fs_id(), unmounted.ino(), gen)],
+                                ),
+                                None => domain.permits_fs_access(
+                                    kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                                    &[],
+                                ),
+                            };
+                            if !permitted {
+                                return Err(FsError::PermDenied);
+                            }
+                        }
+                    } else {
+                        Self::landlock_check_path(
+                            &context,
+                            locks.view(),
+                            &resolved,
+                            parent_dir.as_ref(),
+                            kernel_core::syscall::LANDLOCK_ACCESS_FS_EXECUTE,
+                        )?;
+                    }
                     let handle = match binding {
                         path::ExecBinding::ReusedHandle(existing) => existing,
                         path::ExecBinding::NewLocation(location) => {
