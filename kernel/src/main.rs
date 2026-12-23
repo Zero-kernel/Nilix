@@ -2154,6 +2154,18 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Phase G.1: Observability subsystem (tracepoints, counters, watchdog)
     klog_always!("[7.7/8] Initializing observability subsystem...");
     trace::init();
+    // Pre-derive ephemeral X25519 + HKDF-SHA256 kdump AEAD key at boot (not
+    // during panic) whenever a recipient public key is provisioned via
+    // `kdump_pubkey=<64-hex>` or build-time `NILIX_KDUMP_RECIPIENT_PUBKEY`.
+    let kdump_cmdline = boot_info.and_then(|bi| {
+        let len = bi.cmdline_len.min(bi.cmdline.len());
+        core::str::from_utf8(&bi.cmdline[..len]).ok()
+    });
+    if trace::kdump::init_from_cmdline_or_build(kdump_cmdline) {
+        klog_always!("      ✓ Encrypted kdump armed (ephemeral X25519 + ChaCha20-Poly1305)");
+    } else {
+        klog_always!("      - Encrypted kdump disabled (no recipient key provisioned)");
+    }
     // Force-initialize per-CPU counter storage and mark counters as ready.
     // This ensures the CpuLocal<PerCpuCounters> lazy init happens during boot
     // (when heap is available), not in alloc_error_handler where it could recurse.
@@ -2535,7 +2547,9 @@ fn panic(info: &PanicInfo) -> ! {
         // Check PolicySurface for panic output redaction.
         // In Secure profile, suppress detailed panic output to avoid leaking
         // kernel pointers, file paths, and other sensitive information over serial.
-        // The encrypted kdump still captures full details for offline analysis.
+        // Offline crash details are emitted only when an encrypted kdump recipient
+        // public key was provisioned at build time or boot (`kdump_pubkey=...`);
+        // otherwise kdump prints a disabled notice instead of unreadable output.
         // Uses is_policy_initialized() to handle panics during very early boot
         // before PolicySurface exists (fail-open: show details to aid debugging).
         let suppress_details = if compliance::is_policy_initialized() {

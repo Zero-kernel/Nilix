@@ -12,6 +12,7 @@ path = "lib.rs"
 # Enables compiler retpoline reporting; requires verified `-Z retpoline` and
 # `--cfg nilix_retpoline` codegen (fail-closed compile_error! otherwise).
 retpoline = []
+host_harness = ["mm/host_harness", "cpu_local/host_harness"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nilix_retpoline)'] }

@@ -285,23 +285,31 @@ run_suite iommu 68 0 \
     --features mm/host_harness \
     --lib --locked
 
-run_suite mitigation-status 7 20 \
+run_suite mitigation-status 7 21 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- spectre::status_tests
 
-run_suite security-wxorx 7 20 \
+run_suite security-wxorx 7 21 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- wxorx::tests
 
-run_suite security-hardening 3 24 \
+run_suite security-hardening 4 24 \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- kptr::tests rng::tests
+
+run_suite trace-kdump 2 1 \
+    --manifest-path kernel/trace/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --features security/host_harness \
+    --lib --locked -- kdump::tests
+
+python3 scripts/tools/kdump_decrypt.py --self-test
 
 run_suite mitigation-mappings 5 611 \
     --manifest-path kernel/kernel_core/Cargo.toml \

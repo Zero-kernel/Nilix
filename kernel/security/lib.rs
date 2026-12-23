@@ -88,7 +88,10 @@ pub use memory_hardening::{
 // and chacha20_xor_keystream() for keyed encryption.
 // Removed random_u32, random_u64 from public re-exports to match
 // FIPS boundary (INV-FIPS-01). External callers use fill_random() instead.
-pub use rng::{chacha20_xor_keystream, fill_random, rdrand_available, try_fill_random, RngError};
+pub use rng::{
+    chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor_keystream, fill_random,
+    rdrand_available, try_fill_random, RngError,
+};
 pub use spectre::{MitigationStatus, SpectreError, VulnerabilityInfo};
 pub use tests::{run_security_tests, SecurityTest, TestContext, TestReport, TestResult};
 pub use wxorx::{PageLevel, ValidationSummary, Violation, ViolationKind, WxorxError};
