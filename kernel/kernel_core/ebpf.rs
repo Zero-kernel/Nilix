@@ -6652,14 +6652,17 @@ mod tests {
 
         // 3. Unbounded/infinite loop MUST be rejected by 3-color cycle detection.
         let inf_loop = [
-            insn(BPF_LDX | BPF_MEM | BPF_W, 2, 1, 0, 0), // 0: r2 = ctx[0]
+            insn(BPF_LDX | BPF_MEM | BPF_DW, 2, 1, 0, 0), // 0: r2 = *(u64*)(ctx + 0) ([0..u64::MAX])
             insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0), // 1: r0 = 0
             // loop (pc=2):
             insn(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, 1), // 2: r2 += 1 (unknown range stays [0..MAX])
             insn(BPF_JMP | BPF_JNE | BPF_K, 2, 0, -2, 0),  // 3: if r2 != 0 goto 2
             insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),          // 4: exit
         ];
-        assert!(verify_ebpf_program(&inf_loop, no_maps, None).is_err());
+        assert_eq!(
+            verify_ebpf_program(&inf_loop, no_maps, None).err(),
+            Some(SyscallError::EACCES)
+        );
 
         // 4. `bpf_loop` helper with `LD_IMM64(BPF_PSEUDO_FUNC)` callback accumulating into
         //    caller's stack `[r10 - 8]` and breaking early at idx == 4.

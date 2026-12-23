@@ -736,18 +736,16 @@ fn dispatch_drm_ioctl_inner(
     // Handle no-argument master arbitration ioctls BEFORE the `arg == 0` check.
     let is_render_node = client_inode.is_some_and(crate::devfs::drm_card_is_render_node);
     let caller_tgid = kernel_core::process::current_tgid().unwrap_or(0) as u64;
+    // Render clients may query capabilities and exchange existing PRIME
+    // objects. New modesetting commands default to card-only.
     if is_render_node
-        && matches!(
+        && !matches!(
             cmd,
-            DRM_IOCTL_SET_MASTER
-                | DRM_IOCTL_DROP_MASTER
-                | DRM_IOCTL_MODE_SETCRTC
-                | DRM_IOCTL_MODE_PAGE_FLIP
-                | DRM_IOCTL_MODE_ATOMIC
-                | DRM_IOCTL_MODE_SETPROPERTY
-                | DRM_IOCTL_MODE_OBJ_SETPROPERTY
-                | DRM_IOCTL_MODE_DIRTYFB
-                | DRM_IOCTL_AUTH_MAGIC
+            DRM_IOCTL_VERSION
+                | DRM_IOCTL_GET_CAP
+                | DRM_IOCTL_GEM_CLOSE
+                | DRM_IOCTL_PRIME_HANDLE_TO_FD
+                | DRM_IOCTL_PRIME_FD_TO_HANDLE
         )
     {
         return Err(SyscallError::EACCES);
@@ -3555,6 +3553,49 @@ fn dispatch_watchdog_ioctl(cmd: u32, arg: u64) -> SyscallResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_node_rejects_modesetting_before_user_copy() {
+        use crate::traits::{FileSystem, PreparedFileHandle};
+        use crate::types::OpenFlags;
+        let _guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = crate::devfs::DevFs::new();
+        let dri = fs.lookup(&fs.root_inode(), "dri").unwrap();
+        let node = fs.lookup(&dri, "renderD128").unwrap();
+        let prepared = PreparedFileHandle::try_new().unwrap().bind_filesystem(fs);
+        let fd = node
+            .open(OpenFlags::new(OpenFlags::O_RDWR), prepared)
+            .unwrap();
+        let handle = fd.as_any().downcast_ref::<FileHandle>().unwrap();
+        for cmd in [
+            DRM_IOCTL_MODE_CREATE_DUMB,
+            DRM_IOCTL_MODE_ADDFB,
+            DRM_IOCTL_MODE_ADDFB2,
+            DRM_IOCTL_MODE_CREATEPROPBLOB,
+            DRM_IOCTL_SET_MASTER,
+            DRM_IOCTL_MODE_GETRESOURCES,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                try_handle_dev_ioctl(handle, cmd, 0),
+                Some(Err(SyscallError::EACCES))
+            );
+        }
+        // A null pointer reaches argument validation for permitted operations.
+        for cmd in [
+            DRM_IOCTL_VERSION,
+            DRM_IOCTL_GET_CAP,
+            DRM_IOCTL_GEM_CLOSE,
+            DRM_IOCTL_PRIME_HANDLE_TO_FD,
+            DRM_IOCTL_PRIME_FD_TO_HANDLE,
+        ] {
+            assert_eq!(
+                try_handle_dev_ioctl(handle, cmd, 0),
+                Some(Err(SyscallError::EFAULT))
+            );
+        }
+    }
 
     #[test]
     fn fb_var_and_fix_screeninfo_encoding() {

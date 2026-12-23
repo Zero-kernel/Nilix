@@ -8,14 +8,15 @@
 //! locks and wake waiting tasks.
 //!
 //! Storage is bounded and heap-admitted under `HeapClass::Vfs` via
-//! `mm::AdmittedVec`, reclaiming empty allocations on unlock/release. Blocking
+//! `mm::AdmittedMap`, reclaiming empty allocations on unlock/release. Blocking
 //! callers park on `kernel_core::wait_key::PollWaitGuard` (`WaitKey::Flock`)
 //! rather than spinning, preventing priority-inversion livelocks.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use kernel_core::wait_key::{self, PollWaitGuard, WaitKey};
 use kernel_core::SyscallError;
-use mm::{AdmittedVec, HeapClass};
+use mm::heap_admission::FileLockCharge;
+use mm::{AdmittedMap, HeapClass};
 use spin::Mutex;
 
 /// Linux `flock(2)` operation bits (`uapi/asm-generic/fcntl.h`).
@@ -55,45 +56,38 @@ enum LockKind {
     Exclusive,
 }
 
-#[derive(Debug)]
-struct InodeFlockState {
-    key: FlockKey,
-    kind: LockKind,
-    /// Primary lock holder stored inline (zero heap allocation for exclusive
-    /// locks and single-owner shared locks).
-    primary_owner: u64,
-    /// Additional shared lock holders beyond `primary_owner`.
-    extra_owners: AdmittedVec<u64>,
+pub(crate) const LOCK_SHARDS: usize = 64;
+
+pub(crate) fn shard_index(fs_id: u64, ino: u64) -> usize {
+    let mixed = fs_id.rotate_left(23) ^ ino;
+    (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
 }
 
-impl InodeFlockState {
-    #[inline]
-    fn contains_owner(&self, owner_id: u64) -> bool {
-        self.primary_owner == owner_id || self.extra_owners.as_slice().contains(&owner_id)
-    }
+/// Preserve the original system-wide inode ceiling across shards without
+/// partitioning capacity among them. Failed insertion drops its permit.
+pub(crate) struct LockedInode(&'static AtomicUsize);
 
-    #[inline]
-    fn owner_count(&self) -> usize {
-        1 + self.extra_owners.len()
+impl LockedInode {
+    pub(crate) fn reserve(count: &'static AtomicUsize, max: usize) -> Result<Self, SyscallError> {
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .map_err(|_| SyscallError::ENOLCK)?;
+        Ok(Self(count))
     }
+}
 
-    /// Removes `owner_id` if present. Returns `(was_removed, is_now_empty)`.
-    #[inline]
-    fn remove_owner(&mut self, owner_id: u64) -> (bool, bool) {
-        if self.primary_owner == owner_id {
-            if let Some(promoted) = self.extra_owners.pop() {
-                self.primary_owner = promoted;
-                return (true, false);
-            }
-            return (true, true);
-        }
-        if !self.extra_owners.is_empty() {
-            let before = self.extra_owners.len();
-            self.extra_owners.retain(|&id| id != owner_id);
-            return (self.extra_owners.len() != before, false);
-        }
-        (false, false)
+impl Drop for LockedInode {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+struct InodeFlockState {
+    kind: LockKind,
+    owners: usize,
+    _permit: LockedInode,
 }
 
 /// Outcome of a single non-blocking `try_apply` attempt.
@@ -105,15 +99,20 @@ enum ApplyOutcome {
     WouldBlock,
 }
 
-/// Global BSD advisory lock table backed by `mm::AdmittedVec` (`HeapClass::Vfs`).
+/// Both indexes are owned by one inode shard. Each (owner, key) row
+/// pays for one hold, including the first owner of a shared lock.
 struct FlockTable {
-    entries: AdmittedVec<InodeFlockState>,
+    entries: AdmittedMap<FlockKey, InodeFlockState>,
+    holds: AdmittedMap<(u64, FlockKey), FileLockCharge>,
 }
+
+static LOCKED_INODES: AtomicUsize = AtomicUsize::new(0);
 
 impl FlockTable {
     const fn new() -> Self {
         Self {
-            entries: AdmittedVec::new(HeapClass::Vfs),
+            entries: AdmittedMap::new(HeapClass::Vfs),
+            holds: AdmittedMap::new(HeapClass::Vfs),
         }
     }
 
@@ -124,123 +123,113 @@ impl FlockTable {
         desired: Option<LockKind>,
     ) -> Result<ApplyOutcome, SyscallError> {
         let Some(kind) = desired else {
-            // LOCK_UN: always succeeds immediately (idempotent if not held).
-            let released = self.unlock_one(key, owner_id);
             return Ok(ApplyOutcome::Done {
-                wake_waiters: released,
+                wake_waiters: self.unlock_one(key, owner_id),
             });
         };
-
-        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            let state = &mut self.entries[pos];
-            let already_held = state.contains_owner(owner_id);
-            match (state.kind, kind) {
-                (LockKind::Shared, LockKind::Shared) => {
-                    if already_held {
-                        return Ok(ApplyOutcome::Done {
-                            wake_waiters: false,
-                        });
-                    }
-                    if state.owner_count() >= MAX_FLOCK_OWNERS_PER_INODE {
-                        return Err(SyscallError::ENOLCK);
-                    }
-                    state
-                        .extra_owners
-                        .try_push(owner_id)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                    Ok(ApplyOutcome::Done {
-                        wake_waiters: false,
-                    })
+        let hold = (owner_id, key);
+        if let Some(state) = self.entries.get_mut(&key) {
+            if self.holds.contains_key(&hold) {
+                if kind == LockKind::Exclusive && state.owners != 1 {
+                    return Ok(ApplyOutcome::WouldBlock);
                 }
-                (LockKind::Exclusive, LockKind::Exclusive) => {
-                    if already_held {
-                        Ok(ApplyOutcome::Done {
-                            wake_waiters: false,
-                        })
-                    } else {
-                        Ok(ApplyOutcome::WouldBlock)
-                    }
-                }
-                (LockKind::Exclusive, LockKind::Shared) => {
-                    if already_held {
-                        // Atomic downgrade EX -> SH wakes blocked shared waiters.
-                        state.kind = LockKind::Shared;
-                        Ok(ApplyOutcome::Done { wake_waiters: true })
-                    } else {
-                        Ok(ApplyOutcome::WouldBlock)
-                    }
-                }
-                (LockKind::Shared, LockKind::Exclusive) => {
-                    if already_held && state.owner_count() == 1 {
-                        // Sole shared holder upgrades atomically SH -> EX.
-                        state.kind = LockKind::Exclusive;
-                        Ok(ApplyOutcome::Done {
-                            wake_waiters: false,
-                        })
-                    } else {
-                        Ok(ApplyOutcome::WouldBlock)
-                    }
-                }
+                let wake_waiters = state.kind == LockKind::Exclusive && kind == LockKind::Shared;
+                state.kind = kind;
+                return Ok(ApplyOutcome::Done { wake_waiters });
             }
-        } else {
-            if self.entries.len() >= MAX_FLOCK_INODES {
+            if kind == LockKind::Exclusive || state.kind == LockKind::Exclusive {
+                return Ok(ApplyOutcome::WouldBlock);
+            }
+            if state.owners >= MAX_FLOCK_OWNERS_PER_INODE {
                 return Err(SyscallError::ENOLCK);
             }
-            self.entries
-                .try_push(InodeFlockState {
-                    key,
-                    kind,
-                    primary_owner: owner_id,
-                    extra_owners: AdmittedVec::new(HeapClass::Vfs),
-                })
+            let charge = FileLockCharge::try_new().ok_or(SyscallError::ENOLCK)?;
+            self.holds
+                .try_insert(hold, charge)
                 .map_err(|_| SyscallError::ENOMEM)?;
-            Ok(ApplyOutcome::Done {
-                wake_waiters: false,
-            })
+            state.owners += 1;
+        } else {
+            let permit = LockedInode::reserve(&LOCKED_INODES, MAX_FLOCK_INODES)?;
+            let charge = FileLockCharge::try_new().ok_or(SyscallError::ENOLCK)?;
+            // Keep the new backing detached until the owner index admits the hold.
+            let capacity = self
+                .entries
+                .prepare_capacity_for(1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            self.holds
+                .try_insert(hold, charge)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if let Some(prepared) = capacity {
+                if self.entries.install_prepared(prepared).is_err() {
+                    self.holds.remove(&hold);
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
+            if self
+                .entries
+                .insert_unique_reserved(
+                    key,
+                    InodeFlockState {
+                        kind,
+                        owners: 1,
+                        _permit: permit,
+                    },
+                )
+                .is_err()
+            {
+                self.holds.remove(&hold);
+                return Err(SyscallError::ENOLCK);
+            }
         }
+        Ok(ApplyOutcome::Done {
+            wake_waiters: false,
+        })
     }
 
     fn unlock_one(&mut self, key: FlockKey, owner_id: u64) -> bool {
-        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-            let (removed, empty) = self.entries[pos].remove_owner(owner_id);
-            if empty {
-                let _ = self.entries.remove_retaining_capacity(pos);
-            }
-            return removed;
+        if self.holds.remove(&(owner_id, key)).is_none() {
+            return false;
         }
-        false
+        let state = self
+            .entries
+            .get_mut(&key)
+            .expect("flock hold without inode");
+        state.owners -= 1;
+        if state.owners == 0 {
+            self.entries.remove(&key);
+        }
+        true
     }
 
-    /// Release all locks held by `owner_id`, populating up to `wake_out.len()`
-    /// released keys so the caller wakes waiters strictly outside `FLOCK_TABLE`.
-    /// Returns `(count_written, overflowed)`.
-    fn release_owner(&mut self, owner_id: u64, wake_out: &mut [FlockKey]) -> (usize, bool) {
-        let mut wake_count = 0usize;
-        let mut overflowed = false;
-        let mut idx = 0usize;
-        while idx < self.entries.len() {
-            let key = self.entries[idx].key;
-            let (removed, empty) = self.entries[idx].remove_owner(owner_id);
-            if removed {
-                if wake_count < wake_out.len() {
-                    wake_out[wake_count] = key;
-                    wake_count += 1;
-                } else {
-                    overflowed = true;
-                }
+    fn release_owner(&mut self, owner: u64, wake: &mut [FlockKey]) -> (usize, bool) {
+        let first = (owner, FlockKey { fs_id: 0, ino: 0 });
+        let last = (
+            owner,
+            FlockKey {
+                fs_id: u64::MAX,
+                ino: u64::MAX,
+            },
+        );
+        let mut count = 0;
+        let mut more = false;
+        for ((_, key), _) in self.holds.range(first..=last) {
+            if count == wake.len() {
+                more = true;
+                break;
             }
-            if empty {
-                let _ = self.entries.remove_retaining_capacity(idx);
-            } else {
-                idx += 1;
-            }
+            wake[count] = *key;
+            count += 1;
         }
-        (wake_count, overflowed)
+        for &key in &wake[..count] {
+            self.unlock_one(key, owner);
+        }
+        (count, more)
     }
 }
 
 static NEXT_FLOCK_OWNER_ID: AtomicU64 = AtomicU64::new(1);
-static FLOCK_TABLE: Mutex<FlockTable> = Mutex::new(FlockTable::new());
+static FLOCK_TABLE: [Mutex<FlockTable>; LOCK_SHARDS] =
+    [const { Mutex::new(FlockTable::new()) }; LOCK_SHARDS];
 static FLOCK_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 struct FlockWaiterGuard;
@@ -286,13 +275,15 @@ pub fn release_owner(owner_id: u64) {
         return;
     }
     let mut keys = [FlockKey { fs_id: 0, ino: 0 }; 32];
-    let (count, overflowed) = FLOCK_TABLE.lock().release_owner(owner_id, &mut keys);
-    for key in &keys[..count] {
-        notify_flock_waiters_if_any(*key);
-    }
-    if overflowed {
-        for key in &keys[..count] {
-            notify_flock_waiters_if_any(*key);
+    for shard in &FLOCK_TABLE {
+        loop {
+            let (count, more) = shard.lock().release_owner(owner_id, &mut keys);
+            for key in &keys[..count] {
+                notify_flock_waiters_if_any(*key);
+            }
+            if !more {
+                break;
+            }
         }
     }
 }
@@ -323,7 +314,7 @@ pub fn try_apply_flock_nonblock(
         LOCK_UN => None,
         _ => return Some(Err(SyscallError::EINVAL)),
     };
-    let mut table = FLOCK_TABLE.lock();
+    let mut table = FLOCK_TABLE[shard_index(key.fs_id, key.ino)].lock();
     match table.try_apply(key, owner_id, desired) {
         Ok(ApplyOutcome::Done { wake_waiters }) => {
             drop(table);
@@ -358,7 +349,7 @@ pub fn apply_flock(key: FlockKey, owner_id: u64, operation: i32) -> Result<(), S
 
     // Fast uncontended / non-blocking attempt without touching PollWaitGuard.
     {
-        let mut table = FLOCK_TABLE.lock();
+        let mut table = FLOCK_TABLE[shard_index(key.fs_id, key.ino)].lock();
         match table.try_apply(key, owner_id, desired)? {
             ApplyOutcome::Done { wake_waiters } => {
                 drop(table);
@@ -376,6 +367,7 @@ pub fn apply_flock(key: FlockKey, owner_id: u64, operation: i32) -> Result<(), S
     }
 
     // Event-driven sleep via zero-heap PollWaitGuard (avoids busy-wait livelock).
+    let _wait_charge = FileLockCharge::try_waiter().ok_or(SyscallError::ENOLCK)?;
     let _waiter_guard = FlockWaiterGuard::enter();
     let wait_guard = PollWaitGuard::try_acquire(&[wkey]);
 
@@ -385,7 +377,7 @@ pub fn apply_flock(key: FlockKey, owner_id: u64, operation: i32) -> Result<(), S
         }
 
         let wake_on_upgrade_drop = {
-            let mut table = FLOCK_TABLE.lock();
+            let mut table = FLOCK_TABLE[shard_index(key.fs_id, key.ino)].lock();
             match table.try_apply(key, owner_id, desired)? {
                 ApplyOutcome::Done { wake_waiters } => {
                     drop(table);
@@ -507,5 +499,29 @@ mod tests {
         let (n, _) = table.release_owner(3, &mut wake_buf);
         assert_eq!(n, 1);
         assert!(table.entries.is_empty());
+        for ino in 50..91 {
+            let entry = FlockKey { fs_id: 7, ino };
+            table.try_apply(entry, 11, Some(LockKind::Shared)).unwrap();
+            table.try_apply(entry, 12, Some(LockKind::Shared)).unwrap();
+        }
+        for owner in [11, 12] {
+            let mut woken = 0;
+            loop {
+                let (n, more) = table.release_owner(owner, &mut wake_buf);
+                for w in &wake_buf[..n] {
+                    assert_eq!(w.ino, 50 + woken);
+                    woken += 1;
+                }
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(woken, 41);
+            if owner == 11 {
+                assert_eq!(table.entries.len(), 41);
+            }
+        }
+        assert!(table.entries.is_empty());
+        assert!(table.holds.is_empty());
     }
 }

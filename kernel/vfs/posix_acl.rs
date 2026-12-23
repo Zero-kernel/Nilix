@@ -1,5 +1,8 @@
 //! Linux POSIX.1e Access Control Lists (`system.posix_acl_access` & `system.posix_acl_default`)
 //!
+//! Codec and evaluator only. The VFS refuses ACL xattrs until these rules
+//! are enforced by permission checks, chmod and creation.
+//!
 //! Parses, validates, and evaluates Linux `posix_acl_xattr_header` +
 //! `posix_acl_xattr_entry` binary xattr blobs per `include/uapi/linux/posix_acl_xattr.h`:
 //! - Header: `{ a_version: u32 }` (`POSIX_ACL_XATTR_VERSION = 0x0002`)
@@ -242,6 +245,47 @@ mod tests {
     #[test]
     fn posix_acl_parse_validate_and_evaluate() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
+
+        // The codec can represent a named-user denial that mode bits alone
+        // cannot enforce. Do not publish this policy as an ordinary xattr.
+        let deny = encode_acl(&[
+            (ACL_USER_OBJ, 0o6, ACL_UNDEFINED_ID),
+            (ACL_USER, 0, 1000),
+            (ACL_GROUP_OBJ, 0o4, ACL_UNDEFINED_ID),
+            (ACL_MASK, 0o4, ACL_UNDEFINED_ID),
+            (ACL_OTHER, 0o4, ACL_UNDEFINED_ID),
+        ]);
+        let denied = parse_posix_acl_xattr(&deny).expect("valid named-user denial");
+        assert!(!check_posix_acl_access(
+            denied.as_slice(),
+            500,
+            500,
+            1000,
+            1000,
+            &[],
+            0o4
+        ));
+        let fs_id = 0xfeed_aced;
+        let ino = 787;
+        for name in [XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT] {
+            use crate::xattr::*;
+            for flags in [0, XATTR_CREATE, XATTR_REPLACE] {
+                assert_eq!(
+                    store_setxattr(fs_id, ino, name, &deny, flags),
+                    Err(SyscallError::EOPNOTSUPP)
+                );
+            }
+            assert_eq!(classify_xattr_name(name), Err(SyscallError::EOPNOTSUPP));
+            assert_eq!(
+                store_getxattr(fs_id, ino, name, None),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+            assert_eq!(
+                store_removexattr(fs_id, ino, name),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+            assert_eq!(store_listxattr(fs_id, ino, true, None), Ok(0));
+        }
 
         // Missing ACL_MASK when ACL_USER is present must be rejected with EINVAL.
         let bad = encode_acl(&[

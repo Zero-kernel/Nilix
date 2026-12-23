@@ -8742,11 +8742,9 @@ pub struct Ext2MountOptions {
     /// coalescing metadata post-images in `pending_checkpoint` and flushing them
     /// directly to home blocks in sorted runs while leaving the on-disk journal clean.
     pub nojournal: bool,
-    /// Linux `ext4` `journal_async_commit`: elide per-syscall hardware flush
-    /// barriers on SHA-256-authenticated delayed-checkpoint JBD2 transactions
-    /// (preserving `data=ordered` pre-commit flushes for data-allocating writes).
-    /// Every `fsync()`/`fdatasync()`/`sync()`/`umount()` and pre-checkpoint
-    /// boundary still issues a real hardware `VIRTIO_BLK_T_FLUSH` barrier.
+    /// Defer the post-commit flush on delayed-checkpoint transactions.
+    /// Data, descriptors and the tail sentinel still precede the commit.
+    /// Checkpointing persists the log before installing any home blocks.
     pub async_commit: bool,
 }
 
@@ -8834,9 +8832,7 @@ pub struct Ext2Fs {
     /// Bypass JBD2 journal ring writes on a clean filesystem (`-o nojournal` / `noload`),
     /// coalescing dirty metadata in `pending_checkpoint` and flushing directly to home blocks.
     nojournal: bool,
-    /// Linux `ext4` `journal_async_commit`: elide per-syscall device flushes on
-    /// SHA-256-authenticated delayed JBD2 transactions; flush durably on
-    /// `fsync`/`fdatasync`/`sync`/checkpoint/`umount`.
+    /// Allow delayed JBD2 commits to share a flush before checkpointing.
     async_commit: bool,
     /// Exclusive mount lease on the backing block device (prevents double-mount
     /// split-brain corruption; released on Drop).
@@ -14858,17 +14854,25 @@ impl Ext2Fs {
         self.dev.flush().map_err(|_| FsError::Io)
     }
 
-    /// Intermediate per-transaction durability barrier, elided when the mount
-    /// opted into `-o nobarrier` (`barrier=0`) or Linux-parity `journal_async_commit`
-    /// (`async_commit`). Explicit `fsync()`/`fdatasync()`/`sync()`/`O_SYNC`/
-    /// `shutdown_sync()`/`Drop` always issue a real hardware device flush barrier.
+    /// Journal ordering is required even for asynchronous commits. Only
+    /// an explicit `nobarrier` mount opts out of these dependencies.
     #[inline]
-    fn flush_tx_barrier(&self) -> Result<(), FsError> {
-        if self.nobarrier || self.async_commit {
+    fn flush_ordering_barrier(&self) -> Result<(), FsError> {
+        if self.nobarrier {
             self.journal_unflushed.store(true, Ordering::Release);
             return Ok(());
         }
         self.flush_device()
+    }
+
+    /// Optional durability for standalone writes and delayed commits.
+    #[inline]
+    fn flush_tx_barrier(&self) -> Result<(), FsError> {
+        if self.async_commit {
+            self.journal_unflushed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.flush_ordering_barrier()
     }
 
     /// Device barrier for fsync. Transient resource exhaustion is retried
@@ -17009,7 +17013,7 @@ impl Ext2Fs {
                     }
                 }
             }
-            if let Err(error) = self.flush_tx_barrier() {
+            if let Err(error) = self.flush_ordering_barrier() {
                 return Err(JournalTxFailure {
                     error,
                     committed: false,
@@ -17213,7 +17217,7 @@ impl Ext2Fs {
                         }
                     }
                 }
-                if let Err(error) = self.flush_tx_barrier() {
+                if let Err(error) = self.flush_ordering_barrier() {
                     let mut failure =
                         self.abort_uncommitted_journal(journal, sequence, error, scratch);
                     if ordered_data.is_some() {
@@ -17353,7 +17357,7 @@ impl Ext2Fs {
                         return Err(abort_after_data(journal, error, scratch));
                     }
                 }
-                if let Err(error) = self.flush_tx_barrier() {
+                if let Err(error) = self.flush_ordering_barrier() {
                     return Err(abort_after_data(journal, error, scratch));
                 }
             }
@@ -17402,7 +17406,14 @@ impl Ext2Fs {
                 poison: true,
             });
         }
-        if let Err(error) = self.flush_tx_barrier() {
+        // Eager transactions install home blocks immediately. A delayed
+        // epoch can share the log flush at the start of its checkpoint.
+        let commit_barrier = if tx_allows_delayed {
+            self.flush_tx_barrier()
+        } else {
+            self.flush_ordering_barrier()
+        };
+        if let Err(error) = commit_barrier {
             return Err(JournalTxFailure {
                 error,
                 committed: false,
@@ -17411,9 +17422,8 @@ impl Ext2Fs {
         }
 
         if tx_allows_delayed {
-            // Transaction is now 100% durable in the JBD2 journal ring.
-            // Defer home-block checkpointing to batch amortize Flush #3 across
-            // the entire epoch; `pending_checkpoint` keeps all readers coherent.
+            // The commit has been submitted. Keep readers coherent through
+            // the pending images until the whole epoch is checkpointed.
             {
                 let mut pending = self.pending_checkpoint.lock();
                 for index in 0..metadata_blocks {
@@ -17554,7 +17564,7 @@ impl Ext2Fs {
                 }
             }
         }
-        if let Err(error) = self.flush_tx_barrier() {
+        if let Err(error) = self.flush_ordering_barrier() {
             return Err(JournalTxFailure {
                 error,
                 committed: true,
@@ -17575,14 +17585,15 @@ impl Ext2Fs {
         // `tree::DETACH`), because mount-time replay requires the freed mapping
         // block to remain all-zero; flushing prevents a subsequent allocation from
         // overwriting that block with nonzero data before `s_start = 0` is durable.
-        let must_flush_clear = !coalesce_device
+        let must_flush_clear = self.async_commit
+            || !coalesce_device
             || matches!(plan, JournalMetadataPlan::IndirectRootFree(_))
             || matches!(
                 plan,
                 JournalMetadataPlan::Tree(t) if t.kind == tree::DETACH && t.edge.level != 0
             );
         if must_flush_clear {
-            if let Err(error) = self.flush_tx_barrier() {
+            if let Err(error) = self.flush_ordering_barrier() {
                 return Err(JournalTxFailure {
                     error,
                     committed: true,
@@ -17762,6 +17773,12 @@ impl Ext2Fs {
             }
         }
         if count > 0 {
+            // Before the first home write, persist every commit whose
+            // trailing barrier was deferred. Otherwise a crash can leave a
+            // partial checkpoint with no durable log to recover it from.
+            if self.async_commit && !self.nojournal {
+                self.flush_ordering_barrier()?;
+            }
             for i in 1..count {
                 let key = journal.checkpoint_order[i];
                 let mut j = i;
@@ -17881,7 +17898,7 @@ impl Ext2Fs {
                     self.write_physical_block(home, scratch.block())?;
                 }
             }
-            self.flush_tx_barrier()?;
+            self.flush_ordering_barrier()?;
         }
 
         // Homes are now written to media (and updated in meta_cache by the
@@ -17900,7 +17917,7 @@ impl Ext2Fs {
         self.write_journal_state(journal, journal.next_sequence, 0, scratch)?;
         // Persist `s_start = 0` before any future epoch can reuse J[1..] so
         // device write reordering cannot tear an older multi-tx epoch.
-        self.flush_tx_barrier()?;
+        self.flush_ordering_barrier()?;
         journal.start = 0;
         journal.tail_logical = journal.first;
         journal.pending_txs = 0;
@@ -25858,9 +25875,43 @@ mod ext2_fastpath_tests {
     const JOURNAL_LEN: u32 = 12;
     const FIRST_FREE_BLOCK: u32 = 18;
 
+    struct JournalWrite {
+        epoch: usize,
+        start: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl JournalWrite {
+        fn is_commit(&self) -> bool {
+            self.bytes.len() == BLK
+                && read_be_u32(&self.bytes, 0) == Ok(JBD2_MAGIC)
+                && read_be_u32(&self.bytes, 4) == Ok(JBD2_COMMIT_BLOCK)
+        }
+    }
+
     struct CoalescingState {
         live: Vec<u8>,
         durable: Vec<u8>,
+        trace: Option<Vec<JournalWrite>>,
+    }
+
+    impl CoalescingState {
+        fn write(&mut self, epoch: usize, start: usize, buf: &[u8]) {
+            if let Some(trace) = self.trace.as_mut() {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(buf.len()).unwrap();
+                // lint-fallible: PREALLOCATED(test trace copied from one write)
+                bytes.extend_from_slice(buf);
+                trace.try_reserve(1).unwrap();
+                // lint-fallible: PREALLOCATED(one test trace entry)
+                trace.push(JournalWrite {
+                    epoch,
+                    start,
+                    bytes,
+                });
+            }
+            self.live[start..start + buf.len()].copy_from_slice(buf);
+        }
     }
 
     struct CoalescingCrashDevice {
@@ -25879,6 +25930,7 @@ mod ext2_fastpath_tests {
                 state: Mutex::new(CoalescingState {
                     live: image.clone(),
                     durable: image,
+                    trace: None,
                 }),
                 reads: AtomicUsize::new(0),
                 writes: AtomicUsize::new(0),
@@ -25942,7 +25994,7 @@ mod ext2_fastpath_tests {
             self.writes.fetch_add(1, Ordering::SeqCst);
             let start = (sector as usize) * 512;
             let mut state = self.state.lock();
-            state.live[start..start + buf.len()].copy_from_slice(buf);
+            state.write(self.flushes.load(Ordering::SeqCst), start, buf);
             Ok(buf.len())
         }
 
@@ -25955,7 +26007,7 @@ mod ext2_fastpath_tests {
             let mut state = self.state.lock();
             for &(sector, buf) in writes {
                 let start = (sector as usize) * 512;
-                state.live[start..start + buf.len()].copy_from_slice(buf);
+                state.write(self.flushes.load(Ordering::SeqCst), start, buf);
             }
             Ok(())
         }
@@ -25964,7 +26016,7 @@ mod ext2_fastpath_tests {
             // lint-fetch-add: allow (test-only counter)
             self.flushes.fetch_add(1, Ordering::SeqCst);
             let mut state = self.state.lock();
-            let CoalescingState { live, durable } = &mut *state;
+            let CoalescingState { live, durable, .. } = &mut *state;
             durable.copy_from_slice(live);
             Ok(())
         }
@@ -28266,10 +28318,66 @@ mod ext2_fastpath_tests {
         );
     }
 
+    fn check_landlock_rule_inode_lifetime() {
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let root = fs.root_inode();
+        let file = {
+            let topology = crate::topology::write();
+            fs.create(
+                &root,
+                "anchor",
+                FileMode::regular(0o600),
+                &topology.setup(0, 0),
+            )
+            .unwrap()
+        };
+        let ino = file.ino();
+        let descriptor = crate::traits::PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(fs.clone())
+            .finalize(file, crate::OpenFlags::new(crate::OpenFlags::O_PATH), true);
+        assert!(matches!(
+            descriptor.landlock_inode_pin(fs.fs_id(), ino + 1),
+            Err(kernel_core::syscall::SyscallError::EBADF)
+        ));
+        let (rule_gen, rule) = descriptor.landlock_inode_pin(fs.fs_id(), ino).unwrap();
+        assert_eq!(rule_gen, 0);
+        let domain = rule.clone();
+        drop(rule);
+        drop(descriptor);
+        let replacement = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.unlink(&root, "anchor", ino, Some(false), &ctx).unwrap();
+            fs.create(&root, "replacement", FileMode::regular(0o600), &ctx)
+                .unwrap()
+        };
+        assert_ne!(
+            replacement.ino(),
+            ino,
+            "rule target number must stay reserved"
+        );
+        drop(domain);
+        fs.reap_orphans().unwrap();
+        let recycled = {
+            let topology = crate::topology::write();
+            fs.create(
+                &root,
+                "recycled",
+                FileMode::regular(0o600),
+                &topology.setup(0, 0),
+            )
+            .unwrap()
+        };
+        assert_eq!(recycled.ino(), ino, "final rule release must permit reuse");
+    }
+
     #[test]
     fn mount_link_verification_accelerates_clean_unlink_and_fails_closed_on_mismatch() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        check_landlock_rule_inode_lifetime();
         check_multi_window_link_proof();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
         let fs = Ext2Fs::mount(dev.clone()).expect("mount clean journaled ext3 image");
@@ -28492,8 +28600,123 @@ mod ext2_fastpath_tests {
         assert_eq!(out, updated);
     }
 
+    // Every subset of a flush epoch can be the durable prefix after the
+    // device reorders whole writes. Earlier epochs have completed in full.
+    fn check_async_prefixes(
+        mut image: Vec<u8>,
+        trace: &[JournalWrite],
+        payload: &[u8; BLK],
+        allocate: bool,
+    ) {
+        let total = trace.iter().filter(|w| w.is_commit()).count();
+        let mut durable = 0;
+        let mut remaining = trace;
+        while let Some(next) = remaining.first() {
+            let count = remaining
+                .iter()
+                .take_while(|w| w.epoch == next.epoch)
+                .count();
+            assert!(count <= 8, "bounded 4K single-block fixture");
+            let (writes, rest) = remaining.split_at(count);
+            for mask in 0..(1usize << count) {
+                let mut cut = image.clone();
+                let mut committed = durable;
+                for (bit, w) in writes.iter().enumerate() {
+                    if mask & (1 << bit) != 0 {
+                        committed += usize::from(w.is_commit());
+                        cut[w.start..w.start + w.bytes.len()].copy_from_slice(&w.bytes);
+                    }
+                }
+                let device = Arc::try_new(CoalescingCrashDevice::new(cut)).unwrap();
+                let recovered = Ext2Fs::mount(device).expect("recover async checkpoint cut");
+                let file = recovered.load_inode(FILE_INO).unwrap();
+                let size = file.stat().unwrap().size;
+                let owns_data = if allocate {
+                    committed != 0
+                } else {
+                    committed == 0
+                };
+                assert_eq!(file.raw.read().block[0] != 0, owns_data);
+                if owns_data {
+                    assert_eq!(size, BLK as u64);
+                    let mut data = [0u8; BLK];
+                    assert_eq!(file.read_at(0, &mut data), Ok(BLK));
+                    assert_eq!(&data, payload);
+                } else if !allocate && committed < total && size == BLK as u64 {
+                    // The block is freed before the final size update.
+                    let mut data = [0xffu8; BLK];
+                    assert_eq!(file.read_at(0, &mut data), Ok(BLK));
+                    assert_eq!(data, [0u8; BLK]);
+                } else {
+                    assert_eq!(size, 0);
+                }
+            }
+            for w in writes {
+                durable += usize::from(w.is_commit());
+                image[w.start..w.start + w.bytes.len()].copy_from_slice(&w.bytes);
+            }
+            remaining = rest;
+        }
+    }
+
+    fn check_async_ordering(opts: Ext2MountOptions) {
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let key = Arc::as_ptr(&dev) as *const () as usize;
+        let fs = Ext2Fs::mount_with_options(dev.clone(), key, 0, opts).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        let payload = [0x5cu8; BLK];
+        for allocate in [true, false] {
+            let initial = dev.durable_snapshot();
+            dev.reset_counters();
+            dev.state.lock().trace = Some(Vec::new());
+            if allocate {
+                file.write_buffered_at(0, &payload).unwrap();
+                assert_eq!(file.flush_dirty_to_disk_with_fs(&fs), Ok(true));
+                assert!(fs.pending_checkpoint_count.load(Ordering::Acquire) > 0);
+                fs.checkpoint_pending_journal_locked().unwrap();
+            } else {
+                // DirectFree is an eager transaction.
+                file.truncate(0).unwrap();
+                fs.checkpoint_pending_journal_locked().unwrap();
+            }
+            let trace = dev.state.lock().trace.take().unwrap();
+            // Truncate can commit a DirectFree followed by an inode-size
+            // transaction. Check each log clear against its own home writes.
+            let jsb = JOURNAL_FIRST_PHYS as usize * BLK;
+            let mut pending = trace.as_slice();
+            assert!(!pending.is_empty());
+            while !pending.is_empty() {
+                let end = pending
+                    .iter()
+                    .position(|w| {
+                        w.start == jsb && read_be_u32(&w.bytes, JBD2_SUPER_START_OFFSET) == Ok(0)
+                    })
+                    .expect("checkpoint must clear the journal");
+                let (tx, rest) = pending.split_at(end + 1);
+                let clear = &tx[end];
+                let commit = tx.iter().find(|w| w.is_commit()).unwrap();
+                if allocate {
+                    let data = tx.iter().find(|w| w.bytes.as_slice() == payload).unwrap();
+                    assert!(data.epoch < commit.epoch, "data must precede commit");
+                }
+                let homes = tx.iter().filter(|w| w.start < jsb);
+                assert!(homes.clone().count() > 0);
+                for home in homes {
+                    assert!(commit.epoch < home.epoch, "commit must precede homes");
+                    assert!(home.epoch < clear.epoch, "homes must precede log clear");
+                }
+                let reuse = rest
+                    .first()
+                    .map_or_else(|| dev.flushes.load(Ordering::SeqCst), |w| w.epoch);
+                assert!(clear.epoch < reuse, "log clear must precede reuse");
+                pending = rest;
+            }
+            check_async_prefixes(initial, &trace, &payload, allocate);
+        }
+    }
+
     #[test]
-    fn ext3_async_commit_elides_metadata_flushes_and_preserves_fsync_crash_recovery() {
+    fn ext3_async_commit_preserves_journal_ordering_and_fsync_crash_recovery() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
@@ -28502,10 +28725,11 @@ mod ext2_fastpath_tests {
             async_commit: true,
             ..Ext2MountOptions::default()
         };
+        check_async_ordering(opts);
         let fs = Ext2Fs::mount_with_options(dev.clone(), lease_key, 0, opts).unwrap();
         let root = fs.root_inode();
-        // Ordinary metadata creation + buffered write under `async_commit` must
-        // elide per-syscall device flush barriers (Linux ext4 journal_async_commit).
+        // Keep the descriptor and tail sentinel barrier, but defer the
+        // trailing commit flush until checkpoint or explicit sync.
         dev.flushes.store(0, Ordering::SeqCst);
         let child = {
             let topology = crate::topology::write();
@@ -28515,8 +28739,8 @@ mod ext2_fastpath_tests {
         };
         assert_eq!(
             dev.flushes.load(Ordering::SeqCst),
-            0,
-            "async_commit FileCreate must not issue synchronous device flushes"
+            1,
+            "async FileCreate needs only the pre-commit ordering flush"
         );
         let payload = [0x42u8; BLK];
         let ext2_child = child
@@ -28524,14 +28748,14 @@ mod ext2_fastpath_tests {
             .downcast_ref::<Ext2Inode>()
             .expect("ext2 inode");
         assert_eq!(ext2_child.write_buffered_at(0, &payload), Ok(BLK));
-        assert_eq!(dev.flushes.load(Ordering::SeqCst), 0);
+        assert_eq!(dev.flushes.load(Ordering::SeqCst), 1);
 
         // Explicit fsync() must issue a real durability barrier (ordered-data
         // flush + post-commit durability flush) so power loss right after
         // fsync() recovers both the newly created directory entry and payload.
         assert_eq!(ext2_child.sync_inode_impl(false), Ok(()));
         assert!(
-            dev.flushes.load(Ordering::SeqCst) >= 1,
+            dev.flushes.load(Ordering::SeqCst) > 1,
             "fsync under async_commit must issue a real device flush barrier"
         );
 
@@ -28661,10 +28885,96 @@ mod ext2_fastpath_tests {
         assert_eq!(fs.statfs().err(), Some(FsError::Io));
     }
 
+    fn check_unlinked_pathname_binding() {
+        use kernel_core::unix_socket::{
+            bind_unix_pathname, close_unix_socket, connect_unix, create_unix_socket, listen_unix,
+            lookup_unix_by_fs_key, FsSocketKey, UnixPathBuf, UnixPeerCred, UnixSockType,
+        };
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let root = fs.root_inode();
+        let create = |name: &str| {
+            let topology = crate::topology::write();
+            fs.create(&root, name, FileMode::socket(0o700), &topology.setup(0, 0))
+                .unwrap()
+        };
+        let task = |pid| lsm::ProcessCtx {
+            pid,
+            tgid: pid,
+            uid: 1000,
+            gid: 1000,
+            euid: 1000,
+            egid: 1000,
+            cap: None,
+        };
+        let cred = |pid| UnixPeerCred {
+            host_tgid: pid,
+            host_uid: Some(1000),
+            host_gid: Some(1000),
+        };
+        let socket = |pid| {
+            create_unix_socket(
+                UnixSockType::Stream,
+                cap::NamespaceId(0),
+                task(pid),
+                cred(pid),
+            )
+            .unwrap()
+        };
+        let key = |node: &Arc<dyn Inode>| FsSocketKey {
+            dev: node.fs_id(),
+            ino: node.ino(),
+        };
+        let first = socket(51);
+        let a = create("a.sock");
+        let old = key(&a);
+        let a: kernel_core::unix_socket::SocketInodePin = a;
+        bind_unix_pathname(
+            &first,
+            old,
+            UnixPathBuf::from_slice(b"/a.sock").unwrap(),
+            &a,
+        )
+        .unwrap();
+        drop(a);
+        {
+            let topology = crate::topology::write();
+            fs.unlink(&root, "a.sock", old.ino, Some(false), &topology.setup(0, 0))
+                .unwrap();
+        }
+        fs.reap_orphans().unwrap();
+        let second = socket(52);
+        let b = create("b.sock");
+        let new = key(&b);
+        let b: kernel_core::unix_socket::SocketInodePin = b;
+        bind_unix_pathname(
+            &second,
+            new,
+            UnixPathBuf::from_slice(b"/b.sock").unwrap(),
+            &b,
+        )
+        .expect("bind after unlink while the first socket stays open");
+        assert_ne!(old, new);
+        drop(b);
+        listen_unix(&second, 1).unwrap();
+        let client = socket(53);
+        let target = lookup_unix_by_fs_key(new).unwrap();
+        connect_unix(&client, &target, cred(53), task(52)).unwrap();
+        assert_eq!(client.peer_cred(), Some(cred(52)));
+        close_unix_socket(first.id);
+        assert!(lookup_unix_by_fs_key(old).is_none());
+        fs.reap_orphans().unwrap();
+        assert_eq!(create("c.sock").ino(), old.ino);
+        close_unix_socket(client.id);
+        close_unix_socket(second.id);
+        assert!(lookup_unix_by_fs_key(new).is_none());
+    }
+
     #[test]
     fn ext2_unix_socket_inode_lifecycle_and_journal_recovery() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        check_unlinked_pathname_binding();
 
         for enable_extents in [false, true] {
             let mut img = synthetic_4k_ext3_image();

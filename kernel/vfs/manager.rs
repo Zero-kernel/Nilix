@@ -1460,10 +1460,10 @@ pub fn register_syscall_callbacks() {
                     .create_at(dirfd, path, FileMode::socket(perm))
                     .map_err(fs_error_to_syscall)?;
                 let stat = inode.stat().map_err(fs_error_to_syscall)?;
-                vfs_stat_from(stat)
+                Ok((vfs_stat_from(stat)?, inode))
             },
-            unlink_if_ino_at: |dirfd, path, expected_ino| {
-                VFS.unlink_if_ino_at(dirfd, path, expected_ino)
+            unlink_if_ino_at: |dirfd, path, expected| {
+                VFS.unlink_if_ino_at(dirfd, path, expected)
                     .map_err(fs_error_to_syscall)
             },
             resolve_socket_at: |dirfd, path| {
@@ -1591,10 +1591,10 @@ pub fn register_syscall_callbacks() {
                     .create_at_for_process(process, dirfd, path, FileMode::socket(perm))
                     .map_err(fs_error_to_syscall)?;
                 let stat = inode.stat().map_err(fs_error_to_syscall)?;
-                vfs_stat_from(stat)
+                Ok((vfs_stat_from(stat)?, inode))
             },
-            unlink_if_ino_at: |process, dirfd, path, expected_ino| {
-                VFS.unlink_if_ino_at_for_process(process, dirfd, path, expected_ino)
+            unlink_if_ino_at: |process, dirfd, path, expected| {
+                VFS.unlink_if_ino_at_for_process(process, dirfd, path, expected)
                     .map_err(fs_error_to_syscall)
             },
         },

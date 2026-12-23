@@ -179,6 +179,8 @@ def main() -> int:
             shutil.copyfile(ROOT / "kernel-target/trace-phase-probe/x86_64-unknown-none/release/kernel",
                             esp / "kernel.elf")
             shutil.copyfile(bootloader, esp / "EFI/BOOT/BOOTX64.EFI")
+            (esp / "cmdline.txt").write_text("selftest=1\n", encoding="ascii")
+            result["cmdline_sha256"] = digest(esp / "cmdline.txt")
             result["kernel_sha256"] = digest(esp / "kernel.elf")
             serial, intlog, stderr = case_dir / "serial.log", case_dir / "interrupts.log", case_dir / "qemu.stderr"
             receipt_path, trace_path = case_dir / "run.json", case_dir / "trace.json"

@@ -7,10 +7,11 @@
 //!   `RESOURCE_CREATE_2D`, `RESOURCE_ATTACH_BACKING`, `SET_SCANOUT`,
 //!   `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `RESOURCE_UNREF`).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 /// VirtIO-GPU PCI vendor/device ID (modern transitional/1.0).
@@ -233,18 +234,19 @@ pub const DRM_MAX_DUMB_BYTES: u64 = 128 * 1024 * 1024;
 /// Global hard cap on live dumb-buffer backing objects across handles,
 /// registered framebuffers, and exported PRIME/dma-buf file descriptors.
 pub const DRM_MAX_LIVE_BACKINGS: usize = 1024;
-/// Baseline global cap on total live pixel memory across all dumb/PRIME backings (512 MiB).
-/// Scaled at boot via [`set_runtime_max_live_dumb_bytes`] up to 50% of managed RAM.
+/// Default for hosted tests. The kernel replaces it with half of managed
+/// RAM at boot, even if that is smaller than the default.
 pub const DRM_MAX_LIVE_DUMB_BYTES: u64 = 512 * 1024 * 1024;
 
 static RUNTIME_DRM_MAX_LIVE_DUMB_BYTES: AtomicU64 = AtomicU64::new(DRM_MAX_LIVE_DUMB_BYTES);
-static LIVE_DUMB_BACKINGS: AtomicUsize = AtomicUsize::new(0);
-static LIVE_DUMB_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Zero bytes identifies a free slot. A PRIME export can outlive all
+/// handles, so each charge follows the physical backing until its last drop.
+/// One leaf lock covers reservation and release. No allocator runs under it.
+static LIVE_DUMB: Mutex<[(u64, u64); DRM_MAX_LIVE_BACKINGS]> =
+    Mutex::new([(0, 0); DRM_MAX_LIVE_BACKINGS]);
 
-/// Configure the runtime live dumb-buffer byte ceiling at boot (at least
-/// [`DRM_MAX_LIVE_DUMB_BYTES`]).
 pub fn set_runtime_max_live_dumb_bytes(bytes: u64) {
-    RUNTIME_DRM_MAX_LIVE_DUMB_BYTES.store(bytes.max(DRM_MAX_LIVE_DUMB_BYTES), Ordering::Release);
+    RUNTIME_DRM_MAX_LIVE_DUMB_BYTES.store(bytes, Ordering::Release);
 }
 
 #[inline]
@@ -252,64 +254,89 @@ pub fn runtime_max_live_dumb_bytes() -> u64 {
     RUNTIME_DRM_MAX_LIVE_DUMB_BYTES.load(Ordering::Acquire)
 }
 
-/// RAII reservation of global live DRM dumb-backing quota so PRIME export +
-/// `DESTROY_DUMB` loops cannot bypass `MAX_BUFFERS` to exhaust physical RAM.
-/// Ownership transfers directly into `DrmDumbBacking`, guaranteeing exact-once
-/// release even if `Arc::try_new` fails under OOM.
+/// Each open client gets at most a quarter of a table or byte budget.
+/// Keep the last quarter for the current master. Count old master objects
+/// against normal use after handoff, without revoking live references.
+fn share_fits(
+    owner_id: u64,
+    master: Option<u64>,
+    used: impl Iterator<Item = (u64, u64)>,
+    limit: u64,
+    additional: u64,
+) -> bool {
+    let mut total = 0u64;
+    let mut own = 0u64;
+    let mut ordinary = 0u64;
+    for (id, amount) in used.chain(core::iter::once((owner_id, additional))) {
+        total = total.saturating_add(amount);
+        if id == owner_id {
+            own = own.saturating_add(amount);
+        }
+        if Some(id) != master {
+            ordinary = ordinary.saturating_add(amount);
+        }
+    }
+    total <= limit
+        && own <= limit / 4
+        && (master == Some(owner_id) || ordinary <= limit - limit / 4)
+}
+
 struct DrmBackingQuota {
-    bytes: u64,
+    slot: usize,
+    as_master: bool,
 }
 
 impl DrmBackingQuota {
-    fn try_reserve(bytes: u64) -> Result<Self, ()> {
-        // Reserve one backing object slot via CAS loop.
-        loop {
-            let cur = LIVE_DUMB_BACKINGS.load(Ordering::Acquire);
-            if cur >= DRM_MAX_LIVE_BACKINGS {
-                return Err(());
-            }
-            if LIVE_DUMB_BACKINGS
-                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
+    fn try_reserve(owner_id: u64, master: Option<u64>, bytes: u64) -> Result<Self, ()> {
+        let mut slots = LIVE_DUMB.lock();
+        let live = slots.iter().copied().filter(|(_, size)| *size != 0);
+        if bytes == 0
+            || !share_fits(
+                owner_id,
+                master,
+                live.clone().map(|(id, _)| (id, 1)),
+                DRM_MAX_LIVE_BACKINGS as u64,
+                1,
+            )
+            || !share_fits(owner_id, master, live, runtime_max_live_dumb_bytes(), bytes)
+        {
+            return Err(());
         }
-        // Reserve byte budget via CAS loop; roll back object slot on failure.
-        loop {
-            let cur = LIVE_DUMB_BYTES.load(Ordering::Acquire);
-            let Some(next) = cur.checked_add(bytes) else {
-                LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
-                return Err(());
-            };
-            if next > runtime_max_live_dumb_bytes() {
-                LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
-                return Err(());
-            }
-            if LIVE_DUMB_BYTES
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
-        }
-        Ok(Self { bytes })
+        let slot = slots.iter().position(|(_, size)| *size == 0).ok_or(())?;
+        slots[slot] = (owner_id, bytes);
+        Ok(Self {
+            slot,
+            as_master: master == Some(owner_id),
+        })
     }
 }
 
 impl Drop for DrmBackingQuota {
     fn drop(&mut self) {
-        LIVE_DUMB_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
-        LIVE_DUMB_BACKINGS.fetch_sub(1, Ordering::AcqRel);
+        LIVE_DUMB.lock()[self.slot] = (0, 0);
     }
 }
 
-/// Inspect current globally live dumb-buffer backing count and byte total.
 pub fn live_dumb_backing_usage() -> (usize, u64) {
-    (
-        LIVE_DUMB_BACKINGS.load(Ordering::Acquire),
-        LIVE_DUMB_BYTES.load(Ordering::Acquire),
-    )
+    LIVE_DUMB
+        .lock()
+        .iter()
+        .filter(|(_, bytes)| *bytes != 0)
+        .fold((0, 0), |(count, sum), (_, bytes)| (count + 1, sum + bytes))
+}
+
+/// Preserve the origin cgroup and its charged ancestors without a driver
+/// dependency on kernel_core. Dropping the receipt must be lock-free.
+pub struct DrmMemoryCharge {
+    _receipt: Box<dyn Send + Sync>,
+}
+
+impl DrmMemoryCharge {
+    pub fn try_new<T: Send + Sync + 'static>(receipt: T) -> Option<Self> {
+        Some(Self {
+            _receipt: Box::try_new(receipt).ok()?,
+        })
+    }
 }
 
 /// Optional bare-metal order-0 4 KiB physical frame allocator for DRM dumb/PRIME buffers.
@@ -319,6 +346,7 @@ pub fn live_dumb_backing_usage() -> (usize, u64) {
 /// compositors (Weston/GNOME Shell/KWin) allocate dozens of 4 MiB buffers simultaneously.
 #[derive(Clone, Copy)]
 pub struct DrmPageAllocatorHooks {
+    pub try_charge: fn(u64) -> Option<DrmMemoryCharge>,
     pub alloc_zeroed_page: fn() -> Option<u64>,
     pub free_page: fn(u64),
     pub phys_to_virt: fn(u64) -> *mut u8,
@@ -335,6 +363,8 @@ enum DrmPixelBuffer {
     Heap(Vec<u8>),
     Paged {
         frames: Vec<u64>,
+        // DrmPixelBuffer::drop frees every page before this field drops.
+        _charge: DrmMemoryCharge,
         len: usize,
         free_page: fn(u64),
         phys_to_virt: fn(u64) -> *mut u8,
@@ -363,6 +393,8 @@ impl DrmPixelBuffer {
         let allocator_hooks = *DRM_PAGE_ALLOCATOR.lock();
         if let Some(hooks) = allocator_hooks {
             let page_count = len.div_ceil(4096);
+            let charge =
+                (hooks.try_charge)((page_count as u64).checked_mul(4096).ok_or(())?).ok_or(())?;
             let mut frames = Vec::new();
             frames.try_reserve_exact(page_count).map_err(|_| ())?;
             for _ in 0..page_count {
@@ -378,6 +410,7 @@ impl DrmPixelBuffer {
             }
             return Ok(Self::Paged {
                 frames,
+                _charge: charge,
                 len,
                 free_page: hooks.free_page,
                 phys_to_virt: hooks.phys_to_virt,
@@ -479,8 +512,8 @@ impl DrmPixelBuffer {
 struct DrmDumbBacking {
     backing_id: u64,
     meta: DrmDumbBuffer,
-    _quota: DrmBackingQuota,
     pixels: Mutex<DrmPixelBuffer>,
+    _quota: DrmBackingQuota,
 }
 
 /// Shared PRIME/dma-buf reference to a DRM dumb-buffer backing store.
@@ -681,6 +714,23 @@ impl DrmKmsDevice {
         Ok((pitch, size))
     }
 
+    fn has_handle_room(&self, owner_id: u64) -> bool {
+        share_fits(
+            owner_id,
+            self.master_owner_id,
+            self.buffers.iter().map(|s| (s.owner_id, 1)),
+            Self::MAX_BUFFERS as u64,
+            1,
+        )
+    }
+
+    fn reserve_dumb(&self, owner_id: u64, size: u64) -> Result<DrmBackingQuota, ()> {
+        if !self.has_handle_room(owner_id) {
+            return Err(());
+        }
+        DrmBackingQuota::try_reserve(owner_id, self.master_owner_id, size)
+    }
+
     fn insert_preallocated_dumb(
         &mut self,
         owner_id: u64,
@@ -692,7 +742,9 @@ impl DrmKmsDevice {
         pixels: DrmPixelBuffer,
         quota: DrmBackingQuota,
     ) -> Result<DrmDumbBuffer, ()> {
-        if self.buffers.len() >= Self::MAX_BUFFERS {
+        // Allocation ran outside the global device lock. Check capacity
+        // and any master privilege again before publishing a handle.
+        if !self.has_handle_room(owner_id) || (quota.as_master && !self.is_master(owner_id)) {
             return Err(());
         }
         self.buffers.try_reserve(1).map_err(|_| ())?;
@@ -735,11 +787,8 @@ impl DrmKmsDevice {
         height: u32,
         bpp: u32,
     ) -> Result<DrmDumbBuffer, ()> {
-        if self.buffers.len() >= Self::MAX_BUFFERS {
-            return Err(());
-        }
         let (pitch, size) = Self::validate_dumb_geometry(width, height, bpp)?;
-        let quota = DrmBackingQuota::try_reserve(size)?;
+        let quota = self.reserve_dumb(owner_id, size)?;
         let pixels = DrmPixelBuffer::try_new_zeroed(size as usize)?;
         self.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
     }
@@ -775,7 +824,7 @@ impl DrmKmsDevice {
                 .ok_or(DrmScanoutError::Invalid)?;
             return Ok(existing.handle);
         }
-        if self.buffers.len() >= Self::MAX_BUFFERS {
+        if !self.has_handle_room(owner_id) {
             return Err(DrmScanoutError::Invalid);
         }
         self.buffers
@@ -847,7 +896,13 @@ impl DrmKmsDevice {
         bpp: u32,
         depth: u32,
     ) -> Result<u32, ()> {
-        if self.framebuffers.len() >= Self::MAX_FRAMEBUFFERS {
+        if !share_fits(
+            owner_id,
+            self.master_owner_id,
+            self.framebuffers.iter().map(|f| (f.owner_id, 1)),
+            Self::MAX_FRAMEBUFFERS as u64,
+            1,
+        ) {
             return Err(());
         }
         let slot = self
@@ -936,7 +991,13 @@ impl DrmKmsDevice {
     pub fn create_prop_blob_owned(&mut self, owner_id: u64, data: &[u8]) -> Result<u32, ()> {
         if data.is_empty()
             || data.len() > Self::MAX_PROP_BLOB_BYTES
-            || self.prop_blobs.len() >= Self::MAX_PROP_BLOBS
+            || !share_fits(
+                owner_id,
+                self.master_owner_id,
+                self.prop_blobs.iter().map(|b| (b.owner_id, 1)),
+                Self::MAX_PROP_BLOBS as u64,
+                1,
+            )
         {
             return Err(());
         }
@@ -2043,7 +2104,7 @@ pub fn create_dumb_owned_global(
     bpp: u32,
 ) -> Result<DrmDumbBuffer, ()> {
     let (pitch, size) = DrmKmsDevice::validate_dumb_geometry(width, height, bpp)?;
-    let quota = DrmBackingQuota::try_reserve(size)?;
+    let quota = with_drm_device(|drm| drm.reserve_dumb(owner_id, size))?;
     let pixels = DrmPixelBuffer::try_new_zeroed(size as usize)?;
     with_drm_device(|drm| {
         drm.insert_preallocated_dumb(owner_id, width, height, bpp, pitch, size, pixels, quota)
@@ -2314,6 +2375,140 @@ mod tests {
     }
 
     #[test]
+    fn drm_client_shares_bound_slots_and_keep_master_room() {
+        let _serial = DRM_TEST_SERIAL.lock();
+        let mut drm = DrmKmsDevice::new(1280, 720);
+        assert!(drm.claim_master_if_none(1));
+        for id in 2..=4 {
+            for _ in 0..DrmKmsDevice::MAX_PROP_BLOBS / 4 {
+                drm.create_prop_blob_owned(id, &[1]).unwrap();
+            }
+            assert!(drm.create_prop_blob_owned(id, &[1]).is_err());
+        }
+        assert!(drm.create_prop_blob_owned(5, &[1]).is_err());
+        drm.create_prop_blob_owned(1, &[1]).unwrap();
+
+        let buf = drm.create_dumb_owned(2, 16, 16, 32).unwrap();
+        for _ in 1..DrmKmsDevice::MAX_BUFFERS / 4 {
+            drm.create_dumb_owned(2, 16, 16, 32).unwrap();
+        }
+        assert!(drm.create_dumb_owned(2, 16, 16, 32).is_err());
+        let other = drm.create_dumb_owned(3, 16, 16, 32).unwrap();
+        let prime = drm.export_prime_backing_owned(3, other.handle).unwrap();
+        assert!(drm.import_prime_backing_owned(2, &prime).is_err());
+        let existing = drm.export_prime_backing_owned(2, buf.handle).unwrap();
+        assert_eq!(
+            drm.import_prime_backing_owned(2, &existing).unwrap(),
+            buf.handle
+        );
+        for _ in 0..DrmKmsDevice::MAX_FRAMEBUFFERS / 4 {
+            drm.add_fb_owned(2, buf.handle, 16, 16, buf.pitch, 32)
+                .unwrap();
+        }
+        assert!(drm
+            .add_fb_owned(2, buf.handle, 16, 16, buf.pitch, 32)
+            .is_err());
+        drm.add_fb_owned(3, other.handle, 16, 16, other.pitch, 32)
+            .unwrap();
+
+        let fourth = drm.create_dumb_owned(4, 16, 16, 32).unwrap();
+        for (id, surface) in [(3, &other), (4, &fourth)] {
+            for _ in 1..DrmKmsDevice::MAX_BUFFERS / 4 {
+                drm.create_dumb_owned(id, 16, 16, 32).unwrap();
+            }
+            for _ in usize::from(id == 3)..DrmKmsDevice::MAX_FRAMEBUFFERS / 4 {
+                drm.add_fb_owned(id, surface.handle, 16, 16, surface.pitch, 32)
+                    .unwrap();
+            }
+        }
+        assert!(drm.create_dumb_owned(5, 16, 16, 32).is_err());
+        let display = drm.create_dumb_owned(1, 16, 16, 32).unwrap();
+        drm.add_fb_owned(1, display.handle, 16, 16, display.pitch, 32)
+            .unwrap();
+
+        // A preallocation must not spend a former master's reserved slot.
+        let quota = drm.reserve_dumb(1, buf.size).unwrap();
+        drm.drop_master(1).unwrap();
+        let pixels = DrmPixelBuffer::try_new_zeroed(buf.size as usize).unwrap();
+        assert!(drm
+            .insert_preallocated_dumb(1, 16, 16, 32, buf.pitch, buf.size, pixels, quota)
+            .is_err());
+    }
+
+    #[test]
+    fn drm_origin_charge_follows_prime_and_rolls_back_partial_allocation() {
+        use core::sync::atomic::AtomicUsize;
+        let _serial = DRM_TEST_SERIAL.lock();
+        static CHARGED: AtomicU64 = AtomicU64::new(0);
+        static PAGES: AtomicUsize = AtomicUsize::new(0);
+        struct Receipt(u64);
+        impl Drop for Receipt {
+            fn drop(&mut self) {
+                assert_eq!(PAGES.load(Ordering::SeqCst), 0);
+                CHARGED.fetch_sub(self.0, Ordering::SeqCst);
+            }
+        }
+        struct Restore(Option<DrmPageAllocatorHooks>, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *DRM_PAGE_ALLOCATOR.lock() = self.0;
+                set_runtime_max_live_dumb_bytes(self.1);
+            }
+        }
+        let _restore = Restore(*DRM_PAGE_ALLOCATOR.lock(), runtime_max_live_dumb_bytes());
+        let before = live_dumb_backing_usage();
+        let mut hooks = DrmPageAllocatorHooks {
+            try_charge: |_| None,
+            alloc_zeroed_page: || {
+                assert!(CHARGED.load(Ordering::SeqCst) > 0);
+                PAGES
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .ok()
+                    .map(|_| 4096)
+            },
+            free_page: |_| {
+                PAGES.fetch_sub(1, Ordering::SeqCst);
+            },
+            phys_to_virt: |_| unreachable!(),
+        };
+        register_page_allocator(hooks);
+        let mut drm = DrmKmsDevice::new(1280, 720);
+        assert!(drm.create_dumb_owned(6, 16, 16, 32).is_err());
+        assert_eq!(live_dumb_backing_usage(), before);
+        hooks.try_charge = |bytes| {
+            CHARGED.fetch_add(bytes, Ordering::SeqCst);
+            DrmMemoryCharge::try_new(Receipt(bytes))
+        };
+        register_page_allocator(hooks);
+        // Two pages required, the second fails. Release the first before refund.
+        assert!(drm.create_dumb_owned(6, 64, 32, 32).is_err());
+        assert_eq!(CHARGED.load(Ordering::SeqCst), 0);
+        assert_eq!(live_dumb_backing_usage(), before);
+        set_runtime_max_live_dumb_bytes(4 * 4096);
+        let buf = drm.create_dumb_owned(6, 16, 16, 32).unwrap();
+        let prime = drm.export_prime_backing_owned(6, buf.handle).unwrap();
+        drm.destroy_dumb_owned(6, buf.handle).unwrap();
+        assert!(drm.reserve_dumb(6, 4096).is_err());
+        let second = drm.reserve_dumb(7, 4096).unwrap();
+        let third = drm.reserve_dumb(8, 4096).unwrap();
+        assert!(drm.reserve_dumb(9, 4096).is_err());
+        assert!(drm.claim_master_if_none(9));
+        let old_master = drm.reserve_dumb(9, 4096).unwrap();
+        drm.drop_master(9).unwrap();
+        assert!(drm.claim_master_if_none(10));
+        // Existing physical pages survive master handoff until final release.
+        assert!(drm.reserve_dumb(10, 4096).is_err());
+        drop(old_master);
+        assert!(drm.reserve_dumb(10, 4096).is_ok());
+        drop((second, third));
+        assert_eq!(CHARGED.load(Ordering::SeqCst), buf.size);
+        drop(prime);
+        assert_eq!(CHARGED.load(Ordering::SeqCst), 0);
+        assert_eq!(live_dumb_backing_usage(), before);
+        assert!(drm.reserve_dumb(6, 4096).is_ok());
+    }
+
+    #[test]
     fn drm_dumb_128mib_stride_and_runtime_budget_scaling() {
         let _serial = DRM_TEST_SERIAL.lock();
         assert!(
@@ -2325,12 +2520,11 @@ mod tests {
         assert_eq!(DRM_MAX_LIVE_BACKINGS, 1024);
 
         let prev = runtime_max_live_dumb_bytes();
-        // Setting a larger managed-RAM budget raises the live cap, while values
-        // below the 512 MiB floor clamp cleanly to the floor.
+        // The managed-RAM limit applies on small guests as well.
         set_runtime_max_live_dumb_bytes(1024 * 1024 * 1024);
         assert_eq!(runtime_max_live_dumb_bytes(), 1024 * 1024 * 1024);
         set_runtime_max_live_dumb_bytes(64 * 1024 * 1024);
-        assert_eq!(runtime_max_live_dumb_bytes(), DRM_MAX_LIVE_DUMB_BYTES);
+        assert_eq!(runtime_max_live_dumb_bytes(), 64 * 1024 * 1024);
         set_runtime_max_live_dumb_bytes(prev);
     }
 }
