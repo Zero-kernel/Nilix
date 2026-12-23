@@ -866,6 +866,16 @@ pub trait Inode: Send + Sync {
         Ok(None)
     }
 
+    /// Files with fault-time storage admission expose their invalidation
+    /// lock. Other files keep eager shared population.
+    fn mmap_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        None
+    }
+
+    fn mmap_prepare_fault(&self, _index: u64) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
+
     /// Load or fetch the shared `PageCacheEntry` backing `page_index`
     /// for a `MAP_SHARED` file mapping.
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
@@ -5470,6 +5480,23 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn mmio_phys_range(&self) -> Option<(u64, u64)> {
         self.inode.mmap_mmio_phys_range()
+    }
+
+    fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        self.inode.mmap_fault_lock()
+    }
+
+    fn prepare_shared_fault(&self, index: u64) -> Result<(), SyscallError> {
+        self.inode
+            .mmap_prepare_fault(index)
+            .map_err(SyscallError::from)
+    }
+
+    fn remove_shared_range(&self, offset: u64, len: u64) -> Result<(), SyscallError> {
+        const PUNCH_HOLE_KEEP_SIZE: i32 = 0x02 | 0x01;
+        self.inode
+            .fallocate(PUNCH_HOLE_KEEP_SIZE, offset, len)
+            .map_err(SyscallError::from)
     }
 
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {

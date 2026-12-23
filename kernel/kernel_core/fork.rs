@@ -288,9 +288,18 @@ impl ForkMmReservation {
     }
 }
 
+// An overflow fallback cannot prove absence using a PID snapshot if a
+// child inherited an alias and its parent unmapped it during the walk.
+static FILE_FORK_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl Drop for ForkMmReservation {
     fn drop(&mut self) {
-        self.mm.lock().fork_in_progress = false;
+        let mut mm = self.mm.lock();
+        if !mm.file_regions.is_empty() {
+            // lint-fetch-add: allow (snapshot invalidation sequence)
+            FILE_FORK_EPOCH.fetch_add(1, Ordering::Release);
+        }
+        mm.fork_in_progress = false;
     }
 }
 
@@ -4636,11 +4645,7 @@ unsafe fn probe_elf_demand_fault_locked(
         let vma_end = vma_base.saturating_add(fr.len);
         let demand_eligible = page_base < vma_end
             && fr.backing.mmio_phys_range().is_none()
-            && if fr.shared {
-                fr.shared_pages.is_none()
-            } else {
-                fr.is_demand_paged()
-            };
+            && fr.can_fault_file(is_write);
         if demand_eligible {
             match mm_state.mmap_regions.range(..=page_base).next_back() {
                 Some((&mb, &entry)) if page_base < mb.saturating_add(entry.len()) => {
@@ -4648,8 +4653,7 @@ unsafe fn probe_elf_demand_fault_locked(
                         return SharedFaultResult::Busy;
                     }
                     if entry.is_prot_none()
-                        || (fr.shared && is_write)
-                        || (!fr.shared && is_write && !entry.prot_write())
+                        || (is_write && !entry.prot_write())
                         || (is_exec && !entry.prot_exec())
                         || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
                     {
@@ -4735,6 +4739,324 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for ElfDemandPt
     }
 }
 
+enum SharedCacheAccess {
+    Fault { write: bool, exec: bool },
+    Mlock,
+}
+
+/// mlock has already claimed the VMA with PENDING_MPROTECT. Use the
+/// shared cache fault path without relaxing transient checks for user faults.
+pub(crate) fn populate_locked_shared_file(
+    process: &ProcessArc,
+    base: usize,
+    fr: &crate::process::FileMmapRegion,
+) -> Result<(), crate::syscall::SyscallError> {
+    use crate::syscall::SyscallError;
+    let pages = fr.shared_pages.as_ref().ok_or(SyscallError::EFAULT)?;
+    let (exec_gen, cgroup) = {
+        let proc = process.lock();
+        let gen = proc.mm.lock().mm_exec_gen;
+        (gen, proc.cgroup_id)
+    };
+    for offset in (0..fr.len).step_by(4096) {
+        let va = base + offset;
+        let index = (fr.file_offset + offset as u64) / 4096;
+        fault_shared_file_page(
+            process,
+            pages,
+            va,
+            index,
+            exec_gen,
+            cgroup,
+            SharedCacheAccess::Mlock,
+        )
+        .map_err(|e| match e {
+            ElfDemandFaultError::Retry => SyscallError::EAGAIN,
+            _ => SyscallError::ENOMEM,
+        })?;
+        if offset % (64 * 4096) == 63 * 4096 {
+            crate::scheduler_hook::cond_resched();
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a shared cache fault. The caller owns a snapshot of the mapping,
+/// never a process or MM guard. Loading the page can enter reclaim or swap I/O.
+fn fault_shared_file_page(
+    process: &ProcessArc,
+    pages: &Arc<crate::process::SharedFilePages>,
+    va: usize,
+    index: u64,
+    exec_gen: u64,
+    cgroup: u64,
+    access: SharedCacheAccess,
+) -> Result<bool, ElfDemandFaultError> {
+    use ElfDemandFaultError::{Bus, Fatal, Retry};
+    let slot = index
+        .checked_sub(pages.base_file_page)
+        .and_then(|i| pages.pages.get(i as usize))
+        .ok_or(Fatal)?;
+    let backing = &pages.backing;
+    let candidate = match slot.get() {
+        Some(page) => Arc::clone(page),
+        None => {
+            if index >= backing.file_size().map_err(|_| Bus)?.div_ceil(4096) {
+                return Err(Bus);
+            }
+            backing.get_or_load_page(index).map_err(|_| Bus)?
+        }
+    };
+    let _guard = backing
+        .shared_fault_lock()
+        .ok_or(Fatal)?
+        .try_lock()
+        .ok_or(Retry)?;
+    // Even a populated slot may have lost its storage to a hole punch.
+    backing
+        .prepare_shared_fault(index)
+        .map_err(|err| match err {
+            crate::syscall::SyscallError::EAGAIN => Retry,
+            _ => Bus,
+        })?;
+
+    let proc = process.try_lock().ok_or(Retry)?;
+    if proc.memory_space == 0 || proc.state == crate::process::ProcessState::Terminated {
+        return Err(Fatal);
+    }
+    let mut mm = proc.mm.try_lock_mut_for_fault().ok_or(Retry)?;
+    if mm.fork_in_progress || mm.mm_exec_gen != exec_gen || proc.cgroup_id != cgroup {
+        return Err(Retry);
+    }
+    let (&base, fr) = mm.file_regions.range(..=va).next_back().ok_or(Retry)?;
+    let (&start, &entry) = mm.mmap_regions.range(..=va).next_back().ok_or(Retry)?;
+    if va - base >= fr.len
+        || va - start >= entry.len()
+        || !fr.shared
+        || !fr
+            .shared_pages
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, pages))
+        || fr.file_offset / 4096 + ((va - base) / 4096) as u64 != index
+        || entry.is_prot_none()
+        || (entry.prot_write() && !pages.is_writable())
+        || match access {
+            SharedCacheAccess::Fault { write, exec } => {
+                entry.has_transient()
+                    || (write && !entry.prot_write())
+                    || (exec && !entry.prot_exec())
+            }
+            SharedCacheAccess::Mlock => !entry.is_pending_mprotect(),
+        }
+    {
+        return Err(Retry);
+    }
+
+    let page = slot.try_call_once(|| {
+        let phys = candidate.physical_address() as usize;
+        PAGE_REF_COUNT
+            .acquire_external_shared_pair(phys)
+            .map_err(|_| Fatal)?;
+        // Keep one owner reference in the slot. Each mapping below obtains
+        // its own reference, including a refault after invalidation.
+        let _ = PAGE_REF_COUNT.release(phys);
+        Ok::<_, ElfDemandFaultError>(Arc::clone(&candidate))
+    })?;
+    let phys = page.physical_address() as usize;
+    let virt = VirtAddr::new(va as u64);
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if entry.prot_write() {
+        flags |= PageTableFlags::WRITABLE;
+    }
+    if !entry.prot_exec() {
+        flags |= PageTableFlags::NO_EXECUTE;
+    }
+    let mut pt = ElfDemandPtRecorder::new();
+    let result = unsafe {
+        mm::page_table::with_user_root_manager_sync(
+            proc.memory_space as u64,
+            proc.user_memory_space as u64,
+            |mgr| {
+                if mgr.translate_with_flags(virt).is_some() {
+                    return (Ok(false), false);
+                }
+                if PAGE_REF_COUNT.acquire_shared_mapping(phys).is_err() {
+                    return (Err(Fatal), false);
+                }
+                if mgr
+                    .map_page_with_rmap_flags(
+                        Page::<Size4KiB>::containing_address(virt),
+                        PhysFrame::containing_address(PhysAddr::new(phys as u64)),
+                        flags,
+                        mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
+                        &mut pt,
+                    )
+                    .is_err()
+                {
+                    let _ = PAGE_REF_COUNT.release(phys);
+                    return (Err(Fatal), false);
+                }
+                (Ok(true), true)
+            },
+        )
+    };
+    if pt.count > 0 {
+        let bytes = pt.count as u64 * 4096;
+        crate::cgroup::charge_memory_forced(cgroup, bytes);
+        mm.record_shared_fault_pt_charge(&pt.used, bytes);
+    }
+    if result == Some(Ok(true)) {
+        mm::tlb_shootdown::flush_page_local(virt);
+    }
+    result.unwrap_or(Err(Retry))
+}
+
+/// Revoke aliases before the backing inode refunds a whole page. The caller
+/// pins the cache entry and excludes new faults. Fork can still copy a leaf
+/// before it is removed, so recheck the reverse map until it is empty.
+pub fn invalidate_shared_file_page(page: &Arc<mm::PageCacheEntry>) -> bool {
+    let phys = page.physical_address();
+    let mut aliases = [mm::RmapEntry::default(); 8];
+    let mut removed = 0;
+    let complete = 'scan: loop {
+        let found = mm::rmap_collect_for_frame_checked(phys, &mut aliases);
+        let count = if found.entries != 0 {
+            found.entries
+        } else if found.incomplete {
+            // A past overflow makes the entire shard suspect even if all
+            // recorded aliases have gone. Only a full walk can prove absence.
+            match untracked_shared_alias(page) {
+                Ok(Some(alias)) => {
+                    aliases[0] = alias;
+                    1
+                }
+                Ok(None) => break true,
+                Err(()) => break false,
+            }
+        } else {
+            break true;
+        };
+        for alias in &aliases[..count] {
+            if !revoke_shared_alias(page, alias) {
+                break 'scan false;
+            }
+            removed += 1;
+        }
+    };
+    // A concurrent munmap may have removed its reverse map but not yet
+    // completed its shootdown. Flush even when the scan started empty.
+    mm::tlb_shootdown::flush_all_address_spaces();
+    if removed != 0 {
+        // A partial failure must preserve data written up to shootdown.
+        mm::PAGE_CACHE.mark_dirty(page);
+        for _ in 0..removed {
+            let _ = PAGE_REF_COUNT.release(phys as usize);
+        }
+    }
+    complete
+}
+
+fn untracked_shared_alias(page: &Arc<mm::PageCacheEntry>) -> Result<Option<mm::RmapEntry>, ()> {
+    let epoch = FILE_FORK_EPOCH.load(Ordering::Acquire);
+    for pid in crate::process::process_table_snapshot().ok_or(())? {
+        let Some(task) = get_process(pid) else {
+            continue;
+        };
+        let proc = task.try_lock().ok_or(())?;
+        if proc.memory_space == 0 {
+            continue;
+        }
+        let mm = proc.mm.try_lock().ok_or(())?;
+        if mm.fork_in_progress {
+            return Err(());
+        }
+        for (&base, fr) in mm.file_regions.iter() {
+            let Some(pages) = fr.shared_pages.as_ref().filter(|s| s.fault_on_access) else {
+                continue;
+            };
+            let (start, end) = fr.file_page_range();
+            if !(start..end).contains(&page.index) || !pages.pins_page(page) {
+                continue;
+            }
+            let va = base + ((page.index - start) as usize) * 4096;
+            let as_id = proc.memory_space as u64;
+            let present = unsafe {
+                mm::page_table::with_user_root_manager(as_id, |mgr| {
+                    mgr.translate_with_flags(VirtAddr::new(va as u64))
+                        .is_some_and(|(pa, _)| pa.as_u64() == page.physical_address())
+                })
+            }
+            .ok_or(())?;
+            if present {
+                return Ok(Some(mm::RmapEntry {
+                    as_id,
+                    va,
+                    phys_addr: page.physical_address(),
+                    flags: mm::RMAP_FLAG_SHARED | mm::RMAP_FLAG_FILE,
+                }));
+            }
+        }
+    }
+    if FILE_FORK_EPOCH.load(Ordering::Acquire) != epoch {
+        return Err(());
+    }
+    Ok(None)
+}
+
+fn revoke_shared_alias(page: &Arc<mm::PageCacheEntry>, alias: &mm::RmapEntry) -> bool {
+    let Some(process) = crate::process::find_live_process_by_memory_space(alias.as_id as usize)
+    else {
+        return false;
+    };
+    let Some(proc) = process.try_lock() else {
+        return false;
+    };
+    if proc.memory_space as u64 != alias.as_id {
+        return false;
+    }
+    let Some(mm) = proc.mm.try_lock_mut_for_fault() else {
+        return false;
+    };
+    let va = alias.va;
+    let Some((&base, fr)) = mm.file_regions.range(..=va).next_back() else {
+        return false;
+    };
+    let Some(pages) = &fr.shared_pages else {
+        return false;
+    };
+    if mm.fork_in_progress
+        || !fr.shared
+        || !pages.fault_on_access
+        || va - base >= fr.len
+        || fr.file_offset / 4096 + ((va - base) / 4096) as u64 != page.index
+        || !mm
+            .mmap_regions
+            .range(..=va)
+            .next_back()
+            .is_some_and(|(&start, entry)| va - start < entry.len() && !entry.has_transient())
+        || !pages.pins_page(page)
+    {
+        return false;
+    }
+    let virt = VirtAddr::new(va as u64);
+    (unsafe {
+        mm::page_table::with_user_root_manager_sync(
+            alias.as_id,
+            proc.user_memory_space as u64,
+            |mgr| {
+                if !mgr
+                    .translate_with_flags(virt)
+                    .is_some_and(|(pa, _)| pa.as_u64() == page.physical_address())
+                {
+                    return (false, false);
+                }
+                let removed = mgr.unmap_single_user_page_no_flush(virt).is_some();
+                (removed, removed)
+            },
+        )
+    }) == Some(true)
+}
+
 /// Resolve one demand-paged ELF `PT_LOAD` page fault for `pid` at `page_base`.
 ///
 /// MUST be invoked outside all `Process`/`MmState`/`PT_LOCK` locks with
@@ -4770,6 +5092,7 @@ pub fn handle_elf_demand_page_fault(
         if mm.mm_exec_gen != expected_exec_gen || mm.fork_in_progress {
             return Err(ElfDemandFaultError::Retry);
         }
+        let file_region = mm.file_regions.range(..=page_base).next_back();
         let (demand_source, backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec) =
             if let Some(seg) = mm.elf_demand_segments.as_deref().and_then(|segs| {
                 segs.iter()
@@ -4787,15 +5110,11 @@ pub fn handle_elf_demand_page_fault(
                     seg.prot_write,
                     seg.prot_exec,
                 )
-            } else if let Some((&vma_base, fr)) = mm.file_regions.range(..=page_base).next_back() {
+            } else if let Some((&vma_base, fr)) = file_region {
                 let vma_end = vma_base.saturating_add(fr.len);
                 let demand_eligible = page_base < vma_end
                     && fr.backing.mmio_phys_range().is_none()
-                    && if fr.shared {
-                        fr.shared_pages.is_none()
-                    } else {
-                        fr.is_demand_paged()
-                    };
+                    && fr.can_fault_file(is_write);
                 if !demand_eligible {
                     return Err(ElfDemandFaultError::Fatal);
                 }
@@ -4811,12 +5130,30 @@ pub fn handle_elf_demand_page_fault(
                 // Check VMA permissions before EOF so write/exec violations past
                 // EOF deliver SIGSEGV (`Fatal`) rather than SIGBUS (`Bus`).
                 if entry.is_prot_none()
-                    || (fr.shared && is_write)
-                    || (!fr.shared && is_write && !entry.prot_write())
+                    || (is_write && !entry.prot_write())
                     || (is_exec && !entry.prot_exec())
                     || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
                 {
                     return Err(ElfDemandFaultError::Fatal);
+                }
+                if let Some(pages) = fr.shared_pages.as_ref().filter(|s| s.fault_on_access) {
+                    let pages = Arc::clone(pages);
+                    let index = fr.file_offset / 4096 + ((page_base - vma_base) / 4096) as u64;
+                    let cgroup = proc.cgroup_id;
+                    drop(mm);
+                    drop(proc);
+                    return fault_shared_file_page(
+                        &process,
+                        &pages,
+                        page_base,
+                        index,
+                        expected_exec_gen,
+                        cgroup,
+                        SharedCacheAccess::Fault {
+                            write: is_write,
+                            exec: is_exec,
+                        },
+                    );
                 }
                 let source = if fr.shared {
                     DemandSource::SharedFile {
@@ -5295,11 +5632,7 @@ fn try_fault_in_elf_demand_range_inner(
                                     |(&vb, fr)| {
                                         va < vb.saturating_add(fr.len)
                                             && fr.backing.mmio_phys_range().is_none()
-                                            && if fr.shared {
-                                                !is_write && fr.shared_pages.is_none()
-                                            } else {
-                                                fr.is_demand_paged()
-                                            }
+                                            && fr.can_fault_file(is_write)
                                     },
                                 )
                                 && mm.mmap_regions.range(..=va).next_back().is_some_and(

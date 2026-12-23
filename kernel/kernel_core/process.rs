@@ -1394,6 +1394,22 @@ pub trait MmapFileBacking: Send + Sync {
         true
     }
 
+    /// Opt in to shared page-cache faults. Serializes publication of a
+    /// shared PTE with revoking aliases before an inode releases storage.
+    fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        None
+    }
+
+    /// Validate EOF and admit storage with the fault lock held and no MM locks.
+    fn prepare_shared_fault(&self, _index: u64) -> Result<(), SyscallError> {
+        Err(SyscallError::EOPNOTSUPP)
+    }
+
+    /// Remove a complete byte range, including untouched sparse mapping slots.
+    fn remove_shared_range(&self, _offset: u64, _len: u64) -> Result<(), SyscallError> {
+        Err(SyscallError::EOPNOTSUPP)
+    }
+
     /// Load or fetch the shared `PageCacheEntry` backing `page_index`.
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
         let _ = page_index;
@@ -1453,7 +1469,7 @@ pub trait MmapFileBacking: Send + Sync {
 
 /// Pinned `PageCacheEntry` slots owned by a `MAP_SHARED` file mapping.
 ///
-/// Each `Some(entry)` slot carries one `PAGE_REF_COUNT` owner pin acquired via
+/// Each initialized slot carries one `PAGE_REF_COUNT` owner pin acquired via
 /// `acquire_external_shared_pair` alongside the initial PTE mapping reference.
 /// Shared across `fork()` and VMA boundary splits via `Arc<SharedFilePages>`,
 /// and ALWAYS dropped outside `Process`/`MmState`/`PT_LOCK` AFTER every PTE
@@ -1478,7 +1494,8 @@ pub struct SharedFilePages {
     pub writable: AtomicBool,
     writable_upgrade_state: spin::Mutex<WritableUpgradeState>,
     pub base_file_page: u64,
-    pub pages: Vec<Option<Arc<mm::PageCacheEntry>>>,
+    pub(crate) fault_on_access: bool,
+    pub(crate) pages: Vec<spin::Once<Arc<mm::PageCacheEntry>>>,
 }
 
 impl SharedFilePages {
@@ -1492,9 +1509,10 @@ impl SharedFilePages {
         pages
             .try_reserve_exact(page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
-        pages.resize(page_count, None);
+        pages.resize_with(page_count, spin::Once::new);
         backing.try_on_shared_mmap_attach(writable)?;
         Ok(Self {
+            fault_on_access: backing.shared_fault_lock().is_some(),
             backing,
             writable: AtomicBool::new(writable),
             writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
@@ -1522,13 +1540,24 @@ impl SharedFilePages {
         if end_slot > self.pages.len() {
             return false;
         }
+        if self.fault_on_access {
+            return true;
+        }
         for page_idx in 0..total_pages {
             let page_off = file_offset.saturating_add((page_idx as u64).saturating_mul(0x1000));
-            if page_off < file_size && self.pages[base_slot + page_idx].is_none() {
+            if page_off < file_size && self.pages[base_slot + page_idx].get().is_none() {
                 return false;
             }
         }
         true
+    }
+
+    pub(crate) fn pins_page(&self, page: &Arc<mm::PageCacheEntry>) -> bool {
+        page.index
+            .checked_sub(self.base_file_page)
+            .and_then(|i| self.pages.get(i as usize))
+            .and_then(spin::Once::get)
+            .is_some_and(|cached| Arc::ptr_eq(cached, page))
     }
 
     /// Count materialized `PageCacheEntry` slots intersecting `[file_offset, file_offset + len)`.
@@ -1548,7 +1577,7 @@ impl SharedFilePages {
         let end_slot = (to - region_start) as usize;
         self.pages[start_slot..end_slot]
             .iter()
-            .filter(|slot| slot.is_some())
+            .filter(|slot| slot.get().is_some())
             .count()
     }
 
@@ -1647,7 +1676,7 @@ impl SharedFilePages {
                 mm::page_table::with_user_root_manager(root_phys, |mgr| {
                     while va < chunk_end {
                         let slot_idx = base_slot + (va - vma_base) / 0x1000;
-                        if let Some(Some(ref page)) = self.pages.get(slot_idx) {
+                        if let Some(page) = self.pages.get(slot_idx).and_then(spin::Once::get) {
                             let vaddr = x86_64::VirtAddr::new(va as u64);
                             if let Some((phys, flags)) = mgr.translate_with_flags(vaddr) {
                                 if (phys.as_u64() & !0xfff) == page.physical_address()
@@ -1686,7 +1715,7 @@ impl SharedFilePages {
             // Mark page-cache dirty state outside IF=0 / PT_LOCK so PAGE_CACHE locks
             // never execute with shootdown IPIs masked.
             for &slot_idx in &dirty_slots[..dirty_len] {
-                if let Some(Some(ref page)) = self.pages.get(slot_idx) {
+                if let Some(page) = self.pages.get(slot_idx).and_then(spin::Once::get) {
                     mm::PAGE_CACHE.mark_dirty(page);
                 }
             }
@@ -1726,7 +1755,7 @@ impl SharedFilePages {
         let to = file_page_end.min(region_end);
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
-            if let Some(ref page) = self.pages[slot_idx] {
+            if let Some(page) = self.pages[slot_idx].get() {
                 if force_all || page.is_dirty() {
                     self.backing.sync_page(page_idx, page, sync_to_disk)?;
                 }
@@ -1748,9 +1777,14 @@ impl SharedFilePages {
         let region_end = region_start.saturating_add(self.pages.len() as u64);
         let from = file_page_start.max(region_start);
         let to = file_page_end.min(region_end);
+        if self.fault_on_access && from < to {
+            return self
+                .backing
+                .remove_shared_range(from * 4096, (to - from) * 4096);
+        }
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
-            if let Some(ref page) = self.pages[slot_idx] {
+            if let Some(page) = self.pages[slot_idx].get() {
                 let virt =
                     mm::page_table::phys_to_virt(x86_64::PhysAddr::new(page.physical_address()));
                 unsafe {
@@ -1779,14 +1813,14 @@ impl SharedFilePages {
         let avail = self.pages.len() - start_slot;
         let count = page_count.min(avail);
         let writable = self.writable.load(Ordering::Acquire);
-        let mut next = Self::try_new(Arc::clone(&self.backing), writable, start_file_page, count)?;
+        let next = Self::try_new(Arc::clone(&self.backing), writable, start_file_page, count)?;
         for idx in 0..count {
-            if let Some(ref page) = self.pages[start_slot + idx] {
+            if let Some(page) = self.pages[start_slot + idx].get() {
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[idx] = Some(Arc::clone(page));
+                next.pages[idx].call_once(|| Arc::clone(page));
             }
         }
         Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
@@ -1807,29 +1841,29 @@ impl SharedFilePages {
             .checked_add(tail.pages.len())
             .ok_or(SyscallError::ENOMEM)?;
         let writable = self.writable.load(Ordering::Acquire);
-        let mut next = Self::try_new(
+        let next = Self::try_new(
             Arc::clone(&self.backing),
             writable,
             self.base_file_page,
             total,
         )?;
         for (idx, slot) in self.pages.iter().enumerate() {
-            if let Some(ref page) = slot {
+            if let Some(page) = slot.get() {
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[idx] = Some(Arc::clone(page));
+                next.pages[idx].call_once(|| Arc::clone(page));
             }
         }
         let base_off = self.pages.len();
         for (idx, slot) in tail.pages.iter().enumerate() {
-            if let Some(ref page) = slot {
+            if let Some(page) = slot.get() {
                 let phys = page.physical_address() as usize;
                 crate::fork::PAGE_REF_COUNT
                     .acquire_shared_mapping(phys)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                next.pages[base_off + idx] = Some(Arc::clone(page));
+                next.pages[base_off + idx].call_once(|| Arc::clone(page));
             }
         }
         Arc::try_new(next).map_err(|_| SyscallError::ENOMEM)
@@ -1841,7 +1875,7 @@ impl Drop for SharedFilePages {
         let was_writable = self.writable.load(Ordering::Acquire);
         if was_writable {
             for (idx, slot) in self.pages.iter().enumerate() {
-                if let Some(ref page) = slot {
+                if let Some(page) = slot.get() {
                     if page.is_dirty() {
                         let page_idx = self.base_file_page.saturating_add(idx as u64);
                         let _ = self.backing.sync_page(page_idx, page, false);
@@ -1853,10 +1887,9 @@ impl Drop for SharedFilePages {
             }
         }
         for slot in self.pages.drain(..) {
-            if let Some(page) = slot {
+            if let Some(page) = slot.get() {
                 let phys_addr = page.physical_address() as usize;
                 let _ = crate::fork::PAGE_REF_COUNT.release(phys_addr);
-                drop(page);
             }
         }
         self.backing.on_shared_mmap_detach_with_mode(was_writable);
@@ -2161,6 +2194,18 @@ pub struct FileMmapRegion {
 }
 
 impl FileMmapRegion {
+    /// Legacy shared demand mappings use private read-only frames. Opt-in
+    /// mappings instead fault shared cache pages, including on writes.
+    pub(crate) fn can_fault_file(&self, write: bool) -> bool {
+        if !self.shared {
+            return self.is_demand_paged();
+        }
+        match &self.shared_pages {
+            None => !write,
+            Some(pages) => pages.fault_on_access && (!write || pages.is_writable()),
+        }
+    }
+
     /// Construct a new `FileMmapRegion`, updating `ACTIVE_DEMAND_FILE_REGIONS`
     /// when `demand_paged` is enabled.
     pub fn new(
@@ -5540,11 +5585,7 @@ impl MmState {
                     .mmap_regions
                     .get(&base)
                     .is_some_and(|e| e.is_prot_none())
-                && if fr.shared {
-                    fr.shared_pages.is_none()
-                } else {
-                    fr.is_demand_paged()
-                }
+                && fr.can_fault_file(false)
         })
     }
 
@@ -5569,11 +5610,7 @@ impl MmState {
                     .mmap_regions
                     .get(&base)
                     .is_some_and(|e| e.is_prot_none())
-                && if fr.shared {
-                    fr.shared_pages.is_none()
-                } else {
-                    fr.is_demand_paged()
-                };
+                && fr.can_fault_file(false);
             if demand_eligible && fr.len > 0 {
                 additional = additional
                     .checked_add(Self::shared_pt_bound(base, fr.len).ok_or(())?)
@@ -33905,6 +33942,45 @@ mod process_hotpath_tests {
             "gate must be re-acquirable after release"
         );
         tg.end_seccomp_install();
+    }
+
+    #[test]
+    fn shared_cache_faults_keep_sparse_slots_across_protection_changes() {
+        struct Sparse(spin::Mutex<()>);
+        impl MmapFileBacking for Sparse {
+            fn dev_ino(&self) -> (u64, u64) {
+                (1, 2)
+            }
+            fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
+                Ok(8192)
+            }
+            fn read_at(
+                &self,
+                _off: u64,
+                _dst: &mut [u8],
+            ) -> Result<usize, crate::syscall::SyscallError> {
+                panic!("shared faults require the cache")
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+            fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+                Some(&self.0)
+            }
+        }
+        let backing: Arc<dyn MmapFileBacking> = Arc::new(Sparse(spin::Mutex::new(())));
+        let pages = Arc::new(SharedFilePages::try_new(Arc::clone(&backing), false, 0, 2).unwrap());
+        let fr = FileMmapRegion::new(backing, 0, 8192, true, 8192, Some(Arc::clone(&pages)), true);
+        assert!(fr.can_fault_file(false));
+        assert!(!fr.can_fault_file(true));
+        assert!(pages.covers_eof_range(0, 8192, 8192));
+        assert!(!pages.covers_eof_range(4096, 8192, 12288));
+        assert_eq!(pages.resident_pages_for_range(0, 8192), 0);
+        assert!(pages.try_mark_writable().unwrap());
+        pages.commit_writable();
+        assert!(fr.can_fault_file(true));
+        assert!(fr.clone_for_fork().can_fault_file(true));
+        assert_eq!(pages.resident_pages_for_range(0, 8192), 0);
     }
 
     #[test]

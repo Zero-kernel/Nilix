@@ -2481,6 +2481,8 @@ pub struct RamFsInode {
     cache_id: u64,
     /// Fast-path gate; stays `false` until a shared mapping loads a page.
     has_cached_pages: AtomicBool,
+    /// Serialize shared PTE publication with removal of charged file pages.
+    mmap_invalidate: spin::Mutex<()>,
     /// Number of live writable `MAP_SHARED` mappings on this inode (all RamFS
     /// files, not just memfds) so `ExecImageCache` stays coherent across direct
     /// userspace stores.
@@ -2618,6 +2620,33 @@ impl RamFsInode {
         }
     }
 
+    /// Exclude new faults through the actual discard. Never walk page
+    /// tables with the inode state locked. A busy address space leaves
+    /// storage charged and the operation retryable.
+    fn invalidate_mmap_pages(
+        &self,
+        mut first: u64,
+        end: u64,
+    ) -> Result<Option<spin::MutexGuard<'_, ()>>, FsError> {
+        let Some(lock) = self.mmap_fault_lock() else {
+            return Ok(None);
+        };
+        if first >= end {
+            return Ok(None);
+        }
+        let guard = lock.try_lock().ok_or(FsError::Again)?;
+        if self.has_cached_pages.load(Ordering::Acquire) {
+            while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, first, end - 1) {
+                first = page.index + 1;
+                // The walk returns an Arc, not a get()/put() pin.
+                if !kernel_core::fork::invalidate_shared_file_page(&page) {
+                    return Err(FsError::Again);
+                }
+            }
+        }
+        Ok(Some(guard))
+    }
+
     /// Zero bytes `[start, end)` in any resident `PAGE_CACHE` pages on truncate or punch-hole.
     fn zero_page_cache_range(&self, start: u64, end: u64, clear_discarded_tail: bool) {
         if !self.has_cached_pages.load(Ordering::Acquire) || self.cache_id == 0 || start >= end {
@@ -2649,7 +2678,6 @@ impl RamFsInode {
             if from == 0 && (to == mm::PAGE_SIZE || clear_discarded_tail) {
                 mm::PAGE_CACHE.clear_dirty(&page);
             }
-            page.put();
         }
     }
 
@@ -2713,6 +2741,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -2775,6 +2804,7 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -2829,6 +2859,7 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(meta),
@@ -3190,6 +3221,7 @@ impl RamFsInode {
             ino,
             cache_id,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3242,6 +3274,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3291,6 +3324,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3351,6 +3385,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -3418,6 +3453,7 @@ impl RamFsInode {
             ino,
             cache_id: 0,
             has_cached_pages: AtomicBool::new(false),
+            mmap_invalidate: spin::Mutex::new(()),
             writable_shared_maps: AtomicUsize::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
@@ -4927,6 +4963,8 @@ impl Inode for RamFsInode {
                     return Err(FsError::Invalid);
                 }
 
+                let _invalidation =
+                    self.invalidate_mmap_pages(len.div_ceil(RAMFS_PAGE_SIZE as u64), u64::MAX)?;
                 let mut state = loop {
                     let guard = state_lock.write();
                     let old_len = guard.len();
@@ -4965,7 +5003,10 @@ impl Inode for RamFsInode {
                         .fetch_sub(dropped_swapped, Ordering::AcqRel);
                 }
                 if len < old_len {
-                    self.zero_page_cache_range(len, old_len, true);
+                    // The old partial tail can contain mapped stores past EOF.
+                    // Clear those too before a retained slot can be reused.
+                    let page_end = old_len.next_multiple_of(RAMFS_PAGE_SIZE as u64);
+                    self.zero_page_cache_range(len, page_end, true);
                 }
 
                 // Update metadata
@@ -5016,6 +5057,14 @@ impl Inode for RamFsInode {
                 if charge_cgroup_id != 0 && !punch_hole && len > 0 {
                     self.ensure_registered_for_cgroup_reparent()?;
                 }
+                let _invalidation = if punch_hole {
+                    self.invalidate_mmap_pages(
+                        offset.div_ceil(RAMFS_PAGE_SIZE as u64),
+                        end_u64 / RAMFS_PAGE_SIZE as u64,
+                    )?
+                } else {
+                    None
+                };
                 let mut state = loop {
                     let guard = state_lock.write();
                     if self.swapped_pages.load(Ordering::Acquire) > 0 {
@@ -5280,6 +5329,40 @@ impl Inode for RamFsInode {
         Ok(())
     }
 
+    fn mmap_fault_lock(&self) -> Option<&spin::Mutex<()>> {
+        (self.mount_quota.is_some() && matches!(self.kind, NodeKind::File { .. }))
+            .then_some(&self.mmap_invalidate)
+    }
+
+    fn mmap_prepare_fault(&self, index: u64) -> Result<(), FsError> {
+        let NodeKind::File { state } = &self.kind else {
+            return Err(FsError::NotSupported);
+        };
+        let offset = index
+            .checked_mul(RAMFS_PAGE_SIZE as u64)
+            .ok_or(FsError::Invalid)?;
+        let cgroup = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        if cgroup != 0 {
+            self.ensure_registered_for_cgroup_reparent()?;
+        }
+        let mut file = state.write();
+        if offset >= file.len() {
+            return Err(FsError::Invalid);
+        }
+        // The sparse file page is the single quota record. A second alias,
+        // an ordinary write or later writeback must not charge it again.
+        if file.has_page(index) {
+            return Ok(());
+        }
+        file.ensure_pages_allocated(index, index + 1, self.mount_quota.as_deref(), cgroup)?;
+        self.allocated_pages
+            .store(file.allocated_pages() as u64, Ordering::Release);
+        self.swap_write_seq.fetch_add(1, Ordering::Release); // lint-fetch-add: allow (tmpfs swap race sequence)
+        drop(file);
+        self.ensure_registered_for_swap();
+        Ok(())
+    }
+
     fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
         let state_lock = match &self.kind {
             NodeKind::File { state } => state,
@@ -5378,9 +5461,7 @@ impl Inode for RamFsInode {
                 fill,
             );
         }
-        let page = page.ok_or(FsError::NoMem)?;
-        page.put();
-        Ok(page)
+        page.ok_or(FsError::NoMem)
     }
 
     fn mmap_sync_page(
@@ -5427,8 +5508,10 @@ impl Inode for RamFsInode {
             let valid_len = (state.len() - page_start).min(mm::PAGE_SIZE as u64) as usize;
             if valid_len > 0 {
                 // Keep sparse holes unallocated when syncing an all-zero page.
-                let needs_write =
-                    state.has_page(page_index) || tmp[..valid_len].iter().any(|&b| b != 0);
+                // A tmpfs hole here has already been discarded. A delayed
+                // flush from a retained cache pin must not recreate it.
+                let needs_write = state.has_page(page_index)
+                    || (self.mount_quota.is_none() && tmp[..valid_len].iter().any(|&b| b != 0));
                 if needs_write {
                     let pages_before = state.allocated_pages();
                     state.ensure_pages_allocated(
@@ -7493,6 +7576,46 @@ mod tests {
             .iter()
             .any(|(i, _, n, dt)| *i == l_ino && n == "lnk" && *dt == 10));
         drop((root, fs));
+    }
+
+    #[test]
+    fn tmpfs_shared_fault_charges_sparse_pages_once_and_reuses_released_space() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let fs = RamFs::try_new_tmpfs_with_options(0o1777, 0, 0, Some(65536), Some(4)).unwrap();
+        let file = {
+            let topology = crate::topology::write();
+            let setup = topology.setup(0, 0);
+            fs.create(&fs.root_inode(), "sparse", FileMode::regular(0o600), &setup)
+                .unwrap()
+        };
+        let free = || fs.statfs().unwrap().f_bfree;
+        let fault = |index| {
+            let _guard = file.mmap_fault_lock().unwrap().lock();
+            file.mmap_prepare_fault(index)
+        };
+        file.truncate(1024 * 1024).unwrap();
+        assert_eq!(free(), 16);
+        file.write_at(0, b"x").unwrap();
+        for i in 0..16 {
+            fault(i * 7).unwrap();
+            fault(i * 7).unwrap();
+        }
+        assert_eq!(free(), 0);
+        assert_eq!(fault(1), Err(FsError::NoSpace));
+        assert_eq!(file.write_at(4096, b"x"), Err(FsError::NoSpace));
+        assert_eq!(free(), 0);
+        file.fallocate(3, 0, 4096).unwrap();
+        assert_eq!(free(), 1);
+        fault(1).unwrap();
+        assert_eq!(free(), 0);
+        file.truncate(0).unwrap();
+        assert_eq!(fault(0), Err(FsError::Invalid));
+        assert_eq!(free(), 16);
+        file.truncate(1).unwrap();
+        fault(0).unwrap();
+        assert_eq!(fault(1), Err(FsError::Invalid));
+        assert_eq!(free(), 15);
     }
 
     #[test]

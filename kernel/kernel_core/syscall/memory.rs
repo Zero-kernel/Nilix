@@ -6030,6 +6030,7 @@ pub(super) fn sys_mmap(
         mm_peer_id,
         shared_region,
         lock_future,
+        prefault_shared,
     ) = {
         let mut proc = match held_proc.take() {
             Some(guard) => guard,
@@ -6279,6 +6280,15 @@ pub(super) fn sys_mmap(
             return Ok(base);
         }
 
+        if is_shared
+            && !is_prot_none
+            && file_region
+                .as_ref()
+                .is_some_and(|fr| fr.backing.shared_fault_lock().is_some())
+        {
+            mm.reserve_shared_fault_pt(Some((base, length_aligned)))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
         let shared_region = if is_shared && !is_file {
             let region = crate::fork::SharedAnonRegion::try_new(base, length_aligned, prot)
                 .map_err(|_| SyscallError::ENOMEM)?;
@@ -6418,6 +6428,7 @@ pub(super) fn sys_mmap(
             mm_peer_id,
             shared_region,
             lock_future,
+            shape.populate || (lock_future && !lock_onfault),
         )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
 
@@ -6524,6 +6535,7 @@ pub(super) fn sys_mmap(
                 .map(|frames| (frames, None, None))
             } else if !page_flags.contains(x86_64::structures::paging::PageTableFlags::WRITABLE)
                 && !fr.backing.is_writable()
+                && fr.backing.shared_fault_lock().is_none()
                 && !shape.populate
                 && !lock_future
                 && length_aligned > 2 * 1024 * 1024
@@ -6762,6 +6774,7 @@ pub(super) fn sys_mmap(
         if let Some(sfp) = shared_file_pages {
             if let Some(fr) = mm.file_regions.get_mut(&base) {
                 let _ = fr.set_writable_peer_lease(shared_file_peer_lease);
+                fr.set_demand_paged(sfp.fault_on_access);
                 fr.shared_pages = Some(sfp);
             }
         } else if is_file && is_shared {
@@ -6852,6 +6865,16 @@ pub(super) fn sys_mmap(
     // sync_vm_siblings_add_mmap is no longer needed — all
     // The side-map owns the committed Arc; release this phase-local handle so
     // unmap/exit can observe the precise last-owner transition.
+    // Best-effort prefaulting must follow publication so the normal shared
+    // fault path can validate the VMA and charge only the pages it installs.
+    if prefault_shared
+        && is_shared
+        && file_region
+            .as_ref()
+            .is_some_and(|fr| fr.backing.shared_fault_lock().is_some())
+    {
+        let _ = madvise_populate_range(&mm_arc, pid, base, end, false);
+    }
     drop(shared_region);
     drop(file_region);
 
@@ -8938,13 +8961,15 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                     let Some(fr) = mm.file_regions.get(&region_base).cloned() else {
                         return Err(SyscallError::EFAULT);
                     };
-                    let demand_shared_file = !flags.contains(PageTableFlags::WRITABLE)
+                    let fault_shared_cache = fr.backing.shared_fault_lock().is_some();
+                    let demand_shared_file = !fault_shared_cache
+                        && !flags.contains(PageTableFlags::WRITABLE)
                         && !fr.backing.is_writable()
                         && !entry_copy.is_mlocked()
                         && (mm.mlockall_flags & (MCL_FUTURE as u8)) == 0
                         && fr.backing.mmio_phys_range().is_none()
                         && region_len > 2 * 1024 * 1024;
-                    if demand_shared_file
+                    if (demand_shared_file || fault_shared_cache)
                         && mm
                             .reserve_shared_fault_pt(Some((region_base, region_len)))
                             .is_err()
@@ -9425,7 +9450,13 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                                     if let Some(ref upgraded) = retained_upgraded_sfp {
                                         upgraded.commit_writable();
                                     }
-                                    fr.set_demand_paged(demand_file);
+                                    fr.set_demand_paged(
+                                        demand_file
+                                            || fr
+                                                .shared_pages
+                                                .as_ref()
+                                                .is_some_and(|s| s.fault_on_access),
+                                    );
                                 } else {
                                     fr.set_demand_paged(demand_file);
                                 }
@@ -11207,6 +11238,10 @@ fn sys_mremap_shared_file(
         let old_sfp = Arc::clone(old_sfp_ref);
         let mm_peer_id = mm.peer_mm_id();
         let old_peer_state = fr.peer_state.as_ref().map(Arc::clone);
+        if old_sfp.fault_on_access {
+            mm.reserve_shared_fault_pt(Some((new_base, new_len)))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
 
         // Pre-reserve file_regions + VMA metadata capacity before mutating
         // maps so Phase-3 commit cannot fail or drop `replacement_fr`.
@@ -11484,6 +11519,7 @@ fn sys_mremap_shared_file(
             new_base,
             MmapEntry::from_len_flags(new_len, committed_flags),
         );
+        let fault_on_access = new_sfp.fault_on_access;
         let mut replacement_fr = crate::process::FileMmapRegion::new(
             backing,
             file_offset,
@@ -11491,7 +11527,7 @@ fn sys_mremap_shared_file(
             true,
             new_eof,
             Some(new_sfp),
-            false,
+            fault_on_access,
         );
         replacement_fr.peer_state = old_peer_state;
         let _ = replacement_fr.set_writable_peer_lease(new_peer_lease);
@@ -15500,9 +15536,10 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
                         .try_reserve(1)
                         .map_err(|_| SyscallError::ENOMEM)?;
                     lazy_targets.push((rb, mmap_region_len(re), re.flags()));
-                } else if re.is_file() && !re.is_shared() && !re.is_prot_none() {
+                } else if re.is_file() && !re.is_prot_none() {
                     if let Some(fr) = mm.file_regions.get(&rb) {
-                        if !fr.shared
+                        if (!fr.shared
+                            || fr.shared_pages.as_ref().is_some_and(|s| s.fault_on_access))
                             && fr.is_demand_paged()
                             && fr.backing.mmio_phys_range().is_none()
                         {
@@ -15576,6 +15613,13 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
     let mut file_prev_resident = 0usize;
     if pop_err.is_none() {
         for &(vma_base, vma_len, vma_flags, ref fr) in &file_to_populate {
+            if fr.shared {
+                if let Err(err) = crate::fork::populate_locked_shared_file(&process, vma_base, fr) {
+                    pop_err = Some(err);
+                    break;
+                }
+                continue;
+            }
             let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
                 pflags |= PageTableFlags::WRITABLE;
@@ -15657,7 +15701,9 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             }
             for &(vma_base, _, _, _) in &file_to_populate {
                 if let Some(live_fr) = mm.file_regions.get_mut(&vma_base) {
-                    live_fr.set_demand_paged(false);
+                    if !live_fr.shared {
+                        live_fr.set_demand_paged(false);
+                    }
                 }
             }
             mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
@@ -16064,9 +16110,10 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                             .map_err(|_| SyscallError::ENOMEM)?;
                         lazy_targets.push((rb, re.len(), re.flags()));
                     }
-                } else if !re.is_prot_none() && !re.is_shared() && re.is_file() {
+                } else if !re.is_prot_none() && re.is_file() {
                     if let Some(fr) = mm.file_regions.get(&rb) {
-                        if !fr.shared
+                        if (!fr.shared
+                            || fr.shared_pages.as_ref().is_some_and(|s| s.fault_on_access))
                             && fr.is_demand_paged()
                             && fr.backing.mmio_phys_range().is_none()
                         {
@@ -16152,6 +16199,13 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
     let mut file_prev_resident = 0usize;
     if pop_err.is_none() {
         for &(vma_base, vma_len, vma_flags, ref fr) in &file_to_populate {
+            if fr.shared {
+                if let Err(err) = crate::fork::populate_locked_shared_file(&process, vma_base, fr) {
+                    pop_err = Some(err);
+                    break;
+                }
+                continue;
+            }
             let mut pflags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if (vma_flags & MMAP_REGION_FLAG_PROT_WRITE) != 0 {
                 pflags |= PageTableFlags::WRITABLE;
@@ -16235,7 +16289,9 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         } else {
             for &(rb, _, _, _) in &file_to_populate {
                 if let Some(live_fr) = mm.file_regions.get_mut(&rb) {
-                    live_fr.set_demand_paged(false);
+                    if !live_fr.shared {
+                        live_fr.set_demand_paged(false);
+                    }
                 }
             }
             let mut newly_locked = 0u64;
@@ -16569,7 +16625,7 @@ fn populate_file_shared_pages(
     let total_pages = len / 0x1000;
     let base_file_page = file_offset / 0x1000;
     let writable = page_flags.contains(PageTableFlags::WRITABLE) && backing.is_writable();
-    let mut shared_pages = match crate::process::SharedFilePages::try_new(
+    let shared_pages = match crate::process::SharedFilePages::try_new(
         Arc::clone(backing),
         writable,
         base_file_page,
@@ -16578,6 +16634,11 @@ fn populate_file_shared_pages(
         Ok(sp) => sp,
         Err(err) => return Err((err, vec::Vec::new())),
     };
+    if shared_pages.fault_on_access {
+        return Arc::try_new(shared_pages)
+            .map(|pages| (vec::Vec::new(), pages))
+            .map_err(|_| (SyscallError::ENOMEM, vec::Vec::new()));
+    }
 
     let mut all_pt_frames: vec::Vec<PhysFrame> = vec::Vec::new();
     let mut mapped_prefix_bytes = 0usize;
@@ -16643,7 +16704,7 @@ fn populate_file_shared_pages(
             // `PageTableFlags::DIRTY` on actual Ring-3 stores, which `msync` and
             // teardown harvest into `PAGE_CACHE.mark_dirty`.
             let _ = writable;
-            shared_pages.pages[page_idx] = Some(page_entry);
+            shared_pages.pages[page_idx].call_once(|| page_entry);
             staged_frames[staged_len] = PhysFrame::containing_address(PhysAddr::new(phys as u64));
             staged_vas[staged_len] = base + page_idx * 0x1000;
             staged_len += 1;
@@ -16734,6 +16795,10 @@ fn remap_existing_shared_file_pages(
     const CHUNK: usize = crate::populate::POPULATE_CHUNK_PAGES;
     let total_pages = len / 0x1000;
     let vma_start = file_offset / 0x1000;
+    // Even a retained cache pin needs a fresh storage check after hole punch.
+    if shared_pages.fault_on_access {
+        return Ok(vec::Vec::new());
+    }
     let Some(base_slot_u64) = vma_start.checked_sub(shared_pages.base_file_page) else {
         return Err((SyscallError::EINVAL, vec::Vec::new()));
     };
@@ -16768,7 +16833,11 @@ fn remap_existing_shared_file_pages(
             if file_page_copy_len(file_offset, page_idx, file_size).is_none() {
                 continue;
             }
-            let Some(Some(ref page_entry)) = shared_pages.pages.get(base_slot + page_idx) else {
+            let Some(page_entry) = shared_pages
+                .pages
+                .get(base_slot + page_idx)
+                .and_then(spin::Once::get)
+            else {
                 for idx in 0..staged_len {
                     let _ = crate::fork::PAGE_REF_COUNT
                         .release(staged_frames[idx].start_address().as_u64() as usize);
