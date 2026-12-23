@@ -14936,12 +14936,25 @@ fn verify_vma_coverage(
     start: usize,
     end: usize,
 ) -> Result<(), SyscallError> {
+    match pending_vma_in_range(mm, start, end)? {
+        Some(_) => Err(SyscallError::EBUSY),
+        None => Ok(()),
+    }
+}
+
+/// Return the first transient VMA base, or ENOMEM for a gap encountered
+/// first. A base is only a hint for waiting, never permission to discard.
+fn pending_vma_in_range(
+    mm: &crate::process::MmState,
+    start: usize,
+    end: usize,
+) -> Result<Option<usize>, SyscallError> {
     let mut covered = start;
     if let Some((&pb, &pe)) = mm.mmap_regions.range(..start).next_back() {
         let pend = pb.saturating_add(mmap_region_len(pe));
         if pend > start {
             if pe.has_transient() {
-                return Err(SyscallError::EBUSY);
+                return Ok(Some(pb));
             }
             covered = pend.min(end);
         }
@@ -14951,7 +14964,7 @@ fn verify_vma_coverage(
             return Err(SyscallError::ENOMEM);
         }
         if re.has_transient() {
-            return Err(SyscallError::EBUSY);
+            return Ok(Some(rb));
         }
         let rend = rb.saturating_add(mmap_region_len(re));
         if rend > covered {
@@ -14961,7 +14974,7 @@ fn verify_vma_coverage(
     if covered < end {
         return Err(SyscallError::ENOMEM);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// `madvise(2)` - give advice about use of memory.
@@ -15107,7 +15120,10 @@ pub(super) fn sys_madvise_on_cpu(
     )
 }
 
-const MADVISE_MAX_RETRIES: usize = 128;
+// Bound full range walks separately from cheap probes of one busy VMA.
+// Both budgets are per syscall, including repeated edits at different bases.
+const MADVISE_MAX_RECHECKS: usize = 128;
+const MADVISE_MAX_YIELDS: usize = 4096;
 
 #[cfg(test)]
 #[test]
@@ -15150,13 +15166,13 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
                 let mut mm = mm_arc.try_lock_mut().expect("mm held across reschedule");
                 assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
                 waits += 1;
-                if waits == 2 {
+                if waits == MADVISE_MAX_RECHECKS + 1 {
                     *mm.mmap_regions.get_mut(&base).unwrap() = stable;
                 }
             },
         );
         assert_eq!(result, Ok(0));
-        assert_eq!(waits, 2);
+        assert_eq!(waits, MADVISE_MAX_RECHECKS + 1);
     }
     let advise = |wait: &mut dyn FnMut()| {
         madvise_slow(
@@ -15174,11 +15190,11 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
     assert_eq!(
         advise(&mut || {
             waits += 1;
-            assert!(waits <= MADVISE_MAX_RETRIES);
+            assert!(waits <= MADVISE_MAX_YIELDS);
         }),
         Err(SyscallError::EAGAIN)
     );
-    assert_eq!(waits, MADVISE_MAX_RETRIES);
+    assert_eq!(waits, MADVISE_MAX_YIELDS);
     assert_eq!(
         madvise_slow(
             Arc::clone(&process),
@@ -15216,7 +15232,8 @@ fn madvise_slow(
     mut reschedule: impl FnMut(),
 ) -> SyscallResult {
     let len_aligned = end - addr;
-    let mut retries = MADVISE_MAX_RETRIES;
+    let mut rechecks = MADVISE_MAX_RECHECKS;
+    let mut yields = MADVISE_MAX_YIELDS;
     let (tgid, mm_root_phys, mm_arc, dontneed_targets, _fork_guard, _swap_guard) = loop {
         let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
         let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
@@ -15229,24 +15246,37 @@ fn madvise_slow(
         if mm.fork_in_progress || mm.swap_out_in_progress {
             return Err(SyscallError::EAGAIN);
         }
-        match verify_vma_coverage(&mm, addr, end) {
-            Err(SyscallError::EBUSY) if matches!(advice, MADV_DONTNEED | MADV_DONTNEED_LOCKED) => {
-                // A sibling is editing the VMA with the mm lock dropped.
-                // Yield with no locks or inhibitors held, then revalidate
-                // the entire range before splitting or marking any target.
-                // Bound the wait if the owner cannot make progress.
-                if retries == 0 {
-                    return Err(SyscallError::EAGAIN);
-                }
-                retries -= 1;
-                drop(mm);
-                drop(proc);
-                drop(_swap_inhibit);
-                drop(_fork_inhibit);
-                reschedule();
-                continue;
+        if let Some(base) = pending_vma_in_range(&mm, addr, end)? {
+            if !matches!(advice, MADV_DONTNEED | MADV_DONTNEED_LOCKED) {
+                return Err(SyscallError::EBUSY);
             }
-            result => result?,
+            if rechecks == 0 || yields == 0 || proc.pending_kill.load(AtomicOrdering::Acquire) {
+                return Err(SyscallError::EAGAIN);
+            }
+            rechecks -= 1;
+            drop(mm);
+            drop(proc);
+            drop(_swap_inhibit);
+            drop(_fork_inhibit);
+
+            // A sibling may be updating page tables with the mm lock dropped.
+            // Yield without locks or inhibitors. Poll just its pending entry
+            // so a single long edit does not burn the range-walk budget.
+            while yields > 0 {
+                yields -= 1;
+                reschedule();
+                if mm_arc.try_lock().is_some_and(|state| {
+                    !state
+                        .mmap_regions
+                        .get(&base)
+                        .is_some_and(|entry| entry.has_transient())
+                }) {
+                    break;
+                }
+            }
+            // Reacquire the current mm and repeat coverage, seal and permission
+            // checks even if the old entry disappeared or was replaced.
+            continue;
         }
         if matches!(
             advice,
