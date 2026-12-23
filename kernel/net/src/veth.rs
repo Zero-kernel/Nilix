@@ -83,6 +83,7 @@ pub struct VethLinkSnapshot {
     pub mtu: u32,
     pub tx_packets: u64,
     pub tx_bytes: u64,
+    pub tx_dropped: u64,
     pub rx_packets: u64,
     pub rx_bytes: u64,
     pub addrs: Vec<VethIpv4Addr>,
@@ -138,6 +139,7 @@ struct VethEndpoint {
     addrs: AdmittedVec<VethIpv4Addr>,
     tx_packets: u64,
     tx_bytes: u64,
+    tx_dropped: u64,
     rx_packets: u64,
     rx_bytes: u64,
 }
@@ -199,6 +201,7 @@ impl VethRegistry {
             mtu: ep.mtu,
             tx_packets: ep.tx_packets,
             tx_bytes: ep.tx_bytes,
+            tx_dropped: ep.tx_dropped,
             rx_packets: ep.rx_packets,
             rx_bytes: ep.rx_bytes,
             addrs,
@@ -332,6 +335,7 @@ pub fn create_veth_pair(
         addrs: AdmittedVec::new(HeapClass::NetnsConfig),
         tx_packets: 0,
         tx_bytes: 0,
+        tx_dropped: 0,
         rx_packets: 0,
         rx_bytes: 0,
     };
@@ -347,6 +351,7 @@ pub fn create_veth_pair(
         addrs: AdmittedVec::new(HeapClass::NetnsConfig),
         tx_packets: 0,
         tx_bytes: 0,
+        tx_dropped: 0,
         rx_packets: 0,
         rx_bytes: 0,
     };
@@ -737,6 +742,14 @@ pub fn record_veth_transfer(src_ifindex: u32, peer_ifindex: u32, frame_bytes: us
     if let Some(peer) = reg.endpoints.get_mut(&peer_ifindex) {
         peer.rx_packets = peer.rx_packets.saturating_add(1);
         peer.rx_bytes = peer.rx_bytes.saturating_add(bytes);
+    }
+}
+
+/// Increment TX drop counter on `src_ifindex` when a virtual hop could not be enqueued.
+pub fn record_veth_tx_drop(src_ifindex: u32) {
+    let mut reg = VETH_REGISTRY.write();
+    if let Some(src) = reg.endpoints.get_mut(&src_ifindex) {
+        src.tx_dropped = src.tx_dropped.saturating_add(1);
     }
 }
 

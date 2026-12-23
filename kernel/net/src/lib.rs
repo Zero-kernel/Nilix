@@ -210,10 +210,10 @@ pub use napi::{
     NAPI_STATE_MISSED, NAPI_STATE_SCHED,
 };
 pub use qdisc::{
-    fq_drain_ready_tcp_v4, fq_enqueue_tcp_v4, fq_flow_hash_v4, fq_tx_next_wakeup_ns, fq_tx_stats,
-    FqConfig, FqDequeueItem, FqEnqueueError, FqPacingQdisc, FqPacket, FqStats, FqTxTcpSegment,
-    FQ_DEFAULT_FLOW_PLIMIT, FQ_DEFAULT_HORIZON_NS, FQ_DEFAULT_INITIAL_QUANTUM, FQ_DEFAULT_PLIMIT,
-    FQ_DEFAULT_QUANTUM, FQ_MAX_FLOWS,
+    fq_drain_ready_tcp_v4, fq_enqueue_tcp_v4, fq_flow_available_slots_v4, fq_flow_hash_v4,
+    fq_tx_next_wakeup_ns, fq_tx_stats, FqConfig, FqDequeueItem, FqEnqueueError, FqPacingQdisc,
+    FqPacket, FqStats, FqTxTcpSegment, FQ_DEFAULT_FLOW_PLIMIT, FQ_DEFAULT_HORIZON_NS,
+    FQ_DEFAULT_INITIAL_QUANTUM, FQ_DEFAULT_PLIMIT, FQ_DEFAULT_QUANTUM, FQ_MAX_FLOWS,
 };
 pub use route::{
     mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, FibRcuTable, Ipv4RouteEntry,
@@ -258,8 +258,8 @@ pub use stack::{
     set_root_eth0_flags, set_root_eth0_mtu, set_root_ipv4, set_root_ipv4_and_prefix,
     set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2, transmit_ipv6_multicast_udp,
     transmit_ipv6_multicast_udp_gso, transmit_mld_report, transmit_mld_v1, transmit_prepared_reply,
-    transmit_tcp_batch_opts, transmit_tcp_batch_paced_opts, transmit_tcp_connect,
-    transmit_tcp_connect_opts, transmit_tcp_paced_opts, transmit_tcp_segment,
+    transmit_tcp_batch_opts, transmit_tcp_batch_paced_for_socket, transmit_tcp_batch_paced_opts,
+    transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_paced_opts, transmit_tcp_segment,
     transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_gso_opts,
     transmit_udp_datagram_gso_tos_opts, transmit_udp_datagram_gso_tos_opts_if,
     transmit_udp_datagram_opts, transmit_udp_datagram_tos_opts, transmit_udp_datagram_tos_opts_if,
