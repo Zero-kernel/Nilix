@@ -1609,4 +1609,32 @@ mod tests {
             Err(FsError::Io)
         ));
     }
+
+    #[test]
+    fn test_acct_rejects_userspace_backed_fuse_inode() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let fs = FuseFs::mount(dev.channel(), FuseMountOptions::default()).expect("mount fuse");
+        let fuse_file = fs.get_or_create_inode(7, FileType::Regular).expect("inode");
+        assert!(crate::manager::is_userspace_backed_inode(
+            fuse_file.as_ref()
+        ));
+        drop(fuse_file);
+        drop(dev);
+
+        let ramfs = crate::ramfs::RamFs::try_new().expect("ramfs");
+        let ram_root = ramfs.root_inode();
+        let ram_file = ramfs
+            .create(
+                &ram_root,
+                "pacct",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs file");
+        assert!(!crate::manager::is_userspace_backed_inode(
+            ram_file.as_ref()
+        ));
+    }
 }

@@ -6,9 +6,12 @@
 //! # Performance & Lock Discipline
 //! - `ACCT_ACTIVE` atomic fast-path guarantees zero lock acquisition and zero
 //!   overhead on process exit when accounting is disabled.
-//! - `ACCT_STATE` is never held across VFS I/O: callers clone the `Arc` target
-//!   descriptor under `ACCT_STATE`, drop the lock, and append via the VFS
-//!   callback outside all spinlocks.
+//! - Process exit (`record_process_exit`) never performs VFS I/O and never
+//!   sleeps while the caller is already in `Zombie` state: it enqueues the
+//!   64-byte record into a fixed-size ring buffer (`ACCT_QUEUE`) and schedules
+//!   a single asynchronous workqueue drainer (`acct_drain_work`).
+//! - At most one drainer owns `drainer_active` at a time, serializing 64-byte
+//!   appends without holding ANY spinlock across VFS I/O.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +19,11 @@ use spin::Mutex;
 
 use crate::process::{FileDescriptor, ProcessId};
 use crate::syscall::SyscallError;
+
+/// Maximum number of 64-byte `acct_v3` records buffered between process exit
+/// and asynchronous workqueue writeback. Fixed capacity avoids allocation on
+/// the exit path and bounds memory even under rapid exit storms.
+pub const ACCT_RING_CAP: usize = 256;
 
 /// Linux `ACCT_VERSION` for `struct acct_v3` (64 bytes).
 pub const ACCT_VERSION_V3: u8 = 3;
@@ -44,12 +52,66 @@ pub struct VfsAcctCallbacks {
     pub append: fn(&FileDescriptor, &[u8]) -> Result<usize, SyscallError>,
 }
 
+struct AcctPendingEntry {
+    target: Arc<FileDescriptor>,
+    record: [u8; 64],
+}
+
+struct AcctQueue {
+    entries: [Option<AcctPendingEntry>; ACCT_RING_CAP],
+    head: usize,
+    len: usize,
+    /// True while one workqueue item or explicit flusher owns draining the
+    /// ring. Guarantees at most one concurrent writer so 64-byte records never
+    /// interleave, without holding any spinlock across VFS I/O.
+    drainer_active: bool,
+    /// Number of exit records dropped because the bounded ring was full.
+    dropped: u64,
+}
+
+impl AcctQueue {
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; ACCT_RING_CAP],
+            head: 0,
+            len: 0,
+            drainer_active: false,
+            dropped: 0,
+        }
+    }
+
+    /// Push one entry into the bounded ring, returning `Err(target)` if full
+    /// so the caller drops the `Arc<FileDescriptor>` outside `ACCT_QUEUE`.
+    fn push(
+        &mut self,
+        target: Arc<FileDescriptor>,
+        record: [u8; 64],
+    ) -> Result<(), Arc<FileDescriptor>> {
+        if self.len >= ACCT_RING_CAP {
+            self.dropped = self.dropped.saturating_add(1);
+            return Err(target);
+        }
+        let tail = (self.head + self.len) % ACCT_RING_CAP;
+        self.entries[tail] = Some(AcctPendingEntry { target, record });
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<AcctPendingEntry> {
+        if self.len == 0 {
+            return None;
+        }
+        let entry = self.entries[self.head].take();
+        self.head = (self.head + 1) % ACCT_RING_CAP;
+        self.len -= 1;
+        entry
+    }
+}
+
 static VFS_ACCT_CALLBACKS: spin::Once<VfsAcctCallbacks> = spin::Once::new();
 static ACCT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACCT_TARGET: Mutex<Option<Arc<FileDescriptor>>> = Mutex::new(None);
-/// Serializes appends to the active accounting file so concurrent exiting
-/// processes never interleave partial 64-byte records.
-static ACCT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static ACCT_QUEUE: Mutex<AcctQueue> = Mutex::new(AcctQueue::new());
 
 /// Register VFS callbacks for BSD process accounting during VFS initialization.
 pub fn register_vfs_acct_callbacks(callbacks: VfsAcctCallbacks) {
@@ -59,6 +121,12 @@ pub fn register_vfs_acct_callbacks(callbacks: VfsAcctCallbacks) {
 #[inline]
 pub fn is_active() -> bool {
     ACCT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Number of accounting records dropped due to ring saturation.
+#[inline]
+pub fn dropped_records() -> u64 {
+    ACCT_QUEUE.lock().dropped
 }
 
 /// Linux `comp_t` 16-bit base-8 floating-point encoder (3-bit exponent, 13-bit mantissa).
@@ -160,11 +228,96 @@ pub fn enable_acct(path: &str) -> Result<(), SyscallError> {
     Ok(())
 }
 
-/// Disable BSD process accounting and release any active accounting file.
+/// Disable BSD process accounting, flush queued records from process context,
+/// and release any active accounting file.
 pub fn disable_acct() {
     ACCT_ACTIVE.store(false, Ordering::Release);
     let old = ACCT_TARGET.lock().take();
     drop(old);
+    flush_pending();
+}
+
+/// Drain all queued accounting records while the caller already holds logical
+/// ownership of `drainer_active == true`. No accounting spinlock is held while
+/// invoking `append_fn`.
+fn drain_ring_as_owner_with<F>(mut append_fn: F)
+where
+    F: FnMut(&FileDescriptor, &[u8]),
+{
+    loop {
+        let entry = {
+            let mut q = ACCT_QUEUE.lock();
+            match q.pop() {
+                Some(entry) => entry,
+                None => {
+                    q.drainer_active = false;
+                    return;
+                }
+            }
+        };
+        // Strictly outside ACCT_QUEUE and ACCT_TARGET.
+        append_fn(&entry.target, &entry.record);
+        drop(entry);
+    }
+}
+
+/// Workqueue callback that drains queued `acct_v3` records from a sleepable
+/// kernel worker thread.
+fn acct_drain_work(_arg: usize) {
+    drain_ring_as_owner_with(|target, raw| {
+        if let Some(cbs) = VFS_ACCT_CALLBACKS.get() {
+            let _ = (cbs.append)(target, raw);
+        }
+    });
+}
+
+/// Enqueue one record and return whether the caller claimed `drainer_active`
+/// and must schedule `acct_drain_work`.
+fn enqueue_record(target: Arc<FileDescriptor>, raw: [u8; 64]) -> bool {
+    let (overflow_target, need_schedule) = {
+        let mut q = ACCT_QUEUE.lock();
+        let overflow_target = q.push(target, raw).err();
+        let need_schedule = if !q.drainer_active && q.len > 0 {
+            q.drainer_active = true;
+            true
+        } else {
+            false
+        };
+        (overflow_target, need_schedule)
+    };
+    // Drop any rejected target Arc strictly outside ACCT_QUEUE.
+    drop(overflow_target);
+    need_schedule
+}
+
+/// Flush any queued accounting records synchronously from normal sleepable
+/// process context (never called from the Zombie exit path).
+pub fn flush_pending() {
+    loop {
+        let claimed = {
+            let mut q = ACCT_QUEUE.lock();
+            if q.len == 0 && !q.drainer_active {
+                return;
+            }
+            if !q.drainer_active {
+                q.drainer_active = true;
+                true
+            } else {
+                false
+            }
+        };
+        if claimed {
+            acct_drain_work(0);
+            return;
+        }
+        if crate::process::current_pid()
+            .and_then(crate::process::get_process)
+            .is_some_and(|p| p.lock().pending_kill.load(Ordering::Acquire))
+        {
+            return;
+        }
+        crate::scheduler_hook::cond_resched();
+    }
 }
 
 /// Snapshot metadata needed to emit a 64-byte `acct_v3` record on process exit.
@@ -181,15 +334,16 @@ pub struct AcctExitInfo {
     pub comm: [u8; 16],
 }
 
-/// Append an `acct_v3` record to the active accounting file when accounting is
-/// enabled. Runs strictly outside process/table spinlocks.
+/// Queue an `acct_v3` record for asynchronous writeback when accounting is
+/// enabled. Never performs VFS I/O, never allocates, and never sleeps on the
+/// Zombie exit path.
 pub fn record_process_exit(info: &AcctExitInfo) {
     if !is_active() {
         return;
     }
-    let Some(cbs) = VFS_ACCT_CALLBACKS.get() else {
+    if VFS_ACCT_CALLBACKS.get().is_none() {
         return;
-    };
+    }
     let target = {
         let slot = ACCT_TARGET.lock();
         slot.as_ref().cloned()
@@ -227,13 +381,59 @@ pub fn record_process_exit(info: &AcctExitInfo) {
         ac_comm: info.comm,
     };
     let raw = record.to_bytes();
-    let _write_guard = ACCT_WRITE_LOCK.lock();
-    let _ = (cbs.append)(&target, &raw);
+    if enqueue_record(target, raw) {
+        let scheduled = crate::workqueue::system_unbound_wq()
+            .or_else(crate::workqueue::system_wq)
+            .is_some_and(|wq| wq.queue_work(acct_drain_work, 0).is_ok());
+        if !scheduled {
+            // Release drainer ownership so a later exit or `flush_pending()`
+            // can retry without ever running VFS I/O inline on Zombie exit.
+            ACCT_QUEUE.lock().drainer_active = false;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
+    use core::any::Any;
+
+    static ACCT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DummyAcctFile;
+
+    impl crate::process::FileOps for DummyAcctFile {
+        fn clone_box(&self) -> Result<FileDescriptor, ()> {
+            FileDescriptor::try_new(DummyAcctFile, mm::HeapClass::Vfs)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn type_name(&self) -> &'static str {
+            "DummyAcctFile"
+        }
+    }
+
+    fn make_dummy_target() -> Arc<FileDescriptor> {
+        let fd = FileDescriptor::try_new(DummyAcctFile, mm::HeapClass::Vfs).expect("dummy fd");
+        Arc::new(fd)
+    }
+
+    fn reset_test_queue() {
+        let mut q = ACCT_QUEUE.lock();
+        while q.pop().is_some() {}
+        q.head = 0;
+        q.len = 0;
+        q.drainer_active = false;
+        q.dropped = 0;
+    }
 
     #[test]
     fn comp_t_and_acct_v3_layout() {
@@ -272,5 +472,71 @@ mod tests {
         assert_eq!(bytes[1], 3);
         assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 42);
         assert_eq!(&bytes[48..52], b"init");
+    }
+
+    #[test]
+    fn acct_queue_drains_without_holding_locks_and_allows_concurrent_enqueue() {
+        let _guard = ACCT_TEST_LOCK.lock();
+        reset_test_queue();
+
+        let target = make_dummy_target();
+        let mut r1 = [0u8; 64];
+        r1[16..20].copy_from_slice(&101u32.to_le_bytes());
+        let mut r2 = [0u8; 64];
+        r2[16..20].copy_from_slice(&202u32.to_le_bytes());
+
+        // First enqueue claims the single drainer slot.
+        assert!(enqueue_record(Arc::clone(&target), r1));
+
+        let mut seen_pids = Vec::new();
+        let target_for_cb = Arc::clone(&target);
+        drain_ring_as_owner_with(|_fd, raw| {
+            // Regression check: NO accounting lock may be held during VFS append.
+            assert!(!ACCT_TARGET.is_locked());
+            assert!(!ACCT_QUEUE.is_locked());
+
+            let pid = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+            seen_pids.push(pid);
+
+            // Simulate another process exiting concurrently while the first
+            // append is in flight: must enqueue without spinning or scheduling
+            // a duplicate drainer.
+            if pid == 101 {
+                assert!(!enqueue_record(Arc::clone(&target_for_cb), r2));
+            }
+        });
+
+        assert_eq!(seen_pids, [101, 202]);
+        let q = ACCT_QUEUE.lock();
+        assert_eq!(q.len, 0);
+        assert!(!q.drainer_active);
+        assert_eq!(q.dropped, 0);
+    }
+
+    #[test]
+    fn acct_queue_enforces_fixed_ring_bound_and_counts_drops() {
+        let _guard = ACCT_TEST_LOCK.lock();
+        reset_test_queue();
+
+        let target = make_dummy_target();
+        let overflow = 5usize;
+        for i in 0..(ACCT_RING_CAP + overflow) {
+            let mut rec = [0u8; 64];
+            rec[16..20].copy_from_slice(&(i as u32).to_le_bytes());
+            let claimed = enqueue_record(Arc::clone(&target), rec);
+            assert_eq!(claimed, i == 0);
+        }
+
+        assert_eq!(dropped_records(), overflow as u64);
+        let mut drained = Vec::new();
+        drain_ring_as_owner_with(|_fd, raw| {
+            assert!(!ACCT_QUEUE.is_locked());
+            drained.push(u32::from_le_bytes(raw[16..20].try_into().unwrap()));
+        });
+
+        assert_eq!(drained.len(), ACCT_RING_CAP);
+        assert_eq!(drained[0], 0);
+        assert_eq!(drained[ACCT_RING_CAP - 1], (ACCT_RING_CAP - 1) as u32);
+        assert!(!ACCT_QUEUE.lock().drainer_active);
     }
 }
