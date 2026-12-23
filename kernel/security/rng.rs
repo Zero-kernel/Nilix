@@ -27,7 +27,7 @@
 //! ```
 
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::fips::FipsState;
@@ -52,6 +52,14 @@ pub enum RngError {
 /// Maximum bytes to generate before reseeding
 const RESEED_INTERVAL: u64 = 1024 * 1024; // 1MB
 
+/// Maximum wall/monotonic age of a per-CPU CSPRNG slot before forced reseed (60 s).
+const RESEED_MAX_AGE_NS: u64 = 60 * 1_000_000_000;
+
+/// Number of raw 64-bit samples drawn during startup and per-CPU hardware RNG
+/// health probes (catches stuck-zero, stuck-all-ones, constant, and alternating
+/// hardware outputs).
+const RAW_SOURCE_HEALTH_SAMPLES: usize = 8;
+
 /// Maximum bytes to generate per lock acquisition.
 ///
 /// `GLOBAL_RNG` is a global spin-mutex; holding it across large buffers (up to
@@ -74,12 +82,351 @@ impl PerCpuRngSlot {
     }
 }
 
+/// Cache-line-aligned per-CPU continuous repetition-count tracker for raw
+/// RDSEED and RDRAND outputs (lock-free and IRQ/panic safe).
+#[repr(align(64))]
+struct PerCpuRawWordState {
+    last_rdseed: AtomicU64,
+    last_rdrand: AtomicU64,
+}
+
+impl PerCpuRawWordState {
+    const fn new() -> Self {
+        Self {
+            last_rdseed: AtomicU64::new(0),
+            last_rdrand: AtomicU64::new(0),
+        }
+    }
+}
+
 /// Per-CPU ChaCha20 CSPRNG instances, lazily seeded from hardware entropy per CPU.
 static PER_CPU_RNG: [PerCpuRngSlot; cpu_local::MAX_CPUS] =
     [const { PerCpuRngSlot::new() }; cpu_local::MAX_CPUS];
 
-/// Lock-free readiness flag published after [`init_global`] seeds the BSP slot.
+/// Per-CPU last accepted raw hardware RNG words for continuous repetition checks.
+static PER_CPU_RAW_WORDS: [PerCpuRawWordState; cpu_local::MAX_CPUS] =
+    [const { PerCpuRawWordState::new() }; cpu_local::MAX_CPUS];
+
+/// Lock-free readiness flag published after [`init_global`] validates at least
+/// one hardware source and seeds the BSP slot.
 static RNG_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Global reseed generation bumped on VM-clone / VMGENID / resume events to
+/// force immediate discard of pre-snapshot buffered keystream and reseed on
+/// every CPU slot.
+static RESEED_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Registered monotonic nanosecond clock callback (`fn() -> u64`) for the
+/// 60-second time-based reseed policy and backwards clock-jump detection.
+static MONOTONIC_NS_CLOCK: AtomicUsize = AtomicUsize::new(0);
+
+/// Boot-time independent entropy accumulator (mixed from `BootInfo`, UEFI
+/// layout, KASLR provenance, and boot TSC) folded into every seed and reseed.
+static BOOT_ENTROPY: [AtomicU64; 4] = [
+    AtomicU64::new(0x243F_6A88_85A3_08D3),
+    AtomicU64::new(0x1319_8A2E_0370_7344),
+    AtomicU64::new(0xA409_3822_299F_31D0),
+    AtomicU64::new(0x082E_FA98_EC4E_6C89),
+];
+
+/// Register a monotonic nanosecond clock provider for time-based CSPRNG
+/// reseeding (every 60 s) and backwards clock-jump detection.
+pub fn register_monotonic_ns_clock(provider: fn() -> u64) {
+    MONOTONIC_NS_CLOCK.store(provider as usize, Ordering::Release);
+}
+
+#[inline]
+fn monotonic_ns_now() -> u64 {
+    let ptr = MONOTONIC_NS_CLOCK.load(Ordering::Acquire);
+    if ptr == 0 {
+        return 0;
+    }
+    // SAFETY: `register_monotonic_ns_clock` only stores valid `fn() -> u64` pointers.
+    let f: fn() -> u64 = unsafe { core::mem::transmute(ptr) };
+    f()
+}
+
+/// Bump the global CSPRNG reseed generation (e.g., on ACPI VMGENID
+/// notification or VM suspend/resume). Every CPU slot whose `last_generation`
+/// differs discards any buffered bytes and reseeds before serving output.
+pub fn bump_reseed_generation() -> u64 {
+    RESEED_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
+}
+
+/// Query the current global CSPRNG reseed generation.
+#[inline]
+pub fn reseed_generation() -> u64 {
+    RESEED_GENERATION.load(Ordering::Acquire)
+}
+
+#[inline]
+fn splitmix64_mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Fold caller-provided independent boot entropy (such as `BootInfo` fields,
+/// UEFI/EFI RNG seed, memory map metadata, or KASLR provenance) into the
+/// 256-bit boot entropy pool mixed into every CSPRNG seed and reseed.
+pub fn mix_boot_entropy(data: &[u8]) {
+    let tsc = read_tsc();
+    let mut acc = splitmix64_mix(tsc ^ (data.len() as u64));
+    for (idx, chunk) in data.chunks(8).enumerate() {
+        let mut word_bytes = [0u8; 8];
+        word_bytes[..chunk.len()].copy_from_slice(chunk);
+        let word = u64::from_le_bytes(word_bytes);
+        acc = splitmix64_mix(acc ^ word ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let lane = idx & 3;
+        BOOT_ENTROPY[lane].fetch_xor(acc, Ordering::AcqRel);
+    }
+    BOOT_ENTROPY[3].fetch_xor(splitmix64_mix(acc ^ read_tsc()), Ordering::AcqRel);
+}
+
+#[inline]
+fn snapshot_boot_entropy() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, slot) in BOOT_ENTROPY.iter().enumerate() {
+        let w = slot.load(Ordering::Acquire);
+        out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+#[inline]
+fn read_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// Validate an 8-word raw hardware entropy probe.
+///
+/// Rejects stuck-zero (`0`), stuck-all-ones (`u64::MAX`, e.g. faulty Ryzen 3000
+/// / Cyan Skillfish firmware), constant values, and alternating/repeating cycles.
+#[inline]
+pub(crate) fn validate_raw_health_samples(samples: &[u64; RAW_SOURCE_HEALTH_SAMPLES]) -> bool {
+    for (i, &w) in samples.iter().enumerate() {
+        if w == 0 || w == u64::MAX {
+            return false;
+        }
+        for &other in &samples[i + 1..] {
+            if w == other {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Draw `RAW_SOURCE_HEALTH_SAMPLES` (8) consecutive words from a raw hardware
+/// entropy source and reject it if any sample is `0`, `u64::MAX`, or repeats.
+pub(crate) fn probe_raw_source<F>(mut draw: F) -> Result<[u64; RAW_SOURCE_HEALTH_SAMPLES], RngError>
+where
+    F: FnMut() -> Result<u64, RngError>,
+{
+    let mut samples = [0u64; RAW_SOURCE_HEALTH_SAMPLES];
+    for slot in samples.iter_mut() {
+        *slot = draw()?;
+    }
+    if !validate_raw_health_samples(&samples) {
+        for slot in samples.iter_mut() {
+            unsafe { core::ptr::write_volatile(slot, 0) };
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        return Err(RngError::InsufficientEntropy);
+    }
+    Ok(samples)
+}
+
+/// Continuous repetition-count and alternating-pattern detector (NIST SP 800-90B
+/// style) for raw 64-bit hardware RNG draws.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawWordTracker {
+    last_word: u64,
+    prev_word: u64,
+    initialized: bool,
+    alt_hits: u8,
+}
+
+impl RawWordTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_word: 0,
+            prev_word: 0,
+            initialized: false,
+            alt_hits: 0,
+        }
+    }
+
+    /// Returns `true` iff `word` is non-degenerate and does not repeat the
+    /// previous sample or lock into an alternating 2-cycle (`A, B, A, B`).
+    pub(crate) fn accept(&mut self, word: u64) -> bool {
+        if word == 0 || word == u64::MAX {
+            return false;
+        }
+        if self.initialized {
+            if word == self.last_word {
+                return false;
+            }
+            if word == self.prev_word {
+                self.alt_hits = self.alt_hits.saturating_add(1);
+                if self.alt_hits >= 2 {
+                    return false;
+                }
+            } else {
+                self.alt_hits = 0;
+            }
+        }
+        self.prev_word = self.last_word;
+        self.last_word = word;
+        self.initialized = true;
+        true
+    }
+}
+
+/// Cryptographically diffuse hardware entropy, independent boot entropy, TSC,
+/// monotonic time, CPU ID, and reseed generation into a 256-bit ChaCha20 key
+/// and 96-bit nonce using two 20-round ChaCha20 block mixing passes.
+fn derive_mixed_seed(
+    hw_primary: &[u8; 44],
+    hw_extra: &[u8; 16],
+    boot_entropy: &[u8; 32],
+    tsc_before: u64,
+    tsc_after: u64,
+    mono_ns: u64,
+    cpu_id: usize,
+    reseed_gen: u64,
+) -> ([u8; 32], [u8; 12]) {
+    let mut st0 = [0u32; 16];
+    st0[0..4].copy_from_slice(&ChaCha20Rng::CONSTANTS);
+    for i in 0..8 {
+        let hw_w = u32::from_le_bytes([
+            hw_primary[i * 4],
+            hw_primary[i * 4 + 1],
+            hw_primary[i * 4 + 2],
+            hw_primary[i * 4 + 3],
+        ]);
+        let boot_w = u32::from_le_bytes([
+            boot_entropy[i * 4],
+            boot_entropy[i * 4 + 1],
+            boot_entropy[i * 4 + 2],
+            boot_entropy[i * 4 + 3],
+        ]);
+        st0[4 + i] = hw_w ^ boot_w;
+    }
+    st0[12] = (tsc_before as u32) ^ (reseed_gen as u32);
+    st0[13] = ((tsc_before >> 32) as u32) ^ (cpu_id as u32);
+    st0[14] = (mono_ns as u32)
+        ^ u32::from_le_bytes([
+            hw_primary[32],
+            hw_primary[33],
+            hw_primary[34],
+            hw_primary[35],
+        ]);
+    st0[15] = ((mono_ns >> 32) as u32)
+        ^ u32::from_le_bytes([
+            hw_primary[36],
+            hw_primary[37],
+            hw_primary[38],
+            hw_primary[39],
+        ]);
+
+    let mut out0 = ChaCha20Rng::chacha20_block(&st0);
+
+    // Second pass absorbs `hw_extra`, remaining 4 bytes of `hw_primary`,
+    // `tsc_after`, and `reseed_gen` high bits with full 20-round diffusion.
+    let mut st1 = [0u32; 16];
+    st1[0..4].copy_from_slice(&ChaCha20Rng::CONSTANTS);
+    for i in 0..8 {
+        st1[4 + i] = out0[i] ^ out0[8 + i];
+    }
+    for i in 0..4 {
+        let extra_w = u32::from_le_bytes([
+            hw_extra[i * 4],
+            hw_extra[i * 4 + 1],
+            hw_extra[i * 4 + 2],
+            hw_extra[i * 4 + 3],
+        ]);
+        st1[4 + i] ^= extra_w;
+    }
+    st1[12] = (tsc_after as u32)
+        ^ u32::from_le_bytes([
+            hw_primary[40],
+            hw_primary[41],
+            hw_primary[42],
+            hw_primary[43],
+        ]);
+    st1[13] = ((tsc_after >> 32) as u32) ^ ((reseed_gen >> 32) as u32);
+    st1[14] = out0[14] ^ (cpu_id as u32).rotate_left(13);
+    st1[15] = out0[15] ^ 0x5A5A_A5A5;
+
+    let mut out1 = ChaCha20Rng::chacha20_block(&st1);
+
+    let mut key = [0u8; 32];
+    let mut nonce = [0u8; 12];
+    ChaCha20Rng::write_words_to_bytes(&out1[0..8], &mut key);
+    ChaCha20Rng::write_words_to_bytes(&out1[8..11], &mut nonce);
+
+    for w in st0.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    for w in out0.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    for w in st1.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    for w in out1.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+
+    (key, nonce)
+}
+
+/// Derive a 32-byte mixed reseed block combining 32 bytes of fresh hardware
+/// entropy with independent boot entropy, TSC, monotonic time, CPU ID, and
+/// global reseed generation.
+fn derive_reseed_block(
+    hw_seed: &[u8; 32],
+    tsc: u64,
+    mono_ns: u64,
+    cpu_id: usize,
+    reseed_gen: u64,
+) -> [u8; 32] {
+    let mut hw_primary = [0u8; 44];
+    hw_primary[..32].copy_from_slice(hw_seed);
+    hw_primary[32..40].copy_from_slice(&tsc.to_le_bytes());
+    hw_primary[40..44].copy_from_slice(&(cpu_id as u32).to_le_bytes());
+    let mut hw_extra = [0u8; 16];
+    hw_extra[..8].copy_from_slice(&mono_ns.to_le_bytes());
+    hw_extra[8..16].copy_from_slice(&reseed_gen.to_le_bytes());
+    let mut boot = snapshot_boot_entropy();
+    let (key, mut nonce) = derive_mixed_seed(
+        &hw_primary,
+        &hw_extra,
+        &boot,
+        tsc,
+        read_tsc(),
+        mono_ns,
+        cpu_id,
+        reseed_gen,
+    );
+    explicit_bzero(&mut hw_primary);
+    explicit_bzero(&mut hw_extra);
+    explicit_bzero(&mut boot);
+    explicit_bzero(&mut nonce);
+    key
+}
 
 /// Execute `f` with hardware interrupts masked on bare metal so acquiring a
 /// per-CPU RNG slot can never self-deadlock against an IRQ handler on the same CPU.
@@ -101,35 +448,119 @@ fn current_rng_slot() -> &'static PerCpuRngSlot {
     &PER_CPU_RNG[cpu]
 }
 
-/// Seed a fresh `ChaCha20Rng` from hardware entropy without holding any lock.
+/// Probe the currently advertised hardware RNG sources on the calling CPU,
+/// clearing any stuck/failing capability bit in `HW_RNG_CAPS`, and return
+/// verified hardware seed material if at least one source passes the 8-word
+/// health check.
+fn health_probe_hw_sources() -> Result<[u8; 64], RngError> {
+    let mut caps = probe_hw_rng_caps();
+    let had_any = (caps & (HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND)) != 0;
+    if !had_any {
+        return Err(RngError::RdRandUnsupported);
+    }
+
+    let mut combined = [0u8; 64];
+    let mut any_healthy = false;
+
+    if (caps & HW_RNG_CAP_RDSEED) != 0 {
+        match probe_raw_source(rdseed64) {
+            Ok(mut samples) => {
+                any_healthy = true;
+                for (i, w) in samples.iter().enumerate() {
+                    let bytes = w.to_le_bytes();
+                    for j in 0..8 {
+                        combined[i * 8 + j] ^= bytes[j];
+                    }
+                }
+                for w in samples.iter_mut() {
+                    unsafe { core::ptr::write_volatile(w, 0) };
+                }
+            }
+            Err(_) => {
+                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                caps &= !HW_RNG_CAP_RDSEED;
+            }
+        }
+    }
+
+    if (caps & HW_RNG_CAP_RDRAND) != 0 {
+        match probe_raw_source(rdrand64) {
+            Ok(mut samples) => {
+                any_healthy = true;
+                for (i, w) in samples.iter().enumerate() {
+                    let bytes = w.to_le_bytes();
+                    for j in 0..8 {
+                        combined[i * 8 + j] ^= bytes[j];
+                    }
+                }
+                for w in samples.iter_mut() {
+                    unsafe { core::ptr::write_volatile(w, 0) };
+                }
+            }
+            Err(_) => {
+                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+            }
+        }
+    }
+
+    if !any_healthy {
+        explicit_bzero(&mut combined);
+        return Err(RngError::InsufficientEntropy);
+    }
+
+    Ok(combined)
+}
+
+/// Seed a fresh `ChaCha20Rng` from health-checked hardware entropy mixed with
+/// independent boot entropy, TSC, monotonic time, CPU ID, and global reseed
+/// generation without holding any lock.
 fn seed_new_chacha20() -> Result<ChaCha20Rng, RngError> {
+    let tsc_before = read_tsc();
+    let gen = reseed_generation();
+    let now_ns = monotonic_ns_now();
+    let cpu_id = cpu_local::current_cpu_id();
+
+    let mut probe_bytes = health_probe_hw_sources()?;
     let mut seed = [0u8; 44];
     if let Err(err) = fill_entropy(&mut seed) {
+        explicit_bzero(&mut probe_bytes);
         explicit_bzero(&mut seed);
         return Err(err);
     }
+    for i in 0..44 {
+        seed[i] ^= probe_bytes[i];
+    }
 
-    let mut key = [0u8; 32];
-    let mut nonce = [0u8; 12];
-    key.copy_from_slice(&seed[0..32]);
-    nonce.copy_from_slice(&seed[32..44]);
-
-    let mut rng = ChaCha20Rng::new(&key, &nonce);
-
-    // Clear seed/key/nonce BEFORE second entropy call so they don't remain on
-    // stack if `fill_entropy` fails below.
-    explicit_bzero(&mut seed);
-    explicit_bzero(&mut key);
-    explicit_bzero(&mut nonce);
-
-    // Mix in additional entropy for defense in depth.
     let mut extra = [0u8; 16];
     if let Err(err) = fill_entropy(&mut extra) {
+        explicit_bzero(&mut probe_bytes);
+        explicit_bzero(&mut seed);
         explicit_bzero(&mut extra);
         return Err(err);
     }
-    rng.mix_in(&extra);
+    for i in 0..16 {
+        extra[i] ^= probe_bytes[44 + i];
+    }
+
+    let mut boot = snapshot_boot_entropy();
+    for i in 0..4 {
+        boot[i] ^= probe_bytes[60 + i];
+    }
+    let tsc_after = read_tsc();
+    let (mut key, mut nonce) = derive_mixed_seed(
+        &seed, &extra, &boot, tsc_before, tsc_after, now_ns, cpu_id, gen,
+    );
+
+    let mut rng = ChaCha20Rng::new(&key, &nonce);
+    rng.last_generation = gen;
+    rng.last_reseed_ns = now_ns;
+
+    explicit_bzero(&mut probe_bytes);
+    explicit_bzero(&mut seed);
     explicit_bzero(&mut extra);
+    explicit_bzero(&mut boot);
+    explicit_bzero(&mut key);
+    explicit_bzero(&mut nonce);
 
     Ok(rng)
 }
@@ -137,19 +568,21 @@ fn seed_new_chacha20() -> Result<ChaCha20Rng, RngError> {
 /// Initialize the global RNG
 ///
 /// This function:
-/// 1. Checks for hardware RNG support (RDRAND/RDSEED)
-/// 2. Seeds the boot CPU's ChaCha20 CSPRNG from hardware entropy
-/// 3. Marks the per-CPU CSPRNG pool ready (APs lazily seed their own slots)
+/// 1. Probes hardware RNG sources (RDSEED/RDRAND) with an 8-word stuck-value
+///    health check, disabling any faulty source bit in `HW_RNG_CAPS`
+/// 2. Seeds the boot CPU's ChaCha20 CSPRNG by mixing verified hardware entropy
+///    with boot entropy, TSC, monotonic time, and reseed generation
+/// 3. Marks the per-CPU CSPRNG pool ready ONLY after health validation passes
 ///
 /// # Returns
 ///
-/// `Ok(())` on success, `Err(RngError)` if hardware RNG is unavailable
+/// `Ok(())` on success, `Err(RngError)` if hardware RNG is unavailable or stuck
 ///
 /// # Security Note
 ///
 /// This function should be called early in boot, after CPU feature detection.
 pub fn init_global() -> Result<(), RngError> {
-    if !rdrand_supported() {
+    if !rdrand_supported() && !rdseed_supported() {
         return Err(RngError::RdRandUnsupported);
     }
 
@@ -222,21 +655,36 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
 
         let end = (offset + RNG_FILL_CHUNK_SIZE).min(out.len());
         let chunk = &mut out[offset..end];
+        let gen = reseed_generation();
+        let now_ns = monotonic_ns_now();
+        let cpu_id = cpu_local::current_cpu_id();
+        // Interim VM-clone defence: mix a fresh health-checked hardware word
+        // at the start of every request (discarding any pre-snapshot buffer)
+        // so restored snapshots diverge immediately even without VMGENID.
+        let fresh_word = if offset == 0 {
+            draw_fresh_hw_word().ok()
+        } else {
+            None
+        };
 
         // Fast path: try the current CPU's slot under IRQ masking.
         let needs_seed = with_rng_irqs_disabled(|| {
             let slot = current_rng_slot();
             let mut guard = slot.rng.lock();
             if let Some(rng) = guard.as_mut() {
-                if rng.bytes_generated >= RESEED_INTERVAL {
-                    let mut seed = [0u8; 32];
-                    if fill_entropy(&mut seed).is_ok() {
-                        rng.bytes_generated = 0;
-                        rng.mix_in(&seed);
+                if rng.needs_reseed(gen, now_ns) {
+                    let mut hw_seed = [0u8; 32];
+                    if fill_entropy(&mut hw_seed).is_ok() {
+                        let mut mixed =
+                            derive_reseed_block(&hw_seed, read_tsc(), now_ns, cpu_id, gen);
+                        rng.reseed(&mixed, gen, now_ns);
+                        explicit_bzero(&mut mixed);
                     }
-                    explicit_bzero(&mut seed);
+                    explicit_bzero(&mut hw_seed);
+                    rng.fill_bytes(chunk);
+                } else {
+                    rng.fill_bytes_with_fresh_word(chunk, fresh_word);
                 }
-                rng.fill_bytes(chunk);
                 false
             } else {
                 true
@@ -250,7 +698,7 @@ pub fn fill_random(out: &mut [u8]) -> Result<(), RngError> {
                 let slot = current_rng_slot();
                 let mut guard = slot.rng.lock();
                 let rng = guard.get_or_insert(fresh);
-                rng.fill_bytes(chunk);
+                rng.fill_bytes_with_fresh_word(chunk, fresh_word);
             });
         }
 
@@ -274,19 +722,27 @@ pub fn try_fill_random(out: &mut [u8]) -> Result<(), RngError> {
     };
 
     if RNG_INITIALIZED.load(Ordering::Acquire) {
+        let gen = reseed_generation();
+        let now_ns = monotonic_ns_now();
+        let cpu_id = cpu_local::current_cpu_id();
+        let fresh_word = draw_fresh_hw_word().ok();
         let filled = with_rng_irqs_disabled(|| {
             let slot = current_rng_slot();
             if let Some(mut guard) = slot.rng.try_lock() {
                 if let Some(rng) = guard.as_mut() {
-                    if rng.bytes_generated >= RESEED_INTERVAL {
-                        let mut seed = [0u8; 32];
-                        if fill_entropy(&mut seed).is_ok() {
-                            rng.bytes_generated = 0;
-                            rng.mix_in(&seed);
+                    if rng.needs_reseed(gen, now_ns) {
+                        let mut hw_seed = [0u8; 32];
+                        if fill_entropy(&mut hw_seed).is_ok() {
+                            let mut mixed =
+                                derive_reseed_block(&hw_seed, read_tsc(), now_ns, cpu_id, gen);
+                            rng.reseed(&mixed, gen, now_ns);
+                            explicit_bzero(&mut mixed);
                         }
-                        explicit_bzero(&mut seed);
+                        explicit_bzero(&mut hw_seed);
+                        rng.fill_bytes(out);
+                    } else {
+                        rng.fill_bytes_with_fresh_word(out, fresh_word);
                     }
-                    rng.fill_bytes(out);
                     return true;
                 }
             }
@@ -444,29 +900,139 @@ pub fn chacha20_xor_keystream(
 // Hardware Entropy Sources
 // ============================================================================
 
-/// Fill buffer with entropy from hardware RNG
-fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
+/// Check a single raw hardware word against degenerate stuck outputs (`0`,
+/// `u64::MAX`) and the calling CPU's previous accepted word from the same
+/// source (NIST SP 800-90B continuous repetition-count test).
+#[inline]
+fn accept_per_cpu_raw_word(is_rdseed: bool, word: u64) -> bool {
+    if word == 0 || word == u64::MAX {
+        return false;
+    }
+    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    let slot = if is_rdseed {
+        &PER_CPU_RAW_WORDS[cpu].last_rdseed
+    } else {
+        &PER_CPU_RAW_WORDS[cpu].last_rdrand
+    };
+    let prev = slot.swap(word, Ordering::AcqRel);
+    prev == 0 || prev != word
+}
+
+/// Draw one health-checked 64-bit hardware entropy word, preferring fast
+/// RDRAND for per-request mixing and falling back to RDSEED if RDRAND is
+/// unavailable or disabled. Clears any source that fails the repetition check.
+fn draw_fresh_hw_word() -> Result<u64, RngError> {
+    if rdrand_supported() {
+        if let Ok(w) = rdrand64() {
+            if accept_per_cpu_raw_word(false, w) {
+                return Ok(w);
+            }
+            HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+        }
+    }
+    if rdseed_supported() {
+        if let Ok(w) = rdseed64() {
+            if accept_per_cpu_raw_word(true, w) {
+                return Ok(w);
+            }
+            HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+        }
+    }
+    Err(RngError::InsufficientEntropy)
+}
+
+/// Injectable raw-source entropy fill with continuous repetition-count and
+/// alternating-cycle checking. Disables a stuck RDSEED source in `caps` and
+/// falls back to RDRAND; disables RDRAND and fails closed if RDRAND is also stuck.
+pub(crate) fn fill_entropy_with_sources<FS, FR>(
+    buf: &mut [u8],
+    caps: &mut u8,
+    mut draw_rdseed: FS,
+    mut draw_rdrand: FR,
+) -> Result<(), RngError>
+where
+    FS: FnMut() -> Result<u64, RngError>,
+    FR: FnMut() -> Result<u64, RngError>,
+{
+    let mut rdseed_tracker = RawWordTracker::new();
+    let mut rdrand_tracker = RawWordTracker::new();
     let mut offset = 0;
 
     while offset < buf.len() {
         let remaining = buf.len() - offset;
         let chunk_size = remaining.min(8);
 
-        // Try RDSEED first (true random), fall back to RDRAND
-        // SECURITY FIX Z-6: Never fall back to zero on entropy failure
-        // Both RDSEED and RDRAND must succeed, or propagate error
-        let value = if rdseed_supported() {
-            rdseed64().or_else(|_| rdrand64())?
-        } else {
-            rdrand64()?
+        let mut value = None;
+
+        if (*caps & HW_RNG_CAP_RDSEED) != 0 {
+            if let Ok(w) = draw_rdseed() {
+                if rdseed_tracker.accept(w) {
+                    value = Some(w);
+                } else {
+                    *caps &= !HW_RNG_CAP_RDSEED;
+                }
+            }
+        }
+
+        if value.is_none() && (*caps & HW_RNG_CAP_RDRAND) != 0 {
+            match draw_rdrand() {
+                Ok(w) => {
+                    if rdrand_tracker.accept(w) {
+                        value = Some(w);
+                    } else {
+                        *caps &= !HW_RNG_CAP_RDRAND;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        let Some(word) = value else {
+            explicit_bzero(&mut buf[..offset]);
+            return Err(RngError::InsufficientEntropy);
         };
 
-        let bytes = value.to_le_bytes();
+        let bytes = word.to_le_bytes();
         buf[offset..offset + chunk_size].copy_from_slice(&bytes[..chunk_size]);
         offset += chunk_size;
     }
 
     Ok(())
+}
+
+/// Fill buffer with entropy from hardware RNG, applying both a call-local
+/// `RawWordTracker` and the per-CPU continuous repetition-count check.
+/// Any source that emits a stuck/repeating word has its capability bit cleared
+/// in `HW_RNG_CAPS` so subsequent draws fail over or fail closed.
+fn fill_entropy(buf: &mut [u8]) -> Result<(), RngError> {
+    let mut caps = probe_hw_rng_caps();
+    let res = fill_entropy_with_sources(
+        buf,
+        &mut caps,
+        || {
+            let w = rdseed64()?;
+            if !accept_per_cpu_raw_word(true, w) {
+                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+                return Err(RngError::InsufficientEntropy);
+            }
+            Ok(w)
+        },
+        || {
+            let w = rdrand64()?;
+            if !accept_per_cpu_raw_word(false, w) {
+                HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+                return Err(RngError::InsufficientEntropy);
+            }
+            Ok(w)
+        },
+    );
+    if (caps & HW_RNG_CAP_RDSEED) == 0 {
+        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDSEED, Ordering::AcqRel);
+    }
+    if (caps & HW_RNG_CAP_RDRAND) == 0 {
+        HW_RNG_CAPS.fetch_and(!HW_RNG_CAP_RDRAND, Ordering::AcqRel);
+    }
+    res
 }
 
 // ============================================================================
@@ -638,6 +1204,10 @@ pub(crate) struct ChaCha20Rng {
     available: usize,
     /// Total bytes generated since last reseed
     bytes_generated: u64,
+    /// Global reseed generation active when this slot was last seeded/reseeded.
+    last_generation: u64,
+    /// Monotonic timestamp (ns) when this slot was last seeded/reseeded.
+    last_reseed_ns: u64,
 }
 
 impl ChaCha20Rng {
@@ -661,6 +1231,8 @@ impl ChaCha20Rng {
             buffer: [0u8; Self::OUTPUT_BYTES_PER_REFILL],
             available: 0,
             bytes_generated: 0,
+            last_generation: 0,
+            last_reseed_ns: 0,
         };
 
         // Constants
@@ -693,11 +1265,41 @@ impl ChaCha20Rng {
         rng
     }
 
+    /// Returns `true` when this slot must perform a full reseed:
+    /// - output byte count reached `RESEED_INTERVAL` (1 MiB),
+    /// - global VM-clone / VMGENID / resume `reseed_generation` changed,
+    /// - monotonic clock moved backwards (snapshot rollback), or
+    /// - slot age reached `RESEED_MAX_AGE_NS` (60 s).
+    #[inline]
+    pub(crate) const fn needs_reseed(&self, current_gen: u64, now_ns: u64) -> bool {
+        if self.bytes_generated >= RESEED_INTERVAL || self.last_generation != current_gen {
+            return true;
+        }
+        if now_ns == 0 {
+            return false;
+        }
+        if now_ns < self.last_reseed_ns {
+            return true;
+        }
+        (now_ns - self.last_reseed_ns) >= RESEED_MAX_AGE_NS
+    }
+
+    /// Perform a full reseed: wipe and discard any pre-existing buffered
+    /// keystream, mix fresh entropy into the key, reset byte counters, record
+    /// the new generation/timestamp, and refill with FKE rekeying.
+    pub(crate) fn reseed(&mut self, seed: &[u8], generation: u64, now_ns: u64) {
+        Self::wipe_bytes(&mut self.buffer);
+        self.available = 0;
+        self.bytes_generated = 0;
+        self.last_generation = generation;
+        self.last_reseed_ns = now_ns;
+        self.mix_in(seed);
+    }
+
     /// Mix in additional entropy
     ///
-    /// After XOR-mixing entropy into key words, reset the block
-    /// counter and force a full rekey via `refill()`.  The counter reset ensures
-    /// the new key produces a completely fresh output stream.
+    /// After XOR-mixing entropy into key words, wipe any buffered output, reset
+    /// the block counter, and force a full rekey via `refill()`.
     pub fn mix_in(&mut self, extra: &[u8]) {
         // XOR extra bytes into key portion of state
         for (i, byte) in extra.iter().take(32).enumerate() {
@@ -707,10 +1309,34 @@ impl ChaCha20Rng {
             self.state[word_idx] ^= mask;
         }
 
-        // Force regeneration with rekeying
+        // Discard and wipe any stale buffered bytes and force fresh FKE rekeying.
+        Self::wipe_bytes(&mut self.buffer);
         self.available = 0;
         self.state[12] = 0; // Reset counter for fresh stream
         self.refill();
+    }
+
+    /// Fill `out` after optionally mixing one fresh hardware entropy word into
+    /// the key and discarding any pre-buffered bytes. This protects BOTH small
+    /// (`<= 288 B`) and large (`> 288 B`, inline FKE) requests against VM
+    /// snapshot clones repeating buffered or deterministic keystream.
+    pub(crate) fn fill_bytes_with_fresh_word(&mut self, out: &mut [u8], fresh_word: Option<u64>) {
+        if out.is_empty() {
+            return;
+        }
+        if let Some(word) = fresh_word {
+            let tsc = read_tsc();
+            self.state[4] ^= word as u32;
+            self.state[5] ^= (word >> 32) as u32;
+            self.state[6] ^= tsc as u32;
+            self.state[7] ^= (tsc >> 32) as u32;
+            if self.available > 0 {
+                Self::wipe_bytes(&mut self.buffer);
+                self.available = 0;
+            }
+            self.state[12] = 0;
+        }
+        self.fill_bytes(out);
     }
 
     /// Fill buffer with random bytes
@@ -1041,5 +1667,154 @@ mod tests {
         // Encrypting ciphertext again with the same key/nonce recovers plaintext.
         chacha20_xor_keystream(key, nonce, &mut buf).expect("ChaCha20 decryption must succeed");
         assert_eq!(&buf, plaintext);
+    }
+
+    #[test]
+    fn test_stuck_hw_sources_rejected_and_healthy_fallback_accepted() {
+        // All-ones stuck hardware source (e.g., buggy Ryzen 3000 / Cyan Skillfish firmware)
+        assert!(probe_raw_source(|| Ok(u64::MAX)).is_err());
+
+        // All-zeros stuck hardware source
+        assert!(probe_raw_source(|| Ok(0)).is_err());
+
+        // Constant non-zero stuck source
+        assert!(probe_raw_source(|| Ok(0xDEAD_BEEF_CAFE_BABEu64)).is_err());
+
+        // Alternating-constant 2-cycle source
+        let mut toggle = false;
+        assert!(probe_raw_source(|| {
+            toggle = !toggle;
+            Ok(if toggle {
+                0x1111_2222_3333_4444u64
+            } else {
+                0x5555_6666_7777_8888u64
+            })
+        })
+        .is_err());
+
+        // Healthy distinct source passes the 8-word probe
+        let mut ctr = 1u64;
+        let samples = probe_raw_source(|| {
+            ctr = ctr.wrapping_add(1);
+            Ok(splitmix64_mix(ctr))
+        })
+        .expect("healthy distinct source must pass 8-word health probe");
+        assert!(validate_raw_health_samples(&samples));
+
+        // Stuck RDSEED + healthy RDRAND: RDSEED capability bit is cleared and
+        // fill_entropy_with_sources succeeds using RDRAND.
+        let mut caps = HW_RNG_CAP_PROBED | HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND;
+        let mut out = [0u8; 32];
+        let mut rdrand_ctr = 100u64;
+        fill_entropy_with_sources(
+            &mut out,
+            &mut caps,
+            || Ok(u64::MAX),
+            || {
+                rdrand_ctr += 1;
+                Ok(splitmix64_mix(rdrand_ctr))
+            },
+        )
+        .expect("healthy RDRAND must rescue stuck RDSEED");
+        assert_eq!(caps & HW_RNG_CAP_RDSEED, 0);
+        assert_ne!(caps & HW_RNG_CAP_RDRAND, 0);
+
+        // Both RDSEED and RDRAND stuck -> fail closed, output wiped, both bits cleared.
+        let mut both_stuck_caps = HW_RNG_CAP_PROBED | HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND;
+        let mut out2 = [0xAAu8; 32];
+        assert!(matches!(
+            fill_entropy_with_sources(&mut out2, &mut both_stuck_caps, || Ok(u64::MAX), || Ok(0)),
+            Err(RngError::InsufficientEntropy)
+        ));
+        assert_eq!(both_stuck_caps & (HW_RNG_CAP_RDSEED | HW_RNG_CAP_RDRAND), 0);
+        assert!(!is_ready());
+    }
+
+    #[test]
+    fn test_continuous_repetition_count_test_rejects_stuck_stream() {
+        let mut tracker = RawWordTracker::new();
+        assert!(!tracker.accept(0));
+        assert!(!tracker.accept(u64::MAX));
+        assert!(tracker.accept(0x1234_5678_9ABC_DEF0));
+        // Consecutive duplicate rejected immediately
+        assert!(!tracker.accept(0x1234_5678_9ABC_DEF0));
+
+        // Alternating 2-cycle rejected once repetition locks in
+        let mut alt = RawWordTracker::new();
+        assert!(alt.accept(0xAAAA_BBBB_CCCC_DDDD));
+        assert!(alt.accept(0x1111_2222_3333_4444));
+        assert!(alt.accept(0xAAAA_BBBB_CCCC_DDDD));
+        assert!(!alt.accept(0x1111_2222_3333_4444));
+    }
+
+    #[test]
+    fn test_reseed_generation_bump_diverges_cloned_rng() {
+        let key = [0x42u8; 32];
+        let nonce = [0x17u8; 12];
+        let mut clone_a = ChaCha20Rng::new(&key, &nonce);
+        clone_a.last_generation = 1;
+        clone_a.last_reseed_ns = 1_000_000;
+
+        // Exact snapshot clone (including buffered pre-generated bytes)
+        let mut clone_b = ChaCha20Rng {
+            state: clone_a.state,
+            buffer: clone_a.buffer,
+            available: clone_a.available,
+            bytes_generated: clone_a.bytes_generated,
+            last_generation: clone_a.last_generation,
+            last_reseed_ns: clone_a.last_reseed_ns,
+        };
+        assert!(clone_a.available > 0);
+        assert!(!clone_a.needs_reseed(1, 2_000_000));
+
+        // Simulate VMGENID / restore notification bumping generation to 2
+        assert!(clone_a.needs_reseed(2, 2_000_000));
+        assert!(clone_b.needs_reseed(2, 2_000_000));
+        clone_a.reseed(&[0x11u8; 32], 2, 2_000_000);
+        clone_b.reseed(&[0x22u8; 32], 2, 2_000_000);
+
+        let mut out_a = [0u8; 32];
+        let mut out_b = [0u8; 32];
+        clone_a.fill_bytes(&mut out_a);
+        clone_b.fill_bytes(&mut out_b);
+        assert_ne!(out_a, out_b);
+        assert!(!clone_a.needs_reseed(2, 2_000_000));
+    }
+
+    #[test]
+    fn test_time_based_rollback_reseed_and_fresh_word_diverge_all_sizes() {
+        let key = [0x99u8; 32];
+        let nonce = [0x33u8; 12];
+        let mut rng = ChaCha20Rng::new(&key, &nonce);
+        rng.last_generation = 5;
+        rng.last_reseed_ns = 10_000_000_000; // 10 s
+
+        // Under 60 s -> no reseed
+        assert!(!rng.needs_reseed(5, 69_999_999_999));
+        // At 60 s age limit -> must reseed
+        assert!(rng.needs_reseed(5, 70_000_000_000));
+        // Clock moved backwards (snapshot rollback) -> must reseed
+        assert!(rng.needs_reseed(5, 9_999_999_999));
+        // Byte interval hit -> must reseed
+        rng.bytes_generated = RESEED_INTERVAL;
+        assert!(rng.needs_reseed(5, 11_000_000_000));
+
+        // Interim VM-clone defence: per-request fresh word diverges cloned RNGs
+        // for BOTH small buffered (32 B) and large inline-FKE (512 B > 288 B) calls.
+        let mut small_a = ChaCha20Rng::new(&key, &nonce);
+        let mut small_b = ChaCha20Rng::new(&key, &nonce);
+        let mut sb_a = [0u8; 32];
+        let mut sb_b = [0u8; 32];
+        small_a.fill_bytes_with_fresh_word(&mut sb_a, Some(0x1111_2222_3333_4444));
+        small_b.fill_bytes_with_fresh_word(&mut sb_b, Some(0x5555_6666_7777_8888));
+        assert_ne!(sb_a, sb_b);
+
+        let mut large_a = ChaCha20Rng::new(&key, &nonce);
+        let mut large_b = ChaCha20Rng::new(&key, &nonce);
+        let mut lb_a = [0u8; 512];
+        let mut lb_b = [0u8; 512];
+        large_a.fill_bytes_with_fresh_word(&mut lb_a, Some(0xAAAA_BBBB_CCCC_DDDD));
+        large_b.fill_bytes_with_fresh_word(&mut lb_b, Some(0xEEEE_FFFF_0000_1111));
+        assert_ne!(lb_a, lb_b);
     }
 }

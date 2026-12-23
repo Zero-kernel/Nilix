@@ -757,6 +757,27 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             policy.audit_ring_capacity
         );
 
+        // Mix independent boot-time data (BootInfo layout, KASLR provenance,
+        // RSDP, cmdline) into the CSPRNG seed pool before security::init()
+        // so RNG seeding never relies solely on raw RDRAND/RDSEED output.
+        if let Some(info) = boot_info {
+            let mut boot_mix = [0u8; 72];
+            boot_mix[0..8].copy_from_slice(&info.kaslr_slide.to_le_bytes());
+            boot_mix[8..16].copy_from_slice(&info.kaslr_flags.to_le_bytes());
+            boot_mix[16..24].copy_from_slice(&info.rsdp_address.to_le_bytes());
+            boot_mix[24..32].copy_from_slice(&info.kernel_phys_base.to_le_bytes());
+            boot_mix[32..40].copy_from_slice(&info.kernel_phys_size.to_le_bytes());
+            boot_mix[40..48].copy_from_slice(&info.direct_map_base.to_le_bytes());
+            boot_mix[48..56].copy_from_slice(&info.direct_map_limit.to_le_bytes());
+            boot_mix[56..64].copy_from_slice(&info.initramfs_phys_base.to_le_bytes());
+            boot_mix[64..72].copy_from_slice(&info.initramfs_phys_size.to_le_bytes());
+            security::rng::mix_boot_entropy(&boot_mix);
+            let cmd_len = info.cmdline_len.min(info.cmdline.len());
+            if cmd_len > 0 {
+                security::rng::mix_boot_entropy(&info.cmdline[..cmd_len]);
+            }
+        }
+
         match security::init(sec_config, &mut frame_allocator) {
             Ok(report) => {
                 klog_always!("      ✓ Security hardening applied");
@@ -1612,6 +1633,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     });
     kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
     block::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
+    security::rng::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
     block::init();
     #[cfg(feature = "block_probe")]
     unsafe {
