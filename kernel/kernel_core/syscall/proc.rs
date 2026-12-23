@@ -9127,6 +9127,53 @@ mod waitid_oracle_tests {
         assert_eq!(change, tr);
         assert!(suppress_exec_setid(&fs, true, false));
         assert!(suppress_exec_setid(&fs, false, true));
+
+        // An unreaped CLONE_FS zombie child must detach its shared `proc.fs`
+        // during `terminate_process` so the surviving parent's setuid/setgid
+        // exec is no longer suppressed while waiting to reap the zombie.
+        {
+            let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            mm::publish_heap_budgets();
+            let parent_pcb = crate::process::Process::try_new_pcb(
+                8801,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("clfs-parent", ""),
+                10,
+            )
+            .expect("parent PCB");
+            let child_pcb = crate::process::Process::try_new_pcb(
+                8802,
+                8801,
+                crate::process::ProcessNameSnapshot::from_parts("clfs-child", ""),
+                10,
+            )
+            .expect("child PCB");
+            let private_child = crate::process::Process::try_new_pcb(
+                8803,
+                8801,
+                crate::process::ProcessNameSnapshot::from_parts("priv-child", ""),
+                10,
+            )
+            .expect("private child PCB");
+            {
+                let shared_fs = Arc::clone(&parent_pcb.lock().fs);
+                child_pcb.lock().fs = shared_fs;
+            }
+            assert!(suppress_exec_setid(&parent_pcb.lock().fs, false, false));
+
+            // Simulate child exit into unreaped Zombie (child PCB stays alive).
+            crate::process::release_fs_on_exit_for_test(&child_pcb);
+            assert!(!suppress_exec_setid(&parent_pcb.lock().fs, false, false));
+
+            // Private-fs child keeps unique `Arc` ownership for PCB recycling.
+            crate::process::release_fs_on_exit_for_test(&private_child);
+            {
+                let mut priv_c = private_child.lock();
+                assert!(Arc::get_mut(&mut priv_c.fs).is_some());
+                let st = priv_c.fs.state();
+                assert!(st.root.is_none() && st.cwd.is_none());
+            }
+        }
     }
 
     #[test]
