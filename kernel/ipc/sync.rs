@@ -7,7 +7,7 @@
 //!
 //! 这些原语是管道、消息队列阻塞操作的基础
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel_core::process::{self, ProcessId, ProcessState};
 use mm::{
     AdmittedAllocError, AdmittedDeque, HeapAdmissionError, HeapClass,
@@ -128,15 +128,356 @@ struct TimedWaiter {
     generation: u64,
 }
 
-/// 全局定时等待者列表
-static TIMED_WAITERS: Mutex<AdmittedDeque<TimedWaiter>> =
-    // Futex is the sole production timed-wait producer. Keep the global timer
-    // registry inside the same named aggregate budget as its bucket/PI state.
-    Mutex::new(AdmittedDeque::new(HeapClass::Futex));
+/// Number of cache-line-aligned shards backing timed futex/WaitQueue waits.
+/// Sharded by `pid & (TIMED_WAITER_SHARDS - 1)` so independent CPUs do not
+/// contend on one global lock during arm/cancel or timer-tick expiry.
+const TIMED_WAITER_SHARDS: usize = 16;
+
+#[inline]
+fn timed_waiter_shard_index(pid: ProcessId) -> usize {
+    pid & (TIMED_WAITER_SHARDS - 1)
+}
+
+/// Sentinel stored in `TIMED_WAITER_SLOTS[pid]` when `pid` has no entry in
+/// its shard's min-heap.
+const TIMED_WAITER_SLOT_ABSENT: u16 = u16::MAX;
+
+/// O(1) PID -> heap-index lookup table. Each slot `pid` is read/written ONLY
+/// while holding `TIMED_WAITERS[timed_waiter_shard_index(pid)].heap` lock
+/// (since INVARIANT VII guarantees at most one in-flight timed wait per PID).
+static TIMED_WAITER_SLOTS: [AtomicU16; process::PID_MAX + 1] =
+    [const { AtomicU16::new(TIMED_WAITER_SLOT_ABSENT) }; process::PID_MAX + 1];
+
+#[inline]
+fn timer_earlier(a: &TimedWaiter, b: &TimedWaiter) -> bool {
+    (a.deadline_tick, a.seq) < (b.deadline_tick, b.seq)
+}
+
+/// Binary min-heap of [`TimedWaiter`] ordered by `(deadline_tick, seq)` over
+/// an [`AdmittedDeque`] charged to [`HeapClass::Futex`].
+///
+/// Supports O(1) earliest-deadline peek, O(log n) upsert/replace/cancel (with
+/// O(1) PID lookup via `TIMED_WAITER_SLOTS` on production shards), and
+/// allocation-free IRQ expiry in deadline order.
+struct TimedWaiterHeap {
+    entries: AdmittedDeque<TimedWaiter>,
+    use_pid_index: bool,
+}
+
+impl TimedWaiterHeap {
+    const fn new_indexed() -> Self {
+        Self {
+            entries: AdmittedDeque::new(HeapClass::Futex),
+            use_pid_index: true,
+        }
+    }
+
+    fn new_local() -> Self {
+        Self {
+            entries: AdmittedDeque::new(HeapClass::Futex),
+            use_pid_index: false,
+        }
+    }
+
+    #[inline]
+    fn class(&self) -> HeapClass {
+        self.entries.class()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn earliest_deadline(&self) -> u64 {
+        self.entries
+            .front()
+            .map_or(u64::MAX, |timer| timer.deadline_tick)
+    }
+
+    #[inline]
+    fn set_pid_slot(&self, pid: ProcessId, idx: usize) {
+        if self.use_pid_index && pid <= process::PID_MAX {
+            let encoded = if idx < TIMED_WAITER_SLOT_ABSENT as usize {
+                idx as u16
+            } else {
+                TIMED_WAITER_SLOT_ABSENT
+            };
+            TIMED_WAITER_SLOTS[pid].store(encoded, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn clear_pid_slot(&self, pid: ProcessId) {
+        if self.use_pid_index && pid <= process::PID_MAX {
+            TIMED_WAITER_SLOTS[pid].store(TIMED_WAITER_SLOT_ABSENT, Ordering::Relaxed);
+        }
+    }
+
+    fn position_of(&self, pid: ProcessId) -> Option<usize> {
+        if self.use_pid_index && pid <= process::PID_MAX {
+            let slot = TIMED_WAITER_SLOTS[pid].load(Ordering::Relaxed);
+            if slot != TIMED_WAITER_SLOT_ABSENT {
+                let idx = slot as usize;
+                if let Some(entry) = self.entries.get(idx) {
+                    if entry.pid == pid {
+                        return Some(idx);
+                    }
+                }
+            }
+            if self.entries.len() < TIMED_WAITER_SLOT_ABSENT as usize {
+                return None;
+            }
+        }
+        self.entries.iter().position(|timer| timer.pid == pid)
+    }
+
+    #[inline]
+    fn contains_pid(&self, pid: ProcessId) -> bool {
+        self.position_of(pid).is_some()
+    }
+
+    fn swap_at(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        let va = self.entries[a];
+        let vb = self.entries[b];
+        self.entries[a] = vb;
+        self.entries[b] = va;
+        self.set_pid_slot(vb.pid, a);
+        self.set_pid_slot(va.pid, b);
+    }
+
+    fn sift_up(&mut self, mut idx: usize) {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if timer_earlier(&self.entries[idx], &self.entries[parent]) {
+                self.swap_at(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        let len = self.entries.len();
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest =
+                if right < len && timer_earlier(&self.entries[right], &self.entries[left]) {
+                    right
+                } else {
+                    left
+                };
+            if timer_earlier(&self.entries[smallest], &self.entries[idx]) {
+                self.swap_at(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn upsert_reserved(&mut self, timer: TimedWaiter) -> Result<(), TimedWaiter> {
+        if let Some(pos) = self.position_of(timer.pid) {
+            self.entries[pos] = timer;
+            self.set_pid_slot(timer.pid, pos);
+            self.sift_up(pos);
+            let cur = self.position_of(timer.pid).unwrap_or(pos);
+            self.sift_down(cur);
+            return Ok(());
+        }
+        let pos = self.entries.len();
+        self.entries.push_back_reserved(timer)?;
+        self.set_pid_slot(timer.pid, pos);
+        self.sift_up(pos);
+        Ok(())
+    }
+
+    fn remove_at(&mut self, idx: usize) -> TimedWaiter {
+        let removed = self.entries[idx];
+        self.clear_pid_slot(removed.pid);
+        let last = self.entries.len() - 1;
+        if idx == last {
+            let _ = self.entries.pop_back_retaining_capacity();
+            return removed;
+        }
+        let moved = self
+            .entries
+            .pop_back_retaining_capacity()
+            .expect("non-empty TimedWaiterHeap");
+        self.entries[idx] = moved;
+        self.set_pid_slot(moved.pid, idx);
+        self.sift_up(idx);
+        let cur = self.position_of(moved.pid).unwrap_or(idx);
+        self.sift_down(cur);
+        removed
+    }
+
+    fn remove_exact(&mut self, pid: ProcessId, seq: u64) -> bool {
+        if let Some(pos) = self.position_of(pid) {
+            if self.entries[pos].seq == seq {
+                let _ = self.remove_at(pos);
+                return true;
+            }
+            return false;
+        }
+        if !self.use_pid_index {
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|timer| timer.pid == pid && timer.seq == seq)
+            {
+                let _ = self.remove_at(pos);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect up to `MAX_TIMEOUTS_PER_TICK` due entries in earliest-deadline
+    /// order without allocating or mutating the heap. When `skip_due > 0`
+    /// (after a tick where every popped due entry was lock-contended), skips
+    /// up to `skip_due` due entries so contended front entries cannot starve
+    /// later expired waiters. Returns `(collected_count, more_due_remain)`.
+    fn collect_due(
+        &self,
+        now_ticks: u64,
+        skip_due: usize,
+        out: &mut [Option<TimedWaiter>; MAX_TIMEOUTS_PER_TICK],
+    ) -> (usize, bool) {
+        let len = self.entries.len();
+        if len == 0 || self.entries[0].deadline_tick > now_ticks {
+            return (0, false);
+        }
+
+        let mut pass_skip = skip_due.min(MAX_EXAMINED_PER_TICK - MAX_TIMEOUTS_PER_TICK);
+        for attempt in 0..2 {
+            // Each popped due node adds at most 2 children (-1 + 2 = +1 net),
+            // so `frontier` never exceeds `MAX_EXAMINED_PER_TICK + 1`.
+            let mut frontier = [0usize; MAX_EXAMINED_PER_TICK + 2];
+            let mut flen = 1usize;
+            frontier[0] = 0;
+
+            let mut visited = 0usize;
+            let mut skipped = 0usize;
+            let mut collected = 0usize;
+
+            while flen > 0 && collected < MAX_TIMEOUTS_PER_TICK && visited < MAX_EXAMINED_PER_TICK {
+                let mut best_f = 0usize;
+                for f in 1..flen {
+                    if timer_earlier(&self.entries[frontier[f]], &self.entries[frontier[best_f]]) {
+                        best_f = f;
+                    }
+                }
+                let idx = frontier[best_f];
+                flen -= 1;
+                frontier[best_f] = frontier[flen];
+
+                let entry = self.entries[idx];
+                if entry.deadline_tick > now_ticks {
+                    break;
+                }
+                visited += 1;
+
+                let left = idx * 2 + 1;
+                if left < len
+                    && self.entries[left].deadline_tick <= now_ticks
+                    && flen < frontier.len()
+                {
+                    frontier[flen] = left;
+                    flen += 1;
+                }
+                let right = left + 1;
+                if right < len
+                    && self.entries[right].deadline_tick <= now_ticks
+                    && flen < frontier.len()
+                {
+                    frontier[flen] = right;
+                    flen += 1;
+                }
+
+                if skipped < pass_skip {
+                    skipped += 1;
+                    continue;
+                }
+                out[collected] = Some(entry);
+                collected += 1;
+            }
+
+            if collected > 0 || pass_skip == 0 || attempt == 1 {
+                return (collected, flen > 0);
+            }
+            // `skip_due` exceeded the current number of due entries: wrap to 0
+            // immediately so due waiters never wait an extra tick.
+            pass_skip = 0;
+        }
+        (0, false)
+    }
+
+    fn install_prepared_deferred(
+        &mut self,
+        candidate: PreparedAdmittedDequeCapacity<TimedWaiter>,
+    ) -> Result<RetiredAdmittedDequeCapacity<TimedWaiter>, AdmittedAllocError> {
+        self.entries.install_prepared_deferred(candidate)
+    }
+
+    fn take_empty_capacity(&mut self) -> Option<RetiredAdmittedDequeCapacity<TimedWaiter>> {
+        self.entries.take_empty_capacity()
+    }
+}
+
+#[repr(align(64))]
+struct TimedWaiterShard {
+    heap: Mutex<TimedWaiterHeap>,
+    /// Lock-free exact lower bound on the earliest pending `deadline_tick` in
+    /// this shard (`u64::MAX` when empty). Allows `waitqueue_timer_tick` to
+    /// skip locking the shard in O(1) when no timeout is due.
+    earliest_deadline: AtomicU64,
+    /// Rotation offset used only when a tick's full batch of due entries was
+    /// contended, preventing front starvation under lock contention.
+    scan_cursor: AtomicUsize,
+    /// Set by IRQ expiry when the shard empties so soft-progress reclaims its
+    /// backing outside hardirq context.
+    needs_reclaim: AtomicBool,
+}
+
+impl TimedWaiterShard {
+    const fn new() -> Self {
+        Self {
+            heap: Mutex::new(TimedWaiterHeap::new_indexed()),
+            earliest_deadline: AtomicU64::new(u64::MAX),
+            scan_cursor: AtomicUsize::new(0),
+            needs_reclaim: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Sharded timed-waiter min-heaps (Futex is the sole production timed-wait
+/// producer; kept inside `HeapClass::Futex`).
+static TIMED_WAITERS: [TimedWaiterShard; TIMED_WAITER_SHARDS] =
+    [const { TimedWaiterShard::new() }; TIMED_WAITER_SHARDS];
 
 #[cfg(test)]
 pub(crate) fn timed_waiter_heap_class_for_test() -> HeapClass {
-    TIMED_WAITERS.lock().class()
+    TIMED_WAITERS[0].heap.lock().class()
 }
 
 /// Deterministic, single-shot admission failure used by the boot/hosted
@@ -375,13 +716,14 @@ impl WaitQueue {
     ) -> Result<PreparedWaitTransactionCapacity, AdmittedAllocError> {
         let queue = self.prepare_queue_capacity_for_pid(Some(pid))?;
         let timer_prepared = if timed {
+            let shard = &TIMED_WAITERS[timed_waiter_shard_index(pid)];
             let (class, len, capacity, already_registered) = interrupts::without_interrupts(|| {
-                let timers = TIMED_WAITERS.lock();
+                let timers = shard.heap.lock();
                 (
                     timers.class(),
                     timers.len(),
                     timers.capacity(),
-                    timers.iter().any(|timer| timer.pid == pid),
+                    timers.contains_pid(pid),
                 )
             });
             if already_registered {
@@ -401,7 +743,7 @@ impl WaitQueue {
     }
 
     fn ensure_timer_capacity_locked(
-        timers: &mut AdmittedDeque<TimedWaiter>,
+        timers: &mut TimedWaiterHeap,
         prepared: &mut PreparedWaitTransactionCapacity,
     ) -> bool {
         if timers.len() < timers.capacity() {
@@ -424,7 +766,7 @@ impl WaitQueue {
     }
 
     fn retire_empty_timer_locked(
-        timers: &mut AdmittedDeque<TimedWaiter>,
+        timers: &mut TimedWaiterHeap,
         prepared: &mut PreparedWaitTransactionCapacity,
     ) {
         if prepared.timer_retired_empty.is_none() {
@@ -437,9 +779,17 @@ impl WaitQueue {
         drop(retired);
     }
 
-    fn reclaim_empty_timer_capacity() {
-        let retired = interrupts::without_interrupts(|| TIMED_WAITERS.lock().take_empty_capacity());
+    fn reclaim_empty_timer_capacity_for_shard(shard: &TimedWaiterShard) {
+        let retired = interrupts::without_interrupts(|| shard.heap.lock().take_empty_capacity());
         drop(retired);
+    }
+
+    fn reclaim_empty_timer_capacity() {
+        for shard in &TIMED_WAITERS {
+            if shard.needs_reclaim.swap(false, Ordering::AcqRel) {
+                Self::reclaim_empty_timer_capacity_for_shard(shard);
+            }
+        }
     }
 
     /// 将当前进程加入等待队列并阻塞
@@ -670,10 +1020,11 @@ impl WaitQueue {
                         )));
                     }
 
+                    let shard = &TIMED_WAITERS[timed_waiter_shard_index(pid)];
                     let timer_armed = interrupts::without_interrupts(|| {
-                        let mut timers = TIMED_WAITERS.lock();
-                        let timer_pos = timers.iter().position(|timer| timer.pid == pid);
-                        if timer_pos.is_none()
+                        let mut timers = shard.heap.lock();
+                        let already_registered = timers.contains_pid(pid);
+                        if !already_registered
                             && !Self::ensure_timer_capacity_locked(&mut timers, &mut capacity)
                         {
                             Self::retire_empty_timer_locked(&mut timers, &mut capacity);
@@ -686,14 +1037,12 @@ impl WaitQueue {
                             seq,
                             generation,
                         };
-                        if let Some(pos) = timer_pos {
-                            timers[pos] = timer;
-                        } else {
-                            timers.push_back_reserved(timer).unwrap_or_else(|_| {
-                                panic!("RF180-42 timer capacity vanished under lock")
-                            });
-                        }
-                        EARLIEST_DEADLINE_TICK.fetch_min(deadline_tick, Ordering::AcqRel);
+                        timers.upsert_reserved(timer).unwrap_or_else(|_| {
+                            panic!("RF180-42 timer capacity vanished under lock")
+                        });
+                        shard
+                            .earliest_deadline
+                            .store(timers.earliest_deadline(), Ordering::Release);
                         true
                     });
                     if !timer_armed {
@@ -771,10 +1120,11 @@ impl WaitQueue {
 
     fn disarm_ticket_timer(&self, ticket: &WaitTicket) {
         if let Some(seq) = ticket.wait_seq {
+            let shard = &TIMED_WAITERS[timed_waiter_shard_index(ticket.pid)];
             interrupts::without_interrupts(|| {
                 cancel_timed_wait_exact(ticket.pid, seq);
             });
-            Self::reclaim_empty_timer_capacity();
+            Self::reclaim_empty_timer_capacity_for_shard(shard);
             if let Some(process) = process::get_process(ticket.pid) {
                 let proc = process.lock();
                 if proc.active_wait_seq.load(Ordering::Relaxed) == seq {
@@ -1785,125 +2135,72 @@ fn ensure_waitqueue_timer_registered() {
 /// missed timeout, NOT a UAF).
 /// 取消定时等待 (M1-02: keyed by `pid`, one in-flight timed wait per PCB)
 fn cancel_timed_wait_exact(pid: ProcessId, seq: u64) {
-    let mut waits = TIMED_WAITERS.lock();
-    waits.retain_capacity(|w| w.pid != pid || w.seq != seq);
-    if waits.is_empty() {
-        EARLIEST_DEADLINE_TICK.store(u64::MAX, Ordering::Release);
+    let shard = &TIMED_WAITERS[timed_waiter_shard_index(pid)];
+    let mut waits = shard.heap.lock();
+    if waits.remove_exact(pid, seq) {
+        shard
+            .earliest_deadline
+            .store(waits.earliest_deadline(), Ordering::Release);
     }
 }
 
-/// Lock-free lower bound on the earliest pending `TimedWaiter::deadline_tick`
-/// (`u64::MAX` when no timed waiters are registered). Allows `waitqueue_timer_tick`
-/// to skip locking `TIMED_WAITERS` entirely in O(1) when no timeout is due.
-static EARLIEST_DEADLINE_TICK: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// Maximum number of timeouts to process per tick (prevents allocation in IRQ context)
+/// Maximum number of timeouts to process per shard per tick (prevents allocation in IRQ context)
 const MAX_TIMEOUTS_PER_TICK: usize = 16;
-/// Maximum number of `TIMED_WAITERS` entries inspected per tick with `IF=0`.
+/// Maximum number of due min-heap nodes inspected per shard per tick with `IF=0`.
 const MAX_EXAMINED_PER_TICK: usize = 64;
 
-/// Rotating scan cursor for `drain_expired_timeouts`.
-///
-/// Round-robin starting offset so that under sustained timeout-wake contention
-/// the same front-of-`TIMED_WAITERS` entries are not re-tried every tick while
-/// later expired waiters starve. This preserves the fairness the old
-/// remove-then-repush-to-tail had (Codex requirement-align A2), without the
-/// IRQ-context `Vec::push`. Accessed ONLY under the `TIMED_WAITERS` lock (Phase 1),
-/// so plain `Relaxed` is sound (the lock orders it). Kept bounded < 2*len by the
-/// `% len` on load and the `start + examined` store (both < len each).
-static WQ_TIMEOUT_SCAN_CURSOR: AtomicUsize = AtomicUsize::new(0);
-
-/// Pure, testable core of the WaitQueue timeout drain (copy-don't-remove).
-///
-/// # Codex Review Fix + M4-1c CLOSURE
-///
-/// Uses fixed-size stack arrays (`expired` / `woke`) instead of a per-tick Vec to
-/// bound IRQ work; `MAX_TIMEOUTS_PER_TICK` caps timeouts per tick (excess is caught
-/// the next tick). M4-1c closes the last IRQ heap residual: the former Phase-3
-/// retry `waits.push(*w)` could grow-REALLOC `TIMED_WAITERS: Vec` under the global
-/// heap lock in the timer IRQ (R151-5 alloc-in-IRQ). The drain now COPIES expired
-/// entries (no removal) in Phase 1, wakes them in Phase 2, and removes ONLY the
-/// completed ones by exact `(pid, seq)` via `Vec::retain` in Phase 3.
-/// The timer-IRQ path therefore performs NO `Vec::push` and NO dealloc —
-/// `Vec::retain`/`Vec::remove` never shrink capacity (std guarantee) and
-/// `TimedWaiter` is `Copy`. The only Vec growth is the process-context
-/// `register_timed_wait` push.
-///
-/// `wake(tw) -> true` means the waiter completed (woken / stale / process-gone) and
-/// must be removed; `false` means defer (proc-lock / PROCESS_TABLE contention) — the
-/// entry is left in place and re-evaluated next tick (deadline still <= now).
+/// Pure, testable core of the WaitQueue timeout drain (copy-don't-remove over
+/// an earliest-deadline-first binary min-heap + exact `(pid, seq)` removal).
 ///
 /// # Lock order (LOAD-BEARING)
 ///
-/// `TIMED_WAITERS` MUST be DROPPED across the `wake` call. M1-02: the wake
-/// (`wq_timeout_wake_by_seq`) now takes ONLY the proc lock — it NEVER touches
-/// `WaitQueue.waiters`, so the timer path can no longer form the
-/// `self.waiters <-> TIMED_WAITERS` ABBA at all (the structural win). The drop is
-/// still required because the process-context wake/cancel paths nest
-/// `WaitQueue.waiters -> TIMED_WAITERS` (`wake_one`/`wake_all`/`wake_n`/`cancel_wait`
-/// hold `self.waiters` across `cancel_timed_wait`, which takes `TIMED_WAITERS`):
-/// holding `TIMED_WAITERS` across `wake` while another CPU holds `self.waiters` and
-/// reaches for `TIMED_WAITERS` would still invert that order. Phase 1 scopes the
-/// lock to the copy block and releases BEFORE Phase 2; Phase 3 re-acquires ALONE and
-/// its `retain` closure touches ONLY the Vec — never `WaitQueue.waiters` / `proc`.
+/// The shard heap lock MUST be DROPPED across the `wake` call. Phase 1 copies
+/// up to `MAX_TIMEOUTS_PER_TICK` due entries in deadline order without
+/// mutating or reallocating the heap, Phase 2 wakes them without holding any
+/// timer lock, and Phase 3 removes only completed `(pid, seq)` entries in
+/// O(log n) while preserving capacity (alloc-free in IRQ).
 fn drain_expired_timeouts(
-    waits: &Mutex<AdmittedDeque<TimedWaiter>>,
+    waits: &Mutex<TimedWaiterHeap>,
     cursor: &AtomicUsize,
     now_ticks: u64,
     wake: impl FnMut(&TimedWaiter) -> bool,
 ) -> bool {
-    drain_expired_timeouts_with_hint(waits, cursor, None, now_ticks, wake)
+    drain_expired_timeouts_with_hint(waits, cursor, None, now_ticks, false, wake)
 }
 
 fn drain_expired_timeouts_with_hint(
-    waits: &Mutex<AdmittedDeque<TimedWaiter>>,
+    waits: &Mutex<TimedWaiterHeap>,
     cursor: &AtomicUsize,
     earliest: Option<&AtomicU64>,
     now_ticks: u64,
+    try_lock_only: bool,
     mut wake: impl FnMut(&TimedWaiter) -> bool,
 ) -> bool {
-    // Phase 1: COPY up to MAX expired entries (rotating start), bounded to
-    // `MAX_EXAMINED_PER_TICK` entries so IRQ-off time is strictly O(1).
+    // Phase 1: COPY up to MAX_TIMEOUTS_PER_TICK earliest-due entries without
+    // allocating or mutating the heap.
     let mut expired: [Option<TimedWaiter>; MAX_TIMEOUTS_PER_TICK] = [None; MAX_TIMEOUTS_PER_TICK];
-    let count = {
-        let waits = waits.lock();
-        let len = waits.len();
-        if len == 0 {
-            if let Some(earliest) = earliest {
-                earliest.store(u64::MAX, Ordering::Release);
+    let (count, more_due) = {
+        let waits_guard = if try_lock_only {
+            match waits.try_lock() {
+                Some(guard) => guard,
+                None => return false,
             }
+        } else {
+            waits.lock()
+        };
+        let min_deadline = waits_guard.earliest_deadline();
+        if let Some(earliest) = earliest {
+            earliest.store(min_deadline, Ordering::Release);
+        }
+        if min_deadline > now_ticks {
+            cursor.store(0, Ordering::Relaxed);
             return false;
         }
-        let start = cursor.load(Ordering::Relaxed) % len;
-        let mut n = 0;
-        let mut examined = 0;
-        let mut min_deadline = u64::MAX;
-        let scan_limit = len.min(MAX_EXAMINED_PER_TICK);
-        while examined < scan_limit && n < MAX_TIMEOUTS_PER_TICK {
-            let waiter = waits[(start + examined) % len];
-            examined += 1;
-            if waiter.deadline_tick <= now_ticks {
-                expired[n] = Some(waiter);
-                n += 1;
-            } else if waiter.deadline_tick < min_deadline {
-                min_deadline = waiter.deadline_tick;
-            }
-        }
-        // Advance the cursor past the examined window so the next tick continues the
-        // round-robin sweep (bounded latency for every waiter even under contention).
-        cursor.store(start + examined, Ordering::Relaxed);
-        // If we swept the entire queue and found zero expired entries, tighten the
-        // lock-free lower bound while still holding `waits` (serialized with registration).
-        if examined == len && n == 0 {
-            if let Some(earliest) = earliest {
-                earliest.store(min_deadline, Ordering::Release);
-            }
-        }
-        n
+        let skip_due = cursor.load(Ordering::Relaxed);
+        waits_guard.collect_due(now_ticks, skip_due, &mut expired)
     };
 
-    // Phase 2: wake each expired waiter WITHOUT holding TIMED_WAITERS; record the
-    // completed ones (woke_count <= count <= MAX, so the stack array never overflows).
+    // Phase 2: wake each expired waiter WITHOUT holding the timer shard lock.
     let mut woke: [Option<TimedWaiter>; MAX_TIMEOUTS_PER_TICK] = [None; MAX_TIMEOUTS_PER_TICK];
     let mut woke_count = 0;
     for waiter in expired.iter().take(count).flatten() {
@@ -1913,74 +2210,70 @@ fn drain_expired_timeouts_with_hint(
         }
     }
 
-    // Phase 3: remove the completed waiters by EXACT (pid, seq). `seq` is globally
-    // unique per wait, so a concurrent process-context `register_timed_wait` for a
-    // NEW wait of the same PID pushes a NEW seq (replace-semantics) that this retain
-    // never drops. `Vec::retain` never reallocs/deallocs (capacity untouched), so
-    // this stays alloc-free in IRQ.
+    // Advance rotation cursor ONLY when every popped due entry was contended
+    // and more due entries remain; otherwise reset to 0 so earliest deadlines
+    // always fire immediately.
+    if woke_count == 0 && count == MAX_TIMEOUTS_PER_TICK && more_due {
+        let next_skip = cursor.load(Ordering::Relaxed).saturating_add(count);
+        cursor.store(
+            if next_skip >= MAX_EXAMINED_PER_TICK {
+                0
+            } else {
+                next_skip
+            },
+            Ordering::Relaxed,
+        );
+    } else {
+        cursor.store(0, Ordering::Relaxed);
+    }
+
+    // Phase 3: remove completed waiters by exact `(pid, seq)` in O(log n) and
+    // refresh `earliest_deadline` from the new min-heap root in O(1).
     if woke_count > 0 {
-        let done = &woke[..woke_count];
-        let mut waits = waits.lock();
-        waits.retain_capacity(|tw| {
-            !done
-                .iter()
-                .flatten()
-                .any(|d| d.pid == tw.pid && d.seq == tw.seq)
-        });
-        if waits.is_empty() {
-            if let Some(earliest) = earliest {
-                earliest.store(u64::MAX, Ordering::Release);
-            }
-            true
-        } else {
-            false
+        let mut waits_guard = waits.lock();
+        for done in woke.iter().take(woke_count).flatten() {
+            let _ = waits_guard.remove_exact(done.pid, done.seq);
         }
+        if let Some(earliest) = earliest {
+            earliest.store(waits_guard.earliest_deadline(), Ordering::Release);
+        }
+        waits_guard.is_empty()
     } else {
         false
     }
 }
 
-fn process_waitqueue_timeouts(now_ticks: u64) {
-    // The wake closure NO LONGER dereferences any WaitQueue — it wakes purely
-    // by per-PCB state (`process::wq_timeout_wake_by_seq`), so the timer IRQ can never
-    // touch a freed WaitQueue (the SMP use-after-free this fix closes). `seq` selects
-    // THE exact pending wait; `generation` is carried into the per-PCB marker for the
-    // epilogue's exact-gen consume.
+fn process_waitqueue_shard_timeouts(shard: &TimedWaiterShard, now_ticks: u64, try_lock_only: bool) {
     let needs_reclaim = drain_expired_timeouts_with_hint(
-        &TIMED_WAITERS,
-        &WQ_TIMEOUT_SCAN_CURSOR,
-        Some(&EARLIEST_DEADLINE_TICK),
+        &shard.heap,
+        &shard.scan_cursor,
+        Some(&shard.earliest_deadline),
         now_ticks,
+        try_lock_only,
         |waiter| process::wq_timeout_wake_by_seq(waiter.pid, waiter.seq, waiter.generation),
     );
     if needs_reclaim {
-        // The IRQ path only detaches logical entries and raises a
-        // level-triggered process-context request. The callback performs the
-        // allocator free and exact admission release with IF=1 and irq_count=0.
+        shard.needs_reclaim.store(true, Ordering::Release);
         kernel_core::request_soft_progress_from_irq();
     }
 }
 
-/// self-test: the WaitQueue timeout drain core (copy-don't-remove + rotating
-/// cursor + exact-(pid,seq) retain). Drives a LOCAL `Vec` + cursor with
-/// a test-controlled fake `wake` — NEVER the global `TIMED_WAITERS` static. Catches
-/// the mis-wires a green build/boot cannot: an IRQ `Vec` realloc, a dropped fresh
-/// re-registered wait, a missed/over-cap timeout, and lost round-robin fairness.
+/// self-test: the WaitQueue timeout drain core (copy-don't-remove min-heap +
+/// contended rotation + exact-(pid,seq) removal). Drives a LOCAL heap + cursor
+/// with a test-controlled fake `wake` — NEVER the global `TIMED_WAITERS`
+/// static. Catches an IRQ realloc, a dropped fresh re-registered wait, a
+/// missed/over-cap timeout, deadline inversion, and lost contended fairness.
 pub fn run_wq_timeout_drain_self_test() {
     use core::cell::Cell;
     mm::publish_heap_budgets();
 
-    fn registry_with_capacity(capacity: usize) -> Mutex<AdmittedDeque<TimedWaiter>> {
-        let mut waits = AdmittedDeque::new(HeapClass::Futex);
-        waits
+    fn registry_with_capacity(capacity: usize) -> Mutex<TimedWaiterHeap> {
+        let mut heap = TimedWaiterHeap::new_local();
+        heap.entries
             .try_reserve_exact(capacity)
             .expect("RF180-42 timed-wait test backing");
-        Mutex::new(waits)
+        Mutex::new(heap)
     }
-    // q1/q2 are now distinct `seq` values (the queue pointer is gone). The
-    // fake `wake` stays a pure `FnMut(&TimedWaiter) -> bool`, now FAITHFUL to
-    // production (`wq_timeout_wake_by_seq` is also a pure per-PCB callback with no
-    // queue deref).
     let q1: u64 = 0x1000;
     let q2: u64 = 0x2000;
     let mk = |seq: u64, pid: ProcessId, generation: u64, deadline_tick: u64| TimedWaiter {
@@ -1991,14 +2284,13 @@ pub fn run_wq_timeout_drain_self_test() {
     };
 
     // (1) NO-REALLOC AT IRQ HIGH-WATER: fill to MAX live entries, force every wake to
-    // FAIL (full retry path), assert capacity unchanged. The ONLY assertion that
-    // proves the former IRQ Vec::push realloc is gone.
+    // FAIL (full retry path), assert capacity unchanged.
     {
         let waits = registry_with_capacity(MAX_TIMEOUTS_PER_TICK);
         for i in 0..MAX_TIMEOUTS_PER_TICK {
             waits
                 .lock()
-                .push_back_reserved(mk(q1, i, i as u64, 1))
+                .upsert_reserved(mk(q1 + i as u64, i, i as u64, 1))
                 .expect("preallocated timeout slot");
         }
         let cap0 = waits.lock().capacity();
@@ -2020,13 +2312,13 @@ pub fn run_wq_timeout_drain_self_test() {
         let waits = registry_with_capacity(1);
         waits
             .lock()
-            .push_back_reserved(mk(q1, 7, 5, 10))
+            .upsert_reserved(mk(q1, 7, 5, 10))
             .expect("preallocated timeout slot");
         let cur = AtomicUsize::new(0);
         drain_expired_timeouts(&waits, &cur, 100, |_| false);
         let v = waits.lock();
         assert!(
-            v.len() == 1 && v[0].generation == 5 && v[0].deadline_tick == 10,
+            v.len() == 1 && v.entries[0].generation == 5 && v.entries[0].deadline_tick == 10,
             "M4-1c: contended retry must preserve the original entry"
         );
     }
@@ -2038,15 +2330,14 @@ pub fn run_wq_timeout_drain_self_test() {
         let waits = registry_with_capacity(1);
         waits
             .lock()
-            .push_back_reserved(mk(q1, 7, 5, 10))
+            .upsert_reserved(mk(q1, 7, 5, 10))
             .expect("preallocated timeout slot"); // seq=q1, pid=7, gen=5
         let cur = AtomicUsize::new(0);
         drain_expired_timeouts(&waits, &cur, 100, |w| {
-            // Simulate register_timed_wait replace-semantics (retain-by-pid + push a
-            // NEW seq) racing between the Phase-1 copy and the Phase-3 retain.
+            // Simulate upsert replace-semantics racing between Phase-1 copy and
+            // Phase-3 removal.
             let mut v = waits.lock();
-            v.retain_capacity(|t| t.pid != w.pid);
-            v.push_back_reserved(TimedWaiter {
+            v.upsert_reserved(TimedWaiter {
                 pid: w.pid,
                 deadline_tick: 999,
                 seq: 9999, // a fresh, distinct seq for the re-registered wait
@@ -2057,13 +2348,14 @@ pub fn run_wq_timeout_drain_self_test() {
         });
         let v = waits.lock();
         assert!(
-            v.iter()
+            v.entries
+                .iter()
                 .any(|t| t.pid == 7 && t.seq == 9999 && t.generation == 7),
             "M1-02: fresh re-registered (new seq) wait must survive the drain"
         );
         assert!(
-            !v.iter().any(|t| t.seq == q1),
-            "M1-02: the completed original-seq entry must be removed (retain by pid+seq)"
+            !v.entries.iter().any(|t| t.seq == q1),
+            "M1-02: the completed original-seq entry must be removed (keyed by pid+seq)"
         );
     }
 
@@ -2074,7 +2366,7 @@ pub fn run_wq_timeout_drain_self_test() {
         for i in 0..(MAX_TIMEOUTS_PER_TICK + 3) {
             waits
                 .lock()
-                .push_back_reserved(mk(q1, i, i as u64, 1))
+                .upsert_reserved(mk(q1 + i as u64, i, i as u64, 1))
                 .expect("preallocated timeout slot");
         }
         let cur = AtomicUsize::new(0);
@@ -2098,11 +2390,11 @@ pub fn run_wq_timeout_drain_self_test() {
         let waits = registry_with_capacity(2);
         waits
             .lock()
-            .push_back_reserved(mk(q1, 1, 1, 1))
+            .upsert_reserved(mk(q1, 1, 1, 1))
             .expect("preallocated timeout slot"); // expired
         waits
             .lock()
-            .push_back_reserved(mk(q2, 2, 2, 1_000))
+            .upsert_reserved(mk(q2, 2, 2, 1_000))
             .expect("preallocated timeout slot"); // future
         let cur = AtomicUsize::new(0);
         let woke = Cell::new(0usize);
@@ -2113,20 +2405,20 @@ pub fn run_wq_timeout_drain_self_test() {
         let v = waits.lock();
         assert!(woke.get() == 1, "M4-1c: only the expired entry should wake");
         assert!(
-            v.len() == 1 && v[0].pid == 2,
+            v.len() == 1 && v.entries[0].pid == 2,
             "M4-1c: the future-deadline entry must remain"
         );
     }
 
-    // (6) ROUND-ROBIN FAIRNESS: MAX+4 expired, all-contended; over ceil(n/MAX) ticks
-    // the rotating cursor examines EVERY entry (no permanent front starvation).
+    // (6) CONTENDED FAIRNESS: MAX+4 expired, all-contended; over ceil(n/MAX) ticks
+    // the rotating skip offset examines EVERY entry (no permanent front starvation).
     {
         let total = MAX_TIMEOUTS_PER_TICK + 4;
         let waits = registry_with_capacity(total);
         for i in 0..total {
             waits
                 .lock()
-                .push_back_reserved(mk(q1, i, i as u64, 1))
+                .upsert_reserved(mk(q1 + i as u64, i, i as u64, 1))
                 .expect("preallocated timeout slot");
         }
         let cur = AtomicUsize::new(0);
@@ -2134,7 +2426,7 @@ pub fn run_wq_timeout_drain_self_test() {
         for _ in 0..2 {
             drain_expired_timeouts(&waits, &cur, 100, |w| {
                 seen.set(seen.get() | (1u64 << w.pid));
-                false // all contended -> nothing removed, Vec stable across ticks
+                false // all contended -> nothing removed, heap stable across ticks
             });
         }
         let full = (1u64 << total) - 1;
@@ -2238,17 +2530,24 @@ pub fn run_process_gen_stamp_self_test() {
 }
 
 /// 定时器回调：每个 tick 检查超时
+///
+/// Each online CPU drains its own slice of `TIMED_WAITERS` shards in parallel
+/// (`shard_idx % ncpus == cpu`). CPU 0 additionally acts as a zero-spin
+/// `try_lock` backstop for any due shard whose owning CPU has not yet ticked.
 fn waitqueue_timer_tick() {
-    // Only BSP (CPU 0) drives the global WaitQueue timeout sweep, avoiding
-    // N-CPU SMP lock contention on `TIMED_WAITERS` every 1ms.
-    if kernel_core::current_cpu_id() != 0 {
-        return;
-    }
     let now = kernel_core::get_ticks();
-    if now < EARLIEST_DEADLINE_TICK.load(Ordering::Acquire) {
-        return;
+    let cpu = kernel_core::current_cpu_id();
+    let ncpus = kernel_core::num_online_cpus().max(1);
+    for (shard_idx, shard) in TIMED_WAITERS.iter().enumerate() {
+        let primary_owner = (shard_idx % ncpus) == cpu;
+        if !primary_owner && cpu != 0 {
+            continue;
+        }
+        if now < shard.earliest_deadline.load(Ordering::Acquire) {
+            continue;
+        }
+        process_waitqueue_shard_timeouts(shard, now, !primary_owner);
     }
-    process_waitqueue_timeouts(now);
 }
 
 // =============================================================================
@@ -2644,5 +2943,147 @@ mod rwsem_tests {
         assert_eq!(sem.reader_count(), 0);
         assert!(sem.try_write());
         sem.write_unlock();
+    }
+
+    #[test]
+    fn futex_parity_timed_waiter_drain_self_test_suite() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        run_wq_timeout_drain_self_test();
+    }
+
+    #[test]
+    fn futex_parity_timed_waiter_short_deadline_expires_immediately_behind_2000_long_waits() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let mut heap = TimedWaiterHeap::new_local();
+        heap.entries
+            .try_reserve_exact(2001)
+            .expect("reserve 2001 timed waiters");
+        for i in 0..2000usize {
+            heap.upsert_reserved(TimedWaiter {
+                pid: 100 + i,
+                deadline_tick: 50_000 + (i as u64),
+                seq: 10_000 + (i as u64),
+                generation: 1,
+            })
+            .expect("insert long waiter");
+        }
+        // Short 5 ms waiter inserted AFTER 2,000 long timeouts.
+        heap.upsert_reserved(TimedWaiter {
+            pid: 9999,
+            deadline_tick: 105,
+            seq: 99_999,
+            generation: 7,
+        })
+        .expect("insert short waiter");
+
+        let waits = Mutex::new(heap);
+        let cursor = AtomicUsize::new(0);
+        let earliest = AtomicU64::new(105);
+
+        let mut woken_pid = None;
+        let mut woken_count = 0usize;
+        drain_expired_timeouts_with_hint(&waits, &cursor, Some(&earliest), 105, false, |w| {
+            woken_pid = Some(w.pid);
+            woken_count += 1;
+            true
+        });
+
+        assert_eq!(woken_count, 1);
+        assert_eq!(woken_pid, Some(9999));
+        assert_eq!(waits.lock().len(), 2000);
+        assert_eq!(earliest.load(Ordering::Acquire), 50_000);
+    }
+
+    #[test]
+    fn futex_parity_timed_waiter_indexed_upsert_replace_and_cancel_preserve_heap_order() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Pick 4 PIDs that all map to shard 3 to test indexed min-heap ops.
+        let pids = [3usize, 19, 35, 51];
+        let shard_idx = timed_waiter_shard_index(pids[0]);
+        for &p in &pids {
+            assert_eq!(timed_waiter_shard_index(p), shard_idx);
+        }
+        let shard = &TIMED_WAITERS[shard_idx];
+        {
+            let mut heap = shard.heap.lock();
+            heap.entries
+                .try_reserve_exact(8)
+                .expect("reserve shard heap");
+            heap.upsert_reserved(TimedWaiter {
+                pid: pids[0],
+                deadline_tick: 500,
+                seq: 10,
+                generation: 1,
+            })
+            .expect("insert 500");
+            heap.upsert_reserved(TimedWaiter {
+                pid: pids[1],
+                deadline_tick: 200,
+                seq: 11,
+                generation: 1,
+            })
+            .expect("insert 200");
+            heap.upsert_reserved(TimedWaiter {
+                pid: pids[2],
+                deadline_tick: 800,
+                seq: 12,
+                generation: 1,
+            })
+            .expect("insert 800");
+            heap.upsert_reserved(TimedWaiter {
+                pid: pids[3],
+                deadline_tick: 300,
+                seq: 13,
+                generation: 1,
+            })
+            .expect("insert 300");
+            assert_eq!(heap.earliest_deadline(), 200);
+            for &p in &pids {
+                assert!(heap.contains_pid(p));
+            }
+            // Replace pids[2] (800 -> 150) in place: becomes the new min root.
+            heap.upsert_reserved(TimedWaiter {
+                pid: pids[2],
+                deadline_tick: 150,
+                seq: 14,
+                generation: 2,
+            })
+            .expect("replace 150");
+            assert_eq!(heap.len(), 4);
+            assert_eq!(heap.earliest_deadline(), 150);
+            shard
+                .earliest_deadline
+                .store(heap.earliest_deadline(), Ordering::Release);
+        }
+
+        // Stale seq cancel must be a no-op; exact seq cancel removes 150 -> root becomes 200.
+        cancel_timed_wait_exact(pids[2], 12);
+        assert_eq!(shard.earliest_deadline.load(Ordering::Acquire), 150);
+        cancel_timed_wait_exact(pids[2], 14);
+        assert_eq!(shard.earliest_deadline.load(Ordering::Acquire), 200);
+        assert_eq!(
+            TIMED_WAITER_SLOTS[pids[2]].load(Ordering::Relaxed),
+            TIMED_WAITER_SLOT_ABSENT
+        );
+
+        // Cancel remaining entries and verify clean empty state + backing reclaim.
+        cancel_timed_wait_exact(pids[1], 11);
+        assert_eq!(shard.earliest_deadline.load(Ordering::Acquire), 300);
+        cancel_timed_wait_exact(pids[3], 13);
+        assert_eq!(shard.earliest_deadline.load(Ordering::Acquire), 500);
+        cancel_timed_wait_exact(pids[0], 10);
+        assert_eq!(shard.earliest_deadline.load(Ordering::Acquire), u64::MAX);
+        for &p in &pids {
+            assert_eq!(
+                TIMED_WAITER_SLOTS[p].load(Ordering::Relaxed),
+                TIMED_WAITER_SLOT_ABSENT
+            );
+        }
+        let retired = shard.heap.lock().take_empty_capacity();
+        drop(retired);
     }
 }
