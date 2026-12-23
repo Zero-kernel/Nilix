@@ -1840,10 +1840,7 @@ impl Ext2Fs {
         let block_size = self.block_size as usize;
 
         if journal.pending_txs > 0 {
-            if let Err(err) = self.checkpoint_pending_journal(journal, scratch) {
-                self.io_faulted.store(true, Ordering::Release);
-                return Err(err);
-            }
+            self.checkpoint_pending_journal(journal, scratch)?;
         }
 
         // Loop handles retries after an atomic root-grow or leaf-split.
@@ -2121,10 +2118,7 @@ impl Ext2Fs {
         let block_size_usize = self.block_size as usize;
 
         if journal.pending_txs > 0 {
-            if let Err(err) = self.checkpoint_pending_journal(journal, scratch) {
-                self.io_faulted.store(true, Ordering::Release);
-                return Err(err);
-            }
+            self.checkpoint_pending_journal(journal, scratch)?;
         }
 
         if new_size > old_size {
@@ -2590,10 +2584,7 @@ impl Ext2Fs {
         }
 
         if journal.pending_txs > 0 {
-            if let Err(err) = self.checkpoint_pending_journal(journal, scratch) {
-                self.io_faulted.store(true, Ordering::Release);
-                return Err(err);
-            }
+            self.checkpoint_pending_journal(journal, scratch)?;
         }
 
         // 1. Ordered-data zeroing of partial head/tail blocks in place,
