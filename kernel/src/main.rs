@@ -90,6 +90,15 @@ fn boot_or_host_grant(op: HostOperation) -> bool {
         || current_host_operation_allowed(op)
 }
 
+fn boot_or_audit_grant(op: HostOperation) -> Result<(), audit::AuditError> {
+    if !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+        && kernel_core::process::current_pid().is_none()
+    {
+        return Ok(());
+    }
+    kernel_core::process::current_audit_authorization(op)
+}
+
 // The SYSRET/IRET user RFLAGS clear set and the
 // signal-return sanitizer must agree; neither crate depends on the other.
 const _: () =
@@ -1985,17 +1994,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             );
             audit::register_background_drain_kick(arch::smp::kick_idle_peer_for_background_work);
 
-            audit::register_snapshot_authorizer(|| {
-                boot_or_host_grant(HostOperation::ReadAudit)
-                    .then_some(())
-                    .ok_or(audit::AuditError::AccessDenied)
-            });
+            audit::register_snapshot_authorizer(|| boot_or_audit_grant(HostOperation::ReadAudit));
             klog_always!("      ✓ Audit capability gate registered (CAP_AUDIT_READ)");
 
             audit::register_hmac_key_authorizer(|| {
-                boot_or_host_grant(HostOperation::ConfigureAudit)
-                    .then_some(())
-                    .ok_or(audit::AuditError::AccessDenied)
+                boot_or_audit_grant(HostOperation::ConfigureAudit)
             });
             klog_always!("      ✓ Audit configuration gate registered (CAP_AUDIT_CONTROL)");
 

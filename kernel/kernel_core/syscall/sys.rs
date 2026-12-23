@@ -267,9 +267,8 @@ pub(super) fn can_set_affinity(target_pid: ProcessId) -> Result<bool, SyscallErr
         return Ok(true);
     }
 
-    Ok(crate::process::current_host_operation_allowed(
-        crate::process::HostOperation::SetForeignAffinity,
-    ))
+    crate::process::current_host_operation_check(crate::process::HostOperation::SetForeignAffinity)
+        .map_err(crate::process::HostAuthError::to_syscall_error)
 }
 
 /// Check whether the calling task may GET another task's CPU affinity.
@@ -3227,7 +3226,7 @@ pub(super) fn sys_compliance_status(buf: *mut ComplianceStatusBuf) -> Result<usi
 pub(super) fn sys_fips_enable() -> Result<usize, SyscallError> {
     let grant =
         crate::process::current_host_authorization(crate::process::HostOperation::EnableFips)
-            .ok_or(SyscallError::EPERM)?;
+            .map_err(crate::process::HostAuthError::to_syscall_error)?;
     match compliance::enable_fips_mode_for(grant.subject) {
         Ok(()) => Ok(0),
         Err(compliance::FipsError::AlreadyEnabled) => Err(SyscallError::EALREADY),
@@ -3367,7 +3366,7 @@ pub(super) fn sys_audit_export(
 
     let grant =
         crate::process::current_host_authorization(crate::process::HostOperation::ReadAudit)
-            .ok_or(SyscallError::EPERM)?;
+            .map_err(crate::process::HostAuthError::to_syscall_error)?;
 
     if buf.is_null() {
         return Err(SyscallError::EFAULT);
@@ -3415,6 +3414,10 @@ pub(super) fn sys_audit_export(
     // Perform the non-draining export.
     let batch = match audit::export(cursor, reserved as usize) {
         Ok(b) => b,
+        Err(audit::AuditError::Contended) => {
+            AUDIT_EXPORT_LIMITER.lock().refund(reserved);
+            return Err(SyscallError::EAGAIN);
+        }
         Err(audit::AuditError::AccessDenied) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
             return Err(SyscallError::EPERM);

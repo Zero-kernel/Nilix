@@ -585,9 +585,7 @@ pub fn init() {
 
     // Both registrations use the same initial-namespace read policy.
     audit::register_snapshot_authorizer(|| {
-        process::current_host_operation_allowed(process::HostOperation::ReadAudit)
-            .then_some(())
-            .ok_or(audit::AuditError::AccessDenied)
+        process::current_audit_authorization(process::HostOperation::ReadAudit)
     });
 
     // Register OOM killer callbacks (must be after mm initialization)
