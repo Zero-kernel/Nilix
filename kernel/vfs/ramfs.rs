@@ -2573,7 +2573,7 @@ const F_SEAL_ALL_KNOWN: u32 =
 /// `mmap(MAP_SHARED, PROT_WRITE)` / `mprotect(..., PROT_WRITE)` cannot race.
 struct MemfdSealState {
     seals: u32,
-    writable_shared_maps: usize,
+    writable_shared_maps: u32,
 }
 
 /// RAM filesystem inode
@@ -2593,7 +2593,7 @@ pub struct RamFsInode {
     /// Number of live writable `MAP_SHARED` mappings on this inode (all RamFS
     /// files, not just memfds) so `ExecImageCache` stays coherent across direct
     /// userspace stores.
-    writable_shared_maps: AtomicUsize,
+    writable_shared_maps: AtomicU32,
     /// Linux `i_writecount`: `> 0` for writable open FDs, `< 0` while write-denied
     /// by active demand-paged executable mappings.
     write_count: core::sync::atomic::AtomicI32,
@@ -2607,7 +2607,7 @@ pub struct RamFsInode {
     /// (`u64::MAX` = invalidated) so same-ms in-place overwrites skip `meta.write()`.
     cached_write_ms: AtomicU64,
     /// Number of data pages in this tmpfs regular file currently swapped out (`0` = fast path).
-    swapped_pages: AtomicUsize,
+    swapped_pages: AtomicU32,
     /// Monotonic mutation sequence bumped under `state.write()` so lockless tmpfs
     /// swap-out aborts cleanly if a concurrent write/truncate raced.
     swap_write_seq: AtomicU64,
@@ -2915,13 +2915,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -2979,13 +2979,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3032,13 +3032,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(meta),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3370,13 +3370,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3423,13 +3423,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3473,13 +3473,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3534,13 +3534,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -3602,13 +3602,13 @@ impl RamFsInode {
             has_cached_pages: AtomicBool::new(false),
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
-            writable_shared_maps: AtomicUsize::new(0),
+            writable_shared_maps: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
-            swapped_pages: AtomicUsize::new(0),
+            swapped_pages: AtomicU32::new(0),
             swap_write_seq: AtomicU64::new(0),
             swap_slot: AtomicU32::new(NO_REGISTRY_SLOT),
             cgroup_slot: AtomicU32::new(NO_REGISTRY_SLOT),
@@ -5130,8 +5130,8 @@ impl Inode for RamFsInode {
                 self.allocated_pages
                     .store(state.allocated_pages() as u64, Ordering::Release);
                 if dropped_swapped > 0 {
-                    self.swapped_pages
-                        .fetch_sub(dropped_swapped, Ordering::AcqRel);
+                    let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
+                    self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
                 }
                 if len < old_len {
                     // The old partial tail can contain mapped stores past EOF.
@@ -5270,8 +5270,8 @@ impl Inode for RamFsInode {
                     self.allocated_pages
                         .store(state.allocated_pages() as u64, Ordering::Release);
                     if dropped_swapped > 0 {
-                        self.swapped_pages
-                            .fetch_sub(dropped_swapped, Ordering::AcqRel);
+                        let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
+                        self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
                     }
                     self.zero_page_cache_range(offset, end_u64, false);
                     if punched {
@@ -5574,8 +5574,8 @@ impl Inode for RamFsInode {
         self.allocated_pages
             .store(file.allocated_pages() as u64, Ordering::Release);
         if dropped_swapped > 0 {
-            self.swapped_pages
-                .fetch_sub(dropped_swapped, Ordering::AcqRel);
+            let dropped = u32::try_from(dropped_swapped).unwrap_or(u32::MAX);
+            self.swapped_pages.fetch_sub(dropped, Ordering::AcqRel);
         }
     }
 
