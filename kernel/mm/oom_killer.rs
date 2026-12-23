@@ -38,7 +38,60 @@ pub struct OomProcessInfo {
     pub is_kernel_thread: bool,
 }
 
-type SnapshotFn = fn() -> Option<OomProcessInfo>;
+/// A selection can be temporarily impossible without exhausting candidates.
+pub enum OomSelection {
+    Candidate(OomProcessInfo),
+    VictimPending { tgid: ProcessId },
+    Contended,
+    NoVictim,
+}
+
+/// An individual worker can be tearing down while siblings keep the same
+/// address space. Only a group exit or the last member can release that mm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OomExitState {
+    Eligible,
+    SkipThread,
+    GroupExiting,
+}
+
+impl OomExitState {
+    pub fn classify(
+        thread_exiting: bool,
+        group_exiting: bool,
+        live: usize,
+        still_counted: bool,
+    ) -> Self {
+        // A zombie leader is still in the table. The last worker can be
+        // observed either side of leave_live() while cleanup is in flight.
+        let siblings = live.saturating_sub(usize::from(still_counted));
+        if group_exiting || (thread_exiting && siblings == 0) {
+            Self::GroupExiting
+        } else if thread_exiting {
+            Self::SkipThread
+        } else {
+            Self::Eligible
+        }
+    }
+}
+
+/// Polling never sleeps, even in a process context. Only callers which have
+/// released every spin lock may wait for a posted exit or another reclaimer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OomOutcome {
+    Freed,
+    VictimPending { tgid: ProcessId },
+    Contended,
+    NoVictim,
+}
+
+impl OomOutcome {
+    pub fn retry_pending(self) -> bool {
+        matches!(self, Self::VictimPending { .. } | Self::Contended)
+    }
+}
+
+type SnapshotFn = fn() -> OomSelection;
 type KillFn = fn(ProcessId, u64, i32) -> bool;
 type TimestampFn = fn() -> u64;
 /// Callback for emitting tamper-evident audit events.
@@ -195,29 +248,33 @@ pub(crate) fn oom_context_safe() -> bool {
 }
 
 /// Execute pending OOM work after the allocator lock has been released.
-pub fn poll_and_handle_oom() {
-    // Leave `OOM_PENDING` armed when called from `IF=0`, `PT_LOCK`, IRQ, or
-    // soft-progress context so a safe process-context poll executes OOM instead
-    // of inverting lock order or deadlocking on non-IRQ-safe `CALLBACKS`/process locks.
-    if !oom_context_safe() {
-        return;
-    }
-    let nr_pages_needed = OOM_PENDING.swap(0, Ordering::AcqRel);
-    if nr_pages_needed == 0 {
-        return;
-    }
-
-    // Prevent recursive OOM handling
-    if OOM_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
+pub fn poll_and_handle_oom() -> OomOutcome {
+    // Leave pending work armed in IRQ, page-table or recursive contexts.
+    // Claim the consumer before draining pending so a losing CPU cannot
+    // mistake another CPU's in-flight work for a completed reclaim.
+    if !oom_context_safe()
+        || OOM_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
     {
-        rearm_pending(nr_pages_needed);
-        return;
+        return OomOutcome::Contended;
     }
+    let needed = OOM_PENDING.swap(0, Ordering::AcqRel);
+    let outcome = if needed == 0 {
+        // A concurrent consumer already took the published request. Its
+        // deferred exit may still be outstanding. Retry after checking free pages.
+        OomOutcome::Contended
+    } else {
+        handle_pressure(needed)
+    };
+    if outcome == OomOutcome::Contended {
+        rearm_pending(needed);
+    }
+    OOM_RUNNING.store(false, Ordering::Release);
+    outcome
+}
 
-    // Try to reclaim transient frame caches, empty per-CPU/cached slabs, and
-    // clean page-cache pages before considering victim selection.
+fn handle_pressure(nr_pages_needed: usize) -> OomOutcome {
     let reclaim_target = cmp::max(nr_pages_needed, MIN_RECLAIM_PAGES);
     let transient = reclaim_transient_caches_nonblocking();
     let slab_reclaimed = crate::slab::reclaim_empty_slabs();
@@ -227,37 +284,57 @@ pub fn poll_and_handle_oom() {
         .reclaimed_pages
         .saturating_add(slab_reclaimed)
         .saturating_add(pc_reclaimed);
-
     if !still_under_pressure(nr_pages_needed) {
-        OOM_RUNNING.store(false, Ordering::Release);
-        return;
+        return OomOutcome::Freed;
     }
+    if transient.busy || pc_contended {
+        return OomOutcome::Contended;
+    }
+    if reclaimed > 0 {
+        return OomOutcome::Freed;
+    }
+    kill_best_candidate(nr_pages_needed)
+}
 
-    if reclaimed > 0 || transient.busy || pc_contended {
-        // Reclaim either just freed pages that buddy should retry before
-        // killing a process, or clean reclaimable pages remained behind a
-        // contended transient-cache, page-cache, or buddy lock.
-        if transient.busy || pc_contended {
-            rearm_pending(nr_pages_needed);
+/// Wait only after releasing all allocator and process locks, with interrupts enabled.
+/// The caller supplies a scheduler yield and a kill check for the current task.
+/// Retry contention with backoff. Once an exit was posted, observe free
+/// memory on every yield but only recheck victim state at intervals. A
+/// stalled clock, unavailable scheduler or permanently pinned MM is bounded.
+pub fn wait_for_progress(
+    tgid: ProcessId,
+    mut poll: impl FnMut() -> OomOutcome,
+    mut freed: impl FnMut() -> bool,
+    mut exiting: impl FnMut() -> bool,
+    mut elapsed_ns: impl FnMut() -> u64,
+    mut yield_cpu: impl FnMut(),
+) -> bool {
+    const MAX_WAIT_NS: u64 = 500_000_000;
+    const MAX_YIELDS: usize = 4096;
+    let mut next_poll = 0;
+    for turn in 0..=MAX_YIELDS {
+        if exiting() {
+            return false;
         }
-        OOM_RUNNING.store(false, Ordering::Release);
-        return;
+        if freed() {
+            return true;
+        }
+        let elapsed = elapsed_ns();
+        if turn == MAX_YIELDS || elapsed >= MAX_WAIT_NS {
+            return false;
+        }
+        if elapsed >= next_poll {
+            match poll() {
+                OomOutcome::Freed => return true,
+                OomOutcome::NoVictim => return freed(),
+                OomOutcome::VictimPending { tgid: victim } if victim == tgid => return false,
+                OomOutcome::VictimPending { .. } => next_poll = elapsed + 10_000_000,
+                OomOutcome::Contended => next_poll = elapsed + 1_000_000,
+            }
+        }
+        yield_cpu();
     }
-
-    klog!(
-        Error,
-        "OOM: cache reclaim insufficient (reclaimed {} pages, needed {})",
-        reclaimed,
-        nr_pages_needed
-    );
-
-    if !kill_best_candidate(nr_pages_needed) {
-        // A nonblocking process-table/PCB/mm/credential acquisition may have
-        // contended, or the generation-bound kill may have lost a race. Retry
-        // at the next allocator-failure poll instead of dropping the request.
-        rearm_pending(nr_pages_needed);
-    }
-    OOM_RUNNING.store(false, Ordering::Release);
+    false
 }
 
 /// Check whether `(free_pages, total_pages)` is still under OOM pressure for an
@@ -287,34 +364,36 @@ fn still_under_pressure(nr_pages_needed: usize) -> bool {
 }
 
 /// Select and kill the best victim process
-fn kill_best_candidate(nr_pages_needed: usize) -> bool {
+fn kill_best_candidate(nr_pages_needed: usize) -> OomOutcome {
     let (snapshot_cb, kill_cb, ts_cb, audit_cb) = {
         let cb = CALLBACKS.lock();
         (cb.snapshot, cb.kill, cb.timestamp, cb.audit_emit)
     };
-
-    let victim = match snapshot_cb {
-        Some(f) => f(),
-        None => {
-            klog!(Error, "OOM: no snapshot provider registered");
-            return false;
-        }
+    let (Some(snapshot), Some(kill)) = (snapshot_cb, kill_cb) else {
+        return OomOutcome::NoVictim;
     };
+    act_on_selection(snapshot(), kill, |victim| {
+        emit_audit(victim, nr_pages_needed, ts_cb, audit_cb);
+    })
+}
 
-    let victim = match victim {
-        Some(victim) => victim,
-        None => {
-            klog!(
-                Warn,
-                "OOM: victim selection deferred or found no eligible process"
-            );
-            return false;
-        }
+fn act_on_selection(
+    selection: OomSelection,
+    kill: impl FnOnce(ProcessId, u64, i32) -> bool,
+    audit: impl FnOnce(&OomProcessInfo),
+) -> OomOutcome {
+    let victim = match selection {
+        OomSelection::Candidate(candidate) => candidate,
+        OomSelection::VictimPending { tgid } => return OomOutcome::VictimPending { tgid },
+        OomSelection::Contended => return OomOutcome::Contended,
+        OomSelection::NoVictim => return OomOutcome::NoVictim,
     };
-
+    if !kill(victim.pid, victim.generation, OOM_EXIT_CODE) {
+        return OomOutcome::Contended;
+    }
     klog!(
         Error,
-        "OOM: killing pid={} generation={} tgid={} rss={} pages nice={} adj={}",
+        "OOM: requested exit pid={} generation={} tgid={} rss={} pages nice={} adj={}",
         victim.pid,
         victim.generation,
         victim.tgid,
@@ -322,26 +401,8 @@ fn kill_best_candidate(nr_pages_needed: usize) -> bool {
         victim.nice,
         victim.oom_score_adj
     );
-
-    let killed = match kill_cb {
-        Some(kill) => kill(victim.pid, victim.generation, OOM_EXIT_CODE),
-        None => {
-            klog!(Error, "OOM: no kill provider registered");
-            false
-        }
-    };
-    if !killed {
-        klog!(
-            Warn,
-            "OOM: victim pid={} generation={} changed or was contended; deferring",
-            victim.pid,
-            victim.generation
-        );
-        return false;
-    }
-
-    emit_audit(&victim, nr_pages_needed, ts_cb, audit_cb);
-    true
+    audit(&victim);
+    OomOutcome::VictimPending { tgid: victim.tgid }
 }
 
 /// Calculate OOM score for a process
@@ -462,6 +523,138 @@ mod tests {
             has_mm: true,
             is_kernel_thread: false,
         }
+    }
+
+    #[test]
+    fn only_a_new_generation_bound_post_is_audited() {
+        use super::{act_on_selection, OomExitState, OomOutcome, OomSelection};
+        assert_eq!(
+            OomExitState::classify(true, false, 2, true),
+            OomExitState::SkipThread
+        );
+        assert_eq!(
+            OomExitState::classify(false, false, 2, true),
+            OomExitState::Eligible
+        );
+        assert_eq!(
+            OomExitState::classify(true, false, 1, true),
+            OomExitState::GroupExiting
+        );
+        assert_eq!(
+            OomExitState::classify(false, true, 2, true),
+            OomExitState::GroupExiting
+        );
+        assert_eq!(
+            OomExitState::classify(true, false, 0, false),
+            OomExitState::GroupExiting
+        );
+        assert_eq!(
+            OomExitState::classify(true, false, 1, false),
+            OomExitState::SkipThread
+        );
+        let info = candidate();
+        let mut posts = 0;
+        let mut audits = 0;
+        let mut poll = |s| {
+            act_on_selection(
+                s,
+                |pid, generation, code| {
+                    assert_eq!((pid, generation, code), (info.pid, info.generation, -9));
+                    posts += 1;
+                    true
+                },
+                |_| audits += 1,
+            )
+        };
+        let pending = OomOutcome::VictimPending { tgid: info.tgid };
+        assert_eq!(poll(OomSelection::Candidate(info)), pending);
+        for _ in 0..8 {
+            assert_eq!(
+                poll(OomSelection::VictimPending { tgid: info.tgid }),
+                pending
+            );
+        }
+        assert_eq!(poll(OomSelection::Contended), OomOutcome::Contended);
+        assert_eq!(poll(OomSelection::NoVictim), OomOutcome::NoVictim);
+        assert_eq!((posts, audits), (1, 1));
+        assert_eq!(
+            act_on_selection(
+                OomSelection::Candidate(info),
+                |_, _, _| false,
+                |_| panic!("stale victim")
+            ),
+            OomOutcome::Contended
+        );
+    }
+
+    #[test]
+    fn deferred_reclaim_waits_for_pages_and_respects_exit_and_deadline() {
+        use super::{wait_for_progress, OomOutcome};
+        use core::cell::Cell;
+        let pending = OomOutcome::VictimPending { tgid: 89 };
+        let yields = Cell::new(0u64);
+        let mut polls = 0;
+        assert!(wait_for_progress(
+            1,
+            || {
+                polls += 1;
+                if polls == 1 {
+                    OomOutcome::Contended
+                } else {
+                    pending
+                }
+            },
+            || yields.get() == 16,
+            || false,
+            || yields.get() * 1_000_000,
+            || yields.set(yields.get() + 1)
+        ));
+        assert_eq!(yields.get(), 16);
+        assert_eq!(polls, 3);
+        assert!(!wait_for_progress(
+            89,
+            || pending,
+            || false,
+            || false,
+            || 0,
+            || panic!("victim waited")
+        ));
+        assert!(!wait_for_progress(
+            1,
+            || OomOutcome::NoVictim,
+            || false,
+            || false,
+            || 0,
+            || panic!("no victim")
+        ));
+        yields.set(0);
+        assert!(!wait_for_progress(
+            1,
+            || pending,
+            || false,
+            || yields.get() >= 2,
+            || 0,
+            || yields.set(yields.get() + 1)
+        ));
+        assert_eq!(yields.get(), 2);
+        yields.set(0);
+        assert!(!wait_for_progress(
+            1,
+            || pending,
+            || false,
+            || false,
+            || yields.get() * 100_000_000,
+            || yields.set(yields.get() + 1)
+        ));
+        assert_eq!(yields.get(), 5);
+        assert!(!wait_for_progress(
+            1,
+            || pending,
+            || false,
+            || false,
+            || 0,
+            || {}
+        ));
     }
 
     #[test]
