@@ -34,10 +34,13 @@ pub mod mm {
         },
     }
 
+    // These exist only under Kani, where each proof runs alone on one thread
+    // and starts from the initial values. No reference to them is ever kept.
     static mut POLICY: Policy = Policy::Any;
     static mut REQUESTS: u8 = 0;
 
     pub fn assume_admitted() {
+        // SAFETY: single-threaded proof, see `POLICY`.
         unsafe { POLICY = Policy::Admit }
     }
 
@@ -51,6 +54,7 @@ pub mod mm {
             bits |= (answers[i] as u8) << i;
             i += 1;
         }
+        // SAFETY: single-threaded proof, see `POLICY`.
         unsafe {
             POLICY = Policy::Script {
                 answers: bits,
@@ -60,13 +64,16 @@ pub mod mm {
     }
 
     pub fn script_finished() -> bool {
+        // SAFETY: single-threaded proof, see `POLICY`.
         unsafe { matches!(POLICY, Policy::Script { len, .. } if len == REQUESTS) }
     }
 
     fn admit() -> Result<(), HeapAdmissionError> {
+        // SAFETY: single-threaded proof, see `POLICY`.
         let ok = match unsafe { POLICY } {
             Policy::Any => kani::any(),
             Policy::Admit => true,
+            // SAFETY: single-threaded proof, see `POLICY`.
             Policy::Script { answers, len } => unsafe {
                 assert!(REQUESTS < len, "request not covered by the script");
                 REQUESTS += 1;
