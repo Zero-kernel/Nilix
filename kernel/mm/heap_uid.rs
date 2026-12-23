@@ -123,6 +123,8 @@ struct Budget {
     // Bucket count is independent of byte admission. A UID can own
     // multiple private address spaces and multiple shared memory keys.
     futex_slots: AtomicU64,
+    file_locks: AtomicU64,
+    file_waiters: AtomicU64,
     total: NsByteBudget,
     non_exec: NsByteBudget,
     blocking_io: NsByteBudget,
@@ -136,6 +138,8 @@ impl Budget {
     const fn new() -> Self {
         Self {
             futex_slots: AtomicU64::new(0),
+            file_locks: AtomicU64::new(0),
+            file_waiters: AtomicU64::new(0),
             total: NsByteBudget::new(0),
             non_exec: NsByteBudget::new(0),
             blocking_io: NsByteBudget::new(0),
@@ -270,6 +274,8 @@ impl Drop for UidLease {
             assert!(count > 0);
             ids[self.slot()] = if count == 1 {
                 assert_eq!(BUDGETS[self.slot()].futex_slots.load(Ordering::Acquire), 0);
+                assert_eq!(BUDGETS[self.slot()].file_locks.load(Ordering::Acquire), 0);
+                assert_eq!(BUDGETS[self.slot()].file_waiters.load(Ordering::Acquire), 0);
                 assert_eq!(
                     self.snapshot().used_bytes,
                     0,
@@ -313,5 +319,70 @@ impl Drop for FutexBucketSlot {
             .futex_slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .expect("futex UID slot released twice");
+    }
+}
+
+/// One charge per (lock owner, inode), or per sleeping advisory-lock
+/// request. Keep the original real host UID through FD passing and exit.
+/// Every locked inode consumes at least one unit across all shards.
+pub struct FileLockCharge {
+    lease: UidLease,
+    units: usize,
+    waiting: bool,
+}
+
+impl FileLockCharge {
+    pub const MAX_UNITS: usize = 8192;
+    pub const MAX_WAITERS: usize = 2048;
+
+    pub fn try_new() -> Option<Self> {
+        Self::acquire(super::current_host_uid().unwrap_or(65534), false)
+    }
+
+    pub fn try_waiter() -> Option<Self> {
+        Self::acquire(super::current_host_uid().unwrap_or(65534), true)
+    }
+
+    fn acquire(uid: u32, waiting: bool) -> Option<Self> {
+        let mut charge = Self {
+            lease: UidLease::acquire(uid).ok()?,
+            units: 0,
+            waiting,
+        };
+        charge.try_resize(1).then_some(charge)
+    }
+
+    pub fn units(&self) -> usize {
+        self.units
+    }
+
+    pub fn try_resize(&mut self, units: usize) -> bool {
+        if units == self.units {
+            return true;
+        }
+        let budget = &BUDGETS[self.lease.slot()];
+        let (counter, limit) = if self.waiting {
+            (&budget.file_waiters, Self::MAX_WAITERS)
+        } else {
+            (&budget.file_locks, Self::MAX_UNITS)
+        };
+        if counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_sub(self.units as u64)?
+                    .checked_add(units as u64)
+                    .filter(|&total| total <= limit as u64)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.units = units;
+        true
+    }
+}
+
+impl Drop for FileLockCharge {
+    fn drop(&mut self) {
+        assert!(self.try_resize(0), "advisory lock UID charge underflow");
     }
 }

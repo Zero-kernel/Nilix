@@ -684,12 +684,37 @@ impl ConntrackStats {
 // Conntrack Table
 // ============================================================================
 
+/// Keep the original one-word row payload. Namespace teardown can leave
+/// provisional flows alive, so the charge must stay with the row.
+#[derive(Clone, Copy)]
+struct NamespaceFlows {
+    uid: u32,
+    flows: u32,
+}
+const _: () = assert!(CT_MAX_SCALED_ENTRIES <= u32::MAX as usize);
+
+impl NamespaceFlows {
+    /// Take one owner snapshot for both admission and publication. An
+    /// existing charge wins even after the namespace registry has drained.
+    fn first(counts: &AdmittedMap<u64, Self>, ns: u64) -> Self {
+        let uid = counts.get(&ns).map_or_else(
+            || crate::socket::quota_owner(ns).unwrap_or(0),
+            |row| row.uid,
+        );
+        Self { uid, flows: 1 }
+    }
+
+    fn count(&self) -> usize {
+        self.flows as usize
+    }
+}
+
 /// The connection tracking table.
 pub struct ConntrackTable {
     /// Fallible, bounded entry storage with stable ordered iteration.
     entries: RwLock<AdmittedMap<FlowKey, Mutex<ConntrackEntry>>>,
     /// Per-namespace entry counts for fair quota enforcement.
-    ns_entry_counts: Mutex<AdmittedMap<u64, usize>>,
+    ns_entry_counts: Mutex<AdmittedMap<u64, NamespaceFlows>>,
     /// Persistent leaf cursor for `sweep()` (mirrors Linux `nf_conntrack`
     /// `gc_worker` rotating cursor so consecutive timer sweeps resume past
     /// already-checked live prefixes instead of re-locking from key 0).
@@ -727,15 +752,23 @@ impl ConntrackTable {
     }
 
     #[cfg(test)]
+    fn flow_count_for_test(&self, ns: u64) -> Option<usize> {
+        self.ns_entry_counts
+            .lock()
+            .get(&ns)
+            .map(NamespaceFlows::count)
+    }
+
+    #[cfg(test)]
     fn fail_next_ns_publication_for_test(&self) {
         self.fail_next_ns_publication.store(true, Ordering::Release);
     }
 
     fn insert_ns_count_reserved(
         &self,
-        counts: &mut AdmittedMap<u64, usize>,
+        counts: &mut AdmittedMap<u64, NamespaceFlows>,
         ns_id: u64,
-        count: usize,
+        first: NamespaceFlows,
     ) -> bool {
         #[cfg(test)]
         if self
@@ -745,7 +778,7 @@ impl ConntrackTable {
         {
             return false;
         }
-        counts.insert_unique_reserved(ns_id, count).is_ok()
+        counts.insert_unique_reserved(ns_id, first).is_ok()
     }
 
     fn try_capacity_permit(&self) -> Option<ConntrackCapacityPermit<'_>> {
@@ -990,7 +1023,7 @@ impl ConntrackTable {
         let mut prepared_entries: Option<
             PreparedAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
         > = None;
-        let mut prepared_ns: Option<PreparedAdmittedMapCapacity<u64, usize>> = None;
+        let mut prepared_ns: Option<PreparedAdmittedMapCapacity<u64, NamespaceFlows>> = None;
 
         if capacity_permit.is_some() {
             let mut prepared = false;
@@ -1018,12 +1051,15 @@ impl ConntrackTable {
                         Ok((None, None))
                     } else {
                         let mut ns_counts = self.ns_entry_counts.lock();
-                        let ns_count = ns_counts.get(&key.net_ns_id).copied().unwrap_or(0);
+                        let ns_count = ns_counts
+                            .get(&key.net_ns_id)
+                            .map_or(0, NamespaceFlows::count);
+                        let first = NamespaceFlows::first(&ns_counts, key.net_ns_id);
                         // See `admission_locked`.
                         let admission = if replacing_expired {
                             Admission::Replace(key)
                         } else {
-                            Self::admission_locked(&entries, &ns_counts, key.net_ns_id)
+                            Self::admission_locked(&entries, &ns_counts, key.net_ns_id, first.uid)
                         };
                         let victim_plan = match admission {
                             Admission::Replace(victim) => Some(victim),
@@ -1042,7 +1078,9 @@ impl ConntrackTable {
                             } else {
                                 let victim_frees_ns_row = victim_plan
                                     .and_then(|victim| {
-                                        ns_counts.get(&victim.net_ns_id).map(|count| *count == 1)
+                                        ns_counts
+                                            .get(&victim.net_ns_id)
+                                            .map(|count| count.flows == 1)
                                     })
                                     .unwrap_or(false);
                                 let entry_plan = if victim_plan.is_none() {
@@ -1116,7 +1154,7 @@ impl ConntrackTable {
         let mut retired_entries: Option<
             RetiredAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
         > = None;
-        let mut retired_ns: Option<RetiredAdmittedMapCapacity<u64, usize>> = None;
+        let mut retired_ns: Option<RetiredAdmittedMapCapacity<u64, NamespaceFlows>> = None;
         let mut reservation = {
             let mut entries = self.entries.write();
 
@@ -1219,14 +1257,17 @@ impl ConntrackTable {
                 };
 
                 let mut ns_counts = self.ns_entry_counts.lock();
-                let ns_count = ns_counts.get(&key.net_ns_id).copied().unwrap_or(0);
+                let ns_count = ns_counts
+                    .get(&key.net_ns_id)
+                    .map_or(0, NamespaceFlows::count);
+                let first = NamespaceFlows::first(&ns_counts, key.net_ns_id);
                 // See `admission_locked`;
                 // with no replaceable flow in its scope the flow is rejected
                 // before the device queue.
                 let admission = if replacing_expired {
                     Admission::Free
                 } else {
-                    Self::admission_locked(&entries, &ns_counts, key.net_ns_id)
+                    Self::admission_locked(&entries, &ns_counts, key.net_ns_id, first.uid)
                 };
                 let victim_plan = match admission {
                     Admission::Free if replacing_expired => Some((key, EgressVictimKind::Expired)),
@@ -1301,7 +1342,7 @@ impl ConntrackTable {
                     .and_then(|(victim_key, _)| {
                         ns_counts
                             .get(&victim_key.net_ns_id)
-                            .map(|count| *count == 1)
+                            .map(|count| count.flows == 1)
                     })
                     .unwrap_or(false);
                 if !ns_counts.contains_key(&key.net_ns_id) && !victim_frees_ns_row {
@@ -1395,14 +1436,14 @@ impl ConntrackTable {
                     // A same-namespace replacement preserves the count.  A
                     // missing/zero row is an accounting corruption, not a
                     // reason to publish an uncharged flow.
-                    requester_before.is_some_and(|count| count > 0)
+                    requester_before.is_some_and(|count| count.flows > 0)
                 } else if let Some(victim_ns) = victim_ns {
-                    if let Some(victim_count) = victim_before.filter(|count| *count > 0) {
-                        if requester_before.is_none() && victim_count == 1 {
+                    if let Some(victim_count) = victim_before.filter(|count| count.flows > 0) {
+                        if requester_before.is_none() && victim_count.flows == 1 {
                             // The preflight intentionally skipped an allocation
                             // because removing the victim row frees the map slot.
                             ns_counts.remove(&victim_ns);
-                            if self.insert_ns_count_reserved(&mut ns_counts, requester_ns, 1) {
+                            if self.insert_ns_count_reserved(&mut ns_counts, requester_ns, first) {
                                 true
                             } else {
                                 false
@@ -1410,20 +1451,27 @@ impl ConntrackTable {
                         } else {
                             let requester_ok = if let Some(count) = ns_counts.get_mut(&requester_ns)
                             {
-                                count.checked_add(1).map(|next| *count = next).is_some()
-                            } else if self.insert_ns_count_reserved(&mut ns_counts, requester_ns, 1)
-                            {
+                                count
+                                    .flows
+                                    .checked_add(1)
+                                    .map(|next| count.flows = next)
+                                    .is_some()
+                            } else if self.insert_ns_count_reserved(
+                                &mut ns_counts,
+                                requester_ns,
+                                first,
+                            ) {
                                 true
                             } else {
                                 false
                             };
                             if !requester_ok {
                                 false
-                            } else if victim_count == 1 {
+                            } else if victim_count.flows == 1 {
                                 ns_counts.remove(&victim_ns);
                                 true
                             } else if let Some(count) = ns_counts.get_mut(&victim_ns) {
-                                *count -= 1;
+                                count.flows -= 1;
                                 true
                             } else {
                                 false
@@ -1433,8 +1481,12 @@ impl ConntrackTable {
                         false
                     }
                 } else if let Some(count) = ns_counts.get_mut(&requester_ns) {
-                    count.checked_add(1).map(|next| *count = next).is_some()
-                } else if self.insert_ns_count_reserved(&mut ns_counts, requester_ns, 1) {
+                    count
+                        .flows
+                        .checked_add(1)
+                        .map(|next| count.flows = next)
+                        .is_some()
+                } else if self.insert_ns_count_reserved(&mut ns_counts, requester_ns, first) {
                     true
                 } else {
                     false
@@ -1570,7 +1622,15 @@ impl ConntrackTable {
         if removed.is_none() {
             return false;
         }
-        Self::dec_ns_entry_count_locked(&mut ns_counts, reservation.key.net_ns_id);
+        // Same-namespace publication never changed the charge. Keep it
+        // intact when restoring the last flow of a draining namespace.
+        let same_ns = reservation
+            .victim
+            .as_ref()
+            .is_some_and(|v| v.key.net_ns_id == reservation.key.net_ns_id);
+        if !same_ns {
+            Self::dec_ns_entry_count_locked(&mut ns_counts, reservation.key.net_ns_id);
+        }
 
         if let Some(victim) = reservation.victim.take() {
             let victim_ns = victim.key.net_ns_id;
@@ -1579,6 +1639,9 @@ impl ConntrackTable {
                 // Keep the detached owner attached to the reservation so a
                 // caller can retry cleanup; never panic while unwinding a
                 // user-triggered queue failure.
+                if same_ns {
+                    Self::dec_ns_entry_count_locked(&mut ns_counts, reservation.key.net_ns_id);
+                }
                 reservation.victim = Some(DetachedEgressVictim {
                     key: victim_key,
                     entry,
@@ -1586,12 +1649,20 @@ impl ConntrackTable {
                 });
                 return false;
             }
+            if same_ns {
+                return true;
+            }
+            // Only a root surplus victim can cross namespace boundaries.
+            debug_assert_eq!(victim_ns, CT_ROOT_NS);
             if let Some(count) = ns_counts.get_mut(&victim_ns) {
-                let Some(next) = count.checked_add(1) else {
+                let Some(next) = count.flows.checked_add(1) else {
                     return false;
                 };
-                *count = next;
-            } else if ns_counts.insert_unique_reserved(victim_ns, 1).is_err() {
+                count.flows = next;
+            } else if ns_counts
+                .insert_unique_reserved(victim_ns, NamespaceFlows { uid: 0, flows: 1 })
+                .is_err()
+            {
                 return false;
             }
         }
@@ -1741,20 +1812,21 @@ impl ConntrackTable {
             },
             None => None,
         };
-        let mut prepared_ns: Option<PreparedAdmittedMapCapacity<u64, usize>> = match ns_plan {
-            Some(plan) => match PreparedAdmittedMapCapacity::try_from_plan(plan) {
-                Ok(candidate) => Some(candidate),
-                Err(_) => {
-                    self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
-                    return Self::resource_rejection(dir);
-                }
-            },
-            None => None,
-        };
+        let mut prepared_ns: Option<PreparedAdmittedMapCapacity<u64, NamespaceFlows>> =
+            match ns_plan {
+                Some(plan) => match PreparedAdmittedMapCapacity::try_from_plan(plan) {
+                    Ok(candidate) => Some(candidate),
+                    Err(_) => {
+                        self.stats.insert_failed.fetch_add(1, Ordering::Relaxed);
+                        return Self::resource_rejection(dir);
+                    }
+                },
+                None => None,
+            };
         let mut retired_entries: Option<
             RetiredAdmittedMapCapacity<FlowKey, Mutex<ConntrackEntry>>,
         > = None;
-        let mut retired_ns: Option<RetiredAdmittedMapCapacity<u64, usize>> = None;
+        let mut retired_ns: Option<RetiredAdmittedMapCapacity<u64, NamespaceFlows>> = None;
 
         // Insert entry
         let mut entries = self.entries.write();
@@ -1829,7 +1901,8 @@ impl ConntrackTable {
         // See `admission_locked`. The victim
         // is removed only after the namespace row is in place, so a metadata
         // failure rejects the new flow without having evicted one.
-        let victim = match Self::admission_locked(&entries, &ns_counts, key.net_ns_id) {
+        let first = NamespaceFlows::first(&ns_counts, key.net_ns_id);
+        let victim = match Self::admission_locked(&entries, &ns_counts, key.net_ns_id, first.uid) {
             Admission::Free => None,
             Admission::Replace(victim) => Some(victim),
             Admission::Full => {
@@ -1935,8 +2008,11 @@ impl ConntrackTable {
         }
 
         if let Some(count) = ns_counts.get_mut(&key.net_ns_id) {
-            *count += 1;
-        } else if ns_counts.insert_unique_reserved(key.net_ns_id, 1).is_err() {
+            count.flows += 1;
+        } else if ns_counts
+            .insert_unique_reserved(key.net_ns_id, first)
+            .is_err()
+        {
             // Transactional rollback: no flow may remain published without its
             // namespace charge.
             entries.remove(&key);
@@ -2331,10 +2407,10 @@ impl ConntrackTable {
     }
 
     /// Decrement a namespace charge when the caller already holds the count lock.
-    fn dec_ns_entry_count_locked(counts: &mut AdmittedMap<u64, usize>, ns_id: u64) {
+    fn dec_ns_entry_count_locked(counts: &mut AdmittedMap<u64, NamespaceFlows>, ns_id: u64) {
         if let Some(c) = counts.get_mut(&ns_id) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
+            c.flows = c.flows.saturating_sub(1);
+            if c.flows == 0 {
                 counts.remove(&ns_id);
             }
         }
@@ -2343,7 +2419,7 @@ impl ConntrackTable {
     fn evict_victim_locked(
         &self,
         entries: &mut AdmittedMap<FlowKey, Mutex<ConntrackEntry>>,
-        counts: &mut AdmittedMap<u64, usize>,
+        counts: &mut AdmittedMap<u64, NamespaceFlows>,
         victim: Option<FlowKey>,
     ) -> bool {
         let Some(victim_key) = victim else {
@@ -2381,18 +2457,30 @@ impl ConntrackTable {
     /// victim; established TCP sessions and pending egress are never evicted.
     fn admission_locked(
         entries: &AdmittedMap<FlowKey, Mutex<ConntrackEntry>>,
-        ns_counts: &AdmittedMap<u64, usize>,
+        ns_counts: &AdmittedMap<u64, NamespaceFlows>,
         ns: u64,
+        uid: u32,
     ) -> Admission {
         let table_len = entries.len();
-        let ns_count = ns_counts.get(&ns).copied().unwrap_or(0);
-        let root_count = ns_counts.get(&CT_ROOT_NS).copied().unwrap_or(0);
+        let root_count = ns_counts.get(&CT_ROOT_NS).map_or(0, NamespaceFlows::count);
         let tenant_total = table_len.saturating_sub(root_count);
         let max_entries = ct_effective_max_entries();
         let max_per_ns = ct_effective_max_entries_per_ns();
         let root_reserve = max_per_ns;
+        // Count namespace rows, never individual flows. Skip the scan while
+        // all tenants combined hold less than a single share. The caller can
+        // replace only its own flows, even when a sibling spent the share.
+        let uid_full = || {
+            ns_counts
+                .iter()
+                .filter(|(id, row)| **id != CT_ROOT_NS && row.uid == uid)
+                .map(|(_, row)| row.count())
+                .sum::<usize>()
+                >= max_per_ns
+        };
         let scope = if ns != CT_ROOT_NS
-            && (ns_count >= max_per_ns || tenant_total >= max_entries - root_reserve)
+            && (tenant_total >= max_entries - root_reserve
+                || (tenant_total >= max_per_ns && uid_full()))
         {
             ns
         } else if table_len >= max_entries {
@@ -3243,11 +3331,8 @@ mod tests {
         assert!(table.lookup(&own_flow(11_000)).is_some());
         assert!(table.lookup(&own_flow(10_000)).is_none());
         assert!(other_untouched());
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&5).copied(),
-            Some(CT_MAX_ENTRIES_PER_NS)
-        );
-        assert_eq!(table.ns_entry_counts.lock().get(&7).copied(), Some(8));
+        assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
+        assert_eq!(table.flow_count_for_test(7), Some(8));
 
         // Egress: the transactional path replaces an own flow the same way.
         let queued = Cell::new(false);
@@ -3270,10 +3355,7 @@ mod tests {
         assert_eq!(table.len(), total);
         assert!(table.lookup(&own_flow(12_000)).is_some());
         assert!(other_untouched());
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&5).copied(),
-            Some(CT_MAX_ENTRIES_PER_NS)
-        );
+        assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
         assert_eq!(table.drain_ns(5), CT_MAX_ENTRIES_PER_NS);
         assert_eq!(table.drain_ns(7), 8);
     }
@@ -3591,10 +3673,7 @@ mod tests {
         assert_eq!(after.last_seen_ms, before.last_seen_ms);
         assert_eq!(after.packets_orig, before.packets_orig);
         assert_eq!(table.len(), CT_MAX_ENTRIES_PER_NS);
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&5).copied(),
-            Some(CT_MAX_ENTRIES_PER_NS)
-        );
+        assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
         table.drain_ns(5);
     }
 
@@ -3722,11 +3801,30 @@ mod tests {
         assert!(table.lookup(&own_flow(11_000)).is_some());
         assert!(table.lookup(&own_flow(12_000)).is_some());
         assert_eq!(table.len(), CT_MAX_ENTRIES_PER_NS);
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&5).copied(),
-            Some(CT_MAX_ENTRIES_PER_NS)
-        );
+        assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
         assert_eq!(table.drain_ns(5), CT_MAX_ENTRIES_PER_NS);
+    }
+
+    #[test]
+    fn siblings_share_flow_capacity_and_return_it_on_drain() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let (local, remote) = endpoints();
+        let udp = L4Meta::new(0, 0);
+        // Model three sibling rows with a common host UID. A fourth
+        // namespace of that owner is full while a different UID is admitted.
+        let sibling = ConntrackTable::new();
+        for i in 0..CT_MAX_ENTRIES_PER_NS {
+            udp_flow(&sibling, 101 + (i % 3) as u64, 12_000 + i as u16, 1, false);
+        }
+        for (_, row) in sibling.ns_entry_counts.lock().iter_mut() {
+            row.uid = 201;
+        }
+        let denied = sibling.update_on_packet(201, IPPROTO_UDP, local, remote, 12_300, 53, &udp, 2);
+        assert!(denied.resource_exhausted);
+        assert_eq!(sibling.len(), CT_MAX_ENTRIES_PER_NS);
+        udp_flow(&sibling, 202, 12_301, 2, false);
+        assert!(sibling.drain_ns(101) > 0);
+        udp_flow(&sibling, 201, 12_302, 3, false);
     }
 
     #[test]
@@ -3736,7 +3834,7 @@ mod tests {
         let (local, remote) = endpoints();
         let udp = L4Meta::new(0, 0);
         let flow = |ns, port| FlowKey::from_packet(ns, IPPROTO_UDP, local, remote, port, 53).0;
-        let count = |ns| table.ns_entry_counts.lock().get(&ns).copied().unwrap_or(0);
+        let count = |ns| table.flow_count_for_test(ns).unwrap_or(0);
         let tenant_room = CT_MAX_ENTRIES - CT_ROOT_RESERVE;
         // Tenants fill their combined limit with replaceable (unreplied) flows.
         let tenants = [61u64, 62, 63];
@@ -3853,10 +3951,7 @@ mod tests {
         assert!(table.lookup(&flow(CT_ROOT_NS, unreplied)).is_none());
         assert!(streams_untouched());
         assert_eq!(table.len(), CT_MAX_ENTRIES);
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&CT_ROOT_NS).copied(),
-            Some(root_flows - 1)
-        );
+        assert_eq!(table.flow_count_for_test(CT_ROOT_NS), Some(root_flows - 1));
 
         // Once all flows are UDP streams, root's oldest stream is replaceable.
         // Other tenants still retain their own shares.
@@ -3879,10 +3974,7 @@ mod tests {
         assert!(!root.resource_exhausted);
         assert!(table.lookup(&flow(70, 30_000)).is_some());
         for ns in [61, 62] {
-            assert_eq!(
-                table.ns_entry_counts.lock().get(&ns).copied(),
-                Some(CT_MAX_ENTRIES_PER_NS)
-            );
+            assert_eq!(table.flow_count_for_test(ns), Some(CT_MAX_ENTRIES_PER_NS));
         }
         assert_eq!(table.len(), CT_MAX_ENTRIES);
         for ns in [61u64, 62, 70, 71, CT_ROOT_NS] {
@@ -4100,11 +4192,32 @@ mod tests {
         assert_eq!(after.packets_orig, before.packets_orig);
         assert!(table.lookup(&requested).is_none());
         assert_eq!(table.len(), CT_MAX_ENTRIES_PER_NS);
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&5).copied(),
-            Some(CT_MAX_ENTRIES_PER_NS)
+        assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
+        // Model a registry that is no longer available after drain. The
+        // cached UID differs from the synthetic namespace id on purpose.
+        table.ns_entry_counts.lock().get_mut(&5).unwrap().uid = 45;
+        let outcome = table.update_on_egress_transaction(
+            5,
+            IPPROTO_UDP,
+            local,
+            remote,
+            12_001,
+            53,
+            &udp,
+            5,
+            || {
+                assert_eq!(table.drain_ns(5), CT_MAX_ENTRIES_PER_NS - 1);
+                Err(QueueFault::Full)
+            },
         );
-        assert_eq!(table.drain_ns(5), CT_MAX_ENTRIES_PER_NS);
+        assert!(matches!(
+            outcome,
+            CtEgressResult::QueueFailed(QueueFault::Full)
+        ));
+        let restored = table.ns_entry_counts.lock().get(&5).copied().unwrap();
+        assert_eq!((restored.uid, restored.flows), (45, 1));
+        assert!(table.lookup(&victim).is_some());
+        assert_eq!(table.drain_ns(5), 1);
     }
 
     #[test]
@@ -4165,10 +4278,7 @@ mod tests {
         assert!(table.lookup(&requested).is_none());
         assert_eq!(table.entries.read().len(), CT_MAX_ENTRIES_PER_NS);
         assert_eq!(table.len(), CT_MAX_ENTRIES_PER_NS);
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&5).copied(),
-            Some(CT_MAX_ENTRIES_PER_NS)
-        );
+        assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
         assert!(!table.capacity_preparing.load(Ordering::Acquire));
         // The permit is released after settlement, so the next creator can
         // replace an entry normally instead of permanently losing admission.
@@ -4214,10 +4324,7 @@ mod tests {
         assert!(matches!(committed, CtEgressResult::Committed(_)));
         assert_eq!(table.entries.read().len(), CT_MAX_ENTRIES_PER_NS);
         assert_eq!(table.len(), CT_MAX_ENTRIES_PER_NS);
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&5).copied(),
-            Some(CT_MAX_ENTRIES_PER_NS)
-        );
+        assert_eq!(table.flow_count_for_test(5), Some(CT_MAX_ENTRIES_PER_NS));
         assert!(!table.capacity_preparing.load(Ordering::Acquire));
         assert_eq!(table.drain_ns(5), CT_MAX_ENTRIES_PER_NS);
     }
@@ -4298,7 +4405,7 @@ mod tests {
             "failed namespace publication must restore the detached LRU victim"
         );
         assert_eq!(
-            table.ns_entry_counts.lock().get(&CT_ROOT_NS).copied(),
+            table.flow_count_for_test(CT_ROOT_NS),
             Some(root_flows),
             "victim namespace charge must be restored exactly"
         );
@@ -4327,10 +4434,7 @@ mod tests {
         assert_eq!(table.len(), CT_MAX_ENTRIES);
         assert!(table.lookup(&requester_key).is_none());
         assert!(table.lookup(&victim_key).is_some());
-        assert_eq!(
-            table.ns_entry_counts.lock().get(&CT_ROOT_NS).copied(),
-            Some(root_flows)
-        );
+        assert_eq!(table.flow_count_for_test(CT_ROOT_NS), Some(root_flows));
         assert!(table.ns_entry_counts.lock().get(&99).is_none());
 
         assert_eq!(table.drain_ns(51), CT_MAX_ENTRIES_PER_NS);
