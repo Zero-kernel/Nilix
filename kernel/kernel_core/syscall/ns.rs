@@ -95,6 +95,7 @@ fn translate_credentials_for_user_ns(
         keepcaps: creds.keepcaps,
         setgroups_denied: creds.setgroups_denied,
         supplementary_groups: groups,
+        dac_origins: Default::default(),
     })
 }
 
@@ -248,18 +249,16 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     // Linux `create_user_ns()`: require the creator's `(euid, egid)` to be mapped
     // in `current_user_ns` (`EPERM` if unmapped) and read credentials outside the
     // PCB lock via `begin_authorization()` so write contention never drops owner IDs.
+    let mut user_cred_source = None;
     let prepared_user_ns = if creating_user_ns {
         let creds_arc = proc_arc.lock().shared_credentials();
         let (owner_euid, owner_egid) = {
             let auth = creds_arc.begin_authorization();
             let c = auth.read();
-            (c.euid, c.egid)
+            user_cred_source = Some((Arc::clone(&creds_arc), creds_arc.generation()));
+            c.namespace_owner(&current_user_ns)
+                .ok_or(SyscallError::EPERM)?
         };
-        if current_user_ns.map_uid_from_ns(owner_euid).is_none()
-            || current_user_ns.map_gid_from_ns(owner_egid).is_none()
-        {
-            return Err(SyscallError::EPERM);
-        }
         Some(
             crate::user_namespace::clone_user_namespace_with_owner(
                 current_user_ns.clone(),
@@ -511,6 +510,17 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         }
         if creating_user_ns && prepared_fs.is_none() && Arc::strong_count(&proc.fs) > 1 {
             return Err(SyscallError::EAGAIN);
+        }
+
+        // Last fallible step. The single-thread check and PCB lock keep
+        // credential inheritance and namespace publication together.
+        if let Some((source, generation)) = &user_cred_source {
+            if !Arc::ptr_eq(source, &proc.shared_credentials()) {
+                return Err(SyscallError::EAGAIN);
+            }
+            source
+                .try_inherit_dac_ids(&current_user_ns, *generation)
+                .ok_or(SyscallError::EAGAIN)?;
         }
 
         let mut displaced = DisplacedUnshare {
