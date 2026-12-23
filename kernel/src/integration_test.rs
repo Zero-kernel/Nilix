@@ -454,7 +454,7 @@ pub fn test_memory_mapping() {
 ///
 /// This test verifies the ext2 write infrastructure is compiled and functional.
 /// Full write testing requires a writable test file in the disk image.
-pub fn test_ext2_write() {
+pub fn test_ext2_write(scratch_mounted: bool) -> Result<(), vfs::FsError> {
     klog_always!("  [TEST] Ext2 Write Support...");
 
     vfs::ext2::run_ext2_direct_write_preflight_self_test();
@@ -468,321 +468,269 @@ pub fn test_ext2_write() {
     vfs::ext2::run_ext2_create_self_test();
     klog_always!("    Ext2Fs::create transactional file creation passed");
 
-    // Optional mounted-image probe. The deterministic fail-closed production
-    // open/cache test above is the RF178-37 acceptance criterion.
-    match vfs::VFS.stat_trusted("/mnt") {
-        Ok(stat) => {
-            let flags = vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY | vfs::OpenFlags::O_DIRECTORY);
-            let first = vfs::VFS.open_trusted("/mnt", flags, 0);
-            let second = vfs::VFS.open_trusted("/mnt", flags, 0);
-            if let (Ok(first), Ok(second)) = (first, second) {
-                let first = first.as_any().downcast_ref::<vfs::FileHandle>();
-                let second = second.as_any().downcast_ref::<vfs::FileHandle>();
-                if let (Some(first), Some(second)) = (first, second) {
-                    if first.inode.as_any().is::<vfs::Ext2Inode>()
-                        && second.inode.as_any().is::<vfs::Ext2Inode>()
-                    {
-                        let ext2 = first
-                            .inode
-                            .as_any()
-                            .downcast_ref::<vfs::Ext2Inode>()
-                            .expect("ext2 downcast after type check");
-                        assert!(
-                            ext2.uses_internal_journal()
-                                .expect("query mounted ext2 journal"),
-                            "production ext2 image must use its internal JBD2 journal"
-                        );
-                        assert!(
-                            alloc::sync::Arc::ptr_eq(&first.inode, &second.inode),
-                            "independent ext2 opens must share the canonical inode Arc"
-                        );
-                        klog_always!("    RF178-37 mounted-ext2 dual-open identity passed");
-                        let alloc_flags = vfs::OpenFlags::new(vfs::OpenFlags::O_RDWR);
-                        // The R180-6 JBD2 write probe is optional: the deterministic
-                        // fail-closed test above is the RF178-37 acceptance criterion.
-                        // The probe file is created by the production `ensure-ext3-image`
-                        // fixture; a minimal image (e.g. the syz-fuzzer's fresh disk)
-                        // may not carry it, in which case the probe skips gracefully
-                        // like the not-mounted / not-ext2 / dual-open-failed branches
-                        // above rather than kernel-panic via .expect().
-                        match vfs::VFS.open_trusted("/mnt/test/alloc.bin", alloc_flags, 0) {
-                            Ok(alloc_file_ops) => {
-                                let alloc_file = alloc_file_ops
-                                    .as_any()
-                                    .downcast_ref::<vfs::FileHandle>()
-                                    .expect("ext3 allocation probe FileHandle");
-                                // A recovery boot runs on the exact crashed
-                                // disk, so this probe's own byte from the earlier boot
-                                // may already be there. The write below then takes the
-                                // mapped commit path instead of allocation.
-                                let probe_size = alloc_file
-                                    .inode
-                                    .stat()
-                                    .expect("stat production ext3 allocation probe")
-                                    .size;
-                                assert!(
-                                    probe_size <= 1,
-                                    "production allocation probe must be empty or hold its own byte"
-                                );
-                                if probe_size == 1 {
-                                    let mut previous = [0u8; 1];
-                                    assert_eq!(alloc_file.inode.read_at(0, &mut previous), Ok(1));
-                                    assert_eq!(
-                                        previous, *b"J",
-                                        "production allocation probe lost its committed byte"
-                                    );
-                                }
-                                assert_eq!(
-                                    alloc_file.write(b"J"),
-                                    Ok(1),
-                                    "production image write must traverse JBD2 allocation/mapped commit"
-                                );
-                                let mut committed = [0u8; 1];
-                                assert_eq!(
-                                    alloc_file.inode.read_at(0, &mut committed),
-                                    Ok(1),
-                                    "production JBD2 write must be immediately readable"
-                                );
-                                assert_eq!(committed, *b"J");
-                                klog_always!("    R180-6 production JBD2 write path passed");
+    if scratch_mounted {
+        test_mounted_ext3_fixture()?;
+    }
+    klog_always!("    ✓ Ext2 write infrastructure compiled");
+    Ok(())
+}
 
-                                // Keep the durability witness alloc.bin at its
-                                // committed single byte across arbitrary reboot.
-                                // The mutation probe owns a separate scratch name.
-                                const MUT_PATH: &str = "/mnt/test/.ext2-mut-probe";
-                                let mutation_ops = vfs::VFS
-                                    .open_trusted(
-                                        MUT_PATH,
-                                        vfs::OpenFlags::new(
-                                            vfs::OpenFlags::O_RDWR
-                                                | vfs::OpenFlags::O_CREAT
-                                                | vfs::OpenFlags::O_TRUNC
-                                                | vfs::OpenFlags::O_NOFOLLOW,
-                                        ),
-                                        0o600,
-                                    )
-                                    .expect("open EXT2-MUT scratch");
-                                let mutation = mutation_ops
-                                    .as_any()
-                                    .downcast_ref::<vfs::FileHandle>()
-                                    .expect("mutation FileHandle");
-                                // EXT2-MUT: on the real page cache, a truncated tail
-                                // must not come back when the file grows again.
-                                assert_eq!(mutation.inode.write_at(0, b"JKL"), Ok(3));
-                                let mut cached = [0u8; 3];
-                                assert_eq!(mutation.inode.read_at(0, &mut cached), Ok(3));
-                                assert_eq!(cached, *b"JKL");
-                                mutation.inode.truncate(1).expect("EXT2-MUT truncate");
-                                assert_eq!(mutation.inode.read_at(1, &mut cached), Ok(0));
-                                mutation.inode.truncate(3).expect("EXT2-MUT grow");
-                                assert_eq!(mutation.inode.read_at(0, &mut cached), Ok(3));
-                                assert_eq!(cached, *b"J\0\0");
-                                mutation.inode.truncate(1).expect("EXT2-MUT restore");
-                                klog_always!("    EXT2-MUT production truncate path passed");
-
-                                // EXT2-MUT: past the direct range on the real image,
-                                // through a mapping block and back. Sixteen 1-page
-                                // writes are what the combined stress profile needs.
-                                let page = [0x4Du8; 4096];
-                                for index in 0..16u64 {
-                                    assert_eq!(
-                                        mutation.inode.write_at(index * 4096, &page),
-                                        Ok(4096),
-                                        "EXT2-MUT indirect write"
-                                    );
-                                }
-                                let mut tail = [0u8; 4096];
-                                assert_eq!(mutation.inode.read_at(15 * 4096, &mut tail), Ok(4096));
-                                assert_eq!(tail, page);
-                                mutation
-                                    .inode
-                                    .truncate(1)
-                                    .expect("EXT2-MUT indirect shrink");
-                                assert_eq!(mutation.inode.write_at(0, b"J"), Ok(1));
-                                klog_always!("    EXT2-MUT production indirect path passed");
-                                // Cached bytes and storage remain attached to the
-                                // unlinked open description until its final close.
-                                let old_ino = mutation.inode.ino();
-                                vfs::VFS
-                                    .unlink_trusted(MUT_PATH, Some(false))
-                                    .expect("unlink open probe");
-                                assert_eq!(mutation.inode.stat().unwrap().nlink, 0);
-                                assert_eq!(mutation.inode.write_at(0, b"old"), Ok(3));
-                                let replacement_ops = vfs::VFS
-                                    .open_trusted(
-                                        MUT_PATH,
-                                        vfs::OpenFlags::new(
-                                            vfs::OpenFlags::O_RDWR
-                                                | vfs::OpenFlags::O_CREAT
-                                                | vfs::OpenFlags::O_EXCL,
-                                        ),
-                                        0o600,
-                                    )
-                                    .expect("replacement probe");
-                                let replacement = replacement_ops
-                                    .as_any()
-                                    .downcast_ref::<vfs::FileHandle>()
-                                    .unwrap();
-                                assert_ne!(old_ino, replacement.inode.ino());
-                                assert_eq!(replacement.inode.write_at(0, b"new"), Ok(3));
-                                assert_eq!(replacement.inode.read_at(0, &mut cached), Ok(3));
-                                assert_eq!(cached, *b"new");
-                                assert_eq!(mutation.inode.read_at(0, &mut cached), Ok(3));
-                                assert_eq!(cached, *b"old");
-                                drop(mutation_ops);
-                                vfs::VFS.unlink_trusted(MUT_PATH, Some(false)).unwrap();
-                                drop(replacement_ops);
-                                // Recover interrupted prior probe runs before
-                                // creating a fresh directory and both link forms.
-                                for name in [
-                                    "/mnt/test/.ext2-mut-dir/short",
-                                    "/mnt/test/.ext2-mut-dir/long",
-                                    "/mnt/test/.ext2-mut-dir/target",
-                                ] {
-                                    match vfs::VFS.unlink_trusted(name, Some(false)) {
-                                        Ok(()) | Err(vfs::FsError::NotFound) => {}
-                                        Err(e) => panic!("namespace cleanup: {e:?}"),
-                                    }
-                                }
-                                match vfs::VFS.unlink_trusted("/mnt/test/.ext2-mut-dir", Some(true))
-                                {
-                                    Ok(()) | Err(vfs::FsError::NotFound) => {}
-                                    Err(e) => panic!("directory cleanup: {e:?}"),
-                                }
-                                let directory = vfs::VFS
-                                    .create_trusted(
-                                        "/mnt/test/.ext2-mut-dir",
-                                        vfs::FileMode::directory(0o750),
-                                    )
-                                    .expect("mkdir probe");
-                                assert_eq!(directory.stat().unwrap().nlink, 2);
-                                let target = vfs::VFS
-                                    .create_trusted(
-                                        "/mnt/test/.ext2-mut-dir/target",
-                                        vfs::FileMode::regular(0o600),
-                                    )
-                                    .unwrap();
-                                assert_eq!(target.write_at(0, b"link"), Ok(4));
-                                assert_eq!(
-                                    vfs::VFS.unlink_trusted("/mnt/test/.ext2-mut-dir", Some(true)),
-                                    Err(vfs::FsError::NotEmpty)
-                                );
-                                for (name, value) in [("/mnt/test/.ext2-mut-dir/short", "target"), ("/mnt/test/.ext2-mut-dir/long", "././././././././././././././././././././././././././././././././target")] {
-                                    vfs::VFS.symlink_trusted(name, value).expect("symlink probe");
-                                    let opened = vfs::VFS.open_trusted(name, vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY), 0).expect("follow symlink");
-                                    let mut bytes = [0; 4]; assert_eq!(opened.as_any().downcast_ref::<vfs::FileHandle>().unwrap().read(&mut bytes), Ok(4)); assert_eq!(&bytes, b"link");
-                                    drop(opened);
-                                    vfs::VFS.unlink_trusted(name, Some(false)).unwrap();
-                                }
-                                vfs::VFS
-                                    .unlink_trusted("/mnt/test/.ext2-mut-dir/target", Some(false))
-                                    .unwrap();
-                                drop(target);
-                                vfs::VFS
-                                    .unlink_trusted("/mnt/test/.ext2-mut-dir", Some(true))
-                                    .unwrap();
-                                drop(directory);
-                                klog_always!("    EXT2-MUT production namespace path passed");
-                            }
-                            Err(e) => {
-                                klog_always!(
-                                    "    - /mnt/test/alloc.bin unavailable: {:?}; R180-6 JBD2 write probe skipped",
-                                    e
-                                );
-                            }
-                        }
-
-                        // Ext2Fs::create production probe: O_CREAT|O_EXCL must
-                        // traverse the transactional create path (was
-                        // result_open:-38 ENOSYS before Ext2Fs::create).  On a
-                        // fresh image the file is created (Ok) and the full probe
-                        // runs; on a reused image the file already exists (Err)
-                        // and the probe skips — the deterministic
-                        // run_ext2_create_self_test above verifies create every
-                        // boot regardless.
-                        let create_flags = vfs::OpenFlags::new(
-                            vfs::OpenFlags::O_WRONLY
-                                | vfs::OpenFlags::O_CREAT
-                                | vfs::OpenFlags::O_EXCL
-                                | vfs::OpenFlags::O_NOFOLLOW,
-                        );
-                        match vfs::VFS.open_trusted(
-                            "/mnt/test/.syz-create-probe.bin",
-                            create_flags,
-                            0o600,
-                        ) {
-                            Ok(probe_ops) => {
-                                let probe = probe_ops
-                                    .as_any()
-                                    .downcast_ref::<vfs::FileHandle>()
-                                    .expect("create probe FileHandle");
-                                assert_eq!(probe.write(b"X"), Ok(1), "create probe write");
-                                let probe_ino = probe.inode.stat().expect("stat create probe").ino;
-                                let _ = probe;
-                                drop(probe_ops);
-                                let rd = vfs::VFS
-                                    .open_trusted(
-                                        "/mnt/test/.syz-create-probe.bin",
-                                        vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY),
-                                        0,
-                                    )
-                                    .expect("reopen create probe O_RDONLY");
-                                let rd = rd
-                                    .as_any()
-                                    .downcast_ref::<vfs::FileHandle>()
-                                    .expect("reopen FileHandle");
-                                assert_eq!(
-                                    rd.inode.stat().expect("stat reopen").ino,
-                                    probe_ino,
-                                    "create probe must be cache-canonical across opens"
-                                );
-                                let mut buf = [0u8; 1];
-                                assert_eq!(
-                                    rd.inode.read_at(0, &mut buf),
-                                    Ok(1),
-                                    "create probe readback"
-                                );
-                                assert_eq!(buf, *b"X");
-                                assert!(
-                                    matches!(
-                                        vfs::VFS.open_trusted(
-                                            "/mnt/test/.syz-create-probe.bin",
-                                            create_flags,
-                                            0o600
-                                        ),
-                                        Err(_),
-                                    ),
-                                    "O_CREAT|O_EXCL on existing must fail"
-                                );
-                                klog_always!("    Ext2Fs::create production probe passed");
-                            }
-                            Err(e) => {
-                                klog_always!(
-                                    "    - /mnt/test create probe unavailable ({:?}); create probe skipped",
-                                    e
-                                );
-                            }
-                        }
-                    } else {
-                        klog_always!("    - /mnt is not ext2; mounted-image probe skipped");
-                    }
-                } else {
-                    klog_always!("    - /mnt handles are not FileHandle; probe skipped");
-                }
-            } else {
-                klog_always!("    - /mnt dual-open unavailable; probe skipped");
+/// The mounted image is external input even on an explicitly selected
+/// disposable device. Preserve gate failures without panicking during boot.
+fn test_mounted_ext3_fixture() -> Result<(), vfs::FsError> {
+    macro_rules! check_image {
+        ($cond:expr, $reason:literal $(,)?) => {
+            if !$cond {
+                klog_always!("    [FAIL] {}", $reason);
+                return Err(vfs::FsError::Invalid);
             }
-            klog_always!("    ✓ /mnt mounted (ino={})", stat.ino);
-            klog_always!("    ✓ Ext2 write_at() implemented");
-            klog_always!("    ✓ Block allocation with bitmap management");
-            klog_always!("    ✓ Inode persistence to disk");
-        }
-        Err(e) => {
-            klog_always!("    - /mnt not mounted: {:?}", e);
+        };
+        ($cond:expr $(,)?) => {
+            if !$cond {
+                klog_always!("    [FAIL] image check at line {}", line!());
+                return Err(vfs::FsError::Invalid);
+            }
+        };
+    }
+    let flags = vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY | vfs::OpenFlags::O_DIRECTORY);
+    let first = vfs::VFS.open_trusted("/mnt", flags, 0)?;
+    let second = vfs::VFS.open_trusted("/mnt", flags, 0)?;
+    let first = first
+        .as_any()
+        .downcast_ref::<vfs::FileHandle>()
+        .ok_or(vfs::FsError::Invalid)?;
+    let second = second
+        .as_any()
+        .downcast_ref::<vfs::FileHandle>()
+        .ok_or(vfs::FsError::Invalid)?;
+    let ext2 = first
+        .inode
+        .as_any()
+        .downcast_ref::<vfs::Ext2Inode>()
+        .ok_or(vfs::FsError::Invalid)?;
+    check_image!(
+        ext2.uses_internal_journal()?,
+        "fixture must use an internal journal"
+    );
+    check_image!(
+        alloc::sync::Arc::ptr_eq(&first.inode, &second.inode),
+        "mounted ext2 opens must share a canonical inode"
+    );
+    klog_always!("    RF178-37 mounted-ext2 dual-open identity passed");
+    let alloc_flags = vfs::OpenFlags::new(vfs::OpenFlags::O_RDWR | vfs::OpenFlags::O_NOFOLLOW);
+    let alloc_file_ops = vfs::VFS.open_trusted("/mnt/test/alloc.bin", alloc_flags, 0)?;
+    let alloc_file = alloc_file_ops
+        .as_any()
+        .downcast_ref::<vfs::FileHandle>()
+        .ok_or(vfs::FsError::Invalid)?;
+    // A recovery boot runs on the exact crashed
+    // disk, so this probe's own byte from the earlier boot
+    // may already be there. The write below then takes the
+    // mapped commit path instead of allocation.
+    let probe_size = alloc_file.inode.stat()?.size;
+    check_image!(
+        probe_size <= 1,
+        "production allocation probe must be empty or hold its own byte"
+    );
+    if probe_size == 1 {
+        let mut previous = [0u8; 1];
+        check_image!(alloc_file.inode.read_at(0, &mut previous) == Ok(1));
+        check_image!(
+            previous == *b"J",
+            "production allocation probe lost its committed byte"
+        );
+    }
+    check_image!(
+        alloc_file.write(b"J") == Ok(1),
+        "production image write must traverse JBD2 allocation/mapped commit"
+    );
+    let mut committed = [0u8; 1];
+    check_image!(
+        alloc_file.inode.read_at(0, &mut committed) == Ok(1),
+        "production JBD2 write must be immediately readable"
+    );
+    check_image!(committed == *b"J");
+    klog_always!("    R180-6 production JBD2 write path passed");
+
+    // Keep the durability witness alloc.bin at its
+    // committed single byte across arbitrary reboot.
+    // The mutation probe owns a separate scratch name.
+    const MUT_PATH: &str = "/mnt/test/.ext2-mut-probe";
+    let mutation_ops = vfs::VFS.open_trusted(
+        MUT_PATH,
+        vfs::OpenFlags::new(
+            vfs::OpenFlags::O_RDWR
+                | vfs::OpenFlags::O_CREAT
+                | vfs::OpenFlags::O_TRUNC
+                | vfs::OpenFlags::O_NOFOLLOW,
+        ),
+        0o600,
+    )?;
+    let mutation = mutation_ops
+        .as_any()
+        .downcast_ref::<vfs::FileHandle>()
+        .ok_or(vfs::FsError::Invalid)?;
+    // EXT2-MUT: on the real page cache, a truncated tail
+    // must not come back when the file grows again.
+    check_image!(mutation.inode.write_at(0, b"JKL") == Ok(3));
+    let mut cached = [0u8; 3];
+    check_image!(mutation.inode.read_at(0, &mut cached) == Ok(3));
+    check_image!(cached == *b"JKL");
+    mutation.inode.truncate(1)?;
+    check_image!(mutation.inode.read_at(1, &mut cached) == Ok(0));
+    mutation.inode.truncate(3)?;
+    check_image!(mutation.inode.read_at(0, &mut cached) == Ok(3));
+    check_image!(cached == *b"J\0\0");
+    mutation.inode.truncate(1)?;
+    klog_always!("    EXT2-MUT production truncate path passed");
+
+    // EXT2-MUT: past the direct range on the real image,
+    // through a mapping block and back. Sixteen 1-page
+    // writes are what the combined stress profile needs.
+    let page = [0x4Du8; 4096];
+    for index in 0..16u64 {
+        check_image!(
+            mutation.inode.write_at(index * 4096, &page) == Ok(4096),
+            "EXT2-MUT indirect write"
+        );
+    }
+    let mut tail = [0u8; 4096];
+    check_image!(mutation.inode.read_at(15 * 4096, &mut tail) == Ok(4096));
+    check_image!(tail == page);
+    mutation.inode.truncate(1)?;
+    check_image!(mutation.inode.write_at(0, b"J") == Ok(1));
+    klog_always!("    EXT2-MUT production indirect path passed");
+    // Cached bytes and storage remain attached to the
+    // unlinked open description until its final close.
+    let old_ino = mutation.inode.ino();
+    vfs::VFS.unlink_trusted(MUT_PATH, Some(false))?;
+    check_image!(mutation.inode.stat()?.nlink == 0);
+    check_image!(mutation.inode.write_at(0, b"old") == Ok(3));
+    let replacement_ops = vfs::VFS.open_trusted(
+        MUT_PATH,
+        vfs::OpenFlags::new(
+            vfs::OpenFlags::O_RDWR | vfs::OpenFlags::O_CREAT | vfs::OpenFlags::O_EXCL,
+        ),
+        0o600,
+    )?;
+    let replacement = replacement_ops
+        .as_any()
+        .downcast_ref::<vfs::FileHandle>()
+        .ok_or(vfs::FsError::Invalid)?;
+    check_image!(old_ino != replacement.inode.ino());
+    check_image!(replacement.inode.write_at(0, b"new") == Ok(3));
+    check_image!(replacement.inode.read_at(0, &mut cached) == Ok(3));
+    check_image!(cached == *b"new");
+    check_image!(mutation.inode.read_at(0, &mut cached) == Ok(3));
+    check_image!(cached == *b"old");
+    drop(mutation_ops);
+    vfs::VFS.unlink_trusted(MUT_PATH, Some(false))?;
+    drop(replacement_ops);
+    // Recover interrupted prior probe runs before
+    // creating a fresh directory and both link forms.
+    for name in [
+        "/mnt/test/.ext2-mut-dir/short",
+        "/mnt/test/.ext2-mut-dir/long",
+        "/mnt/test/.ext2-mut-dir/target",
+    ] {
+        match vfs::VFS.unlink_trusted(name, Some(false)) {
+            Ok(()) | Err(vfs::FsError::NotFound) => {}
+            Err(e) => return Err(e),
         }
     }
+    match vfs::VFS.unlink_trusted("/mnt/test/.ext2-mut-dir", Some(true)) {
+        Ok(()) | Err(vfs::FsError::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    let directory =
+        vfs::VFS.create_trusted("/mnt/test/.ext2-mut-dir", vfs::FileMode::directory(0o750))?;
+    check_image!(directory.stat()?.nlink == 2);
+    let target = vfs::VFS.create_trusted(
+        "/mnt/test/.ext2-mut-dir/target",
+        vfs::FileMode::regular(0o600),
+    )?;
+    check_image!(target.write_at(0, b"link") == Ok(4));
+    check_image!(
+        vfs::VFS.unlink_trusted("/mnt/test/.ext2-mut-dir", Some(true))
+            == Err(vfs::FsError::NotEmpty)
+    );
+    for (name, value) in [
+        ("/mnt/test/.ext2-mut-dir/short", "target"),
+        (
+            "/mnt/test/.ext2-mut-dir/long",
+            "././././././././././././././././././././././././././././././././target",
+        ),
+    ] {
+        vfs::VFS.symlink_trusted(name, value)?;
+        let opened =
+            vfs::VFS.open_trusted(name, vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY), 0)?;
+        let mut bytes = [0; 4];
+        check_image!(
+            opened
+                .as_any()
+                .downcast_ref::<vfs::FileHandle>()
+                .ok_or(vfs::FsError::Invalid)?
+                .read(&mut bytes)
+                == Ok(4)
+        );
+        check_image!(&bytes == b"link");
+        drop(opened);
+        vfs::VFS.unlink_trusted(name, Some(false))?;
+    }
+    vfs::VFS.unlink_trusted("/mnt/test/.ext2-mut-dir/target", Some(false))?;
+    drop(target);
+    vfs::VFS.unlink_trusted("/mnt/test/.ext2-mut-dir", Some(true))?;
+    drop(directory);
+    klog_always!("    EXT2-MUT production namespace path passed");
 
-    klog_always!("    ✓ Ext2 write infrastructure compiled");
+    let create_flags = vfs::OpenFlags::new(
+        vfs::OpenFlags::O_WRONLY
+            | vfs::OpenFlags::O_CREAT
+            | vfs::OpenFlags::O_EXCL
+            | vfs::OpenFlags::O_NOFOLLOW,
+    );
+    match vfs::VFS.open_trusted("/mnt/test/.syz-create-probe.bin", create_flags, 0o600) {
+        Ok(probe_ops) => {
+            let probe = probe_ops
+                .as_any()
+                .downcast_ref::<vfs::FileHandle>()
+                .ok_or(vfs::FsError::Invalid)?;
+            check_image!(probe.write(b"X") == Ok(1), "create probe write");
+            let probe_ino = probe.inode.stat()?.ino;
+            let _ = probe;
+            drop(probe_ops);
+            let rd = vfs::VFS.open_trusted(
+                "/mnt/test/.syz-create-probe.bin",
+                vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY),
+                0,
+            )?;
+            let rd = rd
+                .as_any()
+                .downcast_ref::<vfs::FileHandle>()
+                .ok_or(vfs::FsError::Invalid)?;
+            check_image!(
+                rd.inode.stat()?.ino == probe_ino,
+                "create probe must be cache-canonical across opens"
+            );
+            let mut buf = [0u8; 1];
+            check_image!(
+                rd.inode.read_at(0, &mut buf) == Ok(1),
+                "create probe readback"
+            );
+            check_image!(buf == *b"X");
+            check_image!(
+                matches!(
+                    vfs::VFS.open_trusted("/mnt/test/.syz-create-probe.bin", create_flags, 0o600),
+                    Err(_),
+                ),
+                "O_CREAT|O_EXCL on existing must fail"
+            );
+            klog_always!("    Ext2Fs::create production probe passed");
+        }
+        Err(vfs::FsError::Exists) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// Test the fallible ordered map (next-phase #11 / R165-14).
@@ -1272,7 +1220,7 @@ pub fn test_user_stack_builder() {
 }
 
 /// 运行所有集成测试
-pub fn run_all_tests() {
+pub fn run_all_tests(scratch_mounted: bool) {
     klog_always!();
     klog_always!("=== Component Integration Tests ===");
     klog_always!();
@@ -1301,7 +1249,13 @@ pub fn run_all_tests() {
     test_seccomp_chain_cap();
     test_conntrack_reclaim();
     test_user_stack_builder();
-    test_ext2_write();
+    if let Err(err) = test_ext2_write(scratch_mounted) {
+        klog_always!(
+            "    [FAIL] Mounted scratch image validation failed ({:?})",
+            err
+        );
+        return;
+    }
 
     klog_always!();
     klog_always!("=== All Component Tests Passed! ===");

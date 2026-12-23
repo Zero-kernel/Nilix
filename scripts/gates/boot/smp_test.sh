@@ -86,7 +86,7 @@ echo ""
 
 # One shared supervisor owns completion-mode QEMU and retains its exit receipt.
 # QEMU_GATE_MODE=window preserves the full GNU-timeout stability contract.
-python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --source "$ESP" --output "$ser.inputs" \
+python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --selftest runtime --source "$ESP" --output "$ser.inputs" \
     --firmware "$OVMF" --qemu "$(command -v "$QEMU")" || exit 2
 "$QEMU" --version > "$ser.inputs/qemu.version" 2>&1 || exit 2
 

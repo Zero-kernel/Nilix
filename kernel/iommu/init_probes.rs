@@ -132,10 +132,13 @@ fn assert_retained(unit: &VtdUnit, translation_case: bool) {
 }
 
 /// Terminal guest driver at the normal IOMMU initialization site.
-pub fn run_init_failure_probe(rsdp_phys: u64) -> ! {
+pub fn run_init_failure_probe(rsdp_phys: u64, raw_pci_dma_permitted: fn(bool) -> bool) -> ! {
     let scenario = scenario();
     assert!(matches!(scenario, "constructor" | "sirtp" | "ir" | "te"));
     assert!(!crate::init_done());
+    // Legacy before probing is not evidence of a machine without a DMAR.
+    assert!(!raw_pci_dma_permitted(false));
+    assert!(!raw_pci_dma_permitted(true));
     assert!(!crate::IOMMU_INIT_FAILED.load(Ordering::Acquire));
     let dmar = crate::dmar::parse_dmar_table(rsdp_phys).expect("probe requires Q35 DMAR");
     assert_eq!(dmar.drhd_count(), 1, "probe supports one Q35 DRHD");
@@ -163,6 +166,14 @@ pub fn run_init_failure_probe(rsdp_phys: u64) -> ! {
     assert_eq!(crate::unit_count(), 0);
     assert!(!crate::IOMMU_ENABLED.load(Ordering::Acquire));
     assert!(crate::IOMMU_INIT_FAILED.load(Ordering::Acquire));
+    // Exercise the same decision as GPU, AC97, xHCI, virtio-fs and vsock
+    // after a real unit failure, including the default Balanced profile.
+    assert!(!raw_pci_dma_permitted(false));
+    assert!(!raw_pci_dma_permitted(true));
+    klog::klog_always!(
+        "PCI-DMA-POLICY PASS case={} early=denied failure=denied",
+        scenario
+    );
     assert_eq!(crate::FAULT_UNIT_COUNT.load(Ordering::Acquire), 0);
     assert!(crate::FAULT_UNIT_PTRS
         .iter()

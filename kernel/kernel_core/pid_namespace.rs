@@ -637,7 +637,7 @@ fn register_child_namespace(
 
         {
             let mut children = parent.children.lock();
-            if parent.shutting_down.load(Ordering::Acquire) {
+            if parent.is_shutting_down() {
                 failure = Some(PidNamespaceError::NamespaceShuttingDown);
             } else if children.len() >= MAX_CHILDREN_ENTRIES {
                 failure = Some(PidNamespaceError::MaxNamespaces);
@@ -879,7 +879,7 @@ impl PidNamespace {
         parent: PidNamespaceArc,
         fault: PidNamespaceCreateFault,
     ) -> Result<PidNamespaceArc, PidNamespaceError> {
-        if parent.shutting_down.load(Ordering::Acquire) {
+        if parent.is_shutting_down() {
             return Err(PidNamespaceError::NamespaceShuttingDown);
         }
         // Check nesting depth
@@ -1169,7 +1169,7 @@ impl PidNamespace {
     }
 
     fn alloc_pid_reserved(&self, global_pid: ProcessId) -> Result<ProcessId, PidNamespaceError> {
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.is_shutting_down() {
             return Err(PidNamespaceError::NamespaceShuttingDown);
         }
         let mut next = self.next_pid.lock();
@@ -1214,7 +1214,7 @@ impl PidNamespace {
         global_pid: ProcessId,
         requested_ns_pid: ProcessId,
     ) -> Result<ProcessId, PidNamespaceError> {
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.is_shutting_down() {
             return Err(PidNamespaceError::NamespaceShuttingDown);
         }
         if requested_ns_pid == 0 || requested_ns_pid > MAX_NS_PID {
@@ -1389,6 +1389,10 @@ impl PidNamespace {
     /// Called when init exits. Returns true if this call triggered the transition.
     pub fn mark_shutting_down(&self) -> bool {
         let _children = self.children.lock();
+        // A closing ancestor already owns a complete subtree walk.
+        if self.is_shutting_down() {
+            return false;
+        }
         !self.shutting_down.swap(true, Ordering::SeqCst)
     }
 
@@ -1400,47 +1404,68 @@ impl PidNamespace {
         publish: impl FnOnce() -> R,
     ) -> Result<R, PidNamespaceError> {
         let _children = self.children.lock();
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.is_shutting_down() {
             return Err(PidNamespaceError::NamespaceShuttingDown);
         }
         Ok(publish())
     }
 
-    /// Check if namespace is shutting down.
+    /// Shutdown is inherited immediately, including by an empty descendant
+    /// held via a namespace fd. The parent chain is immutable and bounded by
+    /// MAX_PID_NS_LEVEL. No child snapshot or nested lifecycle locks are needed.
     #[inline]
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        let mut current = Some(self);
+        while let Some(ns) = current {
+            if ns.shutting_down.load(Ordering::Acquire) {
+                return true;
+            }
+            current = ns.parent.as_deref();
+        }
+        false
     }
 
-    /// Mark every DESCENDANT namespace
-    /// shutting-down (this namespace is already marked by the caller's
-    /// `mark_shutting_down`). Run at the start of the init-death cascade so a
-    /// member that joins a nested namespace mid-teardown is never adopted as a
-    /// reaper by `reparent_orphans`, which skips `is_shutting_down` namespaces.
-    ///
-    /// Best-effort and allocation-fallible: the traversal stack uses `try_reserve`;
-    /// OOM skips only the branch whose children could not be snapshotted while
-    /// already-queued siblings are still marked. This runs inside teardown, where
-    /// a panic would abandon the dying task. Touches only namespace leaf mutexes —
-    /// holds no PCB or `PROCESS_TABLE` lock.
-    pub fn mark_descendants_shutting_down(&self) {
-        let mut stack = AdmittedVec::new(HeapClass::CoreProcess);
-        if append_live_children(self, &mut stack).is_err() {
-            return;
-        }
-        while let Some(cur) = stack.pop() {
-            cur.shutting_down.store(true, Ordering::SeqCst);
-            // OOM may prevent discovering this node's children, but must not
-            // abandon siblings already queued from earlier snapshots.
-            if append_live_children(&cur, &mut stack).is_err() {
-                continue;
+    /// Walk an already closed namespace without any heap reservation. Every
+    /// published descendant has a mapping here (assign_pid_chain), and
+    /// with_live_publication checks the ancestor latch before publication.
+    /// Use an exclusive key cursor so reaping cannot shift an unvisited PID
+    /// behind us. A victim may be detached or its global PID reused after the
+    /// snapshot, so the callback must validate membership under the PCB lock.
+    pub(crate) fn for_each_shutdown_victim(
+        &self,
+        dying_pid: ProcessId,
+        mut visit: impl FnMut(ProcessId),
+    ) {
+        use core::ops::Bound::{Excluded, Unbounded};
+        const BATCH: usize = 32;
+        debug_assert!(self.is_shutting_down());
+        let mut start = Unbounded;
+        loop {
+            let mut batch = [0; BATCH];
+            let mut n = 0;
+            {
+                let _transaction = PID_MAPPING_TRANSACTION.lock();
+                let mappings = self.pid_by_global.lock();
+                for (&pid, _) in mappings.range((start, Unbounded)).take(BATCH) {
+                    batch[n] = pid;
+                    n += 1;
+                }
             }
+            for &pid in &batch[..n] {
+                if pid != dying_pid {
+                    visit(pid);
+                }
+            }
+            if n < BATCH {
+                return;
+            }
+            start = Excluded(batch[n - 1]);
         }
     }
 
     /// Get all global PIDs of processes in this namespace.
     ///
-    /// Used for cascade killing when init exits.
+    /// Allocating snapshot for callers outside shutdown.
     pub fn members(&self) -> Result<AdmittedVec<ProcessId>, PidNamespaceError> {
         let mut out = AdmittedVec::new(HeapClass::CoreProcess);
         self.members_into(&mut out)?;
@@ -1902,18 +1927,13 @@ pub fn is_visible_in_namespace(
 pub fn get_cascade_kill_pids(ns: &PidNamespaceArc) -> AdmittedVec<ProcessId> {
     // Keep the legacy best-effort API, but route it through the fallible
     // traversal so no allocation or upgraded-Arc drop can occur under a
-    // namespace lifecycle lock. Production teardown uses the Result form.
+    // namespace lifecycle lock. Teardown uses for_each_shutdown_victim.
     get_cascade_kill_pids_fallible(ns).unwrap_or_else(|_| AdmittedVec::new(HeapClass::CoreProcess))
 }
 
 /// Fallible sibling of `get_cascade_kill_pids`.
 ///
-/// Identical subtree traversal and init-filter, but every `Vec` growth uses
-/// `try_reserve`, so enumerating the victims of an init-death cascade can never
-/// panic on OOM. A panic here would unwind out of `terminate_process` BEFORE
-/// `teardown_done` is published — precisely the teardown-abandonment class this
-/// slice eliminates. On allocation failure the caller logs and skips the cascade
-/// (a logged leak of un-cascaded members) rather than abandoning teardown.
+/// This allocating snapshot may fail and is never used by init teardown.
 pub fn get_cascade_kill_pids_fallible(
     ns: &PidNamespaceArc,
 ) -> Result<AdmittedVec<ProcessId>, PidNamespaceError> {
@@ -2097,7 +2117,18 @@ pub fn run_shutdown_creation_self_test() {
 
     let parent = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone())
         .expect("pid namespace self-test parent");
+    let descendant = PidNamespace::new_child(Arc::clone(&parent)).expect("shutdown child");
     assert!(parent.mark_shutting_down());
+    assert!(descendant.is_shutting_down());
+    assert!(!descendant.mark_shutting_down());
+    assert!(matches!(
+        descendant.with_live_child_source(|| ()),
+        Err(PidNamespaceError::NamespaceShuttingDown)
+    ));
+    assert!(matches!(
+        PidNamespace::new_child(descendant),
+        Err(PidNamespaceError::NamespaceShuttingDown)
+    ));
     assert!(matches!(
         PidNamespace::new_child(Arc::clone(&parent)),
         Err(PidNamespaceError::NamespaceShuttingDown)
@@ -2287,5 +2318,75 @@ mod root_fast_path_tests {
         detach_pid_chain(&chain_a, pid_a);
         assert_eq!(root.lookup_ns_pid(pid_a), None);
         assert_eq!(root.lookup_global(pid_a), None);
+
+        #[cfg(feature = "host_harness")]
+        shutdown_and_detach_nested_chains_without_heap(&root);
+    }
+
+    #[cfg(feature = "host_harness")]
+    fn shutdown_and_detach_nested_chains_without_heap(root: &PidNamespaceArc) {
+        use crate::process::{
+            request_namespace_exit_locked, Process, ProcessNameSnapshot, ProcessState,
+        };
+        use mm::heap_admission::{self, HeapOwner};
+        let ns = PidNamespace::new_child(root.clone()).unwrap();
+        let nested = PidNamespace::new_child(ns.clone()).unwrap();
+        let base = 0x190_2000;
+        let init = assign_pid_chain(ns.clone(), base).unwrap();
+        let mut chains: [_; 66] = core::array::from_fn(|i| {
+            let leaf = if i % 2 == 0 { &nested } else { &ns };
+            assign_pid_chain(leaf.clone(), base + i + 1).unwrap()
+        });
+        let task = Process::try_new_pcb(
+            base + 1,
+            1,
+            ProcessNameSnapshot::from_parts("pid-shutdown", ""),
+            120,
+        )
+        .unwrap();
+        let code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
+        // Exhaust just the thread-local owner, leaving unrelated tests alone.
+        let owner = HeapOwner::try_new().unwrap();
+        heap_admission::set_current_owner(Some(owner));
+        let remaining = heap_admission::current_owner_non_exec_remaining().unwrap();
+        let held = heap_admission::try_reserve(HeapClass::Pipe, remaining).unwrap();
+        assert!(heap_admission::try_reserve(HeapClass::CoreProcess, 1).is_err());
+        assert!(ns.mark_shutting_down());
+        assert!(nested.is_shutting_down());
+        let mut visited = 0;
+        ns.for_each_shutdown_victim(base, |pid| {
+            assert_eq!(pid, base + visited + 1);
+            let chain = &mut chains[visited];
+            {
+                // Reuse one fixture to exercise each mapped identity and
+                // the production membership check without a global table.
+                let mut proc = task.lock();
+                proc.pid = pid;
+                proc.state = ProcessState::Stopped;
+                proc.stopped = true;
+                proc.pending_kill.store(false, Ordering::Release);
+                assert_eq!(
+                    request_namespace_exit_locked(&mut proc, &ns, code, 0),
+                    crate::process::FatalExitPost::None
+                );
+                assert!(!proc.pending_kill.load(Ordering::Acquire));
+                core::mem::swap(&mut proc.pid_ns_chain, chain);
+                assert!(request_namespace_exit_locked(&mut proc, &ns, code, 0).kicks());
+                assert!(proc.pending_kill.load(Ordering::Acquire));
+                assert_eq!(proc.pending_exit_code.load(Ordering::Acquire), code);
+                assert!(!proc.stopped);
+                core::mem::swap(&mut proc.pid_ns_chain, chain);
+            }
+            // Reaping inside the callback verifies both unlocked delivery
+            // and the exclusive cursor across multiple shrinking batches.
+            detach_pid_chain(chain, pid);
+            visited += 1;
+        });
+        assert_eq!(visited, chains.len());
+        assert_eq!(ns.member_count(), 1);
+        assert_eq!(nested.member_count(), 0);
+        drop(held);
+        heap_admission::set_current_owner(None);
+        detach_pid_chain(&init, base);
     }
 }

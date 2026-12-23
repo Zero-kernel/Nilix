@@ -35,7 +35,7 @@ pub const IFINDEX_BRIDGE_END: u32 = 0x0200_0000;
 
 /// Global upper bound on live bridge devices across all namespaces.
 pub const MAX_BRIDGES: usize = 32;
-/// Maximum bridges owned by a single non-root namespace.
+/// Maximum bridges shared by all child namespaces of a host UID.
 pub const MAX_BRIDGES_PER_NS: usize = MAX_BRIDGES / 4; // 8
 /// Bridge slots reserved for the root namespace (`ns_id == 0`).
 pub const BRIDGE_ROOT_RESERVE: usize = MAX_BRIDGES / 4; // 8
@@ -144,6 +144,7 @@ impl DrainedBridges {
 
 struct BridgeDevice {
     ifindex: u32,
+    quota_owner: Option<u32>,
     net_ns_id: u64,
     name: AdmittedString,
     mac: EthAddr,
@@ -281,22 +282,14 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
     if reg.bridges.len() >= MAX_BRIDGES {
         return Err(BridgeError::TableFull);
     }
-    if ns_id != 0 {
-        let mut ns_count = 0usize;
-        let mut non_root_total = 0usize;
-        for br in reg.bridges.values() {
-            if br.net_ns_id != 0 {
-                non_root_total += 1;
-                if br.net_ns_id == ns_id {
-                    ns_count += 1;
-                }
-            }
-        }
-        if ns_count >= MAX_BRIDGES_PER_NS
-            || non_root_total >= MAX_BRIDGES.saturating_sub(BRIDGE_ROOT_RESERVE)
-        {
-            return Err(BridgeError::TableFull);
-        }
+    let quota_owner = crate::socket::quota_owner(ns_id);
+    if !crate::socket::link_share_fits(
+        reg.bridges.values().map(|br| br.quota_owner),
+        [quota_owner, None],
+        MAX_BRIDGES_PER_NS,
+        MAX_BRIDGES - BRIDGE_ROOT_RESERVE,
+    ) {
+        return Err(BridgeError::TableFull);
     }
     if reg.has_name_in_ns(ns_id, name) {
         return Err(BridgeError::NameExists);
@@ -307,6 +300,7 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
 
     let ifindex = alloc_bridge_ifindex()?;
     let br = BridgeDevice {
+        quota_owner,
         ifindex,
         net_ns_id: ns_id,
         name: admitted_name,

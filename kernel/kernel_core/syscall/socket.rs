@@ -1406,6 +1406,10 @@ pub fn register_cgroup_port_hooks() {
 pub(super) struct KernelNetNsDeviceHooks;
 
 impl net::NetNsDeviceHooks for KernelNetNsDeviceHooks {
+    fn ns_quota_uid(&self, ns_id: u64) -> Option<u32> {
+        crate::net_namespace::net_ns_quota_uid(ns_id)
+    }
+
     fn ns_owns_device(&self, ns_id: u64, device_index: u32) -> bool {
         crate::net_namespace::net_ns_owns_device(ns_id, device_index)
     }
@@ -9261,7 +9265,9 @@ pub(super) fn sys_setsockopt(
                 return Err(SyscallError::EPERM);
             }
             if optlen == 0 {
-                socket.set_bind_device(0, b"");
+                socket
+                    .set_bind_device(0, b"")
+                    .map_err(|_| SyscallError::ENOPROTOOPT)?;
                 return Ok(0);
             }
             if optval.is_null() {
@@ -9276,12 +9282,18 @@ pub(super) fn sys_setsockopt(
                 .position(|&b| b == 0)
                 .unwrap_or(copy_len);
             if nul_pos == 0 {
-                socket.set_bind_device(0, b"");
+                socket
+                    .set_bind_device(0, b"")
+                    .map_err(|_| SyscallError::ENOPROTOOPT)?;
                 return Ok(0);
             }
             let name = core::str::from_utf8(&raw[..nul_pos]).map_err(|_| SyscallError::ENODEV)?;
             let ifindex = resolve_ifname_in_ns(socket.net_ns_id.0, name)?;
-            socket.set_bind_device(ifindex, &raw[..nul_pos]);
+            // Do not acknowledge an interface restriction until the data
+            // paths enforce it. Preserve name lookup and capability errors.
+            socket
+                .set_bind_device(ifindex, &raw[..nul_pos])
+                .map_err(|_| SyscallError::ENOPROTOOPT)?;
             Ok(0)
         }
         (IPPROTO_TCP, TCP_NODELAY) => {
