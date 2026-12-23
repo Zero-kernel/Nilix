@@ -585,6 +585,15 @@ impl UserNamespace {
         self.level
     }
 
+    /// Borrow the unique map at a given level in this immutable lineage.
+    pub(crate) fn ancestor_at_level(&self, level: u8) -> Option<&Self> {
+        let mut ns = self;
+        while ns.level > level {
+            ns = ns.parent.as_deref()?;
+        }
+        (ns.level == level).then_some(ns)
+    }
+
     /// Check if this is the root namespace.
     #[inline]
     pub fn is_root(&self) -> bool {
@@ -1153,6 +1162,8 @@ fn set_mapping(
     }
     *guard = built;
     flag.store(true, Ordering::Release);
+    drop(guard);
+    crate::process::bump_syscall_slow_event_seq();
     Ok(())
 }
 
