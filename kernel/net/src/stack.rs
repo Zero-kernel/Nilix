@@ -16178,7 +16178,11 @@ pub fn handle_timer_tick(now_ms: u64) -> usize {
     let fragments = cleanup_expired_fragments(now_ms);
     let flows = crate::conntrack::ct_sweep(now_ms);
     let nat_expired = crate::nat::nat_sweep(now_ms);
-    fragments + flows + nat_expired
+    let fq_reclaimed = crate::qdisc::fq_gc_idle_flows(
+        now_ms.saturating_mul(1_000_000),
+        crate::qdisc::FQ_TIMER_GC_BUDGET,
+    );
+    fragments + flows + nat_expired + fq_reclaimed
 }
 
 // ============================================================================

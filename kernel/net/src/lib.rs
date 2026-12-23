@@ -210,10 +210,10 @@ pub use napi::{
     NAPI_STATE_MISSED, NAPI_STATE_SCHED,
 };
 pub use qdisc::{
-    fq_drain_ready_tcp_v4, fq_enqueue_tcp_v4, fq_flow_hash_v4, fq_tx_next_wakeup_ns, fq_tx_stats,
-    FqConfig, FqDequeueItem, FqEnqueueError, FqPacingQdisc, FqPacket, FqStats, FqTxTcpSegment,
-    FQ_DEFAULT_FLOW_PLIMIT, FQ_DEFAULT_HORIZON_NS, FQ_DEFAULT_INITIAL_QUANTUM, FQ_DEFAULT_PLIMIT,
-    FQ_DEFAULT_QUANTUM, FQ_MAX_FLOWS,
+    fq_drain_ready_tcp_v4, fq_enqueue_tcp_v4, fq_flow_hash_v4, fq_gc_idle_flows,
+    fq_tx_next_wakeup_ns, fq_tx_stats, FqConfig, FqDequeueItem, FqEnqueueError, FqPacingQdisc,
+    FqPacket, FqStats, FqTxTcpSegment, FQ_DEFAULT_FLOW_PLIMIT, FQ_DEFAULT_HORIZON_NS,
+    FQ_DEFAULT_INITIAL_QUANTUM, FQ_DEFAULT_PLIMIT, FQ_DEFAULT_QUANTUM, FQ_MAX_FLOWS,
 };
 pub use route::{
     mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, FibRcuTable, Ipv4RouteEntry,
