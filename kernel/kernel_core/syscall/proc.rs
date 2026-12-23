@@ -173,6 +173,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             match e {
                 ForkError::CgroupPidsLimitExceeded
                 | ForkError::CgroupFilesLimitExceeded
+                | ForkError::CgroupKilled
                 | ForkError::MmapTransientState
                 | ForkError::CredentialBusy
                 | ForkError::SchedulerAdmissionFailed => Err(SyscallError::EAGAIN),
@@ -1474,6 +1475,7 @@ fn sys_clone_with_extra(
                     return Err(match e {
                         ForkError::CgroupPidsLimitExceeded
                         | ForkError::CgroupFilesLimitExceeded
+                        | ForkError::CgroupKilled
                         | ForkError::MmapTransientState
                         | ForkError::CredentialBusy
                         | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -1735,6 +1737,7 @@ fn sys_clone_with_extra(
                 return Err(match e {
                     ForkError::CgroupPidsLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
+                    | ForkError::CgroupKilled
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -2043,6 +2046,7 @@ fn sys_clone_with_extra(
                 return Err(match e {
                     ForkError::CgroupPidsLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
+                    | ForkError::CgroupKilled
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -3253,6 +3257,11 @@ fn sys_clone_with_extra(
     }
     let parent_cgroup_id = live_parent_cgroup_id;
 
+    // Snapshot target cgroup kill state BEFORE attaching the child so any
+    // concurrent `cgroup.kill` touching this cgroup is observed before
+    // scheduler publication (#440 kc-cgroup-ns-3).
+    let cgroup_kill_token = crate::cgroup::snapshot_kill_state(parent_cgroup_id);
+
     let cg_attach_res = if resolved_into_cgroup_id.is_some() {
         crate::cgroup::attach_task_strict(parent_cgroup_id, child_pid as u64)
     } else {
@@ -3441,6 +3450,33 @@ fn sys_clone_with_extra(
         }
     };
 
+    // Close the `cgroup.kill` vs `clone(CLONE_VM)` race (#440 kc-cgroup-ns-3):
+    // if a kill touched the target cgroup at any point since
+    // `cgroup_kill_token` was captured (or the parent already has a fatal kill
+    // pending), roll the child back cleanly before FD charge / publication.
+    let parent_pending_kill = parent_arc
+        .lock()
+        .pending_kill
+        .load(core::sync::atomic::Ordering::Acquire);
+    if parent_pending_kill
+        || crate::cgroup::kill_state_triggered(parent_cgroup_id, cgroup_kill_token)
+    {
+        super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+            crate::event_fd::close_pidfd(pfd.id);
+        }
+        drop(scheduler_permit);
+        if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
+            let _ = cg.detach_task(child_pid as u64);
+        }
+        crate::process::notify_cpuset_task_left(parent_cpuset_id);
+        if let Some(parent) = get_process(parent_pid) {
+            parent.lock().remove_child(child_pid);
+        }
+        cleanup_unscheduled_process(child_pid);
+        return Err(SyscallError::EAGAIN);
+    }
+
     let child_fd_count = if share_files {
         0
     } else {
@@ -3514,6 +3550,9 @@ fn sys_clone_with_extra(
     }
 
     // Allocation-free publication of the already-reserved queue entry.
+    if crate::cgroup::kill_state_triggered(parent_cgroup_id, cgroup_kill_token) {
+        let _ = crate::signal::post_deferred_sigkill(child_pid);
+    }
     scheduler_permit.commit();
     if let Some(guard) = new_mount_table_guard.as_mut() {
         guard.commit();
