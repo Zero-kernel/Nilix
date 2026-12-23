@@ -77,6 +77,9 @@ def kani(names, args, target, extra_env=None):
         command += ["-j", str(args.jobs)]
     for name in names:
         command += ["--harness", path_of(name)]
+    # Follow constants through heap objects of up to this many bytes. With the
+    # default of 64, a table loses its known shape and proofs explode in size.
+    command += ["--cbmc-args", "--max-field-sensitivity-array-size", "1024"]
     # The kernel toolchain file must not override the one Kani brings.
     env.setdefault("RUSTUP_TOOLCHAIN", "stable")
     done = subprocess.run(command, cwd=HERE, env=env, text=True,

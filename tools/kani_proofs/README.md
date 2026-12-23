@@ -43,6 +43,9 @@ must run. The runner fails if one is missing, fails or times out.
 | `exec_step_removes_only_cloexec` | Each `exec` step removes one CLOEXEC slot and leaves none behind it |
 | `reclaim_needs_an_unused_table` | Backing memory is reclaimed only when nothing is live or reserved |
 | `fork_copies_a_slot_verbatim` | `fork` copies generation, rights, flags and count unchanged |
+| `only_clofork_stops_inheritance`, `fork_inherits_exactly` | A child inherits every capability without CLOFORK, under the same id, and nothing else; if memory is refused it inherits nothing |
+| `fork_counts_the_childs_files` | A file-backed capability gets the number of files the child has open for it, and is revoked if there are none; others are left alone |
+| `recycling_clears_the_table` | A table kept for reuse holds nothing of the process that exited |
 
 Most of these are inductive: they start from **any** table that satisfies the
 invariant, run one operation, and prove the invariant still holds. They
@@ -66,8 +69,9 @@ instruction pointer.
 A green run means these rules hold within these limits. It does not mean that
 the capability or seccomp code, or Nilix, is secure.
 
-- **Table size.** Tables have 3 slots, or 2 for `ambient_check_is_exact`. The
-  growth path is covered from 3 slots only. Larger tables are not covered.
+- **Table size.** Tables have 3 slots, or 2 for `ambient_check_is_exact` and the
+  rules for `fork` and recycling. The growth path is covered from 3 slots only.
+  Larger tables are not covered.
 - **Filter length.** Filters have 3 to 5 instructions. Longer filters are not
   covered, and neither are filter stacking, pledge, installation or user
   notification.
@@ -79,10 +83,11 @@ the capability or seccomp code, or Nilix, is secure.
 - **Concurrency.** Kani treats atomics and locks as sequential. Races are out
   of scope; see `tools/concurrency_models`.
 - **Object kinds.** Symbolic entries are endpoints, sockets or namespaces
-  (endpoints only for `ambient_check_is_exact` and `growth_is_all_or_nothing`).
+  (endpoints only for `ambient_check_is_exact`, `growth_is_all_or_nothing` and
+  `recycling_clears_the_table`).
   Object destructors are not examined.
-- **Fork.** Which slots a child inherits, and refcount reconciliation, are not
-  proven. That rule exceeded the time limit and was left out.
+- **Fork.** The rules cover the capability table's side. That `fork.rs` counts
+  the child's files correctly is not proven.
 - **Exec.** The loop step and the reclaim are proven separately. That
   `apply_cloexec` combines them correctly is argued by reading, not proven.
 - **Assumptions.** `src/model.rs` replaces the heap ledger. Requests may be

@@ -121,6 +121,11 @@ pub mod mm {
         }
     }
 
+    /// A committed charge that existed before the proof starts.
+    pub fn charge_of(owner: usize) -> HeapCharge {
+        HeapCharge { bytes: 0, owner }
+    }
+
     pub fn try_reserve_heap(
         _class: HeapClass,
         bytes: usize,
