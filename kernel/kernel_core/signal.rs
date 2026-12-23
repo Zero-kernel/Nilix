@@ -3353,8 +3353,11 @@ fn send_signal_inner_with_arc(
         }
         target_generation = proc.generation;
 
-        // Cannot send signals to zombie or terminated processes
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        // Recheck under the PCB lock: a selected target can have claimed
+        // exit and started a blocking close before its Zombie publication.
+        if proc.teardown_claimed.load(Ordering::Acquire)
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
             return Err(SignalError::NoSuchProcess);
         }
 

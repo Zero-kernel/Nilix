@@ -83,7 +83,9 @@ static UPROBE_TABLE: Mutex<Vec<UprobeEntry>> = Mutex::new(Vec::new());
 /// Process-context administrative locks serializing register/unregister/clear
 /// across table mutation + live `int3` patch hooks (never acquired in `#BP`
 /// `dispatch_*`, which uses `try_lock` on `KPROBE_TABLE`/`UPROBE_TABLE` only; Round-6 P1-1).
-static KPROBE_OP_LOCK: Mutex<()> = Mutex::new(());
+// Before patch hooks are installed there is only a table operation. After
+// boot the kernel serializes the full transaction with a sleepable guard.
+static EARLY_KPROBE_OP_LOCK: Mutex<()> = Mutex::new(());
 static UPROBE_OP_LOCK: Mutex<()> = Mutex::new(());
 
 /// Maximum registered kernel symbols resolvable by symbolic kprobes.
@@ -105,12 +107,34 @@ pub type UprobeInstallHook =
     fn(name: &str, binary_path: &str, offset: u64, kind: ProbeKind) -> Result<(), ProbeError>;
 pub type UprobeRemoveHook = fn(name: &str);
 
-static KPROBE_PATCH_HOOKS: spin::Once<(KprobeInstallHook, KprobeRemoveHook)> = spin::Once::new();
+pub type KprobeOpHook = fn(&mut dyn FnMut() -> Result<(), ProbeError>) -> Result<(), ProbeError>;
+
+static KPROBE_PATCH_HOOKS: spin::Once<(KprobeInstallHook, KprobeRemoveHook, KprobeOpHook)> =
+    spin::Once::new();
 static UPROBE_PATCH_HOOKS: spin::Once<(UprobeInstallHook, UprobeRemoveHook)> = spin::Once::new();
 
 /// Register boot-time `int3` patching hooks for `kprobe_events`.
-pub fn set_kprobe_patch_hooks(install: KprobeInstallHook, remove: KprobeRemoveHook) {
-    KPROBE_PATCH_HOOKS.call_once(|| (install, remove));
+pub fn set_kprobe_patch_hooks(
+    install: KprobeInstallHook,
+    remove: KprobeRemoveHook,
+    serialize: KprobeOpHook,
+) {
+    let _early = EARLY_KPROBE_OP_LOCK.lock();
+    KPROBE_PATCH_HOOKS.call_once(|| (install, remove, serialize));
+}
+
+/// Serialize table updates with patching, including a possibly sleeping
+/// single-step drain. Registration takes the same early lock at boot.
+fn kprobe_op(mut op: impl FnMut() -> Result<(), ProbeError>) -> Result<(), ProbeError> {
+    if let Some(&(_, _, serialize)) = KPROBE_PATCH_HOOKS.get() {
+        return serialize(&mut op);
+    }
+    let early = EARLY_KPROBE_OP_LOCK.lock();
+    if let Some(&(_, _, serialize)) = KPROBE_PATCH_HOOKS.get() {
+        drop(early);
+        return serialize(&mut op);
+    }
+    op()
 }
 
 /// Register boot-time `int3` patching hooks for `uprobe_events`.
@@ -196,7 +220,15 @@ pub fn register_kprobe(
     if !is_valid_probe_name(name) || symbol.is_empty() || symbol.len() > 64 {
         return Err(ProbeError::InvalidSpec);
     }
-    let _op_guard = KPROBE_OP_LOCK.lock();
+    kprobe_op(|| register_kprobe_serialized(name, symbol, offset, kind))
+}
+
+fn register_kprobe_serialized(
+    name: &str,
+    symbol: &str,
+    offset: u64,
+    kind: ProbeKind,
+) -> Result<(), ProbeError> {
     {
         let mut table = KPROBE_TABLE.lock();
         if table.iter().any(|p| p.name == name) {
@@ -218,7 +250,7 @@ pub fn register_kprobe(
             Ordering::Release,
         );
     }
-    if let Some(&(install, _)) = KPROBE_PATCH_HOOKS.get() {
+    if let Some(&(install, _, _)) = KPROBE_PATCH_HOOKS.get() {
         if let Err(err) = install(name, symbol, offset, kind) {
             // Roll back table entry when live `int3` installation failed so no
             // phantom unpatched kprobe remains in `kprobe_events` (P2-1).
@@ -244,14 +276,17 @@ pub fn unregister_kprobe(name: &str) -> Result<(), ProbeError> {
     if crate::ensure_metrics_read_allowed().is_err() {
         return Err(ProbeError::InvalidSpec);
     }
-    let _op_guard = KPROBE_OP_LOCK.lock();
+    kprobe_op(|| unregister_kprobe_serialized(name))
+}
+
+fn unregister_kprobe_serialized(name: &str) -> Result<(), ProbeError> {
     {
         let table = KPROBE_TABLE.lock();
         if !table.iter().any(|p| p.name == name) {
             return Err(ProbeError::NotFound);
         }
     }
-    if let Some(&(_, remove)) = KPROBE_PATCH_HOOKS.get() {
+    if let Some(&(_, remove, _)) = KPROBE_PATCH_HOOKS.get() {
         remove(name);
     }
     let mut table = KPROBE_TABLE.lock();
@@ -273,12 +308,15 @@ pub fn clear_kprobes() {
     if crate::ensure_metrics_read_allowed().is_err() {
         return;
     }
-    let _op_guard = KPROBE_OP_LOCK.lock();
+    let _ = kprobe_op(clear_kprobes_serialized);
+}
+
+fn clear_kprobes_serialized() -> Result<(), ProbeError> {
     let names: Vec<String> = {
         let table = KPROBE_TABLE.lock();
         table.iter().map(|p| p.name.clone()).collect()
     };
-    if let Some(&(_, remove)) = KPROBE_PATCH_HOOKS.get() {
+    if let Some(&(_, remove, _)) = KPROBE_PATCH_HOOKS.get() {
         for name in &names {
             remove(name);
         }
@@ -286,6 +324,7 @@ pub fn clear_kprobes() {
     let mut table = KPROBE_TABLE.lock();
     table.clear();
     ACTIVE_KPROBES.store(0, Ordering::Release);
+    Ok(())
 }
 
 /// Parse and apply a Linux `kprobe_events` control line:

@@ -17,8 +17,8 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use mm::{AdmittedVec, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use drivers::virtio_vsock::{
@@ -99,13 +99,16 @@ pub struct VsockSocketState {
     /// In-flight host handshakes that have reserved a backlog slot before `RESPONSE` completes.
     pub reserved_backlog: usize,
     pub conn: Option<VsockConnection>,
+    // The connection must free the RX ring before its charge is dropped.
+    rx_charge: Option<HeapCharge>,
     /// True when connected over a registered VirtIO-vsock host PCI transport.
     pub remote_transport: bool,
     /// Weak peer link for local (`VMADDR_CID_LOCAL` / same-CID) connected pairs
     /// so connected endpoints never form an `Arc` reference cycle.
     pub peer: Option<Weak<VsockEndpoint>>,
     /// Pending accepted server endpoints waiting for `accept(2)`.
-    pub accept_queue: VecDeque<Arc<VsockEndpoint>>,
+    // At most 64 entries, with space reserved by listen for accept rollback.
+    pub accept_queue: AdmittedVec<Arc<VsockEndpoint>>,
     /// Peer shut down its write half (`SHUT_WR` / `VIRTIO_VSOCK_SHUTDOWN_SEND`):
     /// local reads return EOF after buffered bytes drain, while local writes remain open.
     pub peer_shut_wr: bool,
@@ -140,7 +143,8 @@ impl VsockSocketState {
             conn: None,
             remote_transport: false,
             peer: None,
-            accept_queue: VecDeque::new(),
+            accept_queue: AdmittedVec::new(HeapClass::SocketObject),
+            rx_charge: None,
             peer_shut_wr: false,
             peer_shut_rd: false,
             peer_closed: false,
@@ -150,6 +154,48 @@ impl VsockSocketState {
             connect_deadline_ns: None,
             credit_request_sent: false,
         }
+    }
+
+    fn receive(
+        &mut self,
+        owner: &HeapCharge,
+        hdr: &VirtioVsockHdr,
+        payload: &[u8],
+    ) -> Result<(), VsockRxError> {
+        let conn = self.conn.as_mut().ok_or(VsockRxError::InvalidState)?;
+        let charge = &mut self.rx_charge;
+        conn.on_rx_packet_with_reserve(hdr, payload, |queue, required| {
+            // Detached replacement keeps the existing bytes and credit intact
+            // until both backing allocation and admission commit succeed.
+            let target = required
+                .max(queue.capacity().saturating_mul(2))
+                .min(VsockConnection::DEFAULT_BUF_ALLOC as usize);
+            if required > target {
+                return Err(VsockRxError::Overflow);
+            }
+            let bytes = mm::vec_charge_bytes::<u8>(target).map_err(|_| VsockRxError::NoMem)?;
+            let mut reservation = mm::heap_admission::try_reserve_owned(
+                HeapClass::SocketPayload,
+                bytes,
+                owner.owner(),
+            )
+            .map_err(|_| VsockRxError::NoMem)?;
+            let mut replacement = VecDeque::new();
+            replacement
+                .try_reserve_exact(target)
+                .map_err(|_| VsockRxError::NoMem)?;
+            reservation
+                .resize(
+                    mm::vec_charge_bytes::<u8>(replacement.capacity())
+                        .map_err(|_| VsockRxError::NoMem)?,
+                )
+                .map_err(|_| VsockRxError::NoMem)?;
+            let admitted = reservation.commit().map_err(|_| VsockRxError::NoMem)?;
+            replacement.extend(queue.iter().copied());
+            *queue = replacement;
+            *charge = Some(admitted);
+            Ok(())
+        })
     }
 
     fn is_connected(&self) -> bool {
@@ -276,11 +322,15 @@ pub fn notify_host_transport_reset(new_cid: Option<u64>) {
             while i < conns.len() && batch_len < BATCH_CAP {
                 match conns[i].3.upgrade() {
                     None => {
-                        conns.swap_remove(i);
+                        let last = conns.len() - 1;
+                        conns.swap(i, last);
+                        conns.pop();
                     }
                     Some(ep) => {
                         if ep.transport_gen.load(Ordering::Acquire) <= reset_gen {
-                            conns.swap_remove(i);
+                            let last = conns.len() - 1;
+                            conns.swap(i, last);
+                            conns.pop();
                             let ep_id = ep.id;
                             pending.retain(|(id, w)| *id != ep_id && w.strong_count() > 0);
                             batch[batch_len] = Some(ep);
@@ -497,6 +547,7 @@ pub struct VsockEndpoint {
     pub recv_in_flight: AtomicBool,
     /// Transport generation stamped when registered in `VSOCK_HOST_CONNS`.
     pub transport_gen: AtomicU64,
+    object_charge: HeapCharge,
 }
 
 struct RecvInFlightGuard<'a>(&'a VsockEndpoint);
@@ -512,8 +563,29 @@ impl VsockEndpoint {
         net_ns_id: cap::NamespaceId,
         state: VsockSocketState,
     ) -> Result<Arc<Self>, SyscallError> {
+        let bytes = mm::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let charge = mm::try_reserve_heap(HeapClass::SocketObject, bytes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Self::new_reserved(net_ns_id, state, charge)
+    }
+
+    fn accepted(listener: &Self, state: VsockSocketState) -> Result<Arc<Self>, SyscallError> {
+        let bytes = mm::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let charge = listener
+            .object_charge
+            .try_reserve_more(bytes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Self::new_reserved(listener.net_ns_id, state, charge)
+    }
+
+    fn new_reserved(
+        net_ns_id: cap::NamespaceId,
+        state: VsockSocketState,
+        reservation: mm::heap_admission::HeapReservation,
+    ) -> Result<Arc<Self>, SyscallError> {
         let id = alloc_vsock_id()?;
         Arc::try_new(Self {
+            object_charge: reservation.commit().map_err(|_| SyscallError::ENOMEM)?,
             id,
             net_ns_id,
             state: Mutex::new(state),
@@ -551,18 +623,20 @@ impl VsockEndpoint {
 
 /// Global registry of listening `AF_VSOCK` sockets indexed by
 /// `(net_ns_id, bind_scope_cid, bound_port)`.
-static VSOCK_LISTENERS: Mutex<Vec<(cap::NamespaceId, u32, u32, Arc<VsockEndpoint>)>> =
-    Mutex::new(Vec::new());
+static VSOCK_LISTENERS: Mutex<AdmittedVec<(cap::NamespaceId, u32, u32, Arc<VsockEndpoint>)>> =
+    Mutex::new(AdmittedVec::new(HeapClass::SocketObject));
 
 /// Global registry of bound `(net_ns_id, local_cid, local_port)` tuples preventing duplicate binds.
-static VSOCK_BOUND_PORTS: Mutex<Vec<(cap::NamespaceId, u32, u32, Weak<VsockEndpoint>)>> =
-    Mutex::new(Vec::new());
+static VSOCK_BOUND_PORTS: Mutex<AdmittedVec<(cap::NamespaceId, u32, u32, Weak<VsockEndpoint>)>> =
+    Mutex::new(AdmittedVec::new(HeapClass::SocketObject));
 
 /// Active remote (guest-to-host) VSOCK endpoints keyed by `(local_port, peer_cid, peer_port)`.
-static VSOCK_HOST_CONNS: Mutex<Vec<(u32, u32, u32, Weak<VsockEndpoint>)>> = Mutex::new(Vec::new());
+static VSOCK_HOST_CONNS: Mutex<AdmittedVec<(u32, u32, u32, Weak<VsockEndpoint>)>> =
+    Mutex::new(AdmittedVec::new(HeapClass::SocketObject));
 
 /// In-flight remote host `connect()` handshakes sorted by ascending `endpoint.id`.
-static VSOCK_PENDING_CONNECTS: Mutex<Vec<(u64, Weak<VsockEndpoint>)>> = Mutex::new(Vec::new());
+static VSOCK_PENDING_CONNECTS: Mutex<AdmittedVec<(u64, Weak<VsockEndpoint>)>> =
+    Mutex::new(AdmittedVec::new(HeapClass::SocketObject));
 
 fn send_host_rst(src_cid: u64, dst_cid: u64, src_port: u32, dst_port: u32) {
     if let Some(transport) = virtio_vsock::host_transport() {
@@ -639,8 +713,8 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
         server_conn.state = VsockConnState::Connected;
         server_conn.update_peer_credit(hdr);
 
-        let Ok(server_ep) = VsockEndpoint::try_new(
-            listener.net_ns_id,
+        let Ok(server_ep) = VsockEndpoint::accepted(
+            &listener,
             VsockSocketState {
                 local_cid: dst_cid as u32,
                 bind_scope_cid: dst_cid as u32,
@@ -654,7 +728,8 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 conn: Some(server_conn),
                 remote_transport: true,
                 peer: None,
-                accept_queue: VecDeque::new(),
+                accept_queue: AdmittedVec::new(HeapClass::SocketObject),
+                rx_charge: None,
                 peer_shut_wr: false,
                 peer_shut_rd: false,
                 peer_closed: false,
@@ -686,14 +761,18 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
                 if lst.listening
                     && lst.accept_queue.len().saturating_add(lst.reserved_backlog)
                         < lst.backlog.max(1)
-                    && conns.try_reserve(1).is_ok()
-                    && lst.accept_queue.try_reserve(needed_additional).is_ok()
+                    // The endpoint initiating growth owns the replacement
+                    // registry backing. Never bill the host RX worker.
+                    && conns.try_reserve_for(1, &listener.object_charge).is_ok()
+                    && lst.accept_queue.capacity() >= lst.accept_queue.len() + needed_additional
                 {
                     server_ep.transport_gen.store(
                         VSOCK_TRANSPORT_GEN.load(Ordering::Acquire),
                         Ordering::Release,
                     );
-                    conns.push((dst_port, src_cid, src_port, Arc::downgrade(&server_ep)));
+                    assert!(conns
+                        .push_reserved((dst_port, src_cid, src_port, Arc::downgrade(&server_ep)))
+                        .is_ok());
                     lst.reserved_backlog = needed_additional;
                     true
                 } else {
@@ -731,7 +810,7 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             let mut lst = listener.state.lock();
             lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
             if lst.listening {
-                lst.accept_queue.push_back(server_ep.clone());
+                assert!(lst.accept_queue.push_reserved(server_ep.clone()).is_ok());
                 true
             } else {
                 false
@@ -864,10 +943,14 @@ pub fn deliver_host_vsock_packet(hdr: &VirtioVsockHdr, payload: &[u8]) {
             let rx_res = if op == VIRTIO_VSOCK_OP_RW && payload.len() != declared_len {
                 // Reject truncated RW descriptors without delivering any partial prefix.
                 Err(VsockRxError::Overflow)
-            } else if let Some(conn) = st.conn.as_mut() {
-                let r = conn.on_rx_packet(hdr, payload);
+            } else if st.conn.is_some() {
+                let r = st.receive(&ep.object_charge, hdr, payload);
                 if r.is_ok() {
-                    if conn.peer_free_credit() > 0 {
+                    if st
+                        .conn
+                        .as_ref()
+                        .is_some_and(|conn| conn.peer_free_credit() > 0)
+                    {
                         clear_credit_req = true;
                     } else if op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
                         zero_credit_update = true;
@@ -1031,7 +1114,10 @@ impl Drop for VsockSocketFile {
             if let Some(conn) = st.conn.as_mut() {
                 conn.state = VsockConnState::Closed;
             }
-            let queued = core::mem::take(&mut st.accept_queue);
+            let queued = core::mem::replace(
+                &mut st.accept_queue,
+                AdmittedVec::new(HeapClass::SocketObject),
+            );
             (port, peer, queued, rst_hdr, was_pending)
         };
         if was_pending_connect {
@@ -1055,7 +1141,7 @@ impl Drop for VsockSocketFile {
                 let _ = transport.send_packet(&rst, &[]);
             }
         }
-        for pending in queued_accepts {
+        for pending in &queued_accepts {
             let (client_peer, pending_rst) = {
                 let mut pst = pending.state.lock();
                 let rst = if pst.remote_transport {
@@ -1111,6 +1197,7 @@ fn notify_peer_closed(peer: &Arc<VsockEndpoint>) {
         pst.peer_shut_rd = true;
         pst.peer_shut_wr = true;
         pst.peer_closed = true;
+        pst.peer = None;
         if let Some(pconn) = pst.conn.as_mut() {
             let rst = VirtioVsockHdr {
                 op: VIRTIO_VSOCK_OP_RST,
@@ -1573,14 +1660,16 @@ fn sys_vsock_bind_raw(
         return Err(SyscallError::EINVAL);
     }
     bound_ports
-        .try_reserve(1)
+        .try_reserve_for(1, &resolved.endpoint.object_charge)
         .map_err(|_| SyscallError::ENOMEM)?;
-    bound_ports.push((
-        ns_id,
-        bind_cid,
-        chosen_port,
-        Arc::downgrade(&resolved.endpoint),
-    ));
+    assert!(bound_ports
+        .push_reserved((
+            ns_id,
+            bind_cid,
+            chosen_port,
+            Arc::downgrade(&resolved.endpoint),
+        ))
+        .is_ok());
     st.local_cid = bind_cid;
     st.bind_scope_cid = svm.cid;
     st.local_port = chosen_port;
@@ -1625,12 +1714,22 @@ pub(super) fn sys_vsock_listen(resolved: &ResolvedVsockFd, backlog: i32) -> Sysc
     if conflict {
         return Err(SyscallError::EADDRINUSE);
     }
+    // Admit the full bounded backlog before publishing the listener. Host
+    // receive and accept rollback both reuse the listener's reserved slots.
+    let additional = eff_backlog.saturating_sub(st.accept_queue.len());
+    st.accept_queue
+        .try_reserve_for(additional, &resolved.endpoint.object_charge)
+        .map_err(|_| SyscallError::ENOMEM)?;
     if !listeners
         .iter()
         .any(|(_, _, _, s)| Arc::ptr_eq(s, &resolved.endpoint))
     {
-        listeners.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-        listeners.push((ns_id, scope_cid, port, Arc::clone(&resolved.endpoint)));
+        listeners
+            .try_reserve_for(1, &resolved.endpoint.object_charge)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        assert!(listeners
+            .push_reserved((ns_id, scope_cid, port, Arc::clone(&resolved.endpoint)))
+            .is_ok());
     }
     st.listening = true;
     st.backlog = eff_backlog;
@@ -1698,13 +1797,15 @@ pub(super) fn sys_vsock_connect(
                 return Err(SyscallError::EISCONN);
             }
             // Reserve all registry slots fallibly before mutating endpoint state.
-            conns.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
+            conns
+                .try_reserve_for(1, &resolved.endpoint.object_charge)
+                .map_err(|_| SyscallError::ENOMEM)?;
             pending_connects
-                .try_reserve(1)
+                .try_reserve_for(1, &resolved.endpoint.object_charge)
                 .map_err(|_| SyscallError::ENOMEM)?;
             if !st.bound {
                 bound_ports
-                    .try_reserve(1)
+                    .try_reserve_for(1, &resolved.endpoint.object_charge)
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
             let (client_port, auto_bound) = if st.bound {
@@ -1736,7 +1837,9 @@ pub(super) fn sys_vsock_connect(
                     }
                 }
                 let p = picked.ok_or(SyscallError::EADDRNOTAVAIL)?;
-                bound_ports.push((ns_id, local_cid, p, Arc::downgrade(&resolved.endpoint)));
+                assert!(bound_ports
+                    .push_reserved((ns_id, local_cid, p, Arc::downgrade(&resolved.endpoint)))
+                    .is_ok());
                 st.local_cid = local_cid;
                 st.local_port = p;
                 st.bound = true;
@@ -1763,13 +1866,18 @@ pub(super) fn sys_vsock_connect(
                 .store(cur_gen, Ordering::Release);
             let ep_id = resolved.endpoint.id;
             let ins_pos = pending_connects.partition_point(|(id, _)| *id < ep_id);
-            pending_connects.insert(ins_pos, (ep_id, Arc::downgrade(&resolved.endpoint)));
-            conns.push((
-                client_port,
-                svm.cid,
-                svm.port,
-                Arc::downgrade(&resolved.endpoint),
-            ));
+            assert!(pending_connects
+                .push_reserved((ep_id, Arc::downgrade(&resolved.endpoint)))
+                .is_ok());
+            pending_connects[ins_pos..].rotate_right(1);
+            assert!(conns
+                .push_reserved((
+                    client_port,
+                    svm.cid,
+                    svm.port,
+                    Arc::downgrade(&resolved.endpoint),
+                ))
+                .is_ok());
             (req_hdr, auto_bound, deadline_ns)
         };
         let epoch_before_send = resolved.endpoint.wait_q.wake_epoch();
@@ -1791,6 +1899,7 @@ pub(super) fn sys_vsock_connect(
                     dec_vsock_connecting_count();
                 }
                 st.conn = None;
+                st.rx_charge = None;
                 st.remote_transport = false;
                 if auto_bound_port {
                     st.bound = false;
@@ -1910,7 +2019,7 @@ pub(super) fn sys_vsock_connect(
         }
         let auto_bound = if !st.bound {
             bound_ports
-                .try_reserve(1)
+                .try_reserve_for(1, &resolved.endpoint.object_charge)
                 .map_err(|_| SyscallError::ENOMEM)?;
             let mut picked = None;
             for _ in 0..16_384 {
@@ -1924,7 +2033,9 @@ pub(super) fn sys_vsock_connect(
                 }
             }
             let p = picked.ok_or(SyscallError::EADDRNOTAVAIL)?;
-            bound_ports.push((ns_id, local_cid, p, Arc::downgrade(&resolved.endpoint)));
+            assert!(bound_ports
+                .push_reserved((ns_id, local_cid, p, Arc::downgrade(&resolved.endpoint)))
+                .is_ok());
             st.local_cid = local_cid;
             st.bind_scope_cid = local_cid;
             st.local_port = p;
@@ -1950,6 +2061,7 @@ pub(super) fn sys_vsock_connect(
         st.peer_cid = VMADDR_CID_ANY;
         st.peer_port = VMADDR_PORT_ANY;
         st.conn = None;
+        st.rx_charge = None;
         st.peer = None;
         if unbind {
             st.bound = false;
@@ -1996,8 +2108,8 @@ pub(super) fn sys_vsock_connect(
     }
 
     // Acyclic peer wiring: both endpoints store `Weak<VsockEndpoint>` to their peer.
-    let server_ep = match VsockEndpoint::try_new(
-        ns_id,
+    let server_ep = match VsockEndpoint::accepted(
+        &listener,
         VsockSocketState {
             local_cid: svm.cid,
             bind_scope_cid: svm.cid,
@@ -2011,7 +2123,8 @@ pub(super) fn sys_vsock_connect(
             conn: Some(server_conn),
             remote_transport: false,
             peer: Some(Arc::downgrade(&resolved.endpoint)),
-            accept_queue: VecDeque::new(),
+            accept_queue: AdmittedVec::new(HeapClass::SocketObject),
+            rx_charge: None,
             peer_shut_wr: false,
             peer_shut_rd: false,
             peer_closed: false,
@@ -2055,10 +2168,10 @@ pub(super) fn sys_vsock_connect(
             // reservations so neither this push nor any in-flight host/rollback push
             // can panic under memory pressure.
             let needed = lst.reserved_backlog.saturating_add(1);
-            if lst.accept_queue.try_reserve(needed).is_err() {
+            if lst.accept_queue.capacity() < lst.accept_queue.len() + needed {
                 Err(SyscallError::ENOMEM)
             } else {
-                lst.accept_queue.push_back(server_ep);
+                assert!(lst.accept_queue.push_reserved(server_ep).is_ok());
                 Ok(())
             }
         }
@@ -2079,7 +2192,8 @@ fn rollback_accepted_endpoint(listener: &Arc<VsockEndpoint>, accepted: Arc<Vsock
         // capacity was preserved for it so `push_front` is guaranteed allocation-free.
         lst.reserved_backlog = lst.reserved_backlog.saturating_sub(1);
         if lst.listening {
-            lst.accept_queue.push_front(accepted.clone());
+            assert!(lst.accept_queue.push_reserved(accepted.clone()).is_ok());
+            lst.accept_queue.as_mut_slice().rotate_right(1);
             true
         } else {
             false
@@ -2150,7 +2264,7 @@ pub(super) fn sys_vsock_accept_for_proc(
             if !st.listening {
                 return Err(SyscallError::EINVAL);
             }
-            if let Some(ep) = st.accept_queue.pop_front() {
+            if let Some(ep) = st.accept_queue.remove_retaining_capacity(0) {
                 // Keep this slot accounted in `reserved_backlog` until FD publication
                 // commits so concurrent connects cannot steal its reserved capacity
                 // before `rollback_accepted_endpoint` could re-push it.
@@ -2329,7 +2443,7 @@ fn vsock_send_inner(
     };
     let n = payload.len();
     if let Some(transport) = remote_transport {
-        if transport.send_packet(&hdr, &payload).is_err() {
+        if transport.send_packet(&hdr, payload).is_err() {
             let mut st = endpoint.state.lock();
             if let Some(conn) = st.conn.as_mut() {
                 conn.rollback_tx_cnt(n);
@@ -2341,8 +2455,8 @@ fn vsock_send_inner(
     if let Some(peer) = peer_opt {
         {
             let mut p = peer.state.lock();
-            if let Some(pconn) = p.conn.as_mut() {
-                if let Err(err) = pconn.on_rx_packet(&hdr, &payload) {
+            if p.conn.is_some() {
+                if let Err(err) = p.receive(&peer.object_charge, &hdr, payload) {
                     drop(p);
                     let mut st = endpoint.state.lock();
                     if let Some(conn) = st.conn.as_mut() {
@@ -2363,12 +2477,12 @@ fn vsock_send_inner(
 
 fn vsock_recv_inner_with_commit(
     endpoint: &Arc<VsockEndpoint>,
-    buf: &mut [u8],
+    max_len: usize,
     nonblock: bool,
     peek: bool,
     commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
 ) -> Result<usize, SyscallError> {
-    if buf.is_empty() {
+    if max_len == 0 {
         return Ok(0);
     }
     loop {
@@ -2419,7 +2533,7 @@ fn vsock_recv_inner_with_commit(
                 return Ok(0);
             }
             let conn = st.conn.as_ref().ok_or(SyscallError::ENOTCONN)?;
-            let n = conn.peek_rx(buf);
+            let n = conn.rx_available().min(max_len);
             if n > 0 {
                 Some(n)
             } else if conn.state == VsockConnState::Closed
@@ -2436,7 +2550,22 @@ fn vsock_recv_inner_with_commit(
                 None
             }
         };
-        if let Some(n) = peeked {
+        if let Some(available) = peeked {
+            // Allocate only for data already present. No staged payload is
+            // retained while parked on either wait queue.
+            let mut buf = AdmittedVec::try_zeroed(HeapClass::SocketPayload, available)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            let n = {
+                let st = endpoint.state.lock();
+                if st.shut_rd {
+                    return Ok(0);
+                }
+                let conn = st.conn.as_ref().ok_or(SyscallError::ENOTCONN)?;
+                conn.peek_rx(buf.as_mut_slice())
+            };
+            if n == 0 {
+                continue;
+            }
             // Transactional copyout: if usercopy faults (`EFAULT`), bytes stay intact
             // in `rx_queue` and no credit update is emitted.
             commit(&buf[..n])?;
@@ -2546,7 +2675,7 @@ pub(super) fn sys_vsock_sendto(
         return Err(SyscallError::EFAULT);
     }
     let clamped = len.min(64 * 1024);
-    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, clamped)
+    let mut kbuf = mm::AdmittedVec::try_zeroed(HeapClass::SocketPayload, clamped)
         .map_err(|_| SyscallError::ENOMEM)?;
     crate::usercopy::copy_from_user_safe(kbuf.as_mut_slice(), buf_ptr)
         .map_err(|_| SyscallError::EFAULT)?;
@@ -2576,20 +2705,12 @@ pub(super) fn sys_vsock_recvfrom(
         return Err(SyscallError::EFAULT);
     }
     let clamped = len.min(64 * 1024);
-    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, clamped)
-        .map_err(|_| SyscallError::ENOMEM)?;
     let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
     let peek = (flags & VSOCK_MSG_PEEK) != 0;
     let mut commit = |slice: &[u8]| -> Result<(), SyscallError> {
         crate::usercopy::copy_to_user_safe(buf_ptr, slice).map_err(|_| SyscallError::EFAULT)
     };
-    vsock_recv_inner_with_commit(
-        &resolved.endpoint,
-        kbuf.as_mut_slice(),
-        eff_nonblock,
-        peek,
-        &mut commit,
-    )
+    vsock_recv_inner_with_commit(&resolved.endpoint, clamped, eff_nonblock, peek, &mut commit)
 }
 
 /// Send a pre-gathered byte slice on a connected `AF_VSOCK` stream (`sendmsg`).
@@ -2652,17 +2773,9 @@ where
         return Ok(0);
     }
     let clamped = max_len.min(64 * 1024);
-    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, clamped)
-        .map_err(|_| SyscallError::ENOMEM)?;
     let eff_nonblock = resolved.nonblock || (flags & VSOCK_MSG_DONTWAIT) != 0;
     let peek = (flags & VSOCK_MSG_PEEK) != 0;
-    vsock_recv_inner_with_commit(
-        &resolved.endpoint,
-        kbuf.as_mut_slice(),
-        eff_nonblock,
-        peek,
-        commit,
-    )
+    vsock_recv_inner_with_commit(&resolved.endpoint, clamped, eff_nonblock, peek, commit)
 }
 
 /// `getsockopt(2)` handler for `AF_VSOCK` sockets (`SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_ACCEPTCONN`).
@@ -2931,6 +3044,56 @@ mod tests {
         let ns = cap::NamespaceId::new(1);
         let ep_a = VsockEndpoint::try_new(ns, VsockSocketState::new()).expect("ep_a");
         let ep_b = VsockEndpoint::try_new(ns, VsockSocketState::new()).expect("ep_b");
+        // Accepted children inherit the listener principal. RX capacity is
+        // charged only when valid payload arrives and retires with the ring.
+        let owner = mm::heap_admission::HeapOwner::try_new_for_uid(4242).unwrap();
+        let reservation = mm::heap_admission::try_reserve_owned(
+            HeapClass::SocketObject,
+            mm::arc_charge_bytes::<VsockEndpoint>().unwrap(),
+            Some(owner.clone()),
+        )
+        .unwrap();
+        let listener =
+            VsockEndpoint::new_reserved(ns, VsockSocketState::new(), reservation).unwrap();
+        let baseline = owner.snapshot().used_bytes;
+        let mut child = VsockSocketState::new();
+        let mut conn = VsockConnection::new(3, 1, 2, 2);
+        let mut hdr = conn.build_connect_request();
+        conn.state = VsockConnState::Connected;
+        hdr.op = VIRTIO_VSOCK_OP_RW;
+        hdr.len = 4;
+        child.conn = Some(conn);
+        let child = VsockEndpoint::accepted(&listener, child).unwrap();
+        let connected = owner.snapshot().used_bytes;
+        assert!(connected > baseline);
+        for bytes in [b"data", b"more"] {
+            child
+                .state
+                .lock()
+                .receive(&child.object_charge, &hdr, bytes)
+                .unwrap();
+        }
+        assert!(owner.snapshot().used_bytes > connected);
+        let mut data = [0u8; 8];
+        assert_eq!(
+            child.state.lock().conn.as_ref().unwrap().peek_rx(&mut data),
+            8
+        );
+        assert_eq!(&data, b"datamore");
+        let charged = owner.snapshot().used_bytes;
+        assert_eq!(
+            vsock_recv_inner_with_commit(&child, 65536, true, false, &mut |_| Err(
+                SyscallError::EFAULT
+            )),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(child.state.lock().conn.as_ref().unwrap().rx_available(), 8);
+        assert_eq!(owner.snapshot().used_bytes, charged);
+        drop(child);
+        assert_eq!(owner.snapshot().used_bytes, baseline);
+        drop(listener);
+        assert!(owner.is_empty());
+
         let weak_a = Arc::downgrade(&ep_a);
         let weak_b = Arc::downgrade(&ep_b);
         ep_a.state.lock().peer = Some(Arc::downgrade(&ep_b));

@@ -413,10 +413,19 @@ impl UserfaultfdState {
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
+        self.read_events_mode(buf, false, commit)
+    }
+
+    pub(crate) fn read_events_mode(
+        &self,
+        buf: &mut [u8],
+        nowait: bool,
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
         if buf.len() < 32 || !self.api_initialized.load(Ordering::Acquire) {
             return Err(SyscallError::EINVAL);
         }
-        let nonblock = self.nonblock.load(Ordering::Acquire);
+        let nonblock = nowait || self.nonblock.load(Ordering::Acquire);
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let wait_keys = [WaitKey::Userfaultfd(self.id)];
 

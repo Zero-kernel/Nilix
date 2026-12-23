@@ -2550,9 +2550,17 @@ fn sys_clone_with_extra(
 
     let prepared_private_credentials = if flags & CLONE_THREAD == 0 {
         let prepared = (|| {
+            let child_owner = Arc::clone(&child_arc.lock().thread_group.heap_owner);
             let parent = parent_credentials_arc
                 .try_read()
                 .ok_or(SyscallError::EAGAIN)?;
+            // A sibling may have changed the real UID since PCB allocation.
+            // Take the principal and private credentials from the same read.
+            if let Some(uid) = parent_thread_group.heap_owner.host_uid() {
+                child_owner
+                    .try_rebind_host_uid(uid)
+                    .map_err(|_| SyscallError::EAGAIN)?;
+            }
             let credentials = crate::process::Credentials::try_clone_from(&parent)
                 .map_err(|_| SyscallError::ENOMEM)?;
             let reservation = mm::try_reserve_heap(
@@ -7218,7 +7226,7 @@ pub(super) fn apply_capset_locked(
 }
 
 /// `setuid(105)`
-/// Helper: snapshot the current process's shared `(credentials, mm)` pair
+/// Snapshot the current process's shared credentials and accounting domain
 /// before a credential mutation so effective/fs ID changes atomically mark the
 /// address space nondumpable while `CredentialMutationGuard` blocks foreign
 /// `try_credentials_read()` observers.
@@ -7227,6 +7235,7 @@ fn current_creds_and_mm() -> Result<
         Arc<crate::process::SharedCredentials>,
         Arc<crate::process::MmLock>,
         Arc<crate::user_namespace::UserNamespace>,
+        Arc<mm::heap_admission::HeapOwner>,
     ),
     SyscallError,
 > {
@@ -7237,7 +7246,42 @@ fn current_creds_and_mm() -> Result<
         proc.shared_credentials(),
         Arc::clone(&proc.mm),
         Arc::clone(&proc.user_ns),
+        Arc::clone(&proc.thread_group.heap_owner),
     ))
+}
+
+/// Run under SharedCredentials::mutate. The UID helpers touch only these
+/// scalar IDs and capability masks. Stage them without copying group storage.
+/// A failed aggregate transfer must leave credentials, their generation and
+/// dumpability untouched, including the capability side of a root drop.
+fn apply_accounted_uid(
+    creds: &mut crate::process::Credentials,
+    user_ns: &crate::user_namespace::UserNamespace,
+    owner: &mm::heap_admission::HeapOwner,
+    apply: impl FnOnce(&mut crate::process::Credentials) -> Result<bool, SyscallError>,
+) -> Result<bool, SyscallError> {
+    let old = crate::process::FullCredentialsSnapshot::from_creds(creds);
+    let result = apply(creds).and_then(|changed| {
+        if creds.uid != old.uid {
+            let host = user_ns
+                .map_uid_from_ns(creds.uid)
+                .ok_or(SyscallError::EINVAL)?;
+            owner
+                .try_rebind_host_uid(host)
+                .map_err(|_| SyscallError::EAGAIN)?;
+        }
+        Ok(changed)
+    });
+    if result.is_err() {
+        creds.uid = old.uid;
+        creds.euid = old.euid;
+        creds.suid = old.suid;
+        creds.fsuid = old.fsuid;
+        creds.cap_effective = old.cap_effective;
+        creds.cap_permitted = old.cap_permitted;
+        creds.cap_ambient = old.cap_ambient;
+    }
+    result
 }
 
 #[inline]
@@ -7271,13 +7315,13 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, uid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, owner) = current_creds_and_mm()?;
     validate_mapped_uid(&user_ns, uid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.euid, creds.fsuid);
-        match apply_setuid_locked(creds, uid) {
+        match apply_accounted_uid(creds, &user_ns, &owner, |c| apply_setuid_locked(c, uid)) {
             Ok(true) => {
                 changed = true;
                 if (creds.euid, creds.fsuid) != old {
@@ -7312,7 +7356,7 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, u32::MAX, gid).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     validate_mapped_gid(&user_ns, gid)?;
     let mut inner_err = None;
     let mut changed = false;
@@ -7350,14 +7394,16 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setresuid(&ctx, ruid, euid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, owner) = current_creds_and_mm()?;
     validate_mapped_uid(&user_ns, ruid)?;
     validate_mapped_uid(&user_ns, euid)?;
     let mut inner_err = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.euid, creds.fsuid);
-        match apply_setreuid_locked(creds, ruid, euid) {
+        match apply_accounted_uid(creds, &user_ns, &owner, |c| {
+            apply_setreuid_locked(c, ruid, euid)
+        }) {
             Ok(true) => {
                 changed = true;
                 if (creds.euid, creds.fsuid) != old {
@@ -7389,7 +7435,7 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setresuid(&ctx, rgid, egid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     validate_mapped_gid(&user_ns, rgid)?;
     validate_mapped_gid(&user_ns, egid)?;
     let mut inner_err = None;
@@ -7431,7 +7477,7 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     if ruid == u32::MAX && euid == u32::MAX && suid == u32::MAX {
         return Ok(0);
     }
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, owner) = current_creds_and_mm()?;
     validate_mapped_uid(&user_ns, ruid)?;
     validate_mapped_uid(&user_ns, euid)?;
     validate_mapped_uid(&user_ns, suid)?;
@@ -7439,7 +7485,9 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = (creds.euid, creds.fsuid);
-        match apply_setresuid_locked(creds, ruid, euid, suid) {
+        match apply_accounted_uid(creds, &user_ns, &owner, |c| {
+            apply_setresuid_locked(c, ruid, euid, suid)
+        }) {
             Ok(true) => {
                 changed = true;
                 if (creds.euid, creds.fsuid) != old {
@@ -7497,7 +7545,7 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     if rgid == u32::MAX && egid == u32::MAX && sgid == u32::MAX {
         return Ok(0);
     }
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     validate_mapped_gid(&user_ns, rgid)?;
     validate_mapped_gid(&user_ns, egid)?;
     validate_mapped_gid(&user_ns, sgid)?;
@@ -7572,7 +7620,7 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, fsuid, u32::MAX).is_ok()
     };
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     let effective_allowed = lsm_allowed && user_ns.map_uid_from_ns(fsuid).is_some();
     let mut did_change = false;
     let prev = shared
@@ -7613,7 +7661,7 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
         lsm::hook_task_setuid(&ctx, u32::MAX, fsgid).is_ok()
     };
-    let (shared, mm_arc, user_ns) = current_creds_and_mm()?;
+    let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     let effective_allowed = lsm_allowed && user_ns.map_gid_from_ns(fsgid).is_some();
     let mut did_change = false;
     let prev = shared
@@ -8941,8 +8989,35 @@ mod waitid_oracle_tests {
             (2000, 2000, 2000, 2000)
         );
 
-        // Root setuid(1000) permanently drops all UIDs and clears cap_effective/cap_permitted.
-        assert_eq!(apply_setuid_locked(&mut root, 1000), Ok(true));
+        // Effective-only changes retain the original principal. A real UID
+        // change updates the same owner shared by CLONE_THREAD siblings.
+        let owner = mm::heap_admission::HeapOwner::try_new_for_uid(0).unwrap();
+        let sibling = Arc::clone(&owner);
+        let ns = crate::user_namespace::root_user_namespace();
+        assert_eq!(
+            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setresuid_locked(
+                c,
+                u32::MAX,
+                1000,
+                u32::MAX
+            )),
+            Ok(true)
+        );
+        assert_eq!(sibling.host_uid(), Some(0));
+        assert_eq!(
+            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setreuid_locked(
+                c,
+                u32::MAX,
+                0
+            )),
+            Ok(true)
+        );
+        assert_eq!(sibling.host_uid(), Some(0));
+        assert_eq!(
+            apply_accounted_uid(&mut root, &ns, &owner, |c| apply_setuid_locked(c, 1000)),
+            Ok(true)
+        );
+        assert_eq!(sibling.host_uid(), Some(1000));
         assert_eq!(
             (root.uid, root.euid, root.suid, root.fsuid),
             (1000, 1000, 1000, 1000)
@@ -9068,6 +9143,92 @@ mod waitid_oracle_tests {
             (1000, 1000, 1000, 1000, false)
         );
         assert_eq!(tr_nnp, None);
+
+        // CLONE_FS alone shares the mutable root, cwd and umask. The same
+        // decision must govern the stack's IDs and the credential commit.
+        use super::exec::suppress_exec_setid;
+        use crate::fs_context::{FsContextHandle, FsContextState};
+        let fs = Arc::try_new(FsContextHandle::new(FsContextState::default(), 0o022))
+            .expect("fs handle");
+        let parent = Arc::clone(&fs);
+        let transition = |real_uid| {
+            super::exec::compute_exec_setid_transition(
+                real_uid,
+                1000,
+                1000,
+                1000,
+                Some(0),
+                Some(42),
+                suppress_exec_setid(&fs, false, false),
+            )
+        };
+        let (shared, change) = transition(1000);
+        assert_eq!(parent.set_umask(0o077), 0o022);
+        assert_eq!(fs.umask(), 0o077);
+        assert_eq!(
+            (shared.euid, shared.egid, shared.at_secure),
+            (1000, 1000, false)
+        );
+        assert_eq!(change, None);
+        // A preexisting real/effective mismatch still requires secure mode.
+        assert!(transition(1001).0.at_secure);
+
+        drop(parent);
+        let (private, change) = transition(1000);
+        assert_eq!(
+            (private.euid, private.egid, private.at_secure),
+            (0, 42, true)
+        );
+        assert_eq!(change, tr);
+        assert!(suppress_exec_setid(&fs, true, false));
+        assert!(suppress_exec_setid(&fs, false, true));
+
+        // An unreaped CLONE_FS zombie child must detach its shared `proc.fs`
+        // during `terminate_process` so the surviving parent's setuid/setgid
+        // exec is no longer suppressed while waiting to reap the zombie.
+        {
+            let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            mm::publish_heap_budgets();
+            let parent_pcb = crate::process::Process::try_new_pcb(
+                8801,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("clfs-parent", ""),
+                10,
+            )
+            .expect("parent PCB");
+            let child_pcb = crate::process::Process::try_new_pcb(
+                8802,
+                8801,
+                crate::process::ProcessNameSnapshot::from_parts("clfs-child", ""),
+                10,
+            )
+            .expect("child PCB");
+            let private_child = crate::process::Process::try_new_pcb(
+                8803,
+                8801,
+                crate::process::ProcessNameSnapshot::from_parts("priv-child", ""),
+                10,
+            )
+            .expect("private child PCB");
+            {
+                let shared_fs = Arc::clone(&parent_pcb.lock().fs);
+                child_pcb.lock().fs = shared_fs;
+            }
+            assert!(suppress_exec_setid(&parent_pcb.lock().fs, false, false));
+
+            // Simulate child exit into unreaped Zombie (child PCB stays alive).
+            crate::process::release_fs_on_exit_for_test(&child_pcb);
+            assert!(!suppress_exec_setid(&parent_pcb.lock().fs, false, false));
+
+            // Private-fs child keeps unique `Arc` ownership for PCB recycling.
+            crate::process::release_fs_on_exit_for_test(&private_child);
+            {
+                let mut priv_c = private_child.lock();
+                assert!(Arc::get_mut(&mut priv_c.fs).is_some());
+                let st = priv_c.fs.state();
+                assert!(st.root.is_none() && st.cwd.is_none());
+            }
+        }
     }
 
     #[test]

@@ -160,55 +160,60 @@ const MAX_RECOVERY_REFERENCED_BLOCKS: usize = MAX_JOURNAL_BLOCKS * 64;
 const MAX_RECOVERY_CHANGED_BITMAPS: usize = JOURNAL_MAX_METADATA_BLOCKS;
 const MAX_OWNERSHIP_REFERENCES: usize = MAX_EXT2_GROUPS as usize * 64;
 const MAX_OWNERSHIP_INODES: u32 = MAX_EXT2_GROUPS * 64;
-/// Upper bound on filesystem `inodes_count` for single-pass mount-time link-count
-/// verification (`524_288 * 4 B = 2 MiB` transient heap, freed before mount returns).
-/// Larger filesystems fall back to per-operation `validate_namespace_link_count`.
-const MAX_MOUNT_LINK_VERIFY_INODES: u32 = 524_288;
+/// Reuse at most 2 MiB of mount scratch. Even the largest supported image
+/// needs at most eight windows. The first is filled by the ownership walk.
+const MOUNT_LINK_WINDOW: u32 = 524_288;
 
-/// Transient per-inode `(expected_links, observed_refs)` accumulator used during
-/// mount-time `validate_block_ownership_with_links` to prove full directory
-/// link-count integrity in a single pass with zero extra disk reads.
+/// The entire namespace must contribute to every window: directory references
+/// can cross block groups or precede the referenced inode in traversal order.
 pub(super) struct MountLinkTally {
+    first: u32,
+    total: u32,
     pairs: Vec<(u16, u16)>,
     invalidated: bool,
 }
 
 impl MountLinkTally {
-    fn try_new(inodes_count: u32) -> Option<Self> {
-        if inodes_count == 0 || inodes_count > MAX_MOUNT_LINK_VERIFY_INODES {
-            return None;
+    fn try_new(total: u32) -> Result<Self, FsError> {
+        if !(EXT2_ROOT_INO..=MAX_OWNERSHIP_INODES).contains(&total) {
+            return Err(FsError::Invalid);
         }
-        let len = (inodes_count as usize).checked_add(1)?;
+        let len = total.min(MOUNT_LINK_WINDOW) as usize;
         let mut pairs = Vec::new();
-        pairs.try_reserve_exact(len).ok()?;
-        for _ in 0..len {
-            pairs.push((0u16, 0u16));
-        }
-        Some(Self {
+        pairs.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
+        // lint-fallible: PREALLOCATED(exact capacity reserved above)
+        pairs.resize(len, (0, 0));
+        Ok(Self {
+            first: 1,
+            total,
             pairs,
             invalidated: false,
         })
     }
 
+    fn slot(&mut self, ino: u32) -> Option<&mut (u16, u16)> {
+        if ino == 0 || ino > self.total {
+            self.invalidate();
+            return None;
+        }
+        self.pairs.get_mut(ino.checked_sub(self.first)? as usize)
+    }
+
     #[inline]
     fn record_expected(&mut self, ino: u32, links_count: u16) {
-        if let Some(slot) = self.pairs.get_mut(ino as usize) {
+        if let Some(slot) = self.slot(ino) {
             slot.0 = links_count;
-        } else {
-            self.invalidated = true;
         }
     }
 
     #[inline]
     pub(super) fn record_reference(&mut self, child_ino: u32) {
-        if let Some(slot) = self.pairs.get_mut(child_ino as usize) {
+        if let Some(slot) = self.slot(child_ino) {
             if let Some(next) = slot.1.checked_add(1) {
                 slot.1 = next;
             } else {
-                self.invalidated = true;
+                self.invalidate();
             }
-        } else {
-            self.invalidated = true;
         }
     }
 
@@ -217,33 +222,34 @@ impl MountLinkTally {
         self.invalidated = true;
     }
 
-    fn all_match(
-        &self,
-        first_ino: u32,
-        inodes_count: u32,
-        journal_inum: u32,
-        has_resize: bool,
-    ) -> bool {
-        if self.invalidated {
+    fn window_matches(&self, sb: &Ext2Superblock) -> bool {
+        let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
+        !self.invalidated
+            && self.total == sb.inodes_count
+            && self
+                .pairs
+                .iter()
+                .enumerate()
+                .all(|(offset, &(expected, observed))| {
+                    let ino = self.first + offset as u32;
+                    let reserved = ino != EXT2_ROOT_INO
+                        && (ino < sb.first_ino
+                            || ino == sb.journal_inum
+                            || (has_resize && ino == 7));
+                    reserved || expected == observed
+                })
+    }
+
+    fn advance(&mut self) -> bool {
+        // The total is bounded by MAX_OWNERSHIP_INODES. Never grow or
+        // allocate another vector, including for a partial last window.
+        let next = self.first + self.pairs.len() as u32;
+        if next > self.total {
             return false;
         }
-        let Some(&(root_exp, root_obs)) = self.pairs.get(EXT2_ROOT_INO as usize) else {
-            return false;
-        };
-        if root_exp != root_obs {
-            return false;
-        }
-        for ino in first_ino..=inodes_count {
-            if ino == journal_inum || (has_resize && ino == 7) {
-                continue;
-            }
-            let Some(&(exp, obs)) = self.pairs.get(ino as usize) else {
-                return false;
-            };
-            if exp != obs {
-                return false;
-            }
-        }
+        self.first = next;
+        self.pairs.truncate((self.total - next + 1) as usize);
+        self.pairs.fill((0, 0));
         true
     }
 }
@@ -767,6 +773,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
+            dirty_registration: AtomicU64::new(0),
             dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
@@ -5337,6 +5344,9 @@ const PENDING_CHECKPOINT_MAX_BLOCKS: usize = 128;
 const PENDING_CHECKPOINT_MAX_TXS: usize = 128;
 
 struct DirtyInodeEntry {
+    /// Stable across background FIFO rotation. A re-dirtied inode gets a
+    /// fresh registration after the previous writeback unregisters it.
+    registration: u64,
     inode: Arc<Ext2Inode>,
     /// Set atomically under `dirty_inodes` while `unlink_namespace` is
     /// committing `UNLINK_FREE`, preventing `flush_all_dirty_inodes()` from
@@ -6593,6 +6603,7 @@ pub fn run_ext2_inode_cache_self_test() {
         pending_checkpoint_count: AtomicUsize::new(0),
         last_sync_ms: AtomicU64::new(0),
         dirty_pages_total: AtomicUsize::new(0),
+        dirty_registration: AtomicU64::new(0),
         dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
         group_desc_size: size_of::<Ext2GroupDesc>(),
         nobarrier: false,
@@ -8717,11 +8728,9 @@ pub struct Ext2MountOptions {
     /// coalescing metadata post-images in `pending_checkpoint` and flushing them
     /// directly to home blocks in sorted runs while leaving the on-disk journal clean.
     pub nojournal: bool,
-    /// Linux `ext4` `journal_async_commit`: elide per-syscall hardware flush
-    /// barriers on SHA-256-authenticated delayed-checkpoint JBD2 transactions
-    /// (preserving `data=ordered` pre-commit flushes for data-allocating writes).
-    /// Every `fsync()`/`fdatasync()`/`sync()`/`umount()` and pre-checkpoint
-    /// boundary still issues a real hardware `VIRTIO_BLK_T_FLUSH` barrier.
+    /// Defer the post-commit flush on delayed-checkpoint transactions.
+    /// Data, descriptors and the tail sentinel still precede the commit.
+    /// Checkpointing persists the log before installing any home blocks.
     pub async_commit: bool,
 }
 
@@ -8793,6 +8802,8 @@ pub struct Ext2Fs {
     last_sync_ms: AtomicU64,
     /// Total buffered dirty 4 KiB pages currently held across all inodes.
     dirty_pages_total: AtomicUsize,
+    /// Published under `dirty_inodes` after insertion.
+    dirty_registration: AtomicU64,
     /// Leaf-locked FIFO queue of strong pins for linked inodes carrying
     /// buffered dirty writes (mirrors Linux `b_dirty` / `redirty_tail`),
     /// preserving close()+open() read coherence and exact FIFO fairness
@@ -8805,9 +8816,7 @@ pub struct Ext2Fs {
     /// Bypass JBD2 journal ring writes on a clean filesystem (`-o nojournal` / `noload`),
     /// coalescing dirty metadata in `pending_checkpoint` and flushing directly to home blocks.
     nojournal: bool,
-    /// Linux `ext4` `journal_async_commit`: elide per-syscall device flushes on
-    /// SHA-256-authenticated delayed JBD2 transactions; flush durably on
-    /// `fsync`/`fdatasync`/`sync`/checkpoint/`umount`.
+    /// Allow delayed JBD2 commits to share a flush before checkpointing.
     async_commit: bool,
     /// Exclusive mount lease on the backing block device (prevents double-mount
     /// split-brain corruption; released on Drop).
@@ -8972,6 +8981,7 @@ impl Ext2Fs {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
+            dirty_registration: AtomicU64::new(0),
             dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size,
             nobarrier: opts.nobarrier,
@@ -10721,7 +10731,9 @@ impl Ext2Fs {
             return Err(FsError::NotSupported);
         }
         let mut link_tally = if verify_links {
-            MountLinkTally::try_new(proposed.inodes_count)
+            // Do not publish a writable mount that would have to scan the
+            // whole device under the namespace and journal locks on unlink.
+            Some(MountLinkTally::try_new(proposed.inodes_count)?)
         } else {
             None
         };
@@ -11051,16 +11063,21 @@ impl Ext2Fs {
         {
             return Err(FsError::Invalid);
         }
-        let has_resize = proposed.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
-        let links_verified = link_tally.as_ref().is_some_and(|tally| {
-            tally.all_match(
-                proposed.first_ino,
-                proposed.inodes_count,
-                proposed.journal_inum,
-                has_resize,
-            )
-        });
-        Ok((work.mapping_bytes, links_verified))
+        let mapping_bytes = work.mapping_bytes;
+        drop(work);
+        let links_verified = if let Some(tally) = link_tally.as_mut() {
+            self.finish_mount_link_check(
+                journal,
+                overlay,
+                post_images,
+                &proposed,
+                tally,
+                &mut scratch.control,
+            )?
+        } else {
+            false
+        };
+        Ok((mapping_bytes, links_verified))
     }
 
     fn validate_intent_inode_transition(
@@ -14793,17 +14810,25 @@ impl Ext2Fs {
         self.dev.flush().map_err(|_| FsError::Io)
     }
 
-    /// Intermediate per-transaction durability barrier, elided when the mount
-    /// opted into `-o nobarrier` (`barrier=0`) or Linux-parity `journal_async_commit`
-    /// (`async_commit`). Explicit `fsync()`/`fdatasync()`/`sync()`/`O_SYNC`/
-    /// `shutdown_sync()`/`Drop` always issue a real hardware device flush barrier.
+    /// Journal ordering is required even for asynchronous commits. Only
+    /// an explicit `nobarrier` mount opts out of these dependencies.
     #[inline]
-    fn flush_tx_barrier(&self) -> Result<(), FsError> {
-        if self.nobarrier || self.async_commit {
+    fn flush_ordering_barrier(&self) -> Result<(), FsError> {
+        if self.nobarrier {
             self.journal_unflushed.store(true, Ordering::Release);
             return Ok(());
         }
         self.flush_device()
+    }
+
+    /// Optional durability for standalone writes and delayed commits.
+    #[inline]
+    fn flush_tx_barrier(&self) -> Result<(), FsError> {
+        if self.async_commit {
+            self.journal_unflushed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.flush_ordering_barrier()
     }
 
     /// Device barrier for fsync. Transient resource exhaustion is retried
@@ -16944,7 +16969,7 @@ impl Ext2Fs {
                     }
                 }
             }
-            if let Err(error) = self.flush_tx_barrier() {
+            if let Err(error) = self.flush_ordering_barrier() {
                 return Err(JournalTxFailure {
                     error,
                     committed: false,
@@ -17148,7 +17173,7 @@ impl Ext2Fs {
                         }
                     }
                 }
-                if let Err(error) = self.flush_tx_barrier() {
+                if let Err(error) = self.flush_ordering_barrier() {
                     let mut failure =
                         self.abort_uncommitted_journal(journal, sequence, error, scratch);
                     if ordered_data.is_some() {
@@ -17288,7 +17313,7 @@ impl Ext2Fs {
                         return Err(abort_after_data(journal, error, scratch));
                     }
                 }
-                if let Err(error) = self.flush_tx_barrier() {
+                if let Err(error) = self.flush_ordering_barrier() {
                     return Err(abort_after_data(journal, error, scratch));
                 }
             }
@@ -17337,7 +17362,14 @@ impl Ext2Fs {
                 poison: true,
             });
         }
-        if let Err(error) = self.flush_tx_barrier() {
+        // Eager transactions install home blocks immediately. A delayed
+        // epoch can share the log flush at the start of its checkpoint.
+        let commit_barrier = if tx_allows_delayed {
+            self.flush_tx_barrier()
+        } else {
+            self.flush_ordering_barrier()
+        };
+        if let Err(error) = commit_barrier {
             return Err(JournalTxFailure {
                 error,
                 committed: false,
@@ -17346,9 +17378,8 @@ impl Ext2Fs {
         }
 
         if tx_allows_delayed {
-            // Transaction is now 100% durable in the JBD2 journal ring.
-            // Defer home-block checkpointing to batch amortize Flush #3 across
-            // the entire epoch; `pending_checkpoint` keeps all readers coherent.
+            // The commit has been submitted. Keep readers coherent through
+            // the pending images until the whole epoch is checkpointed.
             {
                 let mut pending = self.pending_checkpoint.lock();
                 for index in 0..metadata_blocks {
@@ -17489,7 +17520,7 @@ impl Ext2Fs {
                 }
             }
         }
-        if let Err(error) = self.flush_tx_barrier() {
+        if let Err(error) = self.flush_ordering_barrier() {
             return Err(JournalTxFailure {
                 error,
                 committed: true,
@@ -17510,14 +17541,15 @@ impl Ext2Fs {
         // `tree::DETACH`), because mount-time replay requires the freed mapping
         // block to remain all-zero; flushing prevents a subsequent allocation from
         // overwriting that block with nonzero data before `s_start = 0` is durable.
-        let must_flush_clear = !coalesce_device
+        let must_flush_clear = self.async_commit
+            || !coalesce_device
             || matches!(plan, JournalMetadataPlan::IndirectRootFree(_))
             || matches!(
                 plan,
                 JournalMetadataPlan::Tree(t) if t.kind == tree::DETACH && t.edge.level != 0
             );
         if must_flush_clear {
-            if let Err(error) = self.flush_tx_barrier() {
+            if let Err(error) = self.flush_ordering_barrier() {
                 return Err(JournalTxFailure {
                     error,
                     committed: true,
@@ -17588,12 +17620,20 @@ impl Ext2Fs {
         if dirty.len() >= MAX_DIRTY_INODES_PER_FS {
             return Ok(false);
         }
+        let registration = self
+            .dirty_registration
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or(FsError::Overflow)?;
         dirty.try_reserve(1).map_err(|_| FsError::NoMem)?;
         // lint-fallible: PREALLOCATED(try_reserve(1) on previous line)
         dirty.push_back(DirtyInodeEntry {
+            registration,
             inode: inode.clone(),
             claiming_unlink: false,
         });
+        self.dirty_registration
+            .store(registration, Ordering::Release);
         Ok(true)
     }
 
@@ -17678,6 +17718,12 @@ impl Ext2Fs {
             }
         }
         if count > 0 {
+            // Before the first home write, persist every commit whose
+            // trailing barrier was deferred. Otherwise a crash can leave a
+            // partial checkpoint with no durable log to recover it from.
+            if self.async_commit && !self.nojournal {
+                self.flush_ordering_barrier()?;
+            }
             for i in 1..count {
                 let key = journal.checkpoint_order[i];
                 let mut j = i;
@@ -17797,7 +17843,7 @@ impl Ext2Fs {
                     self.write_physical_block(home, scratch.block())?;
                 }
             }
-            self.flush_tx_barrier()?;
+            self.flush_ordering_barrier()?;
         }
 
         // Homes are now written to media (and updated in meta_cache by the
@@ -17816,7 +17862,7 @@ impl Ext2Fs {
         self.write_journal_state(journal, journal.next_sequence, 0, scratch)?;
         // Persist `s_start = 0` before any future epoch can reuse J[1..] so
         // device write reordering cannot tear an older multi-tx epoch.
-        self.flush_tx_barrier()?;
+        self.flush_ordering_barrier()?;
         journal.start = 0;
         journal.tail_logical = journal.first;
         journal.pending_txs = 0;
@@ -17896,60 +17942,170 @@ impl Ext2Fs {
             .map_err(|_| FsError::Busy)
     }
 
-    /// Flush all buffered dirty inodes through the ordered-data JBD2 write path.
-    /// Returns `Ok(true)` if at least one JBD2 transaction completed a device
-    /// flush barrier during this call.
-    fn flush_all_dirty_inodes(&self) -> Result<bool, FsError> {
-        let mut flushed_tx = false;
-        loop {
-            let mut snapshot: [Option<Arc<Ext2Inode>>; DIRTY_INODE_FLUSH_BATCH] =
-                [const { None }; DIRTY_INODE_FLUSH_BATCH];
-            let mut count = 0usize;
-            let mut skipped_claimed = false;
-            let mut more_unclaimed = false;
-            {
-                let dirty = self.dirty_inodes.lock();
-                for entry in dirty.iter() {
-                    if entry.claiming_unlink {
-                        skipped_claimed = true;
-                        continue;
-                    }
-                    if count < DIRTY_INODE_FLUSH_BATCH {
-                        snapshot[count] = Some(entry.inode.clone());
-                        count += 1;
-                    } else {
-                        more_unclaimed = true;
-                        break;
-                    }
-                }
-            }
-            for slot in snapshot.iter_mut().take(count) {
-                if let Some(inode) = slot.take() {
-                    if inode.flush_dirty_to_disk_with_fs(self)? {
-                        flushed_tx = true;
-                    }
-                }
-            }
-            if more_unclaimed {
+    /// Take the oldest remaining registrations in (after, through]. Background
+    /// writeback can rotate the FIFO, so a queue position is not a cursor.
+    /// Keep only one stack batch of references and never allocate during sync.
+    fn dirty_sync_batch(
+        &self,
+        after: u64,
+        through: u64,
+        batch: &mut [Option<(u64, Arc<Ext2Inode>)>],
+    ) -> Result<u64, FsError> {
+        debug_assert!(!batch.is_empty() && batch.len() <= DIRTY_INODE_FLUSH_BATCH);
+        let mut meta = None;
+        let mut dirty = self.dirty_inodes.lock();
+        let eligible = |e: &DirtyInodeEntry| after < e.registration && e.registration <= through;
+        if dirty.iter().any(|e| eligible(e) && e.claiming_unlink) {
+            // UNLINK_FREE commits or rolls back under meta_lock. Recheck
+            // while holding it in the normal meta -> dirty order.
+            drop(dirty);
+            meta = Some(self.meta_lock.lock());
+            dirty = self.dirty_inodes.lock();
+        }
+        let mut selected = [0usize; DIRTY_INODE_FLUSH_BATCH];
+        let mut len = 0;
+        for (index, entry) in dirty.iter().enumerate() {
+            if !eligible(entry) {
                 continue;
             }
-            if !skipped_claimed {
-                return Ok(flushed_tx);
+            if entry.claiming_unlink {
+                return Err(FsError::Busy);
             }
-            // An `UNLINK_FREE` claim is held exclusively under `self.meta_lock`.
-            // Acquiring and releasing `meta_lock` waits deterministically for
-            // the in-flight unlink to either commit (removing the entry) or roll
-            // back (clearing `claiming_unlink`), so `sync()` can never succeed
-            // while a rolled-back file still holds volatile buffered data.
-            drop(self.meta_lock.lock());
+            if len == batch.len() && entry.registration >= dirty[selected[len - 1]].registration {
+                continue;
+            }
+            let pos =
+                selected[..len].partition_point(|&i| dirty[i].registration < entry.registration);
+            len = (len + 1).min(batch.len());
+            selected.copy_within(pos..len - 1, pos + 1);
+            selected[pos] = index;
         }
+        let mut last = after;
+        for (slot, &index) in batch.iter_mut().zip(&selected[..len]) {
+            let entry = &dirty[index];
+            *slot = Some((entry.registration, entry.inode.clone()));
+            last = entry.registration;
+        }
+        drop(dirty);
+        drop(meta);
+        Ok(last)
+    }
+
+    fn flush_registration(&self, registration: u64, inode: &Ext2Inode) -> Result<bool, FsError> {
+        let _write = inode.write_lock.lock();
+        // A competing writeback may have completed and a writer may have
+        // re-registered this same inode since we captured the batch.
+        let current = self.dirty_inodes.lock().iter().any(|entry| {
+            entry.registration == registration && entry.inode.cache_id == inode.cache_id
+        });
+        if !current {
+            return Ok(false);
+        }
+        inode.flush_dirty_holding_write_lock(self)
+    }
+
+    /// Flush the registrations visible on entry exactly once. Local failures
+    /// stay dirty for retry and are reported after other files make progress.
+    fn flush_all_dirty_inodes(&self, can_yield: bool) -> Result<bool, FsError> {
+        let through = self.dirty_registration.load(Ordering::Acquire);
+        let mut after = 0;
+        let mut flushed_tx = false;
+        let mut first_error = None;
+        while after < through {
+            let mut batch = [const { None }; DIRTY_INODE_FLUSH_BATCH];
+            let last = self.dirty_sync_batch(after, through, &mut batch)?;
+            if last == after {
+                break;
+            }
+            for (registration, inode) in batch.into_iter().flatten() {
+                match self.flush_registration(registration, &inode) {
+                    Ok(flushed) => flushed_tx |= flushed,
+                    Err(err) => {
+                        self.ensure_io_healthy()?;
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+            after = last;
+            if can_yield && after < through {
+                kernel_core::scheduler_hook::cond_resched();
+            }
+        }
+        first_error.map_or(Ok(flushed_tx), Err)
+    }
+
+    fn sync_impl(&self, shutdown: bool) -> Result<(), FsError> {
+        self.ensure_io_healthy()?;
+        if self.dev.is_read_only() {
+            return Ok(());
+        }
+        if self.dev.durability() == block::DurabilityGuarantee::Unsupported {
+            return Err(FsError::Io);
+        }
+        // Unmount may hold the topology and mount-view write locks.
+        let writeback = self.flush_all_dirty_inodes(!shutdown);
+        self.ensure_io_healthy()?;
+        // On a local writeback error, conservatively force the final barrier.
+        let flushed_tx = matches!(writeback, Ok(true));
+        let mut first_error = writeback.err();
+        let owner = self.self_ref.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(owner) = owner {
+            if let Err(error) = owner.reap_orphans() {
+                self.ensure_io_healthy()?;
+                first_error.get_or_insert(error);
+            }
+        }
+        // Burst-aware checkpointing on explicit `fsync()`/`sync()`:
+        // - Isolated syncs (first sync after mount/recovery or >100 ms idle)
+        //   checkpoint any pending delayed epoch cleanly to `s_start == 0`.
+        // - Sustained sync bursts (<=100 ms inter-sync spacing) keep the epoch
+        //   active in the JBD2 ring (every committed transaction is already
+        //   100% durable after its commit Flush #2) until the ring rolls over
+        //   or `shutdown_sync()` / an isolated sync checkpoints the batch.
+        const SYNC_BURST_WINDOW_MS: u64 = 100;
+        let now_ms = kernel_core::current_timestamp_ms();
+        let prev_ms = self.last_sync_ms.swap(now_ms, Ordering::AcqRel);
+        let in_sync_burst =
+            prev_ms != 0 && now_ms != 0 && now_ms.saturating_sub(prev_ms) <= SYNC_BURST_WINDOW_MS;
+        let mut checkpointed = false;
+        if (shutdown || self.nojournal || !in_sync_burst)
+            && self.pending_checkpoint_count.load(Ordering::Acquire) != 0
+        {
+            match self.checkpoint_pending_journal_locked() {
+                Ok(()) => checkpointed = true,
+                Err(error) => {
+                    self.ensure_io_healthy()?;
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if shutdown {
+            self.flush_volatile_journal_clear()?;
+        }
+        // If `flush_all_dirty_inodes()` or `checkpoint_pending_journal_locked()`
+        // already completed a device flush barrier after this `sync()` entered,
+        // all written data and metadata are already stable on media. Under
+        // `nobarrier`/`nojournal`, intermediate barriers were elided, so always
+        // issue a real ST-K4 durability barrier here.
+        if self.nobarrier
+            || self.nojournal
+            || self.async_commit
+            || first_error.is_some()
+            || (!flushed_tx && !checkpointed)
+        {
+            self.flush_with_retry()?;
+            self.journal_unflushed.store(false, Ordering::Release);
+        }
+        // A concurrent writer may have poisoned the mount during the barrier.
+        self.ensure_io_healthy()?;
+        first_error.map_or(Ok(()), Err)
     }
 }
 
 impl Drop for Ext2Fs {
     fn drop(&mut self) {
         if !self.io_faulted.load(Ordering::Acquire) && !self.dev.is_read_only() {
-            let _ = self.flush_all_dirty_inodes();
+            let _ = self.flush_all_dirty_inodes(false);
             let _ = self.checkpoint_pending_journal_locked();
             let _ = self.flush_volatile_journal_clear();
             if self.nobarrier || self.nojournal || self.async_commit {
@@ -18946,60 +19102,11 @@ impl FileSystem for Ext2Fs {
     /// been persisted via ordered-data JBD2 transactions, and a device barrier
     /// that the device can stand behind completed after this call began.
     fn sync(&self) -> Result<(), FsError> {
-        self.ensure_io_healthy()?;
-        if self.dev.is_read_only() {
-            return Ok(());
-        }
-        if self.dev.durability() == block::DurabilityGuarantee::Unsupported {
-            return Err(FsError::Io);
-        }
-        let flushed_tx = self.flush_all_dirty_inodes()?;
-        let owner = self.self_ref.lock().as_ref().and_then(Weak::upgrade);
-        if let Some(owner) = owner {
-            owner.reap_orphans()?;
-        }
-        // Burst-aware checkpointing on explicit `fsync()`/`sync()`:
-        // - Isolated syncs (first sync after mount/recovery or >100 ms idle)
-        //   checkpoint any pending delayed epoch cleanly to `s_start == 0`.
-        // - Sustained sync bursts (<=100 ms inter-sync spacing) keep the epoch
-        //   active in the JBD2 ring (every committed transaction is already
-        //   100% durable after its commit Flush #2) until the ring rolls over
-        //   or `shutdown_sync()` / an isolated sync checkpoints the batch.
-        const SYNC_BURST_WINDOW_MS: u64 = 100;
-        let now_ms = kernel_core::current_timestamp_ms();
-        let prev_ms = self.last_sync_ms.swap(now_ms, Ordering::AcqRel);
-        let in_sync_burst =
-            prev_ms != 0 && now_ms != 0 && now_ms.saturating_sub(prev_ms) <= SYNC_BURST_WINDOW_MS;
-        let checkpointed = if (self.nojournal || !in_sync_burst)
-            && self.pending_checkpoint_count.load(Ordering::Acquire) != 0
-        {
-            self.checkpoint_pending_journal_locked()?;
-            true
-        } else {
-            false
-        };
-        // If `flush_all_dirty_inodes()` or `checkpoint_pending_journal_locked()`
-        // already completed a device flush barrier after this `sync()` entered,
-        // all written data and metadata are already stable on media. Under
-        // `nobarrier`/`nojournal`, intermediate barriers were elided, so always
-        // issue a real ST-K4 durability barrier here.
-        if self.nobarrier || self.nojournal || self.async_commit || (!flushed_tx && !checkpointed) {
-            self.flush_with_retry()?;
-            self.journal_unflushed.store(false, Ordering::Release);
-        }
-        // A concurrent writer may have poisoned the mount during the barrier.
-        self.ensure_io_healthy()
+        self.sync_impl(false)
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
-        self.sync()?;
-        self.checkpoint_pending_journal_locked()?;
-        self.flush_volatile_journal_clear()?;
-        if self.nobarrier || self.nojournal || self.async_commit {
-            self.flush_with_retry()?;
-            self.journal_unflushed.store(false, Ordering::Release);
-        }
-        self.ensure_io_healthy()
+        self.sync_impl(true)
     }
 
     fn writeback_dirty(&self, target_pages: usize, nonblocking: bool) -> usize {
@@ -19763,6 +19870,9 @@ impl FileSystem for Ext2Fs {
         if old_entry.ino() != expected_src_ino {
             return Err(FsError::Again);
         }
+        // Both removal of the old name and rollback of the new name
+        // require the immutable mount proof. Check before publishing either.
+        self.require_verified_links()?;
         let src_dyn: Arc<dyn Inode> = src_inode.clone();
         self.link_namespace(new_parent, new_name, &src_dyn)?;
         if let Err(err) = self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
@@ -22652,7 +22762,10 @@ impl Ext2Inode {
         // Apply dirty-page backpressure before taking inode locks to respect
         // lock ordering (`dirty_inodes` is leaf; writeback takes `write_lock`).
         if fs.dirty_pages_total.load(Ordering::Acquire) >= Ext2Fs::max_dirty_pages_limit() {
-            fs.flush_all_dirty_inodes()?;
+            // One bounded writeback pass can free space even if an unrelated
+            // inode fails. If still full, the write path falls back to direct I/O.
+            fs.writeback_dirty(1, false);
+            fs.ensure_io_healthy()?;
         }
 
         // Acquire `write_lock` and validate/register under it. If the dirty
@@ -22729,7 +22842,8 @@ impl Ext2Inode {
                         drop(inode_guard);
                         if !retried_inode_cap {
                             retried_inode_cap = true;
-                            fs.flush_all_dirty_inodes()?;
+                            fs.writeback_dirty(1, false);
+                            fs.ensure_io_healthy()?;
                             continue;
                         }
                         return self.write_mutation_inner(mode, data, false, None, mapped_source);
@@ -25424,6 +25538,7 @@ mod barrier_tests {
             pending_checkpoint_count: AtomicUsize::new(0),
             last_sync_ms: AtomicU64::new(0),
             dirty_pages_total: AtomicUsize::new(0),
+            dirty_registration: AtomicU64::new(0),
             dirty_inodes: Mutex::new(alloc::collections::VecDeque::new()),
             group_desc_size: size_of::<Ext2GroupDesc>(),
             nobarrier: false,
@@ -25523,9 +25638,43 @@ mod ext2_fastpath_tests {
     const JOURNAL_LEN: u32 = 12;
     const FIRST_FREE_BLOCK: u32 = 18;
 
+    struct JournalWrite {
+        epoch: usize,
+        start: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl JournalWrite {
+        fn is_commit(&self) -> bool {
+            self.bytes.len() == BLK
+                && read_be_u32(&self.bytes, 0) == Ok(JBD2_MAGIC)
+                && read_be_u32(&self.bytes, 4) == Ok(JBD2_COMMIT_BLOCK)
+        }
+    }
+
     struct CoalescingState {
         live: Vec<u8>,
         durable: Vec<u8>,
+        trace: Option<Vec<JournalWrite>>,
+    }
+
+    impl CoalescingState {
+        fn write(&mut self, epoch: usize, start: usize, buf: &[u8]) {
+            if let Some(trace) = self.trace.as_mut() {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(buf.len()).unwrap();
+                // lint-fallible: PREALLOCATED(test trace copied from one write)
+                bytes.extend_from_slice(buf);
+                trace.try_reserve(1).unwrap();
+                // lint-fallible: PREALLOCATED(one test trace entry)
+                trace.push(JournalWrite {
+                    epoch,
+                    start,
+                    bytes,
+                });
+            }
+            self.live[start..start + buf.len()].copy_from_slice(buf);
+        }
     }
 
     struct CoalescingCrashDevice {
@@ -25544,6 +25693,7 @@ mod ext2_fastpath_tests {
                 state: Mutex::new(CoalescingState {
                     live: image.clone(),
                     durable: image,
+                    trace: None,
                 }),
                 reads: AtomicUsize::new(0),
                 writes: AtomicUsize::new(0),
@@ -25607,7 +25757,7 @@ mod ext2_fastpath_tests {
             self.writes.fetch_add(1, Ordering::SeqCst);
             let start = (sector as usize) * 512;
             let mut state = self.state.lock();
-            state.live[start..start + buf.len()].copy_from_slice(buf);
+            state.write(self.flushes.load(Ordering::SeqCst), start, buf);
             Ok(buf.len())
         }
 
@@ -25620,7 +25770,7 @@ mod ext2_fastpath_tests {
             let mut state = self.state.lock();
             for &(sector, buf) in writes {
                 let start = (sector as usize) * 512;
-                state.live[start..start + buf.len()].copy_from_slice(buf);
+                state.write(self.flushes.load(Ordering::SeqCst), start, buf);
             }
             Ok(())
         }
@@ -25629,7 +25779,7 @@ mod ext2_fastpath_tests {
             // lint-fetch-add: allow (test-only counter)
             self.flushes.fetch_add(1, Ordering::SeqCst);
             let mut state = self.state.lock();
-            let CoalescingState { live, durable } = &mut *state;
+            let CoalescingState { live, durable, .. } = &mut *state;
             durable.copy_from_slice(live);
             Ok(())
         }
@@ -26091,6 +26241,24 @@ mod ext2_fastpath_tests {
         assert_eq!(file.write_buffered_at(0, &p0), Ok(BLK));
         assert_eq!(file.write_buffered_at(BLK as u64, &p1), Ok(BLK));
         assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 2);
+
+        // An overwrite of an already allocated block behind the failed inode
+        // still reaches storage. A failed head must not consume every pass.
+        let filler = last_filler.as_ref().unwrap();
+        let healthy = fs.load_inode(filler.ino() as u32).unwrap();
+        let replacement = [0x73u8; BLK];
+        assert_eq!(healthy.write_buffered_at(0, &replacement), Ok(BLK));
+        assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 3);
+        assert_eq!(FileSystem::sync(&*fs), Err(FsError::NoSpace));
+        assert!(healthy.dirty.read().is_empty());
+        let block = healthy.raw.read().block[0] as usize;
+        assert_eq!(
+            &dev.durable_snapshot()[block * BLK..(block + 1) * BLK],
+            &replacement
+        );
+        assert_eq!(healthy.write_buffered_at(0, &replacement), Ok(BLK));
+        assert_eq!(FileSystem::writeback_dirty(&*fs, 1, false), 1);
+        assert!(healthy.dirty.read().is_empty());
 
         // Sync must return NoSpace WITHOUT poisoning the mount or discarding dirty pages.
         assert_eq!(FileSystem::sync(&*fs), Err(FsError::NoSpace));
@@ -27696,10 +27864,164 @@ mod ext2_fastpath_tests {
         );
     }
 
+    // Keep the 600,000-inode fixture small. After the first 19 blocks
+    // each group contains only empty inode table blocks or free space.
+    struct LargeLinkDevice(CoalescingCrashDevice);
+    const LINK_GROUPS: usize = 20;
+    const LINK_BLOCKS: usize = 1024;
+    const LINK_PREFIX: usize = 19;
+    const LINK_INODES: usize = 30_000;
+    const DISTANT_INO: u32 = ((LINK_GROUPS - 1) * LINK_INODES + 1) as u32;
+
+    impl LargeLinkDevice {
+        fn sector(sector: u64, len: usize) -> Option<u64> {
+            let offset = sector as usize * 512;
+            let group = offset / (LINK_BLOCKS * BLK);
+            let local = offset % (LINK_BLOCKS * BLK);
+            assert!(group < LINK_GROUPS && local + len <= LINK_BLOCKS * BLK);
+            if local >= LINK_PREFIX * BLK {
+                return None;
+            }
+            assert!(local + len <= LINK_PREFIX * BLK);
+            Some(((group * LINK_PREFIX * BLK + local) / 512) as u64)
+        }
+
+        fn image(links: u16) -> Arc<Self> {
+            let mut image = synthetic_4k_ext3_image();
+            let base: Arc<dyn BlockDevice> =
+                Arc::try_new(CoalescingCrashDevice::new(image.clone())).unwrap();
+            let (mut sb, _) = Ext2Fs::read_super(&base).unwrap();
+            image
+                .try_reserve_exact(LINK_GROUPS * LINK_PREFIX * BLK - image.len())
+                .unwrap();
+            // lint-fallible: PREALLOCATED(test fixture exact capacity above)
+            image.resize(LINK_GROUPS * LINK_PREFIX * BLK, 0);
+            sb.feature_ro_compat = 0; // All groups reserve superblock + BGDT.
+            sb.blocks_count = (LINK_BLOCKS * LINK_GROUPS) as u32;
+            sb.blocks_per_group = LINK_BLOCKS as u32;
+            sb.frags_per_group = LINK_BLOCKS as u32;
+            sb.inodes_count = (LINK_INODES * LINK_GROUPS) as u32;
+            sb.inodes_per_group = LINK_INODES as u32;
+            sb.free_inodes_count = sb.inodes_count - 11;
+            sb.free_blocks_count = 0;
+            // Move the inode table after the root block and journal. Move
+            // "data" into the last group, referenced from the first group.
+            image.copy_within(4 * BLK..5 * BLK, 18 * BLK);
+            image[4 * BLK..5 * BLK].fill(0);
+            image[3 * BLK + 1] &= !(1 << 3);
+            let file = 18 * BLK + (FILE_INO as usize - 1) * size_of::<Ext2InodeRaw>();
+            let end = file + size_of::<Ext2InodeRaw>();
+            let last = (LINK_GROUPS - 1) * LINK_PREFIX * BLK;
+            image.copy_within(file..end, last + 18 * BLK);
+            image[file..end].fill(0);
+            image[last + 3 * BLK] = 1;
+            image[last + 18 * BLK + 26..last + 18 * BLK + 28].copy_from_slice(&links.to_le_bytes());
+            image[5 * BLK + 24..5 * BLK + 28].copy_from_slice(&DISTANT_INO.to_le_bytes());
+
+            for group in 0..LINK_GROUPS {
+                let start = (group * LINK_BLOCKS) as u32;
+                let bitmap = (group * LINK_PREFIX + 2) * BLK;
+                image[bitmap..bitmap + BLK].fill(0);
+                let tables = (LINK_INODES * size_of::<Ext2InodeRaw>()).div_ceil(BLK);
+                let mut free = LINK_BLOCKS;
+                for block in 0..LINK_BLOCKS {
+                    if block < 4
+                        || (18..18 + tables).contains(&block)
+                        || (group == 0 && (5..18).contains(&block))
+                    {
+                        image[bitmap + block / 8] |= 1 << (block % 8);
+                        free -= 1;
+                    }
+                }
+                let used = if group == 0 {
+                    10
+                } else {
+                    usize::from(group == LINK_GROUPS - 1)
+                };
+                let gd = Ext2GroupDesc {
+                    block_bitmap: start + 2,
+                    inode_bitmap: start + 3,
+                    inode_table: start + 18,
+                    free_blocks_count: free as u16,
+                    free_inodes_count: (LINK_INODES - used) as u16,
+                    used_dirs_count: u16::from(group == 0),
+                    ..Ext2GroupDesc::default()
+                };
+                sb.free_blocks_count += free as u32;
+                copy_struct(&mut image, BLK + group * sb.desc_size().unwrap(), &gd);
+            }
+            copy_struct(&mut image, SUPERBLOCK_OFFSET as usize, &sb);
+            Arc::try_new(Self(CoalescingCrashDevice::new(image))).unwrap()
+        }
+    }
+
+    impl BlockDevice for LargeLinkDevice {
+        fn name(&self) -> &str {
+            "ext2-link-test"
+        }
+        fn capacity_sectors(&self) -> u64 {
+            (LINK_GROUPS * LINK_BLOCKS * BLK / 512) as u64
+        }
+        fn submit_bio(&self, _bio: block::Bio) -> Result<(), BlockError> {
+            Err(BlockError::NotSupported)
+        }
+        fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+            if let Some(home) = Self::sector(sector, buf.len()) {
+                self.0.read_sync(home, buf)
+            } else {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            self.0
+                .write_sync(Self::sector(sector, buf.len()).ok_or(BlockError::Io)?, buf)
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            self.0.flush()
+        }
+        fn durability(&self) -> DurabilityGuarantee {
+            self.0.durability()
+        }
+    }
+
+    fn check_multi_window_link_proof() {
+        let dev = LargeLinkDevice::image(1);
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount 600,000 inodes");
+        assert!(fs.namespace_links_verified.load(Ordering::Acquire));
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+        let tmp = fs
+            .create(&root, "tmp", FileMode::regular(0o644), &ctx)
+            .unwrap();
+        let tmp_ino = tmp.ino();
+        drop(tmp);
+        // A per-operation scan would read this unrelated group's bitmap.
+        let middle = ((LINK_GROUPS / 2 * LINK_PREFIX + 3) * BLK / 512) as u64;
+        dev.0.fail_read_sector.store(middle, Ordering::Release);
+        for (name, ino) in [("data", u64::from(DISTANT_INO)), ("tmp", tmp_ino)] {
+            dev.0.reset_counters();
+            fs.unlink(&root, name, ino, Some(false), &ctx).unwrap();
+            assert!(dev.0.reads.load(Ordering::Acquire) < 64);
+        }
+        drop((root, fs));
+        let bad = LargeLinkDevice::image(2);
+        let fs = Ext2Fs::mount(bad.clone()).unwrap();
+        assert!(!fs.namespace_links_verified.load(Ordering::Acquire));
+        bad.0.fail_read_sector.store(middle, Ordering::Release);
+        let root = fs.root_inode();
+        assert_eq!(
+            fs.unlink(&root, "data", u64::from(DISTANT_INO), Some(false), &ctx),
+            Err(FsError::Invalid)
+        );
+    }
+
     #[test]
     fn mount_link_verification_accelerates_clean_unlink_and_fails_closed_on_mismatch() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        check_multi_window_link_proof();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
         let fs = Ext2Fs::mount(dev.clone()).expect("mount clean journaled ext3 image");
         assert!(
@@ -27722,7 +28044,7 @@ mod ext2_fastpath_tests {
 
         // Create a second file, flush cleanly, corrupt its on-disk `links_count`
         // (2 instead of 1), and remount: mount must clear `namespace_links_verified`
-        // so `unlink` falls back to `validate_namespace_link_count` and fails closed.
+        // so `unlink` fails closed without another device-wide scan.
         let victim = fs
             .create(&root, "corrupt_victim", FileMode::regular(0o644), &ctx)
             .unwrap();
@@ -27739,12 +28061,37 @@ mod ext2_fastpath_tests {
         corrupt[block_off + 26..block_off + 28].copy_from_slice(&2u16.to_le_bytes());
 
         let dev_bad = Arc::try_new(CoalescingCrashDevice::new(corrupt)).unwrap();
-        let fs_bad = Ext2Fs::mount(dev_bad).expect("mount with link mismatch falls back cleanly");
+        let fs_bad = Ext2Fs::mount(dev_bad).expect("mount with link mismatch permits inspection");
         assert!(
             !fs_bad.namespace_links_verified.load(Ordering::Acquire),
             "corrupted links_count must leave namespace_links_verified false"
         );
         let root_bad = fs_bad.root_inode();
+        // A link-then-unlink rename must fail before publishing the link,
+        // even if the mismatch is on an unrelated inode.
+        let dir = fs_bad
+            .create(&root_bad, "dir", FileMode::directory(0o755), &ctx)
+            .unwrap();
+        let good = fs_bad
+            .create(&root_bad, "good", FileMode::regular(0o644), &ctx)
+            .unwrap();
+        let original = good.stat().unwrap().nlink;
+        assert_eq!(
+            fs_bad.rename(
+                &root_bad,
+                "good",
+                &dir,
+                "new",
+                false,
+                good.ino(),
+                None,
+                &ctx
+            ),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(fs_bad.lookup(&root_bad, "good").unwrap().ino(), good.ino());
+        assert_eq!(fs_bad.lookup(&dir, "new").err(), Some(FsError::NotFound));
+        assert_eq!(good.stat().unwrap().nlink, original);
         assert_eq!(
             fs_bad.unlink(
                 &root_bad,
@@ -27754,7 +28101,7 @@ mod ext2_fastpath_tests {
                 &ctx
             ),
             Err(FsError::Invalid),
-            "fallback link-count scan must reject unlinking a mismatched inode"
+            "failed mount proof must reject unlinking a mismatched inode"
         );
     }
 
@@ -27896,8 +28243,123 @@ mod ext2_fastpath_tests {
         assert_eq!(out, updated);
     }
 
+    // Every subset of a flush epoch can be the durable prefix after the
+    // device reorders whole writes. Earlier epochs have completed in full.
+    fn check_async_prefixes(
+        mut image: Vec<u8>,
+        trace: &[JournalWrite],
+        payload: &[u8; BLK],
+        allocate: bool,
+    ) {
+        let total = trace.iter().filter(|w| w.is_commit()).count();
+        let mut durable = 0;
+        let mut remaining = trace;
+        while let Some(next) = remaining.first() {
+            let count = remaining
+                .iter()
+                .take_while(|w| w.epoch == next.epoch)
+                .count();
+            assert!(count <= 8, "bounded 4K single-block fixture");
+            let (writes, rest) = remaining.split_at(count);
+            for mask in 0..(1usize << count) {
+                let mut cut = image.clone();
+                let mut committed = durable;
+                for (bit, w) in writes.iter().enumerate() {
+                    if mask & (1 << bit) != 0 {
+                        committed += usize::from(w.is_commit());
+                        cut[w.start..w.start + w.bytes.len()].copy_from_slice(&w.bytes);
+                    }
+                }
+                let device = Arc::try_new(CoalescingCrashDevice::new(cut)).unwrap();
+                let recovered = Ext2Fs::mount(device).expect("recover async checkpoint cut");
+                let file = recovered.load_inode(FILE_INO).unwrap();
+                let size = file.stat().unwrap().size;
+                let owns_data = if allocate {
+                    committed != 0
+                } else {
+                    committed == 0
+                };
+                assert_eq!(file.raw.read().block[0] != 0, owns_data);
+                if owns_data {
+                    assert_eq!(size, BLK as u64);
+                    let mut data = [0u8; BLK];
+                    assert_eq!(file.read_at(0, &mut data), Ok(BLK));
+                    assert_eq!(&data, payload);
+                } else if !allocate && committed < total && size == BLK as u64 {
+                    // The block is freed before the final size update.
+                    let mut data = [0xffu8; BLK];
+                    assert_eq!(file.read_at(0, &mut data), Ok(BLK));
+                    assert_eq!(data, [0u8; BLK]);
+                } else {
+                    assert_eq!(size, 0);
+                }
+            }
+            for w in writes {
+                durable += usize::from(w.is_commit());
+                image[w.start..w.start + w.bytes.len()].copy_from_slice(&w.bytes);
+            }
+            remaining = rest;
+        }
+    }
+
+    fn check_async_ordering(opts: Ext2MountOptions) {
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let key = Arc::as_ptr(&dev) as *const () as usize;
+        let fs = Ext2Fs::mount_with_options(dev.clone(), key, 0, opts).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        let payload = [0x5cu8; BLK];
+        for allocate in [true, false] {
+            let initial = dev.durable_snapshot();
+            dev.reset_counters();
+            dev.state.lock().trace = Some(Vec::new());
+            if allocate {
+                file.write_buffered_at(0, &payload).unwrap();
+                assert_eq!(file.flush_dirty_to_disk_with_fs(&fs), Ok(true));
+                assert!(fs.pending_checkpoint_count.load(Ordering::Acquire) > 0);
+                fs.checkpoint_pending_journal_locked().unwrap();
+            } else {
+                // DirectFree is an eager transaction.
+                file.truncate(0).unwrap();
+                fs.checkpoint_pending_journal_locked().unwrap();
+            }
+            let trace = dev.state.lock().trace.take().unwrap();
+            // Truncate can commit a DirectFree followed by an inode-size
+            // transaction. Check each log clear against its own home writes.
+            let jsb = JOURNAL_FIRST_PHYS as usize * BLK;
+            let mut pending = trace.as_slice();
+            assert!(!pending.is_empty());
+            while !pending.is_empty() {
+                let end = pending
+                    .iter()
+                    .position(|w| {
+                        w.start == jsb && read_be_u32(&w.bytes, JBD2_SUPER_START_OFFSET) == Ok(0)
+                    })
+                    .expect("checkpoint must clear the journal");
+                let (tx, rest) = pending.split_at(end + 1);
+                let clear = &tx[end];
+                let commit = tx.iter().find(|w| w.is_commit()).unwrap();
+                if allocate {
+                    let data = tx.iter().find(|w| w.bytes.as_slice() == payload).unwrap();
+                    assert!(data.epoch < commit.epoch, "data must precede commit");
+                }
+                let homes = tx.iter().filter(|w| w.start < jsb);
+                assert!(homes.clone().count() > 0);
+                for home in homes {
+                    assert!(commit.epoch < home.epoch, "commit must precede homes");
+                    assert!(home.epoch < clear.epoch, "homes must precede log clear");
+                }
+                let reuse = rest
+                    .first()
+                    .map_or_else(|| dev.flushes.load(Ordering::SeqCst), |w| w.epoch);
+                assert!(clear.epoch < reuse, "log clear must precede reuse");
+                pending = rest;
+            }
+            check_async_prefixes(initial, &trace, &payload, allocate);
+        }
+    }
+
     #[test]
-    fn ext3_async_commit_elides_metadata_flushes_and_preserves_fsync_crash_recovery() {
+    fn ext3_async_commit_preserves_journal_ordering_and_fsync_crash_recovery() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
@@ -27906,10 +28368,11 @@ mod ext2_fastpath_tests {
             async_commit: true,
             ..Ext2MountOptions::default()
         };
+        check_async_ordering(opts);
         let fs = Ext2Fs::mount_with_options(dev.clone(), lease_key, 0, opts).unwrap();
         let root = fs.root_inode();
-        // Ordinary metadata creation + buffered write under `async_commit` must
-        // elide per-syscall device flush barriers (Linux ext4 journal_async_commit).
+        // Keep the descriptor and tail sentinel barrier, but defer the
+        // trailing commit flush until checkpoint or explicit sync.
         dev.flushes.store(0, Ordering::SeqCst);
         let child = {
             let topology = crate::topology::write();
@@ -27919,8 +28382,8 @@ mod ext2_fastpath_tests {
         };
         assert_eq!(
             dev.flushes.load(Ordering::SeqCst),
-            0,
-            "async_commit FileCreate must not issue synchronous device flushes"
+            1,
+            "async FileCreate needs only the pre-commit ordering flush"
         );
         let payload = [0x42u8; BLK];
         let ext2_child = child
@@ -27928,14 +28391,14 @@ mod ext2_fastpath_tests {
             .downcast_ref::<Ext2Inode>()
             .expect("ext2 inode");
         assert_eq!(ext2_child.write_buffered_at(0, &payload), Ok(BLK));
-        assert_eq!(dev.flushes.load(Ordering::SeqCst), 0);
+        assert_eq!(dev.flushes.load(Ordering::SeqCst), 1);
 
         // Explicit fsync() must issue a real durability barrier (ordered-data
         // flush + post-commit durability flush) so power loss right after
         // fsync() recovers both the newly created directory entry and payload.
         assert_eq!(ext2_child.sync_inode_impl(false), Ok(()));
         assert!(
-            dev.flushes.load(Ordering::SeqCst) >= 1,
+            dev.flushes.load(Ordering::SeqCst) > 1,
             "fsync under async_commit must issue a real device flush barrier"
         );
 
@@ -28065,10 +28528,96 @@ mod ext2_fastpath_tests {
         assert_eq!(fs.statfs().err(), Some(FsError::Io));
     }
 
+    fn check_unlinked_pathname_binding() {
+        use kernel_core::unix_socket::{
+            bind_unix_pathname, close_unix_socket, connect_unix, create_unix_socket, listen_unix,
+            lookup_unix_by_fs_key, FsSocketKey, UnixPathBuf, UnixPeerCred, UnixSockType,
+        };
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let root = fs.root_inode();
+        let create = |name: &str| {
+            let topology = crate::topology::write();
+            fs.create(&root, name, FileMode::socket(0o700), &topology.setup(0, 0))
+                .unwrap()
+        };
+        let task = |pid| lsm::ProcessCtx {
+            pid,
+            tgid: pid,
+            uid: 1000,
+            gid: 1000,
+            euid: 1000,
+            egid: 1000,
+            cap: None,
+        };
+        let cred = |pid| UnixPeerCred {
+            host_tgid: pid,
+            host_uid: Some(1000),
+            host_gid: Some(1000),
+        };
+        let socket = |pid| {
+            create_unix_socket(
+                UnixSockType::Stream,
+                cap::NamespaceId(0),
+                task(pid),
+                cred(pid),
+            )
+            .unwrap()
+        };
+        let key = |node: &Arc<dyn Inode>| FsSocketKey {
+            dev: node.fs_id(),
+            ino: node.ino(),
+        };
+        let first = socket(51);
+        let a = create("a.sock");
+        let old = key(&a);
+        let a: kernel_core::unix_socket::SocketInodePin = a;
+        bind_unix_pathname(
+            &first,
+            old,
+            UnixPathBuf::from_slice(b"/a.sock").unwrap(),
+            &a,
+        )
+        .unwrap();
+        drop(a);
+        {
+            let topology = crate::topology::write();
+            fs.unlink(&root, "a.sock", old.ino, Some(false), &topology.setup(0, 0))
+                .unwrap();
+        }
+        fs.reap_orphans().unwrap();
+        let second = socket(52);
+        let b = create("b.sock");
+        let new = key(&b);
+        let b: kernel_core::unix_socket::SocketInodePin = b;
+        bind_unix_pathname(
+            &second,
+            new,
+            UnixPathBuf::from_slice(b"/b.sock").unwrap(),
+            &b,
+        )
+        .expect("bind after unlink while the first socket stays open");
+        assert_ne!(old, new);
+        drop(b);
+        listen_unix(&second, 1).unwrap();
+        let client = socket(53);
+        let target = lookup_unix_by_fs_key(new).unwrap();
+        connect_unix(&client, &target, cred(53), task(52)).unwrap();
+        assert_eq!(client.peer_cred(), Some(cred(52)));
+        close_unix_socket(first.id);
+        assert!(lookup_unix_by_fs_key(old).is_none());
+        fs.reap_orphans().unwrap();
+        assert_eq!(create("c.sock").ino(), old.ino);
+        close_unix_socket(client.id);
+        close_unix_socket(second.id);
+        assert!(lookup_unix_by_fs_key(new).is_none());
+    }
+
     #[test]
     fn ext2_unix_socket_inode_lifecycle_and_journal_recovery() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        check_unlinked_pathname_binding();
 
         for enable_extents in [false, true] {
             let mut img = synthetic_4k_ext3_image();
@@ -29416,6 +29965,7 @@ mod ext2_fastpath_tests {
             dirty.reserve(DIRTY_INODE_FLUSH_BATCH + orig.len());
             for _ in 0..DIRTY_INODE_FLUSH_BATCH {
                 dirty.push_back(DirtyInodeEntry {
+                    registration: 0,
                     inode: busy0.clone(),
                     claiming_unlink: true,
                 });
@@ -29480,8 +30030,25 @@ mod ext2_fastpath_tests {
             );
         }
 
-        // Re-dirtying `f0` appends it to the tail, strictly behind `f2`..`f4`.
+        // A two-slot sync batch must select the oldest registrations even
+        // after rotation. A newly dirtied f0 is outside the captured pass.
+        let through = fs.dirty_registration.load(Ordering::Acquire);
         assert_eq!(files[0].write_buffered_at(0, &page).unwrap(), 4096);
+        fs.dirty_inodes.lock().rotate_left(1);
+        let mut batch = [None, None];
+        let after = fs.dirty_sync_batch(0, through, &mut batch).unwrap();
+        assert_eq!(batch[0].as_ref().unwrap().1.cache_id, files[2].cache_id);
+        assert_eq!(batch[1].as_ref().unwrap().1.cache_id, files[3].cache_id);
+        let mut tail = [None, None];
+        assert_eq!(
+            fs.dirty_sync_batch(after, through, &mut tail).unwrap(),
+            through
+        );
+        assert_eq!(tail[0].as_ref().unwrap().1.cache_id, files[4].cache_id);
+        assert!(tail[1].is_none());
+        fs.dirty_inodes.lock().rotate_right(1);
+        let stale = batch[0].take().unwrap();
+        drop((batch, tail));
         assert_eq!(FileSystem::writeback_dirty(&*fs, 2, false), 2);
         {
             let dirty = fs.dirty_inodes.lock();
@@ -29489,8 +30056,10 @@ mod ext2_fastpath_tests {
             assert_eq!(remaining, alloc::vec![files[4].cache_id, files[0].cache_id]);
         }
 
-        // Final pass flushes `f4` and the re-dirtied `f0` with zero starvation.
-        assert_eq!(FileSystem::writeback_dirty(&*fs, 4, false), 2);
+        // A captured registration must never consume a later write.
+        assert_eq!(files[2].write_buffered_at(0, &page).unwrap(), 4096);
+        assert_eq!(fs.flush_registration(stale.0, &stale.1), Ok(false));
+        assert_eq!(FileSystem::writeback_dirty(&*fs, 4, false), 3);
         assert!(fs.dirty_inodes.lock().is_empty());
 
         drop((files, root));

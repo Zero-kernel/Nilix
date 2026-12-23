@@ -60,8 +60,7 @@ extern crate trace;
 extern crate klog;
 
 // A.3 Audit capability gate imports
-use cap::CapRights;
-use kernel_core::process::{current_credentials, current_has_cap_rights, current_is_host_root};
+use kernel_core::process::{current_host_operation_allowed, HostOperation};
 // Observability: Counter integration for allocation failures
 use trace::counters::{increment_counter, TraceCounter};
 
@@ -80,13 +79,25 @@ static COUNTERS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 
 /// Flag to distinguish early-boot context from post-boot kernel threads.
 ///
-/// Set to `true` just before enabling interrupts (`sti`).  Audit authorizer
-/// closures use this flag to reject `current_credentials() == None` requests
-/// after boot completes.  Without this flag, kernel threads and interrupt
-/// handlers (which also have `None` credentials) would be granted audit
-/// snapshot/HMAC-key access, bypassing capability gates.
+/// Set before enabling interrupts. Only early initialization without a
+/// current task can access the audit and trace hooks without a grant.
 static BOOT_PHASE_COMPLETE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+fn boot_or_host_grant(op: HostOperation) -> bool {
+    (!BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+        && kernel_core::process::current_pid().is_none())
+        || current_host_operation_allowed(op)
+}
+
+fn boot_or_audit_grant(op: HostOperation) -> Result<(), audit::AuditError> {
+    if !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+        && kernel_core::process::current_pid().is_none()
+    {
+        return Ok(());
+    }
+    kernel_core::process::current_audit_authorization(op)
+}
 
 // The SYSRET/IRET user RFLAGS clear set and the
 // signal-return sanitizer must agree; neither crate depends on the other.
@@ -1365,27 +1376,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         false
     };
 
-    // Initialize the IOMMU/VT-d
-    // subsystem BEFORE probing DMA-capable PCI devices (net/block, below).
-    // Previously `iommu::init()` had ZERO callers tree-wide, so the subsystem was
-    // inert: ensure_iommu_ready()/attach_device() always returned NotAvailable
-    // and every device fell into legacy *unprotected* DMA. Wiring it here runs
-    // the subsystem and makes the DMA-isolation posture boot-visible, and — on a
-    // hard init failure — leaves the PCI probes failing CLOSED (init() sets
-    // IOMMU_INIT_FAILED → attach_device() returns NotInitialized → the probes'
-    // error arm skips the device instead of enabling bus-master DMA).
-    //
-    // KNOWN RESIDUAL (tracked, R171-G5-01 follow-ups, NOT closed by this slice):
-    //   (B) ACPI DMAR discovery is stubbed (iommu::dmar::find_dmar_table always
-    //       returns NotFound), so init() currently returns NoDmarTable on every
-    //       machine → real VT-d never engages until discovery is implemented.
-    //   (C) In the Secure hardening profile, the PCI probes must REFUSE bus
-    //       mastering for a device that cannot be IOMMU-isolated (NotAvailable),
-    //       instead of the current legacy-proceed — the actual "fail-closed"
-    //       enforcement. Deferred (gate boots Balanced; needs per-profile probe
-    //       policy + Secure-profile boot verification).
-    // init() fails SAFE on no-DMAR, so this wiring is boot-neutral where no DMAR
-    // table exists (incl. default QEMU, which presents no intel-iommu).
+    // Finish VT-d discovery before any DMA-capable PCI probe. Devices
+    // using attach_device follow the IOMMU domain policy. Drivers programming
+    // guest physical addresses require a completed, hardware-absent probe
+    // and a profile permitting legacy DMA.
     klog_always!("[7.53/8] Initializing IOMMU (DMA isolation)...");
     // Pass the bootloader-provided RSDP so iommu can actually
     // discover the ACPI DMAR table (same source the arch RSDP publish uses).
@@ -1401,7 +1395,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         );
     }
     #[cfg(feature = "iommu_init_probe")]
-    iommu::run_init_failure_probe(rsdp_phys);
+    iommu::run_init_failure_probe(rsdp_phys, pci_hw::raw_pci_dma_permitted);
 
     kernel_core::register_soft_progress_callback(kernel_core::tty::drain_pending_tty_signals)
         .expect("Console TTY deferred signal callback slots exhausted");
@@ -1832,8 +1826,16 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // multi-megabyte surfaces bypass the bounded kernel heap.
     drivers::drm_virtio_gpu::register_page_allocator(
         drivers::drm_virtio_gpu::DrmPageAllocatorHooks {
+            try_charge: |bytes| {
+                // Keep this hard charge armed for the entire backing lifetime.
+                // Its saved ancestry allows final PRIME release under a device
+                // lock without looking up the creator or taking cgroup locks.
+                let id = kernel_core::process::current_cgroup_id()?;
+                let receipt = kernel_core::cgroup::FaultMemoryCharge::try_new(id, bytes).ok()?;
+                drivers::drm_virtio_gpu::DrmMemoryCharge::try_new(receipt)
+            },
             alloc_zeroed_page: || {
-                let frame = mm::buddy_allocator::alloc_physical_pages(1)?;
+                let frame = mm::buddy_allocator::alloc_physical_pages_no_oom(1)?;
                 let phys = frame.start_address().as_u64();
                 let va = mm::page_table::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
                 // SAFETY: freshly allocated exclusive 4 KiB physical page in direct phys map.
@@ -1852,12 +1854,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         },
     );
 
-    // Scale DRM live dumb-buffer quota to 50% of managed physical RAM on multi-GiB guests.
-    if let Some(stats) = mm::buddy_allocator::get_allocator_stats() {
-        let managed_bytes =
-            (stats.total_pages.saturating_sub(stats.reserved_pages) as u64).saturating_mul(4096);
-        drivers::drm_virtio_gpu::set_runtime_max_live_dumb_bytes(managed_bytes / 2);
-    }
+    // Do not let the hosted default override a small guest's physical limit.
+    let managed_bytes = mm::buddy_allocator::get_allocator_stats().map_or(0, |stats| {
+        (stats.total_pages.saturating_sub(stats.reserved_pages) as u64).saturating_mul(4096)
+    });
+    drivers::drm_virtio_gpu::set_runtime_max_live_dumb_bytes(managed_bytes / 2);
 
     // Initialize graphics DRM/KMS & VirtIO-GPU subsystem (`/dev/fb0`, `/dev/dri/card0`).
     let drm_report = drivers::drm_virtio_gpu::init_drm_subsystem();
@@ -1976,59 +1977,13 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             );
             audit::register_background_drain_kick(arch::smp::kick_idle_peer_for_background_work);
 
-            // A.3: Register audit snapshot authorizer (capability gate)
-            // Policy: Allow root (euid == 0) OR holders of CAP_AUDIT_READ
-            // During early boot (no process context), allow kernel init code
-            audit::register_snapshot_authorizer(|| {
-                // Only allow credential-less access during the boot phase.
-                // Post-boot, kernel threads and interrupt handlers also have None
-                // credentials and must not bypass capability gates.
-                let creds = current_credentials();
-                if creds.is_none() {
-                    if !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire) {
-                        return Ok(()); // Still in boot phase
-                    }
-                    return Err(audit::AuditError::AccessDenied);
-                }
-
-                // Use host-mapped root check for host-global gate
-                if current_is_host_root() {
-                    return Ok(());
-                }
-                if current_has_cap_rights(CapRights::AUDIT_READ) {
-                    return Ok(());
-                }
-                // Deny all others
-                Err(audit::AuditError::AccessDenied)
-            });
+            audit::register_snapshot_authorizer(|| boot_or_audit_grant(HostOperation::ReadAudit));
             klog_always!("      ✓ Audit capability gate registered (CAP_AUDIT_READ)");
 
-            // Register HMAC key authorizer (capability gate for audit config)
-            // Policy: Allow root (euid == 0) OR holders of CAP_AUDIT_WRITE
-            // During early boot (no process context), allow kernel init code
             audit::register_hmac_key_authorizer(|| {
-                // Only allow credential-less access during the boot phase.
-                // Same rationale as snapshot authorizer above.
-                let creds = current_credentials();
-                if creds.is_none() {
-                    if !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire) {
-                        return Ok(()); // Still in boot phase
-                    }
-                    return Err(audit::AuditError::AccessDenied);
-                }
-
-                // Use host-mapped root check for host-global gate
-                if current_is_host_root() {
-                    return Ok(());
-                }
-                // Allow processes with CAP_AUDIT_WRITE capability
-                if current_has_cap_rights(CapRights::AUDIT_WRITE) {
-                    return Ok(());
-                }
-                // Deny all others
-                Err(audit::AuditError::AccessDenied)
+                boot_or_audit_grant(HostOperation::ConfigureAudit)
             });
-            klog_always!("      ✓ Audit HMAC key gate registered (CAP_AUDIT_WRITE)");
+            klog_always!("      ✓ Audit configuration gate registered (CAP_AUDIT_CONTROL)");
 
             // Install HMAC key BEFORE any audit events are emitted.
             // This ensures a uniform HMAC-SHA256 chain from the very first event,
@@ -2173,26 +2128,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // (when heap is available), not in alloc_error_handler where it could recurse.
     increment_counter(TraceCounter::Custom0, 0); // no-op increment to trigger init
     COUNTERS_READY.store(true, core::sync::atomic::Ordering::Release);
-    // Install read guard for metrics export (CAP_TRACE_READ or root).
+    // Metrics require a root-namespace trace or administration grant.
     // Export is fail-closed until this guard exists, and a guard
     // installed by anyone else first would be an unreviewed policy, so a
     // failed install halts boot instead of being ignored.
-    let guard_install = trace::install_read_guard(|| {
-        // Only allow credential-less access during the boot phase.
-        let creds = current_credentials();
-        if creds.is_none() {
-            return !BOOT_PHASE_COMPLETE.load(core::sync::atomic::Ordering::Acquire);
-        }
-        // Use host-mapped root check for host-global gate
-        if current_is_host_root() {
-            return true;
-        }
-        // Allow processes with CAP_TRACE_READ capability
-        if current_has_cap_rights(CapRights::TRACE_READ) {
-            return true;
-        }
-        false
-    });
+    let guard_install = trace::install_read_guard(|| boot_or_host_grant(HostOperation::ReadTrace));
     if guard_install.is_err() {
         panic!("R190-9: trace metrics read guard was already installed");
     }

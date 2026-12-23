@@ -520,9 +520,20 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         child_ctx,
         parent_view_pid,
         child_credentials,
+        child_host_uid,
         child_allowed_cpus,
         child_cpuset_id,
     ) = prepare_fork_identity_or_cleanup(&parent_process, child_pid)?;
+    // If a sibling changed real UID during PCB creation, align the new
+    // owner's principal with the same snapshot as the private credentials.
+    if let Some(uid) = child_host_uid {
+        let owner = Arc::clone(&child_process.lock().thread_group.heap_owner);
+        if owner.try_rebind_host_uid(uid).is_err() {
+            parent_process.lock().remove_child(child_pid);
+            cleanup_partial_child(child_pid);
+            return Err(ForkError::CredentialBusy);
+        }
+    }
     let Some(parent_view_pid) = parent_view_pid else {
         parent_process.lock().remove_child(child_pid);
         cleanup_partial_child(child_pid);
@@ -975,6 +986,7 @@ fn prepare_fork_identity_or_cleanup(
         lsm::ProcessCtx,
         Option<ProcessId>,
         crate::process::Credentials,
+        Option<u32>,
         u64,
         u32,
     ),
@@ -1011,6 +1023,7 @@ fn prepare_fork_identity_or_cleanup(
             child_ctx,
             visible_pid,
             child_credentials,
+            parent.thread_group.heap_owner.host_uid(),
             parent.allowed_cpus,
             parent.cpuset_id,
         ))

@@ -256,6 +256,7 @@ pub const DEFERRED_BIT_RCU_OR_KSTACK: u32 = 1 << 8;
 pub const DEFERRED_BIT_PERIODIC_TICK: u32 = 1 << 9;
 pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
+pub(crate) const DEFERRED_BIT_IPC_RETIREMENT: u32 = 1 << 12;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
@@ -666,6 +667,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // next pass. `post_drain.is_some()` (RF180-54 AP boot barrier) always runs
     // every softirq vector synchronously inline before `post_drain()`.
     let claimed_bits = cpu_local::claim_deferred_work_bits(DEFERRED_WORK_CLEAR_MASK);
+    // Service the claimed batch with IRQs enabled before inline softirq:
+    // job control may park the claimant there for an arbitrary duration.
+    if claimed_bits & DEFERRED_BIT_IPC_RETIREMENT != 0 {
+        crate::ipc_namespace::drain_ipc_retirements();
+    }
     let run_all = post_drain.is_some();
 
     if run_all {

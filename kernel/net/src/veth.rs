@@ -39,12 +39,12 @@ pub const fn is_veth_ifindex(ifindex: u32) -> bool {
 /// Maximum length of a Linux interface name (`IFNAMSIZ - 1`, excluding NUL).
 pub const MAX_IFNAME_LEN: usize = 15;
 
-/// Global upper bound on live `veth` endpoints (64 pairs) to bound kernel memory.
+/// Global upper bound on live `veth` endpoints (512 pairs) to bound kernel memory.
 pub const MAX_VETH_ENDPOINTS: usize = 1024;
-/// Maximum `veth` endpoints owned by any single non-root namespace.
-pub const MAX_VETH_ENDPOINTS_PER_NS: usize = MAX_VETH_ENDPOINTS / 4; // 32
+/// Maximum `veth` endpoints shared by all child namespaces of a host UID.
+pub const MAX_VETH_ENDPOINTS_PER_NS: usize = MAX_VETH_ENDPOINTS / 4; // 256
 /// Global `veth` endpoint slots reserved exclusively for the root namespace (`ns_id == 0`).
-pub const VETH_ROOT_RESERVE: usize = MAX_VETH_ENDPOINTS / 4; // 32
+pub const VETH_ROOT_RESERVE: usize = MAX_VETH_ENDPOINTS / 4; // 256
 
 /// Maximum IPv4 addresses assigned to a single `veth` endpoint.
 pub const MAX_VETH_ADDRS_PER_LINK: usize = 8;
@@ -127,6 +127,7 @@ impl DeletedVethPair {
 struct VethEndpoint {
     ifindex: u32,
     peer_ifindex: u32,
+    quota_owner: Option<u32>,
     net_ns_id: u64,
     name: AdmittedString,
     mac: EthAddr,
@@ -299,43 +300,15 @@ pub fn create_veth_pair(
     if reg.endpoints.len().saturating_add(2) > MAX_VETH_ENDPOINTS {
         return Err(VethError::TableFull);
     }
-    // Enforce per-namespace quota and root-namespace reserve so one non-root
-    // namespace cannot starve virtual interface creation globally.
-    let add_a_non_root = usize::from(ns_a != 0);
-    let add_b_non_root = usize::from(ns_b != 0);
-    let add_non_root = add_a_non_root + add_b_non_root;
-    if add_non_root > 0 {
-        let mut non_root_total = 0usize;
-        let mut count_a = 0usize;
-        let mut count_b = 0usize;
-        for ep in reg.endpoints.values() {
-            if ep.net_ns_id != 0 {
-                non_root_total += 1;
-                if ep.net_ns_id == ns_a {
-                    count_a += 1;
-                }
-                if ep.net_ns_id == ns_b {
-                    count_b += 1;
-                }
-            }
-        }
-        if non_root_total.saturating_add(add_non_root)
-            > MAX_VETH_ENDPOINTS.saturating_sub(VETH_ROOT_RESERVE)
-        {
-            return Err(VethError::TableFull);
-        }
-        if ns_a == ns_b {
-            if count_a.saturating_add(2) > MAX_VETH_ENDPOINTS_PER_NS {
-                return Err(VethError::TableFull);
-            }
-        } else {
-            if ns_a != 0 && count_a.saturating_add(1) > MAX_VETH_ENDPOINTS_PER_NS {
-                return Err(VethError::TableFull);
-            }
-            if ns_b != 0 && count_b.saturating_add(1) > MAX_VETH_ENDPOINTS_PER_NS {
-                return Err(VethError::TableFull);
-            }
-        }
+    let owner_a = crate::socket::quota_owner(ns_a);
+    let owner_b = crate::socket::quota_owner(ns_b);
+    if !crate::socket::link_share_fits(
+        reg.endpoints.values().map(|ep| ep.quota_owner),
+        [owner_a, owner_b],
+        MAX_VETH_ENDPOINTS_PER_NS,
+        MAX_VETH_ENDPOINTS - VETH_ROOT_RESERVE,
+    ) {
+        return Err(VethError::TableFull);
     }
     if reg.has_name_in_ns(ns_a, name_a) || reg.has_name_in_ns(ns_b, name_b) {
         return Err(VethError::NameExists);
@@ -348,6 +321,7 @@ pub fn create_veth_pair(
     let idx_b = alloc_veth_ifindex()?;
 
     let ep_a = VethEndpoint {
+        quota_owner: owner_a,
         ifindex: idx_a,
         peer_ifindex: idx_b,
         net_ns_id: ns_a,
@@ -362,6 +336,7 @@ pub fn create_veth_pair(
         rx_bytes: 0,
     };
     let ep_b = VethEndpoint {
+        quota_owner: owner_b,
         ifindex: idx_b,
         peer_ifindex: idx_a,
         net_ns_id: ns_b,
@@ -507,25 +482,17 @@ pub fn move_veth_to_ns(
         }
         {
             let mut reg = VETH_REGISTRY.write();
-            if target_ns_id != 0 {
-                let target_count = reg
-                    .endpoints
-                    .values()
-                    .filter(|ep| ep.net_ns_id == target_ns_id)
-                    .count();
-                if target_count >= MAX_VETH_ENDPOINTS_PER_NS {
-                    return Err(VethError::TableFull);
-                }
-                if cur_ns_id == 0 {
-                    let non_root_total = reg
-                        .endpoints
-                        .values()
-                        .filter(|ep| ep.net_ns_id != 0)
-                        .count();
-                    if non_root_total >= MAX_VETH_ENDPOINTS.saturating_sub(VETH_ROOT_RESERVE) {
-                        return Err(VethError::TableFull);
-                    }
-                }
+            let quota_owner = crate::socket::quota_owner(target_ns_id);
+            if !crate::socket::link_share_fits(
+                reg.endpoints
+                    .iter()
+                    .filter(|(idx, _)| **idx != ifindex)
+                    .map(|(_, ep)| ep.quota_owner),
+                [quota_owner, None],
+                MAX_VETH_ENDPOINTS_PER_NS,
+                MAX_VETH_ENDPOINTS - VETH_ROOT_RESERVE,
+            ) {
+                return Err(VethError::TableFull);
             }
             if reg.has_name_in_ns(target_ns_id, name_str) {
                 return Err(VethError::NameExists);
@@ -538,6 +505,7 @@ pub fn move_veth_to_ns(
                     }
                 }
                 ep.net_ns_id = target_ns_id;
+                ep.quota_owner = quota_owner;
                 ep.addrs.clear();
                 // Linux brings moved veth devices DOWN in the destination namespace
                 // until explicitly configured there; keep admin_flags clear of IFF_UP.
@@ -873,6 +841,23 @@ pub fn veth_drain_ns(ns_id: u64) -> DrainedVethPeers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_share_counts_both_endpoints_and_reserves_root_slots() {
+        // Sibling namespaces are charged together, even across a pair.
+        let a = Some(0);
+        let b = Some(2);
+        let c = Some(3);
+        let fits = |current: &[Option<u32>], additions| {
+            crate::socket::link_share_fits(current.iter().copied(), additions, 2, 6)
+        };
+        assert!(!fits(&[a], [a, a]));
+        assert!(fits(&[a], [a, b]));
+        assert!(!fits(&[a, a], [b, a]));
+        assert!(fits(&[a, a], [b, b]));
+        assert!(!fits(&[a, a, b, b, c, c], [Some(4), None]));
+        assert!(fits(&[a, a, b, b, c, c], [None, None]));
+    }
 
     #[test]
     fn veth_lifecycle_move_addrs_and_drain() {

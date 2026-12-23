@@ -330,20 +330,27 @@ pub(super) fn poll_snapshot_kinds_with_proc(
     for e in entries.iter_mut() {
         e.kind = FdKind::Nval;
     }
-    if let Some(proc_arc) = entry_proc {
-        let p = proc_arc.lock();
-        for e in entries.iter_mut() {
-            e.kind = poll_classify(&p, e.fd);
+    // Bound each PCB lock hold and refresh CPU-local lookup after a yield.
+    for (batch, chunk) in entries.chunks_mut(64).enumerate() {
+        if batch != 0 {
+            crate::cond_resched();
+            if wait_should_abort(pid) {
+                return Err(SyscallError::EINTR);
+            }
         }
-        return Ok(());
+        let classify = |p: &crate::process::Process| {
+            for e in chunk {
+                e.kind = poll_classify(p, e.fd);
+            }
+        };
+        if let Some(proc_arc) = entry_proc {
+            classify(&proc_arc.lock());
+        } else {
+            let cpu = cpu_local::current_cpu_id();
+            crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| classify(p))
+                .ok_or(SyscallError::ESRCH)?;
+        }
     }
-    let cpu = cpu_local::current_cpu_id();
-    crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
-        for e in entries.iter_mut() {
-            e.kind = poll_classify(p, e.fd);
-        }
-    })
-    .ok_or(SyscallError::ESRCH)?;
     Ok(())
 }
 
@@ -497,8 +504,16 @@ pub(super) fn poll_scan_with_proc(
 ) -> Result<usize, SyscallError> {
     poll_snapshot_kinds_with_proc(pid, entry_proc, entries)?;
     let mut n = 0usize;
+    let mut scan = crate::epoll::EpollProbeScan::new(Some(pid));
     for e in entries.iter_mut() {
-        let computed = poll_probe(&e.kind);
+        scan.step()?;
+        let computed = match &e.kind {
+            FdKind::Epoll { epoll_id } => match crate::epoll::get_epoll_instance(*epoll_id) {
+                Some(ep) => crate::poll::status_to_bits(&scan.poll(&ep)?),
+                None => crate::poll::POLLIN | crate::poll::POLLERR | crate::poll::POLLHUP,
+            },
+            kind => poll_probe(kind),
+        };
         e.revents = crate::poll::mask_revents(e.events, computed);
         if e.revents != 0 {
             n += 1;
@@ -1096,6 +1111,29 @@ pub(super) fn poll_writeback_timeval(
     copy_to_user(ptr, &b)
 }
 
+fn check_poll_nfds(nfds: u64, entry_proc: Option<&ProcessArc>) -> Result<(), SyscallError> {
+    if nfds > crate::poll::POLL_MAX_NFDS as u64 {
+        return Err(SyscallError::EINVAL);
+    }
+    if nfds == 0 {
+        return Ok(());
+    }
+    let limit = match entry_proc {
+        Some(p) => p.lock().rlimits[crate::process::RLIMIT_NOFILE].rlim_cur,
+        None => {
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            crate::process::with_process_ref(pid, |p| {
+                p.lock().rlimits[crate::process::RLIMIT_NOFILE].rlim_cur
+            })
+            .ok_or(SyscallError::ESRCH)?
+        }
+    };
+    if nfds > limit {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
 /// poll(2) — wait for events on a set of file descriptors.
 pub(super) fn sys_poll(
     fds: u64,
@@ -1104,9 +1142,7 @@ pub(super) fn sys_poll(
     entry_proc: Option<&ProcessArc>,
 ) -> Result<usize, SyscallError> {
     // I5: bound the RAW nfds before any cast / alloc / user-memory validation.
-    if nfds > crate::poll::POLL_MAX_NFDS as u64 {
-        return Err(SyscallError::EINVAL);
-    }
+    check_poll_nfds(nfds, entry_proc)?;
     let nfds = nfds as usize;
     if nfds > 0 && fds == 0 {
         return Err(SyscallError::EFAULT);
@@ -1198,9 +1234,7 @@ pub(super) fn sys_ppoll(
     sigsetsize: u64,
     entry_proc: Option<&ProcessArc>,
 ) -> Result<usize, SyscallError> {
-    if nfds > crate::poll::POLL_MAX_NFDS as u64 {
-        return Err(SyscallError::EINVAL);
-    }
+    check_poll_nfds(nfds, entry_proc)?;
     let nfds = nfds as usize;
     if nfds > 0 && fds == 0 {
         return Err(SyscallError::EFAULT);
@@ -2018,6 +2052,12 @@ pub(super) fn sys_poll_1fd_fast_on_cpu(
     if nfds != 1 || fds == 0 || (is_ppoll && sigmask != 0) {
         return None;
     }
+    let limit = crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
+        p.rlimits[crate::process::RLIMIT_NOFILE].rlim_cur
+    })?;
+    if nfds > limit {
+        return Some(Err(SyscallError::EINVAL));
+    }
     let tmo_ptr = if is_ppoll {
         timeout_arg as *mut u8
     } else {
@@ -2242,6 +2282,8 @@ mod select_fdset_tests {
     #[test]
     fn small_fd_set_handles_inline_and_high_fd_above_1024() {
         mm::publish_heap_budgets();
+        assert_eq!(check_poll_nfds(0, None), Ok(()));
+        assert_eq!(check_poll_nfds(u64::MAX, None), Err(SyscallError::EINVAL));
         // <= 1024 FDs stay strictly inline.
         let mut inline_set = SmallFdSet::try_zeroed(16).expect("inline 1024-fd set");
         assert!(matches!(inline_set, SmallFdSet::Inline { .. }));

@@ -1959,6 +1959,27 @@ impl Vfs {
         self.umount_using(name, self.trusted_context(ns)?)
     }
 
+    /// Path rules walk through mount points. Keep the topology fixed for
+    /// callers with filesystem restrictions, including inherited layers.
+    fn check_landlock_mount(context: &OperationContext) -> Result<(), FsError> {
+        if context
+            .landlock_domain
+            .as_ref()
+            .is_some_and(|domain| domain.has_fs_restrictions())
+        {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
+    fn authorize_mount_tree_change(context: &OperationContext) -> Result<(), FsError> {
+        Self::check_landlock_mount(context)?;
+        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
     /// Linux `mount(2)` implementation covering virtual filesystem mounts
     /// (`tmpfs`, `ramfs`, `proc`, `devtmpfs`, `devfs`, `cgroup2`, `cgroup`),
     /// `MS_REMOUNT`, `MS_BIND` (mount-root bind), `MS_MOVE`, and propagation
@@ -2107,6 +2128,7 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
+        Self::check_landlock_mount(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let caller_owns_mount_ns = context
             .user_namespace()
             .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
@@ -3901,6 +3923,7 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
+        Self::check_landlock_mount(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let caller_owns_mount_ns = context
             .user_namespace()
             .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
@@ -9456,6 +9479,49 @@ impl Vfs {
             || context.permits_strict_on_mount(mount, stat, true, true, false)
     }
 
+    /// Prepare one coherent root, confinement flag and cwd for both pathname
+    /// and descriptor entry points. Use the final locked mount view, including
+    /// the mount identity when the same inode is visible at multiple roots, and
+    /// stamp the target handle with the active view's epoch so inherited
+    /// descriptors from another mount namespace cannot trigger stale pivot
+    /// transitions in this namespace.
+    fn prepare_directory_change(
+        context: &OperationContext,
+        current: &ResolvedPath,
+        locks: &mut path::ViewLock<'_>,
+        change_root: bool,
+    ) -> Result<kernel_core::fs_context::FsContextState, FsError> {
+        let mut replacement = context.fs.clone();
+        replacement.generation = replacement
+            .generation
+            .checked_add(1)
+            .ok_or(FsError::Again)?;
+        if change_root {
+            let before_epoch = locks.view().epoch;
+            let cwd = path::handle_path(&context.fs.cwd, locks.view())?;
+            let cwd_beneath = path::is_beneath_locks(&cwd, current, locks, false)?;
+            if locks.view().epoch != before_epoch {
+                return Err(FsError::Again);
+            }
+            let mut stamped = locks.view().canonical_same_mount(current)?;
+            stamped.epoch = locks.view().epoch;
+            let handle = stamped.directory_handle()?;
+            replacement.chrooted = !locks
+                .view()
+                .root_path()
+                .is_ok_and(|root| stamped.same(&root));
+            replacement.root = Some(handle.clone());
+            if !cwd_beneath {
+                replacement.cwd = Some(handle);
+            }
+        } else {
+            let mut stamped = locks.view().canonical_same_mount(current)?;
+            stamped.epoch = locks.view().epoch;
+            replacement.cwd = Some(stamped.directory_handle()?);
+        }
+        Ok(replacement)
+    }
+
     pub fn change_directory(&self, name: &str, change_root: bool) -> Result<(), FsError> {
         const CAP_SYS_CHROOT: u32 = 18;
         let context = OperationContext::current()?;
@@ -9502,26 +9568,8 @@ impl Vfs {
                         }
                     }
                 }
-                let handle = current.directory_handle()?;
-                let mut replacement = context.fs.clone();
-                replacement.generation = replacement
-                    .generation
-                    .checked_add(1)
-                    .ok_or(FsError::Again)?;
-                if change_root {
-                    let is_ns_root = locks
-                        .view()
-                        .root_path()
-                        .is_ok_and(|ns_root| current.same(&ns_root));
-                    replacement.chrooted = !is_ns_root;
-                    replacement.root = Some(handle.clone());
-                    let cur_cwd = path::handle_path(&context.fs.cwd, locks.view())?;
-                    if !path::is_beneath_locks(&cur_cwd, &current, &mut locks, false)? {
-                        replacement.cwd = Some(handle);
-                    }
-                } else {
-                    replacement.cwd = Some(handle);
-                }
+                let replacement =
+                    Self::prepare_directory_change(&context, &current, &mut locks, change_root)?;
                 let published = context
                     .with_process(|process| {
                         let proc = process.lock();
@@ -9589,26 +9637,8 @@ impl Vfs {
             }
             // Select the handle's epoch in the final guarded view. A pivot
             // during the unlocked hook must not misstamp a preflight handle.
-            let handle = current.directory_handle()?;
-            let mut replacement = context.fs.clone();
-            replacement.generation = replacement
-                .generation
-                .checked_add(1)
-                .ok_or(FsError::Again)?;
-            if change_root {
-                let is_ns_root = locks
-                    .view()
-                    .root_path()
-                    .is_ok_and(|ns_root| current.same(&ns_root));
-                replacement.chrooted = !is_ns_root;
-                replacement.root = Some(handle.clone());
-                let cur_cwd = path::handle_path(&context.fs.cwd, locks.view())?;
-                if !path::is_beneath_locks(&cur_cwd, &current, &mut locks, false)? {
-                    replacement.cwd = Some(handle);
-                }
-            } else {
-                replacement.cwd = Some(handle);
-            }
+            let replacement =
+                Self::prepare_directory_change(&context, &current, &mut locks, change_root)?;
             let published = context
                 .with_process(|process| {
                     let proc = process.lock();
@@ -11306,17 +11336,17 @@ impl Vfs {
     }
 
     /// Rollback helper for `AF_UNIX` `bind(2)` — unlink `input` ONLY if
-    /// the directory entry still refers to `expected_ino`. If another task has
+    /// the directory entry still matches the device and inode. If another task has
     /// already removed or replaced the path with a different inode, leave it
     /// untouched and return `Ok(())`.
     pub fn unlink_if_ino_at(
         &self,
         dirfd: i32,
         input: &str,
-        expected_ino: u64,
+        expected: kernel_core::unix_socket::FsSocketKey,
     ) -> Result<(), FsError> {
         let context = OperationContext::current()?;
-        self.unlink_if_ino_at_with_context(context, dirfd, input, expected_ino)
+        self.unlink_if_ino_at_with_context(context, dirfd, input, expected)
     }
 
     pub fn unlink_if_ino_at_for_process(
@@ -11324,11 +11354,11 @@ impl Vfs {
         process: &kernel_core::process::ProcessArc,
         dirfd: i32,
         input: &str,
-        expected_ino: u64,
+        expected: kernel_core::unix_socket::FsSocketKey,
     ) -> Result<(), FsError> {
         let pid = process.lock().pid;
         let context = OperationContext::from_process(pid, Arc::clone(process), None)?;
-        self.unlink_if_ino_at_with_context(context, dirfd, input, expected_ino)
+        self.unlink_if_ino_at_with_context(context, dirfd, input, expected)
     }
 
     fn unlink_if_ino_at_with_context(
@@ -11336,7 +11366,7 @@ impl Vfs {
         context: OperationContext,
         dirfd: i32,
         input: &str,
-        expected_ino: u64,
+        expected: kernel_core::unix_socket::FsSocketKey,
     ) -> Result<(), FsError> {
         let base_handle = Self::dirfd_base_handle(&context, dirfd, input, false)?;
         let plan_locks = |locks: &mut path::ViewLock<'_>| {
@@ -11373,7 +11403,7 @@ impl Vfs {
                 Err(FsError::NotFound) => return Ok(()),
                 Err(e) => return Err(e),
             };
-        if victim.ino() != expected_ino {
+        if victim.fs_id() != expected.dev || victim.ino() != expected.ino {
             return Ok(());
         }
         lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
@@ -11392,7 +11422,7 @@ impl Vfs {
             parent
                 .mount
                 .fs
-                .unlink(&parent.inode, &name, expected_ino, Some(false), &mutation)?;
+                .unlink(&parent.inode, &name, expected.ino, Some(false), &mutation)?;
             topology::notify_unlocked_mutation();
             return Ok(());
         }
@@ -11417,7 +11447,11 @@ impl Vfs {
                 Err(e) => return Err(e),
             }
         };
-        if !current.same(&parent) || current_name != name || current_victim.ino() != expected_ino {
+        if !current.same(&parent)
+            || current_name != name
+            || current_victim.fs_id() != expected.dev
+            || current_victim.ino() != expected.ino
+        {
             return Ok(());
         }
         if self.covered_in_any_namespace(&current_victim) {
@@ -11431,7 +11465,7 @@ impl Vfs {
             &current.mount.fs,
             current.inode.ino(),
             &name,
-            expected_ino,
+            expected.ino,
             false,
         );
         drop(current_victim);
@@ -11439,7 +11473,7 @@ impl Vfs {
         current
             .mount
             .fs
-            .unlink(&current.inode, &name, expected_ino, Some(false), &mutation)
+            .unlink(&current.inode, &name, expected.ino, Some(false), &mutation)
     }
 
     pub fn create_at(
@@ -13076,13 +13110,8 @@ impl Vfs {
                     }
                 }
             }
-            let dir_handle = current.directory_handle()?;
-            let mut replacement = context.fs.clone();
-            replacement.generation = replacement
-                .generation
-                .checked_add(1)
-                .ok_or(FsError::Again)?;
-            replacement.cwd = Some(dir_handle);
+            let replacement =
+                Self::prepare_directory_change(&context, &current, &mut locks, false)?;
             let published = context
                 .with_process(|process| {
                     let proc = process.lock();
@@ -13148,17 +13177,7 @@ impl Vfs {
             if !context.permits_on_mount(&current.mount, &cur_stat, false, false, true) {
                 return Err(FsError::PermDenied);
             }
-            let dir_handle = current.directory_handle()?;
-            let mut replacement = context.fs.clone();
-            replacement.generation = replacement
-                .generation
-                .checked_add(1)
-                .ok_or(FsError::Again)?;
-            replacement.root = Some(dir_handle.clone());
-            let cur_cwd = path::handle_path(&context.fs.cwd, locks.view())?;
-            if !path::is_beneath_locks(&cur_cwd, &current, &mut locks, false)? {
-                replacement.cwd = Some(dir_handle);
-            }
+            let replacement = Self::prepare_directory_change(&context, &current, &mut locks, true)?;
             let published = context
                 .with_process(|process| {
                     let proc = process.lock();
@@ -13344,9 +13363,7 @@ impl Vfs {
             MS_UNBINDABLE => Some(crate::path::MOUNT_PROP_UNBINDABLE),
             _ => return Err(FsError::Invalid),
         };
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(FsError::NotPermitted);
-        }
+        Self::authorize_mount_tree_change(context)?;
         let map_attr_to_ms = |bits: u64| -> u64 {
             let mut f = 0u64;
             if (bits & MOUNT_ATTR_RDONLY) != 0 {
@@ -13544,9 +13561,7 @@ impl Vfs {
             MS_UNBINDABLE => Some(crate::path::MOUNT_PROP_UNBINDABLE),
             _ => return Err(FsError::Invalid),
         };
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(FsError::NotPermitted);
-        }
+        Self::authorize_mount_tree_change(context)?;
         let follow = (at_flags & AT_SYMLINK_NOFOLLOW_U32) == 0;
         let empty_path = (at_flags & AT_EMPTY_PATH_U32) != 0;
         let path_str = name.unwrap_or("");
@@ -14284,9 +14299,7 @@ impl Vfs {
         use kernel_core::syscall::SyscallError;
 
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(SyscallError::EPERM);
-        }
+        Self::authorize_mount_tree_change(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let path_str = name.unwrap_or("");
         let base_handle = Self::target_base_handle(&context, dirfd, path_str, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -14413,9 +14426,7 @@ impl Vfs {
             (nodes.len(), root_node.root_inode.is_dir())
         };
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(SyscallError::EPERM);
-        }
+        Self::authorize_mount_tree_change(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let path_str = to_path.unwrap_or("");
         let base_handle = Self::target_base_handle(&context, to_dfd, path_str, to_empty)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -14619,9 +14630,7 @@ impl Vfs {
         use kernel_core::syscall::SyscallError;
 
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(SyscallError::EPERM);
-        }
+        Self::authorize_mount_tree_change(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let from_str = from_path.unwrap_or("");
         let to_str = to_path.unwrap_or("");
         let from_base = Self::target_base_handle(&context, from_dfd, from_str, from_empty)
@@ -15832,6 +15841,7 @@ impl Vfs {
     where
         H: FnOnce(&OperationContext, &ResolvedPath, &ResolvedPath) -> Result<(), FsError>,
     {
+        Self::check_landlock_mount(&context)?;
         let (new_root, put_old, pivot_blocking) = self.observe_locks(&context, |locks| {
             Self::pivot_pair_locks(&context, locks, new_name, old_name)
         })?;
@@ -18420,6 +18430,40 @@ mod tests {
         let sub_fs = RamFs::try_new().unwrap();
         vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/sub", sub_fs)
             .unwrap();
+        // A failed bind must not remove a replacement on another filesystem
+        // just because the inode number matches.
+        let socket = vfs
+            .create_trusted("/sub/test.sock", FileMode::socket(0o700))
+            .unwrap();
+        let key = kernel_core::unix_socket::FsSocketKey {
+            dev: socket.fs_id(),
+            ino: socket.ino(),
+        };
+        let rollback = |expected| {
+            vfs.unlink_if_ino_at_with_context(
+                context_at(&vfs, "/", "/", 0),
+                -100,
+                "/sub/test.sock",
+                expected,
+            )
+        };
+        rollback(kernel_core::unix_socket::FsSocketKey {
+            dev: key.dev ^ 1,
+            ..key
+        })
+        .unwrap();
+        let ctx = context_at(&vfs, "/", "/", 0);
+        assert_eq!(
+            lookup(&vfs, "/sub/test.sock", &ctx).unwrap().inode.ino(),
+            key.ino
+        );
+        rollback(key).unwrap();
+        assert!(matches!(
+            lookup(&vfs, "/sub/test.sock", &ctx),
+            Err(FsError::NotFound)
+        ));
+        drop(socket);
+
         let file = vfs
             .create_trusted("/sub/probe.txt", FileMode::regular(0o644))
             .unwrap();
@@ -19030,6 +19074,109 @@ mod tests {
         assert!(m1_resolved.mount.is_noexec());
         assert!(m1_resolved.mount.is_nosymfollow());
         drop(m1_resolved);
+
+        #[cfg(feature = "host_harness")]
+        {
+            use kernel_core::syscall::{
+                LandlockDomain, LandlockLayer, LANDLOCK_ACCESS_FS_READ_FILE,
+            };
+
+            let layer = |handled_access_fs| LandlockLayer {
+                handled_access_fs,
+                handled_access_net: 2,
+                path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            };
+            let fs = LandlockDomain::try_new(None, 1, layer(LANDLOCK_ACCESS_FS_READ_FILE)).unwrap();
+            // A network-only layer must not hide an inherited filesystem restriction.
+            let stacked = LandlockDomain::try_new(Some(fs), 2, layer(0)).unwrap();
+            let confined = || {
+                let mut ctx = root_ctx();
+                ctx.has_cap_sys_admin = true;
+                ctx.landlock_domain = Some(stacked.clone());
+                ctx
+            };
+            assert_eq!(
+                vfs.mount_syscall_with_context(
+                    Some("/m1"),
+                    "/m2",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(confined())
+                ),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(
+                vfs.umount2_syscall_with_context("/m1", 0, true, Some(confined())),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(
+                vfs.mount_setattr_at_with_context(
+                    &confined(),
+                    -100,
+                    Some("/m1"),
+                    0,
+                    MS_RDONLY,
+                    0,
+                    0,
+                    None,
+                    false
+                ),
+                Err(FsError::NotPermitted)
+            );
+            let tree = kernel_core::syscall::MountTreeFile::try_new("tmpfs", "tmpfs", "", 0, false)
+                .unwrap();
+            assert_eq!(
+                vfs.apply_mount_tree_attr_state_with_context(
+                    &confined(),
+                    &tree.state,
+                    MS_RDONLY,
+                    0,
+                    0,
+                    None,
+                    false
+                ),
+                Err(FsError::NotPermitted)
+            );
+            assert_eq!(
+                vfs.pivot_authorized("/m1", "/m2", confined(), |_, _, _| panic!(
+                    "must deny before pivot authorization"
+                )),
+                Err(FsError::NotPermitted)
+            );
+            // The same policy applies to clone, attach and move.
+            assert_eq!(
+                Vfs::authorize_mount_tree_change(&confined()),
+                Err(FsError::NotPermitted)
+            );
+
+            let network = LandlockDomain::try_new(None, 1, layer(0)).unwrap();
+            let net = |admin| {
+                let mut ctx = root_ctx();
+                ctx.landlock_domain = Some(network.clone());
+                ctx.has_cap_sys_admin = admin;
+                ctx
+            };
+            assert_eq!(
+                Vfs::authorize_mount_tree_change(&net(false)),
+                Err(FsError::NotPermitted)
+            );
+            assert_eq!(Vfs::authorize_mount_tree_change(&net(true)), Ok(()));
+            vfs.mount_syscall_with_context(
+                Some("/m1"),
+                "/m2",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(net(true)),
+            )
+            .expect("network-only domain allows authorized bind");
+            vfs.umount2_syscall_with_context("/m2", 0, true, Some(net(true)))
+                .expect("network-only domain allows authorized unmount");
+        }
 
         // Create executable + symlink inside /m1.
         let exe = vfs
@@ -21278,6 +21425,78 @@ mod tests {
         user_with_chroot.cap_effective |= 1u64 << CAP_SYS_CHROOT;
         assert!(user_with_chroot.has_root_cap(CAP_SYS_CHROOT));
 
+        // The fd and pathname entry points now use this exact preparation
+        // step. Publish to the handle read by the CLONE_NEWUSER gate.
+        let mut ctx = context_at(&vfs, "/", "/old-work", 0);
+        let jail = lookup(&vfs, "/jail", &ctx).unwrap();
+        let root = lookup(&vfs, "/", &ctx).unwrap();
+        let fs = kernel_core::fs_context::FsContextHandle::new(ctx.fs.clone(), 0o022);
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        {
+            let mut locks = path::ViewLock::new_releasable(&table);
+            let confined = Vfs::prepare_directory_change(&ctx, &jail, &mut locks, true).unwrap();
+            assert!(path::handle_path(&confined.cwd, locks.view())
+                .unwrap()
+                .same(&jail));
+            assert!(fs.replace_if_matches(&ctx.fs, confined).is_ok());
+            assert!(fs.is_chrooted());
+            ctx.fs = fs.state();
+            let moved = Vfs::prepare_directory_change(&ctx, &jail, &mut locks, false).unwrap();
+            assert!(moved.chrooted);
+            let restored = Vfs::prepare_directory_change(&ctx, &root, &mut locks, true).unwrap();
+            assert!(path::handle_path(&restored.cwd, locks.view())
+                .unwrap()
+                .same(&jail));
+            assert!(fs.replace_if_matches(&ctx.fs, restored).is_ok());
+            assert!(!fs.is_chrooted());
+        }
+
+        // An inherited directory fd from a parent mount namespace resolves with
+        // the parent's pre-pivot epoch inside a pivoted child namespace. Stamping
+        // the target handle to the child's current epoch prevents `handle_path`
+        // from applying the child's past pivot transitions and diverging from
+        // `chrooted`.
+        {
+            let pivot_vfs = pivot_fixture();
+            let parent_fd = pivot_vfs
+                .open_trusted("/", OpenFlags::new(OpenFlags::O_RDONLY), 0)
+                .unwrap();
+            let child_ns = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+            pivot_vfs.materialize_namespace(&child_ns).unwrap();
+            pivot_vfs
+                .pivot_authorized(
+                    "/new",
+                    "/new/old",
+                    pivot_vfs.trusted_context(&child_ns).unwrap(),
+                    |_, _, _| Ok(()),
+                )
+                .unwrap();
+            let child_ctx = pivot_vfs.trusted_context(&child_ns).unwrap();
+            let child_table = pivot_vfs.ensure_namespace_table(&child_ns).unwrap();
+            let mut locks = path::ViewLock::new_releasable(&child_table);
+            let parent_handle = parent_fd
+                .as_any()
+                .downcast_ref::<FileHandle>()
+                .expect("parent root FileHandle");
+            let inherited = parent_handle.resolved_path(locks.view()).unwrap();
+            assert!(inherited.epoch < locks.view().epoch);
+            let child_root = locks.view().root_path().unwrap();
+            assert!(!inherited.same(&child_root));
+
+            let prepared_chroot =
+                Vfs::prepare_directory_change(&child_ctx, &inherited, &mut locks, true).unwrap();
+            assert!(prepared_chroot.chrooted);
+            let resolved_root = path::handle_path(&prepared_chroot.root, locks.view()).unwrap();
+            assert!(resolved_root.same(&inherited));
+            assert!(!resolved_root.same(&child_root));
+
+            let prepared_chdir =
+                Vfs::prepare_directory_change(&child_ctx, &inherited, &mut locks, false).unwrap();
+            let resolved_cwd = path::handle_path(&prepared_chdir.cwd, locks.view()).unwrap();
+            assert!(resolved_cwd.same(&inherited));
+            assert!(!resolved_cwd.same(&child_root));
+        }
+
         // Root (uid=0) with CAP_SYS_ADMIN dropped must be rejected by pivot_root / umount.
         let mut root_no_admin = context_at(&vfs, "/", "/", 0);
         root_no_admin.has_cap_sys_admin = false;
@@ -21867,6 +22086,95 @@ mod tests {
             Some(FsError::PermDenied),
             "uid==0 without CAP_FOWNER must not bypass sticky bit on /sticky_tmp"
         );
+    }
+
+    #[test]
+    fn confined_parent_walk_reuses_only_uninterrupted_ancestry() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        for dir in [
+            "/j",
+            "/j/a",
+            "/j/a/b",
+            "/j/a/b/c",
+            "/j/a/b/c/d",
+            "/j/a/b/c/d/e",
+        ] {
+            vfs.create_trusted(dir, FileMode::directory(0o755)).unwrap();
+        }
+        let mut ctx = context_at(&vfs, "/j", "/j/a/b/c/d/e", 0);
+        ctx.fs.chrooted = true;
+        let root = lookup(&vfs, "/", &ctx).unwrap();
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        for (input, released, visits) in [
+            ("../../../../../..", false, 5 + 5 + 4),
+            ("../../../../../..", true, 5 + 5 + 4 + 3 + 2 + 1),
+            // Descent invalidates the proof and starts a fresh chain.
+            ("../../d/e/../../../../..", false, 5 + 2 + 4 + 5 + 4),
+        ] {
+            let mut locks = path::ViewLock::new_releasable(&table);
+            locks.with_released_if(released, || Ok(())).unwrap();
+            let selected = path::resolve_locks(
+                &ctx,
+                &mut locks,
+                input,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+            )
+            .unwrap()
+            .found()
+            .unwrap();
+            assert!(selected.same(&root));
+            let path::ViewLock::Releasable { parent_visits, .. } = &locks else {
+                unreachable!()
+            };
+            assert_eq!(*parent_visits, visits);
+        }
+        assert_eq!(
+            vfs.lookup_using(
+                "..",
+                ResolveFlags(ResolveFlags::RESOLVE_BENEATH),
+                FinalLink::Follow,
+                &ctx
+            )
+            .err(),
+            Some(FsError::CrossDev),
+        );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn parent_walk_restarts_at_root_and_in_canonical_render_for_waiting_writer() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        for dir in ["/a", "/a/b", "/a/b/c", "/a/b/c/d"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755)).unwrap();
+        }
+        let ctx = context_at(&vfs, "/", "/", 0);
+        let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        let mut locks = path::ViewLock::new_releasable(&table);
+        let writer = std::thread::spawn(|| drop(crate::topology::write_inode_metadata()));
+        let start = std::time::Instant::now();
+        while !crate::topology::should_restart_walk() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let flags = ResolveFlags::empty();
+        let link = FinalLink::Follow;
+        let at_root = "../".repeat(64);
+        let canonical = alloc::format!("{}a/b/c/d", "../".repeat(62));
+        let first = path::resolve_locks(&ctx, &mut locks, &at_root, flags, link, false).err();
+        let second = path::resolve_at_with_canonical_path_and_parent_locks(
+            &ctx, &mut locks, None, &canonical, flags, link,
+        )
+        .err();
+        drop(locks);
+        writer.join().unwrap();
+        assert_eq!(first, Some(FsError::Again));
+        assert_eq!(second, Some(FsError::Again));
+        assert!(lookup(&vfs, &canonical, &ctx).is_ok());
     }
 
     #[test]

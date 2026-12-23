@@ -63,21 +63,8 @@ pub const GLOBAL_MAX_FRAGS: usize = 32_768;
 /// 64MB global limit prevents memory exhaustion from fragment floods
 pub const GLOBAL_MAX_FRAG_BYTES: usize = 64 * 1024 * 1024;
 
-// per-namespace fragment-reassembly ceilings = a FIXED 1/4 of each
-// global budget. The cross-ns isolation goal (one netns flooding crafted
-// fragments must not deny another netns reassembly) requires capping ALL THREE
-// dimensions per-ns: a queue-count cap alone is insufficient because the global
-// BYTE budget exhausts at 64MiB/512KiB = 128 queues and the global FRAG budget at
-// 32768/64 = 512 queues — BOTH below the 1024 queue cap — so a flooder would
-// exhaust the byte/frag pool below any queue cap (those rejection paths have no
-// LRU recycling => renewable cross-ns starvation). Fixing each per-ns cap at 1/4
-// of global guarantees >=3/4 of every global budget is ALWAYS reachable by other
-// tenants, and a tenant's ceiling never shrinks as neighbors appear (a FIXED
-// fraction, NOT GLOBAL/live_ns_count — which would have a shrinking-floor TOCTOU
-// hazard). DOCUMENTED RESIDUAL (per-ns FAIRNESS, not the single-flooder goal): 4
-// coordinated flooding namespaces each at their ceiling jointly consume the full
-// 4x16MiB = 64MiB global pool and can deny a 5th — an intentional trade of
-// multi-ns headroom for the non-shrinking single-tenant floor.
+// Each host UID shares a quarter of all three budgets across its child
+// network namespaces. Tenants together leave a quarter of each for root.
 pub const MAX_QUEUES_PER_NS: usize = GLOBAL_MAX_QUEUES / 4; // 1024
 pub const MAX_FRAGS_PER_NS: usize = GLOBAL_MAX_FRAGS / 4; // 8192
 pub const MAX_BYTES_PER_NS: u64 = (GLOBAL_MAX_FRAG_BYTES as u64) / 4; // 16 MiB
@@ -734,8 +721,79 @@ struct PerNsBudget {
     queues: usize,
     /// buffered fragments charged to this namespace (mirrors buffered_fragments)
     frags: u32,
+    /// Kept through detach and timeout, even after namespace destruction.
+    uid: u32,
     /// buffered bytes charged to this namespace (mirrors buffered_bytes)
     bytes: u64,
+}
+
+/// Detached transactions stay charged in `per_ns` until commit or rollback.
+#[derive(Clone, Copy)]
+struct FragmentRoom {
+    queues: usize,
+    frags: usize,
+    bytes: u64,
+}
+
+impl FragmentRoom {
+    fn remaining(per_ns: &AdmittedMap<u64, PerNsBudget>, ns: u64, uid: u32) -> Self {
+        if ns == 0 {
+            // Root still goes through all global admission checks.
+            return Self {
+                queues: usize::MAX,
+                frags: usize::MAX,
+                bytes: u64::MAX,
+            };
+        }
+        let mut owner = Self {
+            queues: MAX_QUEUES_PER_NS,
+            frags: MAX_FRAGS_PER_NS,
+            bytes: MAX_BYTES_PER_NS,
+        };
+        let mut tenants = Self {
+            queues: GLOBAL_MAX_QUEUES - MAX_QUEUES_PER_NS,
+            frags: GLOBAL_MAX_FRAGS - MAX_FRAGS_PER_NS,
+            bytes: GLOBAL_MAX_FRAG_BYTES as u64 - MAX_BYTES_PER_NS,
+        };
+        for (&id, row) in per_ns.iter() {
+            if id != 0 {
+                tenants.subtract(row);
+                if row.uid == uid {
+                    owner.subtract(row);
+                }
+            }
+        }
+        Self {
+            queues: owner.queues.min(tenants.queues),
+            frags: owner.frags.min(tenants.frags),
+            bytes: owner.bytes.min(tenants.bytes),
+        }
+    }
+
+    fn subtract(&mut self, row: &PerNsBudget) {
+        self.queues = self.queues.saturating_sub(row.queues);
+        self.frags = self.frags.saturating_sub(row.frags as usize);
+        self.bytes = self.bytes.saturating_sub(row.bytes);
+    }
+
+    fn check(
+        self,
+        needs_queue: bool,
+        len: usize,
+        credit: Option<(u32, u64)>,
+    ) -> Result<(), FragmentDropReason> {
+        if needs_queue && self.queues == 0 && credit.is_none() {
+            return Err(FragmentDropReason::PerNsQueueLimit);
+        }
+        let (frags, bytes) = credit.unwrap_or_default();
+        if self.frags == 0 && frags == 0 {
+            return Err(FragmentDropReason::PerNsFragLimit);
+        }
+        if self.bytes.saturating_add(bytes) < len as u64 {
+            return Err(FragmentDropReason::PerNsByteLimit);
+        }
+        Ok(())
+    }
 }
 
 // per-ns budget mutators. Free functions over the held guard's map so
@@ -743,7 +801,7 @@ struct PerNsBudget {
 // saturating-sub then prune. PRUNE ONLY when ALL THREE fields are 0 (a live queue
 // implies `queues >= 1`, so an entry is never dropped while a queue lives — which
 // keeps `entry()`/`get()` for an existing queue's frag/byte charge consistent).
-fn per_ns_charge_queue(m: &mut AdmittedMap<u64, PerNsBudget>, ns: u64) {
+fn per_ns_charge_queue(m: &mut AdmittedMap<u64, PerNsBudget>, ns: u64, uid: u32) {
     if let Some(entry) = m.get_mut(&ns) {
         entry.queues = entry
             .queues
@@ -756,6 +814,7 @@ fn per_ns_charge_queue(m: &mut AdmittedMap<u64, PerNsBudget>, ns: u64) {
             ns,
             PerNsBudget {
                 queues: 1,
+                uid,
                 ..PerNsBudget::default()
             },
         )
@@ -1120,16 +1179,14 @@ impl FragmentCache {
                 self.record_drop_reason(FragmentDropReason::QueueByteLimit);
                 return Err(FragmentDropReason::QueueByteLimit);
             }
-            let ns = per_ns.get(&key.net_ns_id).copied().unwrap_or_default();
-            if key.net_ns_id != 0 && ns.frags as usize >= MAX_FRAGS_PER_NS {
-                self.record_drop_reason(FragmentDropReason::PerNsFragLimit);
-                return Err(FragmentDropReason::PerNsFragLimit);
-            }
-            if key.net_ns_id != 0
-                && ns.bytes.saturating_add(payload.len() as u64) > MAX_BYTES_PER_NS
-            {
-                self.record_drop_reason(FragmentDropReason::PerNsByteLimit);
-                return Err(FragmentDropReason::PerNsByteLimit);
+            let uid = per_ns
+                .get(&key.net_ns_id)
+                .expect("live queue without namespace charge")
+                .uid;
+            let room = FragmentRoom::remaining(&per_ns, key.net_ns_id, uid);
+            if let Err(reason) = room.check(false, payload.len(), None) {
+                self.record_drop_reason(reason);
+                return Err(reason);
             }
             if !self.stats.try_reserve_fragment(GLOBAL_MAX_FRAGS) {
                 self.record_drop_reason(FragmentDropReason::GlobalFragLimit);
@@ -1326,6 +1383,7 @@ impl FragmentCache {
         })?);
         let source = (key.net_ns_id, key.src_ip());
 
+        let quota_uid = crate::socket::quota_owner(key.net_ns_id).unwrap_or(0);
         #[derive(Clone, Copy)]
         struct Victim {
             key: FragmentKey,
@@ -1350,8 +1408,9 @@ impl FragmentCache {
                 return Err(FragmentDropReason::Duplicate);
             }
             let in_flight = self.detached_in_flight.load(Ordering::Acquire);
-            let ns = per_ns.get(&key.net_ns_id).copied().unwrap_or_default();
-            let need_ns_victim = key.net_ns_id != 0 && ns.queues >= MAX_QUEUES_PER_NS;
+            let uid = per_ns.get(&key.net_ns_id).map_or(quota_uid, |row| row.uid);
+            let room = FragmentRoom::remaining(&per_ns, key.net_ns_id, uid);
+            let need_ns_victim = room.queues == 0;
             let need_global_victim = queues.len().saturating_add(in_flight) >= GLOBAL_MAX_QUEUES;
             let victim = if need_ns_victim || need_global_victim {
                 let victim_key = queues
@@ -1377,28 +1436,8 @@ impl FragmentCache {
                 None
             };
 
-            let same_ns = victim.is_some_and(|v| v.key.net_ns_id == key.net_ns_id);
-            let victim_frags = victim.filter(|_| same_ns).map_or(0, |v| v.frags);
-            let victim_bytes = victim.filter(|_| same_ns).map_or(0, |v| v.bytes);
-            if key.net_ns_id != 0
-                && ns.queues.saturating_sub(usize::from(same_ns)) >= MAX_QUEUES_PER_NS
-            {
-                return Err(FragmentDropReason::PerNsQueueLimit);
-            }
-            if key.net_ns_id != 0
-                && ns.frags.saturating_sub(victim_frags) as usize >= MAX_FRAGS_PER_NS
-            {
-                return Err(FragmentDropReason::PerNsFragLimit);
-            }
-            if key.net_ns_id != 0
-                && ns
-                    .bytes
-                    .saturating_sub(victim_bytes)
-                    .saturating_add(payload.len() as u64)
-                    > MAX_BYTES_PER_NS
-            {
-                return Err(FragmentDropReason::PerNsByteLimit);
-            }
+            // Selection above admits victims only in this exact namespace.
+            room.check(true, payload.len(), victim.map(|v| (v.frags, v.bytes)))?;
             let global_frags = self
                 .stats
                 .buffered_fragments
@@ -1473,6 +1512,14 @@ impl FragmentCache {
             }
 
             let in_flight = self.detached_in_flight.load(Ordering::Acquire);
+            // A sibling can spend this UID's room during allocation.
+            // Revalidate under the locks before removing any victim.
+            let uid = per_ns.get(&key.net_ns_id).map_or(quota_uid, |row| row.uid);
+            FragmentRoom::remaining(&per_ns, key.net_ns_id, uid).check(
+                true,
+                payload.len(),
+                victim.map(|v| (v.frags, v.bytes)),
+            )?;
             if victim.is_none() && queues.len().saturating_add(in_flight) >= GLOBAL_MAX_QUEUES {
                 return Err(FragmentDropReason::GlobalQueueLimit);
             }
@@ -1593,7 +1640,7 @@ impl FragmentCache {
                     "RF180-41 fragment source publication lacked capacity"
                 );
             }
-            per_ns_charge_queue(&mut per_ns, key.net_ns_id);
+            per_ns_charge_queue(&mut per_ns, key.net_ns_id, uid);
             per_ns_charge_frag(&mut per_ns, key.net_ns_id);
             per_ns_charge_bytes(&mut per_ns, key.net_ns_id, payload.len() as u64);
             self.stats.active_queues.fetch_add(1, Ordering::Relaxed);
@@ -1939,6 +1986,60 @@ mod tests {
         assert_eq!(packet.len(), 32);
         assert_eq!(&packet[0..16], &[1u8; 16]);
         assert_eq!(&packet[16..32], &[2u8; 16]);
+        assert!(cache.per_ns_counts.lock().is_empty());
+    }
+
+    #[test]
+    fn siblings_share_fragment_room_and_leave_a_root_reserve() {
+        mm::publish_heap_budgets();
+        // Two sibling rows fill one owner share. Other owners can still
+        // allocate until the root reserve is reached in each dimension.
+        let mut rows = AdmittedMap::new(HeapClass::SocketObject);
+        let half = PerNsBudget {
+            uid: 0,
+            queues: MAX_QUEUES_PER_NS / 2,
+            frags: (MAX_FRAGS_PER_NS / 2) as u32,
+            bytes: MAX_BYTES_PER_NS / 2,
+        };
+        for id in 1..=2 {
+            rows.try_insert(id, half).unwrap();
+        }
+        let room = FragmentRoom::remaining(&rows, 3, 0);
+        assert_eq!(
+            room.check(true, 8, None),
+            Err(FragmentDropReason::PerNsQueueLimit)
+        );
+        assert_eq!(
+            room.check(false, 8, None),
+            Err(FragmentDropReason::PerNsFragLimit)
+        );
+        assert_eq!(
+            room.check(true, 16, Some((1, 8))),
+            Err(FragmentDropReason::PerNsByteLimit)
+        );
+        assert!(room.check(true, 8, Some((1, 8))).is_ok());
+        assert!(FragmentRoom::remaining(&rows, 7, 9)
+            .check(true, 8, None)
+            .is_ok());
+        for id in 3..=6 {
+            rows.try_insert(
+                id,
+                PerNsBudget {
+                    uid: (id as u32 - 1) / 2,
+                    ..half
+                },
+            )
+            .unwrap();
+        }
+        let full = FragmentRoom::remaining(&rows, 7, 9);
+        assert_eq!((full.queues, full.frags, full.bytes), (0, 0, 0));
+        assert!(FragmentRoom::remaining(&rows, 0, 0)
+            .check(true, 8, None)
+            .is_ok());
+        rows.remove(&1);
+        assert!(FragmentRoom::remaining(&rows, 7, 0)
+            .check(true, 8, None)
+            .is_ok());
     }
 
     #[test]

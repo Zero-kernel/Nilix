@@ -116,6 +116,30 @@ impl MappingRegistry {
             owned_bytes: 0,
         }
     }
+
+    /// Only a failed allocation in the detached staging phase proves that
+    /// DMA backing can be released. Keep conflicting hardware entries and
+    /// inconsistent accounting quarantined for explicit recovery.
+    fn abort_install(&mut self, iova: u64, error: IommuError) -> IommuError {
+        let Some(tracked) = self.entries.get_mut(&iova) else {
+            return IommuError::HardwareInitFailed;
+        };
+        if tracked.state != MappingState::Installing {
+            tracked.state = MappingState::AccountingCorrupt;
+            return IommuError::HardwareInitFailed;
+        }
+        if !matches!(error, IommuError::PageTableAllocFailed) {
+            tracked.state = MappingState::MapPoisoned;
+            return IommuError::HardwareInitFailed;
+        }
+        let Some(remaining) = self.owned_bytes.checked_sub(tracked.entry.size as u64) else {
+            tracked.state = MappingState::AccountingCorrupt;
+            return IommuError::HardwareInitFailed;
+        };
+        self.entries.remove(&iova);
+        self.owned_bytes = remaining;
+        IommuError::PageTableAllocFailed
+    }
 }
 
 /// IOMMU Domain for DMA isolation.
@@ -402,13 +426,8 @@ impl Domain {
 
         // For page-table domains, install mapping after overlap validation
         if self.domain_type == DomainType::PageTable {
-            if self.install_mapping(iova, phys, size, write).is_err() {
-                if let Some(tracked) = registry.entries.get_mut(&iova) {
-                    tracked.state = MappingState::MapPoisoned;
-                }
-                // Ownership stays published: callers must quarantine the
-                // physical range until an explicit unmap retry retires it.
-                return Err(IommuError::HardwareInitFailed);
+            if let Err(error) = self.install_mapping(iova, phys, size, write) {
+                return Err(registry.abort_install(iova, error));
             }
         }
         match registry.entries.get_mut(&iova) {
@@ -1006,6 +1025,47 @@ pub fn run_mapping_tracker_self_test() {
     let snapshot = domain.get_mappings().expect("fallible mapping snapshot");
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].iova, 0x2000);
+    {
+        // Model both outcomes before publication without touching hardware.
+        // Rollback must preserve the unrelated live range and permit retry.
+        let mut registry = domain.mappings.lock();
+        let mut entry = snapshot[0];
+        entry.iova = 0x4000;
+        entry.phys = entry.iova;
+        for error in [IommuError::PageTableAllocFailed, IommuError::InvalidRange] {
+            registry
+                .entries
+                .try_insert(
+                    entry.iova,
+                    TrackedMapping {
+                        entry,
+                        state: MappingState::Installing,
+                    },
+                )
+                .expect("staged tracker entry");
+            registry.owned_bytes += entry.size as u64;
+            let rejected = matches!(error, IommuError::PageTableAllocFailed);
+            let result = registry.abort_install(entry.iova, error);
+            if rejected {
+                assert!(matches!(result, IommuError::PageTableAllocFailed));
+                assert!(!registry.entries.contains_key(&entry.iova));
+                assert_eq!(registry.owned_bytes, IOMMU_PAGE_SIZE as u64);
+            } else {
+                assert!(matches!(result, IommuError::HardwareInitFailed));
+                assert_eq!(
+                    registry.entries.get(&entry.iova).unwrap().state,
+                    MappingState::MapPoisoned
+                );
+                assert_eq!(registry.owned_bytes, 2 * IOMMU_PAGE_SIZE as u64);
+            }
+        }
+    }
+    domain
+        .prepare_unmap(0x4000, IOMMU_PAGE_SIZE)
+        .expect("prepare quarantined range");
+    domain
+        .commit_unmap(0x4000, IOMMU_PAGE_SIZE)
+        .expect("retire quarantined range");
     domain
         .prepare_unmap(0x2000, IOMMU_PAGE_SIZE)
         .expect("mapping retirement preparation");

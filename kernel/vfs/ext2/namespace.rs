@@ -59,6 +59,13 @@ pub(super) const fn is_kind(kind: u8) -> bool {
     )
 }
 
+/// Replay checks the original target against the pre-image. Only the
+/// mount-time proof may certify all targets in the final namespace.
+enum LinkScan<'a> {
+    Replay { target: u32, expected: u16 },
+    Mount(&'a mut MountLinkTally),
+}
+
 #[derive(Clone, Copy)]
 struct RenameOverwriteExtra {
     src_ino: u32,
@@ -2036,16 +2043,45 @@ impl Ext2Fs {
         Ok(chain)
     }
 
-    /// Link counts are untrusted disk input. Before removing a name, prove
-    /// that the count represents every live directory reference; otherwise a
-    /// corrupt low count could free an inode still reachable by another name.
-    fn validate_namespace_link_count(
+    /// Mutations preserve the proof under meta_lock. If a mount had any
+    /// inconsistent counts, refuse to drop links until the image is repaired
+    /// and remounted. A single-target scan cannot certify the entire mount.
+    pub(super) fn require_verified_links(&self) -> Result<(), FsError> {
+        if self.namespace_links_verified.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(FsError::Invalid)
+        }
+    }
+
+    pub(super) fn finish_mount_link_check(
         &self,
         journal: &Ext2Journal,
         overlay: &[JournalOverlayEntry],
         images: &[u8],
-        target: u32,
-        expected: u16,
+        sb: &Ext2Superblock,
+        tally: &mut MountLinkTally,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<bool, FsError> {
+        // Only the first window was counted during the ownership walk.
+        // Keep using its virtual post-image for every subsequent window.
+        loop {
+            if !tally.window_matches(sb) {
+                return Ok(false);
+            }
+            if !tally.advance() {
+                return Ok(true);
+            }
+            self.scan_namespace_links(journal, overlay, images, LinkScan::Mount(tally), scratch)?;
+        }
+    }
+
+    fn scan_namespace_links(
+        &self,
+        journal: &Ext2Journal,
+        overlay: &[JournalOverlayEntry],
+        images: &[u8],
+        mut scan: LinkScan<'_>,
         scratch: &mut Ext2MutationScratch,
     ) -> Result<(), FsError> {
         let sb = self.read_virtual_superblock(journal, overlay, images, scratch)?;
@@ -2094,6 +2130,9 @@ impl Ext2Fs {
                         last_table = Some(location.block);
                     }
                     let raw = inode_from(table.block(), location.start)?;
+                    if let LinkScan::Mount(tally) = &mut scan {
+                        tally.record_expected(ino, raw.links_count);
+                    }
                     if raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR || raw.links_count == 0 {
                         continue;
                     }
@@ -2127,8 +2166,15 @@ impl Ext2Fs {
                             {
                                 return Err(FsError::Invalid);
                             }
-                            if child == target {
-                                references = references.checked_add(1).ok_or(FsError::Invalid)?;
+                            match &mut scan {
+                                LinkScan::Mount(tally) if child != 0 => {
+                                    tally.record_reference(child)
+                                }
+                                LinkScan::Replay { target, .. } if child == *target => {
+                                    references =
+                                        references.checked_add(1).ok_or(FsError::Invalid)?;
+                                }
+                                _ => {}
                             }
                             off += len;
                         }
@@ -2137,8 +2183,10 @@ impl Ext2Fs {
                 byte_idx += 1;
             }
         }
-        if references != u32::from(expected) {
-            return Err(FsError::Invalid);
+        if let LinkScan::Replay { expected, .. } = scan {
+            if references != u32::from(expected) {
+                return Err(FsError::Invalid);
+            }
         }
         Ok(())
     }
@@ -2200,7 +2248,7 @@ impl Ext2Fs {
                 }
                 let name = &bytes[offset + 8..name_end];
                 if count_links && self.disk_dirent_type(EXT2_FT_DIR) == 0 && head[7] != 0 {
-                    // `validate_namespace_link_count` rejects nonzero `head[7]`
+                    // `scan_namespace_links` rejects nonzero `head[7]`
                     // on deleted (`child == 0`) slots too when FILETYPE is clear,
                     // so keep `namespace_links_verified` strictly conservative.
                     if let Some(tally) = link_tally.as_deref_mut() {
@@ -2320,16 +2368,7 @@ impl Ext2Fs {
         self.namespace_tail_len()?;
         let mut journal = self.journal.lock();
         let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
-        if !self.namespace_links_verified.load(Ordering::Acquire) {
-            self.validate_namespace_link_count(
-                journal,
-                &[],
-                &[],
-                ino,
-                child_raw.links_count,
-                &mut scratch,
-            )?;
-        }
+        self.require_verified_links()?;
         // Fast path: when removing the final link of an unreferenced, zero-block
         // non-directory inode (e.g. a newly created / buffered-only file or inline
         // symlink with no open descriptors), atomically claim it against
@@ -2588,16 +2627,7 @@ impl Ext2Fs {
         {
             return Err(FsError::PermDenied);
         }
-        if !self.namespace_links_verified.load(Ordering::Acquire) {
-            self.validate_namespace_link_count(
-                journal,
-                &[],
-                &[],
-                dest_ino,
-                dest_raw.links_count,
-                &mut scratch,
-            )?;
-        }
+        self.require_verified_links()?;
         let chain = self.read_orphan_chain(journal, &[], &[], &mut scratch)?;
         if chain.len() == MAX_ORPHANS {
             return Err(FsError::NoSpace);
@@ -3302,16 +3332,7 @@ impl Ext2Fs {
 
         let mut journal = self.journal.lock();
         let journal = journal.as_mut().ok_or(FsError::ReadOnly)?;
-        if !self.namespace_links_verified.load(Ordering::Acquire) {
-            self.validate_namespace_link_count(
-                journal,
-                &[],
-                &[],
-                dest_ino,
-                dest_raw.links_count,
-                &mut scratch,
-            )?;
-        }
+        self.require_verified_links()?;
         let chain = self.read_orphan_chain(journal, &[], &[], &mut scratch)?;
         if chain.len() == MAX_ORPHANS {
             return Err(FsError::NoSpace);
@@ -4514,12 +4535,14 @@ impl Ext2Fs {
         };
         let expected_old_ino = ro_dest.map_or(intent.new_ino, |ro| ro.src_ino);
         if removing {
-            self.validate_namespace_link_count(
+            self.scan_namespace_links(
                 journal,
                 overlay,
                 pre,
-                intent.new_ino,
-                intent.namespace.old_child.links_count,
+                LinkScan::Replay {
+                    target: intent.new_ino,
+                    expected: intent.namespace.old_child.links_count,
+                },
                 scratch,
             )?;
         }

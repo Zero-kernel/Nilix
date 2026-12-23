@@ -468,7 +468,7 @@ pub const KB_MODE_OFF: i32 = 4;
 
 /// Single source of truth for the active VT keyboard mode (`KDSKBMODE`/`KDGKBMODE`).
 /// Updated exclusively under `KEYBOARD_BUFFER` so SMP callers never observe a
-/// mismatch between `KDGKBMODE` and PS/2 scancode-to-ASCII translation.
+/// mismatch between `KDGKBMODE` and keyboard-to-console translation.
 static CONSOLE_KB_MODE: core::sync::atomic::AtomicI32 =
     core::sync::atomic::AtomicI32::new(KB_MODE_XLATE);
 
@@ -515,6 +515,21 @@ pub fn push_scancode(scancode: u8) {
             buffer.process_scancode(scancode);
         }
     });
+}
+
+/// Console character decoded from a keyboard report. Serialize translation
+/// with mode changes, leaving serial input and evdev forwarding independent.
+#[inline]
+pub(crate) fn push_key_char(ch: u8) {
+    let overflow = with_buffer(|buffer| {
+        if is_console_translation_off() {
+            return false;
+        }
+        !buffer.push(ch)
+    });
+    if overflow {
+        DROPPED_BYTES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Push a raw ASCII character directly into the keyboard buffer
@@ -864,6 +879,10 @@ pub fn init_ps2_mouse() {
     }
 }
 
+// Both the raw input and USB HID tests exercise the same console ring.
+#[cfg(test)]
+pub(crate) static CONSOLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +912,7 @@ mod tests {
 
     #[test]
     fn keyboard_commit_reserves_prefix_without_blocking_flush_or_another_reader() {
+        let _console = CONSOLE_TEST_LOCK.lock();
         static WAKES: AtomicU64 = AtomicU64::new(0);
         fn wake() {
             assert!(try_begin_read(None).is_some());

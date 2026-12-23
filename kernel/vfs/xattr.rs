@@ -41,6 +41,17 @@ pub enum XattrNamespace {
     System,
 }
 
+// The ACL codec is available but DAC still uses mode bits. Until access
+// checks, chmod synchronization and default inheritance are wired together,
+// neither ACL may be stored or reported as an effective policy. This guard
+// also applies to internal callers that bypass syscall classification.
+fn require_supported_xattr(name: &str) -> Result<(), SyscallError> {
+    if crate::posix_acl::is_posix_acl_xattr(name) {
+        return Err(SyscallError::EOPNOTSUPP);
+    }
+    Ok(())
+}
+
 /// Validate and classify an extended attribute name per Linux `xattr(7)`.
 pub fn classify_xattr_name(name: &str) -> Result<XattrNamespace, SyscallError> {
     if name.is_empty() || name.len() > XATTR_NAME_MAX || name.as_bytes().contains(&0) {
@@ -52,6 +63,7 @@ pub fn classify_xattr_name(name: &str) -> Result<XattrNamespace, SyscallError> {
     if suffix.is_empty() {
         return Err(SyscallError::EINVAL);
     }
+    require_supported_xattr(name)?;
     match prefix {
         "user" => Ok(XattrNamespace::User),
         "trusted" => Ok(XattrNamespace::Trusted),
@@ -239,9 +251,7 @@ pub fn store_setxattr(
     if value.len() > XATTR_SIZE_MAX {
         return Err(SyscallError::E2BIG);
     }
-    if crate::posix_acl::is_posix_acl_xattr(name) {
-        crate::posix_acl::validate_posix_acl_xattr(value)?;
-    }
+    require_supported_xattr(name)?;
 
     // Fast path: update an existing key in place without allocating a new key
     // or value buffer when the existing allocation already has enough capacity.
@@ -316,6 +326,7 @@ pub fn store_getxattr(
     name: &str,
     dst: Option<&mut [u8]>,
 ) -> Result<usize, SyscallError> {
+    require_supported_xattr(name)?;
     if XATTR_ACTIVE_INODES.load(Ordering::Acquire) == 0 {
         return Err(SyscallError::ENODATA);
     }
@@ -383,6 +394,7 @@ pub fn store_listxattr(
 
 /// Remove an extended attribute from `(fs_id, ino)`.
 pub fn store_removexattr(fs_id: u64, ino: u64, name: &str) -> Result<(), SyscallError> {
+    require_supported_xattr(name)?;
     if XATTR_ACTIVE_INODES.load(Ordering::Acquire) == 0 {
         return Err(SyscallError::ENODATA);
     }
@@ -422,7 +434,15 @@ mod tests {
             Ok(XattrNamespace::Security)
         );
         assert_eq!(
-            classify_xattr_name("system.posix_acl_access"),
+            classify_xattr_name("system.other"),
+            Ok(XattrNamespace::System)
+        );
+        assert_eq!(
+            classify_xattr_name("user.posix_acl_access"),
+            Ok(XattrNamespace::User)
+        );
+        assert_eq!(
+            classify_xattr_name("system.posix_acl_default.extra"),
             Ok(XattrNamespace::System)
         );
         assert_eq!(classify_xattr_name(""), Err(SyscallError::ERANGE));

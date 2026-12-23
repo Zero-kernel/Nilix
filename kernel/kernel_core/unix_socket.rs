@@ -1464,9 +1464,18 @@ impl UnixSocketState {
 // Global AF_UNIX Registry
 // ============================================================================
 
+/// An owning VFS inode reference with the filesystem-specific type erased.
+/// The socket registry only needs its lifetime.
+pub type SocketInodePin = Arc<dyn Send + Sync>;
+
+struct FsSocketBinding {
+    owner: u64,
+    _pin: SocketInodePin,
+}
+
 struct UnixSocketTable {
     sockets: AdmittedMap<u64, Arc<UnixSocketState>>,
-    fs_bindings: AdmittedMap<FsSocketKey, u64>,
+    fs_bindings: AdmittedMap<FsSocketKey, FsSocketBinding>,
     abstract_bindings: AdmittedMap<(cap::NamespaceId, UnixAbstractName), u64>,
 }
 
@@ -1690,14 +1699,23 @@ pub fn create_unix_socketpair(
 
 /// Bind an `AF_UNIX` socket to a filesystem `(dev, ino)` anchor.
 ///
-/// The caller has already created the `S_IFSOCK` VFS node and obtained its
-/// `FsSocketKey`.
+/// The caller holds the newly created inode through any rollback. The
+/// binding keeps its own reference until removal, even after unlink.
 pub fn bind_unix_pathname(
     sock: &Arc<UnixSocketState>,
     key: FsSocketKey,
     path: UnixPathBuf,
+    pin: &SocketInodePin,
 ) -> Result<(), SyscallError> {
     let mut table = UNIX_TABLE.write();
+    // Close removes the socket before draining its inner state.
+    if !table
+        .sockets
+        .get(&sock.id)
+        .is_some_and(|registered| Arc::ptr_eq(registered, sock))
+    {
+        return Err(SyscallError::EBADF);
+    }
     if table.fs_bindings.get(&key).is_some() {
         return Err(SyscallError::EADDRINUSE);
     }
@@ -1711,7 +1729,13 @@ pub fn bind_unix_pathname(
         }
         table
             .fs_bindings
-            .try_insert(key, sock.id)
+            .try_insert(
+                key,
+                FsSocketBinding {
+                    owner: sock.id,
+                    _pin: Arc::clone(pin),
+                },
+            )
             .map_err(|_| SyscallError::ENOMEM)?;
         inner.bound = UnixBoundAddr::Pathname { key, path };
         sock.lsm_local_hash
@@ -1787,7 +1811,7 @@ pub fn listen_unix(sock: &Arc<UnixSocketState>, backlog: u32) -> Result<(), Sysc
 /// Look up a bound `AF_UNIX` target socket by filesystem `(dev, ino)` key.
 pub fn lookup_unix_by_fs_key(key: FsSocketKey) -> Option<Arc<UnixSocketState>> {
     let table = UNIX_TABLE.read();
-    let id = *table.fs_bindings.get(&key)?;
+    let id = table.fs_bindings.get(&key)?.owner;
     table.sockets.get(&id).cloned()
 }
 
@@ -2121,6 +2145,7 @@ pub fn close_unix_socket(id: u64) {
 // Claim each socket by removing it before linking it. Duplicate closes can
 // never enqueue the same node twice. This path needs no heap allocation.
 fn enqueue_unix_close(id: u64, pending: &mut Option<Arc<UnixSocketState>>) {
+    let mut retired_binding = None;
     let Some(sock) = ({
         let mut table = UNIX_TABLE.write();
         let removed = table.sockets.remove(&id);
@@ -2128,8 +2153,12 @@ fn enqueue_unix_close(id: u64, pending: &mut Option<Arc<UnixSocketState>>) {
             let bound = s.inner.lock().bound;
             match bound {
                 UnixBoundAddr::Pathname { key, .. } => {
-                    if table.fs_bindings.get(&key).copied() == Some(id) {
-                        let _ = table.fs_bindings.remove(&key);
+                    if table
+                        .fs_bindings
+                        .get(&key)
+                        .is_some_and(|binding| binding.owner == id)
+                    {
+                        retired_binding = table.fs_bindings.remove(&key);
                     }
                 }
                 UnixBoundAddr::Abstract(name) => {
@@ -2155,6 +2184,9 @@ fn enqueue_unix_close(id: u64, pending: &mut Option<Arc<UnixSocketState>>) {
     sock.set_fast_bits(FAST_CLOSED | FAST_SHUT_RD | FAST_SHUT_WR);
     sock.inner.lock().close_next = pending.take();
     *pending = Some(sock);
+    // The final inode release may reap an orphan and perform journal I/O.
+    // The registry and socket locks must both be released first.
+    drop(retired_binding);
 }
 
 fn finish_unix_close(sock: Arc<UnixSocketState>, pending: &mut Option<Arc<UnixSocketState>>) {
@@ -4529,6 +4561,89 @@ mod tests {
         // Abstract bindings must auto-reclaim on close.
         assert!(lookup_unix_by_abstract(cap::NamespaceId(100), name).is_none());
         assert!(lookup_unix_by_abstract(cap::NamespaceId(101), name).is_none());
+    }
+
+    /// A descriptor that records where on the stack it is dropped.
+    struct StackProbe(Arc<Mutex<alloc::vec::Vec<usize>>>);
+
+    impl crate::process::FileOps for StackProbe {
+        fn clone_box(&self) -> Result<FileDescriptor, ()> {
+            Err(())
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+        fn type_name(&self) -> &'static str {
+            "StackProbe"
+        }
+    }
+
+    impl Drop for StackProbe {
+        fn drop(&mut self) {
+            let here = 0u8;
+            self.0
+                .lock()
+                .push(core::hint::black_box(&here) as *const u8 as usize);
+        }
+    }
+
+    #[test]
+    fn closing_a_deep_scm_rights_chain_uses_constant_stack() {
+        let _serial = RIGHTS_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = global_inflight_fd_count();
+        let cred = test_cred(99, 0, 0);
+        let file = |sock: &Arc<UnixSocketState>| {
+            let file = crate::syscall::UnixSocketFile::new_detached_with_sock(
+                sock.id,
+                Arc::downgrade(sock),
+            );
+            FileDescriptor::try_new(file, HeapClass::SocketObject).expect("desc")
+        };
+
+        // Each socket is referenced only by a descriptor in the next one's queue, and
+        // has a probe in its own. Few levels, as other tests share the heap budget.
+        const DEPTH: usize = 16;
+        let drops = Arc::new(Mutex::new(alloc::vec::Vec::new()));
+        let mut ids = alloc::vec::Vec::new();
+        let mut held: Option<(u64, FileDescriptor)> = None;
+        for _ in 0..DEPTH {
+            let (x, y) = create_unix_socketpair(
+                UnixSockType::Dgram,
+                cap::NamespaceId(0),
+                test_ctx(99),
+                cred,
+            )
+            .expect("pair");
+            let (x_file, y_file) = (file(&x), file(&y));
+            let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
+            let probe = FileDescriptor::try_new(StackProbe(drops.clone()), HeapClass::SocketObject)
+                .expect("probe");
+            let probe = InFlightFd::try_new(probe, None, None).expect("inflight");
+            assert!(rights.try_push(probe).is_ok());
+            if let Some((id, descriptor)) = held.take() {
+                let fd = InFlightFd::try_new(descriptor, None, Some(id)).expect("inflight");
+                assert!(rights.try_push(fd).is_ok());
+            }
+            send_unix_message(&y, None, payload(b"x"), rights, cred, Some(0)).expect("send");
+            drop(y_file);
+            assert!(get_unix_socket(y.id).is_none());
+            ids.push(x.id);
+            held = Some((x.id, x_file));
+        }
+        assert_eq!(global_inflight_fd_count(), before + 2 * DEPTH - 1);
+        assert!(drops.lock().is_empty());
+
+        drop(held);
+        assert_eq!(global_inflight_fd_count(), before);
+        assert!(ids.iter().all(|&id| get_unix_socket(id).is_none()));
+        let drops = drops.lock();
+        assert_eq!(drops.len(), DEPTH);
+        let used = drops.iter().max().unwrap() - drops.iter().min().unwrap();
+        assert!(used < 512, "{DEPTH} levels took {used} bytes of stack");
     }
 
     #[test]
