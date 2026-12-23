@@ -1388,8 +1388,8 @@ mod wrong_arguments_are_refused {
     const SIZE: &[usize] = &[CONSTANT];
     const NUMBER: &[usize] = &[RANGE, CONSTANT];
     /// Any claim but `NOT_INIT`.
-    const ANY: &[usize] = &[
-        RANGE, CONSTANT, STACK, CTX, MAP_VALUE, RINGBUF, MAP, 7, 8, 9,
+    const ANY_INIT: &[usize] = &[
+        CONSTANT, RANGE, STACK, CTX, MAP_VALUE, RINGBUF, MAP, 7, 8, 9,
     ];
     macro_rules! refused {
         ($($case:ident = $helper:ident($($sorts:expr),+);)+) => {$(
@@ -1406,7 +1406,7 @@ mod wrong_arguments_are_refused {
         map_delete = BPF_FUNC_MAP_DELETE_ELEM(&[MAP], &[STACK]);
         tail_call = BPF_FUNC_TAIL_CALL(&[CTX], &[MAP], NUMBER);
         get_current_comm = BPF_FUNC_GET_CURRENT_COMM(&[STACK], SIZE);
-        probe_read = BPF_FUNC_PROBE_READ(&[STACK, MAP_VALUE, RINGBUF], SIZE, ANY);
+        probe_read = BPF_FUNC_PROBE_READ(&[STACK, MAP_VALUE, RINGBUF], SIZE, ANY_INIT);
         redirect = BPF_FUNC_REDIRECT(NUMBER, NUMBER);
         redirect_map = BPF_FUNC_REDIRECT_MAP(&[MAP], NUMBER, NUMBER);
         ringbuf_output = BPF_FUNC_RINGBUF_OUTPUT(&[MAP], &[STACK], SIZE, NUMBER);

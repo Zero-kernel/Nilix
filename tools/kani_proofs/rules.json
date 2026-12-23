@@ -517,6 +517,13 @@
       "from": "if !can_write\n                                    || !matches!(\n                                        map_type,\n                                        BPF_MAP_TYPE_HASH\n                                            | BPF_MAP_TYPE_ARRAY\n",
       "to": "if !can_write\n                                    || !matches!(\n                                        map_type,\n                                        BPF_MAP_TYPE_HASH\n                                            | BPF_MAP_TYPE_DEVMAP\n                                            | BPF_MAP_TYPE_ARRAY\n",
       "caught_by": "ebpf::helper_calls_are_safe::map_update"
+    },
+    {
+      "bug": "a lookup in an interrupt records the size of the key for its value",
+      "file": "kernel_core/ebpf.rs",
+      "from": "slot.val_len = vsz as u16;",
+      "to": "slot.val_len = ksz as u16;",
+      "caught_by": "ebpf::helper_calls_are_safe::map_lookup_irq"
     }
   ]
 }

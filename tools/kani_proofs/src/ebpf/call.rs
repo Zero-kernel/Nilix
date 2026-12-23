@@ -362,7 +362,7 @@ impl<'a> BpfExecEnv<'a> {
             let slot = unsafe { &(*self.irq_scratch).lookup_slots[0] };
             return slot
                 .active
-                .then(|| (slot.val.as_ptr() as u64, slot.val.len()));
+                .then(|| (slot.val.as_ptr() as u64, usize::from(slot.val_len)));
         }
         let slot = self.lookup_slots.as_slice().last()?;
         Some((slot.val.0.as_ptr() as u64, slot.val.len()))
@@ -375,7 +375,7 @@ impl<'a> BpfExecEnv<'a> {
             let slot = unsafe { &(*self.irq_scratch).ringbuf_slots[0] };
             return slot
                 .active
-                .then(|| (slot.buf.as_ptr() as u64, slot.buf.len()));
+                .then(|| (slot.buf.as_ptr() as u64, usize::from(slot.len)));
         }
         let slot = self.ringbuf_slots.as_slice().last()?;
         Some((slot.buf.0.as_ptr() as u64, slot.buf.len()))
