@@ -32,6 +32,17 @@
       "fast_allow_bits_are_independent": [],
       "only_the_allow_action_allows": [],
       "data_loads_read_the_right_word": []
+    },
+    "ebpf": {
+      "number_claims_hold": ["add64", "add32", "sub64", "sub32", "mul64", "mul32", "div64", "div32", "or64", "or32", "and64", "and32", "lsh64", "lsh32", "rsh64", "rsh32", "neg64", "neg32", "mod64", "mod32", "xor64", "xor32", "mov64", "mov32", "arsh64", "arsh32", "end64", "end32"],
+      "pointer_claims_hold": ["stack", "ctx", "map_value", "ringbuf", "opaque"],
+      "other_pointer_arithmetic_is_refused": [],
+      "r10_is_read_only": [],
+      "branch_claims_hold": ["known_imm", "known_known", "known_range", "range_imm", "range_known", "range_range", "known_imm32", "known_known32", "known_range32", "range_imm32", "range_known32", "range_range32"],
+      "null_checks_are_exact": ["map_value_eq", "map_value_ne", "ringbuf_eq", "ringbuf_ne"],
+      "other_pointer_comparisons_are_refused": ["uninitialized", "stack", "ctx", "map_value", "ringbuf", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf"],
+      "checked_accesses_are_in_bounds": [],
+      "stack_reads_need_written_bytes": []
     }
   },
   "slow": ["seccomp::linux_fast_allow_agrees_for_four_instructions"],
@@ -210,6 +221,118 @@
       "from": "inner.slots.clear();\n                    inner.free.clear();",
       "to": "inner.slots.clear();",
       "caught_by": "cap::recycling_clears_the_table::none_free2"
+    },
+    {
+      "bug": "32-bit arithmetic keeps the lower bound of a 64-bit number",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let eff_umin = if is_64 || dst_umax <= full_max {",
+      "to": "let eff_umin = if true {",
+      "caught_by": "ebpf::number_claims_hold::add32"
+    },
+    {
+      "bug": "the interpreter shifts a negative 32-bit number as if it were positive",
+      "file": "kernel_core/ebpf.rs",
+      "from": "BPF_ARSH => ((lhs as i32).wrapping_shr(rhs & 31)) as u32,",
+      "to": "BPF_ARSH => lhs.wrapping_shr(rhs & 31),",
+      "caught_by": "ebpf::number_claims_hold::arsh32"
+    },
+    {
+      "bug": "a pointer may move past the top of the stack",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if new_off < -(BPF_STACK_SIZE as i32) || new_off > 0 {",
+      "to": "if new_off < -(BPF_STACK_SIZE as i32) || new_off > 8 {",
+      "caught_by": "ebpf::pointer_claims_hold::stack"
+    },
+    {
+      "bug": "subtracting from a pointer is tracked as adding to it",
+      "file": "kernel_core/ebpf.rs",
+      "from": "raw_delta.checked_neg().ok_or(SyscallError::EACCES)?",
+      "to": "raw_delta",
+      "caught_by": "ebpf::pointer_claims_hold::map_value"
+    },
+    {
+      "bug": "32-bit arithmetic on pointers is accepted",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !is_64 || !matches!(op, BPF_ADD | BPF_SUB) || const_delta.is_none() {",
+      "to": "if !matches!(op, BPF_ADD | BPF_SUB) || const_delta.is_none() {",
+      "caught_by": "ebpf::other_pointer_arithmetic_is_refused"
+    },
+    {
+      "bug": "a program may overwrite the frame pointer",
+      "file": "kernel_core/ebpf.rs",
+      "from": "\"ebpf: ALU write to read-only R10\\n\");\n                        return Err(SyscallError::EACCES);",
+      "to": "\"ebpf: ALU write to read-only R10\\n\");",
+      "caught_by": "ebpf::r10_is_read_only"
+    },
+    {
+      "bug": "a 32-bit comparison narrows a 64-bit range",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !is_64 && umax > u64::from(u32::MAX) {",
+      "to": "if false {",
+      "caught_by": "ebpf::branch_claims_hold::range_imm32"
+    },
+    {
+      "bug": "\"less or equal\" excludes the equal value",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let taken = mk(umin, umax.min(c));",
+      "to": "let taken = mk(umin, umax.min(c.saturating_sub(1)));",
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "moving a pointer makes a read-only map writable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "off: new_off,\n                                        can_write,\n",
+      "to": "off: new_off,\n                                        can_write: true,\n",
+      "caught_by": "ebpf::pointer_claims_hold::map_value"
+    },
+    {
+      "bug": "a jump compares with a negative constant as if it were positive",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm))",
+      "to": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm as u32))",
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "a null check makes the pointer usable on the wrong path",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if op == BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "to": "if op != BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "caught_by": "ebpf::null_checks_are_exact::map_value_eq"
+    },
+    {
+      "bug": "a null check of one ring buffer record makes all of them usable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if matches!(*r, RegState::PtrToRingbufMemOrNull { ref_id: id, .. } if id == ref_id)",
+      "to": "if matches!(*r, RegState::PtrToRingbufMemOrNull { .. })",
+      "caught_by": "ebpf::null_checks_are_exact::ringbuf_ne"
+    },
+    {
+      "bug": "a program may compare a pointer with a number",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !dst_state.is_scalar() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "to": "if false {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "caught_by": "ebpf::other_pointer_comparisons_are_refused::stack"
+    },
+    {
+      "bug": "an access may end one byte past its object",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if end > limit {",
+      "to": "if end > limit + 1 {",
+      "caught_by": "ebpf::checked_accesses_are_in_bounds"
+    },
+    {
+      "bug": "only half of the bytes of a stack read must be written",
+      "file": "kernel_core/ebpf.rs",
+      "from": "for byte_idx in start..(start + size) {\n            if ",
+      "to": "for byte_idx in start..(start + size / 2) {\n            if ",
+      "caught_by": "ebpf::stack_reads_need_written_bytes"
+    },
+    {
+      "bug": "the verifier assumes that multiplying cannot make a number larger",
+      "file": "kernel_core/ebpf.rs",
+      "from": "_ => RegState::scalar_range(0, full_max),\n                        }",
+      "to": "_ => RegState::scalar_range(0, eff_umax),\n                        }",
+      "caught_by": "ebpf::number_claims_hold::mul64"
     }
   ]
 }

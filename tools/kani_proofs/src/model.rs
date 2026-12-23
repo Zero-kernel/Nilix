@@ -184,6 +184,67 @@ pub mod mm {
     }
 }
 
+/// Multiplication, division and remainder where two pieces of code must agree,
+/// which are too costly to reason about exactly.
+///
+/// The result is arbitrary, but repeating the last operation on the same inputs
+/// repeats its result. A rule that holds for this holds for the real operation.
+pub mod agreed {
+    pub trait Word: Copy {
+        fn widen(self) -> u64;
+        fn cut(value: u64) -> Self;
+    }
+
+    impl Word for u32 {
+        fn widen(self) -> u64 {
+            u64::from(self)
+        }
+        fn cut(value: u64) -> Self {
+            value as u32
+        }
+    }
+
+    impl Word for u64 {
+        fn widen(self) -> u64 {
+            self
+        }
+        fn cut(value: u64) -> Self {
+            value
+        }
+    }
+
+    type Call = (char, usize, u64, u64);
+
+    // Only under Kani, where each proof runs alone on one thread.
+    static mut LAST: Option<(Call, u64)> = None;
+
+    fn result<W: Word>(op: char, a: W, b: W) -> W {
+        let call = (op, core::mem::size_of::<W>(), a.widen(), b.widen());
+        // SAFETY: single-threaded proof, see `LAST`.
+        let value = match unsafe { LAST } {
+            Some((last, value)) if last == call => value,
+            _ => kani::any(),
+        };
+        // SAFETY: single-threaded proof, see `LAST`.
+        unsafe { LAST = Some((call, value)) }
+        W::cut(value)
+    }
+
+    pub fn mul<W: Word>(a: W, b: W) -> W {
+        result('*', a, b)
+    }
+
+    pub fn div<W: Word>(a: W, b: W) -> W {
+        assert!(b.widen() != 0, "division by zero");
+        result('/', a, b)
+    }
+
+    pub fn rem<W: Word>(a: W, b: W) -> W {
+        assert!(b.widen() != 0, "remainder by zero");
+        result('%', a, b)
+    }
+}
+
 /// 32-bit multiplication, division and remainder in the Linux filter
 /// interpreter, which are too costly to reason about exactly.
 ///
