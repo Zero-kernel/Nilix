@@ -5297,29 +5297,69 @@ enum BindKind {
 /// Maximum sockets sharing a single `(net_ns_id, port)` via `SO_REUSEPORT`.
 const MAX_REUSEPORT_SLOTS: usize = 64;
 
-/// Additional socket sharing a `(net_ns_id, port)` slot under `SO_REUSEPORT`.
+/// Local IP address scope recorded on a `(net_ns_id, port)` binding member.
+///
+/// Stored alongside the socket `Weak` in `PortBinding` / `PortBindingEntry` so
+/// bind-time and listen-time conflict checks run atomically under the port-map
+/// lock without nesting `sock.meta` or observing pre-`bind_local` metadata.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoundLocalAddr {
+    Any,
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+impl BoundLocalAddr {
+    #[inline]
+    fn from_v4(ip: Ipv4Addr) -> Self {
+        if ip.is_unspecified() {
+            Self::Any
+        } else {
+            Self::V4(ip.0)
+        }
+    }
+
+    #[inline]
+    fn from_v6(ip: crate::ipv6::Ipv6Addr) -> Self {
+        if ip.is_unspecified() {
+            Self::Any
+        } else {
+            Self::V6(ip.0)
+        }
+    }
+
+    #[inline]
+    fn overlaps(self, other: Self) -> bool {
+        matches!((self, other), (Self::Any, _) | (_, Self::Any)) || self == other
+    }
+}
+
+/// Additional socket sharing a `(net_ns_id, port)` slot under `SO_REUSEPORT` or `SO_REUSEADDR`.
 struct PortBindingEntry {
     sock: SocketWeak,
     charged_cgroup: u64,
     kind: BindKind,
+    addr: BoundLocalAddr,
 }
 
 struct PortBinding {
     sock: SocketWeak,
     charged_cgroup: u64,
     kind: BindKind,
-    /// Additional `SO_REUSEPORT` sockets sharing this port.
+    addr: BoundLocalAddr,
+    /// Additional `SO_REUSEPORT` / `SO_REUSEADDR` sockets sharing this port.
     /// Allocates 0 heap bytes for normal exclusive bindings.
     peers: AdmittedVec<PortBindingEntry>,
 }
 
 impl PortBinding {
     #[inline]
-    fn new(sock: &SocketArc, charged_cgroup: u64, kind: BindKind) -> Self {
+    fn new(sock: &SocketArc, charged_cgroup: u64, kind: BindKind, addr: BoundLocalAddr) -> Self {
         Self {
             sock: Arc::downgrade(sock),
             charged_cgroup,
             kind,
+            addr,
             peers: AdmittedVec::new(HeapClass::SocketObject),
         }
     }
@@ -5352,6 +5392,7 @@ impl PortBinding {
                 self.sock = promoted.sock;
                 self.charged_cgroup = promoted.charged_cgroup;
                 self.kind = promoted.kind;
+                self.addr = promoted.addr;
                 true
             } else {
                 self.charged_cgroup = 0;
@@ -5364,92 +5405,163 @@ impl PortBinding {
 
     /// Only mapped host identities may share a binding. Namespace-local
     /// effective IDs cannot establish ownership between user namespaces.
-    fn all_live_match(&self, test: impl Fn(&SocketArc) -> bool) -> bool {
-        let check = |weak: &SocketWeak| {
+    fn all_live_match(&self, test: impl Fn(&SocketArc, BoundLocalAddr) -> bool) -> bool {
+        let check = |weak: &SocketWeak, addr: BoundLocalAddr| {
             weak.upgrade()
-                .is_none_or(|member| member.is_closed() || test(&member))
+                .is_none_or(|member| member.is_closed() || test(&member, addr))
         };
-        check(&self.sock) && self.peers.iter().all(|peer| check(&peer.sock))
+        check(&self.sock, self.addr) && self.peers.iter().all(|peer| check(&peer.sock, peer.addr))
     }
 
-    fn can_share_reuseport(&self, candidate: &SocketArc) -> bool {
+    fn member_addr(&self, ptr: *const SocketState) -> Option<BoundLocalAddr> {
+        if self.sock_ptr() == ptr {
+            Some(self.addr)
+        } else {
+            self.peers
+                .iter()
+                .find(|peer| peer.sock.as_ptr() == ptr)
+                .map(|peer| peer.addr)
+        }
+    }
+
+    fn can_share_reuseport(&self, candidate: &SocketArc, candidate_addr: BoundLocalAddr) -> bool {
         let Some(uid) = candidate.owner_host_uid() else {
             return false;
         };
         candidate.reuseport()
-            && self
-                .all_live_match(|member| member.reuseport() && member.owner_host_uid() == Some(uid))
-    }
-
-    /// UDP permits a connected peer and listener to share via REUSEADDR.
-    /// TCP permits REUSEADDR only before a listener has claimed the port.
-    fn can_share_bind(&self, candidate: &SocketArc) -> bool {
-        if self.can_share_reuseport(candidate) {
-            return true;
-        }
-        let Some(uid) = candidate.owner_host_uid() else {
-            return false;
-        };
-        candidate.reuseaddr()
-            && self.all_live_match(|member| {
-                member.reuseaddr()
-                    && member.owner_host_uid() == Some(uid)
-                    && !member.listen_claimed.load(Ordering::Acquire)
+            && self.all_live_match(|member, member_addr| {
+                member.owner_host_uid() == Some(uid)
+                    && if member_addr.overlaps(candidate_addr) {
+                        member.reuseport()
+                    } else {
+                        member.reuseport() || member.reuseaddr()
+                    }
             })
     }
 
-    /// Under the same port map lock as bind, recheck sockets that bound
-    /// before the first listen. Only a complete REUSEPORT group can have
-    /// more than one listener. Do not count this socket's dual-stack claim.
-    fn claim_listener(&self, candidate: &SocketArc) -> bool {
-        let ptr = Arc::as_ptr(candidate);
-        if self.sock_ptr() != ptr && !self.peers.iter().any(|peer| peer.sock.as_ptr() == ptr) {
+    /// UDP permits a connected peer and listener to share via REUSEADDR.
+    /// TCP permits REUSEADDR on overlapping local addresses only before a
+    /// listener has claimed an overlapping address on the port, while allowing
+    /// same-owner sockets with either reuse option on distinct specific local
+    /// addresses to bind and listen concurrently regardless of bind order.
+    fn can_share_bind(&self, candidate: &SocketArc, candidate_addr: BoundLocalAddr) -> bool {
+        let Some(uid) = candidate.owner_host_uid() else {
+            return false;
+        };
+        let cand_reuseport = candidate.reuseport();
+        let cand_reuseaddr = candidate.reuseaddr();
+        if !cand_reuseport && !cand_reuseaddr {
             return false;
         }
-        let first = self.all_live_match(|member| {
-            Arc::ptr_eq(member, candidate) || !member.listen_claimed.load(Ordering::Acquire)
+        self.all_live_match(|member, member_addr| {
+            if member.owner_host_uid() != Some(uid) {
+                return false;
+            }
+            if !member_addr.overlaps(candidate_addr) {
+                return member.reuseport() || member.reuseaddr();
+            }
+            (cand_reuseport && member.reuseport())
+                || (cand_reuseaddr
+                    && member.reuseaddr()
+                    && !member.listen_claimed.load(Ordering::Acquire))
+        })
+    }
+
+    /// Under the port map lock, check whether `candidate` may become a
+    /// listener without publishing `listen_claimed` yet. Only a complete
+    /// REUSEPORT group can have more than one listener on overlapping local
+    /// addresses.
+    fn can_claim_listener(&self, candidate: &SocketArc) -> bool {
+        let Some(candidate_addr) = self.member_addr(Arc::as_ptr(candidate)) else {
+            return false;
+        };
+        let first = self.all_live_match(|member, member_addr| {
+            Arc::ptr_eq(member, candidate)
+                || !member_addr.overlaps(candidate_addr)
+                || !member.listen_claimed.load(Ordering::Acquire)
         });
-        if !first && !self.can_share_reuseport(candidate) {
+        first || self.can_share_reuseport(candidate, candidate_addr)
+    }
+
+    /// Under the same port map lock as bind, recheck sockets that bound
+    /// before the first listen and publish `listen_claimed` on success.
+    fn claim_listener(&self, candidate: &SocketArc) -> bool {
+        if !self.can_claim_listener(candidate) {
             return false;
         }
         candidate.listen_claimed.store(true, Ordering::Release);
         true
     }
 
-    /// Append a `SO_REUSEPORT` peer with fallible admission.
-    fn try_add_peer(
-        &mut self,
-        sock: &SocketArc,
-        charged_cgroup: u64,
-        kind: BindKind,
-    ) -> Result<(), SocketError> {
+    /// Reserve space for one additional peer without publishing it yet.
+    fn reserve_peer(&mut self) -> Result<(), SocketError> {
         if 1 + self.peers.len() >= MAX_REUSEPORT_SLOTS {
             return Err(SocketError::PortInUse);
         }
         self.peers
             .ensure_capacity_for(1)
-            .map_err(|_| SocketError::NoMemory)?;
+            .map_err(|_| SocketError::NoMemory)
+    }
+
+    /// Publish a peer into capacity previously reserved by `reserve_peer`.
+    fn push_reserved_peer(
+        &mut self,
+        sock: &SocketArc,
+        charged_cgroup: u64,
+        kind: BindKind,
+        addr: BoundLocalAddr,
+    ) {
         let _ = self.peers.push_reserved(PortBindingEntry {
             sock: Arc::downgrade(sock),
             charged_cgroup,
             kind,
+            addr,
         });
+    }
+
+    /// Append a `SO_REUSEPORT` / `SO_REUSEADDR` peer with fallible admission.
+    fn try_add_peer(
+        &mut self,
+        sock: &SocketArc,
+        charged_cgroup: u64,
+        kind: BindKind,
+        addr: BoundLocalAddr,
+    ) -> Result<(), SocketError> {
+        self.reserve_peer()?;
+        self.push_reserved_peer(sock, charged_cgroup, kind, addr);
         Ok(())
     }
 
     /// Collect all live (upgraded, non-closed) sockets in this binding into a
     /// stack array without allocating. Returns the number of sockets written.
     fn collect_live(&self, out: &mut [Option<SocketArc>; MAX_REUSEPORT_SLOTS]) -> usize {
+        self.collect_live_matching(BoundLocalAddr::Any, out)
+    }
+
+    /// Collect live (upgraded, non-closed) sockets whose recorded
+    /// `BoundLocalAddr` overlaps `dst` without allocating. Filtering by the
+    /// map-stored address prevents a mid-bind socket (published before
+    /// `sock.bind_local*`) from matching traffic for a different local IP.
+    fn collect_live_matching(
+        &self,
+        dst: BoundLocalAddr,
+        out: &mut [Option<SocketArc>; MAX_REUSEPORT_SLOTS],
+    ) -> usize {
         let mut count = 0usize;
-        if let Some(s) = self.sock.upgrade() {
-            if !s.is_closed() && count < MAX_REUSEPORT_SLOTS {
-                out[count] = Some(s);
-                count += 1;
+        if self.addr.overlaps(dst) {
+            if let Some(s) = self.sock.upgrade() {
+                if !s.is_closed() && count < MAX_REUSEPORT_SLOTS {
+                    out[count] = Some(s);
+                    count += 1;
+                }
             }
         }
         for entry in self.peers.iter() {
             if count >= MAX_REUSEPORT_SLOTS {
                 break;
+            }
+            if !entry.addr.overlaps(dst) {
+                continue;
             }
             if let Some(s) = entry.sock.upgrade() {
                 if !s.is_closed() {
@@ -7093,6 +7205,7 @@ impl SocketTable {
                         pb.sock = promoted.sock;
                         pb.charged_cgroup = promoted.charged_cgroup;
                         pb.kind = promoted.kind;
+                        pb.addr = promoted.addr;
                         return (old_cgid != 0).then_some(old_cgid);
                     }
                     let removed = bindings.remove(&key);
@@ -7173,9 +7286,10 @@ impl SocketTable {
         sock: &SocketArc,
         new_cgid: u64,
         kind: BindKind,
+        addr: BoundLocalAddr,
     ) -> Result<InsertOutcome, SocketError> {
         let prev = bindings
-            .try_insert(key, PortBinding::new(sock, new_cgid, kind))
+            .try_insert(key, PortBinding::new(sock, new_cgid, kind, addr))
             .map_err(|_| SocketError::NoMemory)?;
         // Always refund the displaced charge; ptr identity is irrelevant.
         match prev {
@@ -7196,7 +7310,7 @@ impl SocketTable {
         new_cgid: u64,
         kind: BindKind,
     ) -> InsertOutcome {
-        Self::try_insert_binding_charged(bindings, key, sock, new_cgid, kind)
+        Self::try_insert_binding_charged(bindings, key, sock, new_cgid, kind, BoundLocalAddr::Any)
             .expect("R180-11 binding self-test admission")
     }
 
@@ -9608,10 +9722,25 @@ impl SocketTable {
         // transaction at a time.  The private helper prevents listen/send
         // auto-bind from recursively acquiring this non-reentrant lock.
         let _operation = self.lock_socket_operation(sock);
-        self.bind_udp_locked(sock, current, cap_id, ip, port, can_bind_privileged, policy)
+        self.bind_udp_locked(
+            sock,
+            current,
+            cap_id,
+            ip,
+            port,
+            can_bind_privileged,
+            policy,
+            false,
+        )
     }
 
     /// Bind implementation for callers already holding `sock.operation`.
+    ///
+    /// When `also_v6` is `true` (dual-stack `[::]` with `IPV6_V6ONLY=0`),
+    /// both `udp_bindings` and `v6_udp_bindings` are validated and committed
+    /// atomically under the fixed lock order `udp_bindings -> v6_udp_bindings`
+    /// so a failed dual-stack bind never exposes a provisional IPv4 peer.
+    #[allow(clippy::too_many_arguments)]
     fn bind_udp_locked(
         &self,
         sock: &SocketArc,
@@ -9621,6 +9750,7 @@ impl SocketTable {
         port: Option<u16>,
         can_bind_privileged: bool,
         policy: BindCharge,
+        also_v6: bool,
     ) -> Result<u16, SocketError> {
         // Validate socket type
         if sock.ty != SocketType::Dgram || sock.proto != SocketProtocol::Udp {
@@ -9677,6 +9807,13 @@ impl SocketTable {
                     .map_err(|_| SocketError::NoMemory)?;
             }
         }
+        if also_v6 {
+            let mut v6u = self.v6_udp_bindings.lock();
+            if !v6u.contains_key(&(sock.net_ns_id, chosen_port)) {
+                v6u.ensure_capacity_for(1)
+                    .map_err(|_| SocketError::NoMemory)?;
+            }
+        }
 
         // Resolve + charge the per-cgroup port budget
         // AFTER LSM admits and BEFORE taking the binding lock (lock-ordering:
@@ -9723,63 +9860,71 @@ impl SocketTable {
         // the L8 critical section, so the speculative charge can be rolled back
         // after the guard drops (cgroup uncharge under the binding lock is
         // forbidden by the lock-ordering invariant).
-        let mut port_in_use = false;
-        let mut evicted: Option<u64> = None;
-        let mut publication_error = None;
+        let mut evicted_v4: Option<u64> = None;
+        let mut evicted_v6: Option<u64> = None;
+        let mut publication_error: Option<SocketError> = None;
+        let bound_addr = BoundLocalAddr::from_v4(ip);
         {
             let mut bindings = self.udp_bindings.lock();
-            if let Some(pb) = bindings.get_mut(&binding_key) {
-                if pb.prune_dead(self) {
-                    if pb.can_share_bind(sock) {
-                        if let Err(err) = pb.try_add_peer(sock, charged_cgroup, policy.kind()) {
-                            if matches!(err, SocketError::PortInUse) {
-                                port_in_use = true;
-                            } else {
-                                publication_error = Some(err);
+            let mut v6_bindings = also_v6.then(|| self.v6_udp_bindings.lock());
+            match self.plan_binding_insert(&mut bindings, binding_key, sock, true, bound_addr) {
+                Ok(v4_plan) => {
+                    if let Some(v6u) = v6_bindings.as_mut() {
+                        match self.plan_binding_insert(
+                            v6u,
+                            binding_key,
+                            sock,
+                            true,
+                            BoundLocalAddr::Any,
+                        ) {
+                            Ok(v6_plan) => {
+                                evicted_v4 = Self::commit_binding_insert(
+                                    &mut bindings,
+                                    binding_key,
+                                    v4_plan,
+                                    sock,
+                                    charged_cgroup,
+                                    policy.kind(),
+                                    bound_addr,
+                                );
+                                evicted_v6 = Self::commit_binding_insert(
+                                    v6u,
+                                    binding_key,
+                                    v6_plan,
+                                    sock,
+                                    0,
+                                    BindKind::Ephemeral,
+                                    BoundLocalAddr::Any,
+                                );
                             }
+                            Err(err) => publication_error = Some(err),
                         }
                     } else {
-                        port_in_use = true;
-                    }
-                } else {
-                    match Self::try_insert_binding_charged(
-                        &mut bindings,
-                        binding_key,
-                        sock,
-                        charged_cgroup,
-                        policy.kind(),
-                    ) {
-                        Ok(InsertOutcome::DisplacedCharge(old)) => evicted = Some(old),
-                        Ok(InsertOutcome::FreshGrowth) => {}
-                        Err(error) => publication_error = Some(error),
+                        evicted_v4 = Self::commit_binding_insert(
+                            &mut bindings,
+                            binding_key,
+                            v4_plan,
+                            sock,
+                            charged_cgroup,
+                            policy.kind(),
+                            bound_addr,
+                        );
                     }
                 }
-            } else {
-                match Self::try_insert_binding_charged(
-                    &mut bindings,
-                    binding_key,
-                    sock,
-                    charged_cgroup,
-                    policy.kind(),
-                ) {
-                    Ok(InsertOutcome::DisplacedCharge(old)) => evicted = Some(old),
-                    Ok(InsertOutcome::FreshGrowth) => {}
-                    Err(error) => publication_error = Some(error),
-                }
+                Err(err) => publication_error = Some(err),
             }
         }
         // Enqueue any evicted stale charge (deferred; drained in process
         // ctx). Done after dropping the guard.
-        if let Some(old) = evicted {
+        if let Some(old) = evicted_v4 {
             self.enqueue_port_uncharge(old, 1);
         }
-        if port_in_use {
-            // Roll back the speculative charge (guard dropped above) —
-            // kind-agnostic: a failed explicit bind costs zero.
-            uncharge_port_cgroup(charged_cgroup, 1);
-            return Err(SocketError::PortInUse);
+        if let Some(old) = evicted_v6 {
+            self.enqueue_port_uncharge(old, 1);
         }
         if let Some(error) = publication_error {
+            // Roll back the speculative charge (guard dropped above) —
+            // kind-agnostic: a failed explicit bind costs zero.
             uncharge_port_cgroup(charged_cgroup, 1);
             return Err(error);
         }
@@ -9788,7 +9933,11 @@ impl SocketTable {
         self.pause_operation_commit_for_test(TEST_PAUSE_BIND_COMMIT);
 
         // Update socket state
-        sock.bind_local(ip, chosen_port);
+        if also_v6 {
+            sock.bind_local_v6(crate::ipv6::Ipv6Addr::UNSPECIFIED, chosen_port, true);
+        } else {
+            sock.bind_local(ip, chosen_port);
+        }
         self.bind_count.fetch_add(1, Ordering::Relaxed);
 
         Ok(chosen_port)
@@ -9879,15 +10028,81 @@ impl SocketTable {
             port,
             can_bind_privileged,
             policy,
+            false,
         )?;
         sock.bind_local(ip, chosen_port);
         self.bind_count.fetch_add(1, Ordering::Relaxed);
         Ok(chosen_port)
     }
 
+    /// Preflight a binding-map slot under its lock without publishing `sock`.
+    fn plan_binding_insert(
+        &self,
+        bindings: &mut AdmittedMap<(NamespaceId, u16), PortBinding>,
+        key: (NamespaceId, u16),
+        sock: &SocketArc,
+        allow_reuse: bool,
+        bound_addr: BoundLocalAddr,
+    ) -> Result<u8, SocketError> {
+        if let Some(pb) = bindings.get_mut(&key) {
+            if pb.prune_dead(self) {
+                if allow_reuse && pb.can_share_bind(sock, bound_addr) {
+                    pb.reserve_peer()?;
+                    Ok(1) // AddPeer
+                } else {
+                    Err(SocketError::PortInUse)
+                }
+            } else {
+                Ok(2) // ReplaceDead
+            }
+        } else {
+            bindings
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            Ok(3) // InsertNew
+        }
+    }
+
+    /// Commit a slot previously prepared by `plan_binding_insert` (infallible).
+    fn commit_binding_insert(
+        bindings: &mut AdmittedMap<(NamespaceId, u16), PortBinding>,
+        key: (NamespaceId, u16),
+        plan: u8,
+        sock: &SocketArc,
+        cgid: u64,
+        kind: BindKind,
+        bound_addr: BoundLocalAddr,
+    ) -> Option<u64> {
+        match plan {
+            1 => {
+                if let Some(pb) = bindings.get_mut(&key) {
+                    pb.push_reserved_peer(sock, cgid, kind, bound_addr);
+                }
+                None
+            }
+            2 => {
+                let prev = Self::remove_binding_charged(bindings, key, None);
+                let _ = bindings
+                    .insert_unique_reserved(key, PortBinding::new(sock, cgid, kind, bound_addr));
+                prev
+            }
+            _ => {
+                let _ = bindings
+                    .insert_unique_reserved(key, PortBinding::new(sock, cgid, kind, bound_addr));
+                None
+            }
+        }
+    }
+
     /// Register the port before publishing new metadata, or repair a retained
     /// local tuple after uncharged connection teardown. A repair must never
     /// join an unrelated binding, even when both sockets enabled reuse.
+    ///
+    /// When `also_v6` is `true` (dual-stack `[::]` with `IPV6_V6ONLY=0`),
+    /// both `tcp_bindings` and `v6_tcp_bindings` are validated and committed
+    /// atomically under the fixed lock order `tcp_bindings -> v6_tcp_bindings`
+    /// so a failed dual-stack bind never publishes a provisional IPv4 peer.
+    #[allow(clippy::too_many_arguments)]
     fn register_tcp_port_locked(
         &self,
         sock: &SocketArc,
@@ -9897,6 +10112,7 @@ impl SocketTable {
         port: Option<u16>,
         can_bind_privileged: bool,
         policy: BindCharge,
+        also_v6: bool,
     ) -> Result<u16, SocketError> {
         let allow_reuse = sock.local_port().is_none();
         // The charge policy must match the port-argument shape.
@@ -9935,6 +10151,13 @@ impl SocketTable {
                     .map_err(|_| SocketError::NoMemory)?;
             }
         }
+        if also_v6 {
+            let mut v6t = self.v6_tcp_bindings.lock();
+            if !v6t.contains_key(&(sock.net_ns_id, chosen_port)) {
+                v6t.ensure_capacity_for(1)
+                    .map_err(|_| SocketError::NoMemory)?;
+            }
+        }
 
         // Charge AFTER LSM, BEFORE the binding lock
         // (see bind_udp for the full ordering + UDP-EXPLICIT INVARIANT notes;
@@ -9961,60 +10184,74 @@ impl SocketTable {
         let binding_key = (sock.net_ns_id, chosen_port);
 
         // Register port binding (never return from inside the L8 section).
-        let mut port_in_use = false;
-        let mut evicted: Option<u64> = None;
-        let mut publication_error = None;
+        let mut evicted_v4: Option<u64> = None;
+        let mut evicted_v6: Option<u64> = None;
+        let mut publication_error: Option<SocketError> = None;
+        let bound_addr = BoundLocalAddr::from_v4(ip);
         {
             let mut bindings = self.tcp_bindings.lock();
-            if let Some(pb) = bindings.get_mut(&binding_key) {
-                if pb.prune_dead(self) {
-                    if allow_reuse && pb.can_share_bind(sock) {
-                        if let Err(err) = pb.try_add_peer(sock, charged_cgroup, policy.kind()) {
-                            if matches!(err, SocketError::PortInUse) {
-                                port_in_use = true;
-                            } else {
-                                publication_error = Some(err);
+            let mut v6_bindings = also_v6.then(|| self.v6_tcp_bindings.lock());
+            match self.plan_binding_insert(
+                &mut bindings,
+                binding_key,
+                sock,
+                allow_reuse,
+                bound_addr,
+            ) {
+                Ok(v4_plan) => {
+                    if let Some(v6t) = v6_bindings.as_mut() {
+                        match self.plan_binding_insert(
+                            v6t,
+                            binding_key,
+                            sock,
+                            allow_reuse,
+                            BoundLocalAddr::Any,
+                        ) {
+                            Ok(v6_plan) => {
+                                evicted_v4 = Self::commit_binding_insert(
+                                    &mut bindings,
+                                    binding_key,
+                                    v4_plan,
+                                    sock,
+                                    charged_cgroup,
+                                    policy.kind(),
+                                    bound_addr,
+                                );
+                                evicted_v6 = Self::commit_binding_insert(
+                                    v6t,
+                                    binding_key,
+                                    v6_plan,
+                                    sock,
+                                    0,
+                                    BindKind::Ephemeral,
+                                    BoundLocalAddr::Any,
+                                );
                             }
+                            Err(err) => publication_error = Some(err),
                         }
                     } else {
-                        port_in_use = true;
-                    }
-                } else {
-                    match Self::try_insert_binding_charged(
-                        &mut bindings,
-                        binding_key,
-                        sock,
-                        charged_cgroup,
-                        policy.kind(),
-                    ) {
-                        Ok(InsertOutcome::DisplacedCharge(old)) => evicted = Some(old),
-                        Ok(InsertOutcome::FreshGrowth) => {}
-                        Err(error) => publication_error = Some(error),
+                        evicted_v4 = Self::commit_binding_insert(
+                            &mut bindings,
+                            binding_key,
+                            v4_plan,
+                            sock,
+                            charged_cgroup,
+                            policy.kind(),
+                            bound_addr,
+                        );
                     }
                 }
-            } else {
-                match Self::try_insert_binding_charged(
-                    &mut bindings,
-                    binding_key,
-                    sock,
-                    charged_cgroup,
-                    policy.kind(),
-                ) {
-                    Ok(InsertOutcome::DisplacedCharge(old)) => evicted = Some(old),
-                    Ok(InsertOutcome::FreshGrowth) => {}
-                    Err(error) => publication_error = Some(error),
-                }
+                Err(err) => publication_error = Some(err),
             }
         }
-        if let Some(old) = evicted {
+        if let Some(old) = evicted_v4 {
             self.enqueue_port_uncharge(old, 1);
         }
-        if port_in_use {
-            // Kind-agnostic rollback — a failed explicit bind costs zero.
-            uncharge_port_cgroup(charged_cgroup, 1);
-            return Err(SocketError::PortInUse);
+        if let Some(old) = evicted_v6 {
+            self.enqueue_port_uncharge(old, 1);
         }
         if let Some(error) = publication_error {
+            // Kind-agnostic rollback — a failed explicit bind costs zero.
             uncharge_port_cgroup(charged_cgroup, 1);
             return Err(error);
         }
@@ -10179,10 +10416,13 @@ impl SocketTable {
         #[cfg(test)]
         self.pause_operation_commit_for_test(TEST_PAUSE_LISTEN_COMMIT);
 
-        // Serialize competing listeners with bind without nesting v4/v6
-        // map locks or acquiring a TCP lock under either. A failed second
-        // claim also releases the temporary first claim. No fallible
-        // operation remains after the claims succeed.
+        // Serialize competing listeners with bind without acquiring any TCP
+        // lock under a binding map. For dual-stack sockets, acquire
+        // `tcp_bindings` then `v6_tcp_bindings` in fixed order (never nested
+        // in reverse anywhere in `SocketTable`) so both families are validated
+        // atomically before publishing `listen_claimed` — a failed dual-stack
+        // claim cannot transiently reject a concurrent IPv4-only listener.
+        // No fallible operation remains after the claim succeeds.
         let key = (sock.net_ns_id, lport);
         let v4 = meta.local_ip.is_some();
         let v6 = !v4 || meta.ipv6_bound_v4;
@@ -10202,23 +10442,37 @@ impl SocketTable {
                 Some(lport),
                 can_bind_privileged,
                 BindCharge::Explicit,
+                false,
             )?;
         }
-        let claimed_v4 = !v4
-            || self
+        let claimed = match (v4, v6) {
+            (true, true) => {
+                let v4_bindings = self.tcp_bindings.lock();
+                let v6_bindings = self.v6_tcp_bindings.lock();
+                let ok = v4_bindings
+                    .get(&key)
+                    .is_some_and(|binding| binding.can_claim_listener(sock))
+                    && v6_bindings
+                        .get(&key)
+                        .is_some_and(|binding| binding.can_claim_listener(sock));
+                if ok {
+                    sock.listen_claimed.store(true, Ordering::Release);
+                }
+                ok
+            }
+            (true, false) => self
                 .tcp_bindings
                 .lock()
                 .get(&key)
-                .is_some_and(|binding| binding.claim_listener(sock));
-        let claimed = claimed_v4
-            && (!v6
-                || self
-                    .v6_tcp_bindings
-                    .lock()
-                    .get(&key)
-                    .is_some_and(|binding| binding.claim_listener(sock)));
+                .is_some_and(|binding| binding.claim_listener(sock)),
+            (false, true) => self
+                .v6_tcp_bindings
+                .lock()
+                .get(&key)
+                .is_some_and(|binding| binding.claim_listener(sock)),
+            (false, false) => false,
+        };
         if !claimed {
-            sock.listen_claimed.store(false, Ordering::Release);
             if repair {
                 let cgid = Self::remove_binding_charged(
                     &mut self.tcp_bindings.lock(),
@@ -10262,6 +10516,9 @@ impl SocketTable {
         let binding_key = (net_ns_id, local_port);
         let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
+        let dst_filter = dst_ip
+            .map(BoundLocalAddr::from_v4)
+            .unwrap_or(BoundLocalAddr::Any);
         let raw_count = {
             let mut bindings = self.tcp_bindings.lock();
             if let Some(pb) = bindings.get_mut(&binding_key) {
@@ -10269,7 +10526,7 @@ impl SocketTable {
                     let _ = bindings.remove(&binding_key);
                     0
                 } else {
-                    pb.collect_live(&mut live)
+                    pb.collect_live_matching(dst_filter, &mut live)
                 }
             } else {
                 0
@@ -10700,6 +10957,7 @@ impl SocketTable {
                     None,
                     false,
                     BindCharge::Ephemeral,
+                    false,
                 )?
             }
         };
@@ -11206,12 +11464,15 @@ impl SocketTable {
                         charged_cgroup == 0 || did_alloc,
                         "connect: non-zero speculative charge implies did_alloc"
                     );
+                    let bound_addr =
+                        BoundLocalAddr::from_v4(sock.local_ip().map(Ipv4Addr).unwrap_or(local_ip));
                     if let InsertOutcome::DisplacedCharge(old) = Self::try_insert_binding_charged(
                         &mut bindings,
                         binding_key,
                         sock,
                         charged_cgroup,
                         BindKind::Ephemeral,
+                        bound_addr,
                     )? {
                         self.enqueue_port_uncharge(old, 1);
                     }
@@ -12679,6 +12940,7 @@ impl SocketTable {
         let binding_key = (net_ns_id, dst_port);
         let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
+        let dst_filter = BoundLocalAddr::from_v4(dst_ip);
         let live_count = {
             let mut bindings = self.udp_bindings.lock();
             if let Some(pb) = bindings.get_mut(&binding_key) {
@@ -12686,7 +12948,7 @@ impl SocketTable {
                     let _ = bindings.remove(&binding_key);
                     0
                 } else {
-                    pb.collect_live(&mut live)
+                    pb.collect_live_matching(dst_filter, &mut live)
                 }
             } else {
                 0
@@ -12863,6 +13125,7 @@ impl SocketTable {
         let binding_key = (net_ns_id, dst_port);
         let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
+        let dst_filter = BoundLocalAddr::from_v4(dst_ip);
         let live_count = {
             let mut bindings = self.udp_bindings.lock();
             if let Some(pb) = bindings.get_mut(&binding_key) {
@@ -12870,7 +13133,7 @@ impl SocketTable {
                     let _ = bindings.remove(&binding_key);
                     0
                 } else {
-                    pb.collect_live(&mut live)
+                    pb.collect_live_matching(dst_filter, &mut live)
                 }
             } else {
                 0
@@ -21263,6 +21526,7 @@ impl SocketTable {
                 port,
                 can_bind_privileged,
                 policy,
+                false,
             );
         }
         if !self.is_bindable_ipv6(sock.net_ns_id, ip6) {
@@ -21274,8 +21538,9 @@ impl SocketTable {
 
         let dual_stack = ip6.is_unspecified() && !v6only;
         if dual_stack {
-            // Bind IPv4 side first (enforces LSM, privileged ports, cgroup port quota, and IPv4 collision).
-            let bound_port = self.bind_udp_locked(
+            // Atomically validate and commit both IPv4 and IPv6 UDP bindings
+            // under the fixed lock order `udp_bindings -> v6_udp_bindings`.
+            return self.bind_udp_locked(
                 sock,
                 current,
                 cap_id,
@@ -21283,76 +21548,8 @@ impl SocketTable {
                 port,
                 can_bind_privileged,
                 policy,
-            )?;
-            let key = (sock.net_ns_id, bound_port);
-            let displaced = {
-                let mut v6u = self.v6_udp_bindings.lock();
-                if let Some(pb) = v6u.get_mut(&key) {
-                    if pb.prune_dead(self) {
-                        if pb.can_share_bind(sock) {
-                            if let Err(err) = pb.try_add_peer(sock, 0, BindKind::Ephemeral) {
-                                drop(v6u);
-                                let cg = {
-                                    let mut v4u = self.udp_bindings.lock();
-                                    Self::remove_binding_charged(
-                                        &mut v4u,
-                                        key,
-                                        Some(Arc::as_ptr(sock)),
-                                    )
-                                };
-                                if let Some(c) = cg {
-                                    uncharge_port_cgroup(c, 1);
-                                }
-                                *sock.meta.lock() = SocketMeta::new();
-                                return Err(err);
-                            }
-                            None
-                        } else {
-                            drop(v6u);
-                            // Roll back IPv4 binding cleanly on IPv6 port conflict.
-                            let cg = {
-                                let mut v4u = self.udp_bindings.lock();
-                                Self::remove_binding_charged(&mut v4u, key, Some(Arc::as_ptr(sock)))
-                            };
-                            if let Some(c) = cg {
-                                uncharge_port_cgroup(c, 1);
-                            }
-                            *sock.meta.lock() = SocketMeta::new();
-                            return Err(SocketError::PortInUse);
-                        }
-                    } else {
-                        let prev = Self::remove_binding_charged(&mut v6u, key, None);
-                        let _ = v6u.insert_unique_reserved(
-                            key,
-                            PortBinding::new(sock, 0, BindKind::Ephemeral),
-                        );
-                        prev
-                    }
-                } else {
-                    if v6u.ensure_capacity_for(1).is_err() {
-                        drop(v6u);
-                        let cg = {
-                            let mut v4u = self.udp_bindings.lock();
-                            Self::remove_binding_charged(&mut v4u, key, Some(Arc::as_ptr(sock)))
-                        };
-                        if let Some(c) = cg {
-                            uncharge_port_cgroup(c, 1);
-                        }
-                        *sock.meta.lock() = SocketMeta::new();
-                        return Err(SocketError::NoMemory);
-                    }
-                    let _ = v6u.insert_unique_reserved(
-                        key,
-                        PortBinding::new(sock, 0, BindKind::Ephemeral),
-                    );
-                    None
-                }
-            };
-            if let Some(c) = displaced {
-                uncharge_port_cgroup(c, 1);
-            }
-            sock.bind_local_v6(ip6, bound_port, true);
-            return Ok(bound_port);
+                true,
+            );
         }
 
         // Pure IPv6 binding (::1, link-local, or :: with IPV6_V6ONLY=1):
@@ -21380,12 +21577,13 @@ impl SocketTable {
         };
 
         let key = (sock.net_ns_id, chosen_port);
+        let bound_addr = BoundLocalAddr::from_v6(ip6);
         let displaced = {
             let mut v6u = self.v6_udp_bindings.lock();
             if let Some(pb) = v6u.get_mut(&key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_bind(sock) {
-                        if let Err(err) = pb.try_add_peer(sock, cgid, kind) {
+                    if pb.can_share_bind(sock, bound_addr) {
+                        if let Err(err) = pb.try_add_peer(sock, cgid, kind, bound_addr) {
                             drop(v6u);
                             uncharge_port_cgroup(cgid, 1);
                             return Err(err);
@@ -21398,7 +21596,10 @@ impl SocketTable {
                     }
                 } else {
                     let prev = Self::remove_binding_charged(&mut v6u, key, None);
-                    let _ = v6u.insert_unique_reserved(key, PortBinding::new(sock, cgid, kind));
+                    let _ = v6u.insert_unique_reserved(
+                        key,
+                        PortBinding::new(sock, cgid, kind, bound_addr),
+                    );
                     prev
                 }
             } else {
@@ -21407,7 +21608,8 @@ impl SocketTable {
                     uncharge_port_cgroup(cgid, 1);
                     return Err(SocketError::NoMemory);
                 }
-                let _ = v6u.insert_unique_reserved(key, PortBinding::new(sock, cgid, kind));
+                let _ =
+                    v6u.insert_unique_reserved(key, PortBinding::new(sock, cgid, kind, bound_addr));
                 None
             }
         };
@@ -21477,7 +21679,10 @@ impl SocketTable {
 
         let dual_stack = ip6.is_unspecified() && !v6only;
         if dual_stack {
-            let bound_port = self.bind_tcp_locked(
+            if sock.has_deferred_tfo_connect() {
+                return Err(SocketError::AlreadyConnected);
+            }
+            let bound_port = self.register_tcp_port_locked(
                 sock,
                 current,
                 cap_id,
@@ -21485,74 +21690,10 @@ impl SocketTable {
                 port,
                 can_bind_privileged,
                 policy,
+                true,
             )?;
-            let key = (sock.net_ns_id, bound_port);
-            let displaced = {
-                let mut v6t = self.v6_tcp_bindings.lock();
-                if let Some(pb) = v6t.get_mut(&key) {
-                    if pb.prune_dead(self) {
-                        if pb.can_share_reuseport(sock) {
-                            if let Err(err) = pb.try_add_peer(sock, 0, BindKind::Ephemeral) {
-                                drop(v6t);
-                                let cg = {
-                                    let mut v4t = self.tcp_bindings.lock();
-                                    Self::remove_binding_charged(
-                                        &mut v4t,
-                                        key,
-                                        Some(Arc::as_ptr(sock)),
-                                    )
-                                };
-                                if let Some(c) = cg {
-                                    uncharge_port_cgroup(c, 1);
-                                }
-                                *sock.meta.lock() = SocketMeta::new();
-                                return Err(err);
-                            }
-                            None
-                        } else {
-                            drop(v6t);
-                            let cg = {
-                                let mut v4t = self.tcp_bindings.lock();
-                                Self::remove_binding_charged(&mut v4t, key, Some(Arc::as_ptr(sock)))
-                            };
-                            if let Some(c) = cg {
-                                uncharge_port_cgroup(c, 1);
-                            }
-                            *sock.meta.lock() = SocketMeta::new();
-                            return Err(SocketError::PortInUse);
-                        }
-                    } else {
-                        let prev = Self::remove_binding_charged(&mut v6t, key, None);
-                        let _ = v6t.insert_unique_reserved(
-                            key,
-                            PortBinding::new(sock, 0, BindKind::Ephemeral),
-                        );
-                        prev
-                    }
-                } else {
-                    if v6t.ensure_capacity_for(1).is_err() {
-                        drop(v6t);
-                        let cg = {
-                            let mut v4t = self.tcp_bindings.lock();
-                            Self::remove_binding_charged(&mut v4t, key, Some(Arc::as_ptr(sock)))
-                        };
-                        if let Some(c) = cg {
-                            uncharge_port_cgroup(c, 1);
-                        }
-                        *sock.meta.lock() = SocketMeta::new();
-                        return Err(SocketError::NoMemory);
-                    }
-                    let _ = v6t.insert_unique_reserved(
-                        key,
-                        PortBinding::new(sock, 0, BindKind::Ephemeral),
-                    );
-                    None
-                }
-            };
-            if let Some(c) = displaced {
-                uncharge_port_cgroup(c, 1);
-            }
             sock.bind_local_v6(ip6, bound_port, true);
+            self.bind_count.fetch_add(1, Ordering::Relaxed);
             return Ok(bound_port);
         }
 
@@ -21579,12 +21720,13 @@ impl SocketTable {
         };
 
         let key = (sock.net_ns_id, chosen_port);
+        let bound_addr = BoundLocalAddr::from_v6(ip6);
         let displaced = {
             let mut v6t = self.v6_tcp_bindings.lock();
             if let Some(pb) = v6t.get_mut(&key) {
                 if pb.prune_dead(self) {
-                    if pb.can_share_reuseport(sock) {
-                        if let Err(err) = pb.try_add_peer(sock, cgid, kind) {
+                    if pb.can_share_bind(sock, bound_addr) {
+                        if let Err(err) = pb.try_add_peer(sock, cgid, kind, bound_addr) {
                             drop(v6t);
                             uncharge_port_cgroup(cgid, 1);
                             return Err(err);
@@ -21597,7 +21739,10 @@ impl SocketTable {
                     }
                 } else {
                     let prev = Self::remove_binding_charged(&mut v6t, key, None);
-                    let _ = v6t.insert_unique_reserved(key, PortBinding::new(sock, cgid, kind));
+                    let _ = v6t.insert_unique_reserved(
+                        key,
+                        PortBinding::new(sock, cgid, kind, bound_addr),
+                    );
                     prev
                 }
             } else {
@@ -21606,7 +21751,8 @@ impl SocketTable {
                     uncharge_port_cgroup(cgid, 1);
                     return Err(SocketError::NoMemory);
                 }
-                let _ = v6t.insert_unique_reserved(key, PortBinding::new(sock, cgid, kind));
+                let _ =
+                    v6t.insert_unique_reserved(key, PortBinding::new(sock, cgid, kind, bound_addr));
                 None
             }
         };
@@ -21668,6 +21814,7 @@ impl SocketTable {
         let key = (net_ns_id, dst_port);
         let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
             [const { None }; MAX_REUSEPORT_SLOTS];
+        let dst_filter = BoundLocalAddr::from_v6(dst_ip6);
         let live_count = {
             let mut v6u = self.v6_udp_bindings.lock();
             if let Some(pb) = v6u.get_mut(&key) {
@@ -21675,7 +21822,7 @@ impl SocketTable {
                     let _ = v6u.remove(&key);
                     0
                 } else {
-                    pb.collect_live(&mut live)
+                    pb.collect_live_matching(dst_filter, &mut live)
                 }
             } else {
                 0
@@ -23084,6 +23231,7 @@ impl SocketTable {
             let listener = {
                 let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
                     [const { None }; MAX_REUSEPORT_SLOTS];
+                let dst_filter = BoundLocalAddr::from_v6(dst_ip6);
                 let live_count = {
                     let mut v6t = self.v6_tcp_bindings.lock();
                     if let Some(pb) = v6t.get_mut(&(net_ns_id, header.dst_port)) {
@@ -23091,7 +23239,7 @@ impl SocketTable {
                             let _ = v6t.remove(&(net_ns_id, header.dst_port));
                             0
                         } else {
-                            pb.collect_live(&mut live)
+                            pb.collect_live_matching(dst_filter, &mut live)
                         }
                     } else {
                         0
@@ -25823,7 +25971,7 @@ mod tests {
             assert!(bindings
                 .insert_unique_reserved(
                     (namespace, port),
-                    PortBinding::new(&sock, 0, BindKind::Ephemeral),
+                    PortBinding::new(&sock, 0, BindKind::Ephemeral, BoundLocalAddr::Any),
                 )
                 .is_ok());
         }
@@ -27413,6 +27561,361 @@ mod tests {
                     table.close(sock.id);
                 }
             }
+        }
+
+        // Same-owner SO_REUSEADDR TCP listeners on distinct specific IPv4
+        // addresses may bind and listen concurrently, while an overlapping
+        // wildcard (0.0.0.0) listener still conflicts with a specific IP.
+        {
+            let port = port + 3;
+            let make_ra = |uid: u32, lbl: SocketLabel| {
+                let sock = table.create_tcp_socket(lbl, ns).unwrap();
+                sock.set_owner_host_uid(Some(uid));
+                sock.set_reuseaddr(true);
+                sock
+            };
+            let lo = make_ra(1000, lbl1000);
+            let eth = make_ra(1000, lbl1000);
+            let wild = make_ra(1000, lbl1000);
+            let foreign = make_ra(2000, lbl2000);
+
+            assert_eq!(
+                table.bind_tcp(
+                    &lo,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.listen(&lo, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            // Distinct specific IP with same owner + SO_REUSEADDR succeeds even after lo listens.
+            assert_eq!(
+                table.bind_tcp(
+                    &eth,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(10, 0, 0, 1),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.listen(&eth, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            // Wildcard overlaps active specific listeners -> rejected.
+            assert_eq!(
+                table.bind_tcp(
+                    &wild,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Err(SocketError::PortInUse)
+            );
+            // Different host owner still rejected even on a distinct specific IP.
+            assert_eq!(
+                table.bind_tcp(
+                    &foreign,
+                    &uid2000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(10, 0, 0, 2),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Err(SocketError::PortInUse)
+            );
+            // Closing primary promotes peer with its specific BoundLocalAddr preserved:
+            // binding a duplicate on eth's IP (10.0.0.1) is rejected, while 127.0.0.1 succeeds.
+            table.close(lo.id);
+            let dup_eth = make_ra(1000, lbl1000);
+            assert_eq!(
+                table.bind_tcp(
+                    &dup_eth,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(10, 0, 0, 1),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Err(SocketError::PortInUse)
+            );
+            let rebind_lo = make_ra(1000, lbl1000);
+            assert_eq!(
+                table.bind_tcp(
+                    &rebind_lo,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.listen(&rebind_lo, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            for sock in [eth, wild, foreign, dup_eth, rebind_lo] {
+                if !sock.is_closed() {
+                    table.close(sock.id);
+                }
+            }
+        }
+
+        // Pre-bind wildcard + specific IPv4 under SO_REUSEADDR: only one may listen.
+        {
+            let port = port + 4;
+            let make_ra = || {
+                let sock = table.create_tcp_socket(lbl1000, ns).unwrap();
+                sock.set_owner_host_uid(Some(1000));
+                sock.set_reuseaddr(true);
+                sock
+            };
+            let wild = make_ra();
+            let lo = make_ra();
+            assert_eq!(
+                table.bind_tcp(
+                    &wild,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.bind_tcp(
+                    &lo,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.listen(&wild, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            assert_eq!(
+                table.listen(&lo, &uid1000, CapId::INVALID, 8, false),
+                Err(SocketError::PortInUse)
+            );
+            table.close(wild.id);
+            table.close(lo.id);
+        }
+
+        // Pure IPv6 TCP SO_REUSEADDR obeys the same overlap rules (including
+        // distinct specific IPv6 addresses and wildcard-vs-loopback conflict).
+        {
+            let port = port + 5;
+            let make_v6 = || {
+                let sock = table
+                    .create_tcp_socket_in_domain(SocketDomain::Inet6, lbl1000, ns)
+                    .unwrap();
+                sock.set_owner_host_uid(Some(1000));
+                sock.set_ipv6_v6only(true);
+                sock.set_reuseaddr(true);
+                sock
+            };
+            let v6_lo = make_v6();
+            let v6_wild = make_v6();
+            assert_eq!(
+                table.bind_tcp_v6(
+                    &v6_lo,
+                    &uid1000,
+                    CapId::INVALID,
+                    crate::ipv6::Ipv6Addr::LOOPBACK,
+                    Some(port),
+                    false,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.bind_tcp_v6(
+                    &v6_wild,
+                    &uid1000,
+                    CapId::INVALID,
+                    crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.listen(&v6_lo, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            assert_eq!(
+                table.listen(&v6_wild, &uid1000, CapId::INVALID, 8, false),
+                Err(SocketError::PortInUse)
+            );
+            table.close(v6_lo.id);
+            table.close(v6_wild.id);
+
+            // Distinct specific IPv6 addresses do not block each other's listen claim.
+            let v6_a = make_v6();
+            let v6_b = make_v6();
+            let addr_a = BoundLocalAddr::from_v6(crate::ipv6::Ipv6Addr::LOOPBACK);
+            let addr_b = BoundLocalAddr::from_v6(crate::ipv6::Ipv6Addr([
+                0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            ]));
+            let mut pb = PortBinding::new(&v6_a, 0, BindKind::Explicit, addr_a);
+            assert!(pb.claim_listener(&v6_a));
+            assert!(pb.can_share_bind(&v6_b, addr_b));
+            assert!(pb
+                .try_add_peer(&v6_b, 0, BindKind::Explicit, addr_b)
+                .is_ok());
+            assert!(pb.claim_listener(&v6_b));
+            assert!(!pb.can_share_bind(&v6_b, BoundLocalAddr::Any));
+            table.close(v6_a.id);
+            table.close(v6_b.id);
+        }
+
+        // Mixed SO_REUSEADDR-only and SO_REUSEPORT-only on distinct specific
+        // addresses must be order-independent for the same host owner.
+        for (offset, reuseport_first) in [(6, false), (7, true)] {
+            let port = port + offset;
+            let s_a = table.create_tcp_socket(lbl1000, ns).unwrap();
+            let s_b = table.create_tcp_socket(lbl1000, ns).unwrap();
+            s_a.set_owner_host_uid(Some(1000));
+            s_b.set_owner_host_uid(Some(1000));
+            if reuseport_first {
+                s_a.set_reuseport(true);
+                s_b.set_reuseaddr(true);
+            } else {
+                s_a.set_reuseaddr(true);
+                s_b.set_reuseport(true);
+            }
+            assert_eq!(
+                table.bind_tcp(
+                    &s_a,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.bind_tcp(
+                    &s_b,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::new(10, 0, 0, 1),
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.listen(&s_a, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            assert_eq!(
+                table.listen(&s_b, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            table.close(s_a.id);
+            table.close(s_b.id);
+        }
+
+        // Dual-stack listen() failing on an active IPv6-only listener must not
+        // transiently block a concurrent IPv4-only listener on the same port.
+        {
+            let port = port + 8;
+            let v6_only = table
+                .create_tcp_socket_in_domain(SocketDomain::Inet6, lbl1000, ns)
+                .unwrap();
+            v6_only.set_owner_host_uid(Some(1000));
+            v6_only.set_ipv6_v6only(true);
+            v6_only.set_reuseaddr(true);
+            let dual = table
+                .create_tcp_socket_in_domain(SocketDomain::Inet6, lbl1000, ns)
+                .unwrap();
+            dual.set_owner_host_uid(Some(1000));
+            dual.set_ipv6_v6only(false);
+            dual.set_reuseaddr(true);
+            let v4_only = table.create_tcp_socket(lbl1000, ns).unwrap();
+            v4_only.set_owner_host_uid(Some(1000));
+            v4_only.set_reuseaddr(true);
+
+            assert_eq!(
+                table.bind_tcp_v6(
+                    &v6_only,
+                    &uid1000,
+                    CapId::INVALID,
+                    crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.bind_tcp_v6(
+                    &dual,
+                    &uid1000,
+                    CapId::INVALID,
+                    crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.bind_tcp(
+                    &v4_only,
+                    &uid1000,
+                    CapId::INVALID,
+                    Ipv4Addr::UNSPECIFIED,
+                    Some(port),
+                    false,
+                    BindCharge::Explicit,
+                ),
+                Ok(port)
+            );
+            assert_eq!(
+                table.listen(&v6_only, &uid1000, CapId::INVALID, 8, false),
+                Ok(())
+            );
+            let barrier = Barrier::new(2);
+            let (dual_res, v4_res) = thread::scope(|scope| {
+                let d = scope.spawn(|| {
+                    barrier.wait();
+                    table.listen(&dual, &uid1000, CapId::INVALID, 8, false)
+                });
+                barrier.wait();
+                let v4 = table.listen(&v4_only, &uid1000, CapId::INVALID, 8, false);
+                (d.join().unwrap(), v4)
+            });
+            assert_eq!(dual_res, Err(SocketError::PortInUse));
+            assert_eq!(v4_res, Ok(()));
+            table.close(v6_only.id);
+            table.close(dual.id);
+            table.close(v4_only.id);
         }
     }
 
@@ -30291,7 +30794,7 @@ mod tests {
             assert!(v4b
                 .insert_unique_reserved(
                     (ns_reuse, 40_000),
-                    PortBinding::new(&ds_sock, 42, BindKind::Explicit),
+                    PortBinding::new(&ds_sock, 42, BindKind::Explicit, BoundLocalAddr::Any),
                 )
                 .is_ok());
         }
@@ -30301,7 +30804,7 @@ mod tests {
             assert!(v6b
                 .insert_unique_reserved(
                     (ns_reuse, 40_000),
-                    PortBinding::new(&ds_sock, 0, BindKind::Ephemeral),
+                    PortBinding::new(&ds_sock, 0, BindKind::Ephemeral, BoundLocalAddr::Any),
                 )
                 .is_ok());
         }
