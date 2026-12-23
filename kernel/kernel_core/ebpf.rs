@@ -3109,12 +3109,14 @@ impl<'a> BpfExecEnv<'a> {
             }) else {
                 return 0;
             };
-            let slot = &mut lookup_slots[free];
-            slot.key[..ksz].copy_from_slice(key_slice);
-            slot.val[..vsz].fill(0);
-            if !map.lookup_copy_cpu_irq(&slot.key[..ksz], self.cpu_id, &mut slot.val[..vsz]) {
+            let mut val_copy = [0u8; BPF_IRQ_MAX_VAL_SIZE];
+            val_copy[..vsz].fill(0);
+            if !map.lookup_copy_cpu_irq(key_slice, self.cpu_id, &mut val_copy[..vsz]) {
                 return 0;
             }
+            let slot = &mut lookup_slots[free];
+            slot.key[..ksz].copy_from_slice(key_slice);
+            slot.val[..vsz].clone_from_slice(&val_copy[..vsz]);
             slot.map_idx = map_idx;
             slot.map_id = map_id;
             slot.cpu_id = self.cpu_id;
@@ -6223,6 +6225,14 @@ mod tests {
             unsafe { old.write_unaligned(77) };
             // SAFETY: as above.
             assert_eq!(unsafe { other.read_unaligned() }, 22);
+
+            // A failed refresh of the retired slot must not clobber the
+            // retained pointer's bytes before returning null.
+            assert_eq!(a.delete_key(&1u32.to_ne_bytes()), 0);
+            assert!(env.lookup(0, 1).is_null());
+            // SAFETY: as above.
+            assert_eq!(unsafe { old.read_unaligned() }, 77);
+            a.set(1, 99);
 
             // The same entry gets its buffer back, with the current value.
             assert_eq!(env.lookup(0, 1), old);
