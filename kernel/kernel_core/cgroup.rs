@@ -1335,6 +1335,67 @@ pub fn nice_from_cpu_weight(weight: u32) -> i32 {
 /// Fast-path count of currently frozen cgroups (`0` => zero overhead on scheduler hot path).
 static ANY_CGROUP_FROZEN: AtomicU32 = AtomicU32::new(0);
 
+/// Fast-path count of cgroups with a finite `cpu.max` configured (`0` => zero
+/// lock/registry overhead on tick charging and scheduler throttle probes).
+static ACTIVE_CPU_QUOTA_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Monotonic generation bumped whenever any cgroup's `cpu.weight` changes or a
+/// cgroup is deleted, validating the lock-free hierarchical weight cache.
+static CGROUP_WEIGHT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+const CGROUP_WEIGHT_CACHE_SLOTS: usize = 256;
+const CGROUP_WEIGHT_GEN24_MASK: u64 = 0x00FF_FFFF;
+const CGROUP_WEIGHT_ID24_LIMIT: u64 = 1u64 << 24;
+
+/// Lock-free direct-mapped hierarchical `cpu.weight` scale cache (`cgroup_id < 2^24`).
+///
+/// Each entry packs `(generation_24 << 40) | (cgroup_id_24 << 16) | (scale_16 & 0xFFFF)`.
+/// Readers validate the upper 48-bit `(generation_24, cgroup_id_24)` tag atomically,
+/// so `set_limit(cpu_weight)` and `delete_cgroup` invalidate every cached entry in
+/// one atomic increment without locking or zeroing, and racing stale writers can
+/// never poison a newer generation.
+static CGROUP_WEIGHT_SCALE_CACHE: [AtomicU64; CGROUP_WEIGHT_CACHE_SLOTS] =
+    [const { AtomicU64::new(0) }; CGROUP_WEIGHT_CACHE_SLOTS];
+
+#[cfg(test)]
+mod hotpath_test_counters {
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static REGISTRY_READS: Cell<u64> = const { Cell::new(0) };
+        static QUOTA_LOCKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn inc_registry_reads() {
+        REGISTRY_READS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn inc_quota_locks() {
+        QUOTA_LOCKS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn registry_reads() -> u64 {
+        REGISTRY_READS.with(|c| c.get())
+    }
+
+    pub(super) fn quota_locks() -> u64 {
+        QUOTA_LOCKS.with(|c| c.get())
+    }
+}
+
+/// Returns the current cgroup hierarchical `cpu.weight` cache generation.
+#[inline]
+pub fn cpu_weight_generation() -> u64 {
+    CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_cpu_weight_generation() {
+    // lint-fetch-add: allow (monotonic cgroup weight cache generation)
+    CGROUP_WEIGHT_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -2007,8 +2068,21 @@ struct CpuQuotaState {
     /// updates, and `cpu.stat` reads. Always acquired with IRQs disabled (or
     /// via `try_lock()` in IRQ/scheduler context); never nests any other lock.
     inner: Mutex<CpuQuotaInner>,
-    /// Lock-free mirror of `inner.throttled_until_ns` for contended scheduler probes.
+    /// Lock-free mirror of `inner.configured_max_ns.is_some()` so unlimited
+    /// nodes skip both `limits.try_lock()` and `inner.try_lock()` on hot paths.
+    has_finite_limit: AtomicBool,
+    /// Lock-free mirror of `inner.throttled_until_ns` for lock-free scheduler probes.
     cached_throttled_until_ns: AtomicU64,
+}
+
+impl Drop for CpuQuotaState {
+    fn drop(&mut self) {
+        if self.has_finite_limit.swap(false, Ordering::AcqRel) {
+            let _ = ACTIVE_CPU_QUOTA_COUNT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+        }
+    }
 }
 
 #[inline]
@@ -2028,8 +2102,32 @@ impl CpuQuotaState {
     const fn new() -> Self {
         Self {
             inner: Mutex::new(CpuQuotaInner::new()),
+            has_finite_limit: AtomicBool::new(false),
             cached_throttled_until_ns: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn has_finite_limit(&self) -> bool {
+        self.has_finite_limit.load(Ordering::Acquire)
+    }
+
+    /// Clear any active quota registration on cgroup deletion.
+    fn clear_on_delete(&self) {
+        with_quota_irq_lock(|| {
+            let mut inner = self.inner.lock();
+            inner.configured_max_ns = None;
+            inner.throttled_until_ns = 0;
+            inner.throttled_start_ns = 0;
+            inner.throttled_in_period = false;
+            self.cached_throttled_until_ns.store(0, Ordering::Release);
+            if self.has_finite_limit.swap(false, Ordering::AcqRel) {
+                let _ =
+                    ACTIVE_CPU_QUOTA_COUNT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                        Some(v.saturating_sub(1))
+                    });
+            }
+        });
     }
 
     /// Synchronize configured `(max_us, period_us)` from `set_limit` under IRQ-off
@@ -2045,10 +2143,24 @@ impl CpuQuotaState {
                 inner.finalize_throttle_segment(now_ns);
                 inner.throttled_in_period = false;
                 self.cached_throttled_until_ns.store(0, Ordering::Release);
+                if self.has_finite_limit.swap(false, Ordering::AcqRel) {
+                    let _ = ACTIVE_CPU_QUOTA_COUNT.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
                 was_throttled
             } else {
                 let new_max_ns = max_us.saturating_mul(1_000);
                 inner.configured_max_ns = Some(new_max_ns);
+                if !self.has_finite_limit.swap(true, Ordering::AcqRel) {
+                    let _ = ACTIVE_CPU_QUOTA_COUNT.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                        |v| Some(v.saturating_add(1)),
+                    );
+                }
                 if inner.throttled_until_ns != 0 && inner.period_usage_ns <= new_max_ns {
                     inner.finalize_throttle_segment(now_ns);
                     inner.throttled_in_period = false;
@@ -2130,9 +2242,26 @@ impl CpuQuotaState {
         })
     }
 
-    /// IRQ-safe non-blocking throttle check (`try_lock` with lock-free mirror fallback).
+    /// IRQ-safe non-blocking throttle check.
+    ///
+    /// Reads lock-free mirrors (`has_finite_limit`, `cached_throttled_until_ns`)
+    /// first so unthrottled nodes and still-active throttle windows take ZERO
+    /// locks. Only acquires `inner.try_lock()` once a throttle deadline has
+    /// elapsed and the quota window must be refreshed.
     #[inline]
     fn try_check_throttled(&self, now_ns: u64) -> Option<u64> {
+        if !self.has_finite_limit.load(Ordering::Acquire) {
+            return None;
+        }
+        let cached_until = self.cached_throttled_until_ns.load(Ordering::Acquire);
+        if cached_until == 0 {
+            return None;
+        }
+        if now_ns < cached_until {
+            return Some(cached_until);
+        }
+        #[cfg(test)]
+        hotpath_test_counters::inc_quota_locks();
         if let Some(mut inner) = self.inner.try_lock() {
             let Some(_max_ns) = inner.configured_max_ns else {
                 self.cached_throttled_until_ns.store(0, Ordering::Release);
@@ -3672,6 +3801,7 @@ impl CgroupNode {
             if let Some(v) = updated.cpu_weight {
                 limits.cpu_weight = Some(v);
                 self.cpu_weight_atomic.store(v, Ordering::Release);
+                bump_cpu_weight_generation();
             }
             if let Some(v) = updated.cpu_max {
                 limits.cpu_max = Some(v);
@@ -4688,6 +4818,8 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
             });
         }
     }
+    node.cpu_quota.clear_on_delete();
+    bump_cpu_weight_generation();
     drop(retired_children);
     drop(retired_registry);
     drop(removed);
@@ -5138,16 +5270,32 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
     if cgroup_id == 0 {
         return 100;
     }
-    let Some(origin) = try_lookup_cgroup(cgroup_id) else {
+    let cacheable = cgroup_id < CGROUP_WEIGHT_ID24_LIMIT;
+    let cache_idx = (cgroup_id as usize) & (CGROUP_WEIGHT_CACHE_SLOTS - 1);
+    let gen_before = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire) & CGROUP_WEIGHT_GEN24_MASK;
+    if cacheable && gen_before != 0 {
+        let expected_tag = (gen_before << 40) | (cgroup_id << 16);
+        let packed = CGROUP_WEIGHT_SCALE_CACHE[cache_idx].load(Ordering::Acquire);
+        if (packed & !0xFFFF) == expected_tag {
+            return (packed & 0xFFFF) as u64;
+        }
+    }
+    #[cfg(test)]
+    hotpath_test_counters::inc_registry_reads();
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        return 100;
+    };
+    let Some(origin) = registry.get(&cgroup_id) else {
         return 100;
     };
     // Dyadic fixed-point `(mant * 2^exp2)` avoids `u128` overflow across
     // `MAX_CGROUP_DEPTH = 32` without floating-point instructions or premature
-    // clamping on deep hierarchies.
+    // clamping on deep hierarchies. Walk borrowed `&CgroupNode` references under
+    // the held registry read guard to avoid `Arc::clone` / `Weak::upgrade` churn.
     let mut mant: u128 = 100u128 << 50;
     let mut exp2: i32 = -50;
     let mut depth: u32 = 0;
-    let mut cursor = Some(origin);
+    let mut cursor: Option<&CgroupNode> = Some(&**origin);
     while let Some(cgroup) = cursor {
         if cgroup.depth > 0 && cgroup.controllers.contains(CgroupControllers::CPU) {
             let w = cgroup
@@ -5169,20 +5317,33 @@ pub fn effective_cpu_weight_scale(cgroup_id: CgroupId) -> u64 {
             break;
         }
         depth = depth.saturating_add(1);
-        cursor = cgroup.parent();
+        cursor = match cgroup.parent_id {
+            Some(0) => Some(&ROOT_CGROUP),
+            Some(pid) => registry.get(&pid).map(|arc| &**arc),
+            None => None,
+        };
     }
-    if exp2 >= 64 {
-        return 10_000;
-    }
-    if exp2 <= -64 || mant == 0 {
-        return 1;
-    }
-    let scaled = if exp2 >= 0 {
-        mant.checked_shl(exp2 as u32).unwrap_or(u128::MAX)
+    drop(registry);
+    let scale = if exp2 >= 64 {
+        10_000
+    } else if exp2 <= -64 || mant == 0 {
+        1
     } else {
-        mant >> ((-exp2) as u32)
+        let scaled = if exp2 >= 0 {
+            mant.checked_shl(exp2 as u32).unwrap_or(u128::MAX)
+        } else {
+            mant >> ((-exp2) as u32)
+        };
+        scaled.clamp(1, 10_000) as u64
     };
-    scaled.clamp(1, 10_000) as u64
+    if cacheable && gen_before != 0 {
+        let gen_after = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire) & CGROUP_WEIGHT_GEN24_MASK;
+        if gen_after == gen_before {
+            let packed = (gen_before << 40) | (cgroup_id << 16) | (scale & 0xFFFF);
+            CGROUP_WEIGHT_SCALE_CACHE[cache_idx].store(packed, Ordering::Release);
+        }
+    }
+    scale
 }
 
 /// Checks if a task can be forked based on cgroup pids.max limit.
@@ -6998,6 +7159,14 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         return CpuQuotaStatus::Allowed;
     }
 
+    // Global lock-free fast path (sched-4): when no cgroup on the host has a
+    // finite `cpu.max` and none is frozen, skip registry and node locks entirely.
+    if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
+        && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
+    {
+        return CpuQuotaStatus::Unlimited;
+    }
+
     // Fast path for root cgroup (id=0): borrow `&ROOT_CGROUP` directly without
     // touching `CGROUP_REGISTRY` or cloning/dropping any `CgroupArc`.
     if cgroup_id == 0 {
@@ -7008,6 +7177,8 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
     // across the entire IRQ-context quota walk so every `&CgroupNode` stays
     // pinned in the registry with ZERO `Arc::clone`, `Weak::upgrade`, or
     // `CgroupArc::drop` (avoiding `CgroupArcAllocator::deallocate` in ISR).
+    #[cfg(test)]
+    hotpath_test_counters::inc_registry_reads();
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
         return CpuQuotaStatus::ContentionDeferred(
             now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
@@ -7033,12 +7204,13 @@ fn charge_cpu_quota_borrowed(
     delta_ns: u64,
     now_ns: u64,
 ) -> CpuQuotaStatus {
-    // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
-    // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —
-    // IRQ context, no heap, zero `CgroupArc` refcount mutations.
+    // Phase B: collect the quota-bearing chain and detect hierarchical freeze
+    // using lock-free atomic mirrors (`has_finite_limit` / `frozen`) BEFORE any
+    // accumulation or mutex acquisition. Fixed-size stack storage — IRQ context,
+    // no heap, zero `limits.try_lock()`, zero `CgroupArc` refcount mutations.
     let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
     let mut is_frozen = false;
-    let mut chain: [Option<(&CgroupNode, u64, u64)>; (MAX_CGROUP_DEPTH as usize) + 1] =
+    let mut chain: [Option<&CgroupNode>; (MAX_CGROUP_DEPTH as usize) + 1] =
         [None; (MAX_CGROUP_DEPTH as usize) + 1];
     let mut chain_len: usize = 0;
     {
@@ -7048,25 +7220,11 @@ fn charge_cpu_quota_borrowed(
             if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
                 is_frozen = true;
             }
-            if cgroup.controllers.contains(CgroupControllers::CPU) {
-                // IRQ-safe: try_lock (R83-5 fail-direction now lives in the
-                // ContentionDeferred contract — the caller preempts AND defers
-                // the delta instead of dropping it).
-                let cpu_max = match cgroup.limits.try_lock() {
-                    Some(limits) => limits.cpu_max,
-                    None => {
-                        return CpuQuotaStatus::ContentionDeferred(
-                            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
-                        );
-                    }
-                };
-                if let Some((max_us, period_us)) = cpu_max {
-                    // u64::MAX means "max" (no quota) - mirrors Linux semantics
-                    if max_us != u64::MAX {
-                        chain[chain_len] = Some((cgroup, max_us, period_us));
-                        chain_len += 1;
-                    }
-                }
+            if cgroup.controllers.contains(CgroupControllers::CPU)
+                && cgroup.cpu_quota.has_finite_limit()
+            {
+                chain[chain_len] = Some(cgroup);
+                chain_len += 1;
             }
             if depth >= MAX_CGROUP_DEPTH {
                 break;
@@ -7094,9 +7252,11 @@ fn charge_cpu_quota_borrowed(
     let mut guards: [Option<spin::MutexGuard<'_, CpuQuotaInner>>; (MAX_CGROUP_DEPTH as usize) + 1] =
         core::array::from_fn(|_| None);
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let Some((cgroup, _max_us, _period_us)) = slot else {
+        let Some(cgroup) = slot else {
             continue;
         };
+        #[cfg(test)]
+        hotpath_test_counters::inc_quota_locks();
         match cgroup.cpu_quota.inner.try_lock() {
             Some(g) => guards[idx] = Some(g),
             None => {
@@ -7110,8 +7270,7 @@ fn charge_cpu_quota_borrowed(
 
     let mut overall_throttle_until: u64 = 0;
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let (Some((cgroup, _max_us, _period_us)), Some(inner)) = (slot, guards[idx].as_mut())
-        else {
+        let (Some(cgroup), Some(inner)) = (slot, guards[idx].as_mut()) else {
             continue;
         };
         let until = cgroup
@@ -7146,12 +7305,12 @@ fn charge_cpu_quota_borrowed(
 
 #[cfg(test)]
 fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
-    // Phase B: collect the quota-bearing chain, detect hierarchical freeze, and
-    // snapshot every cpu.max BEFORE any accumulation. Fixed-size stack storage —
-    // IRQ context, no heap. Slots [0..chain_len) are Some.
+    // Phase B: collect the quota-bearing chain and detect hierarchical freeze
+    // using lock-free atomic mirrors (`has_finite_limit` / `frozen`) BEFORE any
+    // accumulation or mutex acquisition.
     let any_frozen = ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0;
     let mut is_frozen = false;
-    let mut chain: [Option<(CgroupArc, u64, u64)>; (MAX_CGROUP_DEPTH as usize) + 1] =
+    let mut chain: [Option<CgroupArc>; (MAX_CGROUP_DEPTH as usize) + 1] =
         core::array::from_fn(|_| None);
     let mut chain_len: usize = 0;
     {
@@ -7161,25 +7320,11 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
             if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
                 is_frozen = true;
             }
-            if cgroup.controllers.contains(CgroupControllers::CPU) {
-                // IRQ-safe: try_lock (R83-5 fail-direction now lives in the
-                // ContentionDeferred contract — the caller preempts AND defers
-                // the delta instead of dropping it).
-                let cpu_max = match cgroup.limits.try_lock() {
-                    Some(limits) => limits.cpu_max,
-                    None => {
-                        return CpuQuotaStatus::ContentionDeferred(
-                            now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
-                        );
-                    }
-                };
-                if let Some((max_us, period_us)) = cpu_max {
-                    // u64::MAX means "max" (no quota) - mirrors Linux semantics
-                    if max_us != u64::MAX {
-                        chain[chain_len] = Some((cgroup.clone(), max_us, period_us));
-                        chain_len += 1;
-                    }
-                }
+            if cgroup.controllers.contains(CgroupControllers::CPU)
+                && cgroup.cpu_quota.has_finite_limit()
+            {
+                chain[chain_len] = Some(cgroup.clone());
+                chain_len += 1;
             }
             if depth >= MAX_CGROUP_DEPTH {
                 break;
@@ -7203,7 +7348,7 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
     let mut guards: [Option<spin::MutexGuard<'_, CpuQuotaInner>>; (MAX_CGROUP_DEPTH as usize) + 1] =
         core::array::from_fn(|_| None);
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let Some((cgroup, _max_us, _period_us)) = slot else {
+        let Some(cgroup) = slot else {
             continue;
         };
         match cgroup.cpu_quota.inner.try_lock() {
@@ -7219,8 +7364,7 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
 
     let mut overall_throttle_until: u64 = 0;
     for (idx, slot) in chain.iter().take(chain_len).enumerate() {
-        let (Some((cgroup, _max_us, _period_us)), Some(inner)) = (slot, guards[idx].as_mut())
-        else {
+        let (Some(cgroup), Some(inner)) = (slot, guards[idx].as_mut()) else {
             continue;
         };
         let until = cgroup
@@ -7314,35 +7458,52 @@ fn try_cpu_quota_is_throttled_for_cpu(
     note_cpu: Option<usize>,
     any_frozen: bool,
 ) -> Result<Option<u64>, ()> {
-    let mut cursor = if cgroup_id == 0 {
-        Some(ROOT_CGROUP.clone())
-    } else {
-        CGROUP_REGISTRY
-            .try_read()
-            .ok_or(())?
-            .get(&cgroup_id)
-            .cloned()
-    };
+    // Global lock-free fast path (sched-4): when no cgroup has a finite
+    // `cpu.max` and none is frozen, zero locks and zero refcount touches.
+    if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0 && !any_frozen {
+        return Ok(None);
+    }
 
-    let mut depth: u32 = 0;
     let mut is_frozen = false;
     let mut finite_until: u64 = 0;
 
-    while let Some(cgroup) = cursor {
-        if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
+    if cgroup_id == 0 {
+        // Borrow `&ROOT_CGROUP` directly without `Arc::clone` or registry lock.
+        if any_frozen && ROOT_CGROUP.frozen.load(Ordering::Acquire) {
             is_frozen = true;
         }
-        if cgroup.controllers.contains(CgroupControllers::CPU) {
-            if let Some(until) = cgroup.cpu_quota.try_check_throttled(now_ns) {
+        if ROOT_CGROUP.controllers.contains(CgroupControllers::CPU) {
+            if let Some(until) = ROOT_CGROUP.cpu_quota.try_check_throttled(now_ns) {
                 finite_until = finite_until.max(until);
             }
         }
+    } else {
+        #[cfg(test)]
+        hotpath_test_counters::inc_registry_reads();
+        let registry = CGROUP_REGISTRY.try_read().ok_or(())?;
+        let mut cursor: Option<&CgroupNode> = registry.get(&cgroup_id).map(|arc| &**arc);
+        let mut depth: u32 = 0;
 
-        if depth >= MAX_CGROUP_DEPTH {
-            break;
+        while let Some(cgroup) = cursor {
+            if any_frozen && cgroup.frozen.load(Ordering::Acquire) {
+                is_frozen = true;
+            }
+            if cgroup.controllers.contains(CgroupControllers::CPU) {
+                if let Some(until) = cgroup.cpu_quota.try_check_throttled(now_ns) {
+                    finite_until = finite_until.max(until);
+                }
+            }
+
+            if depth >= MAX_CGROUP_DEPTH {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            cursor = match cgroup.parent_id {
+                Some(0) => Some(&ROOT_CGROUP),
+                Some(pid) => registry.get(&pid).map(|arc| &**arc),
+                None => None,
+            };
         }
-        depth = depth.saturating_add(1);
-        cursor = cgroup.parent();
     }
 
     Ok(if finite_until != 0 {
@@ -10472,15 +10633,9 @@ mod cgroup_limit_tests {
         assert_eq!(status, expected);
         assert_usage(0);
 
-        // Phase B: hold the ancestor limits lock. Invoke the real post-lookup
-        // path so an unrelated registry writer cannot satisfy this assertion.
-        let status = {
-            let _limits = parent.limits.lock();
-            charge_cpu_quota_for_origin(child.clone(), delta, now)
-        };
-        assert_eq!(status, expected);
-        assert_usage(0);
-
+        // Phase B (sched-4): holding an ancestor `limits` lock no longer stalls
+        // tick quota charging because `has_finite_limit` is mirrored atomically
+        // and `CpuQuotaInner` holds the authoritative quota parameters.
         // Phase C: the child quota lock is acquired before the parent lock;
         // failure to acquire the latter must not partially charge the child.
         let status = {
@@ -10490,8 +10645,12 @@ mod cgroup_limit_tests {
         assert_eq!(status, expected);
         assert_usage(0);
 
-        // The deferred delta must land exactly once at both hierarchy levels.
-        let status = charge_with_retry(child.id(), delta, now);
+        // The deferred delta must land exactly once at both hierarchy levels,
+        // even while an ancestor `limits` mutex is held concurrently.
+        let status = {
+            let _limits = parent.limits.lock();
+            charge_cpu_quota_for_origin(child.clone(), delta, now)
+        };
         assert_eq!(status, CpuQuotaStatus::Allowed);
         assert_usage(delta);
 
@@ -11051,17 +11210,136 @@ mod cgroup_limit_tests {
         for node in &chain {
             node.cpu_weight_atomic.store(10_000, Ordering::Release);
         }
+        bump_cpu_weight_generation();
         assert_eq!(weight_scale_with_retry(leaf_id), 10_000);
 
         // Set all 32 levels to min weight (1): must saturate cleanly to 1.
         for node in &chain {
             node.cpu_weight_atomic.store(1, Ordering::Release);
         }
+        bump_cpu_weight_generation();
         assert_eq!(weight_scale_with_retry(leaf_id), 1);
 
         while let Some(node) = chain.pop() {
             delete_cgroup(node.id()).expect("delete deep cgroup");
         }
+    }
+
+    #[test]
+    fn sched4_unlimited_charge_and_root_throttle_probes_take_no_global_locks() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        let unlimited_child =
+            create_cgroup(0, CgroupControllers::CPU).expect("create unlimited child");
+        let limited_sibling =
+            create_cgroup(0, CgroupControllers::CPU).expect("create limited sibling");
+        limited_sibling
+            .set_limit(CgroupLimits {
+                cpu_max: Some((20_000, 100_000)),
+                ..Default::default()
+            })
+            .expect("arm finite quota on unrelated sibling");
+
+        // Holding ROOT_CGROUP.limits (and child.limits) while charging a task with
+        // no cpu.max in its chain must return Unlimited, never ContentionDeferred.
+        {
+            let _root_limits = ROOT_CGROUP.limits.lock();
+            let _child_limits = unlimited_child.limits.lock();
+            assert_eq!(
+                charge_cpu_quota(0, 1_000_000, 10_000_000),
+                CpuQuotaStatus::Unlimited
+            );
+            assert_eq!(
+                charge_cpu_quota(unlimited_child.id(), 1_000_000, 10_000_000),
+                CpuQuotaStatus::Unlimited
+            );
+        }
+
+        // Probing 16 root-cgroup candidates must take zero CGROUP_REGISTRY reads
+        // and zero CpuQuotaInner locks even while an unrelated sibling has an
+        // active cpu.max.
+        let reg_before = hotpath_test_counters::registry_reads();
+        let quota_before = hotpath_test_counters::quota_locks();
+        for _ in 0..16 {
+            assert_eq!(cpu_quota_is_throttled_for_cpu(0, 10_000_000, None), None);
+            assert_eq!(effective_cpu_weight_scale(0), 100);
+        }
+        assert_eq!(
+            hotpath_test_counters::registry_reads(),
+            reg_before,
+            "root cgroup scheduler probes must not touch CGROUP_REGISTRY"
+        );
+        assert_eq!(
+            hotpath_test_counters::quota_locks(),
+            quota_before,
+            "root cgroup scheduler probes must not acquire CpuQuotaInner"
+        );
+
+        delete_cgroup(limited_sibling.id()).expect("delete limited sibling");
+        delete_cgroup(unlimited_child.id()).expect("delete unlimited child");
+    }
+
+    #[test]
+    fn sched4_weight_generation_caches_hierarchical_weight_in_pcb() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        let parent = create_cgroup(0, CgroupControllers::CPU).expect("create weight parent");
+        let child =
+            create_cgroup(parent.id(), CgroupControllers::CPU).expect("create weight child");
+        parent
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(200),
+                ..Default::default()
+            })
+            .expect("set parent weight");
+        child
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(150),
+                ..Default::default()
+            })
+            .expect("set child weight");
+
+        let mut proc = crate::process::Process::new(9001, 1, alloc::string::String::from("w"), 120);
+        proc.cgroup_id = child.id();
+        proc.refresh_eevdf_weight();
+        let initial_weight = proc.eevdf.weight;
+        assert_eq!(
+            initial_weight,
+            crate::sched_policy::effective_fair_weight(0, 0, 300)
+        );
+
+        // Subsequent scheduling candidate refreshes must hit the PCB cache with
+        // zero CGROUP_REGISTRY read-lock acquisitions.
+        let reg_before = hotpath_test_counters::registry_reads();
+        for _ in 0..16 {
+            proc.refresh_eevdf_weight();
+        }
+        assert_eq!(
+            hotpath_test_counters::registry_reads(),
+            reg_before,
+            "cached refresh_eevdf_weight must not re-walk CGROUP_REGISTRY"
+        );
+
+        // Updating an ancestor's cpu.weight bumps CGROUP_WEIGHT_GENERATION and
+        // invalidates the PCB cache automatically.
+        parent
+            .set_limit(CgroupLimits {
+                cpu_weight: Some(400),
+                ..Default::default()
+            })
+            .expect("bump parent weight");
+        proc.refresh_eevdf_weight();
+        assert_eq!(
+            proc.eevdf.weight,
+            crate::sched_policy::effective_fair_weight(0, 0, 600)
+        );
+
+        delete_cgroup(child.id()).expect("delete weight child");
+        delete_cgroup(parent.id()).expect("delete weight parent");
     }
 
     #[test]
