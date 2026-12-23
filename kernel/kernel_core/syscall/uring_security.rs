@@ -10117,6 +10117,40 @@ pub struct LandlockPathRule {
     pub(super) _inode: Arc<dyn core::any::Any + Send + Sync>,
 }
 
+impl LandlockPathRule {
+    #[inline]
+    pub fn new(
+        dev: u64,
+        ino: u64,
+        generation: u64,
+        allowed_access: u64,
+        inode: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Self {
+        Self {
+            dev,
+            ino,
+            generation,
+            allowed_access,
+            _inode: inode,
+        }
+    }
+}
+
+/// Compact per-(inode, layer) rule entry stored in sorted
+/// `(dev, ino, generation, layer_idx)` order inside a [`LandlockDomain`].
+///
+/// All 15 Landlock ABI v4 filesystem rights fit in `u16`, keeping each entry to
+/// 32 bytes (~128 KiB for the worst-case 16 × 256 = 4,096 rules) while letting
+/// each ancestor visit perform a single `O(log R)` binary search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergedLandlockFsRule {
+    pub dev: u64,
+    pub ino: u64,
+    pub generation: u64,
+    pub access: u16,
+    pub layer_idx: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LandlockNetRule {
     pub port: u16,
@@ -10132,13 +10166,40 @@ pub struct LandlockLayer {
     pub net_rules: mm::AdmittedVec<LandlockNetRule>,
 }
 
+/// Lightweight immutable identity node for `LandlockDomain::is_same_or_ancestor`
+/// so superseded parent domains can release their merged FS rule tables.
+#[derive(Debug)]
+struct LandlockDomainId {
+    parent: Option<Arc<LandlockDomainId>>,
+}
+
+/// Shared chain keeping rule-referenced inodes pinned for the lifetime of a
+/// domain and its descendants.
+#[derive(Debug)]
+struct LandlockPinNode {
+    parent: Option<Arc<LandlockPinNode>>,
+    _inodes: mm::AdmittedVec<Arc<dyn core::any::Any + Send + Sync>>,
+}
+
+/// Shared chain of active network-restriction layers.
+#[derive(Debug)]
+struct LandlockNetNode {
+    parent: Option<Arc<LandlockNetNode>>,
+    handled_access_net: u64,
+    net_rules: mm::AdmittedVec<LandlockNetRule>,
+}
+
 /// Process-attached immutable Landlock domain (stack of up to 16 layers, inherited on fork/clone/exec).
 #[derive(Debug)]
 pub struct LandlockDomain {
-    pub parent: Option<Arc<LandlockDomain>>,
+    id: Arc<LandlockDomainId>,
     pub depth: u8,
-    pub layer: LandlockLayer,
     tracks_fs: bool,
+    fs_handled: [u64; LANDLOCK_MAX_LAYERS],
+    fs_layer_count: u8,
+    merged_fs_rules: mm::AdmittedVec<MergedLandlockFsRule>,
+    net_layers: Option<Arc<LandlockNetNode>>,
+    _pin_chain: Option<Arc<LandlockPinNode>>,
 }
 
 #[cfg(test)]
@@ -10183,37 +10244,175 @@ impl LandlockDomain {
     /// Ptrace authority follows domain identity, including network-only layers.
     /// Restriction only adds immutable descendants. Equal rulesets installed
     /// independently create distinct domains and confer no tracing authority.
-    pub fn is_same_or_ancestor(tracer: Option<&Arc<Self>>, mut target: Option<&Arc<Self>>) -> bool {
+    pub fn is_same_or_ancestor(tracer: Option<&Arc<Self>>, target: Option<&Arc<Self>>) -> bool {
         let Some(tracer) = tracer else {
             return true;
         };
-        while let Some(domain) = target {
-            if Arc::ptr_eq(tracer, domain) {
+        let mut cur = target.map(|d| &d.id);
+        while let Some(id) = cur {
+            if Arc::ptr_eq(&tracer.id, id) {
                 return true;
             }
-            target = domain.parent.as_ref();
+            cur = id.parent.as_ref();
         }
         false
     }
 
-    /// Construct a new immutable Landlock domain layer, updating the global
-    /// active-FS-domain counter when `layer.handled_access_fs != 0`.
+    /// Construct a new immutable Landlock domain layer, merging all active
+    /// filesystem rules into one `(dev, ino, generation, layer_idx)`-sorted
+    /// compact table for `O(log R)` ancestor lookups and updating the global
+    /// active-FS-domain counter when any layer restricts filesystem access.
     pub fn try_new(
         parent: Option<Arc<LandlockDomain>>,
         depth: u8,
-        layer: LandlockLayer,
+        mut layer: LandlockLayer,
     ) -> Result<Arc<Self>, ()> {
-        let tracks_fs = layer.handled_access_fs != 0;
+        let id = Arc::try_new(LandlockDomainId {
+            parent: parent.as_ref().map(|p| Arc::clone(&p.id)),
+        })
+        .map_err(|_| ())?;
+
+        let layer_tracks_fs = layer.handled_access_fs != 0;
+
+        let (fs_handled, fs_layer_count, merged_fs_rules, pin_chain) = if !layer_tracks_fs {
+            if let Some(ref p) = parent {
+                let copied = mm::AdmittedVec::try_copy_from_slice(
+                    mm::HeapClass::CoreProcess,
+                    p.merged_fs_rules.as_slice(),
+                )
+                .map_err(|_| ())?;
+                (p.fs_handled, p.fs_layer_count, copied, p._pin_chain.clone())
+            } else {
+                (
+                    [0u64; LANDLOCK_MAX_LAYERS],
+                    0u8,
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    None,
+                )
+            }
+        } else {
+            let (mut handled, parent_count, parent_rules, parent_pins) = if let Some(ref p) = parent
+            {
+                (
+                    p.fs_handled,
+                    p.fs_layer_count as usize,
+                    p.merged_fs_rules.as_slice(),
+                    p._pin_chain.clone(),
+                )
+            } else {
+                ([0u64; LANDLOCK_MAX_LAYERS], 0usize, &[][..], None)
+            };
+            if parent_count >= LANDLOCK_MAX_LAYERS {
+                return Err(());
+            }
+            handled[parent_count] = layer.handled_access_fs;
+            let new_layer_idx = parent_count as u8;
+
+            layer
+                .path_rules
+                .as_mut_slice()
+                .sort_unstable_by_key(|r| (r.dev, r.ino, r.generation));
+
+            let mut pins = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            pins.try_reserve(layer.path_rules.len()).map_err(|_| ())?;
+            for r in layer.path_rules.as_slice() {
+                pins.try_push(Arc::clone(&r._inode)).map_err(|_| ())?;
+            }
+            let new_pin_chain = if pins.is_empty() {
+                parent_pins
+            } else {
+                Some(
+                    Arc::try_new(LandlockPinNode {
+                        parent: parent_pins,
+                        _inodes: pins,
+                    })
+                    .map_err(|_| ())?,
+                )
+            };
+
+            let new_rules = layer.path_rules.as_slice();
+            let mut merged = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            merged
+                .try_reserve(parent_rules.len().saturating_add(new_rules.len()))
+                .map_err(|_| ())?;
+
+            let mut pi = 0usize;
+            let mut ni = 0usize;
+            while pi < parent_rules.len() || ni < new_rules.len() {
+                let p_key = parent_rules
+                    .get(pi)
+                    .map(|r| (r.dev, r.ino, r.generation, r.layer_idx));
+                let n_key = new_rules
+                    .get(ni)
+                    .map(|r| (r.dev, r.ino, r.generation, new_layer_idx));
+
+                match (p_key, n_key) {
+                    (Some(pk), Some(nk)) if pk < nk => {
+                        merged.try_push(parent_rules[pi]).map_err(|_| ())?;
+                        pi += 1;
+                    }
+                    (_, Some(nk)) => {
+                        let mut acc = 0u64;
+                        while ni < new_rules.len()
+                            && (
+                                new_rules[ni].dev,
+                                new_rules[ni].ino,
+                                new_rules[ni].generation,
+                            ) == (nk.0, nk.1, nk.2)
+                        {
+                            acc |= new_rules[ni].allowed_access;
+                            ni += 1;
+                        }
+                        merged
+                            .try_push(MergedLandlockFsRule {
+                                dev: nk.0,
+                                ino: nk.1,
+                                generation: nk.2,
+                                access: (acc & LANDLOCK_ACCESS_FS_SUPPORTED) as u16,
+                                layer_idx: new_layer_idx,
+                            })
+                            .map_err(|_| ())?;
+                    }
+                    (Some(_), None) => {
+                        merged.try_push(parent_rules[pi]).map_err(|_| ())?;
+                        pi += 1;
+                    }
+                    (None, None) => break,
+                }
+            }
+
+            (handled, (parent_count + 1) as u8, merged, new_pin_chain)
+        };
+
+        let parent_net = parent.as_ref().and_then(|p| p.net_layers.clone());
+        let net_layers = if layer.handled_access_net != 0 {
+            Some(
+                Arc::try_new(LandlockNetNode {
+                    parent: parent_net,
+                    handled_access_net: layer.handled_access_net,
+                    net_rules: layer.net_rules,
+                })
+                .map_err(|_| ())?,
+            )
+        } else {
+            parent_net
+        };
+
+        let tracks_fs = fs_layer_count > 0;
         if tracks_fs {
             ACTIVE_LANDLOCK_FS_DOMAINS
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
                 .map_err(|_| ())?;
         }
         match Arc::try_new(Self {
-            parent,
+            id,
             depth,
-            layer,
             tracks_fs,
+            fs_handled,
+            fs_layer_count,
+            merged_fs_rules,
+            net_layers,
+            _pin_chain: pin_chain,
         }) {
             Ok(dom) => Ok(dom),
             Err(_) => {
@@ -10228,38 +10427,25 @@ impl LandlockDomain {
     /// Returns `true` if any layer in this domain stack restricts filesystem access.
     #[inline]
     pub fn has_fs_restrictions(&self) -> bool {
-        let mut cur = Some(self);
-        while let Some(dom) = cur {
-            if dom.layer.handled_access_fs != 0 {
-                return true;
-            }
-            cur = dom.parent.as_deref();
-        }
-        false
+        self.fs_layer_count > 0
     }
 
-    /// Build a zero-allocation streaming evaluator across all active filesystem
-    /// layers in this domain stack (up to `LANDLOCK_MAX_LAYERS`).
+    /// Build a zero-allocation streaming evaluator over the merged sorted rule
+    /// table for all active filesystem layers in this domain stack.
+    #[inline]
     pub fn fs_evaluator(&self) -> LandlockFsEvaluator<'_> {
-        let mut layers: [Option<&LandlockLayer>; LANDLOCK_MAX_LAYERS] = [None; LANDLOCK_MAX_LAYERS];
-        let mut count = 0usize;
-        let mut cur = Some(self);
-        while let Some(dom) = cur {
-            if dom.layer.handled_access_fs != 0 && count < LANDLOCK_MAX_LAYERS {
-                layers[count] = Some(&dom.layer);
-                count += 1;
-            }
-            cur = dom.parent.as_deref();
-        }
         LandlockFsEvaluator {
-            layers,
+            handled: &self.fs_handled,
+            rules: self.merged_fs_rules.as_slice(),
             granted: [0u64; LANDLOCK_MAX_LAYERS],
-            count,
+            count: self.fs_layer_count as usize,
+            comparisons: 0,
         }
     }
 
     /// Check whether `required_access` is permitted by EVERY layer in this domain
-    /// stack along the resolved `(dev, ino, generation)` ancestor chain.
+    /// stack along the resolved `(dev, ino, generation)` ancestor chain, stopping
+    /// early as soon as all layers satisfy `required_access`.
     pub fn permits_fs_access(&self, required_access: u64, ancestors: &[(u64, u64, u64)]) -> bool {
         if required_access == 0 {
             return true;
@@ -10267,6 +10453,9 @@ impl LandlockDomain {
         let mut eval = self.fs_evaluator();
         for &(dev, ino, generation) in ancestors {
             eval.visit_ancestor(dev, ino, generation);
+            if eval.permits(required_access) {
+                return true;
+            }
         }
         eval.permits(required_access)
     }
@@ -10295,11 +10484,10 @@ impl LandlockDomain {
 
     /// Check whether TCP `port` access (`1 = BIND_TCP`, `2 = CONNECT_TCP`) is allowed by all layers.
     pub fn permits_net_port(&self, port: u16, access: u64) -> bool {
-        let mut cur = Some(self);
-        while let Some(dom) = cur {
-            if (dom.layer.handled_access_net & access) != 0 {
-                let allowed = dom
-                    .layer
+        let mut cur = self.net_layers.as_deref();
+        while let Some(node) = cur {
+            if (node.handled_access_net & access) != 0 {
+                let allowed = node
                     .net_rules
                     .as_slice()
                     .iter()
@@ -10308,7 +10496,7 @@ impl LandlockDomain {
                     return false;
                 }
             }
-            cur = dom.parent.as_deref();
+            cur = node.parent.as_deref();
         }
         true
     }
@@ -10316,24 +10504,49 @@ impl LandlockDomain {
 
 /// Zero-allocation streaming evaluator for stacked Landlock filesystem layers.
 pub struct LandlockFsEvaluator<'a> {
-    layers: [Option<&'a LandlockLayer>; LANDLOCK_MAX_LAYERS],
+    handled: &'a [u64; LANDLOCK_MAX_LAYERS],
+    rules: &'a [MergedLandlockFsRule],
     granted: [u64; LANDLOCK_MAX_LAYERS],
     count: usize,
+    comparisons: usize,
 }
 
 impl<'a> LandlockFsEvaluator<'a> {
-    /// Accumulate rights granted at ancestor `(dev, ino, generation)` across every active layer.
+    /// Accumulate rights granted at ancestor `(dev, ino, generation)` across
+    /// every active layer via a single `O(log R)` lower-bound binary search in
+    /// the domain's merged sorted rule table.
     #[inline]
     pub fn visit_ancestor(&mut self, dev: u64, ino: u64, generation: u64) {
-        for i in 0..self.count {
-            if let Some(layer) = self.layers[i] {
-                for rule in layer.path_rules.as_slice() {
-                    if rule.dev == dev && rule.ino == ino && rule.generation == generation {
-                        self.granted[i] |= rule.allowed_access;
-                    }
-                }
+        let key = (dev, ino, generation);
+        let mut lo = 0usize;
+        let mut hi = self.rules.len();
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            self.comparisons = self.comparisons.saturating_add(1);
+            let rule = &self.rules[mid];
+            if (rule.dev, rule.ino, rule.generation) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
+        while lo < self.rules.len() {
+            let rule = &self.rules[lo];
+            if (rule.dev, rule.ino, rule.generation) != key {
+                break;
+            }
+            let idx = rule.layer_idx as usize;
+            if idx < self.count {
+                self.granted[idx] |= rule.access as u64;
+            }
+            lo += 1;
+        }
+    }
+
+    /// Total binary-search rule comparisons performed by this evaluator.
+    #[inline]
+    pub fn rule_comparisons(&self) -> usize {
+        self.comparisons
     }
 
     /// Returns `true` iff every layer permits all bits in `required_access` that it handles.
@@ -10343,11 +10556,9 @@ impl<'a> LandlockFsEvaluator<'a> {
             return true;
         }
         for i in 0..self.count {
-            if let Some(layer) = self.layers[i] {
-                let scoped = required_access & layer.handled_access_fs;
-                if (self.granted[i] & scoped) != scoped {
-                    return false;
-                }
+            let scoped = required_access & self.handled[i];
+            if (self.granted[i] & scoped) != scoped {
+                return false;
             }
         }
         true
@@ -10363,32 +10574,97 @@ impl<'a> LandlockFsEvaluator<'a> {
     pub fn permits_reparent(src: &Self, dst: &Self, is_dir: bool) -> bool {
         let count = src.count.min(dst.count);
         for i in 0..count {
-            if let Some(layer) = src.layers[i] {
-                let handled = layer.handled_access_fs;
-                if handled == 0 {
-                    continue;
-                }
-                if (handled & LANDLOCK_ACCESS_FS_REFER) == 0 {
-                    return false;
-                }
-                if (src.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
-                    || (dst.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
-                {
-                    return false;
-                }
-                let scope = if is_dir {
-                    handled
-                } else {
-                    handled & !LANDLOCK_ACCESS_FS_DIR_ONLY
-                };
-                let widened = (dst.granted[i] & scope) & !(src.granted[i] & scope);
-                if widened != 0 {
-                    return false;
-                }
+            let handled = src.handled[i];
+            if handled == 0 {
+                continue;
+            }
+            if (handled & LANDLOCK_ACCESS_FS_REFER) == 0 {
+                return false;
+            }
+            if (src.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
+                || (dst.granted[i] & LANDLOCK_ACCESS_FS_REFER) == 0
+            {
+                return false;
+            }
+            let scope = if is_dir {
+                handled
+            } else {
+                handled & !LANDLOCK_ACCESS_FS_DIR_ONLY
+            };
+            let widened = (dst.granted[i] & scope) & !(src.granted[i] & scope);
+            if widened != 0 {
+                return false;
             }
         }
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn landlock_merged_sorted_table_bounds_comparisons_to_depth_times_log_rules() {
+    mm::publish_heap_budgets();
+    let pin: Arc<dyn core::any::Any + Send + Sync> = Arc::new(0u8);
+    let mut domain: Option<Arc<LandlockDomain>> = None;
+    let target_ino = 9_999_999u64;
+
+    // Stack 16 layers x 256 rules = 4,096 rules (worst-case domain capacity),
+    // with one shared ancestor rule at `target_ino` in every layer and 255
+    // distinct rules per layer.
+    for layer_idx in 0..LANDLOCK_MAX_LAYERS {
+        let mut path_rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        path_rules
+            .try_reserve(LANDLOCK_MAX_RULES_PER_SET)
+            .expect("reserve path_rules");
+        path_rules
+            .try_push(LandlockPathRule::new(
+                1,
+                target_ino,
+                1,
+                LANDLOCK_ACCESS_FS_READ_FILE,
+                Arc::clone(&pin),
+            ))
+            .expect("push target rule");
+        for rule_idx in 1..LANDLOCK_MAX_RULES_PER_SET {
+            let ino = ((layer_idx as u64) << 16) + (rule_idx as u64);
+            path_rules
+                .try_push(LandlockPathRule::new(
+                    1,
+                    ino,
+                    1,
+                    LANDLOCK_ACCESS_FS_READ_FILE,
+                    Arc::clone(&pin),
+                ))
+                .expect("push rule");
+        }
+        let layer = LandlockLayer {
+            handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE,
+            handled_access_net: 0,
+            path_rules,
+            net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        };
+        domain = Some(
+            LandlockDomain::try_new(domain, (layer_idx + 1) as u8, layer)
+                .expect("build stacked landlock domain"),
+        );
+    }
+
+    let dom = domain.expect("16-layer domain");
+    let mut eval = dom.fs_evaluator();
+    // Depth-512 walk: 511 non-matching descendants, then the matching ancestor.
+    for d in 0..511u64 {
+        eval.visit_ancestor(1, 5_000_000 + d, 1);
+        assert!(!eval.permits(LANDLOCK_ACCESS_FS_READ_FILE));
+    }
+    eval.visit_ancestor(1, target_ino, 1);
+    assert!(eval.permits(LANDLOCK_ACCESS_FS_READ_FILE));
+    // Binary search over ~4081 merged rules takes <= 13 comparisons per ancestor
+    // (<= 6,656 total vs 2,097,152 for an O(layers * rules) linear scan).
+    assert!(
+        eval.rule_comparisons() <= 512 * 14,
+        "expected O(depth * log(rules)) comparisons, got {}",
+        eval.rule_comparisons()
+    );
 }
 
 pub struct LandlockRulesetState {

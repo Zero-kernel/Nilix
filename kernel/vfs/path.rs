@@ -3075,6 +3075,19 @@ pub(crate) fn walk_landlock_ancestors(
     view: &MountView,
     eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
 ) {
+    walk_landlock_ancestors_until(target, target_parent, view, eval, 0);
+}
+
+/// Walk the Landlock ancestor chain from `target` up through mounts and parent
+/// directories, stopping early as soon as `stop_when_access != 0` is granted in
+/// every active layer.
+pub(crate) fn walk_landlock_ancestors_until(
+    target: &ResolvedPath,
+    target_parent: Option<&ResolvedPath>,
+    view: &MountView,
+    eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
+    stop_when_access: u64,
+) {
     let mut last_seen = (
         target.inode.fs_id(),
         target.inode.ino(),
@@ -3082,6 +3095,9 @@ pub(crate) fn walk_landlock_ancestors(
     );
     if let Some(gen) = last_seen.2 {
         eval.visit_ancestor(last_seen.0, last_seen.1, gen);
+        if stop_when_access != 0 && eval.permits(stop_when_access) {
+            return;
+        }
     }
 
     let mut cur = if target.inode.is_dir() {
@@ -3102,6 +3118,9 @@ pub(crate) fn walk_landlock_ancestors(
         if key != last_seen {
             if let Some(gen) = key.2 {
                 eval.visit_ancestor(key.0, key.1, gen);
+                if stop_when_access != 0 && eval.permits(stop_when_access) {
+                    return;
+                }
             }
             last_seen = key;
         }
@@ -3145,6 +3164,9 @@ pub(crate) fn walk_landlock_ancestors(
             if key != last_seen {
                 if let Some(gen) = key.2 {
                     eval.visit_ancestor(key.0, key.1, gen);
+                    if stop_when_access != 0 && eval.permits(stop_when_access) {
+                        return;
+                    }
                 }
                 last_seen = key;
             }
@@ -3174,6 +3196,9 @@ pub(crate) fn walk_landlock_ancestors(
         if key != last_seen {
             if let Some(gen) = key.2 {
                 eval.visit_ancestor(key.0, key.1, gen);
+                if stop_when_access != 0 && eval.permits(stop_when_access) {
+                    return;
+                }
             }
             last_seen = key;
         }
