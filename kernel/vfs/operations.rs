@@ -1959,6 +1959,27 @@ impl Vfs {
         self.umount_using(name, self.trusted_context(ns)?)
     }
 
+    /// Path rules walk through mount points. Keep the topology fixed for
+    /// callers with filesystem restrictions, including inherited layers.
+    fn check_landlock_mount(context: &OperationContext) -> Result<(), FsError> {
+        if context
+            .landlock_domain
+            .as_ref()
+            .is_some_and(|domain| domain.has_fs_restrictions())
+        {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
+    fn authorize_mount_tree_change(context: &OperationContext) -> Result<(), FsError> {
+        Self::check_landlock_mount(context)?;
+        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
     /// Linux `mount(2)` implementation covering virtual filesystem mounts
     /// (`tmpfs`, `ramfs`, `proc`, `devtmpfs`, `devfs`, `cgroup2`, `cgroup`),
     /// `MS_REMOUNT`, `MS_BIND` (mount-root bind), `MS_MOVE`, and propagation
@@ -2107,6 +2128,7 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
+        Self::check_landlock_mount(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let caller_owns_mount_ns = context
             .user_namespace()
             .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
@@ -3901,6 +3923,7 @@ impl Vfs {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
+        Self::check_landlock_mount(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let caller_owns_mount_ns = context
             .user_namespace()
             .is_same_or_ancestor_of(context.mount_namespace().owner_user_ns());
@@ -13344,9 +13367,7 @@ impl Vfs {
             MS_UNBINDABLE => Some(crate::path::MOUNT_PROP_UNBINDABLE),
             _ => return Err(FsError::Invalid),
         };
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(FsError::NotPermitted);
-        }
+        Self::authorize_mount_tree_change(context)?;
         let map_attr_to_ms = |bits: u64| -> u64 {
             let mut f = 0u64;
             if (bits & MOUNT_ATTR_RDONLY) != 0 {
@@ -13544,9 +13565,7 @@ impl Vfs {
             MS_UNBINDABLE => Some(crate::path::MOUNT_PROP_UNBINDABLE),
             _ => return Err(FsError::Invalid),
         };
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(FsError::NotPermitted);
-        }
+        Self::authorize_mount_tree_change(context)?;
         let follow = (at_flags & AT_SYMLINK_NOFOLLOW_U32) == 0;
         let empty_path = (at_flags & AT_EMPTY_PATH_U32) != 0;
         let path_str = name.unwrap_or("");
@@ -14284,9 +14303,7 @@ impl Vfs {
         use kernel_core::syscall::SyscallError;
 
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(SyscallError::EPERM);
-        }
+        Self::authorize_mount_tree_change(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let path_str = name.unwrap_or("");
         let base_handle = Self::target_base_handle(&context, dirfd, path_str, empty_path)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -14413,9 +14430,7 @@ impl Vfs {
             (nodes.len(), root_node.root_inode.is_dir())
         };
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(SyscallError::EPERM);
-        }
+        Self::authorize_mount_tree_change(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let path_str = to_path.unwrap_or("");
         let base_handle = Self::target_base_handle(&context, to_dfd, path_str, to_empty)
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -14619,9 +14634,7 @@ impl Vfs {
         use kernel_core::syscall::SyscallError;
 
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
-        if !context.user_namespace().is_root() || !context.has_cap_sys_admin {
-            return Err(SyscallError::EPERM);
-        }
+        Self::authorize_mount_tree_change(&context).map_err(crate::manager::fs_error_to_syscall)?;
         let from_str = from_path.unwrap_or("");
         let to_str = to_path.unwrap_or("");
         let from_base = Self::target_base_handle(&context, from_dfd, from_str, from_empty)
@@ -15832,6 +15845,7 @@ impl Vfs {
     where
         H: FnOnce(&OperationContext, &ResolvedPath, &ResolvedPath) -> Result<(), FsError>,
     {
+        Self::check_landlock_mount(&context)?;
         let (new_root, put_old, pivot_blocking) = self.observe_locks(&context, |locks| {
             Self::pivot_pair_locks(&context, locks, new_name, old_name)
         })?;
@@ -19030,6 +19044,109 @@ mod tests {
         assert!(m1_resolved.mount.is_noexec());
         assert!(m1_resolved.mount.is_nosymfollow());
         drop(m1_resolved);
+
+        #[cfg(feature = "host_harness")]
+        {
+            use kernel_core::syscall::{
+                LandlockDomain, LandlockLayer, LANDLOCK_ACCESS_FS_READ_FILE,
+            };
+
+            let layer = |handled_access_fs| LandlockLayer {
+                handled_access_fs,
+                handled_access_net: 2,
+                path_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            };
+            let fs = LandlockDomain::try_new(None, 1, layer(LANDLOCK_ACCESS_FS_READ_FILE)).unwrap();
+            // A network-only layer must not hide an inherited filesystem restriction.
+            let stacked = LandlockDomain::try_new(Some(fs), 2, layer(0)).unwrap();
+            let confined = || {
+                let mut ctx = root_ctx();
+                ctx.has_cap_sys_admin = true;
+                ctx.landlock_domain = Some(stacked.clone());
+                ctx
+            };
+            assert_eq!(
+                vfs.mount_syscall_with_context(
+                    Some("/m1"),
+                    "/m2",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(confined())
+                ),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(
+                vfs.umount2_syscall_with_context("/m1", 0, true, Some(confined())),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(
+                vfs.mount_setattr_at_with_context(
+                    &confined(),
+                    -100,
+                    Some("/m1"),
+                    0,
+                    MS_RDONLY,
+                    0,
+                    0,
+                    None,
+                    false
+                ),
+                Err(FsError::NotPermitted)
+            );
+            let tree = kernel_core::syscall::MountTreeFile::try_new("tmpfs", "tmpfs", "", 0, false)
+                .unwrap();
+            assert_eq!(
+                vfs.apply_mount_tree_attr_state_with_context(
+                    &confined(),
+                    &tree.state,
+                    MS_RDONLY,
+                    0,
+                    0,
+                    None,
+                    false
+                ),
+                Err(FsError::NotPermitted)
+            );
+            assert_eq!(
+                vfs.pivot_authorized("/m1", "/m2", confined(), |_, _, _| panic!(
+                    "must deny before pivot authorization"
+                )),
+                Err(FsError::NotPermitted)
+            );
+            // The same policy applies to clone, attach and move.
+            assert_eq!(
+                Vfs::authorize_mount_tree_change(&confined()),
+                Err(FsError::NotPermitted)
+            );
+
+            let network = LandlockDomain::try_new(None, 1, layer(0)).unwrap();
+            let net = |admin| {
+                let mut ctx = root_ctx();
+                ctx.landlock_domain = Some(network.clone());
+                ctx.has_cap_sys_admin = admin;
+                ctx
+            };
+            assert_eq!(
+                Vfs::authorize_mount_tree_change(&net(false)),
+                Err(FsError::NotPermitted)
+            );
+            assert_eq!(Vfs::authorize_mount_tree_change(&net(true)), Ok(()));
+            vfs.mount_syscall_with_context(
+                Some("/m1"),
+                "/m2",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(net(true)),
+            )
+            .expect("network-only domain allows authorized bind");
+            vfs.umount2_syscall_with_context("/m2", 0, true, Some(net(true)))
+                .expect("network-only domain allows authorized unmount");
+        }
 
         // Create executable + symlink inside /m1.
         let exe = vfs
