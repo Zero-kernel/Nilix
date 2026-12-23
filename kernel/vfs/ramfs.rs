@@ -2368,20 +2368,53 @@ fn install_admitted_backing(state: &mut DirectoryState, admitted: AdmittedDirect
     release_deallocated(&mut state.heap_charge, old_charge);
 }
 
-fn prepare_directory_insert(
-    entry_len: usize,
-    capacity: usize,
-    name: &str,
+fn directory_growth_capacity(capacity: usize, required: usize) -> usize {
+    // A one-child directory must stay small even in a deep tree.
+    capacity.checked_mul(2).unwrap_or(required).max(required)
+}
+
+/// Keep the destination's ownership reservation live while preparing its
+/// backing and any optional source compaction for a cross-directory move.
+struct PreparedDirectoryGrowth {
+    backing: Option<PreparedDirectoryCapacity>,
+    transfer: DirectoryOwnerTransfer,
+}
+
+impl PreparedDirectoryGrowth {
+    fn commit(
+        self,
+        directory: &RamFsInode,
+        state: &mut DirectoryState,
+    ) -> Option<PreparedDirectoryCapacity> {
+        self.transfer.commit(directory, state);
+        self.backing
+    }
+}
+
+fn prepare_directory_growth(
+    directory: &RamFsInode,
     owner: Option<Arc<mm::heap_admission::HeapOwner>>,
-) -> Result<(PreparedDirectoryKey, Option<PreparedDirectoryCapacity>), FsError> {
-    let key = PreparedDirectoryKey::try_new(name, owner.clone())?;
-    let target_len = entry_len.checked_add(1).ok_or(FsError::NoSpace)?;
-    let backing = if capacity < target_len {
-        Some(PreparedDirectoryCapacity::try_new(target_len, owner)?)
+) -> Result<PreparedDirectoryGrowth, FsError> {
+    let (required, capacity, transfer) = {
+        let state = directory.dir_entries().ok_or(FsError::NotDir)?.read();
+        let required = state.entries.len().checked_add(1).ok_or(FsError::NoSpace)?;
+        let transfer = DirectoryOwnerTransfer::prepare(directory, &state, owner.clone())?;
+        (required, state.entries.capacity(), transfer)
+    };
+    let backing = if capacity < required {
+        let preferred = directory_growth_capacity(capacity, required);
+        Some(
+            match PreparedDirectoryCapacity::try_new(preferred, owner.clone()) {
+                Err(FsError::NoSpace) if preferred > required => {
+                    PreparedDirectoryCapacity::try_new(required, owner)?
+                }
+                result => result?,
+            },
+        )
     } else {
         None
     };
-    Ok((key, backing))
+    Ok(PreparedDirectoryGrowth { backing, transfer })
 }
 
 /// Publish a fully prepared directory insertion. No allocation occurs here.
@@ -3495,19 +3528,24 @@ impl RamFsInode {
                 // allocation-free publication step; retry if a nonstandard
                 // direct caller changed capacity outside the topology mutex.
                 loop {
-                    let (entry_len, capacity, owner) = {
+                    let (full, owner) = {
                         let state = state.read();
                         if state.entries.contains_key(name) {
                             return Err(FsError::Exists);
                         }
                         (
-                            state.entries.len(),
-                            state.entries.capacity(),
+                            state.entries.len() == state.entries.capacity(),
                             state.heap_charge.growth_owner(),
                         )
                     };
-                    let (prepared_key, prepared_backing) =
-                        prepare_directory_insert(entry_len, capacity, name, owner.clone())?;
+                    let prepared_key = PreparedDirectoryKey::try_new(name, owner.clone())?;
+                    let prepared_backing = if full {
+                        // A direct add revalidates the live owner under the write
+                        // lock, so only keep the detached backing here.
+                        prepare_directory_growth(self, owner.clone())?.backing
+                    } else {
+                        None
+                    };
 
                     let mut state = state.write();
                     if state.entries.contains_key(name) {
@@ -6266,17 +6304,8 @@ impl FileSystem for RamFs {
         } else {
             None
         };
-        let new_backing = if is_move && !same_parent {
-            let state = new_entries.read();
-            let target = state.entries.len().checked_add(1).ok_or(FsError::NoSpace)?;
-            if state.entries.capacity() < target {
-                Some(PreparedDirectoryCapacity::try_new(
-                    target,
-                    new_owner.clone(),
-                )?)
-            } else {
-                None
-            }
+        let growth = if is_move && !same_parent {
+            Some(prepare_directory_growth(new_parent, new_owner.clone())?)
         } else {
             None
         };
@@ -6335,10 +6364,7 @@ impl FileSystem for RamFs {
                 let old = old_entries.write();
                 (old, new)
             };
-            if is_move {
-                let transfer = DirectoryOwnerTransfer::prepare(new_parent, &new_state, new_owner)?;
-                transfer.commit(new_parent, &mut new_state);
-            }
+            let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = commit_directory_remove(&mut old_state, old_name, old_compact);
             if is_move {
                 commit_directory_insert(&mut new_state, prepared_key.unwrap(), new_backing, source)
@@ -6580,27 +6606,15 @@ impl FileSystem for RamFs {
         // Unlike plain rename, same-parent move with RENAME_WHITEOUT keeps
         // `old_name` occupied by the whiteout while inserting `new_name`, so
         // directory entry count increases by +1 even when `same_parent == true`.
-        let new_backing = if is_move {
-            let state = new_entries.read();
-            let target = state.entries.len().checked_add(1).ok_or(FsError::NoSpace)?;
-            if state.entries.capacity() < target {
-                Some(PreparedDirectoryCapacity::try_new(
-                    target,
-                    new_owner.clone(),
-                )?)
-            } else {
-                None
-            }
+        let growth = if is_move {
+            Some(prepare_directory_growth(new_parent, new_owner)?)
         } else {
             None
         };
 
         let victim = if same_parent {
             let mut state = old_entries.write();
-            if is_move {
-                let transfer = DirectoryOwnerTransfer::prepare(new_parent, &state, new_owner)?;
-                transfer.commit(new_parent, &mut state);
-            }
+            let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = core::mem::replace(
                 state
                     .entries
@@ -6631,10 +6645,7 @@ impl FileSystem for RamFs {
                 let old = old_entries.write();
                 (old, new)
             };
-            if is_move {
-                let transfer = DirectoryOwnerTransfer::prepare(new_parent, &new_state, new_owner)?;
-                transfer.commit(new_parent, &mut new_state);
-            }
+            let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = core::mem::replace(
                 old_state
                     .entries
@@ -7111,6 +7122,150 @@ mod tests {
         mm::heap_admission::set_current_owner(None);
         drop(file);
         assert_eq!(owner.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn directory_growth_replaces_backing_logarithmically() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let before = mm::heap_class_snapshot(HeapClass::RamFs);
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let dir = fs.downcast_inode(&root).unwrap().dir_entries().unwrap();
+        let mut replacements = 0;
+        let mut capacity = 0;
+        for i in 0..256 {
+            let name = std::format!("file-{i:04}");
+            fs.create(
+                &root,
+                &name,
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+            let next = dir.read().entries.capacity();
+            if next != capacity {
+                replacements += 1;
+                capacity = next;
+            }
+        }
+        assert_eq!(dir.read().entries.len(), 256);
+        assert_eq!(replacements, 9);
+        // The default hosted budget cannot hold 10,000 live inodes. Continue
+        // the same capacity policy independently of the fixture's heap cap.
+        for required in 257..=10_000 {
+            if required > capacity {
+                capacity = directory_growth_capacity(capacity, required);
+                replacements += 1;
+            }
+        }
+        assert_eq!(replacements, 15);
+        assert_eq!(capacity, 16_384);
+        drop((root, fs));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), before);
+    }
+
+    #[test]
+    fn directory_growth_uses_exact_fit_under_pressure() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let before = mm::heap_class_snapshot(HeapClass::RamFs);
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let dir = fs.downcast_inode(&root).unwrap();
+        for i in 0..8 {
+            fs.create(
+                &root,
+                &std::format!("f{i}"),
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+        }
+        let live = mm::heap_class_snapshot(HeapClass::RamFs);
+        let remaining = live.capacity_bytes - live.committed_bytes - live.reserved_bytes;
+        let exact = directory_backing_charge(9).unwrap();
+        let pressure = mm::try_reserve_heap(HeapClass::RamFs, remaining - exact).unwrap();
+        let prepared = prepare_directory_growth(dir, None)
+            .unwrap()
+            .backing
+            .unwrap();
+        assert_eq!(prepared.backing.capacity(), 9);
+        assert!(matches!(
+            prepare_directory_growth(dir, None),
+            Err(FsError::NoSpace)
+        ));
+        assert_eq!(dir.dir_entries().unwrap().read().entries.capacity(), 8);
+        drop((prepared, pressure));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), live);
+        drop((root, fs));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), before);
+    }
+
+    #[test]
+    fn directory_growth_covers_rename_and_whiteout_destinations() {
+        let _serial = HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let before = mm::heap_class_snapshot(HeapClass::RamFs);
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let dir = fs
+            .create(
+                &root,
+                "dir",
+                FileMode::directory(0o700),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+        let entries = fs.downcast_inode(&dir).unwrap().dir_entries().unwrap();
+        let source = fs
+            .create(
+                &root,
+                "from",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+        for i in 0..15 {
+            if i == 8 {
+                fs.rename(
+                    &root,
+                    "from",
+                    &dir,
+                    "moved",
+                    false,
+                    source.ino(),
+                    None,
+                    &crate::topology::write().setup(0, 0),
+                )
+                .unwrap();
+                assert_eq!(entries.read().entries.capacity(), 16);
+            }
+            fs.create(
+                &dir,
+                &std::format!("f{i}"),
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .unwrap();
+        }
+        fs.rename_whiteout(
+            &dir,
+            "moved",
+            &dir,
+            "renamed",
+            false,
+            source.ino(),
+            None,
+            &crate::topology::write().setup(0, 0),
+        )
+        .unwrap();
+        assert_eq!(entries.read().entries.len(), 17);
+        assert_eq!(entries.read().entries.capacity(), 32);
+        assert_eq!(fs.lookup(&dir, "renamed").unwrap().ino(), source.ino());
+        assert_ne!(fs.lookup(&dir, "moved").unwrap().ino(), source.ino());
+        drop((source, dir, root, fs));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::RamFs), before);
     }
 
     #[test]
