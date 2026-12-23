@@ -46,6 +46,58 @@ mod ebpf {
         }
     }
 
+    /// The call stack of the verifier, for a program inside one call.
+    struct VerifierState {
+        frames: Frames,
+    }
+
+    struct Frames([CallFrame; 2]);
+
+    impl core::ops::Deref for Frames {
+        type Target = [CallFrame];
+        fn deref(&self) -> &[CallFrame] {
+            &self.0
+        }
+    }
+
+    impl core::ops::DerefMut for Frames {
+        fn deref_mut(&mut self) -> &mut [CallFrame] {
+            &mut self.0
+        }
+    }
+
+    /// The one access of a load or store. A load returns any value.
+    #[derive(Default)]
+    struct Memory(Option<Access>);
+
+    #[derive(Clone, Copy)]
+    struct Access {
+        start: u64,
+        size: u64,
+        write: bool,
+    }
+
+    impl Memory {
+        fn record<T>(&mut self, start: usize, write: bool) {
+            assert!(self.0.is_none(), "more than one access");
+            self.0 = Some(Access {
+                start: start as u64,
+                size: size_of::<T>() as u64,
+                write,
+            });
+        }
+
+        // `unsafe` only so that the extracted `unsafe` blocks stay as they are.
+        unsafe fn read<T: kani::Arbitrary>(&mut self, from: *const T) -> T {
+            self.record::<T>(from as usize, false);
+            kani::any()
+        }
+
+        unsafe fn write<T>(&mut self, to: *mut T, _value: T) {
+            self.record::<T>(to as usize, true);
+        }
+    }
+
     fn verify_log_write(_log: &mut (), _msg: &str) {}
 
     include!(concat!(env!("OUT_DIR"), "/ebpf.rs"));
