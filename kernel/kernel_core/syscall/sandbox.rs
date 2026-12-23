@@ -346,7 +346,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             let thread_count = crate::process::thread_group_size(tgid);
             if thread_count > 1 {
-                klog!(
+                klog_ratelimited!(
                     Warn,
                     "[sys_seccomp] PID={} STRICT mode REJECTED: threads={} (multi-threaded)",
                     pid,
@@ -358,7 +358,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             let pure_vm_siblings =
                 crate::process::non_thread_group_vm_share_count(memory_space, tgid);
             if pure_vm_siblings > 0 {
-                klog!(
+                klog_ratelimited!(
                     Warn,
                     "[sys_seccomp] PID={} STRICT mode REJECTED: {} CLONE_VM siblings",
                     pid,
@@ -498,7 +498,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
 
             // Reject if multi-threaded without TSYNC (partial sandboxing)
             if thread_count > 1 && !tsync_requested {
-                klog!(
+                klog_ratelimited!(
                     Warn,
                     "[sys_seccomp] PID={} REJECTED: threads={} without TSYNC",
                     pid,
@@ -510,7 +510,7 @@ pub(super) fn sys_seccomp(op: u32, flags: u32, args: u64) -> SyscallResult {
             // If pure CLONE_VM siblings exist, reject regardless of TSYNC.
             // TSYNC only synchronizes CLONE_THREAD siblings (same tgid), not CLONE_VM processes.
             if pure_vm_siblings > 0 {
-                klog!(Warn,
+                klog_ratelimited!(Warn,
                     "[sys_seccomp] PID={} REJECTED: {} CLONE_VM siblings (different tgid) present; \
                     seccomp cannot secure shared address space",
                     pid, pure_vm_siblings

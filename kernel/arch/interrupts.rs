@@ -3082,7 +3082,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3090,7 +3090,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3102,7 +3102,7 @@ extern "C" fn page_fault_handler(
                     // correct, but the reason must be recorded: the previous
                     // code reported allocator exhaustion and refcount
                     // corruption as "not a COW page", making both invisible.
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "R186-10: COW resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3154,7 +3154,7 @@ extern "C" fn page_fault_handler(
                         match res {
                             Ok(()) | Err(kernel_core::swap::SwapInError::Retry) => return,
                             Err(kernel_core::swap::SwapInError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: swap-in fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3210,7 +3210,7 @@ extern "C" fn page_fault_handler(
                                 demand_file_sigbus = true;
                             }
                             Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
-                                klog_force!(
+                                klog_force_ratelimited!(
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3269,7 +3269,7 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3277,7 +3277,7 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force!(
+                        klog_force_ratelimited!(
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3285,7 +3285,7 @@ extern "C" fn page_fault_handler(
                     }
                 }
                 kernel_core::fork::SharedFaultResult::Fatal(reason) => {
-                    klog_force!(
+                    klog_force_ratelimited!(
                         "MM: demand fault resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,

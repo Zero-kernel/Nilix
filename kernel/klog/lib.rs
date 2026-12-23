@@ -44,7 +44,7 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 // ============================================================================
 // Log Levels
@@ -450,25 +450,55 @@ pub fn syslog_set_console_level(linux_level: i32) -> bool {
 
 /// Stack-buffered ring writer that coalesces all `core::fmt` fragments of a
 /// single `klog!` line into one `KLOG_RING` lock acquisition, eliminating
-/// mid-line SMP interleaving and per-fragment lock contention.
+/// mid-line SMP interleaving and per-fragment lock contention, and emits the
+/// already-formatted bytes once to the console sink without formatting twice.
 struct RingLineBuffer {
     buf: [u8; 512],
     len: usize,
+    console_mode: ConsoleEmitMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsoleEmitMode {
+    RingOnly,
+    NonBlocking,
+    Forced,
 }
 
 impl RingLineBuffer {
     #[inline]
-    fn new() -> Self {
+    fn new(console_mode: ConsoleEmitMode) -> Self {
         Self {
             buf: [0u8; 512],
             len: 0,
+            console_mode,
         }
     }
 
     #[inline]
     fn flush(&mut self) {
         if self.len > 0 {
-            ring_write_bytes(&self.buf[..self.len]);
+            let slice = &self.buf[..self.len];
+            ring_write_bytes(slice);
+            if self.console_mode != ConsoleEmitMode::RingOnly {
+                if let Ok(text) = core::str::from_utf8(slice) {
+                    #[cfg(not(test))]
+                    match self.console_mode {
+                        ConsoleEmitMode::NonBlocking => {
+                            drivers::vga_buffer::_print_preformatted_nonblocking(text);
+                        }
+                        ConsoleEmitMode::Forced => {
+                            drivers::vga_buffer::_print_preformatted(text);
+                        }
+                        ConsoleEmitMode::RingOnly => {}
+                    }
+                    #[cfg(test)]
+                    {
+                        let _ = text;
+                        TEST_CONSOLE_EMIT_BYTES.fetch_add(slice.len(), Ordering::Relaxed);
+                    }
+                }
+            }
             self.len = 0;
         }
     }
@@ -485,11 +515,142 @@ impl core::fmt::Write for RingLineBuffer {
                 continue;
             }
             let take = space.min(bytes.len());
-            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-            self.len += take;
-            bytes = &bytes[take..];
+            // Keep UTF-8 codepoints intact when splitting across 512-byte flushes.
+            let mut split = take;
+            if split < bytes.len() {
+                while split > 0 && (bytes[split] & 0xC0) == 0x80 {
+                    split -= 1;
+                }
+                if split == 0 {
+                    if self.len > 0 {
+                        self.flush();
+                        continue;
+                    }
+                    split = take;
+                }
+            }
+            self.buf[self.len..self.len + split].copy_from_slice(&bytes[..split]);
+            self.len += split;
+            bytes = &bytes[split..];
         }
         Ok(())
+    }
+}
+
+// ============================================================================
+// Per-Callsite Rate Limiting (`klog_ratelimited!`, `klog_force_ratelimited!`)
+// ============================================================================
+
+/// Default rate-limit window duration (5 seconds, matching Linux `DEFAULT_RATELIMIT_INTERVAL`).
+pub const DEFAULT_RATELIMIT_INTERVAL_MS: u64 = 5_000;
+
+/// Default maximum messages allowed per callsite per window (matching Linux `DEFAULT_RATELIMIT_BURST`).
+pub const DEFAULT_RATELIMIT_BURST: u32 = 10;
+
+/// Lock-free function pointer (`fn() -> u64`) returning monotonic milliseconds.
+/// `0` means no clock hook has been registered yet.
+static MONOTONIC_MS_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the kernel's monotonic millisecond clock for `klog_ratelimited!`.
+#[inline]
+pub fn register_monotonic_ms(clock_fn: fn() -> u64) {
+    MONOTONIC_MS_HOOK.store(clock_fn as usize, Ordering::Release);
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    let raw = MONOTONIC_MS_HOOK.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `register_monotonic_ms` only stores valid `fn() -> u64` pointers.
+        let clock_fn: fn() -> u64 = unsafe { core::mem::transmute(raw) };
+        return clock_fn();
+    }
+    0
+}
+
+/// Outcome of checking a per-callsite [`RateLimitState`] token bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitDecision {
+    /// Emit the message; if `suppressed_prev > 0`, first report how many
+    /// messages were suppressed in the previous window.
+    Allow { suppressed_prev: u32 },
+    /// Suppress this message (counted for the next reopened window).
+    Suppress,
+}
+
+/// Lock-free, zero-heap per-callsite token bucket for `klog_ratelimited!`.
+pub struct RateLimitState {
+    /// Window start timestamp in ms (`0` = uninitialized; active timestamps are `>= 1`).
+    window_start_ms: AtomicU64,
+    /// Number of messages already emitted in the active window.
+    emitted: AtomicU32,
+    /// Number of messages suppressed in the active window.
+    suppressed: AtomicU32,
+    interval_ms: u64,
+    burst: u32,
+}
+
+impl RateLimitState {
+    /// Construct a rate limiter with explicit `interval_ms` and `burst`.
+    pub const fn new(interval_ms: u64, burst: u32) -> Self {
+        Self {
+            window_start_ms: AtomicU64::new(0),
+            emitted: AtomicU32::new(0),
+            suppressed: AtomicU32::new(0),
+            interval_ms,
+            burst,
+        }
+    }
+
+    /// Construct a rate limiter with [`DEFAULT_RATELIMIT_INTERVAL_MS`] and [`DEFAULT_RATELIMIT_BURST`].
+    pub const fn default_new() -> Self {
+        Self::new(DEFAULT_RATELIMIT_INTERVAL_MS, DEFAULT_RATELIMIT_BURST)
+    }
+
+    /// Check the rate limiter against the registered monotonic clock.
+    #[inline]
+    pub fn check(&self) -> RateLimitDecision {
+        self.check_at(now_ms())
+    }
+
+    /// Check the rate limiter at explicit timestamp `now_ms`.
+    pub fn check_at(&self, now_ms: u64) -> RateLimitDecision {
+        // Encode active window starts as `now_ms.saturating_add(1)` so `0`
+        // remains unambiguously "uninitialized" even when `now_ms == 0`.
+        let encoded_now = now_ms.saturating_add(1);
+        let start = self.window_start_ms.load(Ordering::Acquire);
+        if start == 0 || encoded_now.saturating_sub(start) >= self.interval_ms {
+            if self
+                .window_start_ms
+                .compare_exchange(start, encoded_now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.emitted.store(1, Ordering::Release);
+                let suppressed_prev = self.suppressed.swap(0, Ordering::AcqRel);
+                return RateLimitDecision::Allow { suppressed_prev };
+            }
+        }
+
+        let admitted = self
+            .emitted
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < self.burst {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok();
+        if admitted {
+            RateLimitDecision::Allow { suppressed_prev: 0 }
+        } else {
+            let _ = self
+                .suppressed
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_add(1))
+                });
+            RateLimitDecision::Suppress
+        }
     }
 }
 
@@ -500,10 +661,45 @@ impl core::fmt::Write for RingLineBuffer {
 #[doc(hidden)]
 #[inline(never)]
 pub fn _klog_print(args: core::fmt::Arguments) {
-    let mut line = RingLineBuffer::new();
+    let mut line = RingLineBuffer::new(ConsoleEmitMode::NonBlocking);
     let _ = line.write_fmt(args);
     line.flush();
-    drivers::vga_buffer::_print(args);
+}
+
+#[doc(hidden)]
+#[inline(never)]
+pub fn _klog_print_forced(args: core::fmt::Arguments) {
+    let mut line = RingLineBuffer::new(ConsoleEmitMode::Forced);
+    let _ = line.write_fmt(args);
+    line.flush();
+}
+
+#[doc(hidden)]
+#[inline(never)]
+pub fn _klog_print_ratelimited(rl: &RateLimitState, forced: bool, args: core::fmt::Arguments) {
+    match rl.check() {
+        RateLimitDecision::Suppress => {}
+        RateLimitDecision::Allow { suppressed_prev } => {
+            if suppressed_prev > 0 {
+                if forced {
+                    _klog_print_forced(format_args!(
+                        "[klog] {} messages suppressed\n",
+                        suppressed_prev
+                    ));
+                } else {
+                    _klog_print(format_args!(
+                        "[klog] {} messages suppressed\n",
+                        suppressed_prev
+                    ));
+                }
+            }
+            if forced {
+                _klog_print_forced(args);
+            } else {
+                _klog_print(args);
+            }
+        }
+    }
 }
 
 /// Non-blocking ring-only log writer that never acquires VGA display or serial UART locks.
@@ -512,7 +708,7 @@ pub fn _klog_print(args: core::fmt::Arguments) {
 /// wait loops) where spinning on `DISPLAY_OWNER_CPU` / `SERIAL_OWNER_CPU` could AB-BA deadlock.
 #[inline(never)]
 pub fn ring_only_print(args: core::fmt::Arguments) {
-    let mut line = RingLineBuffer::new();
+    let mut line = RingLineBuffer::new(ConsoleEmitMode::RingOnly);
     let _ = line.write_fmt(args);
     line.flush();
 }
@@ -553,10 +749,21 @@ macro_rules! klog_always {
 #[macro_export]
 macro_rules! klog_force {
     () => {{
-        $crate::_klog_print(format_args!("\n"));
+        $crate::_klog_print_forced(format_args!("\n"));
     }};
     ($($arg:tt)+) => {{
-        $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
+        $crate::_klog_print_forced(format_args!("{}\n", format_args!($($arg)+)));
+    }};
+}
+
+/// Rate-limited unconditional kernel output for user-triggerable failure paths
+/// (e.g. page-fault OOM / fatal fault diagnostics) that must still report
+/// events under `KlogProfile::Secure` without allowing unprivileged dmesg floods.
+#[macro_export]
+macro_rules! klog_force_ratelimited {
+    ($($arg:tt)+) => {{
+        static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
+        $crate::_klog_print_ratelimited(&__KLOG_RL, true, format_args!("{}\n", format_args!($($arg)+)));
     }};
 }
 
@@ -623,4 +830,145 @@ macro_rules! klog {
             $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
         }
     }};
+}
+
+/// Profile-aware, per-callsite rate-limited kernel logging.
+///
+/// Emits at most [`DEFAULT_RATELIMIT_BURST`] messages per
+/// [`DEFAULT_RATELIMIT_INTERVAL_MS`] window at each callsite, then suppresses
+/// excess lines and emits one `[klog] N messages suppressed` notice when the
+/// next window opens. Use on all user-triggerable warning/error paths so an
+/// unprivileged loop cannot flood the serial console or evict `dmesg`.
+#[macro_export]
+macro_rules! klog_ratelimited {
+    (Error, $($arg:tt)+) => {{
+        if $crate::enabled($crate::Level::Error) {
+            static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
+            $crate::_klog_print_ratelimited(
+                &__KLOG_RL,
+                false,
+                format_args!("{}\n", format_args!($($arg)+)),
+            );
+        }
+    }};
+    (Warn, $($arg:tt)+) => {{
+        if $crate::enabled($crate::Level::Warn) {
+            static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
+            $crate::_klog_print_ratelimited(
+                &__KLOG_RL,
+                false,
+                format_args!("{}\n", format_args!($($arg)+)),
+            );
+        }
+    }};
+    (Info, $($arg:tt)+) => {{
+        if $crate::enabled($crate::Level::Info) {
+            static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
+            $crate::_klog_print_ratelimited(
+                &__KLOG_RL,
+                false,
+                format_args!("{}\n", format_args!($($arg)+)),
+            );
+        }
+    }};
+    (Debug, $($arg:tt)+) => {{
+        #[cfg(debug_assertions)]
+        if $crate::enabled($crate::Level::Debug) {
+            static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
+            $crate::_klog_print_ratelimited(
+                &__KLOG_RL,
+                false,
+                format_args!("{}\n", format_args!($($arg)+)),
+            );
+        }
+    }};
+    (Trace, $($arg:tt)+) => {{
+        #[cfg(debug_assertions)]
+        if $crate::enabled($crate::Level::Trace) {
+            static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
+            $crate::_klog_print_ratelimited(
+                &__KLOG_RL,
+                false,
+                format_args!("{}\n", format_args!($($arg)+)),
+            );
+        }
+    }};
+}
+
+#[cfg(test)]
+static TEST_CONSOLE_EMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_klog1_ratelimit_bounds_dmesg_ring_and_reports_suppressed() {
+        static MOCK_MS: AtomicU64 = AtomicU64::new(10_000);
+        fn mock_clock() -> u64 {
+            MOCK_MS.load(Ordering::Acquire)
+        }
+
+        MOCK_MS.store(10_000, Ordering::Release);
+        TEST_CONSOLE_EMIT_BYTES.store(0, Ordering::Relaxed);
+        register_monotonic_ms(mock_clock);
+        set_profile(KlogProfile::Balanced);
+        syslog_clear();
+
+        // Shared callsite helper so the flood and post-window call exercise the
+        // same per-callsite `RateLimitState`.
+        fn emit_flood_site(label: &str, idx: u32) {
+            klog_ratelimited!(Warn, "{} {}", label, idx);
+        }
+
+        // Write a marker that must survive a 10,000-iteration user-triggerable flood.
+        ring_only_print(format_args!("MARKER_KEEP\n"));
+
+        for i in 0..10_000u32 {
+            emit_flood_site("flood-test line", i);
+        }
+        let console_bytes_during_flood = TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed);
+        assert!(
+            console_bytes_during_flood > 0 && console_bytes_during_flood < 1024,
+            "console output must be bounded to one burst, got {} bytes",
+            console_bytes_during_flood
+        );
+
+        // An independent callsite must still be allowed while the flood site is muted.
+        klog_ratelimited!(Warn, "other-callsite line");
+
+        let mut snap = [0u8; 4096];
+        let n = syslog_read_all(&mut snap, false);
+        let text = core::str::from_utf8(&snap[..n]).expect("valid utf8");
+        assert!(text.contains("MARKER_KEEP\n"), "marker evicted from dmesg");
+        assert!(text.contains("other-callsite line\n"));
+        let flood_lines = text
+            .lines()
+            .filter(|l| l.starts_with("flood-test line "))
+            .count();
+        assert_eq!(flood_lines, DEFAULT_RATELIMIT_BURST as usize);
+
+        // Advance past one rate-limit window: next call at the same callsite must
+        // emit one suppression summary line plus the new message.
+        MOCK_MS.store(10_000 + DEFAULT_RATELIMIT_INTERVAL_MS, Ordering::Release);
+        emit_flood_site("post-window line", 1);
+
+        let n2 = syslog_read_all(&mut snap, false);
+        let text2 = core::str::from_utf8(&snap[..n2]).expect("valid utf8");
+        let expected_suppressed = 10_000 - DEFAULT_RATELIMIT_BURST;
+        let mut expected_msg = RingLineBuffer::new(ConsoleEmitMode::RingOnly);
+        let _ = write!(
+            expected_msg,
+            "[klog] {} messages suppressed",
+            expected_suppressed
+        );
+        let expected_str = core::str::from_utf8(&expected_msg.buf[..expected_msg.len]).unwrap();
+        assert!(
+            text2.contains(expected_str),
+            "missing suppression count line: got:\n{}",
+            text2
+        );
+        assert!(text2.contains("post-window line 1\n"));
+        assert!(text2.contains("MARKER_KEEP\n"));
+    }
 }

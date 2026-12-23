@@ -1640,6 +1640,81 @@ impl Drop for BackpressureWaiterGuard {
     }
 }
 
+/// Bytes dropped from non-panic kernel console logs when the async serial TX
+/// ring was full or under backpressure, avoiding non-preemptible UART spinning.
+static SERIAL_KLOG_DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Total non-panic kernel log bytes dropped from serial console output because
+/// the async TX ring was saturated (the dmesg ring still received them).
+pub fn serial_klog_dropped_bytes() -> u64 {
+    SERIAL_KLOG_DROPPED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Non-blocking serial emit for non-panic `klog!` output: pushes into the async
+/// TX ring when space is available, drops with `SERIAL_KLOG_DROPPED_BYTES` when
+/// saturated instead of spinning on a FIFO backpressure ticket, and falls back
+/// to synchronous `serial_emit` during early boot / shutdown / panic.
+fn serial_emit_nonblocking(stream: SerialStream, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire) || PANIC_CLAIM_STARTED.load(Ordering::Acquire) {
+        serial_emit(stream, chunk);
+        return;
+    }
+
+    let mut need_arm_tx_irq = false;
+    let mut dropped = false;
+    let _ = with_serial(|owner, locked| {
+        if !locked {
+            for &byte in chunk {
+                unsafe { serial_outb(SERIAL_PORT, byte) };
+            }
+            return;
+        }
+        if !SERIAL_TX_IRQ_READY.load(Ordering::Acquire)
+            || PANIC_CLAIM_STARTED.load(Ordering::Acquire)
+        {
+            // Mode transitioned concurrently; drop out to sync fallback below?
+            // Keeping it simple and lock-safe: drop if ring cannot accept.
+            dropped = true;
+            return;
+        }
+        let start = read_tsc();
+        let id = stream.id(owner);
+        let open = SERIAL_OPEN_LINE.load(Ordering::Relaxed);
+        // SAFETY: `SERIAL_OWNER_CPU` is exclusively held with IRQs masked.
+        let ring = unsafe { &mut *SERIAL_TX_RING.0.get() };
+        ring.apply_pending_yield_deferral();
+        let need_newline = open != NO_OPEN_LINE && open != id;
+        let needed = chunk.len() + usize::from(need_newline);
+        if !backpressure_queue_active() && ring.free_space() >= needed {
+            if need_newline {
+                ring.push_byte(b'\n');
+            }
+            ring.push_slice(chunk);
+            SERIAL_TX_PENDING.store(ring.len, Ordering::Release);
+            need_arm_tx_irq = !ring.tx_irq_armed && !ring.tx_irq_deferred && ring.len > 0;
+            let next_open = match chunk.last() {
+                Some(b'\n') => NO_OPEN_LINE,
+                Some(_) => id,
+                None => open,
+            };
+            SERIAL_OPEN_LINE.store(next_open, Ordering::Relaxed);
+            let held = read_tsc().wrapping_sub(start);
+            record_serial_hold(held, chunk.len(), true);
+        } else {
+            dropped = true;
+        }
+    });
+
+    if dropped {
+        SERIAL_KLOG_DROPPED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    } else if need_arm_tx_irq {
+        arm_serial_tx_irq_if_needed();
+    }
+}
+
 fn serial_emit(stream: SerialStream, chunk: &[u8]) {
     let mut ready_wait_spins = 0usize;
     let mut sync_sent = 0usize;
@@ -2208,6 +2283,14 @@ impl<S: ChunkSink> Drop for SerialChunker<S> {
     }
 }
 
+struct NonBlockingSerialSink(SerialStream);
+
+impl ChunkSink for NonBlockingSerialSink {
+    fn emit(&mut self, chunk: &[u8]) {
+        serial_emit_nonblocking(self.0, chunk);
+    }
+}
+
 /// Kernel console output (`print!`/`println!`/klog). The serial copy is
 /// sanitized.
 #[doc(hidden)]
@@ -2216,6 +2299,31 @@ pub fn _print(args: fmt::Arguments) {
     write_display(args);
     // 始终同时发送到串口，便于在 -nographic 模式下查看
     let _ = SerialChunker::new(true, SerialSink(SerialStream::Kernel)).write_fmt(args);
+}
+
+/// Pre-formatted kernel console output for non-panic `klog!`: writes the
+/// already-formatted line to the display and pushes to the serial TX ring
+/// non-blockingly (dropping with `SERIAL_KLOG_DROPPED_BYTES` if saturated).
+#[doc(hidden)]
+pub fn _print_preformatted_nonblocking(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    write_display(format_args!("{}", text));
+    let mut chunker = SerialChunker::new(true, NonBlockingSerialSink(SerialStream::Kernel));
+    chunker.push_str(text);
+}
+
+/// Pre-formatted kernel console output for forced/panic-critical logs: writes
+/// the already-formatted line synchronously to display and serial without dropping.
+#[doc(hidden)]
+pub fn _print_preformatted(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    write_display(format_args!("{}", text));
+    let mut chunker = SerialChunker::new(true, SerialSink(SerialStream::Kernel));
+    chunker.push_str(text);
 }
 
 /// Kernel diagnostics for the serial console only (the
@@ -2396,6 +2504,7 @@ mod tests {
         SERIAL_TX_DRAIN_SEQ.store(0, Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_PENDING.store(false, Ordering::SeqCst);
         SERIAL_TX_LAST_TICK_SEQ.store(0, Ordering::SeqCst);
+        SERIAL_KLOG_DROPPED_BYTES.store(0, Ordering::SeqCst);
         BACKPRESSURE_NEXT_TICKET.store(1, Ordering::SeqCst);
         BACKPRESSURE_SERVING_TICKET.store(1, Ordering::SeqCst);
         BP_IN_WAIT.with(|flag| flag.set(false));
@@ -3172,6 +3281,27 @@ mod tests {
 
         flush_serial_sync();
         assert_eq!(port_log().len(), 45);
+    }
+
+    #[test]
+    fn nonblocking_klog_emit_drops_with_counter_when_tx_ring_full() {
+        let _guard = serial_test_state();
+        enable_serial_tx_irq();
+
+        // Fill the async TX ring to capacity using small chunks.
+        let fill = [b'A'; SERIAL_CHUNK];
+        while unsafe { (*SERIAL_TX_RING.0.get()).free_space() } >= SERIAL_CHUNK {
+            serial_emit_nonblocking(SerialStream::Kernel, &fill);
+        }
+        assert_eq!(serial_klog_dropped_bytes(), 0);
+
+        // Next non-blocking klog emit must NOT spin; it must drop and account bytes.
+        let overflow = b"saturated-line\n";
+        serial_emit_nonblocking(SerialStream::Kernel, overflow);
+        assert_eq!(serial_klog_dropped_bytes(), overflow.len() as u64);
+
+        // Drain and verify clean state.
+        flush_serial_sync();
     }
 }
 

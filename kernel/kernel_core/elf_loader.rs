@@ -1351,7 +1351,7 @@ fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
         if ph.p_type == ELF64_PT_LOAD {
             load_segment_count += 1;
             if load_segment_count > MAX_ELF_LOAD_SEGMENTS {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "ELF loader: too many PT_LOAD segments ({} > {})",
                     load_segment_count,
@@ -1996,7 +1996,7 @@ fn load_segment_tracked<S: ElfImageSource + ?Sized>(
 
     let charge_bytes = (page_count * PAGE_SIZE) as u64;
     if cgroup::try_charge_memory(cgroup_id, charge_bytes).is_err() {
-        klog!(
+        klog_ratelimited!(
             Error,
             "ELF loader: cgroup memory limit exceeded for segment (need {} bytes)",
             charge_bytes

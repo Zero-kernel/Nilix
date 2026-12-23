@@ -2092,7 +2092,7 @@ fn sys_clone_with_extra(
                 Some(ns)
             }
             Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max depth exceeded"
                 );
@@ -2102,7 +2102,7 @@ fn sys_clone_with_extra(
                 crate::user_namespace::UserNsError::MaxNamespaces
                 | crate::user_namespace::UserNsError::NamespaceIdOverflow,
             ) => {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max namespaces exceeded"
                 );

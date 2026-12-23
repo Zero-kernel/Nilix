@@ -1359,7 +1359,7 @@ pub(super) fn exec_from_bytes(
         min_initial_stack_bytes,
     )
     .map_err(|e| {
-        klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
+        klog_ratelimited!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
         SyscallError::ENOEXEC
     })?;
     // load_elf has consumed every byte it needs. Release the image

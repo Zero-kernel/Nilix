@@ -147,10 +147,15 @@ run_suite audit 28 0 \
 # C3 (#90): which display backend console output is mirrored to, and that
 # none is touched when the firmware's framebuffer was rejected, by the
 # memory-map check or by the driver for its geometry.
-run_suite drivers 50 0 \
+run_suite drivers 51 0 \
     --manifest-path kernel/drivers/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features cpu_local/host_harness \
+    --lib --locked
+
+run_suite klog 1 0 \
+    --manifest-path kernel/klog/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
     --lib --locked
 
 # The syscall_test-only guest-oracle policy and missing-subject probe.
