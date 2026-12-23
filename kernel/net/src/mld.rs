@@ -856,6 +856,26 @@ pub fn joined_groups_v6_for_ns_if(
     (count, has_more)
 }
 
+/// Remove all IPv6 multicast memberships and MLD timer/rate-limiter entries
+/// bound to `(net_ns_id, ifindex)` when that interface is deleted or leaves
+/// `net_ns_id`.
+pub fn purge_ifindex(net_ns_id: u64, ifindex: u32) {
+    if ifindex == 0 {
+        return;
+    }
+    let mut tbl = MLD_MULTICAST_TABLE.lock();
+    tbl.entries
+        .retain(|k, _| !(k.0 == net_ns_id && k.2 == ifindex));
+    tbl.v1_compat_until
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
+    tbl.query_rl
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
+    tbl.pending_reports
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
+    tbl.unsolicited_reports
+        .retain(|k, _| !(k.0 == net_ns_id && k.1 == ifindex));
+}
+
 /// Remove all IPv6 multicast memberships and MLD compatibility timers owned by `net_ns_id`.
 pub fn cleanup_namespace_v6(net_ns_id: u64) {
     let mut tbl = MLD_MULTICAST_TABLE.lock();

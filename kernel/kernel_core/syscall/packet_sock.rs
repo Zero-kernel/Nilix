@@ -575,10 +575,11 @@ pub(super) fn sys_packet_getsockname(
     match kind {
         net::packet_sock::PacketSockKind::PacketRaw
         | net::packet_sock::PacketSockKind::PacketDgram => {
-            let is_l3_tun = bound_ifindex != 0
+            let live_bound = bound_ifindex != 0 && bound_ifindex != net::packet_sock::DEAD_IFINDEX;
+            let is_l3_tun = live_bound
                 && net::tuntap::is_tuntap_ifindex(bound_ifindex)
                 && !net::tuntap::is_tuntap_tap_in_ns(ns_id, bound_ifindex);
-            let mac = if bound_ifindex != 0 && !is_l3_tun {
+            let mac = if live_bound && !is_l3_tun {
                 interface_mac_in_ns(&sock.net_ns, bound_ifindex)
             } else {
                 net::EthAddr::ZERO
@@ -591,13 +592,17 @@ pub(super) fn sys_packet_getsockname(
                 sll_ifindex: bound_ifindex as i32,
                 sll_hatype: if bound_ifindex == net::IFINDEX_LO {
                     net::packet_sock::ARPHRD_LOOPBACK
-                } else if is_l3_tun {
+                } else if is_l3_tun || bound_ifindex == net::packet_sock::DEAD_IFINDEX {
                     net::packet_sock::ARPHRD_NONE
                 } else {
                     net::packet_sock::ARPHRD_ETHER
                 },
                 sll_pkttype: 0,
-                sll_halen: if is_l3_tun { 0 } else { 6 },
+                sll_halen: if is_l3_tun || bound_ifindex == net::packet_sock::DEAD_IFINDEX {
+                    0
+                } else {
+                    6
+                },
                 sll_addr,
             };
             write_sockaddr_ll(&sa, addr, addrlen)?;
