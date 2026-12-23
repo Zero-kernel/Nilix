@@ -917,6 +917,18 @@ pub trait FileOps: Send + Sync {
         Err(SyscallError::EBADF)
     }
 
+    /// Retain the inode backing a Landlock rule without keeping its open
+    /// description or mount alive, returning `(generation, pin)`. Called after
+    /// stat, outside process locks. Descriptors without a stable VFS inode
+    /// identity cannot anchor a path rule.
+    fn landlock_inode_pin(
+        &self,
+        _dev: u64,
+        _ino: u64,
+    ) -> Result<(u64, Arc<dyn Any + Send + Sync>), SyscallError> {
+        Err(SyscallError::EBADF)
+    }
+
     /// Optional lock-order-safe inline `fstat` fast path callable while holding
     /// the caller's `Process` lock (zero `Box` clone, zero `Arc` traffic).
     ///
@@ -14336,6 +14348,7 @@ fn try_recycle_reaped_pcb(
     // Use `Arc::get_mut` to atomically prove both
     // `strong_count == 1` and `weak_count == 0` without racing a concurrent
     // `Weak::upgrade()` + `Weak::drop()` interleaving.
+    let mut landlock_to_drop = None;
     let mut seccomp_to_drop = SeccompState::new();
     let mut signal_frames_to_drop: Option<crate::signal_frame::SignalFrameStateBox> = None;
     let (eligible, charger_owner_key, child_host_uid, name_cap) = {
@@ -14415,7 +14428,9 @@ fn try_recycle_reaped_pcb(
             seccomp_to_drop = core::mem::replace(&mut proc.seccomp_state, SeccompState::new());
             signal_frames_to_drop = proc.signal_frames.take_heap_state_and_clear();
             proc.pledge_state = None;
-            proc.landlock_domain = None;
+            // A final rule pin can release a filesystem inode. Keep its
+            // destructor outside the recycled PCB lock, like the fd table.
+            landlock_to_drop = proc.landlock_domain.take();
             proc.lsm_attrs = None;
             proc.personality = 0;
             proc.ioprio = 0;
@@ -14528,6 +14543,7 @@ fn try_recycle_reaped_pcb(
         }
     };
 
+    drop(landlock_to_drop);
     drop(seccomp_to_drop);
     drop(signal_frames_to_drop);
     drop(fds_to_drop);

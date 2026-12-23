@@ -564,6 +564,17 @@ pub trait Inode: Send + Sync {
         self.stat().map(|s| s.mode.is_dir()).unwrap_or(false)
     }
 
+    /// Optional Landlock object-identity generation for path rules.
+    ///
+    /// - `Some(0)`: holding `Arc<dyn Inode>` keeps `(fs_id, ino)` uniquely bound
+    ///   to this object for its lifetime (ext2, ramfs, static nodes).
+    /// - `Some(gen)` (`gen != 0`): `(fs_id, ino, gen)` distinguishes distinct
+    ///   dynamic instances that reuse `(fs_id, ino)` (e.g. `devpts`, `procfs`).
+    /// - `None`: unstable synthetic wrapper that cannot anchor a Landlock rule.
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(0)
+    }
+
     /// Check if this inode is a regular file
     fn is_file(&self) -> bool {
         self.stat().map(|s| s.mode.is_file()).unwrap_or(false)
@@ -2310,7 +2321,13 @@ impl PreparedFileHandle {
                                     ),
                                 FileLifetime::Filesystem(_) => {
                                     let mut eval = domain.fs_evaluator();
-                                    eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                    if let Some(gen) = src.inode.landlock_generation() {
+                                        eval.visit_ancestor(
+                                            src.inode.fs_id(),
+                                            src.inode.ino(),
+                                            gen,
+                                        );
+                                    }
                                     eval.permits(open_access)
                                 }
                             };
@@ -2330,7 +2347,13 @@ impl PreparedFileHandle {
                                     ),
                                 FileLifetime::Filesystem(_) => {
                                     let mut eval = domain.fs_evaluator();
-                                    eval.visit_ancestor(src.inode.fs_id(), src.inode.ino());
+                                    if let Some(gen) = src.inode.landlock_generation() {
+                                        eval.visit_ancestor(
+                                            src.inode.fs_id(),
+                                            src.inode.ino(),
+                                            gen,
+                                        );
+                                    }
                                     eval.permits(kernel_core::syscall::LANDLOCK_ACCESS_FS_TRUNCATE)
                                 }
                             };
@@ -4452,6 +4475,27 @@ impl FileOps for FileHandle {
     /// the fd. Uses the FileHandle's internal set_cap_id method (OnceCell-based).
     fn set_cap_id(&self, id: cap::CapId) {
         self.set_cap_id(id);
+    }
+
+    fn landlock_inode_pin(
+        &self,
+        dev: u64,
+        ino: u64,
+    ) -> Result<(u64, Arc<dyn Any + Send + Sync>), SyscallError> {
+        // Use exactly the identity compared by walk_landlock_ancestors.
+        // The canonical inode keeps an unlinked ext2 number unavailable
+        // until both the ruleset and all restricted domains release it, while
+        // `landlock_generation()` distinguishes dynamic recycled inodes (or
+        // rejects unstable synthetic wrappers).
+        if self.inode.fs_id() != dev || self.inode.ino() != ino {
+            return Err(SyscallError::EBADF);
+        }
+        let generation = self
+            .inode
+            .landlock_generation()
+            .ok_or(SyscallError::EBADF)?;
+        let pin = Arc::try_new(Arc::clone(&self.inode)).map_err(|_| SyscallError::ENOMEM)?;
+        Ok((generation, pin))
     }
 
     /// Return actual inode metadata for fstat.
