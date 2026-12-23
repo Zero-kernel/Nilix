@@ -7440,6 +7440,7 @@ fn transmit_veth(
         match outcome {
             CtEgressResult::Committed(_) => send_hop(ip_pkt),
             CtEgressResult::Rejected(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => Err(error),
             CtEgressResult::QueuedOwnerStale(_) => Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => Err(TxError::IoError),
@@ -9182,6 +9183,7 @@ pub(crate) fn loopback_udp_direct_admit(
         match outcome {
             CtEgressResult::Committed(_) => {}
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => return Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => return Err(error),
             CtEgressResult::QueuedOwnerStale(_) => return Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => return Err(TxError::IoError),
@@ -9406,6 +9408,7 @@ fn transmit_loopback(
                 return Ok(());
             }
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => return Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => return Err(error),
             CtEgressResult::QueuedOwnerStale(_) => return Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => return Err(TxError::IoError),
@@ -10564,6 +10567,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
         return match outcome {
             CtEgressResult::Committed(_) => Ok(()),
             CtEgressResult::Rejected(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => Err(error),
             CtEgressResult::QueuedOwnerStale(_) => Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => Err(TxError::IoError),
@@ -11304,6 +11308,9 @@ where
                     TxError::InvalidBuffer,
                     reply,
                 )),
+                CtEgressResult::Contended => {
+                    Err(PreparedReplyTxError::Retryable(TxError::QueueFull, reply))
+                }
                 CtEgressResult::QueueFailed(error) => {
                     let mut reply = reply;
                     if error == TxError::QueueFull {
@@ -11416,6 +11423,9 @@ where
                     TxError::InvalidBuffer,
                     reply,
                 )),
+                CtEgressResult::Contended => {
+                    Err(PreparedReplyTxError::Retryable(TxError::QueueFull, reply))
+                }
                 CtEgressResult::QueueFailed(error) => {
                     let mut reply = reply;
                     if error == TxError::QueueFull {
@@ -16562,12 +16572,17 @@ mod tests {
                 peer,
                 8080,
                 40_192,
-                &L4Meta::new(TCP_FLAG_ACK, 0),
+                &L4Meta::new(TCP_FLAG_FIN | TCP_FLAG_ACK, 0),
                 3,
                 || {
-                    // A committed-state lookup deliberately hides this flow.
-                    assert!(table.lookup(&key).is_none());
-                    if let Err(PreparedReplyTxError::Retryable(TxError::InvalidBuffer, owner)) =
+                    // An existing flow with a pending state change still exposes
+                    // its committed state to lookup(), while a racing state-changing
+                    // RST sees Contended (QueueFull) and never falls back to stateless RST.
+                    assert_eq!(
+                        table.lookup(&key).unwrap().state,
+                        CtProtoState::Tcp(TcpCtState::Established)
+                    );
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
                         complete_prepared_reply_transaction(reply, 4, NS, &stats, false, || {
                             rst_queued.set(true);
                             Ok(())
@@ -16594,10 +16609,12 @@ mod tests {
                 !rst_queued.get(),
                 "pending tracking must not use stateless RST egress"
             );
-            assert_eq!(
-                table.lookup(&key).unwrap().state,
+            let expected_after_outer = if outer_succeeds {
+                CtProtoState::Tcp(TcpCtState::CloseWait)
+            } else {
                 CtProtoState::Tcp(TcpCtState::Established)
-            );
+            };
+            assert_eq!(table.lookup(&key).unwrap().state, expected_after_outer);
             let reply = retry.expect("contention preserves the prepared retry owner");
             assert!(
                 complete_prepared_reply_transaction(reply, 5, NS, &stats, false, || Ok(())).is_ok()

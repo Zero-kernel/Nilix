@@ -49,12 +49,23 @@ pub(crate) struct TcpCloseToken(core::num::NonZeroU64);
 #[derive(Debug, Clone, Copy)]
 struct PendingEgress {
     token: u64,
+    /// `true` iff this transaction is creating a brand-new (or replacing an
+    /// expired) flow that has no committed state yet; `false` when modifying
+    /// an existing committed flow.
+    creating: bool,
+    /// Committed state observed when the reservation was created.
+    base_state: CtProtoState,
     new_state: CtProtoState,
     decision: CtDecision,
     state_dir: ConntrackDir,
+    proto: u8,
+    l4: L4Meta,
     payload_len: usize,
     now_ms: u64,
     tcp_handshake: TcpLocalHandshake,
+    /// Set by `commit_tcp_close` / `commit_tcp_ingress_reset` while pending so
+    /// finalize never resurrects a closed connection.
+    forced_close_override: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,6 +598,10 @@ pub struct CtUpdateResult {
 pub enum CtEgressResult<E> {
     Committed(CtUpdateResult),
     Rejected(CtUpdateResult),
+    /// Another CPU currently holds a pending state-changing or creating egress
+    /// reservation on the same flow. Callers should retry or surface EAGAIN
+    /// rather than reporting Invalid / EINVAL.
+    Contended,
     QueueFailed(E),
     /// The device accepted the packet and conntrack committed the exact wire
     /// transition, but the identity-bound socket operation could no longer be
@@ -818,11 +833,16 @@ impl ConntrackTable {
     }
 
     /// Look up an entry by flow key.
+    ///
+    /// Flows whose creating egress packet has not yet settled (`creating == true`)
+    /// have no committed state and remain hidden; existing flows with a pending
+    /// state-changing egress still expose their committed state so firewall policy
+    /// continues seeing `ESTABLISHED`.
     pub fn lookup(&self, key: &FlowKey) -> Option<ConntrackEntry> {
         let entries = self.entries.read();
         entries.get(key).and_then(|entry_lock| {
             let entry = entry_lock.lock();
-            entry.pending_egress.is_none().then(|| entry.clone())
+            (!entry.pending_egress.is_some_and(|p| p.creating)).then(|| entry.clone())
         })
     }
 
@@ -837,7 +857,7 @@ impl ConntrackTable {
         let entries = self.entries.read();
         entries.get(key).is_some_and(|entry_lock| {
             let entry = entry_lock.lock();
-            entry.pending_egress.is_none() && !entry.is_expired(now_ms)
+            !entry.pending_egress.is_some_and(|p| p.creating) && !entry.is_expired(now_ms)
         })
     }
 
@@ -864,7 +884,7 @@ impl ConntrackTable {
             if let Some(entry_lock) = entries.get(&key) {
                 let mut entry = entry_lock.lock();
 
-                if entry.pending_egress.is_some() {
+                if entry.pending_egress.is_some_and(|p| p.creating) {
                     return CtUpdateResult {
                         decision: CtDecision::Invalid,
                         state: entry.state,
@@ -996,6 +1016,86 @@ impl ConntrackTable {
             };
 
         let (key, dir) = FlowKey::from_packet(net_ns_id, proto, src_ip, dst_ip, src_port, dst_port);
+
+        // Steady-state existing-flow fast path: when the flow already has a
+        // committed state (`!creating`), is not expired, and this egress packet
+        // causes NO protocol-state or TCP-handshake transition, avoid setting
+        // `pending_egress` or taking the global write lock so concurrent SMP
+        // egress and reply ingress on the same flow never collide as `Invalid`.
+        let steady_state = {
+            let entries = self.entries.read();
+            if let Some(entry_lock) = entries.get(&key) {
+                let entry = entry_lock.lock();
+                if entry.pending_egress.is_some_and(|p| p.creating) {
+                    return CtEgressResult::Contended;
+                }
+                if !entry.is_expired(now_ms) {
+                    let state_dir = if dir == entry.initiator_dir {
+                        ConntrackDir::Original
+                    } else {
+                        ConntrackDir::Reply
+                    };
+                    let tcp_handshake = self.egress_tcp_handshake(&entry, state_dir, proto, l4);
+                    let (mut new_state, decision) = self.transition_state_with_handshake(
+                        &entry,
+                        state_dir,
+                        proto,
+                        l4,
+                        tcp_handshake,
+                    );
+                    if proto == IPPROTO_TCP && l4.is_rst() {
+                        new_state = CtProtoState::Tcp(TcpCtState::Close);
+                    }
+                    if decision == CtDecision::Invalid {
+                        self.stats
+                            .invalid_transitions
+                            .fetch_add(1, Ordering::Relaxed);
+                        return CtEgressResult::Rejected(CtUpdateResult {
+                            decision,
+                            state: entry.state,
+                            dir,
+                            resource_exhausted: false,
+                        });
+                    }
+                    if new_state == entry.state && tcp_handshake == entry.tcp_local_handshake {
+                        Some((state_dir, decision, new_state))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((state_dir, decision, expected_state)) = steady_state {
+            if let Err(error) = queue() {
+                return CtEgressResult::QueueFailed(error);
+            }
+            let owner_committed = commit_owner();
+            let final_state = {
+                let entries = self.entries.read();
+                if let Some(entry_lock) = entries.get(&key) {
+                    let mut entry = entry_lock.lock();
+                    entry.update_stats(state_dir, l4.payload_len, now_ms);
+                    entry.state
+                } else {
+                    expected_state
+                }
+            };
+            let result = CtUpdateResult {
+                decision,
+                state: final_state,
+                dir,
+                resource_exhausted: false,
+            };
+            return if owner_committed {
+                CtEgressResult::Committed(result)
+            } else {
+                CtEgressResult::QueuedOwnerStale(result)
+            };
+        }
 
         // Existing flows need no collection growth and stay fully concurrent.
         // An absent/expired flow, however, owns the preparation token from its
@@ -1162,12 +1262,7 @@ impl ConntrackTable {
             let replacing_expired = if let Some(entry_lock) = entries.get(&key) {
                 let mut entry = entry_lock.lock();
                 if entry.pending_egress.is_some() {
-                    return CtEgressResult::Rejected(CtUpdateResult {
-                        decision: CtDecision::Invalid,
-                        state: entry.state,
-                        dir,
-                        resource_exhausted: false,
-                    });
+                    return CtEgressResult::Contended;
                 }
                 if !entry.is_expired(now_ms) {
                     let state_dir = if dir == entry.initiator_dir {
@@ -1202,14 +1297,20 @@ impl ConntrackTable {
                             resource_exhausted: false,
                         });
                     }
+                    let base_state = entry.state;
                     entry.pending_egress = Some(PendingEgress {
                         token,
+                        creating: false,
+                        base_state,
                         new_state,
                         decision,
                         state_dir,
+                        proto,
+                        l4: *l4,
                         payload_len: l4.payload_len,
                         now_ms,
                         tcp_handshake,
+                        forced_close_override: false,
                     });
                     drop(entry);
                     existing_reservation = Some(EgressReservation {
@@ -1391,12 +1492,17 @@ impl ConntrackTable {
                 entry.local_origin = true;
                 entry.pending_egress = Some(PendingEgress {
                     token,
+                    creating: true,
+                    base_state: initial_state,
                     new_state: initial_state,
                     decision: CtDecision::New,
                     state_dir: ConntrackDir::Original,
+                    proto,
+                    l4: *l4,
                     payload_len: l4.payload_len,
                     now_ms,
                     tcp_handshake,
+                    forced_close_override: false,
                 });
                 if entries
                     .insert_unique_reserved(key, Mutex::new(entry))
@@ -1680,7 +1786,44 @@ impl ConntrackTable {
         if pending.token != reservation.token {
             return None;
         }
-        entry.state = pending.new_state;
+        let final_state = if pending.forced_close_override || reservation.created_entry {
+            pending.new_state
+        } else if entry.state != pending.base_state {
+            // A concurrent ingress packet advanced `entry.state` while this
+            // state-changing egress was queued: recompute the transition
+            // against the current state (never resurrecting Close/TimeWait).
+            if matches!(
+                entry.state,
+                CtProtoState::Tcp(TcpCtState::Close | TcpCtState::TimeWait)
+            ) {
+                entry.state
+            } else {
+                let recomputed_hs = self.egress_tcp_handshake(
+                    &entry,
+                    pending.state_dir,
+                    pending.proto,
+                    &pending.l4,
+                );
+                let (mut next_state, next_decision) = self.transition_state_with_handshake(
+                    &entry,
+                    pending.state_dir,
+                    pending.proto,
+                    &pending.l4,
+                    recomputed_hs,
+                );
+                if pending.proto == IPPROTO_TCP && pending.l4.is_rst() {
+                    next_state = CtProtoState::Tcp(TcpCtState::Close);
+                }
+                if next_decision == CtDecision::Invalid {
+                    entry.state
+                } else {
+                    next_state
+                }
+            }
+        } else {
+            pending.new_state
+        };
+        entry.state = final_state;
         entry.tcp_local_handshake = pending.tcp_handshake;
         if entry.tcp_generation == 0 && pending.tcp_handshake != TcpLocalHandshake::None {
             entry.tcp_generation = pending.token;
@@ -1689,7 +1832,7 @@ impl ConntrackTable {
         entry.pending_egress = None;
         let result = CtUpdateResult {
             decision: pending.decision,
-            state: pending.new_state,
+            state: final_state,
             dir: reservation.dir,
             resource_exhausted: false,
         };
@@ -1838,7 +1981,7 @@ impl ConntrackTable {
         if let Some(entry_lock) = entries.get(&key) {
             let mut entry = entry_lock.lock();
 
-            if entry.pending_egress.is_some() {
+            if entry.pending_egress.is_some_and(|p| p.creating) {
                 return CtUpdateResult {
                     decision: CtDecision::Invalid,
                     state: entry.state,
@@ -2336,6 +2479,7 @@ impl ConntrackTable {
         let closed = CtProtoState::Tcp(TcpCtState::TimeWait);
         if let Some(pending) = entry.pending_egress.as_mut() {
             pending.new_state = closed;
+            pending.forced_close_override = true;
         }
         entry.state = closed;
         true
@@ -2368,6 +2512,7 @@ impl ConntrackTable {
         // not bring the connection back; a rollback leaves `state` as set here.
         if let Some(pending) = entry.pending_egress.as_mut() {
             pending.new_state = close;
+            pending.forced_close_override = true;
         }
         entry.state = close;
         true
@@ -4572,5 +4717,271 @@ mod tests {
         assert_eq!(table.drain_ns(ns_live), 8);
         assert_eq!(table.len(), 0);
         assert!(table.ns_entry_counts.lock().get(&ns_live).is_none());
+    }
+
+    #[test]
+    fn egress_established_flow_allows_concurrent_reply_ingress_and_second_egress() {
+        let table = ConntrackTable::new();
+        let ns = 0u64;
+        let src = Ipv4Addr::new(10, 0, 2, 15);
+        let dst = Ipv4Addr::new(10, 0, 2, 2);
+
+        // 1. Establish a TCP flow (SYN -> SYN-ACK -> ACK).
+        let syn = L4Meta::new(0x02, 0);
+        let syn_ack = L4Meta::new(0x12, 0);
+        let ack = L4Meta::new(0x10, 0);
+        let data = L4Meta::new(0x10, 64);
+
+        let r1 = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_TCP,
+            src,
+            dst,
+            40000,
+            443,
+            &syn,
+            1_000,
+            || Ok::<(), ()>(()),
+            || true,
+        );
+        assert!(matches!(r1, CtEgressResult::Committed(u) if u.decision == CtDecision::New));
+        let r2 = table.update_on_packet(ns, IPPROTO_TCP, dst, src, 443, 40000, &syn_ack, 1_010);
+        assert_eq!(r2.decision, CtDecision::Related);
+        let r3 = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_TCP,
+            src,
+            dst,
+            40000,
+            443,
+            &ack,
+            1_020,
+            || Ok::<(), ()>(()),
+            || true,
+        );
+        assert!(
+            matches!(r3, CtEgressResult::Committed(u) if u.decision == CtDecision::Established)
+        );
+
+        let (key, _) = FlowKey::from_packet(ns, IPPROTO_TCP, src, dst, 40000, 443);
+
+        // Concurrent reply ingress + second egress + policy lookup during queue()
+        // must all observe Established instead of spurious Invalid.
+        let outer = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_TCP,
+            src,
+            dst,
+            40000,
+            443,
+            &data,
+            1_050,
+            || {
+                let looked = table
+                    .lookup(&key)
+                    .expect("policy lookup must see established flow");
+                assert_eq!(looked.state, CtProtoState::Tcp(TcpCtState::Established));
+
+                let reply =
+                    table.update_on_packet(ns, IPPROTO_TCP, dst, src, 443, 40000, &data, 1_051);
+                assert_eq!(reply.decision, CtDecision::Established);
+
+                let nested_egress = table.update_on_egress_transaction_with_commit(
+                    ns,
+                    IPPROTO_TCP,
+                    src,
+                    dst,
+                    40000,
+                    443,
+                    &data,
+                    1_052,
+                    || Ok::<(), ()>(()),
+                    || true,
+                );
+                assert!(matches!(
+                    nested_egress,
+                    CtEgressResult::Committed(u) if u.decision == CtDecision::Established
+                ));
+                Ok::<(), ()>(())
+            },
+            || true,
+        );
+        assert!(matches!(
+            outer,
+            CtEgressResult::Committed(u) if u.decision == CtDecision::Established
+        ));
+
+        // 2. Establish a UDP flow and verify concurrent egress + reply ingress succeed.
+        let udp_pkt = L4Meta::new(0, 32);
+        let u1 = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_UDP,
+            src,
+            dst,
+            50000,
+            53,
+            &udp_pkt,
+            2_000,
+            || Ok::<(), ()>(()),
+            || true,
+        );
+        assert!(matches!(u1, CtEgressResult::Committed(u) if u.decision == CtDecision::New));
+        let u2 = table.update_on_packet(ns, IPPROTO_UDP, dst, src, 53, 50000, &udp_pkt, 2_010);
+        assert_eq!(u2.decision, CtDecision::Established);
+
+        let udp_outer = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_UDP,
+            src,
+            dst,
+            50000,
+            53,
+            &udp_pkt,
+            2_020,
+            || {
+                let udp_inner = table.update_on_egress_transaction_with_commit(
+                    ns,
+                    IPPROTO_UDP,
+                    src,
+                    dst,
+                    50000,
+                    53,
+                    &udp_pkt,
+                    2_021,
+                    || Ok::<(), ()>(()),
+                    || true,
+                );
+                assert!(matches!(
+                    udp_inner,
+                    CtEgressResult::Committed(u) if u.decision == CtDecision::Established
+                ));
+                let udp_reply =
+                    table.update_on_packet(ns, IPPROTO_UDP, dst, src, 53, 50000, &udp_pkt, 2_022);
+                assert_eq!(udp_reply.decision, CtDecision::Established);
+                Ok::<(), ()>(())
+            },
+            || true,
+        );
+        assert!(matches!(
+            udp_outer,
+            CtEgressResult::Committed(u) if u.decision == CtDecision::Established
+        ));
+    }
+
+    #[test]
+    fn egress_state_changing_flow_preserves_ingress_and_creating_flow_fails_closed() {
+        let table = ConntrackTable::new();
+        let ns = 0u64;
+        let src = Ipv4Addr::new(10, 0, 2, 16);
+        let dst = Ipv4Addr::new(10, 0, 2, 3);
+        let syn = L4Meta::new(0x02, 0);
+        let syn_ack = L4Meta::new(0x12, 0);
+        let ack = L4Meta::new(0x10, 0);
+        let fin_ack = L4Meta::new(0x11, 0);
+
+        let (key, _) = FlowKey::from_packet(ns, IPPROTO_TCP, src, dst, 41000, 80);
+
+        // 1. While the creating SYN is pending in queue(), lookup() and ingress
+        // MUST still fail closed (no committed state exists yet), and a second
+        // concurrent egress reports Contended rather than Invalid.
+        let create_res = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_TCP,
+            src,
+            dst,
+            41000,
+            80,
+            &syn,
+            1_000,
+            || {
+                assert!(table.lookup(&key).is_none());
+                let racing_in =
+                    table.update_on_packet(ns, IPPROTO_TCP, dst, src, 80, 41000, &syn_ack, 1_001);
+                assert_eq!(racing_in.decision, CtDecision::Invalid);
+                let racing_out = table.update_on_egress_transaction_with_commit(
+                    ns,
+                    IPPROTO_TCP,
+                    src,
+                    dst,
+                    41000,
+                    80,
+                    &syn,
+                    1_002,
+                    || Ok::<(), ()>(()),
+                    || true,
+                );
+                assert!(matches!(racing_out, CtEgressResult::Contended));
+                Ok::<(), ()>(())
+            },
+            || true,
+        );
+        assert!(
+            matches!(create_res, CtEgressResult::Committed(u) if u.decision == CtDecision::New)
+        );
+
+        // Finish handshake to Established.
+        assert_eq!(
+            table
+                .update_on_packet(ns, IPPROTO_TCP, dst, src, 80, 41000, &syn_ack, 1_010)
+                .decision,
+            CtDecision::Related
+        );
+        assert!(matches!(
+            table.update_on_egress_transaction_with_commit(
+                ns,
+                IPPROTO_TCP,
+                src,
+                dst,
+                41000,
+                80,
+                &ack,
+                1_020,
+                || Ok::<(), ()>(()),
+                || true,
+            ),
+            CtEgressResult::Committed(u) if u.decision == CtDecision::Established
+        ));
+
+        // 2. Send a state-changing FIN (Established -> FinWait): while queued,
+        // lookup() still exposes committed Established and concurrent reply
+        // ingress succeeds instead of returning Invalid.
+        let fin_res = table.update_on_egress_transaction_with_commit(
+            ns,
+            IPPROTO_TCP,
+            src,
+            dst,
+            41000,
+            80,
+            &fin_ack,
+            1_030,
+            || {
+                let looked = table
+                    .lookup(&key)
+                    .expect("existing flow with pending state change must stay visible");
+                assert_eq!(looked.state, CtProtoState::Tcp(TcpCtState::Established));
+                let reply_ack =
+                    table.update_on_packet(ns, IPPROTO_TCP, dst, src, 80, 41000, &ack, 1_031);
+                assert_eq!(reply_ack.decision, CtDecision::Established);
+                let racing_fin = table.update_on_egress_transaction_with_commit(
+                    ns,
+                    IPPROTO_TCP,
+                    src,
+                    dst,
+                    41000,
+                    80,
+                    &fin_ack,
+                    1_032,
+                    || Ok::<(), ()>(()),
+                    || true,
+                );
+                assert!(matches!(racing_fin, CtEgressResult::Contended));
+                Ok::<(), ()>(())
+            },
+            || true,
+        );
+        assert!(matches!(
+            fin_res,
+            CtEgressResult::Committed(u) if u.state == CtProtoState::Tcp(TcpCtState::FinWait)
+        ));
     }
 }
