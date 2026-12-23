@@ -367,15 +367,9 @@ pub struct FeatureAbsentHook {
 /// removing the entry, and then the census requires the hook to be called.
 /// A family wired for some of its syscalls only moves to
 /// [`PARTIALLY_WIRED_HOOKS`], which keeps the rest fenced.
-/// Entries with no syscall numbers (file-backed mmap inside `sys_mmap`) are
-/// closed by the boundary in `reason`, not by a mechanical gate. INV-SEC-03:
-/// a policy may implement these methods, but its documentation must call them
-/// dormant (see `SecureBaselinePolicy`).
-pub const FEATURE_ABSENT_HOOKS: &[FeatureAbsentHook] = &[FeatureAbsentHook {
-    hook: "hook_file_mmap",
-    syscalls: &[],
-    reason: "sys_mmap returns EOPNOTSUPP for fd >= 0 before any mapping",
-}];
+/// All current hook families have a production caller. The census keeps
+/// the exemption table empty.
+pub const FEATURE_ABSENT_HOOKS: &[FeatureAbsentHook] = &[];
 
 /// A wired hook family that some of its syscalls do not reach yet
 /// (see [`PARTIALLY_WIRED_HOOKS`]).
@@ -2628,10 +2622,21 @@ mod syscall_fastpath_tests {
         set_policy(&DENY_ALL);
         assert!(ACTIVE_HAS_SYSCALL_HOOKS.load(Ordering::Acquire));
         assert_eq!(hook_syscall_enter(&ctx), Err(LsmError::Denied));
+        let subject = ProcessCtx {
+            pid: 7,
+            tgid: 7,
+            uid: 0,
+            gid: 0,
+            euid: 0,
+            egid: 0,
+            cap: None,
+        };
+        assert_eq!(hook_file_mmap(&subject, 42, 4, 2), Err(LsmError::Denied));
 
         init();
         assert!(!ACTIVE_HAS_SYSCALL_HOOKS.load(Ordering::Acquire));
         assert_eq!(hook_syscall_enter(&ctx), Ok(()));
         assert_eq!(hook_syscall_exit(&ctx, 0), Ok(()));
+        assert_eq!(hook_file_mmap(&subject, 42, 4, 2), Ok(()));
     }
 }
