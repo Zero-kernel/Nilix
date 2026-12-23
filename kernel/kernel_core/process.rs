@@ -10202,6 +10202,9 @@ impl Process {
         );
         let files = Arc::new(FilesTable::new());
         let sigactions = Arc::new(crate::signal::SignalTable::new());
+        // Ensure the shared-fs zombie detachment sentinel exists before any PCB
+        // is constructed so `terminate_process()` detaches allocation-free.
+        let _ = ensure_detached_zombie_fs().expect("detached zombie fs sentinel");
         let fs = Arc::new(crate::fs_context::FsContextHandle::new(
             crate::fs_context::FsContextState::default(),
             0o022,
@@ -10306,6 +10309,9 @@ impl Process {
         }
         owned_name.push_str(name.as_str());
 
+        // Guarantee the zombie fs-detachment sentinel is pre-allocated before
+        // publishing any PCB so `terminate_process()` never allocates on exit.
+        ensure_detached_zombie_fs().map_err(|_| ProcessCreateError::OutOfMemory)?;
         let (mm, thread_group, cap_table, files, sigactions, fs) = match shared {
             Some(s) => (
                 s.mm,
@@ -13884,6 +13890,9 @@ pub fn init() {
     // N4: Pre-allocate the sentinel MmState once at boot so exiting vfork
     // children detach their shared VM allocation-free at runtime.
     let _ = detached_zombie_mm();
+    // Pre-allocate the sentinel FsContextHandle once at boot so exiting
+    // CLONE_FS children and threads detach shared fs state allocation-free.
+    ensure_detached_zombie_fs().expect("detached zombie fs sentinel");
     klog_always!("  Process subsystem initialized (boot CR3 cached)");
 }
 
@@ -26771,6 +26780,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let retarget_group: Option<(Arc<ThreadGroup>, u64)>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
+        let exit_fs_handle: Option<Arc<crate::fs_context::FsContextHandle>>;
+        let exit_fs_state: Option<crate::fs_context::FsContextState>;
         let exit_seccomp: SeccompState;
         let exit_rt_sigqueue: crate::signal::RtSigQueue;
         let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
@@ -26796,6 +26807,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_session_keyring: i32;
         // Removed mmap_snapshot (allocation-free validation)
 
+        let detached_fs_sentinel = detached_zombie_fs_preallocated();
         {
             let mut proc = process.lock();
             tgid = proc.tgid;
@@ -26819,6 +26831,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 let files = Arc::clone(&proc.files);
                 release_files_owner_locked_for_exit(&proc, &files)
             };
+            // POSIX exit_fs semantics: detach shared `FsContextHandle` (CLONE_FS,
+            // threads, exec handoffs) and drop private directory bindings before
+            // publishing Zombie / waking vfork parents so unreaped zombies never
+            // keep `Arc::strong_count(&parent.fs) > 1` or pin mounts.
+            (exit_fs_handle, exit_fs_state) =
+                release_fs_on_exit_locked(&mut proc, detached_fs_sentinel);
         }
         // A perf descriptor can wait for the current thread's own step.
         // Release it first, then run all potentially sleeping destructors
@@ -26833,6 +26851,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
         drop(handoff_fds);
         drop(exit_fds);
+        drop(exit_fs_handle);
+        drop(exit_fs_state);
         {
             let mut proc = process.lock();
             // G7 (review D3): group signals this task claimed but never
@@ -28200,6 +28220,62 @@ fn detached_zombie_mm() -> Option<Arc<MmLock>> {
     }
     let fresh = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).ok()?;
     Some(Arc::clone(DETACHED_ZOMBIE_MM.call_once(|| fresh)))
+}
+
+static DETACHED_ZOMBIE_FS: spin::Once<Arc<crate::fs_context::FsContextHandle>> = spin::Once::new();
+
+fn ensure_detached_zombie_fs() -> Result<Arc<crate::fs_context::FsContextHandle>, ()> {
+    if let Some(fs) = DETACHED_ZOMBIE_FS.get() {
+        return Ok(Arc::clone(fs));
+    }
+    let fresh = Arc::try_new(crate::fs_context::FsContextHandle::new(
+        crate::fs_context::FsContextState::empty(),
+        0o022,
+    ))
+    .map_err(|_| ())?;
+    Ok(Arc::clone(DETACHED_ZOMBIE_FS.call_once(|| fresh)))
+}
+
+/// Strictly allocation-free accessor used by `terminate_process()`.
+/// Every PCB constructor (`Process::new` / `Process::try_new_with_parts`) and
+/// `process::init()` guarantee `DETACHED_ZOMBIE_FS` is already populated.
+fn detached_zombie_fs_preallocated() -> Arc<crate::fs_context::FsContextHandle> {
+    Arc::clone(
+        DETACHED_ZOMBIE_FS
+            .get()
+            .expect("detached zombie fs sentinel initialized before PCB creation"),
+    )
+}
+
+fn release_fs_on_exit_locked(
+    proc: &mut Process,
+    sentinel: Arc<crate::fs_context::FsContextHandle>,
+) -> (
+    Option<Arc<crate::fs_context::FsContextHandle>>,
+    Option<crate::fs_context::FsContextState>,
+) {
+    if Arc::strong_count(&proc.fs) > 1 {
+        (Some(core::mem::replace(&mut proc.fs, sentinel)), None)
+    } else {
+        // Keep private `Arc<FsContextHandle>` intact so `try_recycle_reaped_pcb`
+        // can still prove unique ownership via `Arc::get_mut`, while releasing
+        // any retained root/cwd directory handles immediately on exit.
+        (
+            None,
+            Some(proc.fs.replace(crate::fs_context::FsContextState::empty())),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn release_fs_on_exit_for_test(process: &ProcessArc) {
+    let sentinel = detached_zombie_fs_preallocated();
+    let (old_handle, old_state) = {
+        let mut proc = process.lock();
+        release_fs_on_exit_locked(&mut proc, sentinel)
+    };
+    drop(old_handle);
+    drop(old_state);
 }
 
 /// N4: Atomically swap `proc.memory_space`/`user_memory_space` (and optionally
