@@ -67,6 +67,18 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         self.assertEqual(status, 1)
         self.assertEqual(events, ['lint', 'python', 'shell-syntax', 'ext3-fixture', 'report'])
 
+    def test_nightly_fuzzing_does_not_need_kani(self):
+        # fuzz.yml runs the tools group on a runner without Kani.
+        status, events = self.run_group('tools')
+        self.assertEqual(status, 0)
+        self.assertIn('executor', events)
+        self.assertEqual([name for name in events if name.startswith('kani')], [])
+
+    def test_failed_proof_fails_the_group_but_still_checks_planted_bugs(self):
+        status, events = self.run_group('proofs', FAIL_GATE='kani-proofs')
+        self.assertEqual(status, 1)
+        self.assertEqual(events, ['kani-proofs', 'kani-mutations', 'report'])
+
     def test_build_failure_prevents_guest_launch_but_keeps_report(self):
         status, events = self.run_group('musl', FAIL_GATE='build')
         self.assertEqual(status, 7)
