@@ -48,7 +48,7 @@ def parse(output):
         started = RESULT.match(line)
         if started:
             current[thread] = started.group(1).replace("::proofs::", "::", 1)
-            results[current[thread]] = ["no result", None]
+            results[current[thread]] = ["no result", None, False]
         name = current.get(thread)
         if name is None:
             continue
@@ -60,11 +60,16 @@ def parse(output):
                 results[name][0] = "tool error"
         elif line.startswith("Failed Checks:"):
             results[name][0] = "failed"
+        elif covers := re.match(r"^ \*\* (\d+) of (\d+) cover properties satisfied", line):
+            # A proof that never reaches its checks holds, but says nothing.
+            if covers.group(1) != covers.group(2):
+                results[name][2] = True
         elif line.startswith("CBMC timed out"):
             results[name][0] = "timed out"
         elif line.startswith("Verification Time: "):
             results[name][1] = round(float(line.split()[2].rstrip("s")), 1)
-    return results
+    return {name: ("vacuous" if empty and verdict == "proven" else verdict, seconds)
+            for name, (verdict, seconds, empty) in results.items()}
 
 
 def filters(contract, names):
