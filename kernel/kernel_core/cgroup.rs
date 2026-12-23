@@ -10540,6 +10540,25 @@ mod cgroup_limit_tests {
         delete_cgroup(parent.id()).expect("delete freeze parent");
     }
 
+    /// Assert the weight scale of `id`, retrying transient `CGROUP_REGISTRY.write()`
+    /// contention from parallel hosted tests (under contention
+    /// `effective_cpu_weight_scale` falls back to 100).
+    fn assert_weight_scale(id: CgroupId, expected: u64) {
+        let mut got = 0;
+        for attempt in 0..10_000 {
+            got = effective_cpu_weight_scale(id);
+            if got == expected {
+                break;
+            }
+            if attempt < 128 {
+                thread::yield_now();
+            } else {
+                thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+        assert_eq!(got, expected);
+    }
+
     #[test]
     fn hierarchical_cpu_weight_quota_and_stat_replenishment() {
         let _throttle_serial = THROTTLE_TEST_LOCK.lock();
@@ -10569,28 +10588,10 @@ mod cgroup_limit_tests {
             })
             .expect("set sibling cpu limits");
 
-        // Retry transient `CGROUP_REGISTRY.write()` contention from parallel hosted tests
-        // (under contention `effective_cpu_weight_scale` falls back to 100).
-        let wait_weight = |id: CgroupId, expected: u64| {
-            let mut got = 0;
-            for attempt in 0..10_000 {
-                got = effective_cpu_weight_scale(id);
-                if got == expected {
-                    break;
-                }
-                if attempt < 128 {
-                    thread::yield_now();
-                } else {
-                    thread::sleep(std::time::Duration::from_micros(200));
-                }
-            }
-            assert_eq!(got, expected);
-        };
-
         // Hierarchical weight: parent 200 * child 50 / 100 == 100; sibling == 400.
-        wait_weight(parent.id(), 200);
-        wait_weight(child.id(), 100);
-        wait_weight(sibling.id(), 400);
+        assert_weight_scale(parent.id(), 200);
+        assert_weight_scale(child.id(), 100);
+        assert_weight_scale(sibling.id(), 400);
 
         // Hierarchical CPU time accounting propagates to parent and root.
         let root_before = root_cgroup().get_stats().cpu_time_ns;
@@ -10657,7 +10658,7 @@ mod cgroup_limit_tests {
                 ..Default::default()
             })
             .expect("set grand weight 5000");
-        wait_weight(grand.id(), 2_500);
+        assert_weight_scale(grand.id(), 2_500);
 
         delete_cgroup(grand.id()).expect("delete grand");
         delete_cgroup(child.id()).expect("delete child");
@@ -11049,19 +11050,19 @@ mod cgroup_limit_tests {
             Some(CgroupError::DepthLimit)
         );
         let leaf_id = chain.last().unwrap().id();
-        assert_eq!(effective_cpu_weight_scale(leaf_id), 100);
+        assert_weight_scale(leaf_id, 100);
 
         // Set all 32 levels to max weight (10_000): must saturate cleanly to 10_000.
         for node in &chain {
             node.cpu_weight_atomic.store(10_000, Ordering::Release);
         }
-        assert_eq!(effective_cpu_weight_scale(leaf_id), 10_000);
+        assert_weight_scale(leaf_id, 10_000);
 
         // Set all 32 levels to min weight (1): must saturate cleanly to 1.
         for node in &chain {
             node.cpu_weight_atomic.store(1, Ordering::Release);
         }
-        assert_eq!(effective_cpu_weight_scale(leaf_id), 1);
+        assert_weight_scale(leaf_id, 1);
 
         while let Some(node) = chain.pop() {
             delete_cgroup(node.id()).expect("delete deep cgroup");
