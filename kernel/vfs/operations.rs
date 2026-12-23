@@ -17942,10 +17942,14 @@ mod tests {
             finish_open(descriptor.as_ref()).unwrap();
             assert!(
                 matches!(
-                    VFS.unlink_trusted("/namespace-covered", Some(true)),
+                    VFS.unlink_using(
+                        "/namespace-covered",
+                        Some(true),
+                        VFS.trusted_context(&namespace).unwrap(),
+                    ),
                     Err(FsError::Busy)
                 ),
-                "an edge in another live namespace must protect the exact covered object"
+                "an active mount in the caller's namespace must protect the covered object"
             );
             drop(fs);
             drop(namespace);
