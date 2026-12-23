@@ -33,6 +33,28 @@ class GateInputsTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.prepare()
 
+    def test_runtime_and_scratch_opt_ins_are_distinct_and_verified(self):
+        (self.source / "cmdline.txt").write_text("selftest=1 selftest_disk=nvme0n1")
+        self.prepare()
+        self.assertFalse((self.output / "esp/cmdline.txt").exists())
+        for mode, expected in (("runtime", "selftest=1"), ("vda", "selftest=1 selftest_disk=vda"),
+                               ("nvme0n1", "selftest=1 selftest_disk=nvme0n1")):
+            with self.subTest(mode=mode):
+                dest = self.root / mode
+                gate_inputs.prepare(self.source, dest, self.firmware, self.firmware, selftest=mode)
+                cmdline = dest / "esp/cmdline.txt"
+                self.assertEqual(cmdline.read_text(), expected + "\n")
+                gate_inputs.verify(dest)
+                cmdline.write_text("selftest=0")
+                with self.assertRaises(ValueError):
+                    gate_inputs.verify(dest)
+                cmdline.unlink()
+                with self.assertRaises(ValueError):
+                    gate_inputs.verify(dest)
+        with self.assertRaises(ValueError):
+            gate_inputs.prepare(self.source, self.root / "bad", self.firmware, self.firmware,
+                                selftest="vda root=live")
+
     def test_source_or_captured_or_firmware_mutation_fails(self):
         self.prepare()
         for path in (self.source / "kernel.elf", self.output / "esp/EFI/BOOT/BOOTX64.EFI", self.firmware):

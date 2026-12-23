@@ -159,7 +159,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Observe exit cleanup plus the tail, or the full explicit stability window.
-python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --source "$ESP" --output "$ser.inputs" \
+python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --selftest runtime --source "$ESP" --output "$ser.inputs" \
     --firmware "$OVMF" --qemu "$(command -v "$QEMU")" || exit 2
 "$QEMU" --version > "$ser.inputs/qemu.version" 2>&1 || exit 2
 

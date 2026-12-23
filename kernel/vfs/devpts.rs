@@ -247,6 +247,10 @@ impl Inode for DevPtsSlaveInode {
         self.fs_id
     }
 
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.generation)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let (uid, gid, mode) = match pty::lookup_active_pty(self.index) {
             Some(info) if info.generation == self.generation => (info.uid, info.gid, info.mode),
@@ -420,9 +424,32 @@ mod tests {
         // Contains echoed "ping\r\n" + slave output "pong\r\n".
         assert_eq!(collected.as_slice(), b"ping\r\npong\r\n");
 
+        use kernel_core::process::FileOps as _;
+        let (first_gen, _first_pin) = slave_fh
+            .landlock_inode_pin(st.dev, st.ino)
+            .expect("pin live devpts slave");
+        assert_eq!(first_gen, master.generation());
+
         drop(slave_fd);
         drop(master);
         drop(pair);
         assert_eq!(devpts.lookup(&root, &name).err(), Some(FsError::NotFound));
+
+        // Recycling the same PTY index while the old Landlock rule pin is alive
+        // reuses `(dev, ino)` but MUST carry a distinct `landlock_generation()`.
+        let reused_master = pty::allocate_pty(1000, 1000).expect("reallocate pty");
+        if reused_master.index() == idx {
+            let reused_slave = devpts
+                .lookup(&root, &name)
+                .expect("lookup recycled /dev/pts/<N>");
+            assert_eq!(reused_slave.fs_id(), st.dev);
+            assert_eq!(reused_slave.ino(), st.ino);
+            assert_eq!(
+                reused_slave.landlock_generation(),
+                Some(reused_master.generation())
+            );
+            assert_ne!(reused_slave.landlock_generation(), Some(first_gen));
+        }
+        drop(reused_master);
     }
 }

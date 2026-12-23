@@ -206,12 +206,12 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (tgid, sid, pgid, ctty_raw) = {
+            let (tgid, sid, job, ctty_raw) = {
                 let p = proc_arc.lock();
                 (
                     p.tgid,
                     p.thread_group.sid(),
-                    p.thread_group.pgid(),
+                    p.thread_group.job(),
                     p.thread_group.ctty_raw(),
                 )
             };
@@ -226,7 +226,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             }
             let steal = arg == 1;
             let privileged = super::ns::caller_has_root_ns_admin();
-            let displaced_sid = pair.attach_session(sid, pgid, steal, privileged)?;
+            let displaced_sid = pair.attach_session(job, steal, privileged)?;
             // Clear displaced session's ctty before checking our own CAS so a steal
             // rollback never leaves the displaced session wedged with stale ctty.
             if let Some(old_sid) = displaced_sid {
@@ -241,7 +241,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 Err(existing) if existing == ep.generation => Ok(0),
                 Err(_) => {
                     // Another thread in this session leader bound a DIFFERENT ctty concurrently.
-                    let _ = pair.detach_session(sid);
+                    let _ = pair.detach_session(job);
                     Err(SyscallError::EPERM)
                 }
             }
@@ -252,10 +252,11 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (tgid, sid, ctty_pty) = {
+            let (tgid, job, ctty_pty) = {
                 let p = proc_arc.lock();
-                (p.tgid, p.thread_group.sid(), p.thread_group.ctty_pty_gen())
+                (p.tgid, p.thread_group.job(), p.thread_group.ctty_pty_gen())
             };
+            let sid = job.sid;
             if ctty_pty != Some(ep.generation) || pair.session_sid() != Some(sid) {
                 return Err(SyscallError::ENOTTY);
             }
@@ -264,11 +265,11 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 .thread_group
                 .clear_ctty_if_matches(ep.generation);
             if tgid == sid {
-                let old_fg = pair.detach_session(sid);
+                let old_fg = pair.detach_session(job);
                 crate::process::clear_session_ctty(sid, ep.generation);
                 if let Some(old_fg) = old_fg {
-                    crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGHUP);
-                    crate::tty::deliver_signal_to_pgid(old_fg, crate::signal::Signal::SIGCONT);
+                    crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGHUP);
+                    crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGCONT);
                 }
             }
             Ok(0)
@@ -296,6 +297,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 return Err(SyscallError::ENOTTY);
             }
             let fg_view = match owning_ns {
+                Some(ns) if ns.is_root() => fg_global as i32,
                 Some(ns) => ns.lookup_ns_pid(fg_global).unwrap_or(0) as i32,
                 None => fg_global as i32,
             };
@@ -318,28 +320,28 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
-            let (sid, ctty_pty, owning_ns) = {
+            let (caller, ctty_pty, owning_ns) = {
                 let p = proc_arc.lock();
                 (
-                    p.thread_group.sid(),
+                    p.thread_group.job(),
                     p.thread_group.ctty_pty_gen(),
                     crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
                 )
             };
-            if ctty_pty != Some(ep.generation) || pair.session_sid() != Some(sid) {
+            if ctty_pty != Some(ep.generation) || pair.session_sid() != Some(caller.sid) {
                 return Err(SyscallError::ENOTTY);
             }
             let target_global_pgid = match owning_ns {
+                Some(ns) if ns.is_root() => req_pgid as ProcessId,
                 Some(ns) => {
                     crate::pid_namespace::resolve_pid_in_namespace(&ns, req_pgid as ProcessId)
                         .ok_or(SyscallError::EPERM)?
                 }
                 None => req_pgid as ProcessId,
             };
-            if !crate::process::pgid_exists_in_session(target_global_pgid, sid) {
-                return Err(SyscallError::EPERM);
-            }
-            pair.set_fg_pgid(sid, target_global_pgid)?;
+            let target = crate::process::job_in_session(target_global_pgid, caller)
+                .ok_or(SyscallError::EPERM)?;
+            pair.set_fg_pgid(caller, target)?;
             Ok(0)
         }
         TIOCGSID => {
@@ -361,6 +363,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 return Err(SyscallError::ENOTTY);
             }
             let view_sid = match owning_ns {
+                Some(ns) if ns.is_root() => tty_sid as i32,
                 Some(ns) => ns.lookup_ns_pid(tty_sid).unwrap_or(0) as i32,
                 None => tty_sid as i32,
             };
