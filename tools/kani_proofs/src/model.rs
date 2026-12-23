@@ -5,8 +5,10 @@
 /// Heap admission ledger (`kernel/mm/heap_admission.rs`).
 ///
 /// Every fallible request may fail at any time, so the proofs cover each
-/// out-of-memory path. `commit` of an armed reservation succeeds: in the
-/// kernel it fails only when the ledger itself is corrupt.
+/// out-of-memory path. A vector asks three times: the ledger, the allocator,
+/// and the ledger again if it got more than it asked for. `commit` of an armed
+/// reservation succeeds: in the kernel it fails only when the ledger itself is
+/// corrupt.
 pub mod mm {
     use core::mem::size_of;
 
@@ -27,7 +29,8 @@ pub mod mm {
         Any,
         /// Skip refusals, for rules that only speak about a successful result.
         Admit,
-        /// Answer request `n` with bit `n`, for exactly `len` requests.
+        /// Answer request `n` with bit `n`, for exactly `len` requests. Only the
+        /// first step refuses: `a_vector_is_ready_or_refused` covers the others.
         Script {
             answers: u8,
             len: u8,
@@ -38,6 +41,7 @@ pub mod mm {
     // and starts from the initial values. No reference to them is ever kept.
     static mut POLICY: Policy = Policy::Any;
     static mut REQUESTS: u8 = 0;
+    static mut REFUSED: bool = false;
 
     pub fn assume_admitted() {
         // SAFETY: single-threaded proof, see `POLICY`.
@@ -68,9 +72,25 @@ pub mod mm {
         unsafe { matches!(POLICY, Policy::Script { len, .. } if len == REQUESTS) }
     }
 
+    /// Whether any step has refused so far.
+    pub fn refused() -> bool {
+        // SAFETY: single-threaded proof, see `POLICY`.
+        unsafe { REFUSED }
+    }
+
+    fn answer(ok: bool) -> Result<(), HeapAdmissionError> {
+        if ok {
+            return Ok(());
+        }
+        // SAFETY: single-threaded proof, see `POLICY`.
+        unsafe { REFUSED = true }
+        Err(HeapAdmissionError::LimitExceeded)
+    }
+
+    /// The first step of a request.
     fn admit() -> Result<(), HeapAdmissionError> {
         // SAFETY: single-threaded proof, see `POLICY`.
-        let ok = match unsafe { POLICY } {
+        answer(match unsafe { POLICY } {
             Policy::Any => kani::any(),
             Policy::Admit => true,
             // SAFETY: single-threaded proof, see `POLICY`.
@@ -79,12 +99,27 @@ pub mod mm {
                 REQUESTS += 1;
                 answers >> (REQUESTS - 1) & 1 == 1
             },
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(HeapAdmissionError::LimitExceeded)
-        }
+        })
+    }
+
+    /// A later step of a request that was admitted.
+    fn proceed() -> Result<(), HeapAdmissionError> {
+        // SAFETY: single-threaded proof, see `POLICY`.
+        answer(match unsafe { POLICY } {
+            Policy::Any => kani::any(),
+            Policy::Admit | Policy::Script { .. } => true,
+        })
+    }
+
+    /// `Vec::try_reserve_exact`. Kani's own allocator never fails.
+    pub fn reserve_exact<T>(
+        values: &mut Vec<T>,
+        additional: usize,
+    ) -> Result<(), HeapAdmissionError> {
+        proceed()?;
+        values
+            .try_reserve_exact(additional)
+            .map_err(|_| HeapAdmissionError::LimitExceeded)
     }
 
     #[derive(Debug)]
@@ -94,9 +129,9 @@ pub mod mm {
 
     impl HeapReservation {
         pub fn resize(&mut self, new_bytes: usize) -> Result<(), HeapAdmissionError> {
-            if new_bytes > self.bytes {
-                admit()?;
-            }
+            // Kani never hands out more than was asked for, so a refusal does
+            // not depend on the size here.
+            proceed()?;
             self.bytes = new_bytes;
             Ok(())
         }

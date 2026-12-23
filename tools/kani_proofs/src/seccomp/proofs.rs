@@ -160,7 +160,14 @@ fn linux_fast_allow_agrees_with_the_filter<const N: usize>() {
         assert!(result == SeccompAction::Allow);
     }
 }
-prove_for_lengths!(linux_fast_allow_agrees_with_the_filter: len3 = 3, unwind 4; len4 = 4, unwind 5);
+prove_for_lengths!(linux_fast_allow_agrees_with_the_filter: len3 = 3, unwind 4);
+
+/// Rule 4 again, for four instructions. Too slow for CI: see `slow` in rules.json.
+#[kani::proof]
+#[kani::unwind(5)]
+fn linux_fast_allow_agrees_for_four_instructions() {
+    linux_fast_allow_agrees_with_the_filter::<4>();
+}
 
 /// Rule 5: setting one fast-allow bit changes no other.
 #[kani::proof]
