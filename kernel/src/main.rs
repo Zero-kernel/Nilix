@@ -489,18 +489,24 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
             };
             drivers::framebuffer::init(&fb_info);
             // The driver checks what the memory map cannot: that the geometry
-            // fits the region. It refuses a framebuffer whose geometry does not.
+            // fits the region and whether the range is reachable through the
+            // boot page tables. Above-4-GiB framebuffers stay deferred until
+            // `relocate_framebuffer()` maps them into the high half.
             unsafe {
                 if drivers::framebuffer::is_initialized() {
                     serial_write_str("Framebuffer console initialized\n");
+                } else if drivers::framebuffer::is_deferred() {
+                    serial_write_str(
+                        "Framebuffer console deferred: above 4 GiB identity map; keeping serial until relocation\n",
+                    );
                 } else {
                     serial_write_str("Framebuffer rejected: geometry does not fit its region\n");
                 }
             }
         }
         // C3 (#90): whichever check refused the framebuffer, this boot has no
-        // display. Say so once.
-        if !drivers::vga_buffer::has_display() {
+        // display. Say so once (deferred framebuffers activate in relocate_framebuffer).
+        if !drivers::vga_buffer::has_display() && !drivers::framebuffer::is_deferred() {
             unsafe {
                 serial_write_str("No display: console output goes to the serial port only\n");
             }

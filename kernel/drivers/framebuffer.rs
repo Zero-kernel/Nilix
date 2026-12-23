@@ -133,6 +133,48 @@ const ANSI_PALETTE: [u32; 16] = [
     0x00FF_FFFF, // 15: White
 ];
 
+/// Upper bound of the bootloader's 1 GiB high-half direct map.
+pub const EARLY_DIRECT_MAP_LIMIT: u64 = 0x4000_0000;
+
+/// Upper bound of the bootloader's 4 GiB low identity map.
+///
+/// Framebuffers extending above this address are unmapped in the initial boot
+/// page tables and must be deferred until `relocate()` installs a high-half
+/// MMIO mapping (fixes `bootloader-1`).
+pub const EARLY_IDENTITY_MAP_LIMIT: u64 = 0x1_0000_0000;
+
+/// How the early console may access a validated GOP framebuffer before
+/// `relocate_framebuffer()` creates a dedicated high-half MMIO mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlyFramebufferAccess {
+    /// Entire framebuffer lies within the 1 GiB high-half direct map.
+    HighHalfDirectMap(u64),
+    /// Entire framebuffer lies within the 4 GiB boot identity map.
+    LowIdentityMap(u64),
+    /// Framebuffer extends above 4 GiB: record geometry only, keep serial
+    /// active, and start drawing only after `relocate()` maps it in high-half.
+    DeferredUntilRelocate,
+}
+
+/// Decide whether a framebuffer at `[base, base + size)` is directly accessible
+/// in the boot page tables or must be deferred until high-half MMIO relocation.
+#[inline]
+pub fn early_access_strategy(base: u64, size: usize) -> Option<EarlyFramebufferAccess> {
+    if base == 0 || size == 0 {
+        return None;
+    }
+    let fb_end = base.checked_add(size as u64)?;
+    if fb_end <= EARLY_DIRECT_MAP_LIMIT {
+        Some(EarlyFramebufferAccess::HighHalfDirectMap(
+            base.checked_add(PHYS_OFFSET)?,
+        ))
+    } else if fb_end <= EARLY_IDENTITY_MAP_LIMIT {
+        Some(EarlyFramebufferAccess::LowIdentityMap(base))
+    } else {
+        Some(EarlyFramebufferAccess::DeferredUntilRelocate)
+    }
+}
+
 /// Framebuffer console writer
 pub struct FramebufferWriter {
     /// Framebuffer base virtual address
@@ -159,6 +201,9 @@ pub struct FramebufferWriter {
     bg_index: u8,
     /// Whether framebuffer is initialized
     initialized: bool,
+    /// True when geometry was validated and recorded, but the physical range
+    /// extends above 4 GiB so VRAM writes are deferred until `relocate()`.
+    deferred: bool,
     /// Validated framebuffer size in bytes
     /// All pixel writes must stay within this bound
     fb_size: usize,
@@ -218,6 +263,7 @@ impl FramebufferWriter {
             clear_style: None,
             blank_rows: 0,
             initialized: false,
+            deferred: false,
             fb_size: 0,
             cells: [[b' '; MAX_CELL_COLS]; MAX_CELL_ROWS],
             presented: [[b' '; MAX_CELL_COLS]; MAX_CELL_ROWS],
@@ -235,6 +281,9 @@ impl FramebufferWriter {
 
     /// Initialize with framebuffer info
     pub fn init(&mut self, info: &FramebufferInfo) {
+        self.initialized = false;
+        self.deferred = false;
+
         // Validate framebuffer base and dimensions with checked arithmetic to
         // prevent null/overflowing stride or size calculations.
         if info.base == 0 || info.size == 0 || info.width == 0 || info.height == 0 {
@@ -252,39 +301,14 @@ impl FramebufferWriter {
             // Refuse to initialize to prevent out-of-bounds writes
             return;
         }
-        let Some(fb_end) = info.base.checked_add(info.size as u64) else {
-            return;
-        };
 
         // Also validate that width fits within stride
         if info.width > info.stride {
             return;
         }
 
-        // Calculate virtual address for framebuffer
-        //
-        // The bootloader sets up identity mapping for 0-4GB, so we can access
-        // the framebuffer at its physical address directly.
-        //
-        // However, identity mapping will be hardened (made read-only) during
-        // security initialization. To avoid this, we use the high-half direct
-        // mapping if the address is within range, otherwise we need to create
-        // a dedicated mapping.
-        //
-        // Bootloader maps physical 0-1GB to virtual 0xffffffff80000000-...
-        // For framebuffer addresses beyond 1GB (common for GOP), we need
-        // to use identity mapping and mark it as MMIO-exempt during hardening.
-        //
-        // Note: Framebuffer physical address is typically:
-        // - 0x80000000 (2GB) for QEMU/OVMF
-        // - Could be higher on real hardware
-        self.fb_base = if fb_end <= 0x4000_0000 {
-            // Within first 1GB - can use high-half mapping
-            info.base + PHYS_OFFSET
-        } else {
-            // Beyond high-half mapping - use identity mapping
-            // The security module should preserve this as writable MMIO
-            info.base
+        let Some(strategy) = early_access_strategy(info.base, info.size) else {
+            return;
         };
 
         self.width = info.width;
@@ -299,25 +323,74 @@ impl FramebufferWriter {
         self.top_row = 0;
         self.redraw_pending = false;
         self.last_flush_tsc = read_tsc();
-        self.initialized = true;
         // Store validated framebuffer size for bounds checking
         self.fb_size = info.size;
 
-        // Store framebuffer info for security module to access
+        // Store framebuffer physical info for relocation and security hardening.
         unsafe {
             FRAMEBUFFER_PHYS_BASE = info.base;
             FRAMEBUFFER_SIZE = info.size;
             FRAMEBUFFER_DRAWN_SIZE = required_size;
         }
 
-        // Clear screen with background color
-        self.clear_screen();
+        match strategy {
+            EarlyFramebufferAccess::HighHalfDirectMap(va)
+            | EarlyFramebufferAccess::LowIdentityMap(va) => {
+                self.fb_base = va;
+                self.initialized = true;
+                self.deferred = false;
+                // Clear screen with background color
+                self.clear_screen();
+            }
+            EarlyFramebufferAccess::DeferredUntilRelocate => {
+                // bootloader-1: physical range extends past the 4 GiB boot
+                // identity map. Keep serial console active and defer all VRAM
+                // writes until `relocate()` installs a high-half MMIO mapping.
+                self.fb_base = 0;
+                self.initialized = false;
+                self.deferred = true;
+            }
+        }
     }
 
     /// Check if writer is initialized
     #[inline]
     pub fn is_initialized(&self) -> bool {
         self.initialized
+    }
+
+    /// Check if writer geometry is recorded and waiting for high-half MMIO relocation
+    #[inline]
+    pub fn is_deferred(&self) -> bool {
+        self.deferred
+    }
+
+    /// Switch an active framebuffer to its high-half MMIO mapping, or activate
+    /// a deferred above-4-GiB framebuffer once its high-half mapping exists.
+    pub fn activate_relocated(&mut self, virt: u64, mapped_len: usize) -> bool {
+        if virt == 0 || mapped_len == 0 {
+            return false;
+        }
+        if self.initialized {
+            self.fb_base = virt;
+            self.fb_size = self.fb_size.min(mapped_len);
+            true
+        } else if self.deferred {
+            let Some(required) = (self.stride as usize).checked_mul(self.height as usize) else {
+                return false;
+            };
+            if required == 0 || required > mapped_len {
+                return false;
+            }
+            self.fb_base = virt;
+            self.fb_size = self.fb_size.min(mapped_len);
+            self.deferred = false;
+            self.initialized = true;
+            self.clear_screen();
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -818,6 +891,9 @@ pub static WRITER: Mutex<FramebufferWriter> = Mutex::new(FramebufferWriter::new(
 /// lock-free mirror of `WRITER.initialized`, so every print no
 /// longer takes the writer lock just to choose a backend.
 static FB_INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `WRITER.deferred` (above-4-GiB framebuffer waiting for
+/// high-half MMIO relocation).
+static FB_DEFERRED: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `WRITER.redraw_pending` for cheap 60 Hz tail flushes.
 static FB_DIRTY: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `WRITER.last_flush_tsc`.
@@ -848,15 +924,18 @@ pub fn get_framebuffer_region() -> Option<(u64, usize)> {
 /// Approach A: draw through `virt`, a high-half mapping
 /// of the first `mapped_len` bytes of the framebuffer (at least the drawn
 /// region). Its identity address exists only in the boot page table; user
-/// address spaces carry no identity map.
+/// address spaces carry no identity map. Also activates a deferred above-4-GiB
+/// framebuffer once its high-half MMIO mapping is installed.
 pub fn relocate(virt: u64, mapped_len: usize) {
-    crate::vga_buffer::with_display(|| {
+    let state = crate::vga_buffer::with_display(|| {
         let mut writer = WRITER.lock();
-        if writer.initialized {
-            writer.fb_base = virt;
-            writer.fb_size = writer.fb_size.min(mapped_len);
-        }
+        let _ = writer.activate_relocated(virt, mapped_len);
+        (writer.is_initialized(), writer.is_deferred())
     });
+    if let Some((initialized, deferred)) = state {
+        FB_INITIALIZED.store(initialized, Ordering::Release);
+        FB_DEFERRED.store(deferred, Ordering::Release);
+    }
 }
 
 /// The drawn part of the framebuffer, `(physical base, stride x height bytes)`:
@@ -878,25 +957,34 @@ pub fn disable() {
     crate::vga_buffer::with_display(|| {
         let mut writer = WRITER.lock();
         writer.initialized = false;
+        writer.deferred = false;
         writer.redraw_pending = false;
         FB_INITIALIZED.store(false, Ordering::Release);
+        FB_DEFERRED.store(false, Ordering::Release);
         FB_DIRTY.store(false, Ordering::Release);
     });
 }
 
 /// Initialize framebuffer console with info from bootloader
 pub fn init(info: &FramebufferInfo) {
-    let initialized = crate::vga_buffer::with_display(|| {
+    let state = crate::vga_buffer::with_display(|| {
         let mut writer = WRITER.lock();
         writer.init(info);
-        writer.is_initialized()
+        (writer.is_initialized(), writer.is_deferred())
     });
-    FB_INITIALIZED.store(initialized == Some(true), Ordering::Release);
+    let (initialized, deferred) = state.unwrap_or((false, false));
+    FB_INITIALIZED.store(initialized, Ordering::Release);
+    FB_DEFERRED.store(deferred, Ordering::Release);
 }
 
 /// Check if framebuffer is initialized
 pub fn is_initialized() -> bool {
     FB_INITIALIZED.load(Ordering::Acquire)
+}
+
+/// Check if framebuffer initialization is deferred until high-half MMIO relocation
+pub fn is_deferred() -> bool {
+    FB_DEFERRED.load(Ordering::Acquire)
 }
 
 /// Whether the console VT is in `KD_GRAPHICS` mode (silences fbcon text drawing
@@ -1972,5 +2060,68 @@ mod tests {
         assert!(!writer.redraw_pending);
         writer.clear_screen();
         assert!(vram.iter().all(|&p| p == ANSI_PALETTE[BG_INDEX as usize]));
+    }
+
+    #[test]
+    fn bootloader1_above_4gib_framebuffer_is_deferred_until_relocate() {
+        // Below 1 GiB -> high-half direct map.
+        assert_eq!(
+            early_access_strategy(0x1000_0000, 0x0040_0000),
+            Some(EarlyFramebufferAccess::HighHalfDirectMap(
+                0x1000_0000 + PHYS_OFFSET
+            ))
+        );
+        // Between 1 GiB and 4 GiB -> low identity map.
+        assert_eq!(
+            early_access_strategy(0x8000_0000, 0x0040_0000),
+            Some(EarlyFramebufferAccess::LowIdentityMap(0x8000_0000))
+        );
+        // Straddling 4 GiB -> deferred.
+        assert_eq!(
+            early_access_strategy(0xFFFF_F000, 0x2000),
+            Some(EarlyFramebufferAccess::DeferredUntilRelocate)
+        );
+        // 64-bit BAR at 256 GiB -> deferred.
+        assert_eq!(
+            early_access_strategy(0x40_0000_0000, 0x0040_0000),
+            Some(EarlyFramebufferAccess::DeferredUntilRelocate)
+        );
+        // Overflow -> rejected.
+        assert_eq!(early_access_strategy(u64::MAX - 16, 64), None);
+
+        // Initializing a writer with an unmapped 64-bit physical BAR must NOT
+        // dereference `info.base` (which would fault in this hosted process);
+        // it must record geometry and wait for `activate_relocated()`.
+        let width = 32u32;
+        let height = 48u32;
+        let stride = width;
+        let fb_bytes = (stride * height * 4) as usize;
+        let info = FramebufferInfo {
+            base: 0x40_0000_0000,
+            size: fb_bytes,
+            width,
+            height,
+            stride,
+            pixel_format: PixelFormat::Rgb,
+        };
+        let mut writer = Box::new(FramebufferWriter::new());
+        writer.init(&info);
+        assert!(
+            !writer.is_initialized(),
+            "above-4GiB framebuffer must not activate before high-half relocation"
+        );
+        assert!(writer.is_deferred());
+        assert_eq!(writer.fb_base, 0);
+
+        // Once relocated to a mapped high-half buffer, the writer activates,
+        // clears VRAM, and draws normally.
+        let mut vram = vec![0xDEAD_BEEFu32; (stride * height) as usize];
+        assert!(writer.activate_relocated(vram.as_mut_ptr() as u64, fb_bytes));
+        assert!(writer.is_initialized());
+        assert!(!writer.is_deferred());
+        assert!(vram.iter().all(|&p| p == ANSI_PALETTE[BG_INDEX as usize]));
+
+        writer.write_string("OK");
+        assert!(vram.contains(&ANSI_PALETTE[FG_INDEX as usize]));
     }
 }

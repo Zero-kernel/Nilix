@@ -147,7 +147,7 @@ run_suite audit 28 0 \
 # C3 (#90): which display backend console output is mirrored to, and that
 # none is touched when the firmware's framebuffer was rejected, by the
 # memory-map check or by the driver for its geometry.
-run_suite drivers 50 0 \
+run_suite drivers 51 0 \
     --manifest-path kernel/drivers/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features cpu_local/host_harness \
@@ -276,6 +276,7 @@ run_standalone_rust_suite lsm-hook-census 5 0 kernel tests/lsm_hook_census.rs
 run_standalone_rust_suite iommu-register-window 11 0 kernel/iommu register_window.rs
 run_standalone_rust_suite iommu-init-state 5 0 kernel/iommu init_state.rs
 run_standalone_rust_suite virtio-inflight 7 0 kernel/src virtio_inflight.rs
+run_standalone_rust_suite bootloader-config 19 0 bootloader/src boot_config_host_test.rs
 
 # Legacy VT-d encodings, QI completion/error handling and fault ownership are
 # pure hosted tests. The MM host harness supplies the hosted allocator contract.
