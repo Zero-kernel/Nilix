@@ -297,6 +297,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 return Err(SyscallError::ENOTTY);
             }
             let fg_view = match owning_ns {
+                Some(ns) if ns.is_root() => fg_global as i32,
                 Some(ns) => ns.lookup_ns_pid(fg_global).unwrap_or(0) as i32,
                 None => fg_global as i32,
             };
@@ -331,6 +332,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 return Err(SyscallError::ENOTTY);
             }
             let target_global_pgid = match owning_ns {
+                Some(ns) if ns.is_root() => req_pgid as ProcessId,
                 Some(ns) => {
                     crate::pid_namespace::resolve_pid_in_namespace(&ns, req_pgid as ProcessId)
                         .ok_or(SyscallError::EPERM)?
@@ -361,6 +363,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 return Err(SyscallError::ENOTTY);
             }
             let view_sid = match owning_ns {
+                Some(ns) if ns.is_root() => tty_sid as i32,
                 Some(ns) => ns.lookup_ns_pid(tty_sid).unwrap_or(0) as i32,
                 None => tty_sid as i32,
             };

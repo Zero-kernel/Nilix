@@ -287,6 +287,16 @@ pub fn on_rx_byte_irq(byte: u8) -> RxAction {
 /// Preserve the terminal's snapshot through the table walk. The sender
 /// revalidates both process and job lifetimes after selecting a live thread.
 pub(crate) fn deliver_signal_to_job(job: JobGroup, signal: Signal) {
+    deliver_signal_to_job_with_pin(job, signal, None);
+}
+
+/// Deliver a TTY signal to `job`, optionally pinning `SIGTSTP` to an active
+/// console or PTY attachment epoch checked atomically under each target's PCB lock.
+pub(crate) fn deliver_signal_to_job_with_pin(
+    job: JobGroup,
+    signal: Signal,
+    attach_pin: Option<crate::signal::TtyAttachPin>,
+) {
     if job.pgid == 0 || job.generation() == 0 {
         return;
     }
@@ -342,15 +352,50 @@ pub(crate) fn deliver_signal_to_job(job: JobGroup, signal: Signal) {
         // so a synchronous self-stop (e.g. default SIGTTIN/SIGTTOU) does not leave
         // other pipeline members running until SIGCONT resumes the caller.
         for &(tgid, identity) in &targets[..count] {
-            let _ = crate::signal::send_tty_signal_deferred(tgid, signal, identity, job);
+            let _ = crate::signal::send_tty_signal_deferred_pinned(
+                tgid, signal, identity, job, attach_pin,
+            );
         }
         if done {
             break;
         }
     }
     if let Some((tgid, identity)) = own_target {
-        let _ = crate::signal::send_tty_signal_deferred(tgid, signal, identity, job);
+        let _ =
+            crate::signal::send_tty_signal_deferred_pinned(tgid, signal, identity, job, attach_pin);
     }
+}
+
+/// Deliver a bitmask of IRQ-latched console TTY signals (`LATCH_SIG*`) to `fg`
+/// strictly outside the `CONSOLE_TTY` lock. Console `SIGTSTP` is pinned to the
+/// non-reusable `attach_epoch` inside each target's PCB lock so a concurrent
+/// hangup (`SIGHUP` + `SIGCONT`), even followed by reattachment of the same
+/// session, can never admit a stale `SIGTSTP`.
+pub(crate) fn deliver_latched_signals(fg: JobGroup, bits: u64, attach_epoch: u64) {
+    if bits == 0 || fg.pgid == 0 || fg.generation() == 0 {
+        return;
+    }
+    if bits & LATCH_SIGINT != 0 {
+        deliver_signal_to_job_with_pin(fg, Signal::SIGINT, None);
+    }
+    if bits & LATCH_SIGQUIT != 0 {
+        deliver_signal_to_job_with_pin(fg, Signal::SIGQUIT, None);
+    }
+    if bits & LATCH_SIGTSTP != 0 && attach_epoch != 0 {
+        deliver_signal_to_job_with_pin(
+            fg,
+            Signal::SIGTSTP,
+            Some(crate::signal::TtyAttachPin::Console(attach_epoch)),
+        );
+    }
+}
+
+/// Deliver non-stop latched TTY signals (`SIGINT`/`SIGQUIT`) after a console
+/// hangup has already broadcast `SIGHUP` + `SIGCONT` (POSIX `SIGCONT` cancels
+/// any pending pre-hangup `SIGTSTP`, and delivering `SIGTSTP` before hangup
+/// could synchronously self-stop the session leader before `SIGHUP` runs).
+pub(crate) fn deliver_latched_signals_after_hangup(fg: JobGroup, bits: u64) {
+    deliver_latched_signals(fg, bits & !LATCH_SIGTSTP, 0);
 }
 
 /// Deferred soft-progress drain for TTY signals latched by `on_rx_byte_irq()`.
@@ -358,19 +403,8 @@ pub fn drain_pending_tty_signals() {
     if PENDING_TTY_SIGNALS.load(Ordering::Acquire) == 0 {
         return;
     }
-    let (fg, bits) = crate::process::console_tty_take_signals();
-    if bits == 0 {
-        return;
-    }
-    if bits & LATCH_SIGINT != 0 {
-        deliver_signal_to_job(fg, Signal::SIGINT);
-    }
-    if bits & LATCH_SIGQUIT != 0 {
-        deliver_signal_to_job(fg, Signal::SIGQUIT);
-    }
-    if bits & LATCH_SIGTSTP != 0 {
-        deliver_signal_to_job(fg, Signal::SIGTSTP);
-    }
+    let (fg, bits, attach_epoch) = crate::process::console_tty_take_signals();
+    deliver_latched_signals(fg, bits, attach_epoch);
 }
 
 // ============================================================================

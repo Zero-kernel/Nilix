@@ -2775,7 +2775,7 @@ pub(super) fn apply_default_at_safepoint(
         pending_default_action, resolve_disposition, signal_exit_code, SignalAction,
     };
     let Some(arc) = get_process(pid) else { return };
-    let mut stop = false;
+    let mut stop_seq = None;
     let mut exit_code = None;
     let generation;
     {
@@ -2831,10 +2831,10 @@ pub(super) fn apply_default_at_safepoint(
                 );
             }
             SignalAction::Stop => {
-                stop = crate::process::try_mark_job_control_stopped_locked(&mut proc);
-                if stop {
-                    proc.thread_group.record_stop_event(sig.as_u8());
+                if crate::process::try_mark_job_control_stopped_locked(&mut proc) {
+                    let seq = proc.thread_group.record_stop_event(sig.as_u8());
                     crate::process::queue_seized_group_stop_locked(&mut proc, sig.as_u8());
+                    stop_seq = Some(seq);
                 }
             }
             SignalAction::Continue | SignalAction::Ignore => {}
@@ -2844,9 +2844,9 @@ pub(super) fn apply_default_at_safepoint(
     if let Some(code) = exit_code {
         crate::process::terminate_group_self_and_halt(pid, code);
     }
-    if stop {
+    if let Some(seq) = stop_seq {
         // G7 (review D2): a stop stops the whole group, as at send time.
-        let _ = crate::process::propagate_group_job_control(pid, false);
+        let _ = crate::process::propagate_group_job_control(pid, false, Some(seq));
         crate::process::notify_parent_of_job_control_event(pid, true, sig.as_u8());
         crate::process::wait_for_job_control_resume(pid, generation);
     }
@@ -4664,23 +4664,34 @@ fn deliver_exception_signal_on_return_inner(
                     }
                     crate::signal::Disposition::Default(crate::signal::SignalAction::Stop) => {
                         proc_guard.consume_ptrace_injected();
-                        if crate::process::try_mark_job_control_stopped_locked(&mut proc_guard) {
-                            proc_guard.thread_group.record_stop_event(approved.as_u8());
-                            crate::process::queue_seized_group_stop_locked(
-                                &mut proc_guard,
-                                approved.as_u8(),
-                            );
-                        }
+                        let stop_seq =
+                            if crate::process::try_mark_job_control_stopped_locked(&mut proc_guard)
+                            {
+                                let seq =
+                                    proc_guard.thread_group.record_stop_event(approved.as_u8());
+                                crate::process::queue_seized_group_stop_locked(
+                                    &mut proc_guard,
+                                    approved.as_u8(),
+                                );
+                                Some(seq)
+                            } else {
+                                None
+                            };
                         let stop_gen = proc_guard.generation;
                         drop(proc_guard);
-                        let _ =
-                            crate::process::propagate_group_job_control(pid as ProcessId, false);
-                        crate::process::notify_parent_of_job_control_event(
-                            pid as ProcessId,
-                            true,
-                            approved.as_u8(),
-                        );
-                        crate::process::wait_for_job_control_resume(pid as ProcessId, stop_gen);
+                        if let Some(seq) = stop_seq {
+                            let _ = crate::process::propagate_group_job_control(
+                                pid as ProcessId,
+                                false,
+                                Some(seq),
+                            );
+                            crate::process::notify_parent_of_job_control_event(
+                                pid as ProcessId,
+                                true,
+                                approved.as_u8(),
+                            );
+                            crate::process::wait_for_job_control_resume(pid as ProcessId, stop_gen);
+                        }
                         return ExceptionSignalOutcome::NotDeliverable;
                     }
                     crate::signal::Disposition::Ignored

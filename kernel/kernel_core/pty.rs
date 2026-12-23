@@ -392,13 +392,22 @@ impl PendingSignals {
         }
     }
 
-    fn deliver(&self, job: JobGroup) {
+    fn deliver(&self, job: JobGroup, pty_pin: Option<(usize, u64)>) {
         if job.pgid == 0 || self.count == 0 {
             return;
         }
+        let attach_pin = pty_pin
+            .filter(|&(_, epoch)| epoch != 0)
+            .map(|(index, epoch)| crate::signal::TtyAttachPin::Pty { index, epoch });
         for i in 0..self.count {
             if let Some(sig) = self.signals[i] {
-                crate::tty::deliver_signal_to_job(job, sig);
+                if sig == Signal::SIGTSTP {
+                    if attach_pin.is_some() {
+                        crate::tty::deliver_signal_to_job_with_pin(job, sig, attach_pin);
+                    }
+                } else {
+                    crate::tty::deliver_signal_to_job(job, sig);
+                }
             }
         }
     }
@@ -1244,6 +1253,7 @@ impl PtyPair {
             None => {
                 st.session_sid = Some(sid);
                 st.foreground = job;
+                set_pty_session_attach_epoch(self.index, next_pty_attach_epoch());
                 let _ =
                     ACTIVE_PTY_SESSIONS
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
@@ -1253,6 +1263,7 @@ impl PtyPair {
             Some(old_sid) if steal && is_privileged => {
                 st.session_sid = Some(sid);
                 st.foreground = job;
+                set_pty_session_attach_epoch(self.index, next_pty_attach_epoch());
                 Ok(Some(old_sid))
             }
             Some(_) => Err(SyscallError::EPERM),
@@ -1270,6 +1281,7 @@ impl PtyPair {
         if st.session_sid.is_none() {
             st.session_sid = Some(sid);
             st.foreground = job;
+            set_pty_session_attach_epoch(self.index, next_pty_attach_epoch());
             let _ = ACTIVE_PTY_SESSIONS
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1));
             true
@@ -1286,6 +1298,7 @@ impl PtyPair {
             let old_fg = st.foreground;
             st.session_sid = None;
             st.foreground = JobGroup::default();
+            set_pty_session_attach_epoch(self.index, 0);
             let _ = ACTIVE_PTY_SESSIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 Some(v.saturating_sub(1))
             });
@@ -1596,13 +1609,23 @@ impl PtyPair {
         loop {
             let wait_epoch = self.master_tx_wait.wake_epoch();
             let seq = self.master_tx_seq.load(Ordering::SeqCst);
-            let (consumed, pending_sigs, foreground, echoed, committed_canon, flushed, slave_hup) = {
+            let (
+                consumed,
+                pending_sigs,
+                foreground,
+                attach_epoch,
+                echoed,
+                committed_canon,
+                flushed,
+                slave_hup,
+            ) = {
                 let mut st = self.inner.lock();
                 if st.slave_ever_opened && st.slave_open_count == 0 {
                     (
                         0,
                         PendingSignals::default(),
                         JobGroup::default(),
+                        0,
                         false,
                         false,
                         false,
@@ -1615,6 +1638,7 @@ impl PtyPair {
                         n,
                         sigs,
                         st.foreground,
+                        pty_session_attach_epoch(self.index as usize),
                         did_echo,
                         did_commit,
                         did_flush,
@@ -1637,7 +1661,7 @@ impl PtyPair {
                 self.wake_slave_rx();
             }
             if consumed > 0 {
-                pending_sigs.deliver(foreground);
+                pending_sigs.deliver(foreground, Some((self.index as usize, attach_epoch)));
                 return Ok(consumed);
             }
 
@@ -1781,6 +1805,7 @@ impl Drop for PtyEndpoint {
                         detached_sid = Some(sid);
                         hup_job = st.foreground;
                         st.foreground = JobGroup::default();
+                        set_pty_session_attach_epoch(self.pair.index, 0);
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -1800,6 +1825,7 @@ impl Drop for PtyEndpoint {
             // Defense-in-depth: never allow a reclaimed PTY to leave a session counter behind.
             if both_closed {
                 if let Some(sid) = st.session_sid.take() {
+                    set_pty_session_attach_epoch(self.pair.index, 0);
                     if detached_sid.is_none() {
                         detached_sid = Some(sid);
                     }
@@ -1859,6 +1885,34 @@ impl Drop for PtyEndpoint {
 const NONE_PTY: Option<Arc<PtyPair>> = None;
 
 static PTY_REGISTRY: Mutex<[Option<Arc<PtyPair>>; MAX_PTYS]> = Mutex::new([NONE_PTY; MAX_PTYS]);
+/// Per-PTY lock-free session attachment epoch. Cleared to `0` on detach,
+/// hangup, or master close, and bumped to a fresh non-reusable ID on every
+/// session attach/steal so concurrent PTY `SIGTSTP` cannot overtake hangup.
+static PTY_SESSION_ATTACH_EPOCHS: [AtomicU64; MAX_PTYS] = [const { AtomicU64::new(0) }; MAX_PTYS];
+static NEXT_PTY_ATTACH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_pty_attach_epoch() -> u64 {
+    NEXT_PTY_ATTACH_EPOCH
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_add(1)
+        })
+        .expect("NEXT_PTY_ATTACH_EPOCH overflow")
+}
+
+#[inline]
+pub(crate) fn pty_session_attach_epoch(pty_id: usize) -> u64 {
+    PTY_SESSION_ATTACH_EPOCHS
+        .get(pty_id)
+        .map_or(0, |slot| slot.load(Ordering::Acquire))
+}
+
+#[inline]
+fn set_pty_session_attach_epoch(pty_id: u32, epoch: u64) {
+    if let Some(slot) = PTY_SESSION_ATTACH_EPOCHS.get(pty_id as usize) {
+        slot.store(epoch, Ordering::Release);
+    }
+}
 
 /// Monotonic PTY generation IDs start at `2` so `ThreadGroup::ctty` can encode
 /// `0 = none`, `1 = console`, and `>= 2 = PTY generation` without collisions.
@@ -2175,6 +2229,7 @@ pub(crate) fn release_session_ctty(owner: JobGroup) {
                         let fg = st.foreground;
                         st.session_sid = None;
                         st.foreground = JobGroup::default();
+                        set_pty_session_attach_epoch(pair.index, 0);
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -2233,6 +2288,7 @@ pub(crate) fn vhangup_session_ctty(owner: JobGroup) -> bool {
                         st.hungup = true;
                         st.session_sid = None;
                         st.foreground = JobGroup::default();
+                        set_pty_session_attach_epoch(pair.index, 0);
                         st.discipline.flush_input();
                         st.discipline.flush_output();
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
@@ -2322,7 +2378,7 @@ where
             return Ok(());
         }
         if is_read {
-            if ignored_or_blocked || crate::process::is_orphaned_pgrp(job.pgid, job.sid) {
+            if ignored_or_blocked || crate::process::is_orphaned_pgrp(job) {
                 return Err(SyscallError::EIO);
             }
         } else {
@@ -2330,7 +2386,7 @@ where
             if ignored_or_blocked {
                 return Ok(());
             }
-            if crate::process::is_orphaned_pgrp(job.pgid, job.sid) {
+            if crate::process::is_orphaned_pgrp(job) {
                 return Err(SyscallError::EIO);
             }
         }

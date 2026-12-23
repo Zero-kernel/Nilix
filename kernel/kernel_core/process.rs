@@ -7648,6 +7648,11 @@ impl JobGroup {
         self.sid != 0 && self.sid == other.sid && self.session == other.session
     }
 
+    #[inline]
+    pub(crate) fn session_generation(self) -> u64 {
+        self.session
+    }
+
     pub(crate) fn generation(self) -> u64 {
         self.generation
     }
@@ -7884,7 +7889,12 @@ pub struct ThreadGroup {
     /// Bit-packed unreported job-control wait events:
     /// bits 0..8 = unreported stop signal (non-zero => WUNTRACED/WSTOPPED pending),
     /// bit 8     = unreported SIGCONT resume (1 => WCONTINUED pending).
-    job_wait_state: core::sync::atomic::AtomicU16,
+    /// Packed job-control wait state and monotonic transition sequence:
+    /// - bits 0..16: unreported wait event (`JOB_WAIT_STOP_MASK` / `JOB_WAIT_CONTINUED_BIT`)
+    /// - bits 16..64: monotonic 48-bit `job_control_seq` bumped atomically on
+    ///   every stop/continue transition so wait-event publication and sibling
+    ///   propagation sequencing can never disagree.
+    job_wait_state: AtomicU64,
     /// Single-winner atomic claim preventing concurrent SMP sibling threads from
     /// racing to write duplicate core dumps on the same thread group.
     core_dump_claimed: AtomicBool,
@@ -7951,7 +7961,7 @@ impl ThreadGroup {
             job,
             has_execed: AtomicBool::new(false),
             ctty: AtomicU64::new(0),
-            job_wait_state: core::sync::atomic::AtomicU16::new(0),
+            job_wait_state: AtomicU64::new(0),
             core_dump_claimed: AtomicBool::new(false),
             group_term_sig: core::sync::atomic::AtomicU8::new(0),
             group_core_dumped: AtomicBool::new(false),
@@ -8430,8 +8440,18 @@ impl ThreadGroup {
 
     // ── N2.5: Process group, session, ctty, and job-control wait ledger ──
 
-    const JOB_WAIT_STOP_MASK: u16 = 0xFF;
-    const JOB_WAIT_CONTINUED_BIT: u16 = 1 << 8;
+    const JOB_WAIT_STOP_MASK: u64 = 0xFF;
+    const JOB_WAIT_CONTINUED_BIT: u64 = 1 << 8;
+    /// Latched while the thread group is in a job-control stop (or a stop
+    /// propagation is in flight). Cleared atomically when `SIGCONT` resumes
+    /// the group so a `SIGCONT` hitting an unstopped sibling still transitions
+    /// the wait state from stopped to continued, while a redundant `SIGCONT`
+    /// on an already-running group leaves `job_control_seq` untouched.
+    const JOB_WAIT_IS_STOPPED_BIT: u64 = 1 << 9;
+    const JOB_WAIT_EVENT_MASK: u64 = Self::JOB_WAIT_STOP_MASK | Self::JOB_WAIT_CONTINUED_BIT;
+    const JOB_WAIT_STATE_MASK: u64 = Self::JOB_WAIT_EVENT_MASK | Self::JOB_WAIT_IS_STOPPED_BIT;
+    const JOB_CONTROL_SEQ_SHIFT: u32 = 16;
+    const JOB_CONTROL_SEQ_MASK: u64 = (1u64 << 48) - 1;
 
     /// Initialize default PGID/SID to `tgid` if not yet bound (boot/init/standalone PCB).
     #[inline]
@@ -8577,19 +8597,125 @@ impl ThreadGroup {
     }
 
     /// Record an unreported job-control stop (cancels any stale continued flag).
+    /// Monotonic 48-bit job-control transition sequence packed with `job_wait_state`.
     #[inline]
-    pub fn record_stop_event(&self, stop_sig: u8) {
-        self.job_wait_state.store(
-            (stop_sig as u16) & Self::JOB_WAIT_STOP_MASK,
-            Ordering::Release,
-        );
+    pub fn job_control_seq(&self) -> u64 {
+        self.job_wait_state.load(Ordering::Acquire) >> Self::JOB_CONTROL_SEQ_SHIFT
+    }
+
+    #[inline]
+    fn update_job_wait_event(&self, state_bits: u64) -> u64 {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            let next_seq =
+                ((cur >> Self::JOB_CONTROL_SEQ_SHIFT).wrapping_add(1)) & Self::JOB_CONTROL_SEQ_MASK;
+            let next = (next_seq << Self::JOB_CONTROL_SEQ_SHIFT)
+                | (state_bits & Self::JOB_WAIT_STATE_MASK);
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next_seq,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn record_stop_event(&self, stop_sig: u8) -> u64 {
+        self.update_job_wait_event(
+            Self::JOB_WAIT_IS_STOPPED_BIT | ((stop_sig as u64) & Self::JOB_WAIT_STOP_MASK),
+        )
+    }
+
+    /// Restore a previously consumed wait-stop event after a failed copyout to
+    /// userspace (`EFAULT`), ONLY if no newer stop/continue transition has
+    /// occurred (`job_control_seq == expected_seq`) and no event bit is set.
+    /// Returns `true` iff the event was restored.
+    #[inline]
+    pub fn restore_stop_event_if_seq(&self, stop_sig: u8, expected_seq: u64) -> bool {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            if (cur >> Self::JOB_CONTROL_SEQ_SHIFT) != (expected_seq & Self::JOB_CONTROL_SEQ_MASK)
+                || (cur & Self::JOB_WAIT_EVENT_MASK) != 0
+            {
+                return false;
+            }
+            let next = cur | ((stop_sig as u64) & Self::JOB_WAIT_STOP_MASK);
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Record an unreported job-control continuation (clears any stale stop flag).
     #[inline]
-    pub fn record_continue_event(&self) {
-        self.job_wait_state
-            .store(Self::JOB_WAIT_CONTINUED_BIT, Ordering::Release);
+    pub fn record_continue_event(&self) -> u64 {
+        self.update_job_wait_event(Self::JOB_WAIT_CONTINUED_BIT)
+    }
+
+    /// Atomically apply a `SIGCONT` transition to the thread group.
+    ///
+    /// Uses the group-level stop latch (`JOB_WAIT_IS_STOPPED_BIT | JOB_WAIT_STOP_MASK`)
+    /// as the single source of truth so overlapping `SIGCONT`s hitting different
+    /// siblings transition stopped -> running + `WCONTINUED` at most once (never
+    /// publishing duplicate `WCONTINUED` events), while redundant `SIGCONT`s on
+    /// an already-running group leave `job_wait_state` and `job_control_seq`
+    /// untouched.
+    #[inline]
+    pub fn record_continue_on_sigcont(&self) -> Option<u64> {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            let group_was_stopped =
+                (cur & (Self::JOB_WAIT_IS_STOPPED_BIT | Self::JOB_WAIT_STOP_MASK)) != 0;
+            if !group_was_stopped {
+                return None;
+            }
+            let next_seq =
+                ((cur >> Self::JOB_CONTROL_SEQ_SHIFT).wrapping_add(1)) & Self::JOB_CONTROL_SEQ_MASK;
+            let next = (next_seq << Self::JOB_CONTROL_SEQ_SHIFT) | Self::JOB_WAIT_CONTINUED_BIT;
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next_seq),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Restore a previously consumed `WCONTINUED` event after a failed copyout
+    /// to userspace (`EFAULT`), ONLY if no newer transition has occurred.
+    /// Returns `true` iff the event was restored.
+    #[inline]
+    pub fn restore_continue_event_if_seq(&self, expected_seq: u64) -> bool {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            if (cur >> Self::JOB_CONTROL_SEQ_SHIFT) != (expected_seq & Self::JOB_CONTROL_SEQ_MASK)
+                || (cur & Self::JOB_WAIT_EVENT_MASK) != 0
+            {
+                return false;
+            }
+            let next = cur | Self::JOB_WAIT_CONTINUED_BIT;
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Peek unreported stop signal without consuming it (`WNOWAIT`).
@@ -8599,8 +8725,9 @@ impl ThreadGroup {
         (sig != 0).then_some(sig)
     }
 
-    /// Atomically consume an unreported stop signal (returns `Some(sig)` to at most one waiter).
-    pub fn take_stop_event(&self) -> Option<u8> {
+    /// Atomically consume an unreported stop signal, returning `(sig, seq)` so
+    /// a failed copyout can restore it iff `seq` has not advanced.
+    pub fn take_stop_event_with_seq(&self) -> Option<(u8, u64)> {
         let mut cur = self.job_wait_state.load(Ordering::Acquire);
         loop {
             let sig = (cur & Self::JOB_WAIT_STOP_MASK) as u8;
@@ -8614,10 +8741,15 @@ impl ThreadGroup {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(sig),
+                Ok(_) => return Some((sig, cur >> Self::JOB_CONTROL_SEQ_SHIFT)),
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Atomically consume an unreported stop signal (returns `Some(sig)` to at most one waiter).
+    pub fn take_stop_event(&self) -> Option<u8> {
+        self.take_stop_event_with_seq().map(|(sig, _)| sig)
     }
 
     /// Peek unreported `WCONTINUED` event without consuming it (`WNOWAIT`).
@@ -8626,19 +8758,39 @@ impl ThreadGroup {
         (self.job_wait_state.load(Ordering::Acquire) & Self::JOB_WAIT_CONTINUED_BIT) != 0
     }
 
-    /// Atomically consume an unreported `WCONTINUED` event.
-    pub fn take_continue_event(&self) -> bool {
-        (self
-            .job_wait_state
-            .fetch_and(!Self::JOB_WAIT_CONTINUED_BIT, Ordering::AcqRel)
-            & Self::JOB_WAIT_CONTINUED_BIT)
-            != 0
+    /// Atomically consume an unreported `WCONTINUED` event, returning its
+    /// packed `job_control_seq` so a failed copyout can restore it safely.
+    pub fn take_continue_event_with_seq(&self) -> Option<u64> {
+        let mut cur = self.job_wait_state.load(Ordering::Acquire);
+        loop {
+            if (cur & Self::JOB_WAIT_CONTINUED_BIT) == 0 {
+                return None;
+            }
+            let next = cur & !Self::JOB_WAIT_CONTINUED_BIT;
+            match self.job_wait_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(cur >> Self::JOB_CONTROL_SEQ_SHIFT),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    /// Clear unreported stop/continue events (called on process exit).
+    /// Atomically consume an unreported `WCONTINUED` event.
+    pub fn take_continue_event(&self) -> bool {
+        self.take_continue_event_with_seq().is_some()
+    }
+
+    /// Clear unreported stop/continue events (called on process exit) while
+    /// preserving the monotonic `job_control_seq`.
     #[inline]
     pub fn clear_job_wait_events(&self) {
-        self.job_wait_state.store(0, Ordering::Release);
+        let _ = self
+            .job_wait_state
+            .fetch_and(!Self::JOB_WAIT_STATE_MASK, Ordering::AcqRel);
     }
 
     /// G8 (review D3): the child-report count a group-wide wait compares
@@ -24778,16 +24930,10 @@ mod thread_group_tests {
         let job_pid = 902usize;
         let shell = pcb(shell_pid, 1);
         let job = pcb(job_pid, shell_pid);
-        {
-            let sg = &shell.lock().thread_group;
-            sg.set_pgid(shell_pid);
-            sg.set_sid(sid);
-        }
-        {
-            let jg = &job.lock().thread_group;
-            jg.set_pgid(job_pid);
-            jg.set_sid(sid);
-        }
+        let shell_job = JobGroup::new_session(sid);
+        let child_job = shell_job.new_group(job_pid);
+        shell.lock().thread_group.set_job(shell_job);
+        job.lock().thread_group.set_job(child_job);
         {
             let mut table = PROCESS_TABLE.lock();
             while table.len() <= job_pid {
@@ -24797,29 +24943,26 @@ mod thread_group_tests {
             *table.get_mut(job_pid).unwrap() = Some(job.clone());
         }
         // Parent (shell) is alive in same session `sid` but different pgrp -> NOT orphaned.
-        assert!(!is_orphaned_pgrp(job_pid, sid));
+        assert!(!is_orphaned_pgrp(child_job));
+
+        // Recycled session/pgrp identity with matching numeric IDs must NOT match.
+        let recycled_job = JobGroup::new_session(sid).new_group(job_pid);
+        assert!(is_orphaned_pgrp(recycled_job));
 
         // Moving parent to the same pgrp orphans the group.
-        shell.lock().thread_group.set_pgid(job_pid);
-        assert!(is_orphaned_pgrp(job_pid, sid));
+        shell.lock().thread_group.set_job(child_job);
+        assert!(is_orphaned_pgrp(child_job));
 
         // Moving parent to a different session also leaves the group orphaned.
-        {
-            let sg = &shell.lock().thread_group;
-            sg.set_pgid(shell_pid);
-            sg.set_sid(999);
-        }
-        assert!(is_orphaned_pgrp(job_pid, sid));
+        let foreign_session = JobGroup::new_session(999);
+        shell.lock().thread_group.set_job(foreign_session);
+        assert!(is_orphaned_pgrp(child_job));
 
         // Restoring same session + different pgrp, then marking parent Zombie -> orphaned.
-        {
-            let sg = &shell.lock().thread_group;
-            sg.set_pgid(shell_pid);
-            sg.set_sid(sid);
-        }
-        assert!(!is_orphaned_pgrp(job_pid, sid));
+        shell.lock().thread_group.set_job(shell_job);
+        assert!(!is_orphaned_pgrp(child_job));
         shell.lock().state = ProcessState::Zombie;
-        assert!(is_orphaned_pgrp(job_pid, sid));
+        assert!(is_orphaned_pgrp(child_job));
 
         {
             let mut table = PROCESS_TABLE.lock();
@@ -27380,7 +27523,19 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // if the exiting process was the controlling session leader.
             own_group.clear_job_wait_events();
             if tgid == own_group.sid() {
-                console_tty_release_session(own_group.job());
+                if let Some((old_fg, drained_bits)) =
+                    console_tty_release_session_for_hangup(own_group.job())
+                {
+                    // Wake any blocked console readers after detaching ownership.
+                    crate::syscall::helpers::wake_all_stdin_waiters_on_handoff();
+                    // POSIX: send SIGHUP + SIGCONT to the detached foreground
+                    // job on controlling session-leader exit, then deliver
+                    // non-stop latched TTY signals so a pending Ctrl-Z cannot
+                    // leave surviving foreground members stopped indefinitely.
+                    crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGHUP);
+                    crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGCONT);
+                    crate::tty::deliver_latched_signals_after_hangup(old_fg, drained_bits);
+                }
                 crate::pty::release_session_ctty(own_group.job());
             }
             if let Some(info) = acct_exit_info.as_ref() {
@@ -28547,24 +28702,47 @@ pub fn wake_vfork_parent(vfork_parent_pid: ProcessId, child_pid: ProcessId) {
 /// this lock so a drain can never pair old input with a new foreground.
 static CONSOLE_TTY: Mutex<JobGroup> = Mutex::new(JobGroup::NONE);
 static CONSOLE_TTY_SESSION_SID: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic attachment epoch for the active console controlling session.
+/// Cleared to `0` on detach/hangup and assigned a fresh non-reusable ID on
+/// every attach/steal (even if the same session reattaches after `TIOCNOTTY`).
+static CONSOLE_TTY_ATTACH_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-fn publish_console_job(tty: &mut JobGroup, job: JobGroup) {
-    if *tty != job {
-        crate::tty::take_latched_signals();
-        *tty = job;
-        CONSOLE_TTY_SESSION_SID.store(job.sid, Ordering::Release);
+#[inline]
+pub(crate) fn console_tty_attach_epoch() -> u64 {
+    CONSOLE_TTY_ATTACH_EPOCH.load(Ordering::Acquire)
+}
+
+/// Atomically publish a new console foreground job under `CONSOLE_TTY` and
+/// drain any IRQ-latched signals that belonged to the previous foreground job.
+/// Callers deliver the returned `(old_fg, bits, old_attach_epoch)` strictly
+/// after dropping `CONSOLE_TTY` so pre-handoff `Ctrl-C`/`Ctrl-Z`/`Ctrl-\`
+/// input is neither dropped nor misdirected to the new foreground job.
+fn publish_console_job(tty: &mut JobGroup, job: JobGroup) -> Option<(JobGroup, u64, u64)> {
+    if *tty == job {
+        return None;
     }
+    let old = *tty;
+    let old_epoch = CONSOLE_TTY_ATTACH_EPOCH.load(Ordering::Acquire);
+    let bits = crate::tty::take_latched_signals();
+    *tty = job;
+    CONSOLE_TTY_SESSION_SID.store(job.sid, Ordering::Release);
+    if job.sid == 0 {
+        CONSOLE_TTY_ATTACH_EPOCH.store(0, Ordering::Release);
+    } else if !old.same_session(job) {
+        CONSOLE_TTY_ATTACH_EPOCH.store(next_thread_group_id(), Ordering::Release);
+    }
+    (bits != 0 && old.pgid != 0 && old.generation() != 0).then_some((old, bits, old_epoch))
 }
 
 fn console_tty_init_root_session(job: JobGroup) {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| {
         if tty.sid == 0 {
-            publish_console_job(tty, job);
+            let _ = publish_console_job(tty, job);
         }
     });
 }
 
-pub(crate) fn console_tty_release_session(owner: JobGroup) -> Option<JobGroup> {
+pub(crate) fn console_tty_release_session_for_hangup(owner: JobGroup) -> Option<(JobGroup, u64)> {
     if CONSOLE_TTY_SESSION_SID.load(Ordering::Acquire) != owner.sid {
         return None;
     }
@@ -28573,9 +28751,22 @@ pub(crate) fn console_tty_release_session(owner: JobGroup) -> Option<JobGroup> {
             return None;
         }
         let old = *tty;
-        publish_console_job(tty, JobGroup::NONE);
-        Some(old)
+        let drained_bits = publish_console_job(tty, JobGroup::NONE)
+            .map(|(_, bits, _)| bits)
+            .unwrap_or(0);
+        Some((old, drained_bits))
     })
+}
+
+pub(crate) fn console_tty_release_session(owner: JobGroup) -> Option<JobGroup> {
+    let (old, drained_bits) = console_tty_release_session_for_hangup(owner)?;
+    if drained_bits != 0 {
+        // After detach, `CONSOLE_TTY_ATTACH_EPOCH` is 0 so non-stop signals
+        // (`SIGINT`/`SIGQUIT`) still deliver while pre-detach `SIGTSTP` cannot
+        // re-stop the detached session.
+        crate::tty::deliver_latched_signals_after_hangup(old, drained_bits);
+    }
+    Some(old)
 }
 
 pub(crate) fn console_tty_attach(
@@ -28583,24 +28774,27 @@ pub(crate) fn console_tty_attach(
     steal: bool,
     is_privileged: bool,
 ) -> Result<(), crate::syscall::SyscallError> {
-    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+    let drained = with_irq_safe_lock(&CONSOLE_TTY, |tty| {
         if tty.same_session(job) {
-            return Ok(());
+            return Ok(None);
         }
         if tty.sid != 0 && !(steal && is_privileged) {
             return Err(crate::syscall::SyscallError::EPERM);
         }
-        publish_console_job(tty, job);
-        Ok(())
-    })
+        Ok(publish_console_job(tty, job))
+    })?;
+    if let Some((old_fg, bits, old_epoch)) = drained {
+        crate::tty::deliver_latched_signals(old_fg, bits, old_epoch);
+    }
+    Ok(())
 }
 
 pub(crate) fn console_tty_get_fg_pgid(
-    caller_sid: ProcessId,
+    caller: JobGroup,
     has_ctty: bool,
 ) -> Result<ProcessId, crate::syscall::SyscallError> {
     let fg = console_tty_owner();
-    if !has_ctty || fg.sid == 0 || fg.sid != caller_sid {
+    if !has_ctty || !fg.same_session(caller) {
         return Err(crate::syscall::SyscallError::ENOTTY);
     }
     Ok(fg.pgid)
@@ -28611,32 +28805,39 @@ pub(crate) fn console_tty_set_fg_pgid(
     has_ctty: bool,
     target: JobGroup,
 ) -> Result<(), crate::syscall::SyscallError> {
-    with_irq_safe_lock(&CONSOLE_TTY, |tty| {
+    let drained = with_irq_safe_lock(&CONSOLE_TTY, |tty| {
         if !has_ctty || !tty.same_session(caller) {
             return Err(crate::syscall::SyscallError::ENOTTY);
         }
         if !tty.same_session(target) {
             return Err(crate::syscall::SyscallError::EPERM);
         }
-        publish_console_job(tty, target);
-        Ok(())
-    })
+        Ok(publish_console_job(tty, target))
+    })?;
+    if let Some((old_fg, bits, attach_epoch)) = drained {
+        crate::tty::deliver_latched_signals(old_fg, bits, attach_epoch);
+    }
+    Ok(())
 }
 
 pub(crate) fn console_tty_get_sid(
-    caller_sid: ProcessId,
+    caller: JobGroup,
     has_ctty: bool,
 ) -> Result<ProcessId, crate::syscall::SyscallError> {
-    console_tty_get_fg_pgid(caller_sid, has_ctty).map(|_| caller_sid)
+    console_tty_get_fg_pgid(caller, has_ctty).map(|_| caller.sid)
 }
 
 pub(crate) fn console_tty_owner() -> JobGroup {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| *tty)
 }
 
-pub(crate) fn console_tty_take_signals() -> (JobGroup, u64) {
+pub(crate) fn console_tty_take_signals() -> (JobGroup, u64, u64) {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| {
-        (*tty, crate::tty::take_latched_signals())
+        (
+            *tty,
+            crate::tty::take_latched_signals(),
+            CONSOLE_TTY_ATTACH_EPOCH.load(Ordering::Acquire),
+        )
     })
 }
 
@@ -28657,11 +28858,12 @@ pub(crate) fn job_in_session(pgid: ProcessId, caller: JobGroup) -> Option<JobGro
     None
 }
 
-/// POSIX orphaned process group check: a process group `pgid` in session `sid`
-/// is orphaned iff NO live member has a live parent in a DIFFERENT process group
-/// belonging to the SAME session `sid`.
-pub(crate) fn is_orphaned_pgrp(pgid: ProcessId, sid: ProcessId) -> bool {
-    if pgid == 0 || sid == 0 {
+/// POSIX orphaned process group check: a process group `job` is orphaned iff
+/// NO live member of `job` (matching session and process-group generations)
+/// has a live parent in a DIFFERENT process group belonging to the SAME
+/// session.
+pub(crate) fn is_orphaned_pgrp(job: JobGroup) -> bool {
+    if job.pgid == 0 || job.sid == 0 || job.generation() == 0 {
         return true;
     }
     let table = PROCESS_TABLE.lock();
@@ -28675,13 +28877,13 @@ pub(crate) fn is_orphaned_pgrp(pgid: ProcessId, sid: ProcessId) -> bool {
             // A thread-group leader that called `SYS_exit` while worker threads
             // remain alive stays in `PROCESS_TABLE` as a `Zombie` holding the
             // group's `ppid` (workers have `ppid == 0`). Count it as a live
-            // member of `pgid` whenever `thread_group.live() > 0`.
+            // member of `job` whenever `thread_group.live() > 0`.
             let alive_member = if proc.state == ProcessState::Zombie {
                 proc.tgid == slot_pid && proc.thread_group.live() > 0
             } else {
                 true
             };
-            if alive_member && proc.thread_group.sid() == sid && proc.thread_group.pgid() == pgid {
+            if alive_member && proc.thread_group.job() == job {
                 (true, proc.ppid)
             } else {
                 (false, 0)
@@ -28703,7 +28905,8 @@ pub(crate) fn is_orphaned_pgrp(pgid: ProcessId, sid: ProcessId) -> bool {
         ) {
             continue;
         }
-        if parent.thread_group.sid() == sid && parent.thread_group.pgid() != pgid {
+        let parent_job = parent.thread_group.job();
+        if parent_job.same_session(job) && parent_job != job {
             return false;
         }
     }
@@ -28725,25 +28928,44 @@ pub(crate) fn notify_parent_of_job_control_event(
 }
 
 /// The selected task can be reaped after signal delivery drops its PCB
-/// lock. Do not resolve a replacement task's parent on its behalf.
+/// lock. Do not resolve a replacement task's parent on its behalf, but if a
+/// non-leader worker was reaped while its thread group (`tgid`, `group_id`)
+/// still has live members, fall back to the group leader so the parent still
+/// receives `SIGCHLD` and wakes from `wait4(WUNTRACED/WCONTINUED)`.
 pub(crate) fn notify_job_parent_if_current(
     child_pid: ProcessId,
     expected: Option<&ProcessArc>,
     stopped: bool,
     event_sig: u8,
 ) {
+    let expected_group = expected.map(|orig| {
+        let p = orig.lock();
+        (p.tgid, p.thread_group.id())
+    });
     let (leader_pid, parent_pid, parent_arc, child_host_uid, child_pid_ns_chain) = {
         let table = PROCESS_TABLE.lock();
-        let Some(child_arc) = table.get(child_pid).and_then(Option::as_ref) else {
+        let resolved_arc = match table.get(child_pid).and_then(Option::as_ref) {
+            Some(child_arc) if expected.is_none_or(|orig| Arc::ptr_eq(orig, child_arc)) => {
+                Some(Arc::clone(child_arc))
+            }
+            _ => expected_group.and_then(|(orig_tgid, orig_group_id)| {
+                let leader_arc = table.get(orig_tgid).and_then(Option::as_ref)?;
+                let leader = leader_arc.lock();
+                (leader.tgid == orig_tgid
+                    && leader.state != ProcessState::Terminated
+                    && leader.thread_group.id() == orig_group_id
+                    && leader.thread_group.live() > 0)
+                    .then(|| Arc::clone(leader_arc))
+            }),
+        };
+        let Some(child_arc) = resolved_arc else {
             return;
         };
-        if expected.is_some_and(|original| !Arc::ptr_eq(original, child_arc)) {
-            return;
-        }
-        let (tgid, mut ppid, mut child_user_ns, mut child_creds) = {
+        let (tgid, group_id, mut ppid, mut child_user_ns, mut child_creds) = {
             let child = child_arc.lock();
             (
                 child.tgid,
+                child.thread_group.id(),
                 child.ppid,
                 Arc::clone(&child.user_ns),
                 child.shared_credentials(),
@@ -28755,9 +28977,11 @@ pub(crate) fn notify_job_parent_if_current(
         if ppid == 0 && tgid != child_pid {
             if let Some(leader_arc) = table.get(tgid).and_then(Option::as_ref) {
                 let leader = leader_arc.lock();
-                ppid = leader.ppid;
-                child_user_ns = Arc::clone(&leader.user_ns);
-                child_creds = leader.shared_credentials();
+                if leader.thread_group.id() == group_id {
+                    ppid = leader.ppid;
+                    child_user_ns = Arc::clone(&leader.user_ns);
+                    child_creds = leader.shared_credentials();
+                }
             }
         }
         if ppid == 0 {
@@ -28769,11 +28993,13 @@ pub(crate) fn notify_job_parent_if_current(
         let leader_pid_identity = table
             .get(tgid)
             .and_then(Option::as_ref)
-            .map(|l| {
+            .and_then(|l| {
                 let lg = l.lock();
-                crate::pid_namespace::ExitPidIdentity::capture(
-                    lg.pid_ns_chain.iter().map(|m| (m.ns.id().raw(), m.pid)),
-                )
+                (lg.thread_group.id() == group_id).then(|| {
+                    crate::pid_namespace::ExitPidIdentity::capture(
+                        lg.pid_ns_chain.iter().map(|m| (m.ns.id().raw(), m.pid)),
+                    )
+                })
             })
             .unwrap_or_else(|| crate::pid_namespace::ExitPidIdentity::capture(core::iter::empty()));
         let parent_arc = table.get(ppid).and_then(Option::as_ref).map(Arc::clone);
@@ -28843,6 +29069,31 @@ pub(crate) fn notify_job_parent_if_current(
         if !single_member {
             wake_parent |= wake_group_child_waiters(&group, leader_pid);
         }
+    }
+    if wake_parent {
+        let _ = crate::signal::kernel_kick_published();
+    }
+}
+
+/// Wake any concurrent parent/sibling `wait` waiters after a failed copyout
+/// (`EFAULT`) restores a consumed stop/continue event so sleeping waiters do
+/// not remain stranded waiting on `child_events`.
+pub(crate) fn wake_parent_for_restored_wait_event(parent_pid: ProcessId, child_pid: ProcessId) {
+    let Some(parent_arc) = get_process(parent_pid) else {
+        return;
+    };
+    let (mut wake_parent, parent_group, single_member) = {
+        let mut parent_proc = parent_arc.lock();
+        let (woke, group, single) = notify_parent_pcb_for_child_exit(
+            &mut parent_proc,
+            child_pid,
+            crate::get_ticks(),
+            false,
+        );
+        (woke, group, single)
+    };
+    if !single_member {
+        wake_parent |= wake_group_child_waiters(&parent_group, child_pid);
     }
     if wake_parent {
         let _ = crate::signal::kernel_kick_published();
@@ -29517,7 +29768,11 @@ fn select_process_directed_target_locked(
 /// (`resume == false`) or a SIGCONT resume (`resume == true`) to every other
 /// live member of its group. Returns whether a reschedule kick is needed. A
 /// single-task group does nothing. Call with no lock held.
-pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool {
+pub(crate) fn propagate_group_job_control(
+    pid: ProcessId,
+    resume: bool,
+    expected_seq: Option<u64>,
+) -> bool {
     let Some(process) = get_process(pid) else {
         return false;
     };
@@ -29528,15 +29783,17 @@ pub(crate) fn propagate_group_job_control(pid: ProcessId, resume: bool) -> bool 
         }
         Arc::clone(&proc.thread_group)
     };
-    propagate_pinned_job_control(&process, &group, resume)
+    propagate_pinned_job_control(&process, &group, resume, expected_seq)
 }
 
 /// Carry the already authorized transition to siblings even if the
-/// selected PID no longer names the same process.
+/// selected PID no longer names the same process. `expected_seq` aborts
+/// the walk if a newer stop/continue transition has already superseded it.
 pub(crate) fn propagate_pinned_job_control(
     selected: &ProcessArc,
     group: &Arc<ThreadGroup>,
     resume: bool,
+    expected_seq: Option<u64>,
 ) -> bool {
     // Check membership only while the selected PCB is still locked at
     // the call site. A sole survivor here can be a different member.
@@ -29557,6 +29814,9 @@ pub(crate) fn propagate_pinned_job_control(
             )
         {
             continue;
+        }
+        if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+            break;
         }
         if resume {
             let generation = proc.generation;

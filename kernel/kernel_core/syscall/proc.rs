@@ -5272,6 +5272,7 @@ where
         // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
         // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
+        let mut claimed_job_seq: Option<u64> = None;
         let mut reported_child: Option<(
             ProcessId,
             WaitEventKind,
@@ -5430,12 +5431,16 @@ where
                         && child.tgid == *child_pid
                     {
                         if opts.stopped {
-                            let stop_sig = if nowait {
-                                child.thread_group.peek_stop_event()
+                            let stop_ev = if nowait {
+                                child.thread_group.peek_stop_event().map(|sig| (sig, None))
                             } else {
-                                child.thread_group.take_stop_event()
+                                child
+                                    .thread_group
+                                    .take_stop_event_with_seq()
+                                    .map(|(sig, seq)| (sig, Some(seq)))
                             };
-                            if let Some(sig) = stop_sig {
+                            if let Some((sig, wait_seq)) = stop_ev {
+                                claimed_job_seq = wait_seq;
                                 let rusage = WaitChildRusage::from_child_locked(&child);
                                 reported_child = Some((
                                     *child_pid,
@@ -5450,12 +5455,13 @@ where
                             }
                         }
                         if opts.continued {
-                            let cont = if nowait {
-                                child.thread_group.peek_continue_event()
+                            let cont_ev = if nowait {
+                                child.thread_group.peek_continue_event().then_some(None)
                             } else {
-                                child.thread_group.take_continue_event()
+                                child.thread_group.take_continue_event_with_seq().map(Some)
                             };
-                            if cont {
+                            if let Some(wait_seq) = cont_ev {
+                                claimed_job_seq = wait_seq;
                                 let rusage = WaitChildRusage::from_child_locked(&child);
                                 reported_child = Some((
                                     *child_pid,
@@ -5529,7 +5535,14 @@ where
                                         }
                                     }
                                 } else if cg.generation == child_gen {
-                                    cg.thread_group.record_stop_event(sig);
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_stop_event_if_seq(sig, seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5579,7 +5592,17 @@ where
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             if let Some(c) = get_process(child_pid) {
-                                c.lock().thread_group.record_continue_event();
+                                let cg = c.lock();
+                                if cg.generation == child_gen {
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_continue_event_if_seq(seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         let mut proc = parent.lock();
@@ -5834,6 +5857,7 @@ where
         let mut transient = false;
         // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
+        let mut claimed_job_seq: Option<u64> = None;
         let mut found: Option<(
             ProcessId,
             WaitEventKind,
@@ -6054,12 +6078,16 @@ where
                     && child.tgid == child_pid
                 {
                     if opts.stopped {
-                        let stop_sig = if nowait {
-                            child.thread_group.peek_stop_event()
+                        let stop_ev = if nowait {
+                            child.thread_group.peek_stop_event().map(|sig| (sig, None))
                         } else {
-                            child.thread_group.take_stop_event()
+                            child
+                                .thread_group
+                                .take_stop_event_with_seq()
+                                .map(|(sig, seq)| (sig, Some(seq)))
                         };
-                        if let Some(sig) = stop_sig {
+                        if let Some((sig, wait_seq)) = stop_ev {
+                            claimed_job_seq = wait_seq;
                             let rusage = WaitChildRusage::from_child_locked(&child);
                             found = Some((
                                 child_pid,
@@ -6074,12 +6102,13 @@ where
                         }
                     }
                     if opts.continued {
-                        let cont = if nowait {
-                            child.thread_group.peek_continue_event()
+                        let cont_ev = if nowait {
+                            child.thread_group.peek_continue_event().then_some(None)
                         } else {
-                            child.thread_group.take_continue_event()
+                            child.thread_group.take_continue_event_with_seq().map(Some)
                         };
-                        if cont {
+                        if let Some(wait_seq) = cont_ev {
+                            claimed_job_seq = wait_seq;
                             let rusage = WaitChildRusage::from_child_locked(&child);
                             found = Some((
                                 child_pid,
@@ -6204,7 +6233,14 @@ where
                                         }
                                     }
                                 } else if cg.generation == child_gen {
-                                    cg.thread_group.record_stop_event(sig);
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_stop_event_if_seq(sig, seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6242,7 +6278,17 @@ where
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             if let Some(c) = get_process(child_pid) {
-                                c.lock().thread_group.record_continue_event();
+                                let cg = c.lock();
+                                if cg.generation == child_gen {
+                                    if let Some(seq) = claimed_job_seq {
+                                        if cg.thread_group.restore_continue_event_if_seq(seq) {
+                                            drop(cg);
+                                            crate::process::wake_parent_for_restored_wait_event(
+                                                pid, child_pid,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         return Err(e);
@@ -8358,6 +8404,7 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         target_tgid
     } else {
         match &owning_ns {
+            Some(ns) if ns.is_root() => pgid as ProcessId,
             Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pgid as ProcessId)
                 .ok_or(SyscallError::EPERM)?,
             None => pgid as ProcessId,
@@ -8853,7 +8900,7 @@ mod waitid_oracle_tests {
             p.stopped = true;
         }
         assert_eq!(group.members(), 1);
-        crate::process::propagate_pinned_job_control(&thread, &group, true);
+        crate::process::propagate_pinned_job_control(&thread, &group, true, None);
         assert!(!main.lock().stopped);
         *PROCESS_TABLE.lock().get_mut(leader).unwrap() = None;
         drop((main, thread));
@@ -8905,6 +8952,8 @@ mod waitid_oracle_tests {
 
     #[test]
     fn console_tty_attach_fg_pgid_and_steal_rules() {
+        mm::publish_heap_budgets();
+        let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         // Exercise console_tty transitions using an isolated high session ID.
         let sid_a = 880_001;
         let sid_b = 880_002;
@@ -8914,12 +8963,9 @@ mod waitid_oracle_tests {
 
         // Steal (privileged) establishes sid_a as owner with fg_pgid = sid_a.
         assert!(crate::process::console_tty_attach(a, true, true).is_ok());
+        assert_eq!(crate::process::console_tty_get_fg_pgid(a, true), Ok(sid_a));
         assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_a, true),
-            Ok(sid_a)
-        );
-        assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_a, false),
+            crate::process::console_tty_get_fg_pgid(a, false),
             Err(SyscallError::ENOTTY)
         );
         // Unprivileged foreign session cannot steal.
@@ -8928,16 +8974,24 @@ mod waitid_oracle_tests {
             Err(SyscallError::EPERM)
         );
         assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_b, true),
+            crate::process::console_tty_get_fg_pgid(b, true),
             Err(SyscallError::ENOTTY)
         );
         // Foreground PGID update succeeds for owning session.
         assert!(crate::process::console_tty_set_fg_pgid(a, true, group).is_ok());
         assert_eq!(
-            crate::process::console_tty_get_fg_pgid(sid_a, true),
+            crate::process::console_tty_get_fg_pgid(a, true),
             Ok(880_010)
         );
         let recycled = crate::process::JobGroup::new_session(sid_a).new_group(880_010);
+        assert_eq!(
+            crate::process::console_tty_get_fg_pgid(recycled, true),
+            Err(SyscallError::ENOTTY)
+        );
+        assert_eq!(
+            crate::process::console_tty_get_sid(recycled, true),
+            Err(SyscallError::ENOTTY)
+        );
         assert_eq!(
             crate::process::console_tty_set_fg_pgid(a, true, recycled),
             Err(SyscallError::EPERM)
@@ -8945,9 +8999,141 @@ mod waitid_oracle_tests {
         assert_eq!(crate::process::console_tty_release_session(recycled), None);
         assert_eq!(crate::process::console_tty_release_session(a), Some(group));
         assert_eq!(
-            crate::process::console_tty_get_sid(sid_a, true),
+            crate::process::console_tty_get_sid(a, true),
             Err(SyscallError::ENOTTY)
         );
+
+        // Regression 1: Ctrl-C latched before TIOCSPGRP must be delivered to
+        // the outgoing foreground job rather than dropped or misdirected to
+        // the new foreground job.
+        let [pid_old, pid_new, pid_parent, pid_leader, pid_worker] = {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            let base = table.len().max(2);
+            while table.len() < base + 5 {
+                table.try_push(None).expect("grow PROCESS_TABLE");
+            }
+            [base, base + 1, base + 2, base + 3, base + 4]
+        };
+        let make_pcb =
+            |pid: usize, ppid: usize, tgid: usize, tg: Arc<crate::process::ThreadGroup>| {
+                let pcb = crate::process::Process::try_new_pcb(
+                    pid,
+                    ppid,
+                    crate::process::ProcessNameSnapshot::from_parts("tty-test", ""),
+                    120,
+                )
+                .expect("create pcb");
+                {
+                    let mut p = pcb.lock();
+                    p.tgid = tgid;
+                    p.thread_group = tg;
+                    p.state = crate::process::ProcessState::Ready;
+                }
+                pcb
+            };
+
+        let old_job = crate::process::JobGroup::new_session(pid_old);
+        let new_job = old_job.new_group(pid_new);
+        let tg_old = Arc::new(crate::process::ThreadGroup::new());
+        tg_old.set_job(old_job);
+        let tg_new = Arc::new(crate::process::ThreadGroup::new());
+        tg_new.set_job(new_job);
+        let p_old = make_pcb(pid_old, 1, pid_old, Arc::clone(&tg_old));
+        let p_new = make_pcb(pid_new, 1, pid_new, Arc::clone(&tg_new));
+        // Catch SIGINT on both processes so deferred delivery sets pending bit
+        // without terminating the host test thread.
+        let sigint = crate::signal::Signal::SIGINT;
+        let mut catch_action = crate::signal::SigAction::default_action();
+        catch_action.handler = 0x1000;
+        p_old
+            .lock()
+            .sigactions
+            .replace((sigint.as_u8() - 1) as usize, catch_action);
+        p_new
+            .lock()
+            .sigactions
+            .replace((sigint.as_u8() - 1) as usize, catch_action);
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            table[pid_old] = Some(Arc::clone(&p_old));
+            table[pid_new] = Some(Arc::clone(&p_new));
+        }
+        assert!(crate::process::console_tty_attach(old_job, true, true).is_ok());
+        let saved_termios = crate::tty::get_termios_bytes();
+        let _ = crate::tty::take_latched_signals();
+        assert_eq!(
+            crate::tty::on_rx_byte_irq(0x03),
+            crate::tty::RxAction::Signal
+        );
+        assert!(crate::process::console_tty_set_fg_pgid(old_job, true, new_job).is_ok());
+        assert!(
+            p_old.lock().pending_signals.is_pending(sigint)
+                || (tg_old.shared_pending() & sigint.bit() != 0),
+            "SIGINT latched before TIOCSPGRP must be delivered to outgoing fg job"
+        );
+        assert!(
+            !p_new.lock().pending_signals.is_pending(sigint)
+                && (tg_new.shared_pending() & sigint.bit() == 0),
+            "SIGINT latched before TIOCSPGRP must not leak to incoming fg job"
+        );
+        assert_eq!(crate::tty::take_latched_signals(), 0);
+        let _ = crate::process::console_tty_release_session(old_job);
+        crate::tty::set_termios_bytes(&saved_termios, false);
+
+        // Regression 2: If a non-leader worker selected for SIGSTOP is reaped
+        // before `notify_job_parent_if_current` runs, the surviving thread
+        // group's parent must still receive SIGCHLD / child_events wakeup.
+        let tg_parent = Arc::new(crate::process::ThreadGroup::new());
+        let tg_child = Arc::new(crate::process::ThreadGroup::new());
+        tg_child.set_job(crate::process::JobGroup::new_session(pid_leader));
+        let p_parent = make_pcb(pid_parent, 1, pid_parent, Arc::clone(&tg_parent));
+        let p_leader = make_pcb(pid_leader, pid_parent, pid_leader, Arc::clone(&tg_child));
+        let p_worker = make_pcb(pid_worker, 0, pid_leader, Arc::clone(&tg_child));
+        // Simulate worker already removed from PROCESS_TABLE while leader survives.
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            table[pid_parent] = Some(Arc::clone(&p_parent));
+            table[pid_leader] = Some(Arc::clone(&p_leader));
+            table[pid_worker] = None;
+        }
+        let events_before = tg_parent.child_events();
+        crate::process::notify_job_parent_if_current(
+            pid_worker,
+            Some(&p_worker),
+            true,
+            crate::signal::Signal::SIGSTOP.as_u8(),
+        );
+        assert!(
+            tg_parent.child_events() > events_before,
+            "parent must still be notified when selected worker is reaped before notification"
+        );
+        // If the entire group is gone (leader slot recycled to a different group),
+        // notification must NOT fire on the replacement group's parent.
+        let tg_other = Arc::new(crate::process::ThreadGroup::new());
+        let p_other = make_pcb(pid_leader, pid_parent, pid_leader, Arc::clone(&tg_other));
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            table[pid_leader] = Some(Arc::clone(&p_other));
+        }
+        let events_after_first = tg_parent.child_events();
+        crate::process::notify_job_parent_if_current(
+            pid_worker,
+            Some(&p_worker),
+            true,
+            crate::signal::Signal::SIGSTOP.as_u8(),
+        );
+        assert_eq!(
+            tg_parent.child_events(),
+            events_after_first,
+            "recycled leader slot belonging to another thread group must not notify parent"
+        );
+
+        {
+            let mut table = crate::process::PROCESS_TABLE.write();
+            for pid in [pid_old, pid_new, pid_parent, pid_leader, pid_worker] {
+                table[pid] = None;
+            }
+        }
     }
 
     #[test]
