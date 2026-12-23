@@ -135,6 +135,8 @@ pub enum BlockError {
     MediaError,
     /// Permission denied (LSM policy).
     PermissionDenied,
+    /// Device is temporarily suspended (request not submitted to backing media).
+    Suspended,
 }
 
 impl BlockError {
@@ -152,6 +154,7 @@ impl BlockError {
             BlockError::ReadOnly => 9,
             BlockError::MediaError => 10,
             BlockError::PermissionDenied => 11,
+            BlockError::Suspended => 12,
         }
     }
 
@@ -169,6 +172,7 @@ impl BlockError {
             9 => Some(BlockError::ReadOnly),
             10 => Some(BlockError::MediaError),
             11 => Some(BlockError::PermissionDenied),
+            12 => Some(BlockError::Suspended),
             _ => None,
         }
     }
@@ -188,6 +192,7 @@ impl fmt::Display for BlockError {
             BlockError::ReadOnly => write!(f, "read-only device"),
             BlockError::MediaError => write!(f, "media error"),
             BlockError::PermissionDenied => write!(f, "permission denied"),
+            BlockError::Suspended => write!(f, "device suspended"),
         }
     }
 }
