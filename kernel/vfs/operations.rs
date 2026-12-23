@@ -17857,6 +17857,7 @@ mod tests {
                     return Ok(Some((
                         1,
                         DirEntry {
+                            // lint-fallible: INFALLIBLE-OK(unit test fixture)
                             name: String::from("."),
                             ino: 1,
                             file_type: FileType::Directory,
@@ -17867,6 +17868,7 @@ mod tests {
                     return Ok(Some((
                         2,
                         DirEntry {
+                            // lint-fallible: INFALLIBLE-OK(unit test fixture)
                             name: String::from(".."),
                             ino: 1,
                             file_type: FileType::Directory,
@@ -17877,6 +17879,7 @@ mod tests {
                     return Ok(Some((
                         offset + 1,
                         DirEntry {
+                            // lint-fallible: INFALLIBLE-OK(unit test fixture)
                             name: alloc::format!("e{:04}", offset - 2),
                             ino: offset as u64,
                             file_type: FileType::Regular,
@@ -17892,6 +17895,7 @@ mod tests {
                     return Ok(Some((
                         5003,
                         DirEntry {
+                            // lint-fallible: INFALLIBLE-OK(unit test fixture)
                             name: String::from(leaf),
                             ino: 5002,
                             file_type: FileType::Regular,
@@ -17943,14 +17947,18 @@ mod tests {
                 }
             }
         }
+        // lint-fallible: INFALLIBLE-OK(unit test fixture)
         let renamed = Arc::new(core::sync::atomic::AtomicBool::new(false));
         let large_fs_id = 0x5450_0001u64;
+        // lint-fallible: INFALLIBLE-OK(unit test fixture)
         let large_fs: Arc<dyn FileSystem> = Arc::new(LargeDirFs {
             fs_id: large_fs_id,
+            // lint-fallible: INFALLIBLE-OK(unit test fixture)
             root: Arc::new(LargeDirRootInode {
                 fs_id: large_fs_id,
                 renamed: renamed.clone(),
             }),
+            // lint-fallible: INFALLIBLE-OK(unit test fixture)
             file: Arc::new(LargeDirFileInode { fs_id: large_fs_id }),
             renamed: renamed.clone(),
         });
