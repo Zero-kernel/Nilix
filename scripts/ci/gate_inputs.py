@@ -19,7 +19,9 @@ def digest(path):
     return checksum.hexdigest()
 
 
-def prepare(source, output, firmware, qemu):
+def prepare(source, output, firmware, qemu, *, selftest=None):
+    if selftest not in (None, "runtime", "vda", "nvme0n1"):
+        raise ValueError("unsupported selftest fixture")
     output.mkdir(parents=True, exist_ok=False)
     entries = []
     # Select exactly these two files. Persisted NvVars/firmware boot entries from
@@ -34,6 +36,13 @@ def prepare(source, output, firmware, qemu):
             raise ValueError(f"input changed during capture: {name}")
         entries.extend({"path": str(path.resolve()), "sha256": expected}
                        for path in (original, captured))
+    # Never inherit cmdline.txt from a persistent source ESP. Runtime-only
+    # tests do not authorize a write to any attached device.
+    if selftest is not None:
+        cmdline = output / "esp/cmdline.txt"
+        disk = "" if selftest == "runtime" else f" selftest_disk={selftest}"
+        cmdline.write_text(f"selftest=1{disk}\n", encoding="ascii")
+        entries.append({"path": str(cmdline.resolve()), "sha256": digest(cmdline)})
     for path in (firmware, qemu, Path(sys.executable)):
         path = path.resolve(strict=True)
         entries.append({"path": str(path), "sha256": digest(path)})
@@ -45,7 +54,10 @@ def prepare(source, output, firmware, qemu):
 
 def verify(output):
     records = json.loads((output / "inputs.json").read_text(encoding="utf-8"))
-    if records.get("schema") != 1 or len(records.get("files", [])) != 7:
+    cmdline = output / "esp/cmdline.txt"
+    files = records.get("files", [])
+    if (records.get("schema") != 1 or len(files) != 7 + int(cmdline.exists())
+            or (cmdline.exists() and not any(e["path"] == str(cmdline.resolve()) for e in files))):
         raise ValueError("incomplete gate input record")
     for entry in records["files"]:
         if digest(entry["path"]) != entry["sha256"]:
@@ -59,12 +71,14 @@ def main():
     parser.add_argument("--source", type=Path)
     parser.add_argument("--firmware", type=Path)
     parser.add_argument("--qemu", type=Path)
+    parser.add_argument("--selftest", choices=("runtime", "vda", "nvme0n1"),
+                        help="run boot tests, optionally naming a disposable disk")
     args = parser.parse_args()
     try:
         if args.action == "prepare":
             if not all((args.source, args.firmware, args.qemu)):
                 parser.error("prepare requires --source, --firmware and --qemu")
-            prepare(args.source, args.output, args.firmware, args.qemu)
+            prepare(args.source, args.output, args.firmware, args.qemu, selftest=args.selftest)
         else:
             verify(args.output)
     except (OSError, ValueError, KeyError, TypeError) as error:

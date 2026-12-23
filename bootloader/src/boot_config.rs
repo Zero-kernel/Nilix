@@ -379,11 +379,11 @@ pub fn parse_boot_config(raw: &[u8]) -> Option<ParsedBootConfig> {
                 if let Some(idx) = active_entry {
                     for tok in val.split_ascii_whitespace() {
                         if !tok.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-                            continue;
+                            return None;
                         }
                         let sep = usize::from(!entries[idx].cmdline.is_empty());
                         if entries[idx].cmdline.len() + sep + tok.len() > MAX_CMDLINE_BYTES {
-                            break;
+                            return None;
                         }
                         if sep > 0 {
                             entries[idx].cmdline.push(' ');
@@ -457,9 +457,34 @@ pub fn effective_tries_for(entry: &ParsedBootEntry, state: &BootTriesState) -> O
 
 /// Append (or replace by `key=`) a single ASCII token in a cmdline string while
 /// strictly respecting the `limit` byte cap.
+pub fn is_selftest_opt_in_token(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("selftest=1")
+        || tok.eq_ignore_ascii_case("selftest=on")
+        || tok.starts_with("selftest_disk=")
+}
+
+pub fn strip_selftest_opt_in_tokens(cmdline: &str) -> String {
+    let mut out = String::new();
+    for tok in cmdline.split_ascii_whitespace() {
+        if is_selftest_opt_in_token(tok) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
 pub fn append_cmdline_token(base: &str, token: &str, limit: usize) -> String {
+    append_cmdline_token_checked(base, token, limit).0
+}
+
+pub fn append_cmdline_token_checked(base: &str, token: &str, limit: usize) -> (String, bool) {
     let key_prefix = token.find('=').map(|pos| &token[..=pos]);
     let mut out = String::new();
+    let mut truncated = false;
     for tok in base.split_ascii_whitespace() {
         if let Some(prefix) = key_prefix {
             if tok.starts_with(prefix) {
@@ -470,12 +495,16 @@ pub fn append_cmdline_token(base: &str, token: &str, limit: usize) -> String {
         }
         let sep = usize::from(!out.is_empty());
         if out.len() + sep + tok.len() > limit {
+            truncated = true;
             break;
         }
         if sep > 0 {
             out.push(' ');
         }
         out.push_str(tok);
+    }
+    if truncated {
+        out = strip_selftest_opt_in_tokens(&out);
     }
 
     if !token.is_empty() && token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
@@ -485,9 +514,12 @@ pub fn append_cmdline_token(base: &str, token: &str, limit: usize) -> String {
                 out.push(' ');
             }
             out.push_str(token);
+        } else {
+            truncated = true;
+            out = strip_selftest_opt_in_tokens(&out);
         }
     }
-    out
+    (out, truncated)
 }
 
 /// Evaluate boot-try counters against the default entry.
