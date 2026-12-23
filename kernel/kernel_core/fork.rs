@@ -5085,6 +5085,23 @@ pub fn handle_elf_demand_page_fault(
             if !still_valid {
                 InstallOutcome::Retry
             } else {
+                // Clear UNFAULTED before installing any demand-file PTE while
+                // `mm` is held so munmap/mprotect/IMA always observe resident pages.
+                if matches!(
+                    demand_source,
+                    DemandSource::PrivateFile { .. } | DemandSource::SharedFile { .. }
+                ) {
+                    let mut cleared_unfaulted = false;
+                    if let Some((&mb, slot)) = mm.mmap_regions.range_mut(..=page_base).next_back() {
+                        if page_base < mb.saturating_add(slot.len()) && slot.is_unfaulted() {
+                            slot.clear_unfaulted();
+                            cleared_unfaulted = true;
+                        }
+                    }
+                    if cleared_unfaulted {
+                        mm.mark_vma_dirty();
+                    }
+                }
                 let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
                 if prot_write {
                     flags |= PageTableFlags::WRITABLE;

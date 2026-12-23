@@ -1,0 +1,398 @@
+{
+  "kani": "0.68.0",
+  "rules": {
+    "cap": {
+      "a_new_table_is_valid": [],
+      "a_new_charged_table_is_valid": [],
+      "revoke_kills_the_id": ["free0", "free1", "free2", "free3"],
+      "allocate_never_revives_an_old_id": ["free1", "free2", "free3"],
+      "delegation_only_restricts": ["endpoint_1", "endpoint_2", "socket_1", "socket_2", "namespace_1", "namespace_2"],
+      "reservation_is_invisible": ["free1", "free2", "free3"],
+      "a_vector_is_ready_or_refused": [],
+      "growth_is_all_or_nothing": ["full_yy", "full_nyy", "full_ynyy", "full_nn", "full_nyn", "full_ynn", "full_ynyn", "reserved_yy", "reserved_ynyn", "room", "room_reserved", "slots_room_y", "slots_room_ny", "slots_room_nn", "free_room_y", "free_room_ny", "free_room_nn"],
+      "install_publishes_only_the_reservation": ["free0", "free1", "free2"],
+      "cancel_publishes_nothing": ["free0", "free1", "free2"],
+      "increment_needs_a_live_id": ["free0", "free1", "free2"],
+      "last_close_revokes": ["free0", "free1", "free2"],
+      "ambient_check_is_exact": ["none_free0", "none_free1", "none_free2", "first_free0", "first_free1", "second_free0", "second_free1", "both_free0"],
+      "exec_step_removes_only_cloexec": ["free0", "free1", "free2"],
+      "reclaim_needs_an_unused_table": ["free0", "free1", "free2", "free3"],
+      "fork_copies_a_slot_verbatim": [],
+      "only_clofork_stops_inheritance": [],
+      "fork_inherits_exactly": ["kept_kept", "kept_private", "private_kept", "vacant_kept", "kept_vacant", "private_private", "socket", "namespace", "refused_n", "refused_yn", "recycled_fits", "recycled_small", "recycled_small_refused"],
+      "fork_counts_the_childs_files": ["socket_kept_kept", "socket_private_kept", "socket_kept_vacant", "endpoint_kept_kept", "endpoint_private_kept"],
+      "recycling_clears_the_table": ["none_free0", "none_free1", "none_free2", "first_free0", "first_free1", "second_free0", "second_free1", "both_free0"]
+    },
+    "seccomp": {
+      "accepted_native_filter_ends_in_its_own_ret": [],
+      "accepted_linux_filter_ends_in_its_own_ret": [],
+      "native_fast_allow_agrees_with_the_filter": ["len4", "len5"],
+      "linux_fast_allow_agrees_with_the_filter": ["len3"],
+      "linux_fast_allow_agrees_for_four_instructions": [],
+      "fast_allow_bits_are_independent": [],
+      "only_the_allow_action_allows": [],
+      "data_loads_read_the_right_word": []
+    },
+    "ebpf": {
+      "number_claims_hold": ["add64", "add32", "sub64", "sub32", "mul64", "mul32", "div64", "div32", "or64", "or32", "and64", "and32", "lsh64", "lsh32", "rsh64", "rsh32", "neg64", "neg32", "mod64", "mod32", "xor64", "xor32", "mov64", "mov32", "arsh64", "arsh32", "end64", "end32"],
+      "pointer_claims_hold": ["stack", "ctx", "map_value", "ringbuf", "opaque"],
+      "other_pointer_arithmetic_is_refused": [],
+      "r10_is_read_only": [],
+      "branch_claims_hold": ["known_imm", "known_known", "known_range", "range_imm", "range_known", "range_range", "known_imm32", "known_known32", "known_range32", "range_imm32", "range_known32", "range_range32"],
+      "null_checks_are_exact": ["map_value_eq", "map_value_ne", "ringbuf_eq", "ringbuf_ne"],
+      "other_pointer_comparisons_are_refused": ["uninitialized", "stack", "ctx", "map_value", "ringbuf", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf"],
+      "checked_accesses_are_in_bounds": [],
+      "stack_reads_need_written_bytes": [],
+      "loads_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
+      "stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
+      "register_stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
+      "unsafe_accesses_are_refused": ["uninitialized", "known_number", "unknown_number", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf", "missing_frame", "other_modes", "load_into_frame_pointer", "store_of_a_pointer"]
+    }
+  },
+  "slow": ["seccomp::linux_fast_allow_agrees_for_four_instructions"],
+  "mutations": [
+    {
+      "bug": "a revoked slot can be found by an old id (generation ignored)",
+      "file": "cap/lib.rs",
+      "from": "Some(slot) if slot.generation == cap_id.generation() => Ok(&slot.entry),",
+      "to": "Some(slot) if slot.generation != 0 => Ok(&slot.entry),",
+      "caught_by": "cap::allocate_never_revives_an_old_id::free1"
+    },
+    {
+      "bug": "delegation keeps every right of the source",
+      "file": "cap/lib.rs",
+      "from": "source_rights.restrict(rights_mask),",
+      "to": "source_rights,",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "delegation can add rights",
+      "file": "cap/types.rs",
+      "from": "self & mask",
+      "to": "self | mask",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "delegation drops the restriction flags of the source",
+      "file": "cap/lib.rs",
+      "from": "let enforced_flags = flags | source_flags;",
+      "to": "let enforced_flags = flags;",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "a closed capability can be referenced again",
+      "file": "cap/lib.rs",
+      "from": "if entry.refcount() == 0 {",
+      "to": "if entry.refcount() == usize::MAX {",
+      "caught_by": "cap::last_close_revokes::free1"
+    },
+    {
+      "bug": "exec skips a slot after each removal",
+      "file": "cap/lib.rs",
+      "from": "*cursor = index + 1;",
+      "to": "*cursor = index + 2;",
+      "caught_by": "cap::exec_step_removes_only_cloexec::free1"
+    },
+    {
+      "bug": "path-only capabilities count as ambient rights",
+      "file": "cap/lib.rs",
+      "from": "let non_opath_rights = if !entry.flags.contains(CapFlags::O_PATH) && entry.refcount() > 0 {",
+      "to": "let non_opath_rights = if entry.refcount() > 0 {",
+      "caught_by": "cap::install_publishes_only_the_reservation::free1"
+    },
+    {
+      "bug": "a reservation is counted before the table has grown",
+      "file": "cap/lib.rs",
+      "from": "            .reserved_allocations\n            .checked_add(1)\n            .ok_or(CapError::OutOfMemory)?;",
+      "to": "            .reserved_allocations\n            .checked_add(1)\n            .ok_or(CapError::OutOfMemory)?;\n        self.reserved_allocations = next_reserved;",
+      "caught_by": "cap::growth_is_all_or_nothing::full_nn"
+    },
+    {
+      "bug": "delegation reaches another object",
+      "file": "cap/lib.rs",
+      "from": "let source_object = source_entry.object.clone();",
+      "to": "let mut source_object = source_entry.object.clone();\n        if let CapObject::Endpoint(id) = &mut source_object {\n            *id ^= 1;\n        }",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "revoking a capability changes its neighbour",
+      "file": "cap/lib.rs",
+      "from": "let old_slot = self.slots[index].take().unwrap();",
+      "to": "let old_slot = self.slots[index].take().unwrap();\n                if let Some(Some(next)) = self.slots.get_mut(index + 1) {\n                    next.entry.flags |= CapFlags::NOXFER;\n                }",
+      "caught_by": "cap::revoke_kills_the_id::free1"
+    },
+    {
+      "bug": "the free list does not grow if the slots have room",
+      "file": "cap/lib.rs",
+      "from": "let needs_free = self.free.capacity() < new_len;",
+      "to": "let needs_free = needs_slots;",
+      "caught_by": "cap::growth_is_all_or_nothing::slots_room_y"
+    },
+    {
+      "bug": "a failed allocation is ignored",
+      "file": "cap/lib.rs",
+      "from": "        .try_reserve_exact(capacity)\n        .map_err(|_| CapError::OutOfMemory)?;",
+      "to": "        .try_reserve_exact(capacity)\n        .ok();",
+      "caught_by": "cap::a_vector_is_ready_or_refused"
+    },
+    {
+      "bug": "a Linux filter without a final RET is accepted",
+      "file": "seccomp/types.rs",
+      "from": "Some(CBPF_RET_K | CBPF_RET_A) => Ok(()),",
+      "to": "Some(_) => Ok(()),",
+      "caught_by": "seccomp::accepted_linux_filter_ends_in_its_own_ret"
+    },
+    {
+      "bug": "a native filter without a final RET is accepted",
+      "file": "seccomp/types.rs",
+      "from": "if !matches!(prog.last(), Some(SeccompInsn::Ret(_))) {",
+      "to": "if prog.is_empty() {",
+      "caught_by": "seccomp::accepted_native_filter_ends_in_its_own_ret"
+    },
+    {
+      "bug": "the Linux fast path ignores that a filter reads the instruction pointer",
+      "file": "seccomp/types.rs",
+      "from": "insn.code == CBPF_LD_W_ABS && insn.k >= 8",
+      "to": "insn.code == CBPF_LD_W_ABS && insn.k >= 16",
+      "caught_by": "seccomp::linux_fast_allow_agrees_with_the_filter::len3"
+    },
+    {
+      "bug": "the native fast path ignores that a filter reads arguments",
+      "file": "seccomp/types.rs",
+      "from": "if prog.is_empty() || program_reads_args(prog) {",
+      "to": "if prog.is_empty() {",
+      "caught_by": "seccomp::native_fast_allow_agrees_with_the_filter::len4"
+    },
+    {
+      "bug": "the high half of an argument is read from the low half",
+      "file": "seccomp/types.rs",
+      "from": "Some((args[idx] >> 32) as u32)",
+      "to": "Some(args[idx] as u32 | 0)",
+      "caught_by": "seccomp::data_loads_read_the_right_word"
+    },
+    {
+      "bug": "fork copies capabilities marked CLOFORK",
+      "file": "cap/lib.rs",
+      "from": "if slot.entry.inherits_on_fork() {",
+      "to": "if slot.entry.inherits_on_fork() || idx == 0 {",
+      "caught_by": "cap::fork_inherits_exactly::private_kept"
+    },
+    {
+      "bug": "fork cuts the child table one slot short",
+      "file": "cap/lib.rs",
+      "from": "let capacity = last_inheritable + 1;",
+      "to": "let capacity = last_inheritable.max(1);",
+      "caught_by": "cap::fork_inherits_exactly::kept_kept"
+    },
+    {
+      "bug": "a recycled table is reused although it is too small",
+      "file": "cap/lib.rs",
+      "from": ".is_some_and(|(s, f, _, _)| s.capacity() >= capacity && f.capacity() >= capacity);",
+      "to": ".is_some_and(|(s, f, _, _)| s.capacity() >= 1 && f.capacity() >= 1);",
+      "caught_by": "cap::fork_inherits_exactly::recycled_small"
+    },
+    {
+      "bug": "the child's cached rights are empty but not marked stale",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            };\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            };\n",
+      "caught_by": "cap::fork_inherits_exactly::private_kept"
+    },
+    {
+      "bug": "the same for a recycled table",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            } else {\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            } else {\n",
+      "caught_by": "cap::fork_inherits_exactly::recycled_fits"
+    },
+    {
+      "bug": "fork keeps a capability that the child has no file for",
+      "file": "cap/lib.rs",
+      "from": "if child_fd_count == 0 {",
+      "to": "if child_fd_count == usize::MAX {",
+      "caught_by": "cap::fork_counts_the_childs_files::socket_kept_kept"
+    },
+    {
+      "bug": "fork counts files for capabilities that are not files",
+      "file": "cap/lib.rs",
+      "from": "Some(slot) if slot.entry.object.is_fd_backed() => {",
+      "to": "Some(slot) if slot.entry.refcount() > 0 => {",
+      "caught_by": "cap::fork_counts_the_childs_files::endpoint_private_kept"
+    },
+    {
+      "bug": "a recycled table keeps its old free list",
+      "file": "cap/lib.rs",
+      "from": "inner.slots.clear();\n                    inner.free.clear();",
+      "to": "inner.slots.clear();",
+      "caught_by": "cap::recycling_clears_the_table::none_free2"
+    },
+    {
+      "bug": "32-bit arithmetic keeps the lower bound of a 64-bit number",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let eff_umin = if is_64 || dst_umax <= full_max {",
+      "to": "let eff_umin = if true {",
+      "caught_by": "ebpf::number_claims_hold::add32"
+    },
+    {
+      "bug": "the interpreter shifts a negative 32-bit number as if it were positive",
+      "file": "kernel_core/ebpf.rs",
+      "from": "BPF_ARSH => ((lhs as i32).wrapping_shr(rhs & 31)) as u32,",
+      "to": "BPF_ARSH => lhs.wrapping_shr(rhs & 31),",
+      "caught_by": "ebpf::number_claims_hold::arsh32"
+    },
+    {
+      "bug": "a pointer may move past the top of the stack",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if new_off < -(BPF_STACK_SIZE as i32) || new_off > 0 {",
+      "to": "if new_off < -(BPF_STACK_SIZE as i32) || new_off > 8 {",
+      "caught_by": "ebpf::pointer_claims_hold::stack"
+    },
+    {
+      "bug": "subtracting from a pointer is tracked as adding to it",
+      "file": "kernel_core/ebpf.rs",
+      "from": "raw_delta.checked_neg().ok_or(SyscallError::EACCES)?",
+      "to": "raw_delta",
+      "caught_by": "ebpf::pointer_claims_hold::map_value"
+    },
+    {
+      "bug": "32-bit arithmetic on pointers is accepted",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !is_64 || !matches!(op, BPF_ADD | BPF_SUB) || const_delta.is_none() {",
+      "to": "if !matches!(op, BPF_ADD | BPF_SUB) || const_delta.is_none() {",
+      "caught_by": "ebpf::other_pointer_arithmetic_is_refused"
+    },
+    {
+      "bug": "a program may overwrite the frame pointer",
+      "file": "kernel_core/ebpf.rs",
+      "from": "\"ebpf: ALU write to read-only R10\\n\");\n                        return Err(SyscallError::EACCES);",
+      "to": "\"ebpf: ALU write to read-only R10\\n\");",
+      "caught_by": "ebpf::r10_is_read_only"
+    },
+    {
+      "bug": "a 32-bit comparison narrows a 64-bit range",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !is_64 && umax > u64::from(u32::MAX) {",
+      "to": "if false {",
+      "caught_by": "ebpf::branch_claims_hold::range_imm32"
+    },
+    {
+      "bug": "\"less or equal\" excludes the equal value",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let taken = mk(umin, umax.min(c));",
+      "to": "let taken = mk(umin, umax.min(c.saturating_sub(1)));",
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "moving a pointer makes a read-only map writable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "off: new_off,\n                                        can_write,\n",
+      "to": "off: new_off,\n                                        can_write: true,\n",
+      "caught_by": "ebpf::pointer_claims_hold::map_value"
+    },
+    {
+      "bug": "a jump compares with a negative constant as if it were positive",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm))",
+      "to": "let rhs_const = if src_mode == BPF_K {\n                            Some(i64::from(insn.imm as u32))",
+      "caught_by": "ebpf::branch_claims_hold::range_imm"
+    },
+    {
+      "bug": "a null check makes the pointer usable on the wrong path",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if op == BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "to": "if op != BPF_JEQ {\n                                taken.cur_mut().regs[insn.dst_reg as usize] = null_scalar;",
+      "caught_by": "ebpf::null_checks_are_exact::map_value_eq"
+    },
+    {
+      "bug": "a null check of one ring buffer record makes all of them usable",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if matches!(*r, RegState::PtrToRingbufMemOrNull { ref_id: id, .. } if id == ref_id)",
+      "to": "if matches!(*r, RegState::PtrToRingbufMemOrNull { .. })",
+      "caught_by": "ebpf::null_checks_are_exact::ringbuf_ne"
+    },
+    {
+      "bug": "a program may compare a pointer with a number",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !dst_state.is_scalar() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "to": "if false {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: jump requires scalar dst",
+      "caught_by": "ebpf::other_pointer_comparisons_are_refused::stack"
+    },
+    {
+      "bug": "an access may end one byte past its object",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if end > limit {",
+      "to": "if end > limit + 1 {",
+      "caught_by": "ebpf::checked_accesses_are_in_bounds"
+    },
+    {
+      "bug": "only half of the bytes of a stack read must be written",
+      "file": "kernel_core/ebpf.rs",
+      "from": "for byte_idx in start..(start + size) {\n            if ",
+      "to": "for byte_idx in start..(start + size / 2) {\n            if ",
+      "caught_by": "ebpf::stack_reads_need_written_bytes"
+    },
+    {
+      "bug": "the verifier assumes that multiplying cannot make a number larger",
+      "file": "kernel_core/ebpf.rs",
+      "from": "_ => RegState::scalar_range(0, full_max),\n                        }",
+      "to": "_ => RegState::scalar_range(0, eff_umax),\n                        }",
+      "caught_by": "ebpf::number_claims_hold::mul64"
+    },
+    {
+      "bug": "a program may read stack bytes that it never wrote",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !state.is_stack_range_init(frame, eff, size) {\n                                verify_log_write(&mut log, \"ebpf: read of uninitialized stack\\n\");",
+      "to": "if false {\n                                verify_log_write(&mut log, \"ebpf: read of uninitialized stack\\n\");",
+      "caught_by": "ebpf::loads_stay_inside_the_object::own_stack_8"
+    },
+    {
+      "bug": "a context load is checked without the offset in the instruction",
+      "file": "kernel_core/ebpf.rs",
+      "from": "check_range_bounds(eff, size, BPF_STATIC_CTX_SIZE)?;",
+      "to": "check_range_bounds(off, size, BPF_STATIC_CTX_SIZE)?;",
+      "caught_by": "ebpf::loads_stay_inside_the_object::ctx_4"
+    },
+    {
+      "bug": "a program may write to a read-only map",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !can_write {\n                                verify_log_write(\n                                    &mut log,\n                                    \"ebpf: store to read-only map value rejected\\n\",",
+      "to": "if false {\n                                verify_log_write(\n                                    &mut log,\n                                    \"ebpf: store to read-only map value rejected\\n\",",
+      "caught_by": "ebpf::stores_stay_inside_the_object::map_value_8"
+    },
+    {
+      "bug": "a store to the caller's stack marks the wrong frame as written",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if let Some(f) = self.frames.get_mut(frame) {",
+      "to": "if let Some(f) = self.frames.last_mut() {",
+      "caught_by": "ebpf::stores_stay_inside_the_object::caller_stack_2"
+    },
+    {
+      "bug": "a two-byte load is tracked as one byte",
+      "file": "kernel_core/ebpf.rs",
+      "from": "2 => u64::from(u16::MAX),",
+      "to": "2 => u64::from(u8::MAX),",
+      "caught_by": "ebpf::loads_stay_inside_the_object::ringbuf_2"
+    },
+    {
+      "bug": "the interpreter ignores the offset of a store",
+      "file": "kernel_core/ebpf.rs",
+      "from": "let addr = (regs[dst] as i64).wrapping_add(i64::from(insn.off)) as usize;",
+      "to": "let addr = regs[dst] as usize;",
+      "caught_by": "ebpf::stores_stay_inside_the_object::ringbuf_1"
+    },
+    {
+      "bug": "a program may use a pointer that can be null",
+      "file": "kernel_core/ebpf.rs",
+      "from": "verify_log_write(&mut log, \"ebpf: dereference of nullable pointer\\n\");\n                            return Err(SyscallError::EACCES);",
+      "to": "verify_log_write(&mut log, \"ebpf: dereference of nullable pointer\\n\");",
+      "caught_by": "ebpf::unsafe_accesses_are_refused::maybe_null_map_value"
+    },
+    {
+      "bug": "a program may store a kernel address where user space can read it",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if !state.cur().regs[insn.src_reg as usize].is_scalar() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: STX requires",
+      "to": "if !state.cur().regs[insn.src_reg as usize].is_init() {\n                            verify_log_write(\n                                &mut log,\n                                \"ebpf: STX requires",
+      "caught_by": "ebpf::unsafe_accesses_are_refused::store_of_a_pointer"
+    }
+  ]
+}

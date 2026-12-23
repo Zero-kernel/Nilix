@@ -235,7 +235,7 @@ run_suite crypto 4 0 \
     --manifest-path kernel/crypto/Cargo.toml \
     --target x86_64-unknown-linux-gnu --lib --locked -- --nocapture
 
-run_suite vfs 269 0 \
+run_suite vfs 272 0 \
     --manifest-path kernel/vfs/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness \
@@ -275,6 +275,7 @@ run_standalone_rust_suite kernel-coverage 3 0 kernel tests/test_coverage.rs
 run_standalone_rust_suite lsm-hook-census 5 0 kernel tests/lsm_hook_census.rs
 run_standalone_rust_suite iommu-register-window 11 0 kernel/iommu register_window.rs
 run_standalone_rust_suite iommu-init-state 5 0 kernel/iommu init_state.rs
+run_standalone_rust_suite virtio-inflight 7 0 kernel/src virtio_inflight.rs
 
 # Legacy VT-d encodings, QI completion/error handling and fault ownership are
 # pure hosted tests. The MM host harness supplies the hosted allocator contract.

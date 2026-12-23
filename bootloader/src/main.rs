@@ -12,9 +12,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use boot_config::{
-    append_cmdline_token, apply_boot_tries_policy, effective_tries_for, parse_boot_config,
-    BootComponent, BootRole, BootTriesState, ParsedBootConfig, MAX_BOOT_CFG_SIZE, MAX_BOOT_ENTRIES,
-    MAX_BOOT_TRIES_SIZE, MAX_CMDLINE_BYTES,
+    append_cmdline_token_checked, apply_boot_tries_policy, effective_tries_for, parse_boot_config,
+    strip_selftest_opt_in_tokens, BootComponent, BootRole, BootTriesState, ParsedBootConfig,
+    MAX_BOOT_CFG_SIZE, MAX_BOOT_ENTRIES, MAX_BOOT_TRIES_SIZE, MAX_CMDLINE_BYTES,
 };
 use core::fmt::Write as _;
 use log::{error, info, warn};
@@ -754,15 +754,27 @@ fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize
                     if let Ok(file_handle) = root.open(path, FileMode::Read, FileAttribute::empty())
                     {
                         if let Ok(FileType::Regular(mut reg)) = file_handle.into_type() {
-                            if let Ok(n) = reg.read(&mut cmdline) {
-                                let mut len = n.min(cmdline.len());
-                                while len > 0
-                                    && matches!(cmdline[len - 1], b'\n' | b'\r' | b' ' | b'\t' | 0)
-                                {
-                                    len -= 1;
+                            let mut raw = [0u8; 257];
+                            let mut total = 0usize;
+                            while total < raw.len() {
+                                match reg.read(&mut raw[total..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => total += n,
+                                    Err(_) => panic!("failed reading cmdline.txt"),
                                 }
-                                cmdline_len = len;
                             }
+                            assert!(total <= cmdline.len(), "cmdline.txt exceeds 256 bytes");
+                            while total > 0
+                                && matches!(raw[total - 1], b'\n' | b'\r' | b' ' | b'\t' | 0)
+                            {
+                                total -= 1;
+                            }
+                            assert!(
+                                !raw[..total].contains(&0),
+                                "cmdline.txt contains embedded NUL"
+                            );
+                            cmdline[..total].copy_from_slice(&raw[..total]);
+                            cmdline_len = total;
                         }
                     }
                 }
@@ -1377,11 +1389,13 @@ pub(crate) fn format_selected_components(cfg: &BootConfig, enabled: &[bool]) -> 
     out
 }
 
-fn clamp_cmdline_tokens(base: &str, limit: usize) -> String {
+fn clamp_cmdline_tokens(base: &str, limit: usize) -> (String, bool) {
     let mut out = String::new();
+    let mut truncated = false;
     for tok in base.split_ascii_whitespace() {
         let sep = usize::from(!out.is_empty());
         if out.len() + sep + tok.len() > limit {
+            truncated = true;
             break;
         }
         if sep > 0 {
@@ -1389,7 +1403,11 @@ fn clamp_cmdline_tokens(base: &str, limit: usize) -> String {
         }
         out.push_str(tok);
     }
-    out
+    if truncated {
+        (strip_selftest_opt_in_tokens(&out), true)
+    } else {
+        (out, false)
+    }
 }
 
 fn apply_components_to_cmdline(
@@ -1398,31 +1416,36 @@ fn apply_components_to_cmdline(
     enabled: &[bool],
     force_append: bool,
     limit: usize,
-) -> String {
-    let clamped_base = clamp_cmdline_tokens(base, limit);
+) -> (String, bool) {
+    let (clamped_base, clamped_truncated) = clamp_cmdline_tokens(base, limit);
     if cfg.components.is_empty() {
-        return clamped_base;
+        return (clamped_base, clamped_truncated);
     }
     let has_explicit_pkgs = base
         .split_ascii_whitespace()
         .any(|t| t.starts_with("nilix.pkgs="));
     if !force_append && !has_explicit_pkgs {
-        return clamped_base;
+        return (clamped_base, clamped_truncated);
     }
 
     let mut stripped = String::new();
+    let mut base_truncated = false;
     for tok in base.split_ascii_whitespace() {
         if tok.starts_with("nilix.pkgs=") {
             continue;
         }
         let sep = usize::from(!stripped.is_empty());
         if stripped.len() + sep + tok.len() > limit {
+            base_truncated = true;
             break;
         }
         if sep > 0 {
             stripped.push(' ');
         }
         stripped.push_str(tok);
+    }
+    if base_truncated {
+        stripped = strip_selftest_opt_in_tokens(&stripped);
     }
 
     let prefix = if stripped.is_empty() {
@@ -1435,12 +1458,15 @@ fn apply_components_to_cmdline(
         if stripped.len() + prefix.len() + 4 <= limit {
             stripped.push_str(prefix);
             stripped.push_str("none");
+        } else {
+            base_truncated = true;
+            stripped = strip_selftest_opt_in_tokens(&stripped);
         }
-        return stripped;
+        return (stripped, base_truncated);
     }
 
     if stripped.len() + prefix.len() >= limit {
-        return stripped;
+        return (strip_selftest_opt_in_tokens(&stripped), true);
     }
 
     let mut token = String::from(prefix);
@@ -1451,6 +1477,7 @@ fn apply_components_to_cmdline(
         }
         let sep = usize::from(count > 0);
         if stripped.len() + token.len() + sep + comp.id.len() > limit {
+            base_truncated = true;
             break;
         }
         if sep > 0 {
@@ -1459,11 +1486,14 @@ fn apply_components_to_cmdline(
         token.push_str(&comp.id);
         count += 1;
     }
+    if base_truncated {
+        stripped = strip_selftest_opt_in_tokens(&stripped);
+    }
     if count == 0 {
-        return stripped;
+        return (stripped, base_truncated);
     }
     stripped.push_str(&token);
-    stripped
+    (stripped, base_truncated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1673,11 +1703,11 @@ fn run_boot_menu(
     system_table: &mut SystemTable<Boot>,
     cfg: &BootConfig,
     max_cmdline_bytes: usize,
-) -> (usize, String) {
+) -> (usize, String, bool) {
     let mut selected = cfg.default_index;
     let mut comp_enabled: Vec<bool> = cfg.components.iter().map(|c| c.default_enabled).collect();
     let mut comp_customized = false;
-    let mut cmdline = apply_components_to_cmdline(
+    let (mut cmdline, mut cmdline_truncated) = apply_components_to_cmdline(
         &cfg.entries[selected].cmdline,
         cfg,
         &comp_enabled,
@@ -1686,7 +1716,7 @@ fn run_boot_menu(
     );
 
     if cfg.timeout_secs == 0 {
-        return (selected, cmdline);
+        return (selected, cmdline, cmdline_truncated);
     }
 
     // Disable the default 5-minute UEFI boot watchdog while interactive menu
@@ -1696,7 +1726,7 @@ fn run_boot_menu(
         .set_watchdog_timer(0, 0x10000, None);
 
     let Some(key_event) = system_table.stdin().wait_for_key_event() else {
-        return (selected, cmdline);
+        return (selected, cmdline, cmdline_truncated);
     };
     let timer_event = match unsafe {
         system_table
@@ -1704,7 +1734,7 @@ fn run_boot_menu(
             .create_event(EventType::TIMER, Tpl::APPLICATION, None, None)
     } {
         Ok(ev) => ev,
-        Err(_) => return (selected, cmdline),
+        Err(_) => return (selected, cmdline, cmdline_truncated),
     };
     if system_table
         .boot_services()
@@ -1712,7 +1742,7 @@ fn run_boot_menu(
         .is_err()
     {
         let _ = system_table.boot_services().close_event(timer_event);
-        return (selected, cmdline);
+        return (selected, cmdline, cmdline_truncated);
     }
 
     let mut gui_canvas = gui::GuiCanvas::try_init(system_table.boot_services());
@@ -1851,13 +1881,15 @@ fn run_boot_menu(
                                 ignore_next_lf = true;
                             }
                             comp_customized = true;
-                            cmdline = apply_components_to_cmdline(
+                            let (next_cmd, next_trunc) = apply_components_to_cmdline(
                                 &cmdline,
                                 cfg,
                                 &comp_enabled,
                                 true,
                                 max_cmdline_bytes,
                             );
+                            cmdline = next_cmd;
+                            cmdline_truncated |= next_trunc;
                             mode = MenuMode::Main;
                             dirty = true;
                         }
@@ -1872,7 +1904,7 @@ fn run_boot_menu(
                         } else {
                             selected - 1
                         };
-                        cmdline = apply_components_to_cmdline(
+                        (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
@@ -1884,7 +1916,7 @@ fn run_boot_menu(
                     Key::Special(ScanCode::DOWN) => {
                         remaining_secs = None;
                         selected = (selected + 1) % cfg.entries.len();
-                        cmdline = apply_components_to_cmdline(
+                        (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
@@ -1896,7 +1928,7 @@ fn run_boot_menu(
                     Key::Special(ScanCode::PAGE_UP) => {
                         remaining_secs = None;
                         selected = selected.saturating_sub(MAX_TEXT_VISIBLE_ENTRIES);
-                        cmdline = apply_components_to_cmdline(
+                        (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
@@ -1909,7 +1941,7 @@ fn run_boot_menu(
                         remaining_secs = None;
                         selected = (selected + MAX_TEXT_VISIBLE_ENTRIES)
                             .min(cfg.entries.len().saturating_sub(1));
-                        cmdline = apply_components_to_cmdline(
+                        (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
@@ -1921,7 +1953,7 @@ fn run_boot_menu(
                     Key::Special(ScanCode::HOME) => {
                         remaining_secs = None;
                         selected = 0;
-                        cmdline = apply_components_to_cmdline(
+                        (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
@@ -1933,7 +1965,7 @@ fn run_boot_menu(
                     Key::Special(ScanCode::END) => {
                         remaining_secs = None;
                         selected = cfg.entries.len().saturating_sub(1);
-                        cmdline = apply_components_to_cmdline(
+                        (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                             &cfg.entries[selected].cmdline,
                             cfg,
                             &comp_enabled,
@@ -1955,7 +1987,7 @@ fn run_boot_menu(
                                 if kg_idx < cfg.entries.len() {
                                     remaining_secs = None;
                                     selected = kg_idx;
-                                    cmdline = apply_components_to_cmdline(
+                                    (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                                         &cfg.entries[selected].cmdline,
                                         cfg,
                                         &comp_enabled,
@@ -1984,7 +2016,7 @@ fn run_boot_menu(
                             if idx < cfg.entries.len() {
                                 remaining_secs = None;
                                 selected = idx;
-                                cmdline = apply_components_to_cmdline(
+                                (cmdline, cmdline_truncated) = apply_components_to_cmdline(
                                     &cfg.entries[selected].cmdline,
                                     cfg,
                                     &comp_enabled,
@@ -2029,15 +2061,22 @@ fn run_boot_menu(
     if let Some(ref mut canvas) = gui_canvas {
         canvas.render_booting(&cfg.entries[selected].title, &cmdline);
     }
-    (selected, cmdline)
+    (selected, cmdline, cmdline_truncated)
 }
 
 /// Merge an entry cmdline and optional UEFI LoadOptions into the 256-byte BootInfo buffer.
-fn compose_cmdline(base: &str, extra: &[u8]) -> (usize, [u8; 256]) {
+fn compose_cmdline(base: &str, extra: &[u8], base_truncated: bool) -> (usize, [u8; 256]) {
     let mut buf = [0u8; 256];
     let mut len = 0usize;
 
-    let base_bytes = base.trim().as_bytes();
+    let sanitized_base;
+    let base_trimmed = if base_truncated {
+        sanitized_base = strip_selftest_opt_in_tokens(base);
+        sanitized_base.trim()
+    } else {
+        base.trim()
+    };
+    let base_bytes = base_trimmed.as_bytes();
     assert!(
         base_bytes.len() <= buf.len(),
         "boot entry command line exceeds 256 bytes"
@@ -2045,7 +2084,14 @@ fn compose_cmdline(base: &str, extra: &[u8]) -> (usize, [u8; 256]) {
     buf[..base_bytes.len()].copy_from_slice(base_bytes);
     len += base_bytes.len();
 
-    let extra_str = core::str::from_utf8(extra).unwrap_or("").trim();
+    let raw_extra = core::str::from_utf8(extra).unwrap_or("").trim();
+    let sanitized_extra;
+    let extra_str = if base_truncated {
+        sanitized_extra = strip_selftest_opt_in_tokens(raw_extra);
+        sanitized_extra.trim()
+    } else {
+        raw_extra
+    };
     if !extra_str.is_empty() {
         let extra_bytes = extra_str.as_bytes();
         let sep = usize::from(len > 0);
@@ -2401,6 +2447,7 @@ struct BootCandidate {
     initramfs_sha256: Option<[u8; 32]>,
     fs_handle: Option<Handle>,
     cmdline: Option<String>,
+    cmdline_truncated: bool,
     decrement_tries: Option<(String, u8)>,
     prune_ids: Vec<String>,
     is_fallback: bool,
@@ -2630,7 +2677,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     };
 
     let (candidates, has_boot_cfg): (Vec<BootCandidate>, bool) = if let Some(ref cfg) = boot_cfg {
-        let (idx, cmd) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
+        let (idx, cmd, cmd_truncated) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
         let entry = &cfg.entries[idx];
         info!("Selected boot entry [{}]: {}", idx + 1, entry.title);
 
@@ -2665,6 +2712,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             initramfs_sha256: entry.initramfs_sha256,
             fs_handle: entry.fs_handle,
             cmdline: Some(cmd),
+            cmdline_truncated: cmd_truncated,
             decrement_tries,
             prune_ids: cand_prune_ids,
             is_fallback: false,
@@ -2673,7 +2721,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // Candidate 2: rollback target on the SAME volume (`fallback_entry` for a
         // discovered foreign local disk, or `cfg.known_good_index` for boot volume).
         if let Some(ref foreign_kg) = entry.fallback_entry {
-            let kg_cmd = append_cmdline_token(&foreign_kg.cmdline, &rollback_tok, max_menu_bytes);
+            let (kg_cmd, kg_truncated) =
+                append_cmdline_token_checked(&foreign_kg.cmdline, &rollback_tok, max_menu_bytes);
             list.push(BootCandidate {
                 label: format!("local-disk known_good ({})", foreign_kg.title),
                 kernel_path: foreign_kg.kernel.clone(),
@@ -2682,6 +2731,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 initramfs_sha256: foreign_kg.initramfs_sha256,
                 fs_handle: foreign_kg.fs_handle,
                 cmdline: Some(kg_cmd),
+                cmdline_truncated: kg_truncated,
                 decrement_tries: None,
                 prune_ids: Vec::new(),
                 is_fallback: true,
@@ -2690,7 +2740,8 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             if let Some(kg_idx) = cfg.known_good_index {
                 if kg_idx != idx && kg_idx < cfg.entries.len() {
                     let kg = &cfg.entries[kg_idx];
-                    let kg_cmd = append_cmdline_token(&kg.cmdline, &rollback_tok, max_menu_bytes);
+                    let (kg_cmd, kg_truncated) =
+                        append_cmdline_token_checked(&kg.cmdline, &rollback_tok, max_menu_bytes);
                     list.push(BootCandidate {
                         label: format!("known_good ({})", kg.title),
                         kernel_path: kg.kernel.clone(),
@@ -2699,6 +2750,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         initramfs_sha256: kg.initramfs_sha256,
                         fs_handle: kg.fs_handle,
                         cmdline: Some(kg_cmd),
+                        cmdline_truncated: kg_truncated,
                         decrement_tries: None,
                         prune_ids: Vec::new(),
                         is_fallback: true,
@@ -2713,7 +2765,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 .iter()
                 .any(|c| c.fs_handle.is_none() && c.kernel_path == fb_path)
             {
-                let fb_cmd = append_cmdline_token(
+                let (fb_cmd, fb_truncated) = append_cmdline_token_checked(
                     "console=ttyS0 selftest=0 nilix.mode=recovery",
                     &rollback_tok,
                     max_menu_bytes,
@@ -2726,6 +2778,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                     initramfs_sha256: None,
                     fs_handle: None,
                     cmdline: Some(fb_cmd),
+                    cmdline_truncated: fb_truncated,
                     decrement_tries: None,
                     prune_ids: Vec::new(),
                     is_fallback: true,
@@ -2744,6 +2797,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 initramfs_sha256: None,
                 fs_handle: None,
                 cmdline: None,
+                cmdline_truncated: false,
                 decrement_tries: None,
                 prune_ids: Vec::new(),
                 is_fallback: false,
@@ -2764,9 +2818,10 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         initramfs_phys_base,
         initramfs_phys_size,
         menu_cmdline,
+        menu_cmdline_truncated,
     ) = {
         let boot_services = system_table.boot_services();
-        let mut loaded: Option<(Vec<u8>, u64, u64, Option<String>)> = None;
+        let mut loaded: Option<(Vec<u8>, u64, u64, Option<String>, bool)> = None;
 
         for cand in &candidates {
             if cand.is_fallback {
@@ -2868,12 +2923,23 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             };
 
             info!("Kernel loaded: {} bytes", kernel_data.len());
-            loaded = Some((kernel_data, initrd_base, initrd_size, cand.cmdline.clone()));
+            loaded = Some((
+                kernel_data,
+                initrd_base,
+                initrd_size,
+                cand.cmdline.clone(),
+                cand.cmdline_truncated,
+            ));
             break;
         }
 
-        let (kernel_data, initramfs_phys_base, initramfs_phys_size, final_cmdline) =
-            loaded.expect("All boot candidates (including fallback kernels) failed to load");
+        let (
+            kernel_data,
+            initramfs_phys_base,
+            initramfs_phys_size,
+            final_cmdline,
+            final_cmdline_truncated,
+        ) = loaded.expect("All boot candidates (including fallback kernels) failed to load");
 
         info!("Parsing ELF...");
         let elf = ElfFile::new(&kernel_data).expect("Failed to parse ELF file");
@@ -3215,6 +3281,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             initramfs_phys_base,
             initramfs_phys_size,
             final_cmdline,
+            final_cmdline_truncated,
         )
     };
 
@@ -3241,6 +3308,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         compose_cmdline(
             menu_cmdline.as_deref().unwrap_or(""),
             &uefi_extra_buf[..uefi_extra_len],
+            menu_cmdline_truncated,
         )
     } else {
         read_uefi_cmdline(handle, &system_table)
