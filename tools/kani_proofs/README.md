@@ -9,6 +9,10 @@ for Rust, on the kernel's real source, which `build.rs` reads at build time:
   and fast-allow code. Two edits make these provable: multiplication and
   division return arbitrary values, and the loop over 512 syscall numbers runs
   for one arbitrary number. Both cover at least every real behaviour.
+- From `kernel/kernel_core/ebpf.rs`, the verifier's arithmetic, branch and bounds
+  checks, and the interpreter's arithmetic and jumps. The match arms are lifted
+  unchanged into functions of their own. Multiplication, division and remainder
+  return arbitrary values, but the same value for the same inputs.
 
 Each edit must match exactly once, so a change to these seams stops the build.
 
@@ -64,10 +68,27 @@ instruction pointer.
 | `only_the_allow_action_allows` | A Linux return value allows only through `SECCOMP_RET_ALLOW` |
 | `data_loads_read_the_right_word` | Each load returns the word Linux defines at that offset, and refuses bad offsets |
 
+### eBPF verifier (`ebpf`)
+
+The verifier keeps a claim about each register: a range for a number, an offset
+for a pointer. Accepted programs run without further checks, so a claim that is
+too narrow lets a program reach kernel memory. These rules hold for all register
+values, immediates and offsets.
+
+| Rule | Statement |
+| --- | --- |
+| `number_claims_hold` | After each accepted instruction on numbers (14 operations, 64 and 32 bits), the claimed range contains the value the interpreter computes |
+| `pointer_claims_hold` | A pointer moves by exactly the recorded offset and stays inside its object, or one past its end |
+| `other_pointer_arithmetic_is_refused` | Any other arithmetic on a pointer or an uninitialized register is refused |
+| `r10_is_read_only` | No arithmetic instruction can write the frame pointer |
+| `branch_claims_hold` | A conditional jump never discards the path the interpreter takes, and the narrowed range on that path is still true (11 comparisons, 64 and 32 bits) |
+| `checked_accesses_are_in_bounds` | The bounds checks accept exactly the accesses that lie inside the object |
+| `stack_reads_need_written_bytes` | A stack read is accepted only if every byte was written before |
+
 ## What is not proven
 
 A green run means these rules hold within these limits. It does not mean that
-the capability or seccomp code, or Nilix, is secure.
+the capability, seccomp or eBPF code, or Nilix, is secure.
 
 - **Table size.** Tables have 3 slots, or 2 for `ambient_check_is_exact` and the
   rules for `fork` and recycling. The growth path is covered from 3 slots only.
@@ -80,6 +101,12 @@ the capability or seccomp code, or Nilix, is secure.
   leaves out multiplication, division and remainder.
 - **The limit of 65535 slots.** Growth just below it takes a path that no rule
   reaches.
+- **eBPF.** The rules cover one instruction at a time. Not covered: loads and
+  stores as a whole, helper calls, maps, subprograms, loops, whether the verifier
+  visits every path, and the native code compiler. The interpreter is the
+  reference, so a difference between it and the compiled code is not found.
+- **eBPF stack sizes.** `check_stack_bounds` keeps 32 bits of the size. Its rule
+  assumes at most 512 bytes, which its callers check first.
 - **Concurrency.** Kani treats atomics and locks as sequential. Races are out
   of scope; see `tools/concurrency_models`.
 - **Object kinds.** Symbolic entries are endpoints, sockets or namespaces

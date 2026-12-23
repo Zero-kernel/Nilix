@@ -20,6 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 KERNEL = HERE.parents[1] / "kernel"
 SOURCES = [KERNEL / "cap/lib.rs", KERNEL / "cap/types.rs", KERNEL / "seccomp/types.rs",
+           KERNEL / "kernel_core/ebpf.rs",
            *sorted(HERE.glob("src/**/*.rs"))]
 RESULT = re.compile(r"^(?:Thread \d+: )?Checking harness (\S+?)\.\.\.$")
 
