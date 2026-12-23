@@ -9442,6 +9442,15 @@ mod extended_syscall_tests {
                 allowed_access: 2,
             })
             .unwrap();
+        let pin = Arc::try_new(()).unwrap();
+        let lifetime = Arc::downgrade(&pin);
+        let rule = uring_security::LandlockPathRule {
+            dev: 7,
+            ino: 42,
+            generation: 5,
+            allowed_access: LANDLOCK_ACCESS_FS_READ_FILE,
+            _inode: pin,
+        };
         let dom = LandlockDomain::try_new(
             None,
             1,
@@ -9450,23 +9459,26 @@ mod extended_syscall_tests {
                 handled_access_net: 2,
                 path_rules: {
                     let mut pr = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-                    pr.try_push(uring_security::LandlockPathRule {
-                        dev: 7,
-                        ino: 42,
-                        allowed_access: LANDLOCK_ACCESS_FS_READ_FILE,
-                    })
-                    .unwrap();
+                    pr.try_push(rule.clone()).unwrap();
                     pr
                 },
                 net_rules,
             },
         )
         .unwrap();
+        drop(rule);
+        assert!(lifetime.upgrade().is_some());
         assert!(dom.permits_net_port(443, 2));
         assert!(!dom.permits_net_port(80, 2));
-        assert!(dom.permits_fs_access(LANDLOCK_ACCESS_FS_READ_FILE, &[(7, 99), (7, 42)]));
-        assert!(!dom.permits_fs_access(LANDLOCK_ACCESS_FS_WRITE_FILE, &[(7, 99), (7, 42)]));
-        assert!(!dom.permits_fs_access(LANDLOCK_ACCESS_FS_READ_FILE, &[(7, 99), (7, 1)]));
+        assert!(dom.permits_fs_access(LANDLOCK_ACCESS_FS_READ_FILE, &[(7, 99, 0), (7, 42, 5)]));
+        assert!(!dom.permits_fs_access(LANDLOCK_ACCESS_FS_READ_FILE, &[(7, 99, 0), (7, 42, 6)]));
+        assert!(!dom.permits_fs_access(LANDLOCK_ACCESS_FS_WRITE_FILE, &[(7, 99, 0), (7, 42, 5)]));
+        assert!(!dom.permits_fs_access(LANDLOCK_ACCESS_FS_READ_FILE, &[(7, 99, 0), (7, 1, 0)]));
+        let inherited = dom.clone();
+        drop(dom);
+        assert!(lifetime.upgrade().is_some());
+        drop(inherited);
+        assert!(lifetime.upgrade().is_none());
     }
 
     #[test]
