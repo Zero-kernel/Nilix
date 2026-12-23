@@ -2625,11 +2625,10 @@ impl RamFsInode {
         }
         let start_u64 = start;
         let end_u64 = end;
-        let mut next = start_u64 / mm::PAGE_SIZE as u64;
+        let first = start_u64 / mm::PAGE_SIZE as u64;
         let last = (end_u64 - 1) / mm::PAGE_SIZE as u64;
-        while let Some(page) = mm::PAGE_CACHE.next_inode_page(self.cache_id, next, last) {
+        for page in mm::PAGE_CACHE.inode_pages(self.cache_id, first, last) {
             let page_index = page.index;
-            next = page_index + 1;
             let page_start = page_index * mm::PAGE_SIZE as u64;
             let from = (start_u64.max(page_start) - page_start) as usize;
             let to = (end_u64.min(page_start + mm::PAGE_SIZE as u64) - page_start) as usize;
@@ -2649,7 +2648,6 @@ impl RamFsInode {
             if from == 0 && (to == mm::PAGE_SIZE || clear_discarded_tail) {
                 mm::PAGE_CACHE.clear_dirty(&page);
             }
-            page.put();
         }
     }
 
@@ -5110,26 +5108,10 @@ impl Inode for RamFsInode {
                 if self.has_cached_pages.load(Ordering::Acquire) && self.cache_id != 0 {
                     let start_pg = offset / mm::PAGE_SIZE as u64;
                     let last_pg = (file_len - 1) / mm::PAGE_SIZE as u64;
-                    let mut next = start_pg;
-                    while let Some(page) =
-                        mm::PAGE_CACHE.next_inode_page(self.cache_id, next, last_pg)
-                    {
-                        let pg_idx = page.index;
-                        let dirty = page.is_dirty();
-                        page.put();
-                        if dirty {
-                            cache_res = Some(if pg_idx == start_pg {
-                                offset
-                            } else {
-                                pg_idx.saturating_mul(mm::PAGE_SIZE as u64)
-                            });
-                            break;
-                        }
-                        let Some(n) = pg_idx.checked_add(1) else {
-                            break;
-                        };
-                        next = n;
-                    }
+                    cache_res = mm::PAGE_CACHE
+                        .inode_pages(self.cache_id, start_pg, last_pg)
+                        .find(|page| page.is_dirty())
+                        .map(|page| offset.max(page.index.saturating_mul(mm::PAGE_SIZE as u64)));
                 }
                 match (state_res, cache_res) {
                     (Some(a), Some(b)) => Ok(a.min(b)),
