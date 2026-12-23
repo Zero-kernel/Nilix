@@ -675,7 +675,7 @@ use Held::{Kept, Private, Vacant};
 /// must not copy either; the parent's free list plays no part in `fork`.
 fn any_parent(held: [Held; WALK_SLOTS], kind: Kind) -> CapTable {
     let mut slots = Vec::with_capacity(WALK_SLOTS);
-    for held in held {
+    for (index, held) in held.into_iter().enumerate() {
         slots.push(if held == Vacant {
             None
         } else {
@@ -683,8 +683,12 @@ fn any_parent(held: [Held; WALK_SLOTS], kind: Kind) -> CapTable {
             // `only_clofork_stops_inheritance` covers the other flag values.
             let flags = if held == Private {
                 CapFlags::CLOFORK
-            } else {
+            } else if index == 0 {
                 CapFlags::all().difference(CapFlags::CLOFORK)
+            } else {
+                // Without O_PATH, so that its rights count as ambient and
+                // `valid` checks the child's cached union.
+                CapFlags::CLOEXEC
             };
             Some(CapSlot {
                 generation: kani::any(),

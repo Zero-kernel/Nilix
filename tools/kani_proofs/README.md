@@ -49,7 +49,7 @@ must run. The runner fails if one is missing, unlisted, fails or times out.
 | `exec_step_removes_only_cloexec` | Each `exec` step removes one CLOEXEC slot and leaves none behind it |
 | `reclaim_needs_an_unused_table` | Backing memory is reclaimed only when nothing is live or reserved |
 | `fork_copies_a_slot_verbatim` | `fork` copies generation, object, rights, flags and count unchanged |
-| `only_clofork_stops_inheritance`, `fork_inherits_exactly` | A child inherits every capability without CLOFORK, under the same id, and nothing else; if memory is refused it inherits nothing |
+| `only_clofork_stops_inheritance`, `fork_inherits_exactly` | A child inherits every capability without CLOFORK, under the same id, and nothing else; its cached rights are right or marked stale; if memory is refused it inherits nothing |
 | `fork_counts_the_childs_files` | A file-backed capability gets the number of files the child has open for it, and is revoked if there are none; others are left alone |
 | `recycling_clears_the_table` | A table kept for reuse holds nothing of the process that exited |
 

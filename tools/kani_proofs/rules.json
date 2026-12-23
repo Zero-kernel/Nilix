@@ -186,6 +186,20 @@
       "caught_by": "cap::fork_inherits_exactly::recycled_small"
     },
     {
+      "bug": "the child's cached rights are empty but not marked stale",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            };\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            };\n",
+      "caught_by": "cap::fork_inherits_exactly::private_kept"
+    },
+    {
+      "bug": "the same for a recycled table",
+      "file": "cap/lib.rs",
+      "from": "                    ambient_rights_dirty: true,\n                }\n            } else {\n",
+      "to": "                    ambient_rights_dirty: false,\n                }\n            } else {\n",
+      "caught_by": "cap::fork_inherits_exactly::recycled_fits"
+    },
+    {
       "bug": "fork keeps a capability that the child has no file for",
       "file": "cap/lib.rs",
       "from": "if child_fd_count == 0 {",
