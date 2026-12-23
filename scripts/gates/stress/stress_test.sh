@@ -461,7 +461,8 @@ start_vm() {
     rm -rf -- "$esp_copy" || return 1
     mkdir -p "$esp_copy" || return 1
     cp -r -- "$ESP"/. "$esp_copy"/ || return 1
-    rm -f -- "$esp_copy/NvVars"
+    rm -f -- "$esp_copy/NvVars" "$esp_copy/cmdline.txt" || return 1
+    printf 'selftest=1\n' > "$esp_copy/cmdline.txt" || return 1
 
     local accel_args=()
     [ -z "$STRESS_ACCEL" ] || accel_args=(-accel "$STRESS_ACCEL")
