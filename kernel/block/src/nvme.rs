@@ -376,10 +376,33 @@ fn wait_for_phase(
     }
 }
 
+const NVME_NSFEAT_UIDREUSE: u8 = 1 << 3;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NvmeIdentity {
     serial: [u8; 20],
     namespace: [u8; 24],
+    /// `NSFEAT.UIDREUSE` (Identify Namespace byte 24 bit 3): true when the
+    /// controller guarantees non-zero NGUID/EUI-64 values are never reused
+    /// across namespace deletion/recreation (NVMe 1.4 §5.15.2.1 / §7.11).
+    uid_no_reuse: bool,
+}
+
+impl NvmeIdentity {
+    /// Live controller recovery may only resume I/O on a mounted namespace when
+    /// the controller serial is populated, the namespace identifier (NGUID or
+    /// EUI-64) is non-zero, and the controller guarantees non-reuse (`UIDREUSE`).
+    /// Otherwise a recreated namespace at NSID 1 with matching geometry could
+    /// silently receive writes meant for the original mounted disk.
+    fn supports_live_recovery(&self) -> bool {
+        self.uid_no_reuse
+            && self.serial.iter().any(|&b| b != 0 && b != b' ')
+            && self.namespace.iter().any(|&b| b != 0)
+    }
+
+    fn matches_for_recovery(&self, observed: &Self) -> bool {
+        self.supports_live_recovery() && self == observed
+    }
 }
 
 struct NvmeQueuePair {
@@ -497,6 +520,7 @@ impl NvmeQueuePair {
         let parsed = parse_identify_namespace(ns)?;
         let mut namespace = [0; 24];
         namespace.copy_from_slice(&ns[104..128]); // NGUID followed by EUI64
+        let uid_no_reuse = (ns[24] & NVME_NSFEAT_UIDREUSE) != 0;
         let geometry = BlockGeometry::from_logical(parsed.sector_size, parsed.capacity_sectors)?;
         let sector = geometry.sector_size() as usize;
         let max_bytes = mdts.map_or(NVME_IO_BOUNCE_BYTES, |m| NVME_IO_BOUNCE_BYTES.min(m));
@@ -504,7 +528,15 @@ impl NvmeQueuePair {
         if aligned < sector {
             return Err(BlockError::NotSupported);
         }
-        Ok((NvmeIdentity { serial, namespace }, geometry, aligned))
+        Ok((
+            NvmeIdentity {
+                serial,
+                namespace,
+                uid_no_reuse,
+            },
+            geometry,
+            aligned,
+        ))
     }
 
     fn alloc_cid(&mut self) -> u16 {
@@ -776,6 +808,9 @@ impl NvmeNamespaceDevice {
     }
 
     fn recover_locked(&self, state: &mut NvmeIoState) -> Result<(), BlockError> {
+        if !self.identity.supports_live_recovery() {
+            return Err(BlockError::Io);
+        }
         let bar = self.bar0_virt;
         let mode = state.msi.as_ref().map(MsiAllocation::mode);
         let admin = state.admin_q.as_mut().ok_or(BlockError::Offline)?;
@@ -803,7 +838,7 @@ impl NvmeNamespaceDevice {
         // and can serve as a temporary Identify buffer without allocating.
         let (identity, geometry, max_bytes) =
             admin.identify_device(bar, self.doorbell_stride, scratch)?;
-        if identity != self.identity
+        if !self.identity.matches_for_recovery(&identity)
             || geometry != self.geometry
             || max_bytes < self.max_chunk_bytes
         {
@@ -1681,6 +1716,64 @@ mod tests {
         assert_eq!(parse_identify_controller_mdts(&ctrl), None);
         ctrl[77] = 2;
         assert_eq!(parse_identify_controller_mdts(&ctrl), Some(16384));
+
+        // Live recovery identity checks must fail closed on all-zero namespace
+        // identity (NGUID/EUI-64), blank controller serial, or missing
+        // NSFEAT.UIDREUSE non-reuse guarantee.
+        let mut valid_serial = [b' '; 20];
+        valid_serial[..6].copy_from_slice(b"SN1234");
+        let mut valid_ns = [0u8; 24];
+        valid_ns[0] = 0xAB; // NGUID non-zero
+
+        let no_ns_id = NvmeIdentity {
+            serial: valid_serial,
+            namespace: [0u8; 24],
+            uid_no_reuse: true,
+        };
+        assert!(!no_ns_id.supports_live_recovery());
+        assert!(!no_ns_id.matches_for_recovery(&no_ns_id));
+
+        let reusable_id = NvmeIdentity {
+            serial: valid_serial,
+            namespace: valid_ns,
+            uid_no_reuse: false,
+        };
+        assert!(!reusable_id.supports_live_recovery());
+        assert!(!reusable_id.matches_for_recovery(&reusable_id));
+
+        let blank_serial = NvmeIdentity {
+            serial: [b' '; 20],
+            namespace: valid_ns,
+            uid_no_reuse: true,
+        };
+        assert!(!blank_serial.supports_live_recovery());
+        assert!(!blank_serial.matches_for_recovery(&blank_serial));
+
+        let zero_serial = NvmeIdentity {
+            serial: [0u8; 20],
+            namespace: valid_ns,
+            uid_no_reuse: true,
+        };
+        assert!(!zero_serial.supports_live_recovery());
+
+        let valid = NvmeIdentity {
+            serial: valid_serial,
+            namespace: valid_ns,
+            uid_no_reuse: true,
+        };
+        assert!(valid.supports_live_recovery());
+        assert!(valid.matches_for_recovery(&valid));
+        assert!(!valid.matches_for_recovery(&reusable_id));
+
+        let mut eui64_only = NvmeIdentity {
+            serial: valid_serial,
+            namespace: [0u8; 24],
+            uid_no_reuse: true,
+        };
+        eui64_only.namespace[23] = 0x01; // EUI-64 non-zero
+        assert!(eui64_only.supports_live_recovery());
+        assert!(eui64_only.matches_for_recovery(&eui64_only));
+        assert!(!valid.matches_for_recovery(&eui64_only));
     }
 
     #[test]

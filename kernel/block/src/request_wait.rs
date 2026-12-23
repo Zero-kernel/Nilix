@@ -87,7 +87,9 @@ impl RequestWait {
         }
         self.spins_spent = self.spins_spent.saturating_add(1);
         if let Some(clock) = self.clock {
-            if (self.spins_spent & (REQUEST_WAIT_CLOCK_CHECK_STRIDE - 1)) == 0 {
+            let check_clock = (self.spins_spent & (REQUEST_WAIT_CLOCK_CHECK_STRIDE - 1)) == 0
+                || (self.progress_at == 0 && self.spins_spent >= self.fallback_spins as u64);
+            if check_clock {
                 let now = clock();
                 if now > self.last_ns {
                     self.progress_at = self.spins_spent;
@@ -98,7 +100,15 @@ impl RequestWait {
                     return false;
                 }
             }
-            if self.spins_spent - self.progress_at >= REQUEST_WAIT_CLOCK_SAFETY_MAX_SPINS {
+            // If the registered clock has never advanced (e.g., early boot before
+            // STI without HPET), fall back to the bounded spin budget instead of
+            // burning the full stalled-clock backstop.
+            let no_progress_limit = if self.progress_at == 0 {
+                self.fallback_spins as u64
+            } else {
+                REQUEST_WAIT_CLOCK_SAFETY_MAX_SPINS
+            };
+            if self.spins_spent - self.progress_at >= no_progress_limit {
                 self.expired = true;
                 return false;
             }
@@ -145,5 +155,19 @@ mod tests {
         wait.spins_spent = edge + REQUEST_WAIT_CLOCK_SAFETY_MAX_SPINS - 1;
         assert!(!wait.spend());
         assert!(wait.expired());
+
+        // A registered clock that never advances (pre-STI without HPET) must
+        // expire at `fallback_spins` instead of waiting for 10B spins.
+        fn frozen_clock() -> u64 {
+            1234
+        }
+        let mut frozen = RequestWait::new(Some(frozen_clock), REQUEST_WAIT_TIMEOUT_NS, 7);
+        let mut spins = 0u32;
+        while frozen.spend() {
+            spins += 1;
+        }
+        assert!(frozen.expired());
+        assert_eq!(spins, 6);
+        assert_eq!(frozen.spins_spent(), 7);
     }
 }
