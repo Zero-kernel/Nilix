@@ -856,6 +856,19 @@ impl RuntimeTest for OomGracefulHandlingTest {
             ..base
         });
         let s_high_nice = score_oom_process(&OomProcessInfo { nice: 15, ..base });
+        // An adjustment of -900 outweighs a resident set of half the
+        // managed pages without making the candidate immune.
+        let Some((_, pages)) = mm::buddy_allocator::free_and_total_pages_fast() else {
+            return TestResult::Fail(String::from("missing managed OOM capacity"));
+        };
+        let protected = score_oom_process(&OomProcessInfo {
+            rss_pages: (pages / 2) as u64,
+            oom_score_adj: -900,
+            ..base
+        });
+        if !(i64::MIN < protected && protected < s_base) {
+            return TestResult::Fail(String::from("OOM adjustment ignored managed capacity"));
+        }
         if !(s_base > i64::MIN && s_big_rss > s_base && s_high_adj > s_base && s_high_nice > s_base)
         {
             return TestResult::Fail(alloc::format!(

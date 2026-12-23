@@ -681,7 +681,7 @@ pub fn dispatch_hid_keyboard_report_for(
             _ => None,
         };
         if let Some(c) = ch {
-            let _ = crate::keyboard::push_char(c);
+            crate::keyboard::push_key_char(c);
         }
         if !prev_agg_keys[..prev_agg_len].contains(&usage) {
             if let Some(fwd) = key_fwd {
@@ -862,13 +862,33 @@ mod tests {
         register_hid_evdev_forwarders(on_key, on_mouse);
         register_hid_tablet_forwarder(on_tablet);
 
-        // Press 'a' on slot 7, dci 3 -> 1 key-down event, then disconnect -> 1 key-up event.
-        assert!(
-            dispatch_hid_keyboard_report_for((7u16 << 8) | 3, &[0, 0, 0x04, 0, 0, 0, 0, 0])
-                .is_some()
-        );
-        disconnect_hid_keyboard_slot(7);
-        assert!(KEY_EVENTS.load(Ordering::Relaxed) >= 2);
+        // K_OFF suppresses console translation only. Serial and evdev stay
+        // active, and switching back must not replay a held key.
+        {
+            use crate::keyboard;
+            let _console = keyboard::CONSOLE_TEST_LOCK.lock();
+            let saved = keyboard::console_kb_mode();
+            keyboard::clear();
+            let drops = keyboard::dropped_count();
+            let ep = (7u16 << 8) | 3;
+            let press = [0, 0, 0x04, 0, 0, 0, 0, 0];
+            keyboard::set_console_kb_mode(keyboard::KB_MODE_OFF);
+            assert!(dispatch_hid_keyboard_report_for(ep, &press).is_some());
+            assert_eq!(KEY_EVENTS.load(Ordering::Relaxed), 1);
+            assert_eq!(keyboard::available(), 0);
+            assert_eq!(keyboard::dropped_count(), drops);
+            assert!(keyboard::push_char(b's'));
+            keyboard::set_console_kb_mode(keyboard::KB_MODE_XLATE);
+            assert!(dispatch_hid_keyboard_report_for(ep, &press).is_some());
+            assert_eq!(keyboard::read_char(), Some(b's'));
+            assert_eq!(keyboard::read_char(), None);
+            assert!(dispatch_hid_keyboard_report_for(ep, &[0; 8]).is_some());
+            assert!(dispatch_hid_keyboard_report_for(ep, &press).is_some());
+            assert_eq!(keyboard::read_char(), Some(b'a'));
+            disconnect_hid_keyboard_slot(7);
+            assert_eq!(KEY_EVENTS.load(Ordering::Relaxed), 4);
+            keyboard::set_console_kb_mode(saved);
+        }
 
         // Mouse and tablet reports dispatch lock-free through AtomicUsize forwarders.
         assert!(dispatch_hid_mouse_report_for(0x0203, &[0x01, 4, 2, 0]).is_some());
