@@ -2000,24 +2000,66 @@ impl Vfs {
                 }) {
                     return Err(FsError::Busy);
                 }
-                // Flush buffered writes and checkpoint any pending delayed
-                // journal epoch while holding the mount topology write lock
-                // and BEFORE removing the mount, so any durability/checkpoint
-                // failure leaves the filesystem mounted and reachable.
-                match target.mount.fs.shutdown_sync() {
-                    Ok(()) | Err(FsError::NotSupported) => {}
-                    Err(error) => return Err(error),
-                }
+                let target_mount_id = target.mount.id;
+                // Drop local `ResolvedPath` and `OperationContext` references
+                // before checking sole filesystem ownership outside `topology::write()`.
+                drop(target);
+                drop(context);
                 let removed = view
                     .mounts
-                    .remove(&target.mount.id)
+                    .remove(&target_mount_id)
                     .ok_or(FsError::NotFound)?;
                 view.recompute_covered_bloom();
                 removed
             };
+        // Flush/shut down the filesystem ONLY after releasing `topology::write()`
+        // and ONLY when this removed mount is the sole remaining user of `fs`
+        // (no remaining bind aliases, other namespaces, or open handles; #464 vfs-core-6).
+        let sync_res = if Arc::strong_count(&removed) == 1
+            && Arc::strong_count(&removed.state) == 1
+            && Arc::strong_count(&removed.fs) == 1
+        {
+            match removed.fs.shutdown_sync() {
+                Ok(()) | Err(FsError::NotSupported) => Ok(()),
+                Err(error) => {
+                    Self::try_restore_failed_umount_mount(&table, removed);
+                    return Err(error);
+                }
+            }
+        } else {
+            Ok(())
+        };
         drop(removed);
         invalidate_exec_image_cache_all();
-        Ok(())
+        sync_res
+    }
+
+    /// Best-effort rollback when an ordinary (non-`MNT_DETACH`) `shutdown_sync()`
+    /// fails after releasing `topology::write()`: re-inserts `mount` into `table`
+    /// if its parent mount is still live and nothing has taken its mountpoint.
+    fn try_restore_failed_umount_mount(table: &Arc<NamespaceMountTable>, mount: Arc<Mount>) {
+        let _topology = topology::write();
+        let mut view = table.write_view();
+        if view.mounts.contains_key(&mount.id) {
+            return;
+        }
+        if let Some(ref parent) = mount.parent {
+            if !view.mounts.contains_key(&parent.id) {
+                return;
+            }
+        }
+        let already_covered = mount.parent_id != 0
+            && view.mounts.values().any(|existing| {
+                existing.parent_id == mount.parent_id
+                    && existing.covered_fs_id == mount.covered_fs_id
+                    && existing.covered_ino == mount.covered_ino
+            });
+        if already_covered {
+            return;
+        }
+        if view.mounts.try_insert(mount.id, mount).is_ok() {
+            view.recompute_covered_bloom();
+        }
     }
 
     pub fn umount(&self, name: &str) -> Result<(), FsError> {
@@ -4028,7 +4070,7 @@ impl Vfs {
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let removed_mounts = {
+        let (target_mount_id, mut removed_mounts) = {
             let _topology = topology::write();
             let mut view = table.write_view();
             context
@@ -4148,22 +4190,12 @@ impl Vfs {
                 }
             }
 
-            // For ordinary unmount, flush BEFORE mutating `view.mounts` so a
-            // durability error leaves the mount table untouched. For `MNT_DETACH`,
-            // defer filesystem sync until AFTER dropping the global topology write
-            // lock so slow flushes never stall unrelated lookups and I/O errors
-            // cannot leave the lazily-detached mount visible.
-            if (flags & MNT_DETACH) == 0 {
-                for &mid in to_remove.iter() {
-                    if let Some(m) = view.mounts.get(&mid) {
-                        match m.fs.shutdown_sync() {
-                            Ok(()) | Err(FsError::NotSupported) => {}
-                            Err(e) => return Err(crate::manager::fs_error_to_syscall(e)),
-                        }
-                    }
-                }
-            }
-
+            // Defer filesystem flush/shutdown until AFTER dropping the global
+            // topology write lock AND only run it when the popped mount holds
+            // the last reference to `m.fs` (#464 vfs-core-6). Running
+            // `shutdown_sync()` under `topology::write()` stalled all path
+            // lookups and shutting down a bind alias destroyed shared FUSE
+            // connections / synced shared ext2 mounts still mounted elsewhere.
             let mut detached: mm::AdmittedVec<Arc<Mount>> =
                 mm::AdmittedVec::new(mm::HeapClass::Vfs);
             detached
@@ -4209,24 +4241,41 @@ impl Vfs {
                     caller_is_root_userns,
                 );
             }
-            detached
+            (target_mount_id, detached)
         };
-        if (flags & MNT_DETACH) != 0 {
-            // Only flush mounts whose last reference is held exclusively by this
-            // detach list (no open descriptors, no cwd/root, no remaining bind
-            // aliases); busy or aliased filesystems defer cleanup until their
-            // last reference drops (`Drop for Ext2Fs`), keeping blocking I/O off
-            // the busy lazy-detach path.
-            for m in removed_mounts.iter() {
-                if Arc::strong_count(m) == 1
-                    && Arc::strong_count(&m.state) == 1
-                    && Arc::strong_count(&m.fs) == 1
-                {
-                    let _ = m.fs.shutdown_sync();
+        // Pop and drop removed mounts one by one outside `topology::write()`.
+        // Draining via `pop()` ensures that if multiple aliases of the same
+        // filesystem were removed together (e.g. `MNT_DETACH` subtree or
+        // `MS_SHARED` peer propagation), only the final popped mount observes
+        // `Arc::strong_count(&m.fs) == 1` and invokes `shutdown_sync()` once;
+        // if any bind alias, other namespace, or open handle still holds `m.fs`,
+        // `shutdown_sync()` is skipped entirely.
+        let mut sync_error: Option<FsError> = None;
+        while let Some(m) = removed_mounts.pop() {
+            if Arc::strong_count(&m) == 1
+                && Arc::strong_count(&m.state) == 1
+                && Arc::strong_count(&m.fs) == 1
+            {
+                match m.fs.shutdown_sync() {
+                    Ok(()) | Err(FsError::NotSupported) => {}
+                    Err(err) => {
+                        if (flags & MNT_DETACH) == 0 {
+                            if m.id == target_mount_id {
+                                Self::try_restore_failed_umount_mount(&table, m);
+                            }
+                            if sync_error.is_none() {
+                                sync_error = Some(err);
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
+            drop(m);
         }
-        drop(removed_mounts);
+        if let Some(err) = sync_error {
+            return Err(crate::manager::fs_error_to_syscall(err));
+        }
         Ok(())
     }
 
@@ -24425,6 +24474,162 @@ mod tests {
                 false,
             ),
             Err(FsError::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn umount_bind_alias_skips_shutdown_sync_and_last_umount_runs_unlocked() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use kernel_core::SyscallError;
+        const MS_BIND: u64 = 4096;
+
+        struct CountingShutdownFs {
+            inner: Arc<RamFs>,
+            calls: Arc<AtomicUsize>,
+            topology_locked: Arc<AtomicBool>,
+            fail_next: Arc<AtomicBool>,
+        }
+
+        impl FileSystem for CountingShutdownFs {
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+
+            fn fs_type(&self) -> &'static str {
+                self.inner.fs_type()
+            }
+
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.inner.root_inode()
+            }
+
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                self.inner.lookup(parent, name)
+            }
+
+            fn shutdown_sync(&self) -> Result<(), FsError> {
+                // lint-fetch-add: allow
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                if topology::try_read().is_none() {
+                    self.topology_locked.store(true, Ordering::Release);
+                }
+                if self.fail_next.swap(false, Ordering::AcqRel) {
+                    return Err(FsError::Io);
+                }
+                Ok(())
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = fixture();
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let ns = Arc::clone(root_ctx().mount_namespace());
+
+        for dir in ["/src", "/bind", "/bind2", "/src2"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("create mountpoint dir");
+        }
+
+        let calls = Arc::try_new(AtomicUsize::new(0)).unwrap();
+        let topology_locked = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let fail_next = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let mock_fs: Arc<dyn FileSystem> = Arc::try_new(CountingShutdownFs {
+            inner: RamFs::try_new().expect("ramfs"),
+            calls: Arc::clone(&calls),
+            topology_locked: Arc::clone(&topology_locked),
+            fail_next: Arc::clone(&fail_next),
+        })
+        .unwrap();
+
+        // 1) Mount mock_fs at /src, drop our local Arc so only mounts own it,
+        //    then create two bind aliases (/bind and /bind2).
+        vfs.mount_in_namespace(&ns, "/src", mock_fs)
+            .expect("mount mock_fs at /src");
+        vfs.mount_syscall_with_context(
+            Some("/src"),
+            "/bind",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("bind /src -> /bind");
+        vfs.mount_syscall_with_context(
+            Some("/src"),
+            "/bind2",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("bind /src -> /bind2");
+
+        // 2) Unmounting bind alias via umount2_syscall_with_context must NOT call shutdown_sync.
+        vfs.umount2_syscall_with_context("/bind", 0, true, Some(root_ctx()))
+            .expect("umount bind alias via umount2");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "umount2 of a bind alias must not call shutdown_sync on shared fs"
+        );
+
+        // 3) Unmounting second bind alias via umount_using must NOT call shutdown_sync either.
+        vfs.umount_in_namespace(&ns, "/bind2")
+            .expect("umount bind alias via umount_in_namespace");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "umount_using of a bind alias must not call shutdown_sync on shared fs"
+        );
+
+        // 4) If shutdown_sync returns an I/O error on ordinary umount of the last
+        //    mount, umount2 returns EIO and restores the mount so it remains reachable.
+        fail_next.store(true, Ordering::Release);
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/src", 0, true, Some(root_ctx())),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(
+            !topology_locked.load(Ordering::Acquire),
+            "shutdown_sync must run after releasing TOPOLOGY write lock"
+        );
+
+        // 5) Retrying ordinary umount of the last mount succeeds, invokes
+        //    shutdown_sync once more, and runs without TOPOLOGY held.
+        vfs.umount2_syscall_with_context("/src", 0, true, Some(root_ctx()))
+            .expect("umount last mount");
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(
+            !topology_locked.load(Ordering::Acquire),
+            "shutdown_sync on last umount must not hold TOPOLOGY write lock"
+        );
+
+        // 6) umount_using on a last mount also runs shutdown_sync once without TOPOLOGY held.
+        let calls2 = Arc::try_new(AtomicUsize::new(0)).unwrap();
+        let topology_locked2 = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let mock_fs2: Arc<dyn FileSystem> = Arc::try_new(CountingShutdownFs {
+            inner: RamFs::try_new().expect("ramfs2"),
+            calls: Arc::clone(&calls2),
+            topology_locked: Arc::clone(&topology_locked2),
+            fail_next: Arc::try_new(AtomicBool::new(false)).unwrap(),
+        })
+        .unwrap();
+        vfs.mount_in_namespace(&ns, "/src2", mock_fs2)
+            .expect("mount mock_fs2");
+        vfs.umount_in_namespace(&ns, "/src2")
+            .expect("umount last mount via umount_in_namespace");
+        assert_eq!(calls2.load(Ordering::Acquire), 1);
+        assert!(
+            !topology_locked2.load(Ordering::Acquire),
+            "umount_using shutdown_sync must not hold TOPOLOGY write lock"
         );
     }
 }

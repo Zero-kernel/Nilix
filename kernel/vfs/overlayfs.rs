@@ -3823,7 +3823,10 @@ impl FileSystem for OverlayFs {
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
         if let Some(ref upper) = self.upper {
-            upper.fs.shutdown_sync()
+            // Flush upper layer data without calling `shutdown_sync()` on the
+            // shared host filesystem (which may still be mounted elsewhere and,
+            // for FUSE, would send FUSE_DESTROY and abort the shared channel).
+            upper.fs.sync()
         } else {
             Ok(())
         }

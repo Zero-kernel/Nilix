@@ -77,6 +77,11 @@ pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
     TOPOLOGY.read()
 }
 
+#[cfg(test)]
+pub(crate) fn try_read() -> Option<RwLockReadGuard<'static, ()>> {
+    TOPOLOGY.try_read()
+}
+
 // A long parent walk can give a waiting writer a chance to enter by
 // unwinding its read transaction. Do not block new readers at read()
 // itself: a nested read must still be able to finish under an outer guard.
