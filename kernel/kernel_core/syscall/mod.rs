@@ -5247,7 +5247,7 @@ fn try_dispatch_tier1_leaf(
                 }
                 122 => {
                     let target = arg0 as u32;
-                    if fsuid_eq_euid && (target == u32::MAX || target == euid) {
+                    if root_ns && fsuid_eq_euid && (target == u32::MAX || target == euid) {
                         Ok(euid as usize)
                     } else {
                         sys_setfsuid(target)
@@ -5255,7 +5255,7 @@ fn try_dispatch_tier1_leaf(
                 }
                 123 => {
                     let target = arg0 as u32;
-                    if fsgid_eq_egid && (target == u32::MAX || target == egid) {
+                    if root_ns && fsgid_eq_egid && (target == u32::MAX || target == egid) {
                         Ok(egid as usize)
                     } else {
                         sys_setfsgid(target)
@@ -9609,14 +9609,17 @@ mod extended_syscall_tests {
             keepcaps: true,
             ..crate::process::Credentials::with_ids(0, 0, 0, 0)
         };
-        apply_post_exec_caps_locked(&mut creds);
+        apply_post_exec_caps_locked(&mut creds, &crate::ROOT_USER_NAMESPACE);
         assert_eq!(creds.suid, 1000);
         assert_eq!(creds.fsuid, 1000);
         assert_eq!(creds.sgid, 1000);
         assert_eq!(creds.fsgid, 1000);
         assert!(!creds.keepcaps);
         // Post-exec unprivileged task MUST NOT be able to regain root via stale suid=0.
-        assert_eq!(apply_setuid_locked(&mut creds, 0), Err(SyscallError::EPERM));
+        assert_eq!(
+            apply_setuid_locked(&mut creds, &crate::ROOT_USER_NAMESPACE, 0),
+            Err(SyscallError::EPERM)
+        );
     }
 
     #[test]
@@ -9645,13 +9648,15 @@ mod extended_syscall_tests {
         assert_ne!(creds.cap_effective & dac_bit, 0);
         assert_ne!(creds.cap_effective & net_bit, 0);
 
-        let (old, changed) = apply_setfsuid_locked(&mut creds, 1000, true);
+        let (old, changed) =
+            apply_setfsuid_locked(&mut creds, &crate::ROOT_USER_NAMESPACE, 1000, true);
         assert_eq!((old, changed), (0, true));
         assert_eq!(creds.fsuid, 1000);
         assert_eq!(creds.cap_effective & dac_bit, 0);
         assert_ne!(creds.cap_effective & net_bit, 0);
 
-        let (old2, changed2) = apply_setfsuid_locked(&mut creds, 0, true);
+        let (old2, changed2) =
+            apply_setfsuid_locked(&mut creds, &crate::ROOT_USER_NAMESPACE, 0, true);
         assert_eq!((old2, changed2), (1000, true));
         assert_ne!(creds.cap_effective & dac_bit, 0);
 
