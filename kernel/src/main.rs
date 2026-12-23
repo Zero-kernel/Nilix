@@ -267,10 +267,12 @@ unsafe fn serial_write_str(s: &str) {
     }
 }
 
-/// Parsed Linux-style boot command line options (`selftest=0`, `init=<path>`,
+/// Parsed Linux-style boot command line options (`selftest=1`, `selftest_disk=vda`, `init=<path>`,
 /// `init_arg=<arg>`, `root=<dev>`).
 struct BootCmdlineOptions {
     selftest: bool,
+    // A disposable whole device selected separately from runtime selftests.
+    selftest_disk: Option<&'static str>,
     init_path: Option<alloc::string::String>,
     init_args: alloc::vec::Vec<alloc::string::String>,
     root_dev: Option<alloc::string::String>,
@@ -278,7 +280,8 @@ struct BootCmdlineOptions {
 
 fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOptions {
     let mut opts = BootCmdlineOptions {
-        selftest: true,
+        selftest: false,
+        selftest_disk: None,
         init_path: None,
         init_args: alloc::vec::Vec::new(),
         root_dev: None,
@@ -289,10 +292,13 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
     let Some(raw) = info.cmdline.get(..info.cmdline_len) else {
         return opts;
     };
-    let raw = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    if raw.contains(&0) {
+        return opts;
+    }
     let Ok(text) = core::str::from_utf8(raw) else {
         return opts;
     };
+    let mut scratch_seen = false;
     for tok in text.split_ascii_whitespace() {
         if tok.eq_ignore_ascii_case("selftest=0")
             || tok.eq_ignore_ascii_case("selftest=off")
@@ -302,6 +308,14 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
         } else if tok.eq_ignore_ascii_case("selftest=1") || tok.eq_ignore_ascii_case("selftest=on")
         {
             opts.selftest = true;
+        } else if let Some(val) = tok.strip_prefix("selftest_disk=") {
+            // Never guess a disk from an ambiguous or unsupported request.
+            opts.selftest_disk = match (scratch_seen, val) {
+                (false, "vda" | "/dev/vda") => Some("vda"),
+                (false, "nvme0n1" | "/dev/nvme0n1") => Some("nvme0n1"),
+                _ => None,
+            };
+            scratch_seen = true;
         } else if let Some(val) = tok.strip_prefix("init=") {
             if !val.is_empty() {
                 opts.init_path = Some(alloc::string::String::from(val));
@@ -334,7 +348,7 @@ fn parse_hardening_profile_from_cmdline(
 fn test_block_write(device: &alloc::sync::Arc<dyn block::BlockDevice>) -> bool {
     if device.is_read_only() {
         klog!(Info, "        [SKIP] Device is read-only");
-        return true;
+        return false;
     }
     let geometry = match device.geometry() {
         Ok(geometry) => geometry,
@@ -345,7 +359,7 @@ fn test_block_write(device: &alloc::sync::Arc<dyn block::BlockDevice>) -> bool {
     };
     if geometry.capacity_sectors() < 4 {
         klog!(Info, "        [SKIP] Device too small for write test");
-        return true;
+        return false;
     }
     let sector_size = geometry.sector_size() as usize;
     let test_sector = geometry.capacity_sectors() - 2;
@@ -1606,7 +1620,8 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Probe virtio-blk and NVMe sequentially so each device commits or rolls
     // back its MMIO VA reservation before the next probe acquires HIGH_MMIO_OFFSET.
     let mut mnt_mounted = false;
-    let publish_block_device = |probed: block::ProbedBlockDevice, mnt_mounted: &mut bool| {
+    let mut scratch_mounted = false;
+    let mut publish_block_device = |probed: block::ProbedBlockDevice, mnt_mounted: &mut bool| {
         let name = probed.name();
         let device_for_registration = probed.device();
 
@@ -1642,7 +1657,22 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 // Discover GPT/MBR partitions on the whole disk and expose them in `/dev`.
                 // Optical drives (`/dev/sr*`, major 11) are whole-media devices in Linux
                 // and do not create child partition nodes.
-                let discovered_parts = if device.dev_major() == block::SR_DEV_MAJOR {
+                // Discovery for normal mounting tolerates I/O errors and may
+                // skip registrations. Only a successful strict scan can
+                // authorize the write probe on a named disposable fixture.
+                let scratch_selected = compliance::policy().debug_interfaces_enabled
+                    && boot_opts.selftest
+                    && boot_opts.selftest_disk == Some(name)
+                    && preferred_root.is_none()
+                    && boot_opts.init_path.is_none()
+                    && !*mnt_mounted
+                    && device.parent_name().is_none()
+                    && device.dev_major() != block::SR_DEV_MAJOR
+                    && !device.is_read_only()
+                    && block::partition::is_unpartitioned_disk_strict(device.as_ref()) == Ok(true);
+                let discovered_parts = if scratch_selected
+                    || device.dev_major() == block::SR_DEV_MAJOR
+                {
                     alloc::vec::Vec::new()
                 } else {
                     match block::partition::discover_and_register_partitions(&device) {
@@ -1683,24 +1713,21 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     Some(r) if r.eq_ignore_ascii_case("live") || r.eq_ignore_ascii_case("none")
                 );
 
-                // Phase C: Test block write path (uses last sectors, outside filesystem;
-                // restrict to primary virtual/NVMe block devices before root mount so
-                // AHCI SATA/fallback disks and read-only media like `sr0` are never modified).
-                if compliance::policy().debug_interfaces_enabled
-                    && boot_opts.selftest
-                    && !skip_root_mount
-                    && !*mnt_mounted
-                    && discovered_parts.is_empty()
-                    && !device.is_read_only()
-                    && matches!(name, "vda" | "nvme0n1")
-                {
+                // The last sectors can belong to a filesystem. Only exercise
+                // a named disposable fixture, before any mount, after a
+                // successful empty scan, never an explicitly requested root.
+                let scratch_verified = if scratch_selected {
                     klog_always!("      [TEST] Block device write/read verification:");
                     if test_block_write(&device) {
                         klog_always!("      ✓ Block write path verified");
+                        true
                     } else {
-                        klog!(Error, "      ! Block write test failed");
+                        klog_always!("      [FAIL] Block write test failed");
+                        false
                     }
-                }
+                } else {
+                    false
+                };
 
                 // Phase C: Mount the requested `root=<dev|PARTUUID=...|live>` (if specified
                 // on cmdline) or otherwise the first ext2-formatted partition / whole block
@@ -1772,6 +1799,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                             ) {
                                 Ok(()) => {
                                     *mnt_mounted = true;
+                                    scratch_mounted = scratch_verified;
                                     klog_always!("      ✓ Mounted /dev/{} on /mnt as ext2", name);
                                 }
                                 Err(e) => klog!(
@@ -2167,7 +2195,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     let pending_usermode_process = if compliance::policy().debug_interfaces_enabled {
         if boot_opts.selftest {
             // 运行集成测试
-            integration_test::run_all_tests();
+            integration_test::run_all_tests(scratch_mounted);
 
             // 运行运行时功能测试
             let test_report = runtime_tests::run_all_runtime_tests();
@@ -2179,7 +2207,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 );
             }
         } else {
-            klog_always!("[8.5/9] Boot selftests skipped (cmdline selftest=0)");
+            klog_always!("[8.5/9] Boot selftests disabled");
         }
 
         // 运行 Ring 3 用户态进程（支持 cmdline `init=<path>`、initramfs `/init` / `/sbin/nilix-init`，或回退到内嵌 ELF）
