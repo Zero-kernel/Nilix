@@ -956,10 +956,9 @@ pub(super) fn sys_unix_bind(
                 core::str::from_utf8(path_buf.as_bytes()).map_err(|_| SyscallError::EINVAL)?;
             let ext = get_vfs_extended_callbacks()?;
             // VFS.create_socket_at atomically creates the S_IFSOCK inode
-            // (applying umask) and returns that exact inode's VfsStat — zero
-            // TOCTOU window between create and stat.
+            // and returns both its stat and a reference to that same inode.
             let mode = S_IFSOCK | 0o777;
-            let stat = match (ext.create_socket_at)(AT_FDCWD, path_str, mode) {
+            let (stat, pin) = match (ext.create_socket_at)(AT_FDCWD, path_str, mode) {
                 Ok(s) => s,
                 Err(SyscallError::EEXIST) => return Err(SyscallError::EADDRINUSE),
                 Err(e) => return Err(e),
@@ -968,9 +967,9 @@ pub(super) fn sys_unix_bind(
                 dev: stat.dev,
                 ino: stat.ino,
             };
-            if let Err(e) = unix_socket::bind_unix_pathname(&sock, key, path_buf) {
+            if let Err(e) = unix_socket::bind_unix_pathname(&sock, key, path_buf, &pin) {
                 // Only unlink if the path still points to the exact inode we created.
-                let _ = (ext.unlink_if_ino_at)(AT_FDCWD, path_str, stat.ino);
+                let _ = (ext.unlink_if_ino_at)(AT_FDCWD, path_str, key);
                 return Err(e);
             }
             Ok(0)
@@ -1035,7 +1034,7 @@ pub(super) fn sys_unix_bind_for_process(
                 core::str::from_utf8(path_buf.as_bytes()).map_err(|_| SyscallError::EINVAL)?;
             let cb = get_vfs_process_context_callbacks()?;
             let mode = S_IFSOCK | 0o777;
-            let stat = match (cb.create_socket_at)(process_arc, AT_FDCWD, path_str, mode) {
+            let (stat, pin) = match (cb.create_socket_at)(process_arc, AT_FDCWD, path_str, mode) {
                 Ok(s) => s,
                 Err(SyscallError::EEXIST) => return Err(SyscallError::EADDRINUSE),
                 Err(e) => return Err(e),
@@ -1044,8 +1043,8 @@ pub(super) fn sys_unix_bind_for_process(
                 dev: stat.dev,
                 ino: stat.ino,
             };
-            if let Err(e) = unix_socket::bind_unix_pathname(&sock, key, path_buf) {
-                let _ = (cb.unlink_if_ino_at)(process_arc, AT_FDCWD, path_str, stat.ino);
+            if let Err(e) = unix_socket::bind_unix_pathname(&sock, key, path_buf, &pin) {
+                let _ = (cb.unlink_if_ino_at)(process_arc, AT_FDCWD, path_str, key);
                 return Err(e);
             }
             Ok(0)

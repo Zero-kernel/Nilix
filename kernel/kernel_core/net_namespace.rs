@@ -65,6 +65,19 @@ pub const CLONE_NEWNET: u64 = 0x4000_0000;
 /// Maximum number of network namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
 pub const MAX_NET_NS_COUNT: u32 = 4096;
+const MAX_NET_NS_PER_UID: usize = MAX_NET_NS_COUNT as usize / 4;
+
+// Copying the UID never acquires a strong reference under a network lock.
+// A last Arc drop there would re-enter several network registries.
+struct NetNsRegistration {
+    namespace: Weak<NetNamespace>,
+    quota_uid: u32,
+}
+
+fn namespace_share_full(registry: &mm::AdmittedMap<u64, NetNsRegistration>, uid: u32) -> bool {
+    registry.len() >= MAX_NET_NS_PER_UID
+        && registry.values().filter(|row| row.quota_uid == uid).count() >= MAX_NET_NS_PER_UID
+}
 
 /// Current network namespace count (root starts at 1).
 static NET_NS_COUNT: AtomicU32 = AtomicU32::new(1);
@@ -475,7 +488,7 @@ lazy_static::lazy_static! {
     /// this map. `AdmittedMap` makes the growth both fallible (`try_insert`) and
     /// charged against the aggregate heap ledger, so the registry participates in
     /// admission instead of merely being bounded by a count.
-    static ref NET_NS_BY_ID: RwLock<mm::AdmittedMap<u64, Weak<NetNamespace>>> =
+    static ref NET_NS_BY_ID: RwLock<mm::AdmittedMap<u64, NetNsRegistration>> =
         RwLock::new(mm::AdmittedMap::new(mm::HeapClass::NetnsConfig));
 }
 
@@ -715,6 +728,12 @@ impl NetNamespace {
 
         // Use guard pattern to ensure count rollback on allocation failure.
         // The guard increments the count and will auto-decrement on drop unless committed.
+        let quota_uid = owner_user_ns.network_owner_uid();
+        // An early check avoids allocating the namespace when already full.
+        // Concurrent creators serialize the authoritative check at publication.
+        if namespace_share_full(&NET_NS_BY_ID.read(), quota_uid) {
+            return Err(NetNsError::MaxNamespaces);
+        }
         let count_guard = NsCountGuard::new(&NET_NS_COUNT, MAX_NET_NS_COUNT)?;
 
         // overflow-safe namespace ID allocation
@@ -807,12 +826,18 @@ impl NetNamespace {
         //
         // Fallible insert. On failure the row is absent and `child`
         // drops, rolling the namespace count back exactly once.
-        if NET_NS_BY_ID
-            .write()
-            .try_insert(id, Arc::downgrade(&child))
-            .is_err()
         {
-            return Err(NetNsError::OutOfMemory);
+            let mut registry = NET_NS_BY_ID.write();
+            if namespace_share_full(&registry, quota_uid) {
+                return Err(NetNsError::MaxNamespaces);
+            }
+            let row = NetNsRegistration {
+                namespace: Arc::downgrade(&child),
+                quota_uid,
+            };
+            registry
+                .try_insert(id, row)
+                .map_err(|_| NetNsError::OutOfMemory)?;
         }
 
         Ok(child)
@@ -2021,7 +2046,7 @@ pub fn net_ns_owns_device(ns_id: u64, device_idx: u32) -> bool {
         }
         let ns = {
             let map = NET_NS_BY_ID.read();
-            map.get(&ns_id).and_then(|weak| weak.upgrade())
+            map.get(&ns_id).and_then(|row| row.namespace.upgrade())
         };
         return ns.is_some_and(|ns| ns.has_device(device_idx));
     }
@@ -2031,7 +2056,7 @@ pub fn net_ns_owns_device(ns_id: u64, device_idx: u32) -> bool {
     let ns = {
         let map = NET_NS_BY_ID.read();
         match map.get(&ns_id) {
-            Some(weak) => weak.upgrade(),
+            Some(row) => row.namespace.upgrade(),
             None => None,
         }
     };
@@ -2039,6 +2064,11 @@ pub fn net_ns_owns_device(ns_id: u64, device_idx: u32) -> bool {
         Some(ns) => ns.has_device(device_idx),
         None => false,
     }
+}
+
+/// Leaf lookup. Do not upgrade the Weak, including during teardown.
+pub(crate) fn net_ns_quota_uid(ns_id: u64) -> Option<u32> {
+    NET_NS_BY_ID.read().get(&ns_id).map(|row| row.quota_uid)
 }
 
 /// Look up a network namespace by ID.
@@ -2055,7 +2085,7 @@ pub fn lookup_net_ns(ns_id: u64) -> Option<Arc<NetNamespace>> {
         return Some(ROOT_NET_NAMESPACE.clone());
     }
     let map = NET_NS_BY_ID.read();
-    map.get(&ns_id).and_then(|weak| weak.upgrade())
+    map.get(&ns_id).and_then(|row| row.namespace.upgrade())
 }
 
 /// Pure per-namespace `CAP_NET_ADMIN` predicate (`ns_capable(target->user_ns, CAP_NET_ADMIN)`).
@@ -2385,11 +2415,6 @@ impl Drop for NetNamespace {
                 }
                 tx_gate_open_mask(all_mask);
             }
-            // Remove the id -> namespace row so the
-            // registry tracks live namespaces only. A stale Weak would upgrade
-            // to None anyway (fail-closed at the gate), but removing keeps the
-            // map bounded by live count, matching the firewall-table contract.
-            NET_NS_BY_ID.write().remove(&self.id.0);
             // Clean up per-namespace firewall table and netfilter control-plane state
             // to prevent unbounded growth across container lifecycles.
             net::firewall::firewall_remove_ns(self.id.0);
@@ -2433,6 +2458,9 @@ impl Drop for NetNamespace {
             // global table slots immediately (ns ids are never reused; otherwise
             // the row + flows leak until each flow individually times out).
             net::conntrack::ct_drain_ns(self.id.0);
+            // The dead Weak already fails device lookup. Keep the UID and
+            // namespace charge until all synchronous network drains finish.
+            NET_NS_BY_ID.write().remove(&self.id.0);
             NET_NS_COUNT.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -3043,6 +3071,38 @@ mod tests {
         assert_eq!(child.parent().unwrap().id(), root.id());
         assert!(child.has_loopback());
         assert_eq!(child.device_count(), 0); // Only loopback, no physical devices
+    }
+
+    #[test]
+    fn network_owner_share_is_fixed_until_drop() {
+        let owner = crate::user_namespace::UserNamespace::new_child_with_owner(
+            crate::user_namespace::root_user_namespace(),
+            Some((7123, 7123)),
+        )
+        .unwrap();
+        let sibling =
+            NetNamespace::new_child_in_user_ns(ROOT_NET_NAMESPACE.clone(), owner).unwrap();
+        let id = sibling.id().raw();
+        assert_eq!(net_ns_quota_uid(id), Some(7123));
+        drop(sibling);
+        assert_eq!(net_ns_quota_uid(id), None);
+
+        let mut registry = mm::AdmittedMap::new(mm::HeapClass::NetnsConfig);
+        for id in 1..=MAX_NET_NS_PER_UID as u64 {
+            registry
+                .try_insert(
+                    id,
+                    NetNsRegistration {
+                        namespace: Weak::new(),
+                        quota_uid: 7123,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(namespace_share_full(&registry, 7123));
+        assert!(!namespace_share_full(&registry, 7124));
+        registry.remove(&1);
+        assert!(!namespace_share_full(&registry, 7123));
     }
 
     #[test]

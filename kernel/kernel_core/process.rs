@@ -7734,14 +7734,11 @@ pub struct ThreadGroup {
     /// Set by exit_group() before sibling marking begins;
     /// sys_clone(CLONE_THREAD) refuses while it is set.
     pub exiting: AtomicBool,
-    /// The leader is killing the other members before exec. Unlike `exiting`
-    /// it is cleared again when exec returns.
-    exec_draining: AtomicBool,
-    /// Set across the entire thread group while any member installs a seccomp
-    /// filter (from before `collect_thread_group_siblings` until all TSYNC
-    /// siblings are synced or rolled back). `sys_clone(CLONE_THREAD|CLONE_VM)`
-    /// rejects clones while set (linearized under `PROCESS_TABLE` and parent PCB lock).
-    seccomp_installing: AtomicBool,
+    /// A group exec owns this from before the non-leader snapshot until
+    /// the leader commits or aborts. Seccomp owns it from before sibling
+    /// collection until TSYNC commits or rolls back. A single compare-exchange
+    /// excludes both overlap orders without blocking the handoff recipient.
+    exec_or_seccomp: core::sync::atomic::AtomicU8,
     /// Tasks of this group present in PROCESS_TABLE, leader included. Changed
     /// only while PROCESS_TABLE is locked.
     members: core::sync::atomic::AtomicU32,
@@ -7816,6 +7813,10 @@ impl Drop for ThreadGroup {
 }
 
 impl ThreadGroup {
+    const IDLE: u8 = 0;
+    const EXEC_DRAIN: u8 = 1;
+    const SECCOMP_INSTALL: u8 = 2;
+
     pub fn new() -> Self {
         Self::try_new().expect("thread-group heap owner allocation")
     }
@@ -7835,8 +7836,7 @@ impl ThreadGroup {
             id: AtomicU64::new(next_thread_group_id()),
             heap_owner,
             exiting: AtomicBool::new(false),
-            exec_draining: AtomicBool::new(false),
-            seccomp_installing: AtomicBool::new(false),
+            exec_or_seccomp: core::sync::atomic::AtomicU8::new(Self::IDLE),
             members: core::sync::atomic::AtomicU32::new(1),
             parent_notified_pid: core::sync::atomic::AtomicU32::new(0),
             shared_pending: AtomicU64::new(0),
@@ -7876,7 +7876,7 @@ impl ThreadGroup {
     fn reset_for_recycle(&self) {
         self.id.store(next_thread_group_id(), Ordering::Release);
         self.exiting.store(false, Ordering::Release);
-        self.exec_draining.store(false, Ordering::Release);
+        self.exec_or_seccomp.store(Self::IDLE, Ordering::Release);
         self.members.store(1, Ordering::Release);
         self.parent_notified_pid.store(0, Ordering::Release);
         self.shared_pending.store(0, Ordering::Release);
@@ -8807,45 +8807,64 @@ impl ThreadGroup {
     /// the other members for exec. sys_clone(CLONE_THREAD) checks this at
     /// publication under PROCESS_TABLE.
     pub fn closed(&self) -> bool {
-        self.exiting.load(Ordering::Acquire) || self.exec_draining.load(Ordering::Acquire)
+        self.exiting.load(Ordering::Acquire) || self.exec_draining()
     }
 
-    /// The leader is ending the other members for exec.
+    /// The group is draining for exec, including a pending handoff.
     pub fn exec_draining(&self) -> bool {
-        self.exec_draining.load(Ordering::Acquire)
+        self.exec_or_seccomp.load(Ordering::Acquire) == Self::EXEC_DRAIN
     }
 
-    /// Acquire exclusive thread-group seccomp installation ownership.
-    /// Returns `false` if another member is already installing a filter.
+    /// Never wait here. The current task may be the leader that must pick
+    /// up a pending exec handoff on its return from sys_seccomp.
     #[inline]
     pub fn try_begin_seccomp_install(&self) -> bool {
-        self.seccomp_installing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.exec_or_seccomp
+            .compare_exchange(
+                Self::IDLE,
+                Self::SECCOMP_INSTALL,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
-    /// Release thread-group seccomp installation ownership.
     #[inline]
     pub fn end_seccomp_install(&self) {
-        self.seccomp_installing.store(false, Ordering::Release);
+        self.end_transition(Self::SECCOMP_INSTALL);
     }
 
-    /// True while any thread in this group is installing / TSYNC-ing a seccomp filter.
     #[inline]
     pub fn is_seccomp_installing(&self) -> bool {
-        self.seccomp_installing.load(Ordering::Acquire)
+        self.exec_or_seccomp.load(Ordering::Acquire) == Self::SECCOMP_INSTALL
     }
 
-    /// Claim the exec drain. Fails when another drain holds it.
+    /// A successful acquire observes all sibling filters installed before
+    /// the most recent seccomp guard was released.
     pub(crate) fn try_begin_exec_drain(&self) -> bool {
-        self.exec_draining
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.exec_or_seccomp
+            .compare_exchange(
+                Self::IDLE,
+                Self::EXEC_DRAIN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
-    /// Release a drain claimed by `try_begin_exec_drain`.
     pub(crate) fn end_exec_drain(&self) {
-        self.exec_draining.store(false, Ordering::Release);
+        self.end_transition(Self::EXEC_DRAIN);
+    }
+
+    fn end_transition(&self, owner: u8) {
+        // An abandoned handoff can race leader exit. A late release must
+        // never clear a claim of the other kind.
+        let _ = self.exec_or_seccomp.compare_exchange(
+            owner,
+            Self::IDLE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 
     /// Count a newly published member. Caller holds PROCESS_TABLE.
@@ -10183,6 +10202,9 @@ impl Process {
         );
         let files = Arc::new(FilesTable::new());
         let sigactions = Arc::new(crate::signal::SignalTable::new());
+        // Ensure the shared-fs zombie detachment sentinel exists before any PCB
+        // is constructed so `terminate_process()` detaches allocation-free.
+        let _ = ensure_detached_zombie_fs().expect("detached zombie fs sentinel");
         let fs = Arc::new(crate::fs_context::FsContextHandle::new(
             crate::fs_context::FsContextState::default(),
             0o022,
@@ -10287,6 +10309,9 @@ impl Process {
         }
         owned_name.push_str(name.as_str());
 
+        // Guarantee the zombie fs-detachment sentinel is pre-allocated before
+        // publishing any PCB so `terminate_process()` never allocates on exit.
+        ensure_detached_zombie_fs().map_err(|_| ProcessCreateError::OutOfMemory)?;
         let (mm, thread_group, cap_table, files, sigactions, fs) = match shared {
             Some(s) => (
                 s.mm,
@@ -13865,6 +13890,9 @@ pub fn init() {
     // N4: Pre-allocate the sentinel MmState once at boot so exiting vfork
     // children detach their shared VM allocation-free at runtime.
     let _ = detached_zombie_mm();
+    // Pre-allocate the sentinel FsContextHandle once at boot so exiting
+    // CLONE_FS children and threads detach shared fs state allocation-free.
+    ensure_detached_zombie_fs().expect("detached zombie fs sentinel");
     klog_always!("  Process subsystem initialized (boot CR3 cached)");
 }
 
@@ -22205,6 +22233,119 @@ mod credential_gate_tests {
     }
 
     #[test]
+    fn host_operations_require_initial_namespace_and_specific_authority() {
+        use cap::CapRights;
+        use HostOperation::*;
+        let mut creds = Credentials::with_ids(0, 0, 0, 7);
+        for (op, bit, right) in [
+            (EnableFips, CAP_SYS_ADMIN, CapRights::ADMIN),
+            (ReadAudit, CAP_AUDIT_READ, CapRights::AUDIT_READ),
+            (ConfigureAudit, CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+            (ReadTrace, CAP_SYS_ADMIN, CapRights::TRACE_READ),
+            (SetForeignAffinity, CAP_SYS_NICE, CapRights::ADMIN),
+        ] {
+            // A uid-zero task with a full bounding set can drop its effective
+            // rights. Possession of an unrelated bit must not restore access.
+            for effective in [0, 1 << CAP_SETUID] {
+                creds.cap_effective = effective;
+                assert_eq!(
+                    authorize_host_operation(op, 42, true, Some(&creds), |_| false).err(),
+                    Some(HostAuthError::Denied)
+                );
+                assert_eq!(
+                    authorize_host_operation_allowed(op, true, Some(&creds), |_| false),
+                    Ok(false)
+                );
+            }
+            let native = |requested| right.allows(requested);
+            assert!(authorize_host_operation(op, 42, true, Some(&creds), native).is_ok());
+            assert_eq!(
+                authorize_host_operation(op, 42, false, Some(&creds), native).err(),
+                Some(HostAuthError::Denied)
+            );
+            // Credential-writer contention preserves native CapRights for boolean
+            // checks, while snapshot-requiring checks fail closed with EAGAIN
+            // rather than misreporting EPERM.
+            assert_eq!(
+                authorize_host_operation_allowed(op, true, None, native),
+                Ok(true)
+            );
+            assert_eq!(
+                authorize_host_operation_allowed(op, true, None, |_| false),
+                Err(HostAuthError::Contended)
+            );
+            assert_eq!(
+                authorize_host_operation_allowed(op, false, None, native),
+                Ok(false)
+            );
+            assert_eq!(
+                authorize_host_operation(op, 42, true, None, native).err(),
+                Some(HostAuthError::Contended)
+            );
+            assert_eq!(
+                authorize_host_operation(op, 42, false, None, native).err(),
+                Some(HostAuthError::Denied)
+            );
+
+            creds.cap_effective = 1 << bit;
+            assert_eq!(
+                authorize_host_operation(op, 42, false, Some(&creds), |_| false).err(),
+                Some(HostAuthError::Denied)
+            );
+            let allowed = authorize_host_operation(op, 42, true, Some(&creds), |_| false).unwrap();
+            assert_eq!(allowed.subject, audit::AuditSubject::new(42, 0, 7, None));
+            assert!(!allowed.unredacted_args);
+        }
+        assert_eq!(
+            HostAuthError::MissingProcess.to_syscall_error(),
+            crate::syscall::SyscallError::ESRCH
+        );
+        assert_eq!(
+            HostAuthError::Contended.to_syscall_error(),
+            crate::syscall::SyscallError::EAGAIN
+        );
+        assert_eq!(
+            HostAuthError::Denied.to_syscall_error(),
+            crate::syscall::SyscallError::EPERM
+        );
+        assert_eq!(audit_authorization_from_check(Ok(true)), Ok(()));
+        assert_eq!(
+            audit_authorization_from_check(Ok(false)),
+            Err(audit::AuditError::AccessDenied)
+        );
+        assert_eq!(
+            audit_authorization_from_check(Err(HostAuthError::Contended)),
+            Err(audit::AuditError::Contended)
+        );
+        assert_eq!(
+            audit_authorization_from_check(Err(HostAuthError::MissingProcess)),
+            Err(audit::AuditError::AccessDenied)
+        );
+        creds.cap_effective = (1 << CAP_AUDIT_READ) | (1 << CAP_AUDIT_CONTROL);
+        let read = |c: &Credentials| {
+            authorize_host_operation(ReadAudit, 42, true, Some(c), |_| false).unwrap()
+        };
+        assert!(read(&creds).unredacted_args);
+        creds.euid = 1000;
+        assert!(!read(&creds).unredacted_args);
+        assert_eq!(read(&creds).subject.uid, 1000);
+
+        // Live-process check: without an active current PID, current_host_*
+        // reports MissingProcess (ESRCH) instead of Denied (EPERM).
+        {
+            let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            assert_eq!(
+                current_host_authorization(EnableFips).err(),
+                Some(HostAuthError::MissingProcess)
+            );
+            assert_eq!(
+                current_host_operation_check(SetForeignAffinity),
+                Err(HostAuthError::MissingProcess)
+            );
+        }
+    }
+
+    #[test]
     fn credential_writer_claim_blocks_ordinary_reader_barging() {
         let identity = test_identity();
         let reader = identity.try_read().expect("initial ordinary reader");
@@ -22640,17 +22781,167 @@ pub fn current_has_root_cap_or_admin(cap_bit: u32) -> bool {
     if !proc.user_ns.is_root() {
         return false;
     }
-    let has_cap = proc
-        .try_credentials_read()
-        .is_some_and(|creds| creds.has_cap(cap_bit));
-    has_cap || proc.has_cap_rights(cap::CapRights::ADMIN)
+    if proc.has_cap_rights(cap::CapRights::ADMIN) {
+        return true;
+    }
+    proc.try_credentials_read()
+        .is_some_and(|creds| creds.has_cap(cap_bit))
 }
 
-/// 判断当前进程是否为 host root（host-mapped euid == 0）。
-///
-/// Host-global privilege gates (audit, FIPS, trace, cgroup governance,
-/// network device moves) MUST use this function instead of checking
-/// `euid == 0`, which only proves namespace-level root.
+/// Operations whose authority is scoped to the initial user namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostOperation {
+    EnableFips,
+    ReadAudit,
+    ConfigureAudit,
+    ReadTrace,
+    SetForeignAffinity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostAuthError {
+    MissingProcess,
+    Contended,
+    Denied,
+}
+
+impl HostAuthError {
+    #[inline]
+    pub(crate) const fn to_syscall_error(self) -> crate::syscall::SyscallError {
+        match self {
+            Self::MissingProcess => crate::syscall::SyscallError::ESRCH,
+            Self::Contended => crate::syscall::SyscallError::EAGAIN,
+            Self::Denied => crate::syscall::SyscallError::EPERM,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostAuthorization {
+    pub(crate) subject: audit::AuditSubject,
+    pub(crate) unredacted_args: bool,
+}
+
+#[inline]
+const fn host_operation_requirements(op: HostOperation) -> (u32, cap::CapRights) {
+    use cap::CapRights;
+    match op {
+        HostOperation::EnableFips => (CAP_SYS_ADMIN, CapRights::ADMIN),
+        HostOperation::ReadAudit => (CAP_AUDIT_READ, CapRights::AUDIT_READ),
+        HostOperation::ConfigureAudit => (CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+        HostOperation::ReadTrace => (CAP_SYS_ADMIN, CapRights::TRACE_READ),
+        HostOperation::SetForeignAffinity => (CAP_SYS_NICE, CapRights::ADMIN),
+    }
+}
+
+fn authorize_host_operation(
+    op: HostOperation,
+    pid: ProcessId,
+    initial_ns: bool,
+    creds: Option<&Credentials>,
+    has_right: impl FnOnce(cap::CapRights) -> bool,
+) -> Result<HostAuthorization, HostAuthError> {
+    if !initial_ns {
+        return Err(HostAuthError::Denied);
+    }
+    let (bit, right) = host_operation_requirements(op);
+    let Some(creds) = creds else {
+        return Err(HostAuthError::Contended);
+    };
+    if !creds.has_cap(bit) && !has_right(right) {
+        return Err(HostAuthError::Denied);
+    }
+    // A read grant alone only permits redacted arguments. Keep the existing
+    // root-only restriction on full records and require audit control too.
+    Ok(HostAuthorization {
+        subject: audit::AuditSubject::new(pid as u32, creds.euid, creds.egid, None),
+        unredacted_args: op == HostOperation::ReadAudit
+            && creds.euid == 0
+            && creds.has_cap(CAP_AUDIT_CONTROL),
+    })
+}
+
+fn authorize_host_operation_allowed(
+    op: HostOperation,
+    initial_ns: bool,
+    creds: Option<&Credentials>,
+    has_right: impl FnOnce(cap::CapRights) -> bool,
+) -> Result<bool, HostAuthError> {
+    if !initial_ns {
+        return Ok(false);
+    }
+    let (bit, right) = host_operation_requirements(op);
+    if has_right(right) {
+        return Ok(true);
+    }
+    let Some(creds) = creds else {
+        return Err(HostAuthError::Contended);
+    };
+    Ok(creds.has_cap(bit))
+}
+
+/// Take one snapshot for permission, actor and redaction. Drop the PCB and
+/// credential guards before invoking any audit hook or copying to userspace.
+pub(crate) fn current_host_authorization(
+    op: HostOperation,
+) -> Result<HostAuthorization, HostAuthError> {
+    let pid = current_pid().ok_or(HostAuthError::MissingProcess)?;
+    let process = get_process(pid).ok_or(HostAuthError::MissingProcess)?;
+    let proc = process.lock();
+    let initial_ns = proc.user_ns.is_root();
+    if !initial_ns {
+        return Err(HostAuthError::Denied);
+    }
+    let creds = proc.try_credentials_read();
+    authorize_host_operation(op, pid, initial_ns, creds.as_deref(), |right| {
+        proc.has_cap_rights(right)
+    })
+}
+
+/// Boolean host-operation check that distinguishes missing process (`ESRCH`)
+/// and credential-writer contention (`EAGAIN`) from denial, while allowing
+/// initial-namespace native `CapRights` even under sibling credential updates.
+pub(crate) fn current_host_operation_check(op: HostOperation) -> Result<bool, HostAuthError> {
+    let pid = current_pid().ok_or(HostAuthError::MissingProcess)?;
+    let process = get_process(pid).ok_or(HostAuthError::MissingProcess)?;
+    let proc = process.lock();
+    let initial_ns = proc.user_ns.is_root();
+    if !initial_ns {
+        return Ok(false);
+    }
+    let (_, right) = host_operation_requirements(op);
+    if proc.has_cap_rights(right) {
+        return Ok(true);
+    }
+    let creds = proc.try_credentials_read();
+    authorize_host_operation_allowed(op, initial_ns, creds.as_deref(), |_| false)
+}
+
+pub fn current_host_operation_allowed(op: HostOperation) -> bool {
+    matches!(current_host_operation_check(op), Ok(true))
+}
+
+#[inline]
+fn audit_authorization_from_check(
+    check: Result<bool, HostAuthError>,
+) -> Result<(), audit::AuditError> {
+    match check {
+        Ok(true) => Ok(()),
+        Err(HostAuthError::Contended) => Err(audit::AuditError::Contended),
+        Ok(false) | Err(HostAuthError::Denied) | Err(HostAuthError::MissingProcess) => {
+            Err(audit::AuditError::AccessDenied)
+        }
+    }
+}
+
+/// Audit authorizer gate preserving transient credential-writer contention
+/// (`AuditError::Contended` -> `EAGAIN`) instead of collapsing it to `EPERM`.
+pub fn current_audit_authorization(op: HostOperation) -> Result<(), audit::AuditError> {
+    audit_authorization_from_check(current_host_operation_check(op))
+}
+
+/// Identity test only. A host-mapped euid of zero does not imply that any
+/// effective capability survived a privilege drop.
 #[inline]
 pub fn current_is_host_root() -> bool {
     current_host_euid() == Some(0)
@@ -24992,6 +25283,26 @@ mod thread_group_tests {
         let thread = pcb(2, 0);
         let usr1 = crate::signal::Signal::SIGUSR1;
         let usr2 = crate::signal::Signal::SIGUSR2;
+        // Install first. A concurrent non-leader must wait until the
+        // sibling state is committed before it can take its snapshot.
+        let group = Arc::clone(&leader.lock().thread_group);
+        {
+            let mut t = thread.lock();
+            t.tgid = 1;
+            t.thread_group = Arc::clone(&group);
+        }
+        group.join_locked();
+        assert!(leader.lock().thread_group.try_begin_seccomp_install());
+        assert!(!thread.lock().thread_group.try_begin_exec_drain());
+        {
+            let mut t = thread.lock();
+            t.seccomp_state
+                .add_filter(seccomp::strict_filter())
+                .unwrap();
+            t.seccomp_state.no_new_privs = true;
+        }
+        group.end_seccomp_install();
+        assert!(thread.lock().thread_group.try_begin_exec_drain());
         let (thread_files, state) = {
             let mut t = thread.lock();
             t.blocked = usr2.bit();
@@ -25076,7 +25387,14 @@ mod thread_group_tests {
         assert!(matches!(poll_exec_handoff(&leader), HandoffPoll::Pending));
 
         // Taking it installs the exec'ing thread's state and fd table.
+        // A sibling attempting TSYNC after the clone is refused both
+        // before and after the leader takes the handoff, up to guard drop.
+        assert!(!leader.lock().thread_group.try_begin_seccomp_install());
         let taken = take_exec_handoff(&leader).expect("pending handoff");
+        assert!(!leader.lock().thread_group.try_begin_seccomp_install());
+        group.end_exec_drain();
+        assert!(group.try_begin_seccomp_install());
+        group.end_seccomp_install();
         assert!(taken.elf_data.is_empty());
         assert_eq!(
             taken.exe_path.as_ref().map(|p| p.entry.as_str()),
@@ -25092,9 +25410,15 @@ mod thread_group_tests {
             assert_eq!(l.rlimits[0].rlim_cur, 77);
             // Bumped past both tasks' generations, never back (review F9).
             assert_eq!(l.seccomp_generation, 6);
+            assert!(l.seccomp_state.no_new_privs);
+            assert_eq!(
+                evaluate_seccomp_locked(&l, 57, &[0; 6]).action,
+                seccomp::SeccompAction::Kill
+            );
             assert!(Arc::ptr_eq(&l.files, &thread_files));
         }
         assert_eq!(thread_files.lock().owners(), 2);
+        assert_eq!(group.leave_locked(), 1);
     }
 
     #[test]
@@ -25124,6 +25448,8 @@ mod thread_group_tests {
             }
         };
         let group = Arc::clone(&leader.lock().thread_group);
+        assert!(group.try_begin_exec_drain());
+        assert!(!group.try_begin_seccomp_install());
         {
             let mut l = leader.lock();
             assert!(leader_accepts_exec_handoff(&l, 1, &group));
@@ -25154,6 +25480,10 @@ mod thread_group_tests {
             }
             other => panic!("expected the handoff back, got {:?}", other),
         }
+        // The interrupted publisher drops its claim on the abandoned path.
+        group.end_exec_drain();
+        assert!(group.try_begin_seccomp_install());
+        group.end_seccomp_install();
         assert!(leader.lock().exec_handoff.is_none());
         assert!(!leader_accepts_exec_handoff(&leader.lock(), 1, &group));
         // Exit has removed the handoff, but has yet to leave the live set.
@@ -26450,6 +26780,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let retarget_group: Option<(Arc<ThreadGroup>, u64)>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
+        let exit_fs_handle: Option<Arc<crate::fs_context::FsContextHandle>>;
+        let exit_fs_state: Option<crate::fs_context::FsContextState>;
         let exit_seccomp: SeccompState;
         let exit_rt_sigqueue: crate::signal::RtSigQueue;
         let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
@@ -26475,6 +26807,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_session_keyring: i32;
         // Removed mmap_snapshot (allocation-free validation)
 
+        let detached_fs_sentinel = detached_zombie_fs_preallocated();
         {
             let mut proc = process.lock();
             tgid = proc.tgid;
@@ -26498,6 +26831,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 let files = Arc::clone(&proc.files);
                 release_files_owner_locked_for_exit(&proc, &files)
             };
+            // POSIX exit_fs semantics: detach shared `FsContextHandle` (CLONE_FS,
+            // threads, exec handoffs) and drop private directory bindings before
+            // publishing Zombie / waking vfork parents so unreaped zombies never
+            // keep `Arc::strong_count(&parent.fs) > 1` or pin mounts.
+            (exit_fs_handle, exit_fs_state) =
+                release_fs_on_exit_locked(&mut proc, detached_fs_sentinel);
         }
         // A perf descriptor can wait for the current thread's own step.
         // Release it first, then run all potentially sleeping destructors
@@ -26512,6 +26851,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
         drop(handoff_fds);
         drop(exit_fds);
+        drop(exit_fs_handle);
+        drop(exit_fs_state);
         {
             let mut proc = process.lock();
             // G7 (review D3): group signals this task claimed but never
@@ -27879,6 +28220,62 @@ fn detached_zombie_mm() -> Option<Arc<MmLock>> {
     }
     let fresh = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).ok()?;
     Some(Arc::clone(DETACHED_ZOMBIE_MM.call_once(|| fresh)))
+}
+
+static DETACHED_ZOMBIE_FS: spin::Once<Arc<crate::fs_context::FsContextHandle>> = spin::Once::new();
+
+fn ensure_detached_zombie_fs() -> Result<Arc<crate::fs_context::FsContextHandle>, ()> {
+    if let Some(fs) = DETACHED_ZOMBIE_FS.get() {
+        return Ok(Arc::clone(fs));
+    }
+    let fresh = Arc::try_new(crate::fs_context::FsContextHandle::new(
+        crate::fs_context::FsContextState::empty(),
+        0o022,
+    ))
+    .map_err(|_| ())?;
+    Ok(Arc::clone(DETACHED_ZOMBIE_FS.call_once(|| fresh)))
+}
+
+/// Strictly allocation-free accessor used by `terminate_process()`.
+/// Every PCB constructor (`Process::new` / `Process::try_new_with_parts`) and
+/// `process::init()` guarantee `DETACHED_ZOMBIE_FS` is already populated.
+fn detached_zombie_fs_preallocated() -> Arc<crate::fs_context::FsContextHandle> {
+    Arc::clone(
+        DETACHED_ZOMBIE_FS
+            .get()
+            .expect("detached zombie fs sentinel initialized before PCB creation"),
+    )
+}
+
+fn release_fs_on_exit_locked(
+    proc: &mut Process,
+    sentinel: Arc<crate::fs_context::FsContextHandle>,
+) -> (
+    Option<Arc<crate::fs_context::FsContextHandle>>,
+    Option<crate::fs_context::FsContextState>,
+) {
+    if Arc::strong_count(&proc.fs) > 1 {
+        (Some(core::mem::replace(&mut proc.fs, sentinel)), None)
+    } else {
+        // Keep private `Arc<FsContextHandle>` intact so `try_recycle_reaped_pcb`
+        // can still prove unique ownership via `Arc::get_mut`, while releasing
+        // any retained root/cwd directory handles immediately on exit.
+        (
+            None,
+            Some(proc.fs.replace(crate::fs_context::FsContextState::empty())),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn release_fs_on_exit_for_test(process: &ProcessArc) {
+    let sentinel = detached_zombie_fs_preallocated();
+    let (old_handle, old_state) = {
+        let mut proc = process.lock();
+        release_fs_on_exit_locked(&mut proc, sentinel)
+    };
+    drop(old_handle);
+    drop(old_state);
 }
 
 /// N4: Atomically swap `proc.memory_space`/`user_memory_space` (and optionally
@@ -30062,12 +30459,6 @@ fn handle_namespace_init_death(
         if membership.ns.is_init(dying_pid) {
             // mark_shutting_down latches once: only the first init-death cascades.
             if membership.ns.mark_shutting_down() {
-                // Mark the whole descendant subtree shutting-down up
-                // front so a member joining a nested namespace mid-cascade is never
-                // adopted as a reaper by reparent_orphans (which skips is_shutting_down
-                // namespaces).
-                membership.ns.mark_descendants_shutting_down();
-
                 // Gate to prevent leaking namespace IDs + PIDs.
                 kprintln!(
                     "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
@@ -30075,40 +30466,13 @@ fn handle_namespace_init_death(
                     dying_pid
                 );
 
-                // Fallible enumeration — an OOM here must not panic and
-                // abandon teardown; log and skip the cascade (logged leak) instead.
-                let victims = match crate::pid_namespace::get_cascade_kill_pids_fallible(
-                    &membership.ns,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        klog_force!(
-                            "R171-S: cascade enumeration OOM for ns {} (init {}); members left un-cascaded (logged leak)",
-                            membership.ns.id().raw(),
-                            dying_pid
-                        );
-                        break;
-                    }
-                };
-
-                if !victims.is_empty() {
-                    // Gate namespace cascade logging.
-                    kprintln!(
-                        "[PID NS] Sending SIGKILL to {} processes in namespace {}",
-                        victims.len(),
-                        membership.ns.id().raw()
-                    );
-
-                    for victim_pid in victims {
-                        if victim_pid == dying_pid {
-                            continue;
-                        }
-                        // Deferred, no-return-free kill for EVERY victim
-                        // (including the current task, which is merely deferred — never
-                        // self-halted from inside this teardown).
+                // The latch excludes further publications in the whole
+                // subtree. Post deferred exits only after releasing map locks.
+                membership
+                    .ns
+                    .for_each_shutdown_victim(dying_pid, |victim_pid| {
                         force_remote_kill(victim_pid, sigkill_code, &membership.ns);
-                    }
-                }
+                    });
             }
             // Only one namespace can have this process as init
             // (processes are init only in their owning namespace)
@@ -30137,15 +30501,23 @@ fn force_remote_kill(
     };
     let post = {
         let mut proc = arc.lock();
-        // The namespace member list contains reusable numeric PIDs. Revalidate
-        // membership against the resolved PCB under the same guard that posts
-        // the fatal request, so PID recycling cannot kill an unrelated task.
-        if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
-            return;
-        }
-        request_process_exit_locked(&mut proc, exit_code, crate::get_ticks())
+        request_namespace_exit_locked(&mut proc, shutting_namespace, exit_code, crate::get_ticks())
     };
     let _ = finish_process_exit_request(post);
+}
+
+/// A detached task's PID may already refer to a different process. Match
+/// membership under the guard that posts the exit to the resolved PCB.
+pub(crate) fn request_namespace_exit_locked(
+    proc: &mut Process,
+    shutting_namespace: &crate::pid_namespace::PidNamespaceArc,
+    exit_code: i32,
+    now: u64,
+) -> FatalExitPost {
+    if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
+        return FatalExitPost::None;
+    }
+    request_process_exit_locked(proc, exit_code, now)
 }
 
 /// G8: claim zombie `pid` for one waiter; false when another waiter of

@@ -290,6 +290,8 @@ pub use socket::{
 };
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;
+#[cfg(feature = "host_harness")]
+pub use uring_security::LandlockLayer;
 pub(crate) use uring_security::{detach_xdp_for_ifindex, drain_xdp_for_netns};
 pub use uring_security::{
     has_active_landlock_fs_domains, perf_on_pmu_overflow_sample, perf_on_timer_tick_sample,

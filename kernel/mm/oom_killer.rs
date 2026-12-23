@@ -408,6 +408,10 @@ fn act_on_selection(
 /// Calculate OOM score for a process
 /// Higher score = more likely to be killed
 pub fn score_process(info: &OomProcessInfo) -> i64 {
+    score_for_capacity(info, buddy_allocator::managed_page_count())
+}
+
+fn score_for_capacity(info: &OomProcessInfo, total_pages: usize) -> i64 {
     // Immune tasks (oom_score_adj <= -1000)
     if info.oom_score_adj <= -1000 {
         return i64::MIN;
@@ -425,17 +429,14 @@ pub fn score_process(info: &OomProcessInfo) -> i64 {
         return i64::MIN;
     }
 
-    // Base score is RSS * 100
-    let mut score = (info.rss_pages as i64).saturating_mul(100);
-
-    // Add oom_score_adj directly
-    score = score.saturating_add(info.oom_score_adj as i64);
-
-    // Higher nice (more positive) should be killed first
-    let nice_penalty = info.nice.clamp(-20, 19) as i64 * 10;
-    score = score.saturating_add(nice_penalty);
-
-    score
+    // Express the score in thousandths of a page. Each adjustment point
+    // shifts the score by 1/1000 of managed RAM, even on small machines.
+    // Before allocator publication only RSS and the nice tie-breaker apply.
+    // Widen before multiplying, then reserve i64::MIN for immune tasks.
+    let rss = i128::from(info.rss_pages) * 1000;
+    let adj = i128::from(info.oom_score_adj.clamp(-999, 1000)) * total_pages as i128;
+    let nice = i128::from(info.nice.clamp(-20, 19));
+    (rss + adj + nice).clamp(i128::from(i64::MIN) + 1, i128::from(i64::MAX)) as i64
 }
 
 /// Emit audit event for OOM kill
@@ -681,7 +682,51 @@ mod tests {
 
         let mut adjusted = base;
         adjusted.oom_score_adj = 100;
-        assert!(score_process(&adjusted) > score_process(&base));
+        const ONE_GIB: usize = 1024 * 1024 * 1024 / 4096;
+        let rank = |info: &OomProcessInfo| super::score_for_capacity(info, ONE_GIB);
+        assert!(rank(&adjusted) > rank(&base));
+        let large = OomProcessInfo {
+            rss_pages: 400 * 256,
+            oom_score_adj: -900,
+            ..base
+        };
+        let small = OomProcessInfo {
+            rss_pages: 50 * 256,
+            ..base
+        };
+        assert!(rank(&large) < rank(&small));
+        assert!(
+            rank(&OomProcessInfo {
+                oom_score_adj: 0,
+                ..large
+            }) > rank(&small)
+        );
+        assert_eq!(
+            super::score_for_capacity(&adjusted, 512) - super::score_for_capacity(&base, 512),
+            512 * 100
+        );
+        assert_eq!(
+            super::score_for_capacity(
+                &OomProcessInfo {
+                    rss_pages: u64::MAX,
+                    oom_score_adj: 1000,
+                    ..base
+                },
+                usize::MAX
+            ),
+            i64::MAX
+        );
+        assert_eq!(
+            super::score_for_capacity(
+                &OomProcessInfo {
+                    rss_pages: 0,
+                    oom_score_adj: -999,
+                    ..base
+                },
+                usize::MAX
+            ),
+            i64::MIN + 1
+        );
 
         let mut nicer = base;
         nicer.nice = 1;

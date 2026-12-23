@@ -37,14 +37,12 @@ const _: () = assert!(
 const _: () = assert!(VIRTIO_VSOCK_MMIO_VIRT_BASE + 0x0010_0000 <= XHCI_MMIO_VIRT_BASE);
 const _: () = assert!(XHCI_MMIO_VIRT_BASE + XHCI_MMIO_VIRT_SIZE as u64 <= 0xFFFF_FFFF_6400_0000);
 
-/// Return `true` only when raw guest-physical PCI bus-master DMA is permitted by
-/// the active DMA-isolation policy. When `iommu_required` is set or VT-d DMA
-/// translation is active (`iommu::is_enabled()`), PCI drivers that do not yet
-/// attach a per-device IOMMU domain / IOVA mapping must fail closed rather than
-/// enabling bus mastering or programming raw physical DMA addresses.
+/// These drivers program guest physical addresses directly. Legacy is also
+/// the initial DMA gate state, so require a completed probe in addition to
+/// the absence of translation hooks. A failed probe never grants raw DMA.
 #[inline]
-fn raw_pci_dma_permitted(iommu_required: bool) -> bool {
-    !iommu_required && !iommu::is_enabled()
+pub(super) fn raw_pci_dma_permitted(iommu_required: bool) -> bool {
+    !iommu_required && iommu::init_done() && mm::dma::is_iommu_legacy()
 }
 
 /// Allocate one zeroed 4 KiB DMA-accessible physical frame and return `(phys, virt)`.
