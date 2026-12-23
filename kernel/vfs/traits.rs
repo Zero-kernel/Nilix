@@ -1063,6 +1063,32 @@ const MAX_SHARED_OFFSET_REFS: usize = isize::MAX as usize;
 /// Cold/special-endpoint fields for an open file description, allocated lazily
 /// only for special devices (FIFO, PTY, TUN/TAP, FUSE, evdev, loop, `/dev/fd`
 /// reopened peers), `O_PATH`/Landlock parent capture, or deferred `O_TRUNC`
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedLeafName {
+    bytes: [u8; 255],
+    len: u8,
+}
+
+impl PinnedLeafName {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        let leaf = path.trim_end_matches('/').rsplit('/').next()?;
+        if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.len() > 255 {
+            return None;
+        }
+        let mut bytes = [0u8; 255];
+        bytes[..leaf.len()].copy_from_slice(leaf.as_bytes());
+        Some(Self {
+            bytes,
+            len: leaf.len() as u8,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(&self.bytes[..self.len as usize]).ok()
+    }
+}
+
 /// contexts. Regular file opens keep `SharedFileOffsetInner::extra == None`.
 struct SharedFileExtra {
     fifo_end: Option<crate::ramfs::FifoEnd>,
@@ -1074,6 +1100,7 @@ struct SharedFileExtra {
     loop_open: Option<crate::loopdev::LoopOpenGuard>,
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
+    parent_leaf: Option<PinnedLeafName>,
     pending_context: spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
     charge: MaybeUninit<HeapCharge>,
 }
@@ -1105,6 +1132,7 @@ impl OwnedSharedFileExtra {
             loop_open: None,
             endpoint_peer: None,
             parent_dir: None,
+            parent_leaf: None,
             pending_context: spin::Mutex::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -1635,6 +1663,18 @@ impl SharedFileOffset {
     #[inline]
     pub(crate) fn parent_dir(&self) -> Option<&Arc<dyn Inode>> {
         self.extra().and_then(|e| e.parent_dir.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn parent_leaf(&self) -> Option<&str> {
+        self.extra()
+            .and_then(|e| e.parent_leaf.as_ref())
+            .and_then(PinnedLeafName::as_str)
+    }
+
+    #[inline]
+    fn parent_leaf_raw(&self) -> Option<PinnedLeafName> {
+        self.extra().and_then(|e| e.parent_leaf)
     }
 
     #[inline]
@@ -2200,6 +2240,16 @@ impl PreparedFileHandle {
         Ok(self)
     }
 
+    pub(crate) fn try_with_parent_leaf(
+        mut self,
+        leaf: Option<PinnedLeafName>,
+    ) -> Result<Self, FsError> {
+        if let Some(leaf) = leaf {
+            self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn with_writer_guard(
         mut self,
         writer_guard: Option<crate::path::MountWriterGuard>,
@@ -2363,9 +2413,12 @@ impl PreparedFileHandle {
         }
         self.owner = Some(owner);
         if let Some(parent) = src.offset.parent_dir().cloned() {
-            self.ensure_extra()?.parent_dir = Some(parent);
+            let extra = self.ensure_extra()?;
+            extra.parent_dir = Some(parent);
+            extra.parent_leaf = src.offset.parent_leaf_raw();
         } else if let Some(ref mut extra) = self.extra {
             extra.as_mut().parent_dir = None;
+            extra.as_mut().parent_leaf = None;
         }
         Ok(self)
     }
@@ -2690,6 +2743,11 @@ impl FileHandle {
     #[inline(always)]
     pub(crate) fn pinned_parent(&self) -> Option<&Arc<dyn Inode>> {
         self.offset.parent_dir()
+    }
+
+    #[inline(always)]
+    pub(crate) fn pinned_leaf(&self) -> Option<&str> {
+        self.offset.parent_leaf()
     }
 
     #[inline(always)]

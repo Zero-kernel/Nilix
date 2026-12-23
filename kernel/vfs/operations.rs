@@ -910,7 +910,8 @@ impl Vfs {
             return Ok(None);
         }
         let mut offset = 0usize;
-        for _ in 0..4096 {
+        let max_entries = if blocking { 4096 } else { usize::MAX };
+        for _ in 0..max_entries {
             let step = locks.with_released_if(blocking, || dir_inode.readdir(offset))?;
             let Some((next_off, entry)) = step else {
                 break;
@@ -1017,16 +1018,49 @@ impl Vfs {
         if target.inode.stat()?.nlink != 1 {
             return Err(FsError::NotFound);
         }
+        let (lookup_mount, lookup_target) = if target.inode.ino() == target.mount.root_inode().ino()
+        {
+            if let (Some(edge), Some(covered)) =
+                (target.mount.parent.as_ref(), target.mount.covered.as_ref())
+            {
+                (edge.target().clone(), covered.clone())
+            } else {
+                (target.mount.clone(), target.inode.clone())
+            }
+        } else {
+            (target.mount.clone(), target.inode.clone())
+        };
+        if lookup_mount.fs.is_userspace_blocking() || lookup_mount.is_detached() {
+            return Err(FsError::NotSupported);
+        }
         let parent = ResolvedPath {
-            mount: target.mount.clone(),
+            mount: lookup_mount,
             inode: parent.clone(),
             epoch: locks.view().epoch,
         };
-        let leaf =
-            Self::find_entry_name_in_dir(&parent.mount, &parent.inode, &target.inode, &mut locks)?
-                .ok_or(FsError::NotFound)?;
+        let verified_hint = handle.pinned_leaf().and_then(|hint| {
+            let resolved = parent.mount.fs.lookup(&parent.inode, hint).ok()?;
+            if resolved.fs_id() == lookup_target.fs_id() && resolved.ino() == lookup_target.ino() {
+                Some(hint)
+            } else {
+                None
+            }
+        });
+        let found_leaf;
+        let leaf: &str = if let Some(hint) = verified_hint {
+            hint
+        } else {
+            found_leaf = Self::find_entry_name_in_dir(
+                &parent.mount,
+                &parent.inode,
+                &lookup_target,
+                &mut locks,
+            )?
+            .ok_or(FsError::NotFound)?;
+            found_leaf.as_str()
+        };
         let root = path::handle_path(&context.fs.root, locks.view())?;
-        let name = path::render_entry_locks(&parent, &leaf, &root, &mut locks)?;
+        let name = path::render_entry_locks(&parent, leaf, &root, &mut locks)?;
         drop(locks);
         Ok(lsm::hash_ima_path(&name))
     }
@@ -5255,6 +5289,7 @@ impl Vfs {
         event_seq: u64,
     ) -> Result<Option<(FileDescriptor, u64, u64)>, FsError> {
         if !lsm::is_permissive_noop()
+            || lsm::ima_mode() != lsm::ImaMode::Disabled
             || Self::parse_dev_fd_number(name).is_some()
             || kernel_core::fs_notify::has_active_watches()
             || kernel_core::syscall::has_active_landlock_fs_domains()
@@ -5390,6 +5425,7 @@ impl Vfs {
         event_seq: u64,
     ) -> Result<Option<FileDescriptor>, FsError> {
         if !lsm::is_permissive_noop()
+            || lsm::ima_mode() != lsm::ImaMode::Disabled
             || kernel_core::fs_notify::has_active_watches()
             || kernel_core::syscall::has_active_landlock_fs_domains()
         {
@@ -7188,9 +7224,13 @@ impl Vfs {
                     } else {
                         None
                     };
+                let open_leaf = fast_parent_dir
+                    .as_ref()
+                    .and_then(|_| crate::traits::PinnedLeafName::from_path(name));
                 let prepared = prepared
                     .with_writer_guard(writer_guard)
-                    .try_with_parent_dir(fast_parent_dir)?;
+                    .try_with_parent_dir(fast_parent_dir)?
+                    .try_with_parent_leaf(open_leaf)?;
                 let need_open_context = (flags.is_truncate() && flags.is_writable())
                     || resolved
                         .inode
@@ -7718,10 +7758,14 @@ impl Vfs {
             None
         };
         Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
+        let open_leaf = open_parent_dir
+            .as_ref()
+            .and_then(|_| crate::traits::PinnedLeafName::from_path(name));
         let prepared = prepared
             .with_writer_guard(writer_guard)
             .with_landlock_allow_truncate(landlock_allow_truncate)
-            .try_with_parent_dir(open_parent_dir)?;
+            .try_with_parent_dir(open_parent_dir)?
+            .try_with_parent_leaf(open_leaf)?;
         let need_open_context = (flags.is_truncate() && flags.is_writable())
             || resolved
                 .inode
@@ -10486,6 +10530,11 @@ impl Vfs {
                     Some(h) => Some(h.resolved_path(locks.view())?),
                     None => None,
                 };
+                let capture_parent = lsm::ima_mode() != lsm::ImaMode::Disabled
+                    || context
+                        .landlock_domain
+                        .as_deref()
+                        .is_some_and(|d| d.has_fs_restrictions());
                 let (resolution, parent) = path::resolve_at_with_parent_opt_locks(
                     &context,
                     locks,
@@ -10494,7 +10543,7 @@ impl Vfs {
                     ResolveFlags::empty(),
                     final_link,
                     false,
-                    false,
+                    capture_parent,
                 )?;
                 match resolution {
                     Resolution::Found(r) => Ok((r, parent.map(|p| p.inode))),
@@ -17720,6 +17769,213 @@ mod tests {
         assert!(!handle.inode.is_write_denied());
         vfs.unlink_trusted("/real/dir/target", Some(false)).unwrap();
         assert!(vfs.mmap_ima_identity(handle, &root_ctx).is_err());
+
+        // Large directory (> 4096 sibling entries): `mmap_ima_identity` must
+        // succeed via the pinned leaf hint AND via fallback scan past entry
+        // 4096 after an in-directory rename.
+        struct LargeDirFileInode {
+            fs_id: u64,
+        }
+        impl Inode for LargeDirFileInode {
+            fn ino(&self) -> u64 {
+                5002
+            }
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    dev: self.fs_id,
+                    ino: 5002,
+                    mode: FileMode::regular(0o755),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: 0,
+                    blksize: 4096,
+                    blocks: 0,
+                    atime: crate::TimeSpec::default(),
+                    mtime: crate::TimeSpec::default(),
+                    ctime: crate::TimeSpec::default(),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct LargeDirRootInode {
+            fs_id: u64,
+            renamed: Arc<core::sync::atomic::AtomicBool>,
+        }
+        impl Inode for LargeDirRootInode {
+            fn ino(&self) -> u64 {
+                1
+            }
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn is_dir(&self) -> bool {
+                true
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    dev: self.fs_id,
+                    ino: 1,
+                    mode: FileMode::directory(0o755),
+                    nlink: 2,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: 0,
+                    blksize: 4096,
+                    blocks: 0,
+                    atime: crate::TimeSpec::default(),
+                    mtime: crate::TimeSpec::default(),
+                    ctime: crate::TimeSpec::default(),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, false))
+            }
+            fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+                if offset == 0 {
+                    return Ok(Some((
+                        1,
+                        DirEntry {
+                            name: String::from("."),
+                            ino: 1,
+                            file_type: FileType::Directory,
+                        },
+                    )));
+                }
+                if offset == 1 {
+                    return Ok(Some((
+                        2,
+                        DirEntry {
+                            name: String::from(".."),
+                            ino: 1,
+                            file_type: FileType::Directory,
+                        },
+                    )));
+                }
+                if offset < 5002 {
+                    return Ok(Some((
+                        offset + 1,
+                        DirEntry {
+                            name: alloc::format!("e{:04}", offset - 2),
+                            ino: offset as u64,
+                            file_type: FileType::Regular,
+                        },
+                    )));
+                }
+                if offset == 5002 {
+                    let leaf = if self.renamed.load(core::sync::atomic::Ordering::Acquire) {
+                        "z_target_renamed"
+                    } else {
+                        "z_target_after_4096"
+                    };
+                    return Ok(Some((
+                        5003,
+                        DirEntry {
+                            name: String::from(leaf),
+                            ino: 5002,
+                            file_type: FileType::Regular,
+                        },
+                    )));
+                }
+                Ok(None)
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct LargeDirFs {
+            fs_id: u64,
+            root: Arc<LargeDirRootInode>,
+            file: Arc<LargeDirFileInode>,
+            renamed: Arc<core::sync::atomic::AtomicBool>,
+        }
+        impl FileSystem for LargeDirFs {
+            fn fs_id(&self) -> u64 {
+                self.fs_id
+            }
+            fn fs_type(&self) -> &'static str {
+                "largedir_test"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.root.clone()
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                if parent.ino() != 1 {
+                    return Err(FsError::NotDir);
+                }
+                let live = if self.renamed.load(core::sync::atomic::Ordering::Acquire) {
+                    "z_target_renamed"
+                } else {
+                    "z_target_after_4096"
+                };
+                if name == live {
+                    Ok(self.file.clone())
+                } else {
+                    Err(FsError::NotFound)
+                }
+            }
+        }
+        let renamed = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let large_fs_id = 0x5450_0001u64;
+        let large_fs: Arc<dyn FileSystem> = Arc::new(LargeDirFs {
+            fs_id: large_fs_id,
+            root: Arc::new(LargeDirRootInode {
+                fs_id: large_fs_id,
+                renamed: renamed.clone(),
+            }),
+            file: Arc::new(LargeDirFileInode { fs_id: large_fs_id }),
+            renamed: renamed.clone(),
+        });
+        vfs.create_trusted("/bigdir", FileMode::directory(0o755))
+            .unwrap();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/bigdir", large_fs)
+            .unwrap();
+        let big_file = vfs
+            .open_trusted(
+                "/bigdir/z_target_after_4096",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+            )
+            .unwrap();
+        let big_handle = big_file.as_any().downcast_ref::<FileHandle>().unwrap();
+        assert_eq!(big_handle.pinned_leaf(), Some("z_target_after_4096"));
+        assert_eq!(
+            vfs.mmap_ima_identity(big_handle, &root_ctx),
+            Ok(lsm::hash_ima_path("/bigdir/z_target_after_4096"))
+        );
+        renamed.store(true, core::sync::atomic::Ordering::Release);
+        assert_eq!(
+            vfs.mmap_ima_identity(big_handle, &root_ctx),
+            Ok(lsm::hash_ima_path("/bigdir/z_target_renamed"))
+        );
     }
 
     #[test]

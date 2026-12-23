@@ -5954,11 +5954,12 @@ impl MappingAppraisals {
     }
 
     fn permits_region(&self, fr: &crate::process::FileMmapRegion, entry: MmapEntry) -> bool {
-        // Appraising the file does not authenticate a resident private copy.
-        // Require either a fresh population or a continuously held exec pin.
+        // Appraising the file does not authenticate a resident copy.
+        // Require either a live shared page-cache mapping (`shared_pages`),
+        // a fresh unfaulted population, or a continuously held exec pin.
         self.allows(&fr.backing)
             && (self.mode != lsm::ImaMode::Enforce
-                || entry.is_shared()
+                || (entry.is_shared() && fr.shared_pages.is_some())
                 || entry.is_prot_none()
                 || entry.is_unfaulted()
                 || (entry.prot_exec() && fr.ima_pin.is_some()))
@@ -6572,7 +6573,7 @@ pub(super) fn sys_mmap(
             };
             let committed_entry = MmapEntry::from_len_flags(
                 length_aligned,
-                prot_flags | MMAP_REGION_FLAG_FILE | mlock_bit,
+                prot_flags | MMAP_REGION_FLAG_FILE | MMAP_REGION_FLAG_UNFAULTED | mlock_bit,
             );
             debug_validate_mmap_entry(committed_entry);
             if mm.mmap_regions.try_insert(base, committed_entry).is_err() {
@@ -7049,6 +7050,12 @@ pub(super) fn sys_mmap(
     // over-count-safe / never-under-count direction — it cannot bypass memory.max.
     // Store protection bits so procfs /proc/[pid]/maps shows accurate perms.
     let prot_flags = mmap_prot_to_flags(prot);
+    let is_demand_shared_file = is_file
+        && is_shared
+        && shared_file_pages.is_none()
+        && file_region
+            .as_ref()
+            .is_some_and(|fr| fr.backing.mmio_phys_range().is_none());
     let committed_len_with_flags = MmapEntry::from_len_flags(
         length_aligned,
         prot_flags
@@ -7058,6 +7065,11 @@ pub(super) fn sys_mmap(
                 0
             }
             | if is_file { MMAP_REGION_FLAG_FILE } else { 0 }
+            | if is_demand_shared_file {
+                MMAP_REGION_FLAG_UNFAULTED
+            } else {
+                0
+            }
             | if lock_future {
                 MMAP_REGION_FLAG_MLOCKED
             } else {
@@ -7394,7 +7406,9 @@ fn sys_munmap_impl(
         // Removing and uncharging here skips PT_LOCK, page-table walk, and TLB
         // shootdown completely while remaining linearizable with concurrent #PF.
         if (committed_flags & MMAP_REGION_FLAG_UNFAULTED) != 0
-            && (committed_flags & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED)) == 0
+            && (committed_flags
+                & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
+                == 0
         {
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             let uffd_removed = if was_present {
@@ -9720,12 +9734,19 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 match mm.mmap_regions.get(&region_base).copied() {
                     Some(old) if old.is_pending_mprotect() => {
                         // Entry present with our transient flag — commit.
-                        // Clear PROT_NONE + old prot bits + transient mprotect flag
-                        // + UNFAULTED (Eager Path A materialized real PTEs/frames).
+                        // Clear PROT_NONE + old prot bits + transient mprotect flag,
+                        // keeping UNFAULTED only when `demand_file` deferred PTE installation.
                         let preserved =
                             old.committed_flags_excluding_prot() & !MMAP_REGION_FLAG_UNFAULTED;
-                        let new_entry =
-                            MmapEntry::from_len_flags(region_len, preserved | new_prot_flags);
+                        let unfaulted_bit = if demand_file {
+                            MMAP_REGION_FLAG_UNFAULTED
+                        } else {
+                            0
+                        };
+                        let new_entry = MmapEntry::from_len_flags(
+                            region_len,
+                            preserved | new_prot_flags | unfaulted_bit,
+                        );
                         // next-phase #11: `region_base` is present (matched just
                         // above under this same lock hold), so replace in place —
                         // get_mut cannot allocate, keeping this commit infallible.
