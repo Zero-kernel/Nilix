@@ -1027,7 +1027,7 @@ pub(super) fn sys_prctl(
             if let Some(e) = inner_err {
                 return Err(e);
             }
-            crate::process::bump_syscall_slow_event_seq();
+            crate::process::bump_current_task_slow_event_seq();
             Ok(0)
         }
         PR_SET_CHILD_SUBREAPER => {
@@ -1090,7 +1090,7 @@ pub(super) fn sys_prctl(
                     if let Some(e) = inner_err {
                         return Err(e);
                     }
-                    crate::process::bump_syscall_slow_event_seq();
+                    crate::process::bump_current_task_slow_event_seq();
                     Ok(0)
                 }
                 _ => Err(SyscallError::EINVAL),
@@ -1176,9 +1176,9 @@ pub(super) fn sys_prctl(
             crate::process::with_process_ref(pid, |proc_arc| {
                 let mut proc = proc_arc.lock();
                 proc.name = new_name;
+                proc.bump_task_slow_event_seq();
             })
             .ok_or(SyscallError::ESRCH)?;
-            crate::process::bump_syscall_slow_event_seq();
             Ok(0)
         }
         PR_GET_NAME => {

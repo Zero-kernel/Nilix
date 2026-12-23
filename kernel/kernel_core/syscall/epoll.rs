@@ -1290,7 +1290,7 @@ fn epoll_pwait_common(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = mask;
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(true);
             let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
@@ -1310,11 +1310,11 @@ fn epoll_pwait_common(
                 && crate::signal::has_deliverable_signal_locked(&p)
             {
                 p.poll_restore_blocked = Some(old);
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 None
             } else {
                 p.blocked = old;
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 if p.thread_group.members() > 1 {
                     let released = p.recalc_shared_signals_mask(false);
                     (released != 0).then(|| (Arc::clone(&p.thread_group), released))

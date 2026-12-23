@@ -145,6 +145,7 @@ pub fn can_fast_voluntary_yield_noop(cpu: usize) -> bool {
 pub fn syscall_return_is_idle() -> bool {
     let per_cpu = current_cpu();
     cpu_local::deferred_work_bits_raw() == 0
+        && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -158,6 +159,7 @@ pub fn syscall_return_is_idle_gs_fast() -> bool {
         return false;
     };
     cpu_local::deferred_work_bits_raw() == 0
+        && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -525,7 +527,9 @@ pub fn on_scheduler_tick() {
     // This not only marks quiescent state but also tries to advance
     // COMPLETED_EPOCH, enabling callback progress on idle CPUs.
     crate::rcu::rcu_timer_tick();
-    notify_deferred_work(DEFERRED_BIT_PERIODIC_TICK);
+    // Arm THIS CPU's local periodic-tick flag rather than bouncing global
+    // `GLOBAL_SYSCALL_BLOCKERS` across all CPUs at 1 kHz per core.
+    current_cpu().set_periodic_tick_pending();
 }
 
 /// Fast syscall-return deferred-work and reschedule check.
@@ -539,6 +543,7 @@ pub fn on_scheduler_tick() {
 pub fn reschedule_if_needed_syscall_return() {
     let per_cpu = current_cpu();
     if cpu_local::deferred_work_bits_raw() == 0
+        && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -679,13 +684,16 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // producer that publishes after this `fetch_and` re-arms its bit for the
     // next pass. `post_drain.is_some()` (RF180-54 AP boot barrier) always runs
     // every softirq vector synchronously inline before `post_drain()`.
+    let local_periodic = current_cpu().take_periodic_tick_pending();
     let claimed_bits = cpu_local::claim_deferred_work_bits(DEFERRED_WORK_CLEAR_MASK);
     // Service the claimed batch with IRQs enabled before inline softirq:
     // job control may park the claimant there for an arbitrary duration.
     if claimed_bits & DEFERRED_BIT_IPC_RETIREMENT != 0 {
         crate::ipc_namespace::drain_ipc_retirements();
     }
-    if claimed_bits & (DEFERRED_BIT_ORPHAN_DISPATCH | DEFERRED_BIT_PERIODIC_TICK) != 0 {
+    if local_periodic
+        || (claimed_bits & (DEFERRED_BIT_ORPHAN_DISPATCH | DEFERRED_BIT_PERIODIC_TICK)) != 0
+    {
         if let Some(dispatch) = ORPHAN_DISPATCH.get() {
             dispatch();
         }
@@ -697,7 +705,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         let _ = crate::softirq::do_softirq_sync_all_for_boot_barrier();
     } else {
         use crate::softirq::SoftirqVec;
-        let periodic = (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0;
+        let periodic = local_periodic || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0;
         let mut softirq_mask = 0u32;
         if periodic || (claimed_bits & DEFERRED_BIT_SOFT_PROGRESS) != 0 {
             softirq_mask |= SoftirqVec::Hi.bit();

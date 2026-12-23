@@ -914,7 +914,9 @@ pub fn try_dispatch_tier0_leaf(
     // checking `verify_seqlock`, `slow_event_seq`, and `per_cpu` flags ONCE here
     // (after the tag dispatch) keeps live register pressure low (zero spills).
     if !slot.verify_seqlock()
-        || cpu_local::syscall_slow_event_seq() != slot.event_seq
+        || cpu_local::syscall_slow_event_seq_on_cpu(per_cpu) != slot.event_seq
+        || per_cpu.has_periodic_tick_pending()
+        || per_cpu.has_syscall_iretq_pending()
         || per_cpu
             .need_resched
             .load(core::sync::atomic::Ordering::Acquire)
@@ -6018,7 +6020,8 @@ fn try_dispatch_tier1_leaf(
         // SAFETY: `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` verified above guarantees
         // `IdentityMethod::GsBase` is permanently active on this CPU.
         && unsafe { cpu_local::try_current_cpu_id_and_data_gs_unchecked() }.is_some_and(|(_, p)| {
-            !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
+            !p.has_periodic_tick_pending()
+                && !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
                 && p.sched_pending_flags
                     .load(core::sync::atomic::Ordering::Acquire)
                     == 0

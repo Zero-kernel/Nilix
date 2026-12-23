@@ -8228,6 +8228,19 @@ impl ThreadGroup {
         self.id.load(Ordering::Acquire)
     }
 
+    /// Cache-line-isolated slow-event sequence bucket for this thread group.
+    #[inline]
+    pub fn slow_event_slot(&self) -> u16 {
+        ((self.id() as usize) & (cpu_local::TG_SLOW_EVENT_SLOTS - 1)) as u16
+    }
+
+    /// Invalidate syscall fast-path caches for tasks belonging to this thread
+    /// group without touching global `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`.
+    #[inline]
+    pub fn bump_slow_event_seq(&self) {
+        cpu_local::bump_tg_syscall_slow_event_seq(self.slow_event_slot());
+    }
+
     /// Reset a uniquely owned `ThreadGroup` (whose `heap_owner` has zero live
     /// charges and `strong_count == 1`) back to clean single-member birth state
     /// before parking its PCB in the recycle pool.
@@ -8727,7 +8740,7 @@ impl ThreadGroup {
 
     pub(crate) fn set_job(&self, next: JobGroup) {
         self.job.with_job(|job| *job = next);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
     }
 
     #[inline]
@@ -9079,7 +9092,7 @@ impl ThreadGroup {
     /// G7: queue a process-directed signal for the whole group.
     pub(crate) fn queue_shared(&self, bit: u64) {
         self.shared_pending.fetch_or(bit, Ordering::AcqRel);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
     }
 
     /// G7: drop `mask` from the group set.
@@ -9157,7 +9170,7 @@ impl ThreadGroup {
             }
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
         Ok(())
     }
 
@@ -9183,7 +9196,7 @@ impl ThreadGroup {
             }
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
         Ok(())
     }
 
@@ -9229,7 +9242,7 @@ impl ThreadGroup {
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
         if bump_slow_seq {
-            bump_syscall_slow_event_seq();
+            self.bump_slow_event_seq();
         } else {
             bump_blocked_signal_seq();
         }
@@ -9294,7 +9307,7 @@ impl ThreadGroup {
         src.drain_mask_into(mask, &mut q);
         self.shared_pending.fetch_or(mask, Ordering::AcqRel);
         if mask != 0 {
-            bump_syscall_slow_event_seq();
+            self.bump_slow_event_seq();
         }
     }
 
@@ -9377,7 +9390,7 @@ impl ThreadGroup {
         self.live
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .expect("GAP-5 G8: live member count overflow");
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
     }
 
     /// Drop a member removed from PROCESS_TABLE; returns the remaining count.
@@ -9388,7 +9401,7 @@ impl ThreadGroup {
             previous >= 1,
             "GAP-5 G1: thread group member count underflow"
         );
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
         (previous - 1) as usize
     }
 
@@ -11708,7 +11721,14 @@ impl Process {
             set_current_cgroup_id_fast(cgroup_id);
         }
         self.refresh_eevdf_weight();
-        bump_syscall_slow_event_seq();
+        self.bump_task_slow_event_seq();
+    }
+
+    /// Advance this process's thread-group slow-event sequence without touching
+    /// global `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`.
+    #[inline]
+    pub fn bump_task_slow_event_seq(&self) {
+        self.thread_group.bump_slow_event_seq();
     }
 
     /// Cgroup that owns this task's `files.max` charges.
@@ -12960,6 +12980,7 @@ impl Process {
                 let _ = self.rt_sigqueue.push_entry(e);
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             self.group_claimed |= signal.bit();
             return true;
         }
@@ -12976,6 +12997,7 @@ impl Process {
                 let _ = self.rt_sigqueue.push_entry_no_alloc(e);
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             self.group_claimed |= signal.bit();
             return true;
         }
@@ -13208,6 +13230,7 @@ impl Process {
             }
         }
         self.pending_signals.set(signal);
+        self.bump_task_slow_event_seq();
     }
 
     /// Re-queue an uncharged signal popped by `signalfd(2)` read if user
@@ -13257,12 +13280,14 @@ impl Process {
                 return false;
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             true
         } else {
             if !self.rt_sigqueue.has_signal(signal) && self.rt_sigqueue.push(info).is_err() {
                 return false;
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             true
         }
     }
@@ -18244,6 +18269,9 @@ pub fn discard_exec_handoff(holder: &ProcessArc, mut handoff: Box<ExecHandoff>) 
                 .drain_mask_into(u64::MAX, &mut proc.rt_sigqueue);
             let merged_pending = proc.pending_signals.bits() | handoff.thread.pending;
             proc.pending_signals.replace_bits(merged_pending);
+            if merged_pending != 0 {
+                proc.bump_task_slow_event_seq();
+            }
         }
     }
     drop(handoff);
@@ -18347,7 +18375,7 @@ pub fn publish_exec_handoff(
             return Err((handoff, HandoffRefusal::LeaderGone));
         }
         leader.exec_handoff = Some(handoff);
-        bump_syscall_slow_event_seq();
+        leader.bump_task_slow_event_seq();
         // lint-fetch-add: allow (at most one pending handoff per group)
         EXEC_HANDOFFS_PENDING.fetch_add(1, Ordering::AcqRel);
         ready_for_exec_handoff_locked(&mut leader, now_tick)
@@ -18460,6 +18488,9 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         // the new image still receives them.
         let _ = proc.return_claimed_signals(u64::MAX);
         proc.pending_signals.replace_bits(thread.pending);
+        if thread.pending != 0 {
+            proc.bump_task_slow_event_seq();
+        }
         let old_rt_sigqueue = core::mem::replace(&mut proc.rt_sigqueue, thread.rt_sigqueue);
         proc.debug_regs = None;
         proc.rlimits = thread.rlimits;
@@ -18746,14 +18777,34 @@ pub fn blocked_signal_seq() -> u64 {
 }
 
 /// Advance the global syscall slow-event epoch (`SeqCst`).
-/// Backed by `cpu_local::GLOBAL_SYSCALL_FAST_STATE` so `blockers` and
-/// `slow_event_seq` share one 64-byte cache line on Tier-0/Tier-1 syscalls.
+/// Reserved for cross-process invalidations (process teardown, shared
+/// credentials/namespace changes). Task/thread-group-local mutations should use
+/// [`Process::bump_task_slow_event_seq`] or [`bump_current_task_slow_event_seq`].
 #[inline]
 pub fn bump_syscall_slow_event_seq() {
     cpu_local::bump_syscall_slow_event_seq();
 }
 
-/// Read the current global syscall slow-event epoch (`Acquire`).
+/// Advance the currently executing task's thread-group slow-event sequence
+/// without touching global `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`. Falls back to the
+/// global epoch if this CPU has no bound thread-group slot (e.g. synthetic tests).
+#[inline]
+pub fn bump_current_task_slow_event_seq() {
+    let slot = cpu_local::current_cpu().tg_slow_event_slot();
+    if (slot as usize) < cpu_local::TG_SLOW_EVENT_SLOTS {
+        cpu_local::bump_tg_syscall_slow_event_seq(slot);
+    } else {
+        cpu_local::bump_syscall_slow_event_seq();
+    }
+}
+
+/// Bind this CPU's active thread-group slow-event sequence slot on context switch.
+#[inline]
+pub fn set_current_tg_slow_event_slot(slot: u16) {
+    cpu_local::current_cpu().set_tg_slow_event_slot(slot);
+}
+
+/// Read the current CPU's combined (global + thread-group) syscall slow-event epoch (`Acquire`).
 #[inline(always)]
 pub fn syscall_slow_event_seq() -> u64 {
     cpu_local::syscall_slow_event_seq()
@@ -20412,6 +20463,10 @@ pub fn syscall_entry_prepare(
         populate_current_task_proc_cache(entry_lifetime_seq, pid, Arc::as_ptr(proc_ref) as usize);
     }
     let mut proc = proc_ref.lock();
+    // Ensure this CPU is bound to `proc`'s thread-group slow-event slot before
+    // snapshotting `entry_event_seq` (covers both context switches and direct
+    // hosted-test `set_current_pid` calls).
+    cpu_local::current_cpu().set_tg_slow_event_slot(proc.thread_group.slow_event_slot());
     // Snapshot `SYSCALL_SLOW_EVENT_SEQ` under `proc.lock()` BEFORE inspecting
     // any task state so any concurrent writer (signal, kill, exec_handoff,
     // credentials, seccomp) that races after we release `proc.lock()` is
@@ -20953,7 +21008,7 @@ pub(crate) fn request_process_exit_locked(
         proc.sleep_until_ns.store(0, Ordering::Release);
     }
     proc.pending_kill.store(true, Ordering::Release);
-    bump_syscall_slow_event_seq();
+    proc.bump_task_slow_event_seq();
 
     let transitioned = needs_ready || (proc.state == ProcessState::Ready && was_stopped);
     if transitioned {
@@ -21737,6 +21792,9 @@ pub fn set_current_pid(pid: Option<ProcessId>) {
     let cpu = cpu_local::current_cpu_id();
     let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
     CURRENT_PID[idx].pid.store(raw, Ordering::Relaxed);
+    let per_cpu = cpu_local::current_cpu();
+    per_cpu.set_tg_slow_event_slot(cpu_local::TG_SLOW_EVENT_SLOT_NONE);
+    per_cpu.set_syscall_iretq_pending(false);
     if raw == 0 {
         CURRENT_CGROUP_ID[idx].cgroup_id.store(0, Ordering::Relaxed);
     }
@@ -24529,7 +24587,7 @@ impl Process {
             }
         }
         self.has_seccomp_or_pledge.store(active, Ordering::Release);
-        bump_syscall_slow_event_seq();
+        self.bump_task_slow_event_seq();
     }
 }
 
@@ -29804,28 +29862,20 @@ pub(crate) fn wake_parent_for_restored_wait_event(parent_pid: ProcessId, child_p
 /// when no process is being traced.
 static ACTIVE_PTRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Global count of tasks carrying a divergent `PtraceRipRflags::Syscall`
-/// overlay requiring an `IRETQ` syscall exit so normal syscalls pay a single
-/// atomic load and untaken branch.
+/// Per-CPU check for whether the task currently executing on THIS CPU carries
+/// a divergent `PtraceRipRflags::Syscall` overlay requiring an `IRETQ` syscall
+/// exit (replaces the old global blocker counter so ptrace/sigreturn on one CPU
+/// never penalizes other CPUs).
 #[inline(always)]
 pub fn has_pending_syscall_iretq() -> bool {
     cpu_local::has_pending_syscall_iretq()
 }
 
-#[inline]
-fn inc_pending_syscall_iretq() {
-    cpu_local::inc_pending_syscall_iretq();
-}
-
-#[inline]
-fn dec_pending_syscall_iretq() {
-    cpu_local::dec_pending_syscall_iretq();
-}
-
 /// Independent `(rip, rflags)` overlay separated from `SyscallFrame.{rcx, r11}`.
 ///
-/// `Drop` automatically maintains `PENDING_SYSCALL_IRETQ_COUNT` so a `Syscall`
-/// overlay can never leak its fast-path guard across exit, recycle, or teardown.
+/// The active CPU's `PerCpuData::syscall_iretq_pending` mirrors whether the
+/// currently scheduled task carries `Self::Syscall`, synchronized on context
+/// switch, `rt_sigreturn`, and `take_current_syscall_iretq()`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PtraceRipRflags {
     None,
@@ -29897,7 +29947,6 @@ impl PtraceRipRflags {
                 *frame_ptr = new_frame_ptr;
             }
             _ => {
-                inc_pending_syscall_iretq();
                 *self = Self::Syscall {
                     rip: new_rip,
                     rflags: new_rflags,
@@ -29949,11 +29998,7 @@ impl PtraceRipRflags {
 }
 
 impl Drop for PtraceRipRflags {
-    fn drop(&mut self) {
-        if matches!(self, Self::Syscall { .. }) {
-            dec_pending_syscall_iretq();
-        }
-    }
+    fn drop(&mut self) {}
 }
 
 /// Global count of tasks carrying a preserved `PTRACE_INTERRUPT` relative-wait
@@ -31365,7 +31410,7 @@ fn try_commit_reaper(
             child.exit_signal = crate::signal::Signal::SIGCHLD.as_u8();
             child.ptrace_exited_to_parent = false;
         }
-        bump_syscall_slow_event_seq();
+        child.bump_task_slow_event_seq();
         let reportable = child.state == ProcessState::Zombie
             && child.teardown_done.load(Ordering::Acquire)
             && child.tgid == child_pid
@@ -31470,7 +31515,7 @@ fn reparent_logged_leak(child_arc: &ProcessArc, child_pid: ProcessId, fallback_p
     {
         let mut child = child_arc.lock();
         child.ppid = fallback_pid;
-        bump_syscall_slow_event_seq();
+        child.bump_task_slow_event_seq();
     }
     klog_force!(
         "R171-S: orphan {} has no live reaper; ppid set to {} (logged leak)",
@@ -35935,5 +35980,45 @@ mod process_hotpath_tests {
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
+    }
+
+    #[test]
+    fn cpu_local3_foreign_thread_group_mutations_do_not_invalidate_peer_seq() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let p0 = Process::new(9801, 1, alloc::string::String::from("tenant0"), 120);
+        let p1 = Process::new(9802, 1, alloc::string::String::from("tenant1"), 120);
+        assert_ne!(
+            p0.thread_group.slow_event_slot(),
+            p1.thread_group.slow_event_slot(),
+            "distinct thread groups must hash to distinct slow-event cache lines"
+        );
+
+        let prev_slot = cpu_local::current_cpu().tg_slow_event_slot();
+        set_current_tg_slow_event_slot(p0.thread_group.slow_event_slot());
+
+        let seq0_before = syscall_slow_event_seq();
+        let global_before = cpu_local::global_syscall_slow_event_seq();
+
+        // Tenant 1 mutates its own thread-group state (signals, job control, task bump).
+        p1.bump_task_slow_event_seq();
+        p1.thread_group
+            .queue_shared(crate::signal::Signal::SIGUSR1.bit());
+
+        assert_eq!(
+            syscall_slow_event_seq(),
+            seq0_before,
+            "tenant 1 mutations must not invalidate tenant 0's syscall_slow_event_seq"
+        );
+        assert_eq!(
+            cpu_local::global_syscall_slow_event_seq(),
+            global_before,
+            "task/thread-group mutations must not bump GLOBAL_SYSCALL_SLOW_EVENT_SEQ"
+        );
+
+        // Tenant 0's own mutation advances its observed sequence immediately.
+        p0.bump_task_slow_event_seq();
+        assert_eq!(syscall_slow_event_seq(), seq0_before.wrapping_add(1));
+
+        set_current_tg_slow_event_slot(prev_slot);
     }
 }

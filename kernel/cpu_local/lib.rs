@@ -29,7 +29,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use spin::{Mutex, Once};
 
@@ -862,7 +862,21 @@ pub struct PerCpuData {
     /// Coalesced per-CPU pending reschedule/housekeeping flags (same cache line
     /// as `need_resched`) so syscall return skips `RESCHED_CB` when zero.
     pub sched_pending_flags: AtomicU8,
-    /// Padding for alignment
+    /// Per-CPU periodic timer tick deferred-work flag (replaces the global
+    /// `DEFERRED_BIT_PERIODIC_TICK` write in `on_scheduler_tick()` so 1 kHz
+    /// ticks never bounce a global cache line across CPUs).
+    pub periodic_tick_pending: AtomicBool,
+    /// Per-CPU flag indicating that the task currently running on THIS CPU
+    /// carries a `PtraceRipRflags::Syscall` overlay requiring `IRETQ` instead
+    /// of `SYSRETQ` on syscall exit (replaces the global IRETQ blocker counter
+    /// so ptrace/sigreturn on one CPU never slows down other CPUs).
+    pub syscall_iretq_pending: AtomicBool,
+    /// Per-CPU thread-group slow-event sequence bucket (`0..TG_SLOW_EVENT_SLOTS`,
+    /// or `TG_SLOW_EVENT_SLOT_NONE` when idle/unbound), updated on context switch
+    /// so task/group-local mutations only invalidate this thread group's slot.
+    pub tg_slow_event_slot: AtomicU16,
+    /// Explicit padding before 8-byte aligned `current_task` (0 bytes added to
+    /// `PerCpuData`: fits entirely in the prior implicit padding before offset 40).
     _pad: [u8; 2],
     /// Currently running task (raw pointer to avoid scheduler dependency)
     pub current_task: AtomicPtr<()>,
@@ -910,6 +924,9 @@ impl PerCpuData {
             fpu_owner: AtomicUsize::new(NO_FPU_OWNER),
             need_resched: AtomicBool::new(false),
             sched_pending_flags: AtomicU8::new(0),
+            periodic_tick_pending: AtomicBool::new(false),
+            syscall_iretq_pending: AtomicBool::new(false),
+            tg_slow_event_slot: AtomicU16::new(TG_SLOW_EVENT_SLOT_NONE),
             _pad: [0; 2],
             current_task: AtomicPtr::new(null_mut()),
             kernel_stack_top: AtomicUsize::new(0),
@@ -945,6 +962,10 @@ impl PerCpuData {
         self.lapic_id.store(lapic_id, Ordering::Relaxed);
         self.current_task.store(null_mut(), Ordering::Relaxed);
         self.need_resched.store(false, Ordering::Relaxed);
+        self.periodic_tick_pending.store(false, Ordering::Relaxed);
+        self.syscall_iretq_pending.store(false, Ordering::Relaxed);
+        self.tg_slow_event_slot
+            .store(TG_SLOW_EVENT_SLOT_NONE, Ordering::Relaxed);
         self.kernel_stack_top
             .store(kernel_stack_top, Ordering::Relaxed);
         self.irq_stack_top.store(irq_stack_top, Ordering::Relaxed);
@@ -1093,6 +1114,61 @@ impl PerCpuData {
     #[inline]
     pub fn clear_sched_pending_flag(&self, bit: u8) {
         self.sched_pending_flags.fetch_and(!bit, Ordering::SeqCst);
+    }
+
+    /// Arm this CPU's periodic timer tick deferred-work flag without touching
+    /// global `GLOBAL_SYSCALL_BLOCKERS`.
+    #[inline(always)]
+    pub fn set_periodic_tick_pending(&self) {
+        if !self.periodic_tick_pending.load(Ordering::Relaxed) {
+            self.periodic_tick_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Check whether this CPU has a pending periodic timer tick drain.
+    #[inline(always)]
+    pub fn has_periodic_tick_pending(&self) -> bool {
+        self.periodic_tick_pending.load(Ordering::Acquire)
+    }
+
+    /// Atomically consume this CPU's pending periodic timer tick flag.
+    #[inline(always)]
+    pub fn take_periodic_tick_pending(&self) -> bool {
+        if !self.periodic_tick_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        self.periodic_tick_pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Update whether the task currently executing on this CPU requires an
+    /// `IRETQ` syscall exit overlay.
+    #[inline(always)]
+    pub fn set_syscall_iretq_pending(&self, pending: bool) {
+        if self.syscall_iretq_pending.load(Ordering::Relaxed) != pending {
+            self.syscall_iretq_pending.store(pending, Ordering::Release);
+        }
+    }
+
+    /// Check whether the task currently executing on this CPU requires an
+    /// `IRETQ` syscall exit overlay.
+    #[inline(always)]
+    pub fn has_syscall_iretq_pending(&self) -> bool {
+        self.syscall_iretq_pending.load(Ordering::Acquire)
+    }
+
+    /// Bind this CPU's active thread-group slow-event sequence slot.
+    #[inline(always)]
+    pub fn set_tg_slow_event_slot(&self, slot: u16) {
+        if self.tg_slow_event_slot.load(Ordering::Relaxed) != slot {
+            self.tg_slow_event_slot.store(slot, Ordering::Release);
+        }
+    }
+
+    /// Return this CPU's bound thread-group slow-event sequence slot (or
+    /// `TG_SLOW_EVENT_SLOT_NONE` when idle/unbound).
+    #[inline(always)]
+    pub fn tg_slow_event_slot(&self) -> u16 {
+        self.tg_slow_event_slot.load(Ordering::Acquire)
     }
 
     /// Get the current task pointer.
@@ -1550,13 +1626,16 @@ pub unsafe fn try_current_cpu_id_and_data_gs_unchecked() -> Option<(usize, &'sta
     }
 }
 
-/// Bitmask constants packed into `GLOBAL_SYSCALL_FAST_STATE.blockers`:
+/// Bitmask constants packed into `GLOBAL_SYSCALL_BLOCKERS`:
 /// - Bits `0..31`: `DEFERRED_WORK_BITS` (bit 31 = `DEFERRED_BIT_NOT_READY`)
 /// - Bit `32`: `SYSCALL_BLOCKER_NOT_GS_IDENTITY` (1 until `IdentityMethod::GsBase` active)
 /// - Bit `33`: `SYSCALL_BLOCKER_LSM_NON_PERMISSIVE` (1 unless LSM is `PermissivePolicy`)
 /// - Bit `34`: `SYSCALL_BLOCKER_AUDIT_ALL` (1 when `SyscallAuditMode::All`)
 /// - Bit `35`: `SYSCALL_BLOCKER_PORT_UNCHARGE` (1 when deferred port uncharges pending)
-/// - Bits `40..63`: `PENDING_SYSCALL_IRETQ_COUNT` (24-bit saturating counter)
+///
+/// Periodic timer ticks and `PtraceRipRflags::Syscall` IRETQ overlays live in
+/// per-CPU `PerCpuData` fields on each CPU's own cache line so neither 1 kHz
+/// ticks nor ptrace/sigreturn on one CPU can dirty this global line.
 pub const SYSCALL_BLOCKER_DEFERRED_MASK: u64 = 0xFFFF_FFFF;
 pub const SYSCALL_BLOCKER_DEFERRED_NOT_READY: u64 = 1u64 << 31;
 pub const SYSCALL_BLOCKER_NOT_GS_IDENTITY: u64 = 1u64 << 32;
@@ -1566,20 +1645,15 @@ pub const SYSCALL_BLOCKER_PORT_UNCHARGE: u64 = 1u64 << 35;
 pub const SYSCALL_BLOCKER_ENTRY_MASK: u64 = SYSCALL_BLOCKER_NOT_GS_IDENTITY
     | SYSCALL_BLOCKER_LSM_NON_PERMISSIVE
     | SYSCALL_BLOCKER_AUDIT_ALL;
-pub const SYSCALL_BLOCKER_IRETQ_SHIFT: u32 = 40;
-const SYSCALL_BLOCKER_IRETQ_UNIT: u64 = 1u64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
-const SYSCALL_BLOCKER_IRETQ_MAX: u64 = 0x00FF_FFFFu64 << SYSCALL_BLOCKER_IRETQ_SHIFT;
 
-/// Coalesced single-cache-line global fast-path gate state for Tier-0 / Tier-1
-/// syscall entry and exit. When `blockers == 0`, GS identity is active, LSM is
-/// permissive no-op, audit mode != All, deferred work == 0, port uncharges == 0,
-/// and pending syscall IRETQ count == 0 — checked in ONE single 64-bit load,
-/// with `slow_event_seq` on the exact same 64-byte cache line.
-#[repr(C, align(64))]
-struct GlobalSyscallFastState {
-    blockers: AtomicU64,
-    slow_event_seq: AtomicU64,
-}
+/// Sentinel value for `PerCpuData::tg_slow_event_slot` when idle or unbound.
+pub const TG_SLOW_EVENT_SLOT_NONE: u16 = u16::MAX;
+
+/// Number of cache-line-isolated per-thread-group slow-event sequence buckets.
+/// Each distinct thread group hashes `(tg_id & (TG_SLOW_EVENT_SLOTS - 1))` to
+/// its own 64-byte cache line so tenant-local mutations (`brk`, `sigprocmask`,
+/// `ppoll`, `setrlimit`, `ptrace`, signals) never invalidate other tenants.
+pub const TG_SLOW_EVENT_SLOTS: usize = 1024;
 
 #[cfg(not(feature = "host_harness"))]
 const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY
@@ -1589,97 +1663,107 @@ const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY
 #[cfg(feature = "host_harness")]
 const INITIAL_SYSCALL_BLOCKERS: u64 = SYSCALL_BLOCKER_DEFERRED_NOT_READY;
 
-static GLOBAL_SYSCALL_FAST_STATE: GlobalSyscallFastState = GlobalSyscallFastState {
-    blockers: AtomicU64::new(INITIAL_SYSCALL_BLOCKERS),
-    slow_event_seq: AtomicU64::new(1),
-};
+/// Cache-line-isolated wrapper for hot cross-CPU atomics.
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
+/// Global slow-path gate bitmask on its own dedicated 64-byte cache line,
+/// physically isolated from `GLOBAL_SYSCALL_SLOW_EVENT_SEQ` so rare global
+/// invalidations cannot false-share with deferred-work bit updates.
+static GLOBAL_SYSCALL_BLOCKERS: CachePaddedAtomicU64 =
+    CachePaddedAtomicU64(AtomicU64::new(INITIAL_SYSCALL_BLOCKERS));
+
+/// Global syscall slow-event epoch on its own dedicated 64-byte cache line,
+/// reserved for truly cross-process invalidations (process table teardown,
+/// global namespace/credential mutations).
+static GLOBAL_SYSCALL_SLOW_EVENT_SEQ: CachePaddedAtomicU64 =
+    CachePaddedAtomicU64(AtomicU64::new(1));
+
+/// Per-thread-group slow-event sequence table (zero-initialized `.bss`, one
+/// 64-byte cache line per bucket). Combined with `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`
+/// via `wrapping_add` so existing single-`u64` epoch comparisons automatically
+/// observe both global and same-group mutations while ignoring foreign groups.
+static TG_SLOW_EVENT_SEQ: [CachePaddedAtomicU64; TG_SLOW_EVENT_SLOTS] =
+    [const { CachePaddedAtomicU64(AtomicU64::new(0)) }; TG_SLOW_EVENT_SLOTS];
 
 #[inline(always)]
 pub fn syscall_fast_blockers() -> u64 {
-    GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire)
+    GLOBAL_SYSCALL_BLOCKERS.0.load(Ordering::Acquire)
 }
 
 #[inline(always)]
 pub fn set_syscall_fast_blocker(bits: u64) {
-    GLOBAL_SYSCALL_FAST_STATE
-        .blockers
-        .fetch_or(bits, Ordering::SeqCst);
+    // Test-before-RMW: keep the cache line in Shared state when already armed.
+    if (GLOBAL_SYSCALL_BLOCKERS.0.load(Ordering::Acquire) & bits) != bits {
+        GLOBAL_SYSCALL_BLOCKERS.0.fetch_or(bits, Ordering::SeqCst);
+    }
 }
 
 #[inline(always)]
 pub fn clear_syscall_fast_blocker(bits: u64) {
-    GLOBAL_SYSCALL_FAST_STATE
-        .blockers
-        .fetch_and(!bits, Ordering::SeqCst);
+    // Test-before-RMW: avoid upgrading the cache line to Exclusive on no-op clears.
+    if (GLOBAL_SYSCALL_BLOCKERS.0.load(Ordering::Acquire) & bits) != 0 {
+        GLOBAL_SYSCALL_BLOCKERS.0.fetch_and(!bits, Ordering::SeqCst);
+    }
 }
 
 #[inline(always)]
 pub fn deferred_work_bits_raw() -> u32 {
-    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) & SYSCALL_BLOCKER_DEFERRED_MASK)
-        as u32
+    (GLOBAL_SYSCALL_BLOCKERS.0.load(Ordering::Acquire) & SYSCALL_BLOCKER_DEFERRED_MASK) as u32
 }
 
 #[inline(always)]
 pub fn claim_deferred_work_bits(clear_mask: u32) -> u32 {
-    (GLOBAL_SYSCALL_FAST_STATE
-        .blockers
+    let cur = GLOBAL_SYSCALL_BLOCKERS.0.load(Ordering::Acquire);
+    if (cur & (clear_mask as u64)) == 0 {
+        return (cur & SYSCALL_BLOCKER_DEFERRED_MASK) as u32;
+    }
+    (GLOBAL_SYSCALL_BLOCKERS
+        .0
         .fetch_and(!(clear_mask as u64), Ordering::SeqCst)
         & SYSCALL_BLOCKER_DEFERRED_MASK) as u32
 }
 
 #[inline(always)]
 pub fn has_pending_syscall_iretq() -> bool {
-    (GLOBAL_SYSCALL_FAST_STATE.blockers.load(Ordering::Acquire) >> SYSCALL_BLOCKER_IRETQ_SHIFT) != 0
+    current_cpu().has_syscall_iretq_pending()
 }
 
-#[inline]
-pub fn inc_pending_syscall_iretq() {
-    let _ =
-        GLOBAL_SYSCALL_FAST_STATE
-            .blockers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
-                if cnt < SYSCALL_BLOCKER_IRETQ_MAX {
-                    Some(v + SYSCALL_BLOCKER_IRETQ_UNIT)
-                } else {
-                    None
-                }
-            });
+#[inline(always)]
+pub fn global_syscall_slow_event_seq() -> u64 {
+    GLOBAL_SYSCALL_SLOW_EVENT_SEQ.0.load(Ordering::Acquire)
 }
 
-#[inline]
-pub fn dec_pending_syscall_iretq() {
-    let _ =
-        GLOBAL_SYSCALL_FAST_STATE
-            .blockers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                let cnt = v & SYSCALL_BLOCKER_IRETQ_MAX;
-                if cnt >= SYSCALL_BLOCKER_IRETQ_UNIT {
-                    Some(v - SYSCALL_BLOCKER_IRETQ_UNIT)
-                } else {
-                    Some(v)
-                }
-            });
+#[inline(always)]
+pub fn syscall_slow_event_seq_on_cpu(per_cpu: &PerCpuData) -> u64 {
+    let global = GLOBAL_SYSCALL_SLOW_EVENT_SEQ.0.load(Ordering::Acquire);
+    let slot = per_cpu.tg_slow_event_slot.load(Ordering::Acquire) as usize;
+    if slot < TG_SLOW_EVENT_SLOTS {
+        global.wrapping_add(TG_SLOW_EVENT_SEQ[slot].0.load(Ordering::Acquire))
+    } else {
+        global
+    }
 }
 
 #[inline(always)]
 pub fn syscall_slow_event_seq() -> u64 {
-    GLOBAL_SYSCALL_FAST_STATE
-        .slow_event_seq
-        .load(Ordering::Acquire)
+    syscall_slow_event_seq_on_cpu(current_cpu())
 }
 
 #[inline]
 pub fn bump_syscall_slow_event_seq() {
     // Monotonic invalidation sequence for lock-free syscall fast paths, never an identity. lint-fetch-add: allow
-    GLOBAL_SYSCALL_FAST_STATE
-        .slow_event_seq
+    GLOBAL_SYSCALL_SLOW_EVENT_SEQ
+        .0
         .fetch_add(1, Ordering::SeqCst);
 }
 
-/// Cache-line-isolated wrapper for hot cross-CPU bitmasks.
-#[repr(align(64))]
-struct CachePaddedAtomicU64(AtomicU64);
+#[inline]
+pub fn bump_tg_syscall_slow_event_seq(slot: u16) {
+    let idx = (slot as usize) & (TG_SLOW_EVENT_SLOTS - 1);
+    // Monotonic per-thread-group invalidation sequence for lock-free syscall fast paths, never an identity. lint-fetch-add: allow
+    TG_SLOW_EVENT_SEQ[idx].0.fetch_add(1, Ordering::SeqCst);
+}
 
 /// Bitmask of CPUs currently parked in their idle loop (`HaltSite::Idle`).
 /// Used by background offload producers (such as per-CPU audit batch drains)
@@ -2753,5 +2837,107 @@ mod host_harness_tests {
         assert!(!paranoid_needs_swap(kernel_slot, user_nonzero)); // normal Ring-0, user GS!=0
         assert!(paranoid_needs_swap(user_zero, kernel_slot)); // Ring-3 / swapgs window, user GS=0
         assert!(paranoid_needs_swap(user_nonzero, kernel_slot)); // Ring-3 / swapgs window, user GS!=0
+    }
+
+    #[test]
+    fn syscall_fast_state_cache_lines_are_isolated() {
+        let blockers_addr = &super::GLOBAL_SYSCALL_BLOCKERS as *const _ as usize;
+        let seq_addr = &super::GLOBAL_SYSCALL_SLOW_EVENT_SEQ as *const _ as usize;
+        let tg0_addr = &super::TG_SLOW_EVENT_SEQ[0] as *const _ as usize;
+        let tg1_addr = &super::TG_SLOW_EVENT_SEQ[1] as *const _ as usize;
+        assert_eq!(blockers_addr % 64, 0);
+        assert_eq!(seq_addr % 64, 0);
+        assert_eq!(tg0_addr % 64, 0);
+        assert!(
+            blockers_addr.abs_diff(seq_addr) >= 64,
+            "GLOBAL_SYSCALL_BLOCKERS and GLOBAL_SYSCALL_SLOW_EVENT_SEQ must not share a cache line"
+        );
+        assert!(
+            tg1_addr.abs_diff(tg0_addr) >= 64,
+            "adjacent TG_SLOW_EVENT_SEQ buckets must be cache-line isolated"
+        );
+        // PerCpuData hot fields remain on cache line 0 (offset < 64).
+        assert!(core::mem::offset_of!(super::PerCpuData, periodic_tick_pending) < 64);
+        assert!(core::mem::offset_of!(super::PerCpuData, syscall_iretq_pending) < 64);
+        assert!(core::mem::offset_of!(super::PerCpuData, tg_slow_event_slot) < 64);
+    }
+
+    #[test]
+    fn per_cpu_tick_and_iretq_flags_do_not_dirty_global_blockers_or_peer_cpus() {
+        let _serial = TOPOLOGY_TEST_LOCK.lock();
+        let cpu0 = super::PER_CPU_DATA.get_cpu(0).unwrap();
+        let cpu1 = super::PER_CPU_DATA.get_cpu(1).unwrap();
+        let blockers_before = super::syscall_fast_blockers();
+
+        cpu1.set_periodic_tick_pending();
+        cpu1.set_syscall_iretq_pending(true);
+        assert!(cpu1.has_periodic_tick_pending());
+        assert!(cpu1.has_syscall_iretq_pending());
+        assert!(
+            !cpu0.has_periodic_tick_pending(),
+            "CPU 1 periodic tick must not affect CPU 0"
+        );
+        assert!(
+            !cpu0.has_syscall_iretq_pending(),
+            "CPU 1 syscall IRETQ flag must not affect CPU 0"
+        );
+        assert_eq!(
+            super::syscall_fast_blockers(),
+            blockers_before,
+            "per-CPU tick and IRETQ flags must not touch GLOBAL_SYSCALL_BLOCKERS"
+        );
+        assert!(cpu1.take_periodic_tick_pending());
+        assert!(!cpu1.take_periodic_tick_pending());
+        cpu1.set_syscall_iretq_pending(false);
+        assert!(!cpu1.has_syscall_iretq_pending());
+    }
+
+    #[test]
+    fn per_thread_group_slow_event_seq_isolates_foreign_tenants() {
+        let _serial = TOPOLOGY_TEST_LOCK.lock();
+        let cpu0 = super::PER_CPU_DATA.get_cpu(0).unwrap();
+        let cpu1 = super::PER_CPU_DATA.get_cpu(1).unwrap();
+        let prev0 = cpu0.tg_slow_event_slot();
+        let prev1 = cpu1.tg_slow_event_slot();
+
+        cpu0.set_tg_slow_event_slot(11);
+        cpu1.set_tg_slow_event_slot(12);
+        let seq0_before = super::syscall_slow_event_seq_on_cpu(cpu0);
+        let seq1_before = super::syscall_slow_event_seq_on_cpu(cpu1);
+        let global_before = super::global_syscall_slow_event_seq();
+
+        // Tenant on CPU 1 mutates its own thread-group state 16 times.
+        for _ in 0..16 {
+            super::bump_tg_syscall_slow_event_seq(12);
+        }
+        assert_eq!(
+            super::syscall_slow_event_seq_on_cpu(cpu0),
+            seq0_before,
+            "foreign thread-group bumps must not invalidate CPU 0's slow_event_seq"
+        );
+        assert_eq!(
+            super::syscall_slow_event_seq_on_cpu(cpu1),
+            seq1_before.wrapping_add(16),
+            "same thread-group bumps must advance CPU 1's slow_event_seq"
+        );
+        assert_eq!(
+            super::global_syscall_slow_event_seq(),
+            global_before,
+            "thread-group bumps must not dirty GLOBAL_SYSCALL_SLOW_EVENT_SEQ"
+        );
+
+        // Global invalidation still advances every CPU's observed sequence.
+        super::bump_syscall_slow_event_seq();
+        assert_eq!(
+            super::syscall_slow_event_seq_on_cpu(cpu0),
+            seq0_before.wrapping_add(1)
+        );
+        assert_eq!(
+            super::syscall_slow_event_seq_on_cpu(cpu1),
+            seq1_before.wrapping_add(17)
+        );
+
+        cpu0.set_tg_slow_event_slot(prev0);
+        cpu1.set_tg_slow_event_slot(prev1);
     }
 }
