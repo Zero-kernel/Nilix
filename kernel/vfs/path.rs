@@ -1000,6 +1000,19 @@ impl MountView {
         self.covered_bloom_count = self.mounts.len();
     }
 
+    /// O(1)-fast-path check whether any mount in this namespace covers `(fs_id, ino)`.
+    #[inline]
+    pub(crate) fn covers_inode(&self, fs_id: u64, ino: u64) -> bool {
+        if self.covered_bloom_count == self.mounts.len()
+            && (self.covered_ino_bloom & (1u64 << (ino & 63))) == 0
+        {
+            return false;
+        }
+        self.mounts
+            .values()
+            .any(|m| m.covered.is_some() && m.covered_fs_id == fs_id && m.covered_ino == ino)
+    }
+
     pub(crate) fn root_path(&self) -> Result<ResolvedPath, FsError> {
         Ok(self
             .mounts
@@ -1422,6 +1435,13 @@ impl NamespaceMountTable {
     #[inline]
     pub(crate) fn ns_id(&self) -> u64 {
         self.ns_id
+    }
+
+    /// Lockless bloom pre-check: returns `false` only when it is guaranteed that
+    /// no mount in this namespace covers `ino`.
+    #[inline]
+    pub(crate) fn may_cover_ino(&self, ino: u64) -> bool {
+        (self.rcu_covered_bloom.load(Ordering::Acquire) & (1u64 << (ino & 63))) != 0
     }
 
     #[inline]
