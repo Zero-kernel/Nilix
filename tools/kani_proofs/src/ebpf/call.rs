@@ -134,15 +134,15 @@ mod mm {
     }
 }
 
-/// How a ring buffer record ended: its position and size, and whether it was
-/// submitted. Each proof ends at most one.
-static mut ENDED: Option<(u64, usize, bool)> = None;
+/// How a ring buffer record ended: its map pointer, position and size, and
+/// whether it was submitted. Each proof ends at most one.
+static mut ENDED: Option<(usize, u64, usize, bool)> = None;
 
-fn end_record(position: u64, size: usize, submitted: bool) {
+fn end_record(map: usize, position: u64, size: usize, submitted: bool) {
     // SAFETY: each proof is single-threaded and keeps no reference.
     unsafe {
         assert!(ENDED.is_none(), "a record ended twice");
-        ENDED = Some((position, size, submitted));
+        ENDED = Some((map, position, size, submitted));
     }
 }
 
@@ -211,16 +211,16 @@ impl Map {
         self.ringbuf_reserve(size, flags)
     }
     fn ringbuf_commit(&self, position: u64, data: &[u8], _flags: u64) {
-        end_record(position, data.len(), true);
+        end_record(self as *const Self as usize, position, data.len(), true);
     }
     fn ringbuf_commit_irq(&self, position: u64, data: &[u8], _flags: u64) {
-        end_record(position, data.len(), true);
+        end_record(self as *const Self as usize, position, data.len(), true);
     }
     fn ringbuf_discard(&self, position: u64, size: u32, _flags: u64) {
-        end_record(position, size as usize, false);
+        end_record(self as *const Self as usize, position, size as usize, false);
     }
     fn ringbuf_discard_irq(&self, position: u64, size: u32, _flags: u64) {
-        end_record(position, size as usize, false);
+        end_record(self as *const Self as usize, position, size as usize, false);
     }
     fn ringbuf_query(&self, _flags: u64) -> u64 {
         kani::any()
@@ -330,17 +330,21 @@ impl<'a> BpfExecEnv<'a> {
         (address, rec_pos)
     }
 
-    /// The record of `hold_record` ended this way, and its slot is free again.
+    /// The record of `hold_record` ended on its own map this way, and its slot
+    /// is free again.
     pub fn record_ended(&self, position: u64, size: usize, submitted: bool) -> bool {
         // SAFETY: each proof is single-threaded and keeps no reference.
         let ended = unsafe { ENDED };
-        let active = if self.is_irq_safe() {
+        let (map_idx, active) = if self.is_irq_safe() {
             // SAFETY: as above.
-            unsafe { (*self.irq_scratch).ringbuf_slots[1].active }
+            let slot = unsafe { &(*self.irq_scratch).ringbuf_slots[1] };
+            (slot.map_idx, slot.active)
         } else {
-            self.ringbuf_slots.0[0].active
+            let slot = &self.ringbuf_slots.0[0];
+            (slot.map_idx, slot.active)
         };
-        !active && ended == Some((position, size, submitted))
+        let expected_map = &self.maps[map_idx] as *const Map as usize;
+        !active && ended == Some((expected_map, position, size, submitted))
     }
 
     /// A tail call goes only to a program of the same type, or of none, and

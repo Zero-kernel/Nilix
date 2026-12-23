@@ -1449,7 +1449,9 @@ fn other_ids_are_refused() {
     ));
     let mut state = any_call_stack();
     for i in 1..=5 {
-        state.cur_mut().regs[i] = any_number(Some(8));
+        let kind: usize = kani::any();
+        kani::assume(kind <= NOT_INIT);
+        state.cur_mut().regs[i] = claim_of(kind);
     }
     let insn = BpfInsn {
         code: BPF_JMP | BPF_CALL,
