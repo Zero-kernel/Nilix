@@ -302,7 +302,7 @@ run_suite security-hardening 3 24 \
     --features mm/host_harness,cpu_local/host_harness \
     --lib --locked -- kptr::tests rng::tests
 
-run_suite mitigation-mappings 5 604 \
+run_suite mitigation-mappings 5 605 \
     --manifest-path kernel/kernel_core/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features host_harness,mitigation_probe \
