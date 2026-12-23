@@ -7734,14 +7734,20 @@ pub struct ThreadGroup {
     /// Set by exit_group() before sibling marking begins;
     /// sys_clone(CLONE_THREAD) refuses while it is set.
     pub exiting: AtomicBool,
-    /// The leader is killing the other members before exec. Unlike `exiting`
-    /// it is cleared again when exec returns.
-    exec_draining: AtomicBool,
-    /// Set across the entire thread group while any member installs a seccomp
-    /// filter (from before `collect_thread_group_siblings` until all TSYNC
-    /// siblings are synced or rolled back). `sys_clone(CLONE_THREAD|CLONE_VM)`
-    /// rejects clones while set (linearized under `PROCESS_TABLE` and parent PCB lock).
-    seccomp_installing: AtomicBool,
+    /// Group-wide OOM lifecycle state (`OOM_GROUP_NONE`, `OOM_GROUP_GRACE_GRANTED`,
+    /// or `OOM_GROUP_KILLED`). Prevents sibling threads of an already-OOM-killed
+    /// or already-graced dying group from being re-selected or re-graced after
+    /// the single global `OOM_EXIT_GRACE` window expires or moves to another group.
+    oom_state: core::sync::atomic::AtomicU8,
+    /// PID targeted by `oom_kill()` for this group (0 if none). Used by
+    /// `cleanup_unscheduled_process()` to undo `OOM_GROUP_KILLED` if an
+    /// unscheduled `CLONE_THREAD` child is rolled back after being selected.
+    oom_victim_pid: core::sync::atomic::AtomicU32,
+    /// A group exec owns this from before the non-leader snapshot until
+    /// the leader commits or aborts. Seccomp owns it from before sibling
+    /// collection until TSYNC commits or rolls back. A single compare-exchange
+    /// excludes both overlap orders without blocking the handoff recipient.
+    exec_or_seccomp: core::sync::atomic::AtomicU8,
     /// Tasks of this group present in PROCESS_TABLE, leader included. Changed
     /// only while PROCESS_TABLE is locked.
     members: core::sync::atomic::AtomicU32,
@@ -7816,6 +7822,20 @@ impl Drop for ThreadGroup {
 }
 
 impl ThreadGroup {
+    const IDLE: u8 = 0;
+    const EXEC_DRAIN: u8 = 1;
+    const SECCOMP_INSTALL: u8 = 2;
+    const OOM_GROUP_NONE: u8 = 0;
+    const OOM_GROUP_GRACE_GRANTED: u8 = 1;
+    const OOM_GROUP_KILLED: u8 = 2;
+
+    /// Return `true` once the OOM killer has posted a group-fatal exit against
+    /// any member of this thread group.
+    #[inline]
+    pub fn is_oom_killed(&self) -> bool {
+        self.oom_state.load(Ordering::Acquire) == Self::OOM_GROUP_KILLED
+    }
+
     pub fn new() -> Self {
         Self::try_new().expect("thread-group heap owner allocation")
     }
@@ -7835,8 +7855,9 @@ impl ThreadGroup {
             id: AtomicU64::new(next_thread_group_id()),
             heap_owner,
             exiting: AtomicBool::new(false),
-            exec_draining: AtomicBool::new(false),
-            seccomp_installing: AtomicBool::new(false),
+            oom_state: core::sync::atomic::AtomicU8::new(Self::OOM_GROUP_NONE),
+            oom_victim_pid: core::sync::atomic::AtomicU32::new(0),
+            exec_or_seccomp: core::sync::atomic::AtomicU8::new(Self::IDLE),
             members: core::sync::atomic::AtomicU32::new(1),
             parent_notified_pid: core::sync::atomic::AtomicU32::new(0),
             shared_pending: AtomicU64::new(0),
@@ -7876,7 +7897,10 @@ impl ThreadGroup {
     fn reset_for_recycle(&self) {
         self.id.store(next_thread_group_id(), Ordering::Release);
         self.exiting.store(false, Ordering::Release);
-        self.exec_draining.store(false, Ordering::Release);
+        self.oom_state
+            .store(Self::OOM_GROUP_NONE, Ordering::Release);
+        self.oom_victim_pid.store(0, Ordering::Release);
+        self.exec_or_seccomp.store(Self::IDLE, Ordering::Release);
         self.members.store(1, Ordering::Release);
         self.parent_notified_pid.store(0, Ordering::Release);
         self.shared_pending.store(0, Ordering::Release);
@@ -8807,45 +8831,64 @@ impl ThreadGroup {
     /// the other members for exec. sys_clone(CLONE_THREAD) checks this at
     /// publication under PROCESS_TABLE.
     pub fn closed(&self) -> bool {
-        self.exiting.load(Ordering::Acquire) || self.exec_draining.load(Ordering::Acquire)
+        self.exiting.load(Ordering::Acquire) || self.exec_draining()
     }
 
-    /// The leader is ending the other members for exec.
+    /// The group is draining for exec, including a pending handoff.
     pub fn exec_draining(&self) -> bool {
-        self.exec_draining.load(Ordering::Acquire)
+        self.exec_or_seccomp.load(Ordering::Acquire) == Self::EXEC_DRAIN
     }
 
-    /// Acquire exclusive thread-group seccomp installation ownership.
-    /// Returns `false` if another member is already installing a filter.
+    /// Never wait here. The current task may be the leader that must pick
+    /// up a pending exec handoff on its return from sys_seccomp.
     #[inline]
     pub fn try_begin_seccomp_install(&self) -> bool {
-        self.seccomp_installing
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.exec_or_seccomp
+            .compare_exchange(
+                Self::IDLE,
+                Self::SECCOMP_INSTALL,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
-    /// Release thread-group seccomp installation ownership.
     #[inline]
     pub fn end_seccomp_install(&self) {
-        self.seccomp_installing.store(false, Ordering::Release);
+        self.end_transition(Self::SECCOMP_INSTALL);
     }
 
-    /// True while any thread in this group is installing / TSYNC-ing a seccomp filter.
     #[inline]
     pub fn is_seccomp_installing(&self) -> bool {
-        self.seccomp_installing.load(Ordering::Acquire)
+        self.exec_or_seccomp.load(Ordering::Acquire) == Self::SECCOMP_INSTALL
     }
 
-    /// Claim the exec drain. Fails when another drain holds it.
+    /// A successful acquire observes all sibling filters installed before
+    /// the most recent seccomp guard was released.
     pub(crate) fn try_begin_exec_drain(&self) -> bool {
-        self.exec_draining
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        self.exec_or_seccomp
+            .compare_exchange(
+                Self::IDLE,
+                Self::EXEC_DRAIN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
-    /// Release a drain claimed by `try_begin_exec_drain`.
     pub(crate) fn end_exec_drain(&self) {
-        self.exec_draining.store(false, Ordering::Release);
+        self.end_transition(Self::EXEC_DRAIN);
+    }
+
+    fn end_transition(&self, owner: u8) {
+        // An abandoned handoff can race leader exit. A late release must
+        // never clear a claim of the other kind.
+        let _ = self.exec_or_seccomp.compare_exchange(
+            owner,
+            Self::IDLE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 
     /// Count a newly published member. Caller holds PROCESS_TABLE.
@@ -10183,6 +10226,9 @@ impl Process {
         );
         let files = Arc::new(FilesTable::new());
         let sigactions = Arc::new(crate::signal::SignalTable::new());
+        // Ensure the shared-fs zombie detachment sentinel exists before any PCB
+        // is constructed so `terminate_process()` detaches allocation-free.
+        let _ = ensure_detached_zombie_fs().expect("detached zombie fs sentinel");
         let fs = Arc::new(crate::fs_context::FsContextHandle::new(
             crate::fs_context::FsContextState::default(),
             0o022,
@@ -10287,6 +10333,9 @@ impl Process {
         }
         owned_name.push_str(name.as_str());
 
+        // Guarantee the zombie fs-detachment sentinel is pre-allocated before
+        // publishing any PCB so `terminate_process()` never allocates on exit.
+        ensure_detached_zombie_fs().map_err(|_| ProcessCreateError::OutOfMemory)?;
         let (mm, thread_group, cap_table, files, sigactions, fs) = match shared {
             Some(s) => (
                 s.mm,
@@ -13865,6 +13914,9 @@ pub fn init() {
     // N4: Pre-allocate the sentinel MmState once at boot so exiting vfork
     // children detach their shared VM allocation-free at runtime.
     let _ = detached_zombie_mm();
+    // Pre-allocate the sentinel FsContextHandle once at boot so exiting
+    // CLONE_FS children and threads detach shared fs state allocation-free.
+    ensure_detached_zombie_fs().expect("detached zombie fs sentinel");
     klog_always!("  Process subsystem initialized (boot CR3 cached)");
 }
 
@@ -20540,6 +20592,7 @@ pub(crate) fn try_mark_ptrace_stopped_for_exit_locked(proc: &mut Process) -> boo
         || proc.tracer_pid.is_none()
         || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         || proc.exec_handoff.is_some()
+        || proc.thread_group.is_oom_killed()
     {
         return false;
     }
@@ -22205,6 +22258,119 @@ mod credential_gate_tests {
     }
 
     #[test]
+    fn host_operations_require_initial_namespace_and_specific_authority() {
+        use cap::CapRights;
+        use HostOperation::*;
+        let mut creds = Credentials::with_ids(0, 0, 0, 7);
+        for (op, bit, right) in [
+            (EnableFips, CAP_SYS_ADMIN, CapRights::ADMIN),
+            (ReadAudit, CAP_AUDIT_READ, CapRights::AUDIT_READ),
+            (ConfigureAudit, CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+            (ReadTrace, CAP_SYS_ADMIN, CapRights::TRACE_READ),
+            (SetForeignAffinity, CAP_SYS_NICE, CapRights::ADMIN),
+        ] {
+            // A uid-zero task with a full bounding set can drop its effective
+            // rights. Possession of an unrelated bit must not restore access.
+            for effective in [0, 1 << CAP_SETUID] {
+                creds.cap_effective = effective;
+                assert_eq!(
+                    authorize_host_operation(op, 42, true, Some(&creds), |_| false).err(),
+                    Some(HostAuthError::Denied)
+                );
+                assert_eq!(
+                    authorize_host_operation_allowed(op, true, Some(&creds), |_| false),
+                    Ok(false)
+                );
+            }
+            let native = |requested| right.allows(requested);
+            assert!(authorize_host_operation(op, 42, true, Some(&creds), native).is_ok());
+            assert_eq!(
+                authorize_host_operation(op, 42, false, Some(&creds), native).err(),
+                Some(HostAuthError::Denied)
+            );
+            // Credential-writer contention preserves native CapRights for boolean
+            // checks, while snapshot-requiring checks fail closed with EAGAIN
+            // rather than misreporting EPERM.
+            assert_eq!(
+                authorize_host_operation_allowed(op, true, None, native),
+                Ok(true)
+            );
+            assert_eq!(
+                authorize_host_operation_allowed(op, true, None, |_| false),
+                Err(HostAuthError::Contended)
+            );
+            assert_eq!(
+                authorize_host_operation_allowed(op, false, None, native),
+                Ok(false)
+            );
+            assert_eq!(
+                authorize_host_operation(op, 42, true, None, native).err(),
+                Some(HostAuthError::Contended)
+            );
+            assert_eq!(
+                authorize_host_operation(op, 42, false, None, native).err(),
+                Some(HostAuthError::Denied)
+            );
+
+            creds.cap_effective = 1 << bit;
+            assert_eq!(
+                authorize_host_operation(op, 42, false, Some(&creds), |_| false).err(),
+                Some(HostAuthError::Denied)
+            );
+            let allowed = authorize_host_operation(op, 42, true, Some(&creds), |_| false).unwrap();
+            assert_eq!(allowed.subject, audit::AuditSubject::new(42, 0, 7, None));
+            assert!(!allowed.unredacted_args);
+        }
+        assert_eq!(
+            HostAuthError::MissingProcess.to_syscall_error(),
+            crate::syscall::SyscallError::ESRCH
+        );
+        assert_eq!(
+            HostAuthError::Contended.to_syscall_error(),
+            crate::syscall::SyscallError::EAGAIN
+        );
+        assert_eq!(
+            HostAuthError::Denied.to_syscall_error(),
+            crate::syscall::SyscallError::EPERM
+        );
+        assert_eq!(audit_authorization_from_check(Ok(true)), Ok(()));
+        assert_eq!(
+            audit_authorization_from_check(Ok(false)),
+            Err(audit::AuditError::AccessDenied)
+        );
+        assert_eq!(
+            audit_authorization_from_check(Err(HostAuthError::Contended)),
+            Err(audit::AuditError::Contended)
+        );
+        assert_eq!(
+            audit_authorization_from_check(Err(HostAuthError::MissingProcess)),
+            Err(audit::AuditError::AccessDenied)
+        );
+        creds.cap_effective = (1 << CAP_AUDIT_READ) | (1 << CAP_AUDIT_CONTROL);
+        let read = |c: &Credentials| {
+            authorize_host_operation(ReadAudit, 42, true, Some(c), |_| false).unwrap()
+        };
+        assert!(read(&creds).unredacted_args);
+        creds.euid = 1000;
+        assert!(!read(&creds).unredacted_args);
+        assert_eq!(read(&creds).subject.uid, 1000);
+
+        // Live-process check: without an active current PID, current_host_*
+        // reports MissingProcess (ESRCH) instead of Denied (EPERM).
+        {
+            let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            assert_eq!(
+                current_host_authorization(EnableFips).err(),
+                Some(HostAuthError::MissingProcess)
+            );
+            assert_eq!(
+                current_host_operation_check(SetForeignAffinity),
+                Err(HostAuthError::MissingProcess)
+            );
+        }
+    }
+
+    #[test]
     fn credential_writer_claim_blocks_ordinary_reader_barging() {
         let identity = test_identity();
         let reader = identity.try_read().expect("initial ordinary reader");
@@ -22640,17 +22806,167 @@ pub fn current_has_root_cap_or_admin(cap_bit: u32) -> bool {
     if !proc.user_ns.is_root() {
         return false;
     }
-    let has_cap = proc
-        .try_credentials_read()
-        .is_some_and(|creds| creds.has_cap(cap_bit));
-    has_cap || proc.has_cap_rights(cap::CapRights::ADMIN)
+    if proc.has_cap_rights(cap::CapRights::ADMIN) {
+        return true;
+    }
+    proc.try_credentials_read()
+        .is_some_and(|creds| creds.has_cap(cap_bit))
 }
 
-/// 判断当前进程是否为 host root（host-mapped euid == 0）。
-///
-/// Host-global privilege gates (audit, FIPS, trace, cgroup governance,
-/// network device moves) MUST use this function instead of checking
-/// `euid == 0`, which only proves namespace-level root.
+/// Operations whose authority is scoped to the initial user namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostOperation {
+    EnableFips,
+    ReadAudit,
+    ConfigureAudit,
+    ReadTrace,
+    SetForeignAffinity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostAuthError {
+    MissingProcess,
+    Contended,
+    Denied,
+}
+
+impl HostAuthError {
+    #[inline]
+    pub(crate) const fn to_syscall_error(self) -> crate::syscall::SyscallError {
+        match self {
+            Self::MissingProcess => crate::syscall::SyscallError::ESRCH,
+            Self::Contended => crate::syscall::SyscallError::EAGAIN,
+            Self::Denied => crate::syscall::SyscallError::EPERM,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostAuthorization {
+    pub(crate) subject: audit::AuditSubject,
+    pub(crate) unredacted_args: bool,
+}
+
+#[inline]
+const fn host_operation_requirements(op: HostOperation) -> (u32, cap::CapRights) {
+    use cap::CapRights;
+    match op {
+        HostOperation::EnableFips => (CAP_SYS_ADMIN, CapRights::ADMIN),
+        HostOperation::ReadAudit => (CAP_AUDIT_READ, CapRights::AUDIT_READ),
+        HostOperation::ConfigureAudit => (CAP_AUDIT_CONTROL, CapRights::AUDIT_WRITE),
+        HostOperation::ReadTrace => (CAP_SYS_ADMIN, CapRights::TRACE_READ),
+        HostOperation::SetForeignAffinity => (CAP_SYS_NICE, CapRights::ADMIN),
+    }
+}
+
+fn authorize_host_operation(
+    op: HostOperation,
+    pid: ProcessId,
+    initial_ns: bool,
+    creds: Option<&Credentials>,
+    has_right: impl FnOnce(cap::CapRights) -> bool,
+) -> Result<HostAuthorization, HostAuthError> {
+    if !initial_ns {
+        return Err(HostAuthError::Denied);
+    }
+    let (bit, right) = host_operation_requirements(op);
+    let Some(creds) = creds else {
+        return Err(HostAuthError::Contended);
+    };
+    if !creds.has_cap(bit) && !has_right(right) {
+        return Err(HostAuthError::Denied);
+    }
+    // A read grant alone only permits redacted arguments. Keep the existing
+    // root-only restriction on full records and require audit control too.
+    Ok(HostAuthorization {
+        subject: audit::AuditSubject::new(pid as u32, creds.euid, creds.egid, None),
+        unredacted_args: op == HostOperation::ReadAudit
+            && creds.euid == 0
+            && creds.has_cap(CAP_AUDIT_CONTROL),
+    })
+}
+
+fn authorize_host_operation_allowed(
+    op: HostOperation,
+    initial_ns: bool,
+    creds: Option<&Credentials>,
+    has_right: impl FnOnce(cap::CapRights) -> bool,
+) -> Result<bool, HostAuthError> {
+    if !initial_ns {
+        return Ok(false);
+    }
+    let (bit, right) = host_operation_requirements(op);
+    if has_right(right) {
+        return Ok(true);
+    }
+    let Some(creds) = creds else {
+        return Err(HostAuthError::Contended);
+    };
+    Ok(creds.has_cap(bit))
+}
+
+/// Take one snapshot for permission, actor and redaction. Drop the PCB and
+/// credential guards before invoking any audit hook or copying to userspace.
+pub(crate) fn current_host_authorization(
+    op: HostOperation,
+) -> Result<HostAuthorization, HostAuthError> {
+    let pid = current_pid().ok_or(HostAuthError::MissingProcess)?;
+    let process = get_process(pid).ok_or(HostAuthError::MissingProcess)?;
+    let proc = process.lock();
+    let initial_ns = proc.user_ns.is_root();
+    if !initial_ns {
+        return Err(HostAuthError::Denied);
+    }
+    let creds = proc.try_credentials_read();
+    authorize_host_operation(op, pid, initial_ns, creds.as_deref(), |right| {
+        proc.has_cap_rights(right)
+    })
+}
+
+/// Boolean host-operation check that distinguishes missing process (`ESRCH`)
+/// and credential-writer contention (`EAGAIN`) from denial, while allowing
+/// initial-namespace native `CapRights` even under sibling credential updates.
+pub(crate) fn current_host_operation_check(op: HostOperation) -> Result<bool, HostAuthError> {
+    let pid = current_pid().ok_or(HostAuthError::MissingProcess)?;
+    let process = get_process(pid).ok_or(HostAuthError::MissingProcess)?;
+    let proc = process.lock();
+    let initial_ns = proc.user_ns.is_root();
+    if !initial_ns {
+        return Ok(false);
+    }
+    let (_, right) = host_operation_requirements(op);
+    if proc.has_cap_rights(right) {
+        return Ok(true);
+    }
+    let creds = proc.try_credentials_read();
+    authorize_host_operation_allowed(op, initial_ns, creds.as_deref(), |_| false)
+}
+
+pub fn current_host_operation_allowed(op: HostOperation) -> bool {
+    matches!(current_host_operation_check(op), Ok(true))
+}
+
+#[inline]
+fn audit_authorization_from_check(
+    check: Result<bool, HostAuthError>,
+) -> Result<(), audit::AuditError> {
+    match check {
+        Ok(true) => Ok(()),
+        Err(HostAuthError::Contended) => Err(audit::AuditError::Contended),
+        Ok(false) | Err(HostAuthError::Denied) | Err(HostAuthError::MissingProcess) => {
+            Err(audit::AuditError::AccessDenied)
+        }
+    }
+}
+
+/// Audit authorizer gate preserving transient credential-writer contention
+/// (`AuditError::Contended` -> `EAGAIN`) instead of collapsing it to `EPERM`.
+pub fn current_audit_authorization(op: HostOperation) -> Result<(), audit::AuditError> {
+    audit_authorization_from_check(current_host_operation_check(op))
+}
+
+/// Identity test only. A host-mapped euid of zero does not imply that any
+/// effective capability survived a privilege drop.
 #[inline]
 pub fn current_is_host_root() -> bool {
     current_host_euid() == Some(0)
@@ -24992,6 +25308,26 @@ mod thread_group_tests {
         let thread = pcb(2, 0);
         let usr1 = crate::signal::Signal::SIGUSR1;
         let usr2 = crate::signal::Signal::SIGUSR2;
+        // Install first. A concurrent non-leader must wait until the
+        // sibling state is committed before it can take its snapshot.
+        let group = Arc::clone(&leader.lock().thread_group);
+        {
+            let mut t = thread.lock();
+            t.tgid = 1;
+            t.thread_group = Arc::clone(&group);
+        }
+        group.join_locked();
+        assert!(leader.lock().thread_group.try_begin_seccomp_install());
+        assert!(!thread.lock().thread_group.try_begin_exec_drain());
+        {
+            let mut t = thread.lock();
+            t.seccomp_state
+                .add_filter(seccomp::strict_filter())
+                .unwrap();
+            t.seccomp_state.no_new_privs = true;
+        }
+        group.end_seccomp_install();
+        assert!(thread.lock().thread_group.try_begin_exec_drain());
         let (thread_files, state) = {
             let mut t = thread.lock();
             t.blocked = usr2.bit();
@@ -25076,7 +25412,14 @@ mod thread_group_tests {
         assert!(matches!(poll_exec_handoff(&leader), HandoffPoll::Pending));
 
         // Taking it installs the exec'ing thread's state and fd table.
+        // A sibling attempting TSYNC after the clone is refused both
+        // before and after the leader takes the handoff, up to guard drop.
+        assert!(!leader.lock().thread_group.try_begin_seccomp_install());
         let taken = take_exec_handoff(&leader).expect("pending handoff");
+        assert!(!leader.lock().thread_group.try_begin_seccomp_install());
+        group.end_exec_drain();
+        assert!(group.try_begin_seccomp_install());
+        group.end_seccomp_install();
         assert!(taken.elf_data.is_empty());
         assert_eq!(
             taken.exe_path.as_ref().map(|p| p.entry.as_str()),
@@ -25092,9 +25435,15 @@ mod thread_group_tests {
             assert_eq!(l.rlimits[0].rlim_cur, 77);
             // Bumped past both tasks' generations, never back (review F9).
             assert_eq!(l.seccomp_generation, 6);
+            assert!(l.seccomp_state.no_new_privs);
+            assert_eq!(
+                evaluate_seccomp_locked(&l, 57, &[0; 6]).action,
+                seccomp::SeccompAction::Kill
+            );
             assert!(Arc::ptr_eq(&l.files, &thread_files));
         }
         assert_eq!(thread_files.lock().owners(), 2);
+        assert_eq!(group.leave_locked(), 1);
     }
 
     #[test]
@@ -25124,6 +25473,8 @@ mod thread_group_tests {
             }
         };
         let group = Arc::clone(&leader.lock().thread_group);
+        assert!(group.try_begin_exec_drain());
+        assert!(!group.try_begin_seccomp_install());
         {
             let mut l = leader.lock();
             assert!(leader_accepts_exec_handoff(&l, 1, &group));
@@ -25154,6 +25505,10 @@ mod thread_group_tests {
             }
             other => panic!("expected the handoff back, got {:?}", other),
         }
+        // The interrupted publisher drops its claim on the abandoned path.
+        group.end_exec_drain();
+        assert!(group.try_begin_seccomp_install());
+        group.end_seccomp_install();
         assert!(leader.lock().exec_handoff.is_none());
         assert!(!leader_accepts_exec_handoff(&leader.lock(), 1, &group));
         // Exit has removed the handoff, but has yet to leave the live set.
@@ -26450,6 +26805,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let retarget_group: Option<(Arc<ThreadGroup>, u64)>;
         let mut handoff_fds = AdmittedMap::new(HeapClass::CoreProcess);
         let exit_fds: ExtractedExitFds;
+        let exit_fs_handle: Option<Arc<crate::fs_context::FsContextHandle>>;
+        let exit_fs_state: Option<crate::fs_context::FsContextState>;
         let exit_seccomp: SeccompState;
         let exit_rt_sigqueue: crate::signal::RtSigQueue;
         let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
@@ -26475,6 +26832,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_session_keyring: i32;
         // Removed mmap_snapshot (allocation-free validation)
 
+        let detached_fs_sentinel = detached_zombie_fs_preallocated();
         {
             let mut proc = process.lock();
             tgid = proc.tgid;
@@ -26498,6 +26856,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 let files = Arc::clone(&proc.files);
                 release_files_owner_locked_for_exit(&proc, &files)
             };
+            // POSIX exit_fs semantics: detach shared `FsContextHandle` (CLONE_FS,
+            // threads, exec handoffs) and drop private directory bindings before
+            // publishing Zombie / waking vfork parents so unreaped zombies never
+            // keep `Arc::strong_count(&parent.fs) > 1` or pin mounts.
+            (exit_fs_handle, exit_fs_state) =
+                release_fs_on_exit_locked(&mut proc, detached_fs_sentinel);
         }
         // A perf descriptor can wait for the current thread's own step.
         // Release it first, then run all potentially sleeping destructors
@@ -26512,6 +26876,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         }
         drop(handoff_fds);
         drop(exit_fds);
+        drop(exit_fs_handle);
+        drop(exit_fs_state);
         {
             let mut proc = process.lock();
             // G7 (review D3): group signals this task claimed but never
@@ -27879,6 +28245,62 @@ fn detached_zombie_mm() -> Option<Arc<MmLock>> {
     }
     let fresh = Arc::try_new(MmLock::new(MmState::new(DEFAULT_MMAP_BASE))).ok()?;
     Some(Arc::clone(DETACHED_ZOMBIE_MM.call_once(|| fresh)))
+}
+
+static DETACHED_ZOMBIE_FS: spin::Once<Arc<crate::fs_context::FsContextHandle>> = spin::Once::new();
+
+fn ensure_detached_zombie_fs() -> Result<Arc<crate::fs_context::FsContextHandle>, ()> {
+    if let Some(fs) = DETACHED_ZOMBIE_FS.get() {
+        return Ok(Arc::clone(fs));
+    }
+    let fresh = Arc::try_new(crate::fs_context::FsContextHandle::new(
+        crate::fs_context::FsContextState::empty(),
+        0o022,
+    ))
+    .map_err(|_| ())?;
+    Ok(Arc::clone(DETACHED_ZOMBIE_FS.call_once(|| fresh)))
+}
+
+/// Strictly allocation-free accessor used by `terminate_process()`.
+/// Every PCB constructor (`Process::new` / `Process::try_new_with_parts`) and
+/// `process::init()` guarantee `DETACHED_ZOMBIE_FS` is already populated.
+fn detached_zombie_fs_preallocated() -> Arc<crate::fs_context::FsContextHandle> {
+    Arc::clone(
+        DETACHED_ZOMBIE_FS
+            .get()
+            .expect("detached zombie fs sentinel initialized before PCB creation"),
+    )
+}
+
+fn release_fs_on_exit_locked(
+    proc: &mut Process,
+    sentinel: Arc<crate::fs_context::FsContextHandle>,
+) -> (
+    Option<Arc<crate::fs_context::FsContextHandle>>,
+    Option<crate::fs_context::FsContextState>,
+) {
+    if Arc::strong_count(&proc.fs) > 1 {
+        (Some(core::mem::replace(&mut proc.fs, sentinel)), None)
+    } else {
+        // Keep private `Arc<FsContextHandle>` intact so `try_recycle_reaped_pcb`
+        // can still prove unique ownership via `Arc::get_mut`, while releasing
+        // any retained root/cwd directory handles immediately on exit.
+        (
+            None,
+            Some(proc.fs.replace(crate::fs_context::FsContextState::empty())),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn release_fs_on_exit_for_test(process: &ProcessArc) {
+    let sentinel = detached_zombie_fs_preallocated();
+    let (old_handle, old_state) = {
+        let mut proc = process.lock();
+        release_fs_on_exit_locked(&mut proc, sentinel)
+    };
+    drop(old_handle);
+    drop(old_state);
 }
 
 /// N4: Atomically swap `proc.memory_space`/`user_memory_space` (and optionally
@@ -30062,12 +30484,6 @@ fn handle_namespace_init_death(
         if membership.ns.is_init(dying_pid) {
             // mark_shutting_down latches once: only the first init-death cascades.
             if membership.ns.mark_shutting_down() {
-                // Mark the whole descendant subtree shutting-down up
-                // front so a member joining a nested namespace mid-cascade is never
-                // adopted as a reaper by reparent_orphans (which skips is_shutting_down
-                // namespaces).
-                membership.ns.mark_descendants_shutting_down();
-
                 // Gate to prevent leaking namespace IDs + PIDs.
                 kprintln!(
                     "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
@@ -30075,40 +30491,13 @@ fn handle_namespace_init_death(
                     dying_pid
                 );
 
-                // Fallible enumeration — an OOM here must not panic and
-                // abandon teardown; log and skip the cascade (logged leak) instead.
-                let victims = match crate::pid_namespace::get_cascade_kill_pids_fallible(
-                    &membership.ns,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        klog_force!(
-                            "R171-S: cascade enumeration OOM for ns {} (init {}); members left un-cascaded (logged leak)",
-                            membership.ns.id().raw(),
-                            dying_pid
-                        );
-                        break;
-                    }
-                };
-
-                if !victims.is_empty() {
-                    // Gate namespace cascade logging.
-                    kprintln!(
-                        "[PID NS] Sending SIGKILL to {} processes in namespace {}",
-                        victims.len(),
-                        membership.ns.id().raw()
-                    );
-
-                    for victim_pid in victims {
-                        if victim_pid == dying_pid {
-                            continue;
-                        }
-                        // Deferred, no-return-free kill for EVERY victim
-                        // (including the current task, which is merely deferred — never
-                        // self-halted from inside this teardown).
+                // The latch excludes further publications in the whole
+                // subtree. Post deferred exits only after releasing map locks.
+                membership
+                    .ns
+                    .for_each_shutdown_victim(dying_pid, |victim_pid| {
                         force_remote_kill(victim_pid, sigkill_code, &membership.ns);
-                    }
-                }
+                    });
             }
             // Only one namespace can have this process as init
             // (processes are init only in their owning namespace)
@@ -30137,15 +30526,23 @@ fn force_remote_kill(
     };
     let post = {
         let mut proc = arc.lock();
-        // The namespace member list contains reusable numeric PIDs. Revalidate
-        // membership against the resolved PCB under the same guard that posts
-        // the fatal request, so PID recycling cannot kill an unrelated task.
-        if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
-            return;
-        }
-        request_process_exit_locked(&mut proc, exit_code, crate::get_ticks())
+        request_namespace_exit_locked(&mut proc, shutting_namespace, exit_code, crate::get_ticks())
     };
     let _ = finish_process_exit_request(post);
+}
+
+/// A detached task's PID may already refer to a different process. Match
+/// membership under the guard that posts the exit to the resolved PCB.
+pub(crate) fn request_namespace_exit_locked(
+    proc: &mut Process,
+    shutting_namespace: &crate::pid_namespace::PidNamespaceArc,
+    exit_code: i32,
+    now: u64,
+) -> FatalExitPost {
+    if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
+        return FatalExitPost::None;
+    }
+    request_process_exit_locked(proc, exit_code, now)
 }
 
 /// G8: claim zombie `pid` for one waiter; false when another waiter of
@@ -30560,6 +30957,32 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 // G8: a task that never ran leaves the live set here.
                 if core::mem::take(&mut proc.group_live) {
                     let _ = proc.thread_group.leave_live();
+                }
+                // If `oom_kill()` targeted this unscheduled `CLONE_THREAD` child
+                // while it briefly sat `Ready` before scheduler/cgroup admission
+                // failed, undo the group-wide OOM mark atomically under
+                // `OOM_EXIT_GRACE` so the surviving parent group is never
+                // permanently exempted from OOM selection.
+                if remaining >= 1
+                    && proc.thread_group.oom_victim_pid.load(Ordering::Acquire) == pid as u32
+                {
+                    let mut grace = OOM_EXIT_GRACE.lock();
+                    if proc
+                        .thread_group
+                        .oom_victim_pid
+                        .compare_exchange(pid as u32, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let _ = proc.thread_group.oom_state.compare_exchange(
+                            ThreadGroup::OOM_GROUP_KILLED,
+                            ThreadGroup::OOM_GROUP_NONE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        if grace.is_some_and(|g| g.group_id == proc.thread_group.id()) {
+                            *grace = None;
+                        }
+                    }
                 }
 
                 let memory_space = proc.memory_space;
@@ -32427,6 +32850,252 @@ fn oom_counts_heap_image_and_page_tables() {
     state.exec_pending_bytes = 100 * 4096;
     state.stack_grow_pending_bytes = 100 * 4096;
     assert_eq!(oom_resident_pages(&state), 15);
+
+    // Regression: once a multi-threaded group A is OOM-killed, expiring the
+    // single global OOM_EXIT_GRACE and moving it to group B (or clearing it)
+    // must never allow a sibling thread of group A to be selected or killed a
+    // second time, even before group A reaches `terminate_process()`.
+    mm::publish_heap_budgets();
+    let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let saved_grace = *OOM_EXIT_GRACE.lock();
+    *OOM_EXIT_GRACE.lock() = None;
+
+    let make_proc =
+        |pid: ProcessId, tgid: ProcessId, tg: Arc<ThreadGroup>, pages: u64| -> ProcessArc {
+            let pcb =
+                Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("oom-test", ""), 120)
+                    .expect("create test pcb");
+            {
+                let mut p = pcb.lock();
+                p.tgid = tgid;
+                p.thread_group = tg;
+                p.memory_space = 0x2000;
+                p.is_kthread = false;
+                p.state = ProcessState::Ready;
+                p.mm.lock().elf_charged_bytes = pages * 4096;
+            }
+            pcb
+        };
+
+    let tg_a = Arc::new(ThreadGroup::new());
+    tg_a.members.store(2, Ordering::Release);
+    tg_a.live.store(2, Ordering::Release);
+    let tg_b = Arc::new(ThreadGroup::new());
+    let tg_c = Arc::new(ThreadGroup::new());
+
+    // Allocate four fresh PID slots at the tail of PROCESS_TABLE so this test
+    // works even before `process::init()` and never collides with live entries.
+    let [pid_a1, pid_a2, pid_b1, pid_c1] = {
+        let mut table = PROCESS_TABLE.write();
+        let base = table.len().max(2);
+        while table.len() < base + 4 {
+            table.try_push(None).expect("grow test PROCESS_TABLE");
+        }
+        [base, base + 1, base + 2, base + 3]
+    };
+    let proc_a1 = make_proc(pid_a1, pid_a1, Arc::clone(&tg_a), 500);
+    let proc_a2 = make_proc(pid_a2, pid_a1, Arc::clone(&tg_a), 500);
+    let proc_b1 = make_proc(pid_b1, pid_b1, Arc::clone(&tg_b), 300);
+    let proc_c1 = make_proc(pid_c1, pid_c1, Arc::clone(&tg_c), 100);
+    let gen_a1 = proc_a1.lock().generation;
+    let gen_a2 = proc_a2.lock().generation;
+    let gen_b1 = proc_b1.lock().generation;
+
+    {
+        let mut table = PROCESS_TABLE.write();
+        for (pid, arc) in [
+            (pid_a1, &proc_a1),
+            (pid_a2, &proc_a2),
+            (pid_b1, &proc_b1),
+            (pid_c1, &proc_c1),
+        ] {
+            table[pid] = Some(Arc::clone(arc));
+        }
+    }
+
+    // 1. Kill A1 -> group A is marked OOM_GROUP_KILLED and owns OOM_EXIT_GRACE.
+    assert!(oom_kill(pid_a1, gen_a1, -9));
+    assert!(tg_a.is_oom_killed());
+    // Immediate duplicate kill against sibling A2 is rejected.
+    assert!(!oom_kill(pid_a2, gen_a2, -9));
+
+    // 2. While A's grace is active, snapshot yields VictimPending for A.
+    let t_start = OOM_EXIT_GRACE
+        .lock()
+        .expect("oom_kill armed grace")
+        .since_ns;
+    assert!(matches!(
+        oom_snapshot_at(t_start + 1_000_000),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_a1
+    ));
+
+    // 3. After A's 250ms grace expires (while A1/A2 have not yet reached
+    //    terminate_process so tg_a.exiting is still false), snapshot skips
+    //    both A1 and A2 and selects B1.
+    let t_after_a = t_start.saturating_add(OomExitGrace::TIMEOUT_NS + 1);
+    assert!(matches!(
+        oom_snapshot_at(t_after_a),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
+    ));
+
+    // 4. Kill B1 (overwriting the single global OOM_EXIT_GRACE with B), then
+    //    clear OOM_EXIT_GRACE (simulating B finishing teardown while A is
+    //    still stuck before terminate_process).
+    assert!(oom_kill(pid_b1, gen_b1, -9));
+    assert!(tg_b.is_oom_killed());
+    *OOM_EXIT_GRACE.lock() = None;
+
+    // 5. Snapshot must STILL skip A2 (never re-select A2 and never re-arm a
+    //    fresh grace for A) and immediately select healthy group C1.
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
+    ));
+    assert!(OOM_EXIT_GRACE.lock().is_none());
+    // Direct oom_kill against sibling A2 remains rejected even with grace cleared.
+    assert!(!oom_kill(pid_a2, gen_a2, -9));
+
+    // 6. Recycling a ThreadGroup clears its OOM state back to OOM_GROUP_NONE.
+    tg_b.reset_for_recycle();
+    assert!(!tg_b.is_oom_killed());
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_NONE
+    );
+
+    // 7. An OOM-killed tracee must bypass PTRACE_EVENT_EXIT stop so a stalled
+    //    tracer cannot strand group teardown and memory reclamation.
+    {
+        let mut p_a2 = proc_a2.lock();
+        p_a2.tracer_pid = Some(1);
+        assert!(
+            !try_mark_ptrace_stopped_for_exit_locked(&mut p_a2),
+            "OOM-killed group must not park in ptrace exit stop"
+        );
+        p_a2.tracer_pid = None;
+    }
+
+    // 8. A `Provisioning` CLONE_THREAD child is unpublished and must never be
+    //    selected or OOM-killed (which would strand the live parent group if
+    //    the child later rolls back).
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Provisioning;
+        p_b1.pending_kill.store(false, Ordering::Release);
+        p_b1.group_fatal = false;
+        p_b1.mm.lock().elf_charged_bytes = 900 * 4096;
+    }
+    assert!(
+        !oom_kill(pid_b1, gen_b1, -9),
+        "Provisioning child must not be OOM-killed"
+    );
+    assert!(!tg_b.is_oom_killed());
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
+    ));
+
+    // 9. A first-time OOM scan observing a last-member Zombie whose address
+    //    space teardown has not completed (`!teardown_done`) must grant
+    //    OOM_EXIT_GRACE even after `memory_space` has been cleared to 0.
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Zombie;
+        p_b1.memory_space = 0;
+        p_b1.teardown_done.store(false, Ordering::Release);
+        p_b1.group_live = false;
+        tg_b.live.store(0, Ordering::Release);
+    }
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
+    ));
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_GRACE_GRANTED
+    );
+
+    // 10. A vanished grace owner's unexpired timestamp must not suppress grace
+    //     for another dying group seen in the same scan.
+    tg_b.oom_state
+        .store(ThreadGroup::OOM_GROUP_NONE, Ordering::Release);
+    *OOM_EXIT_GRACE.lock() = Some(OomExitGrace {
+        group_id: u64::MAX - 7,
+        since_ns: t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 4),
+    });
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
+    ));
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_GRACE_GRANTED
+    );
+
+    // 11. A ptrace-stalled fatal exit whose grace expired is NOT permanently
+    //     exempt from OOM selection/kill: OOM can still select and wake it.
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Ready;
+        p_b1.memory_space = 0x2000;
+        p_b1.group_live = true;
+        tg_b.live.store(1, Ordering::Release);
+        p_b1.group_fatal = true;
+        p_b1.ptrace_stopped = true;
+        p_b1.pending_kill.store(false, Ordering::Release);
+        p_b1.mm.lock().elf_charged_bytes = 900 * 4096;
+    }
+    let t_after_b = t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS * 3);
+    assert!(matches!(
+        oom_snapshot_at(t_after_b),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
+    ));
+    assert!(oom_kill(pid_b1, gen_b1, -9));
+    assert!(tg_b.is_oom_killed());
+
+    // 12. If an unscheduled CLONE_THREAD child was OOM-killed before failing
+    //     admission and rolling back via `cleanup_unscheduled_process`, the
+    //     surviving parent group must have `oom_state` and `OOM_EXIT_GRACE`
+    //     cleared so it is not permanently exempted from OOM.
+    let tg_d = Arc::new(ThreadGroup::new());
+    tg_d.members.store(2, Ordering::Release);
+    tg_d.live.store(2, Ordering::Release);
+    let [pid_d1, pid_d2] = {
+        let mut table = PROCESS_TABLE.write();
+        let base = table.len();
+        table.try_push(None).expect("grow table d1");
+        table.try_push(None).expect("grow table d2");
+        [base, base + 1]
+    };
+    let proc_d1 = make_proc(pid_d1, pid_d1, Arc::clone(&tg_d), 10);
+    let proc_d2 = make_proc(pid_d2, pid_d1, Arc::clone(&tg_d), 10);
+    let gen_d2 = proc_d2.lock().generation;
+    {
+        let mut table = PROCESS_TABLE.write();
+        table[pid_d1] = Some(Arc::clone(&proc_d1));
+        table[pid_d2] = Some(Arc::clone(&proc_d2));
+    }
+    assert!(oom_kill(pid_d2, gen_d2, -9));
+    assert!(tg_d.is_oom_killed());
+    assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), pid_d2 as u32);
+    // Clear memory_space before host rollback so cleanup_unscheduled_process
+    // does not touch real page tables.
+    proc_d2.lock().memory_space = 0;
+    cleanup_unscheduled_process(pid_d2);
+    assert!(!tg_d.is_oom_killed());
+    assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), 0);
+    assert!(OOM_EXIT_GRACE.lock().is_none());
+
+    // Clean up test entries and restore global grace state.
+    {
+        let mut table = PROCESS_TABLE.write();
+        for pid in [pid_a1, pid_a2, pid_b1, pid_c1, pid_d1, pid_d2] {
+            if let Some(slot) = table.get_mut(pid) {
+                *slot = None;
+            }
+        }
+    }
+    *OOM_EXIT_GRACE.lock() = saved_grace;
 }
 
 #[cfg(test)]
@@ -32595,11 +33264,47 @@ mod process_arc_freelist_tests {
     }
 }
 
+// One in-flight group gets a bounded chance to return pages. Keep only a
+// numeric identity. Holding its Arc here would delay the very teardown we need.
+#[derive(Clone, Copy)]
+struct OomExitGrace {
+    group_id: u64,
+    since_ns: u64,
+}
+
+impl OomExitGrace {
+    const TIMEOUT_NS: u64 = 250_000_000;
+
+    fn active(&self, now_ns: u64) -> bool {
+        now_ns.saturating_sub(self.since_ns) < Self::TIMEOUT_NS
+    }
+}
+
+static OOM_EXIT_GRACE: spin::Mutex<Option<OomExitGrace>> = spin::Mutex::new(None);
+
 /// Return the highest-scoring currently observable OOM victim without allocating.
-/// Every lock in this recovery scan is nonblocking: a contended table, PCB, mm,
-/// or credential object is deferred to a later allocator-failure poll.
-pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
-    let table = PROCESS_TABLE.try_lock()?;
+/// A failed try-lock does not establish that all candidates are protected.
+pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
+    oom_snapshot_at(crate::time::monotonic_ns())
+}
+
+fn oom_snapshot_at(now: u64) -> mm::oom_killer::OomSelection {
+    use mm::oom_killer::{OomExitState, OomSelection};
+    let Some(table) = PROCESS_TABLE.try_read() else {
+        return OomSelection::Contended;
+    };
+    let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
+        return OomSelection::Contended;
+    };
+    // Track the lifetime of the whole group. Completion of its first
+    // exiting thread must not restart the deadline for another member.
+    let mut saw_group = false;
+    let mut contended = false;
+    // If an unexpired grace owner has already vanished from PROCESS_TABLE,
+    // defer granting grace to a newly observed dying group until the end of
+    // this scan confirms `!saw_group` so we never skip it and kill a healthy
+    // process unnecessarily.
+    let mut deferred_grace: Option<(usize, u64, ProcessId)> = None;
     let mut best_unprotected: Option<mm::OomProcessInfo> = None;
     let mut best_unprotected_score = i64::MIN;
     let mut best_low_protected: Option<(mm::OomProcessInfo, crate::cgroup::CgroupId)> = None;
@@ -32607,12 +33312,88 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
     let mut best_min_protected: Option<mm::OomProcessInfo> = None;
     let mut best_min_protected_score = i64::MIN;
 
-    for process in table.iter().flatten() {
-        let proc = match process.try_lock() {
-            Some(proc) => proc,
-            None => continue,
+    for (slot_idx, slot) in table.iter().enumerate() {
+        let Some(process) = slot.as_ref() else {
+            continue;
         };
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        let Some(proc) = process.try_lock() else {
+            contended = true;
+            continue;
+        };
+        let group_id = proc.thread_group.id();
+        if let Some(exit) = grace.filter(|g| g.group_id == group_id) {
+            if !proc.teardown_done.load(Ordering::Acquire) {
+                saw_group = true;
+                if exit.active(now) {
+                    return OomSelection::VictimPending { tgid: proc.tgid };
+                }
+            }
+            // If this group was already OOM-killed, always skip it even after
+            // grace expiry. If it was only granted a normal-exit grace and is
+            // stalled in ptrace exit stop (or has live siblings while a member
+            // is ptrace-stalled), fall through after expiry so OOM can wake/kill
+            // it instead of leaving it permanently exempt.
+            if proc.thread_group.is_oom_killed()
+                || (!proc.ptrace_stopped
+                    && (matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                        || proc.needs_exit_progress()
+                        || proc.group_fatal
+                        || proc.thread_group.exiting.load(Ordering::Acquire)))
+            {
+                continue;
+            }
+        }
+        if proc.teardown_done.load(Ordering::Acquire) || proc.state == ProcessState::Provisioning {
+            continue;
+        }
+        let oom_state = proc.thread_group.oom_state.load(Ordering::Acquire);
+        // Once a thread group has been targeted by `oom_kill()`, never select
+        // a sibling thread or re-arm a fresh grace window after the global
+        // grace slot moves on or clears.
+        if oom_state == ThreadGroup::OOM_GROUP_KILLED {
+            continue;
+        }
+        // A normal worker's close/exit may block while siblings continue
+        // using this mm. Skip that worker, without excluding the group.
+        // A Zombie/Terminated task with `!teardown_done` is still releasing
+        // its address space (even after `memory_space` is zeroed); classify it
+        // as exiting so a first-time scan grants grace to a dying last-member
+        // group. A ptrace-stopped task whose normal-exit grace already expired
+        // (`OOM_GROUP_GRACE_GRANTED`) remains eligible so OOM can wake it.
+        let zombie_or_terminated =
+            matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated);
+        let stalled_in_ptrace_after_grace =
+            proc.ptrace_stopped && oom_state == ThreadGroup::OOM_GROUP_GRACE_GRANTED;
+        let group_dying = proc.group_fatal || proc.thread_group.exiting.load(Ordering::Acquire);
+        let exit = if stalled_in_ptrace_after_grace && !zombie_or_terminated {
+            OomExitState::Eligible
+        } else {
+            OomExitState::classify(
+                zombie_or_terminated || proc.needs_exit_progress(),
+                group_dying,
+                proc.thread_group.live(),
+                proc.group_live,
+            )
+        };
+        if exit != OomExitState::Eligible {
+            if oom_state == ThreadGroup::OOM_GROUP_NONE
+                && exit == OomExitState::GroupExiting
+                && (proc.memory_space != 0 || zombie_or_terminated)
+                && !proc.is_kthread
+            {
+                if grace.is_none_or(|g| !g.active(now)) {
+                    proc.thread_group
+                        .oom_state
+                        .store(ThreadGroup::OOM_GROUP_GRACE_GRANTED, Ordering::Release);
+                    *grace = Some(OomExitGrace {
+                        group_id,
+                        since_ns: now,
+                    });
+                    return OomSelection::VictimPending { tgid: proc.tgid };
+                } else if deferred_grace.is_none() {
+                    deferred_grace = Some((slot_idx, group_id, proc.tgid));
+                }
+            }
             continue;
         }
 
@@ -32623,7 +33404,10 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         let rss_pages = {
             let mm_state = match proc.mm.try_lock() {
                 Some(mm_state) => mm_state,
-                None => continue,
+                None => {
+                    contended = true;
+                    continue;
+                }
             };
             oom_resident_pages(&mm_state)
         };
@@ -32631,7 +33415,10 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         let (uid, gid) = {
             let creds = match proc.credentials.try_read() {
                 Some(creds) => creds,
-                None => continue,
+                None => {
+                    contended = true;
+                    continue;
+                }
             };
             (creds.uid, creds.gid)
         };
@@ -32672,13 +33459,52 @@ pub fn oom_snapshot() -> Option<mm::OomProcessInfo> {
         }
     }
 
-    if best_unprotected.is_some() {
-        best_unprotected
+    if !saw_group {
+        // Never infer a pending identity from a contended PCB. A vanished
+        // group can only be forgotten after a complete scan. Retain an
+        // expired timestamp across contention without blocking other groups.
+        if !contended {
+            *grace = None;
+            if let Some((slot_idx, new_group_id, new_tgid)) = deferred_grace {
+                if let Some(Some(process)) = table.get(slot_idx) {
+                    if let Some(proc) = process.try_lock() {
+                        if !proc.teardown_done.load(Ordering::Acquire)
+                            && proc.thread_group.id() == new_group_id
+                            && proc.thread_group.oom_state.load(Ordering::Acquire)
+                                == ThreadGroup::OOM_GROUP_NONE
+                        {
+                            proc.thread_group
+                                .oom_state
+                                .store(ThreadGroup::OOM_GROUP_GRACE_GRANTED, Ordering::Release);
+                            *grace = Some(OomExitGrace {
+                                group_id: new_group_id,
+                                since_ns: now,
+                            });
+                            return OomSelection::VictimPending { tgid: new_tgid };
+                        }
+                    }
+                }
+                // The deferred dying candidate finished teardown or became
+                // contended during this pass; re-scan cleanly with `*grace == None`
+                // so any other dying group observed in this scan gets grace first.
+                return OomSelection::Contended;
+            }
+        } else if grace.is_some_and(|g| g.active(now)) {
+            return OomSelection::Contended;
+        }
+    }
+    drop(grace);
+    if let Some(candidate) = best_unprotected {
+        OomSelection::Candidate(candidate)
     } else if let Some((candidate, cgroup_id)) = best_low_protected {
         crate::cgroup::record_memory_low_event(cgroup_id);
-        Some(candidate)
+        OomSelection::Candidate(candidate)
+    } else if let Some(candidate) = best_min_protected {
+        OomSelection::Candidate(candidate)
+    } else if contended {
+        OomSelection::Contended
     } else {
-        best_min_protected
+        OomSelection::NoVictim
     }
 }
 
@@ -32694,17 +33520,45 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
         Some(proc) => proc,
         None => return false,
     };
-    if proc.pid != pid || proc.generation != generation {
+    let allow_ptrace_wake = proc.ptrace_stopped
+        && proc.thread_group.oom_state.load(Ordering::Acquire)
+            == ThreadGroup::OOM_GROUP_GRACE_GRANTED;
+    if proc.pid != pid
+        || proc.generation != generation
+        || proc.state == ProcessState::Provisioning
+        || proc.thread_group.is_oom_killed()
+        || (proc.needs_exit_progress() && !allow_ptrace_wake)
+        || ((proc.group_fatal || proc.thread_group.exiting.load(Ordering::Acquire))
+            && !allow_ptrace_wake)
+    {
         return false;
     }
-
+    let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
+        return false;
+    };
+    // Re-check under `OOM_EXIT_GRACE` so concurrent `oom_kill()` calls targeting
+    // sibling threads of the same `ThreadGroup` cannot both mark the group.
+    if proc.thread_group.is_oom_killed() {
+        return false;
+    }
     let victim_cgroup_id = proc.cgroup_id;
     let post = request_process_exit_locked(&mut proc, exit_code, crate::get_ticks());
     // The threads share the victim's memory, so killing one
     // frees nothing; its teardown ends the whole group.
     if post != FatalExitPost::None {
         proc.group_fatal = true;
+        proc.thread_group
+            .oom_victim_pid
+            .store(pid as u32, Ordering::Release);
+        proc.thread_group
+            .oom_state
+            .store(ThreadGroup::OOM_GROUP_KILLED, Ordering::Release);
+        *grace = Some(OomExitGrace {
+            group_id: proc.thread_group.id(),
+            since_ns: crate::time::monotonic_ns(),
+        });
     }
+    drop(grace);
     drop(proc);
     let killed = finish_process_exit_request(post);
     if killed {

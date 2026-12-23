@@ -1439,57 +1439,32 @@ fn allow_rst(now_ms: u64) -> bool {
 // SYN Cookie SYN-ACK Rate Limiting
 // ============================================================================
 
-/// Maximum SYN-cookie SYN-ACK packets per window period.
-///
-/// SYN cookies generate stateless SYN-ACK responses. Without a
-/// global rate limit, spoofed SYN floods cause the server to reflect SYN-ACKs
-/// to victims (low amplification ~1.2x but still undesirable). 200/sec is
-/// generous enough for legitimate handshakes under load while capping
-/// reflection bandwidth.
-const SYNACK_COOKIE_RATE_LIMIT: u32 = 200;
+/// Both address families share the namespace budget. A single listener
+/// cannot use up its peers' allowance. Rows are admitted at socket birth,
+/// so the fallback adds no allocation under memory pressure.
+const COOKIE_PER_LISTENER: u32 = 2048;
+const COOKIE_PER_NAMESPACE: u32 = 8192;
+const COOKIE_WINDOW_MS: u64 = 1000;
 
-/// SYN-cookie SYN-ACK rate limiting window in milliseconds.
-const SYNACK_COOKIE_RATE_WINDOW_MS: u64 = 1000;
+#[derive(Default)]
+struct CookieWindow {
+    start_ms: u64,
+    used: u32,
+}
 
-/// Token bucket for SYN-cookie SYN-ACK rate limiting.
-static SYNACK_COOKIE_TOKENS: AtomicU32 = AtomicU32::new(SYNACK_COOKIE_RATE_LIMIT);
-
-/// Window start time for SYN-cookie SYN-ACK rate limiter.
-static SYNACK_COOKIE_WINDOW_START: AtomicU64 = AtomicU64::new(0);
-
-/// Check if a SYN-cookie SYN-ACK can be sent (rate limiter).
-///
-/// Token bucket rate limiting for stateless SYN-cookie SYN-ACK
-/// responses to reduce spoofed-source reflection amplification.
-fn allow_syn_cookie_ack(now_ms: u64) -> bool {
-    // Use compare_exchange on window start so only one CPU wins the reset
-    // race, preventing concurrent token refill on SMP (same as allow_rst).
-    // Use AcqRel/Release ordering (same rationale as
-    // allow_challenge_ack) to prevent a second CPU from seeing the new
-    // window but stale zero tokens.
-    let window_start = SYNACK_COOKIE_WINDOW_START.load(Ordering::Acquire);
-    if window_start == 0 || now_ms.saturating_sub(window_start) >= SYNACK_COOKIE_RATE_WINDOW_MS {
-        if SYNACK_COOKIE_WINDOW_START
-            .compare_exchange(window_start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            SYNACK_COOKIE_TOKENS.store(SYNACK_COOKIE_RATE_LIMIT, Ordering::Release);
+impl CookieWindow {
+    fn available(&mut self, now_ms: u64, limit: u32) -> bool {
+        if self.used == 0 || now_ms.saturating_sub(self.start_ms) >= COOKIE_WINDOW_MS {
+            self.start_ms = now_ms;
+            self.used = 0;
         }
+        self.used < limit
     }
+}
 
-    let mut tokens = SYNACK_COOKIE_TOKENS.load(Ordering::Acquire);
-    while tokens > 0 {
-        match SYNACK_COOKIE_TOKENS.compare_exchange_weak(
-            tokens,
-            tokens - 1,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(current) => tokens = current,
-        }
-    }
-    false
+struct NamespaceSockets {
+    count: u64,
+    cookies: CookieWindow,
 }
 
 // ============================================================================
@@ -2032,6 +2007,7 @@ fn fold_ipv6_for_isn(ip6: crate::ipv6::Ipv6Addr) -> Ipv4Addr {
 ///
 /// Both queues are bounded to prevent resource exhaustion from SYN floods.
 struct TcpListenState {
+    cookies: CookieWindow,
     /// Maximum half-open connections (SYN queue size)
     syn_backlog: usize,
     /// Maximum pending accept connections (accept queue size)
@@ -2058,6 +2034,7 @@ impl TcpListenState {
         // Clamp backlog to valid range
         let effective = backlog.clamp(1, TCP_MAX_ACCEPT_BACKLOG);
         Ok(TcpListenState {
+            cookies: CookieWindow::default(),
             syn_backlog: TCP_MAX_SYN_BACKLOG.min(effective),
             accept_backlog: effective,
             tfo_pending: try_new_socket_arc(AtomicU32::new(0))?,
@@ -2072,6 +2049,24 @@ impl TcpListenState {
     #[inline]
     fn total_syn_len(&self) -> usize {
         self.syn_queue.len().saturating_add(self.syn_queue_v6.len())
+    }
+
+    /// The caller holds the listener lock. No path takes it while
+    /// holding per_ns_counts. Charge both counters or neither.
+    fn allow_cookie(&mut self, table: &SocketTable, ns: NamespaceId, now_ms: u64) -> bool {
+        if !self.cookies.available(now_ms, COOKIE_PER_LISTENER) {
+            return false;
+        }
+        let mut counts = table.per_ns_counts.lock();
+        let Some(row) = counts.get_mut(&ns) else {
+            return false;
+        };
+        if !row.cookies.available(now_ms, COOKIE_PER_NAMESPACE) {
+            return false;
+        }
+        self.cookies.used += 1;
+        row.cookies.used += 1;
+        true
     }
 
     /// Enqueue a half-open connection.
@@ -2964,10 +2959,6 @@ pub struct SocketState {
     opt_tcp_user_mss: AtomicU32,
     /// Canonical host UID of socket creator (`u32::MAX` = unmapped/unknown)
     owner_host_uid: AtomicU32,
-    /// Socket option: SO_BINDTODEVICE bound interface index (0 = unbound)
-    opt_bind_ifindex: AtomicU32,
-    /// Socket option: SO_BINDTODEVICE bound interface name `(buf, len)` (inline, 0 heap)
-    opt_bind_ifname: Mutex<([u8; 16], u8)>,
     /// Socket option: SO_ERROR (positive Linux errno, cleared on read)
     opt_pending_error: AtomicI32,
     /// Socket option: SO_RCVTIMEO in microseconds (0 = disabled)
@@ -3110,8 +3101,6 @@ impl SocketState {
             opt_tcp_window_clamp: AtomicU32::new(0),
             opt_tcp_user_mss: AtomicU32::new(0),
             owner_host_uid: AtomicU32::new(u32::MAX),
-            opt_bind_ifindex: AtomicU32::new(0),
-            opt_bind_ifname: Mutex::new(([0u8; 16], 0)),
             opt_pending_error: AtomicI32::new(0),
             opt_rcvtimeo_us: AtomicU64::new(0),
             opt_sndtimeo_us: AtomicU64::new(0),
@@ -3577,30 +3566,24 @@ impl SocketState {
         self.opt_tcp_user_mss.store(mss, Ordering::Relaxed);
     }
 
-    /// `SO_BINDTODEVICE` bound interface index (`0` = unbound).
+    /// There is no interface constraint until both receive demultiplexing
+    /// and egress routing enforce it. Never report a display-only binding.
     #[inline]
     pub fn bind_ifindex(&self) -> u32 {
-        self.opt_bind_ifindex.load(Ordering::Acquire)
+        0
     }
 
-    /// Get bound device name (`([u8; 16], len)` where `len == 0` means unbound).
     pub fn bind_device(&self) -> ([u8; 16], usize) {
-        let g = self.opt_bind_ifname.lock();
-        (g.0, g.1 as usize)
+        ([0; 16], 0)
     }
 
-    /// Set or clear `SO_BINDTODEVICE` (`ifindex == 0` clears binding).
-    pub fn set_bind_device(&self, ifindex: u32, name: &[u8]) {
-        let mut g = self.opt_bind_ifname.lock();
-        g.0 = [0u8; 16];
-        if ifindex == 0 || name.is_empty() {
-            g.1 = 0;
-            self.opt_bind_ifindex.store(0, Ordering::Release);
+    /// Clearing the option is idempotent. A nonempty request must fail
+    /// until this socket can enforce device selection for every packet.
+    pub fn set_bind_device(&self, ifindex: u32, name: &[u8]) -> Result<(), SocketError> {
+        if ifindex == 0 && name.is_empty() {
+            Ok(())
         } else {
-            let n = name.len().min(15);
-            g.0[..n].copy_from_slice(&name[..n]);
-            g.1 = n as u8;
-            self.opt_bind_ifindex.store(ifindex, Ordering::Release);
+            Err(SocketError::InvalidProtocol)
         }
     }
 
@@ -6317,6 +6300,20 @@ fn release_empty_boot_test_backing<K: Ord, V>(map: &Mutex<AdmittedMap<K, V>>) {
 ///
 /// Each namespace is limited to MAX_SOCKETS_PER_NS sockets to prevent DoS
 /// attacks where a container exhausts global socket resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishCookieOutcome {
+    Published,
+    Duplicate,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CookieCompleteV6 {
+    NotMatched,
+    Dropped,
+    Ready { checked_cgroup_id: Option<u64> },
+}
+
 pub struct SocketTable {
     /// Next socket ID (monotonically increasing)
     next_socket_id: AtomicU64,
@@ -6339,7 +6336,7 @@ pub struct SocketTable {
     /// Active native IPv6 TCP connections keyed by `(ns, local_ip6, local_port, remote_ip6, remote_port)`.
     v6_tcp_conns: Mutex<AdmittedMap<(NamespaceId, [u8; 16], u16, [u8; 16], u16), SocketWeak>>,
     /// Per-namespace socket count for quota enforcement
-    per_ns_counts: Mutex<AdmittedMap<NamespaceId, u64>>,
+    per_ns_counts: Mutex<AdmittedMap<NamespaceId, NamespaceSockets>>,
     /// Per-namespace live TCP connection
     /// count. Bound to `tcp_conns` 4-tuple MEMBERSHIP (key.0 == net_ns_id), NOT a
     /// per-socket flag, so the six stale-Weak reapers cannot leak it. A strict
@@ -6348,7 +6345,7 @@ pub struct SocketTable {
     per_ns_conn_counts: Mutex<AdmittedMap<NamespaceId, u32>>,
     /// Per-namespace half-open (SYN-queue)
     /// count, summed across all listeners in the namespace. A strict subset of the
-    /// global half-open cap; root (ns 0) is exempt. Charged/uncharged through
+    /// global half-open cap, including root. Charged/uncharged through
     /// `queue_syn`/`take_syn`. Lock order: `listen.lock` > `per_ns_syn_counts`.
     per_ns_syn_counts: Mutex<AdmittedMap<NamespaceId, u64>>,
     /// Per-namespace aggregate TCP send
@@ -6786,17 +6783,23 @@ impl SocketTable {
     fn try_inc_ns_count(&self, ns_id: NamespaceId) -> Result<(), SocketError> {
         let mut counts = self.per_ns_counts.lock();
         if let Some(count) = counts.get_mut(&ns_id) {
-            if *count >= Self::MAX_SOCKETS_PER_NS {
+            if count.count >= Self::MAX_SOCKETS_PER_NS {
                 return Err(SocketError::QuotaExceeded);
             }
-            *count += 1;
+            count.count += 1;
             return Ok(());
         }
         counts
             .ensure_capacity_for(1)
             .map_err(|_| SocketError::NoMemory)?;
         counts
-            .insert_unique_reserved(ns_id, 1)
+            .insert_unique_reserved(
+                ns_id,
+                NamespaceSockets {
+                    count: 1,
+                    cookies: CookieWindow::default(),
+                },
+            )
             .map_err(|_| SocketError::NoMemory)?;
         Ok(())
     }
@@ -6811,8 +6814,8 @@ impl SocketTable {
     fn dec_ns_count(&self, ns_id: NamespaceId) {
         let mut counts = self.per_ns_counts.lock();
         if let Some(count) = counts.get_mut(&ns_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+            count.count = count.count.saturating_sub(1);
+            if count.count == 0 {
                 counts.remove(&ns_id);
             }
         }
@@ -6829,7 +6832,8 @@ impl SocketTable {
     // corresponding global caps, so both gates must pass (fail-closed) — the
     // per-ns budget never weakens the existing global protection, only refines it.
     //
-    // The ROOT namespace (`NamespaceId(0)`, the host) is EXEMPT: it is bounded
+    // Root is exempt only from the established connection and byte budgets.
+    // The half-open limit also applies to root. Established traffic is bounded
     // only by the global caps. This is deliberate — quotas isolate untrusted
     // tenants (CLONE_NEWNET, ns >= 1) without regressing host connection capacity
     // (a per-ns cap below the global 4096 would otherwise cap a host-only system).
@@ -6844,7 +6848,7 @@ impl SocketTable {
     /// Maximum live TCP connections per NON-root namespace (subset of the
     /// global `TCP_MAX_ACTIVE_CONNECTIONS`).
     pub const MAX_CONNS_PER_NS: u32 = 1024;
-    /// Maximum half-open (SYN-queue) entries per NON-root namespace, summed
+    /// Maximum half-open (SYN-queue) entries per namespace including root, summed
     /// across all listeners (subset of the global half-open limit).
     pub const MAX_HALF_OPEN_PER_NS: u64 = 256;
     /// Maximum aggregate buffered TCP send bytes per NON-root namespace,
@@ -7520,19 +7524,25 @@ impl SocketTable {
         }
     }
 
-    /// Charge one per-namespace half-open (SYN-queue) slot. Returns false
-    /// (caller falls back to stateless SYN cookies) when the tenant is at its cap.
-    /// Root (ns 0) is exempt only from this tenant-fairness counter. Every
-    /// half-open child's object, queue backing, and cached packet remains under
-    /// the global SocketObject/SocketPayload admission gates. Charged in the
-    /// SYN publication transaction and uncharged in `take_syn` / listener close.
+    /// Preserve the final quarter for namespaces with no half-open
+    /// sockets. At global capacity both families retain a stateless path.
+    fn syn_share_full(&self, ns_id: NamespaceId) -> bool {
+        let counts = self.per_ns_syn_counts.lock();
+        let count = counts.get(&ns_id).copied().unwrap_or(0);
+        let global = GLOBAL_HALF_OPEN_COUNT.load(Ordering::Acquire);
+        global >= GLOBAL_MAX_HALF_OPEN
+            || count >= Self::MAX_HALF_OPEN_PER_NS
+            || (count > 0 && global >= GLOBAL_MAX_HALF_OPEN * 3 / 4)
+    }
+
+    /// Recheck after the global reservation. This includes the slot just
+    /// acquired. Caller rolls it back on any failure.
     fn try_inc_ns_syn(&self, ns_id: NamespaceId) -> bool {
-        if ns_id == NamespaceId(0) {
-            return true;
-        }
         let mut counts = self.per_ns_syn_counts.lock();
         if let Some(count) = counts.get_mut(&ns_id) {
-            if *count >= Self::MAX_HALF_OPEN_PER_NS {
+            if *count >= Self::MAX_HALF_OPEN_PER_NS
+                || GLOBAL_HALF_OPEN_COUNT.load(Ordering::Acquire) > GLOBAL_MAX_HALF_OPEN * 3 / 4
+            {
                 return false;
             }
             *count += 1;
@@ -7553,7 +7563,7 @@ impl SocketTable {
     /// listener-close drain, which removes the whole SYN queue under `listen.lock`
     /// and defers the per-ns decrement to the proven `dec_ns_count` safe context.
     fn dec_ns_syn_by(&self, ns_id: NamespaceId, n: u64) {
-        if n == 0 || ns_id == NamespaceId(0) {
+        if n == 0 {
             return;
         }
         let mut counts = self.per_ns_syn_counts.lock();
@@ -7986,7 +7996,7 @@ impl SocketTable {
         );
         table.dec_ns_conn(ns_other);
 
-        // --- J2-2 half-open (SYN) budget: cap, isolation, root exemption, batch drain ---
+        // --- J2-2 half-open budget including root, isolation and batch drain ---
         for _ in 0..SocketTable::MAX_HALF_OPEN_PER_NS {
             assert!(
                 table.try_inc_ns_syn(ns_a),
@@ -8002,16 +8012,12 @@ impl SocketTable {
             "J2-2: ns_b must be independent of ns_a"
         );
         table.dec_ns_syn(ns_b);
-        for _ in 0..(SocketTable::MAX_HALF_OPEN_PER_NS + 8) {
-            assert!(
-                table.try_inc_ns_syn(root),
-                "J2-2: root namespace must be exempt"
-            );
+        for _ in 0..SocketTable::MAX_HALF_OPEN_PER_NS {
+            assert!(table.try_inc_ns_syn(root));
         }
-        assert!(
-            !table.per_ns_syn_counts.lock().contains_key(&root),
-            "J2-2: root must never be tracked in per_ns_syn_counts"
-        );
+        assert!(!table.try_inc_ns_syn(root));
+        table.dec_ns_syn_by(root, SocketTable::MAX_HALF_OPEN_PER_NS);
+        assert!(!table.per_ns_syn_counts.lock().contains_key(&root));
         // Batch drain mirrors the listener-close path; key removed at zero.
         table.dec_ns_syn_by(ns_a, SocketTable::MAX_HALF_OPEN_PER_NS);
         assert!(
@@ -9493,43 +9499,67 @@ impl SocketTable {
         &self,
         listener: &SocketArc,
         key: TcpLookupKey,
+        child: SocketArc,
+    ) -> PublishCookieOutcome {
+        self.publish_cookie_in(
+            listener,
+            key,
+            child,
+            &self.tcp_conns,
+            Self::conns_retain_accounted,
+        )
+    }
+
+    fn publish_cookie_in<K: Ord + Copy>(
+        &self,
+        listener: &SocketArc,
+        key: K,
         mut child: SocketArc,
-    ) -> bool {
+        registry: &Mutex<AdmittedMap<K, SocketWeak>>,
+        prune: impl FnOnce(&Self, &mut AdmittedMap<K, SocketWeak>),
+    ) -> PublishCookieOutcome {
         let mut listen_guard = listener.listen.lock();
-        let Some(listen_state) = listen_guard.as_mut() else {
-            return false;
-        };
-        if listen_state.accept_queue.len() >= listen_state.accept_backlog
-            || listen_state.accept_queue.ensure_capacity_for(1).is_err()
-        {
-            return false;
+        let listener_active = listen_guard
+            .as_ref()
+            .is_some_and(|ls| !listener.is_closed() && ls.listener_id == listener.id);
+        if !listener_active {
+            drop(listen_guard);
+            let mut conns = registry.lock();
+            prune(self, &mut conns);
+            return if conns.get(&key).and_then(|weak| weak.upgrade()).is_some() {
+                PublishCookieOutcome::Duplicate
+            } else {
+                PublishCookieOutcome::Rejected
+            };
         }
+        let listen_state = listen_guard.as_mut().unwrap();
 
         let mut sockets = self.sockets.write();
-        if sockets.ensure_capacity_for(1).is_err() {
-            return false;
+        let mut conns = registry.lock();
+        prune(self, &mut conns);
+        if conns.get(&key).and_then(|weak| weak.upgrade()).is_some() {
+            return PublishCookieOutcome::Duplicate;
         }
-
-        let mut conns = self.tcp_conns.lock();
-        self.conns_retain_accounted(&mut conns);
-        if conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS
-            || conns.get(&key).and_then(|weak| weak.upgrade()).is_some()
+        if listen_state.accept_queue.len() >= listen_state.accept_backlog
+            || listen_state.accept_queue.ensure_capacity_for(1).is_err()
+            || sockets.ensure_capacity_for(1).is_err()
+            || conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS
             || conns.ensure_capacity_for(1).is_err()
         {
-            return false;
+            return PublishCookieOutcome::Rejected;
         }
 
-        if self.try_inc_ns_count(key.0).is_err() {
-            return false;
+        if self.try_inc_ns_count(listener.net_ns_id).is_err() {
+            return PublishCookieOutcome::Rejected;
         }
-        if self.try_inc_ns_conn(key.0).is_err() {
-            self.dec_ns_count(key.0);
-            return false;
+        if self.try_inc_ns_conn(listener.net_ns_id).is_err() {
+            self.dec_ns_count(listener.net_ns_id);
+            return PublishCookieOutcome::Rejected;
         }
         if !listen_state.try_reserve_accept_slot() {
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
-            return false;
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
+            return PublishCookieOutcome::Rejected;
         }
 
         let id = match self.next_socket_id.fetch_update(
@@ -9540,33 +9570,33 @@ impl SocketTable {
             Ok(id) => id,
             Err(_) => {
                 listen_state.cancel_accept_slot();
-                self.dec_ns_conn(key.0);
-                self.dec_ns_count(key.0);
-                return false;
+                self.dec_ns_conn(listener.net_ns_id);
+                self.dec_ns_count(listener.net_ns_id);
+                return PublishCookieOutcome::Rejected;
             }
         };
         let Some(unique_child) = Arc::get_mut(&mut child) else {
             self.rollback_unpublished_socket_id(id);
             listen_state.cancel_accept_slot();
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
-            return false;
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
+            return PublishCookieOutcome::Rejected;
         };
         unique_child.assign_published_id(id);
 
         if sockets.insert_unique_reserved(id, child.clone()).is_err() {
             self.rollback_unpublished_socket_id(id);
             listen_state.cancel_accept_slot();
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
-            return false;
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
+            return PublishCookieOutcome::Rejected;
         }
         if !listen_state.publish_accept_reserved(child.clone()) {
             sockets.remove(&id);
             self.rollback_unpublished_socket_id(id);
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
-            return false;
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
+            return PublishCookieOutcome::Rejected;
         }
         if conns
             .insert_unique_reserved(key, Arc::downgrade(&child))
@@ -9587,9 +9617,9 @@ impl SocketTable {
             dec_active_conn();
             sockets.remove(&id);
             self.rollback_unpublished_socket_id(id);
-            self.dec_ns_conn(key.0);
-            self.dec_ns_count(key.0);
-            return false;
+            self.dec_ns_conn(listener.net_ns_id);
+            self.dec_ns_count(listener.net_ns_id);
+            return PublishCookieOutcome::Rejected;
         }
 
         // Lock-order fix (2026-10-21): the wake takes PROCESS_TABLE, and the
@@ -9601,7 +9631,7 @@ impl SocketTable {
         drop(sockets);
         drop(listen_guard);
         accept_waiters.wake_one();
-        true
+        PublishCookieOutcome::Published
     }
 
     /// One transactional funnel for every active socket birth.
@@ -14979,10 +15009,13 @@ impl SocketTable {
                 // 2. Global active connection limit is reached (new condition)
                 // SYN cookies require zero per-connection state, providing
                 // graceful degradation instead of silent SYN drops.
-                if force_syn_cookie || listen_state.syn_queue.len() >= listen_state.syn_backlog {
+                if force_syn_cookie
+                    || listen_state.total_syn_len() >= listen_state.syn_backlog
+                    || self.syn_share_full(net_ns_id)
+                {
                     // Rate limit stateless SYN-cookie SYN-ACK
                     // generation to reduce spoofed-source reflection.
-                    if !allow_syn_cookie_ack(now_ms) {
+                    if !listen_state.allow_cookie(self, net_ns_id, now_ms) {
                         return None;
                     }
 
@@ -15304,7 +15337,7 @@ impl SocketTable {
 
                 // Fall back to stateless SYN cookie SYN-ACK
                 // Rate limit fallback SYN-cookie path as well.
-                if !allow_syn_cookie_ack(now_ms) {
+                if !listen_state.allow_cookie(self, net_ns_id, now_ms) {
                     return None;
                 }
                 let cookie_iss = generate_syn_cookie_isn(
@@ -15391,15 +15424,25 @@ impl SocketTable {
                 // This prevents attacks with forged ACK numbers that could
                 // corrupt send-window accounting
                 if header.ack_num != cookie_data.iss.wrapping_add(1) {
+                    if self
+                        .lookup_tcp_conn(
+                            net_ns_id,
+                            dst_ip,
+                            header.dst_port,
+                            src_ip,
+                            header.src_port,
+                        )
+                        .is_some()
+                    {
+                        return None;
+                    }
                     return self.build_tcp_rst(dst_ip, src_ip, header, payload);
                 }
 
-                // Security: SYN-cookie completion must be a pure ACK (no data)
-                // Accepting data here would silently drop or misorder it
-                // and increase attack surface for injection attacks
-                if !payload.is_empty() {
-                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
-                }
+                // Early payload or FIN piggybacked on the completing ACK (when
+                // the pure ACK was lost or reordered) stays unacknowledged at
+                // rcv_nxt = irs + 1 so the peer cleanly retransmits into the
+                // newly established socket instead of receiving a spurious RST.
 
                 // Valid SYN cookie - create connection
                 let syn_key = tcp_map_key_from_parts(
@@ -15441,20 +15484,31 @@ impl SocketTable {
                     }
                 }
 
-                // Check accept queue capacity
+                let has_live_v4_conn = || {
+                    self.tcp_conns
+                        .lock()
+                        .get(&syn_key)
+                        .and_then(|w| w.upgrade())
+                        .is_some()
+                };
+                // Check accept queue capacity (recheck live tuple before RST so
+                // a losing duplicate ACK never resets a concurrently established
+                // connection that filled the last backlog slot).
                 {
                     let mut listen_guard = listener.listen.lock();
                     if let Some(listen_state) = listen_guard.as_mut() {
-                        if listen_state.accept_queue.len() >= listen_state.accept_backlog {
-                            // Accept queue full - send RST
-                            return self.build_tcp_rst(dst_ip, src_ip, header, payload);
-                        }
-                        if listen_state.accept_queue.ensure_capacity_for(1).is_err() {
-                            return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                        if listen_state.accept_queue.len() >= listen_state.accept_backlog
+                            || listen_state.accept_queue.ensure_capacity_for(1).is_err()
+                        {
+                            drop(listen_guard);
+                            return if has_live_v4_conn() {
+                                None
+                            } else {
+                                self.build_tcp_rst(dst_ip, src_ip, header, payload)
+                            };
                         }
                     }
                 }
-
                 // As in the stateful SYN path, construct a
                 // private ID-0 child. The transaction helper assigns the real
                 // ID only after all TCB/waiter/map backing is prepared.
@@ -15467,7 +15521,13 @@ impl SocketTable {
                     listener.net_ns_id,
                 ) {
                     Ok(child) => child,
-                    Err(_) => return self.build_tcp_rst(dst_ip, src_ip, header, payload),
+                    Err(_) => {
+                        return if has_live_v4_conn() {
+                            None
+                        } else {
+                            self.build_tcp_rst(dst_ip, src_ip, header, payload)
+                        };
+                    }
                 };
 
                 let inherited_cc = listener.tcp_congestion();
@@ -15526,19 +15586,34 @@ impl SocketTable {
                 handle_ack(&mut tcb, header.ack_num, now_ms);
 
                 if child.attach_tcp(tcb).is_err() {
-                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                    return if has_live_v4_conn() {
+                        None
+                    } else {
+                        self.build_tcp_rst(dst_ip, src_ip, header, payload)
+                    };
                 }
 
-                if !self.try_publish_cookie_child(&listener, syn_key, child) {
-                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                match self.try_publish_cookie_child(&listener, syn_key, child) {
+                    PublishCookieOutcome::Published => {
+                        *ingress_handshake_committed = true;
+                        self.created.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    PublishCookieOutcome::Duplicate => return None,
+                    PublishCookieOutcome::Rejected => {
+                        return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                    }
                 }
-                *ingress_handshake_committed = true;
-                self.created.fetch_add(1, Ordering::Relaxed);
-                return None;
             } else {
                 SYN_COOKIES_REJECTED.fetch_add(1, Ordering::Relaxed);
                 // FIX
             }
+        }
+        if self
+            .lookup_tcp_conn(net_ns_id, dst_ip, header.dst_port, src_ip, header.src_port)
+            .is_some()
+        {
+            return None;
         }
         self.build_tcp_rst(dst_ip, src_ip, header, payload)
     }
@@ -22689,6 +22764,205 @@ impl SocketTable {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // No socket, active slot or namespace connection row is published
+    // until the complete IPv6 tuple and the listener ID have been checked.
+    // Return false for an unrecognized ACK so ordinary RST handling runs.
+    #[cfg(test)]
+    fn complete_cookie_v6(
+        &self,
+        listener: &SocketArc,
+        key: TcpV6ConnKey,
+        header: &TcpHeader,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        now: u64,
+    ) -> bool {
+        let single = [Some(listener.clone())];
+        !matches!(
+            self.complete_cookie_v6_from_listeners(&single, 0, key, header, &[], ingress_link, now),
+            CookieCompleteV6::NotMatched
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_cookie_v6_from_listeners(
+        &self,
+        listeners: &[Option<SocketArc>],
+        preferred_idx: usize,
+        key: TcpV6ConnKey,
+        header: &TcpHeader,
+        payload: &[u8],
+        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        now: u64,
+    ) -> CookieCompleteV6 {
+        if listeners.is_empty() {
+            return CookieCompleteV6::NotMatched;
+        }
+        let (ns, local, lport, peer, rport) = key;
+        let irs = header.seq_num.wrapping_sub(1);
+        let ack_iss = header.ack_num.wrapping_sub(1);
+        let mut matched: Option<(&SocketArc, crate::tcp::SynCookieData)> = None;
+        for step in 0..listeners.len() {
+            let idx = (preferred_idx + step) % listeners.len();
+            let Some(listener) = listeners[idx].as_ref() else {
+                continue;
+            };
+            let cookie =
+                crate::tcp::SynCookieV6::new(ns.0, listener.id, (local, lport), (peer, rport), irs);
+            if let Some(data) = cookie.validate(now, ack_iss) {
+                matched = Some((listener, data));
+                break;
+            }
+        }
+        let Some((listener, data)) = matched else {
+            SYN_COOKIES_REJECTED.fetch_add(1, Ordering::Relaxed);
+            return CookieCompleteV6::NotMatched;
+        };
+        SYN_COOKIES_VALIDATED.fetch_add(1, Ordering::Relaxed);
+        let local = crate::ipv6::Ipv6Addr(local);
+        let peer = crate::ipv6::Ipv6Addr(peer);
+        let has_live_v6_conn = || {
+            self.v6_tcp_conns
+                .lock()
+                .get(&key)
+                .and_then(|weak| weak.upgrade())
+                .is_some()
+        };
+        let Ok(child) = SocketState::try_new_arc(
+            0,
+            listener.domain,
+            listener.ty,
+            listener.proto,
+            listener.label,
+            ns,
+        ) else {
+            return if has_live_v6_conn() {
+                CookieCompleteV6::Ready {
+                    checked_cgroup_id: None,
+                }
+            } else {
+                CookieCompleteV6::NotMatched
+            };
+        };
+        let checked_cgroup_id = child.cgroup_id;
+        if let Some(hooks) = bpf_net_hooks() {
+            if hooks.has_active_cgroup_inet()
+                && !hooks.run_cgroup_inet_ingress(checked_cgroup_id, payload, 10, 6)
+            {
+                return CookieCompleteV6::Dropped;
+            }
+        }
+        let cc = listener.tcp_congestion();
+        child.set_tcp_congestion(cc);
+        child.inherit_keepalive_from(listener);
+        child.set_timestamp_mode(listener.timestamp_mode());
+        child.set_owner_host_uid(listener.owner_host_uid());
+        child.bind_local_v6(local, lport, false);
+        child.set_remote_v6(peer, rport);
+        if let Some((ifindex, mac)) = ingress_link {
+            child.set_v6_egress_route(ifindex, mac.0);
+        }
+        let mut tcb = TcpControlBlock::new_server(
+            fold_ipv6_for_isn(local),
+            lport,
+            fold_ipv6_for_isn(peer),
+            rport,
+            data.iss,
+            irs,
+        );
+        tcb.set_congestion_algorithm(cc);
+        child.apply_keepalive_to_tcb(&mut tcb);
+        tcb.rcv_wnd = tcb.rcv_wnd.min(u16::MAX as u32);
+        tcb.snd_mss = data.mss;
+        tcb.rcv_mss = data.mss;
+        tcb.cwnd = initial_cwnd(data.mss);
+        tcb.snd_wnd = decode_window(header.window, 0);
+        tcb.snd_wl1 = header.seq_num;
+        tcb.snd_wl2 = header.ack_num;
+        tcb.snd_una = header.ack_num;
+        tcb.state = TcpState::Established;
+        tcb.established_at = now;
+        tcb.last_activity = now;
+        if child.attach_tcp(tcb).is_err() {
+            return if has_live_v6_conn() {
+                CookieCompleteV6::Ready {
+                    checked_cgroup_id: Some(checked_cgroup_id),
+                }
+            } else {
+                CookieCompleteV6::NotMatched
+            };
+        }
+        // RST before accept must detach this child from its listener
+        // exactly as for a stateful passive open.
+        if let Some(tcp) = child.tcp.lock().as_mut() {
+            tcp.owning_listener_id = Some(listener.id);
+        }
+        match self.publish_cookie_in(
+            listener,
+            key,
+            child,
+            &self.v6_tcp_conns,
+            Self::v6_conns_retain_accounted,
+        ) {
+            PublishCookieOutcome::Published => {
+                self.created.fetch_add(1, Ordering::Relaxed);
+                listener.waiters.wake_all();
+                CookieCompleteV6::Ready {
+                    checked_cgroup_id: Some(checked_cgroup_id),
+                }
+            }
+            PublishCookieOutcome::Duplicate => CookieCompleteV6::Ready {
+                checked_cgroup_id: Some(checked_cgroup_id),
+            },
+            PublishCookieOutcome::Rejected => CookieCompleteV6::NotMatched,
+        }
+    }
+
+    fn cookie_reply_v6(
+        &self,
+        listener: &SocketArc,
+        key: TcpV6ConnKey,
+        client_isn: u32,
+    ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
+        let (ns, local, lport, peer, rport) = key;
+        let now = self.time_wait_now();
+        {
+            let mut guard = listener.listen.lock();
+            let state = guard.as_mut()?;
+            if listener.is_closed()
+                || !listener.is_listening()
+                || state.syn_queue_v6.contains_key(&key)
+                || state.accept_queue.len() >= state.accept_backlog
+                || !state.allow_cookie(self, ns, now)
+            {
+                return None;
+            }
+        }
+        let iss = crate::tcp::SynCookieV6::new(
+            ns.0,
+            listener.id,
+            (local, lport),
+            (peer, rport),
+            client_isn,
+        )
+        .issue(now);
+        let local = crate::ipv6::Ipv6Addr(local);
+        let peer = crate::ipv6::Ipv6Addr(peer);
+        let syn_ack = crate::tcp::build_tcp_segment_v6(
+            local,
+            peer,
+            lport,
+            rport,
+            iss,
+            client_isn.wrapping_add(1),
+            TCP_FLAG_SYN | TCP_FLAG_ACK,
+            TCP_DEFAULT_WINDOW,
+            &[],
+        )
+        .ok()?;
+        SYN_COOKIES_GENERATED.fetch_add(1, Ordering::Relaxed);
+        Some((local, peer, syn_ack))
+    }
+
     fn handle_tcp_v6_segment_on_if_inner(
         &self,
         net_ns_id: NamespaceId,
@@ -22706,291 +22980,166 @@ impl SocketTable {
             src_ip6.0,
             header.src_port,
         );
-        let existing = {
-            let v6c = self.v6_tcp_conns.lock();
-            v6c.get(&conn_key).and_then(|w| w.upgrade())
-        };
+        let mut cookie_completed = false;
+        let mut checked_cgroup_id: Option<u64> = None;
+        loop {
+            let existing = {
+                let v6c = self.v6_tcp_conns.lock();
+                v6c.get(&conn_key).and_then(|w| w.upgrade())
+            };
 
-        if let Some(sock) = existing {
-            if let Some(hooks) = bpf_net_hooks() {
-                if hooks.has_active_cgroup_inet()
-                    && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 6)
+            if let Some(sock) = existing {
+                if checked_cgroup_id != Some(sock.cgroup_id) {
+                    if let Some(hooks) = bpf_net_hooks() {
+                        if hooks.has_active_cgroup_inet()
+                            && !hooks.run_cgroup_inet_ingress(sock.cgroup_id, payload, 10, 6)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                if !payload.is_empty()
+                    && sock.eval_bpf_filter(
+                        payload,
+                        &BpfPktMeta {
+                            pkt_type: 0,
+                            protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
+                            ifindex: 0,
+                        },
+                    ) == Some(0)
                 {
                     return None;
                 }
-            }
-            if !payload.is_empty()
-                && sock.eval_bpf_filter(
-                    payload,
-                    &BpfPktMeta {
-                        pkt_type: 0,
-                        protocol: crate::ethernet::ETHERTYPE_IPV6 as u32,
-                        ifindex: 0,
-                    },
-                ) == Some(0)
-            {
-                return None;
-            }
-            if (header.flags & TCP_FLAG_RST) != 0 {
-                // RFC 5961 §3.2 strict RST validation (mirrors IPv4 path):
-                // - In SYN_SENT: require ACK flag and exact ack_num == snd_nxt.
-                // - In synchronized states: accept RST ONLY on exact seq_num == rcv_nxt;
-                //   in-window non-exact RST emits a rate-limited challenge ACK;
-                //   out-of-window RST is silently dropped.
-                let mut challenge_ack: Option<(u32, u32, u8, u16)> = None;
-                let mut accepted: Option<(TcpState, Option<u64>)> = None;
-                {
-                    let mut tcp_guard = sock.tcp.lock();
-                    if let Some(ref mut tcp_st) = *tcp_guard {
-                        let tcb = &mut tcp_st.control;
-                        let old_state = tcb.state;
-                        let rcv_wnd = TCP_MAX_RECV_BUFFER_BYTES
-                            .saturating_sub(tcb.recv_buffer.len())
-                            .min(u16::MAX as usize) as u32;
-                        let (accept_rst, send_challenge) = match old_state {
-                            TcpState::SynSent => {
-                                let has_ack = (header.flags & TCP_FLAG_ACK) != 0;
-                                (has_ack && header.ack_num == tcb.snd_nxt, false)
-                            }
-                            TcpState::SynReceived
-                            | TcpState::Established
-                            | TcpState::FinWait1
-                            | TcpState::FinWait2
-                            | TcpState::CloseWait
-                            | TcpState::Closing
-                            | TcpState::LastAck => {
-                                let wnd = rcv_wnd.max(1);
-                                if header.seq_num == tcb.rcv_nxt {
-                                    (true, false)
-                                } else if seq_in_window(header.seq_num, tcb.rcv_nxt, wnd) {
-                                    (false, true)
-                                } else {
-                                    (false, false)
+                if (header.flags & TCP_FLAG_RST) != 0 {
+                    // RFC 5961 §3.2 strict RST validation (mirrors IPv4 path):
+                    // - In SYN_SENT: require ACK flag and exact ack_num == snd_nxt.
+                    // - In synchronized states: accept RST ONLY on exact seq_num == rcv_nxt;
+                    //   in-window non-exact RST emits a rate-limited challenge ACK;
+                    //   out-of-window RST is silently dropped.
+                    let mut challenge_ack: Option<(u32, u32, u8, u16)> = None;
+                    let mut accepted: Option<(TcpState, Option<u64>)> = None;
+                    {
+                        let mut tcp_guard = sock.tcp.lock();
+                        if let Some(ref mut tcp_st) = *tcp_guard {
+                            let tcb = &mut tcp_st.control;
+                            let old_state = tcb.state;
+                            let rcv_wnd = TCP_MAX_RECV_BUFFER_BYTES
+                                .saturating_sub(tcb.recv_buffer.len())
+                                .min(u16::MAX as usize)
+                                as u32;
+                            let (accept_rst, send_challenge) = match old_state {
+                                TcpState::SynSent => {
+                                    let has_ack = (header.flags & TCP_FLAG_ACK) != 0;
+                                    (has_ack && header.ack_num == tcb.snd_nxt, false)
                                 }
-                            }
-                            _ => (false, false),
-                        };
-                        if accept_rst {
-                            tcb.state = TcpState::Closed;
-                            accepted = Some((old_state, tcp_st.owning_listener_id));
-                        } else if send_challenge && allow_challenge_ack(self.time_wait_now()) {
-                            challenge_ack =
-                                Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, rcv_wnd as u16));
-                        }
-                    }
-                }
-                if let Some((old_state, owning_listener_id)) = accepted {
-                    sock.set_pending_error(if old_state == TcpState::SynSent {
-                        111
-                    } else {
-                        104
-                    }); // ECONNREFUSED / ECONNRESET
-                        // N-7: Detach half-open or unaccepted passive children from their
-                        // owning listener so a reset socket can never be returned by accept(),
-                        // then run full `cleanup_tcp_connection` (mirroring IPv4) to release
-                        // v6_tcp_conns accounting, TCB buffers, and per-ns byte quotas.
-                    if let Some(lid) = owning_listener_id {
-                        let listener_opt = self.sockets.read().get(&lid).cloned();
-                        let mut should_mark_closed = false;
-                        if let Some(listener) = listener_opt {
-                            if let Some(ref mut lstate) = *listener.listen.lock() {
-                                if old_state == TcpState::SynReceived {
-                                    let _ = lstate.take_syn_v6_matching(&conn_key, &sock, self);
-                                    should_mark_closed = true;
-                                } else if let Some(pos) = lstate
-                                    .accept_queue
-                                    .iter()
-                                    .position(|c| Arc::ptr_eq(c, &sock))
-                                {
-                                    let _ = lstate.accept_queue.remove(pos);
-                                    should_mark_closed = true;
+                                TcpState::SynReceived
+                                | TcpState::Established
+                                | TcpState::FinWait1
+                                | TcpState::FinWait2
+                                | TcpState::CloseWait
+                                | TcpState::Closing
+                                | TcpState::LastAck => {
+                                    let wnd = rcv_wnd.max(1);
+                                    if header.seq_num == tcb.rcv_nxt {
+                                        (true, false)
+                                    } else if seq_in_window(header.seq_num, tcb.rcv_nxt, wnd) {
+                                        (false, true)
+                                    } else {
+                                        (false, false)
+                                    }
                                 }
+                                _ => (false, false),
+                            };
+                            if accept_rst {
+                                tcb.state = TcpState::Closed;
+                                accepted = Some((old_state, tcp_st.owning_listener_id));
+                            } else if send_challenge && allow_challenge_ack(self.time_wait_now()) {
+                                challenge_ack =
+                                    Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, rcv_wnd as u16));
                             }
                         }
-                        if should_mark_closed {
-                            sock.mark_closed();
-                        }
                     }
-                    self.cleanup_tcp_connection(&sock);
-                    sock.wake_tcp_waiters();
-                    return None;
-                }
-                if let Some((seq, ack, flags, wnd)) = challenge_ack {
-                    if let Ok(seg) = crate::tcp::build_tcp_segment_v6(
-                        dst_ip6,
-                        src_ip6,
-                        header.dst_port,
-                        header.src_port,
-                        seq,
-                        ack,
-                        flags,
-                        wnd,
-                        &[],
-                    ) {
-                        return Some((dst_ip6, src_ip6, seg));
-                    }
-                }
-                return None;
-            }
-
-            let mut reply_flags: Option<(u32, u32, u8, u16)> = None;
-            let mut enqueue_to_listener: Option<(u16, Option<u64>)> = None;
-            let mut refresh_egress_route = false;
-
-            {
-                let mut tcp_guard = sock.tcp.lock();
-                let Some(ref mut tcp_st) = *tcp_guard else {
-                    return None;
-                };
-                let tcb = &mut tcp_st.control;
-                let cur_rcv_wnd = TCP_MAX_RECV_BUFFER_BYTES
-                    .saturating_sub(tcb.recv_buffer.len())
-                    .min(u16::MAX as usize) as u32;
-                match tcb.state {
-                    TcpState::SynSent => {
-                        if (header.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK))
-                            == (TCP_FLAG_SYN | TCP_FLAG_ACK)
-                            && header.ack_num == tcb.snd_nxt
-                        {
-                            tcb.snd_una = header.ack_num;
-                            tcb.rcv_nxt = header.seq_num.wrapping_add(1);
-                            tcb.state = TcpState::Established;
-                            tcb.last_activity = self.time_wait_now().max(1);
-                            tcb.keepalive_probes_sent = 0;
-                            tcb.keepalive_last_probe_ms = 0;
-                            tcb.keepalive_ack_generation =
-                                tcb.keepalive_ack_generation.wrapping_add(1);
-                            refresh_egress_route = true;
-                            reply_flags =
-                                Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, cur_rcv_wnd as u16));
-                        }
-                    }
-                    TcpState::SynReceived => {
-                        let has_syn = (header.flags & TCP_FLAG_SYN) != 0;
-                        let has_ack = (header.flags & TCP_FLAG_ACK) != 0;
-                        let has_fin = (header.flags & TCP_FLAG_FIN) != 0;
-                        if has_syn {
-                            // RFC 5961 §4.2: SYN in synchronized state triggers a
-                            // rate-limited challenge ACK instead of completing handshake.
-                            if seq_in_window(header.seq_num, tcb.rcv_nxt, cur_rcv_wnd.max(1))
-                                && allow_challenge_ack(self.time_wait_now())
-                            {
-                                reply_flags = Some((
-                                    tcb.snd_nxt,
-                                    tcb.rcv_nxt,
-                                    TCP_FLAG_ACK,
-                                    cur_rcv_wnd as u16,
-                                ));
-                            }
-                        } else if has_ack
-                            && header.ack_num == tcb.snd_nxt
-                            && header.seq_num == tcb.rcv_nxt
-                        {
-                            tcb.snd_una = header.ack_num;
-                            tcb.state = TcpState::Established;
-                            tcb.last_activity = self.time_wait_now().max(1);
-                            tcb.keepalive_probes_sent = 0;
-                            tcb.keepalive_last_probe_ms = 0;
-                            tcb.keepalive_ack_generation =
-                                tcb.keepalive_ack_generation.wrapping_add(1);
-                            refresh_egress_route = true;
-                            let mut need_ack = false;
-                            if !payload.is_empty() {
-                                let avail =
-                                    TCP_MAX_RECV_BUFFER_BYTES.saturating_sub(tcb.recv_buffer.len());
-                                let take = payload.len().min(avail);
-                                let payload_allowed = if take > 0 && !lsm::is_permissive_noop() {
-                                    let mut rctx = self.ctx_from_socket(&sock);
-                                    rctx.local = ipv4_to_u64(fold_ipv6_for_isn(dst_ip6).0);
-                                    rctx.local_port = header.dst_port;
-                                    rctx.remote = ipv4_to_u64(fold_ipv6_for_isn(src_ip6).0);
-                                    rctx.remote_port = header.src_port;
-                                    hook_net_recv(&sock.label.creator, &rctx, take).is_ok()
-                                } else {
-                                    true
-                                };
-                                if !payload_allowed {
-                                    sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                                } else if take > 0 {
-                                    if let Ok(reserved_charge) =
-                                        self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
+                    if let Some((old_state, owning_listener_id)) = accepted {
+                        sock.set_pending_error(if old_state == TcpState::SynSent {
+                            111
+                        } else {
+                            104
+                        }); // ECONNREFUSED / ECONNRESET
+                            // N-7: Detach half-open or unaccepted passive children from their
+                            // owning listener so a reset socket can never be returned by accept(),
+                            // then run full `cleanup_tcp_connection` (mirroring IPv4) to release
+                            // v6_tcp_conns accounting, TCB buffers, and per-ns byte quotas.
+                        if let Some(lid) = owning_listener_id {
+                            let listener_opt = self.sockets.read().get(&lid).cloned();
+                            let mut should_mark_closed = false;
+                            if let Some(listener) = listener_opt {
+                                if let Some(ref mut lstate) = *listener.listen.lock() {
+                                    if old_state == TcpState::SynReceived {
+                                        let _ = lstate.take_syn_v6_matching(&conn_key, &sock, self);
+                                        should_mark_closed = true;
+                                    } else if let Some(pos) = lstate
+                                        .accept_queue
+                                        .iter()
+                                        .position(|c| Arc::ptr_eq(c, &sock))
                                     {
-                                        if tcb.try_enqueue_rx_bytes(&payload[..take]).is_ok() {
-                                            *accepted_out = take;
-                                            tcb.ns_charged_recv_bytes = tcb
-                                                .ns_charged_recv_bytes
-                                                .saturating_add(reserved_charge);
-                                            tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(take as u32);
-                                            sock.rx_bytes.fetch_add(take as u64, Ordering::Relaxed);
-                                            need_ack = true;
-                                        } else {
-                                            self.uncharge_ns_recv_residual(
-                                                sock.net_ns_id,
-                                                reserved_charge,
-                                            );
-                                        }
+                                        let _ = lstate.accept_queue.remove(pos);
+                                        should_mark_closed = true;
                                     }
                                 }
                             }
-                            if has_fin
-                                && header.seq_num.wrapping_add(payload.len() as u32) == tcb.rcv_nxt
-                            {
-                                tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
-                                tcb.fin_received = true;
-                                tcb.state = TcpState::CloseWait;
-                                need_ack = true;
+                            if should_mark_closed {
+                                sock.mark_closed();
                             }
-                            if need_ack {
-                                let wnd = TCP_MAX_RECV_BUFFER_BYTES
-                                    .saturating_sub(tcb.recv_buffer.len())
-                                    .min(u16::MAX as usize)
-                                    as u16;
-                                reply_flags = Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, wnd));
-                            }
-                            enqueue_to_listener =
-                                Some((header.dst_port, tcp_st.owning_listener_id));
-                        } else if allow_challenge_ack(self.time_wait_now()) {
-                            reply_flags =
-                                Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, cur_rcv_wnd as u16));
+                        }
+                        self.cleanup_tcp_connection(&sock);
+                        sock.wake_tcp_waiters();
+                        return None;
+                    }
+                    if let Some((seq, ack, flags, wnd)) = challenge_ack {
+                        if let Ok(seg) = crate::tcp::build_tcp_segment_v6(
+                            dst_ip6,
+                            src_ip6,
+                            header.dst_port,
+                            header.src_port,
+                            seq,
+                            ack,
+                            flags,
+                            wnd,
+                            &[],
+                        ) {
+                            return Some((dst_ip6, src_ip6, seg));
                         }
                     }
-                    TcpState::Established
-                    | TcpState::FinWait1
-                    | TcpState::FinWait2
-                    | TcpState::CloseWait
-                    | TcpState::Closing
-                    | TcpState::LastAck => {
-                        let has_syn = (header.flags & TCP_FLAG_SYN) != 0;
-                        let has_ack = (header.flags & TCP_FLAG_ACK) != 0;
-                        let has_fin = (header.flags & TCP_FLAG_FIN) != 0;
-                        let seq_ok = if cur_rcv_wnd == 0 {
-                            payload.is_empty() && !has_fin && header.seq_num == tcb.rcv_nxt
-                        } else {
-                            segment_in_recv_window(
-                                header.seq_num,
-                                payload.len(),
-                                has_fin,
-                                tcb.rcv_nxt,
-                                cur_rcv_wnd,
-                            )
-                        };
-                        if !seq_ok {
-                            // RFC 1122 §4.2.3.6 keepalive probe (seq == rcv_nxt - 1,
-                            // ACK-only with valid ack_num <= snd_nxt): always reply with
-                            // an ACK and refresh liveness. Other out-of-window segments
-                            // emit a rate-limited RFC 9293 §3.10.7.4 challenge ACK.
-                            let is_keepalive_probe = payload.is_empty()
-                                && has_ack
-                                && !has_syn
-                                && !has_fin
-                                && header.seq_num == tcb.rcv_nxt.wrapping_sub(1)
-                                && seq_le(header.ack_num, tcb.snd_nxt);
-                            if is_keepalive_probe {
+                    return None;
+                }
+
+                let mut reply_flags: Option<(u32, u32, u8, u16)> = None;
+                let mut enqueue_to_listener: Option<(u16, Option<u64>)> = None;
+                let mut refresh_egress_route = false;
+
+                {
+                    let mut tcp_guard = sock.tcp.lock();
+                    let Some(ref mut tcp_st) = *tcp_guard else {
+                        return None;
+                    };
+                    let tcb = &mut tcp_st.control;
+                    let cur_rcv_wnd = TCP_MAX_RECV_BUFFER_BYTES
+                        .saturating_sub(tcb.recv_buffer.len())
+                        .min(u16::MAX as usize) as u32;
+                    match tcb.state {
+                        TcpState::SynSent => {
+                            if (header.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK))
+                                == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+                                && header.ack_num == tcb.snd_nxt
+                            {
+                                tcb.snd_una = header.ack_num;
+                                tcb.rcv_nxt = header.seq_num.wrapping_add(1);
+                                tcb.state = TcpState::Established;
+                                tcb.last_activity = self.time_wait_now().max(1);
                                 tcb.keepalive_probes_sent = 0;
                                 tcb.keepalive_last_probe_ms = 0;
                                 tcb.keepalive_ack_generation =
                                     tcb.keepalive_ack_generation.wrapping_add(1);
-                                tcb.last_activity = self.time_wait_now().max(1);
                                 refresh_egress_route = true;
                                 reply_flags = Some((
                                     tcb.snd_nxt,
@@ -22998,87 +23147,42 @@ impl SocketTable {
                                     TCP_FLAG_ACK,
                                     cur_rcv_wnd as u16,
                                 ));
-                            } else if allow_challenge_ack(self.time_wait_now()) {
-                                reply_flags = Some((
-                                    tcb.snd_nxt,
-                                    tcb.rcv_nxt,
-                                    TCP_FLAG_ACK,
-                                    cur_rcv_wnd as u16,
-                                ));
                             }
-                        } else if has_syn {
-                            // RFC 5961 §4.2: in-window SYN in synchronized state -> challenge ACK.
-                            if allow_challenge_ack(self.time_wait_now()) {
-                                reply_flags = Some((
-                                    tcb.snd_nxt,
-                                    tcb.rcv_nxt,
-                                    TCP_FLAG_ACK,
-                                    cur_rcv_wnd as u16,
-                                ));
-                            }
-                        } else if !has_ack {
-                            // RFC 9293 §3.10.7.4: drop segments without ACK bit set.
-                        } else if seq_gt(header.ack_num, tcb.snd_nxt) {
-                            // RFC 5961 §5.2: ACK for unsent data -> challenge ACK and drop.
-                            if allow_challenge_ack(self.time_wait_now()) {
-                                reply_flags = Some((
-                                    tcb.snd_nxt,
-                                    tcb.rcv_nxt,
-                                    TCP_FLAG_ACK,
-                                    cur_rcv_wnd as u16,
-                                ));
-                            }
-                        } else {
-                            tcb.keepalive_probes_sent = 0;
-                            tcb.keepalive_last_probe_ms = 0;
-                            tcb.keepalive_ack_generation =
-                                tcb.keepalive_ack_generation.wrapping_add(1);
-                            tcb.last_activity = self.time_wait_now().max(1);
-                            refresh_egress_route = true;
-                            if seq_gt(header.ack_num, tcb.snd_una)
-                                && seq_le(header.ack_num, tcb.snd_nxt)
+                        }
+                        TcpState::SynReceived => {
+                            let has_syn = (header.flags & TCP_FLAG_SYN) != 0;
+                            let has_ack = (header.flags & TCP_FLAG_ACK) != 0;
+                            let has_fin = (header.flags & TCP_FLAG_FIN) != 0;
+                            if has_syn {
+                                // RFC 5961 §4.2: SYN in synchronized state triggers a
+                                // rate-limited challenge ACK instead of completing handshake.
+                                if seq_in_window(header.seq_num, tcb.rcv_nxt, cur_rcv_wnd.max(1))
+                                    && allow_challenge_ack(self.time_wait_now())
+                                {
+                                    reply_flags = Some((
+                                        tcb.snd_nxt,
+                                        tcb.rcv_nxt,
+                                        TCP_FLAG_ACK,
+                                        cur_rcv_wnd as u16,
+                                    ));
+                                }
+                            } else if has_ack
+                                && header.ack_num == tcb.snd_nxt
+                                && header.seq_num == tcb.rcv_nxt
                             {
                                 tcb.snd_una = header.ack_num;
-                                tcb.peer_ack_generation = tcb.peer_ack_generation.wrapping_add(1);
-                            }
-                            if tcb.state == TcpState::FinWait1 && tcb.snd_una == tcb.snd_nxt {
-                                tcb.state = TcpState::FinWait2;
-                            } else if tcb.state == TcpState::Closing && tcb.snd_una == tcb.snd_nxt {
-                                tcb.state = TcpState::TimeWait;
-                                tcb.time_wait_start = self.time_wait_now();
-                            } else if tcb.state == TcpState::LastAck && tcb.snd_una == tcb.snd_nxt {
-                                tcb.state = TcpState::Closed;
-                            }
-
-                            let mut need_ack = false;
-                            let can_recv_data = matches!(
-                                tcb.state,
-                                TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                            );
-                            if can_recv_data && !payload.is_empty() {
-                                let trimmed = if header.seq_num == tcb.rcv_nxt {
-                                    payload
-                                } else {
-                                    // Handle partial left-overlap retransmissions cleanly.
-                                    let seg_end = header.seq_num.wrapping_add(payload.len() as u32);
-                                    if seq_gt(tcb.rcv_nxt, header.seq_num)
-                                        && seq_gt(seg_end, tcb.rcv_nxt)
-                                    {
-                                        let skip =
-                                            tcb.rcv_nxt.wrapping_sub(header.seq_num) as usize;
-                                        if skip < payload.len() {
-                                            &payload[skip..]
-                                        } else {
-                                            &[]
-                                        }
-                                    } else {
-                                        &[]
-                                    }
-                                };
-                                if !trimmed.is_empty() {
+                                tcb.state = TcpState::Established;
+                                tcb.last_activity = self.time_wait_now().max(1);
+                                tcb.keepalive_probes_sent = 0;
+                                tcb.keepalive_last_probe_ms = 0;
+                                tcb.keepalive_ack_generation =
+                                    tcb.keepalive_ack_generation.wrapping_add(1);
+                                refresh_egress_route = true;
+                                let mut need_ack = false;
+                                if !payload.is_empty() {
                                     let avail = TCP_MAX_RECV_BUFFER_BYTES
                                         .saturating_sub(tcb.recv_buffer.len());
-                                    let take = trimmed.len().min(avail);
+                                    let take = payload.len().min(avail);
                                     let payload_allowed = if take > 0 && !lsm::is_permissive_noop()
                                     {
                                         let mut rctx = self.ctx_from_socket(&sock);
@@ -23096,7 +23200,7 @@ impl SocketTable {
                                         if let Ok(reserved_charge) =
                                             self.try_reserve_ns_recv_staged(sock.net_ns_id, take)
                                         {
-                                            if tcb.try_enqueue_rx_bytes(&trimmed[..take]).is_ok() {
+                                            if tcb.try_enqueue_rx_bytes(&payload[..take]).is_ok() {
                                                 *accepted_out = take;
                                                 tcb.ns_charged_recv_bytes = tcb
                                                     .ns_charged_recv_bytes
@@ -23114,249 +23218,495 @@ impl SocketTable {
                                         }
                                     }
                                 }
+                                if has_fin
+                                    && header.seq_num.wrapping_add(payload.len() as u32)
+                                        == tcb.rcv_nxt
+                                {
+                                    tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
+                                    tcb.fin_received = true;
+                                    tcb.state = TcpState::CloseWait;
+                                    need_ack = true;
+                                }
+                                if need_ack {
+                                    let wnd = TCP_MAX_RECV_BUFFER_BYTES
+                                        .saturating_sub(tcb.recv_buffer.len())
+                                        .min(u16::MAX as usize)
+                                        as u16;
+                                    reply_flags =
+                                        Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, wnd));
+                                }
+                                enqueue_to_listener =
+                                    Some((header.dst_port, tcp_st.owning_listener_id));
+                            } else if allow_challenge_ack(self.time_wait_now()) {
+                                reply_flags = Some((
+                                    tcb.snd_nxt,
+                                    tcb.rcv_nxt,
+                                    TCP_FLAG_ACK,
+                                    cur_rcv_wnd as u16,
+                                ));
                             }
-                            if has_fin
-                                && can_recv_data
-                                && header.seq_num.wrapping_add(payload.len() as u32) == tcb.rcv_nxt
-                            {
-                                tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
-                                tcb.fin_received = true;
-                                tcb.state = match tcb.state {
-                                    TcpState::Established => TcpState::CloseWait,
-                                    TcpState::FinWait1 => TcpState::Closing,
-                                    TcpState::FinWait2 => {
-                                        tcb.time_wait_start = self.time_wait_now();
-                                        TcpState::TimeWait
+                        }
+                        TcpState::Established
+                        | TcpState::FinWait1
+                        | TcpState::FinWait2
+                        | TcpState::CloseWait
+                        | TcpState::Closing
+                        | TcpState::LastAck => {
+                            let has_syn = (header.flags & TCP_FLAG_SYN) != 0;
+                            let has_ack = (header.flags & TCP_FLAG_ACK) != 0;
+                            let has_fin = (header.flags & TCP_FLAG_FIN) != 0;
+                            let seq_ok = if cur_rcv_wnd == 0 {
+                                payload.is_empty() && !has_fin && header.seq_num == tcb.rcv_nxt
+                            } else {
+                                segment_in_recv_window(
+                                    header.seq_num,
+                                    payload.len(),
+                                    has_fin,
+                                    tcb.rcv_nxt,
+                                    cur_rcv_wnd,
+                                )
+                            };
+                            if !seq_ok {
+                                // RFC 1122 §4.2.3.6 keepalive probe (seq == rcv_nxt - 1,
+                                // ACK-only with valid ack_num <= snd_nxt): always reply with
+                                // an ACK and refresh liveness. Other out-of-window segments
+                                // emit a rate-limited RFC 9293 §3.10.7.4 challenge ACK.
+                                let is_keepalive_probe = payload.is_empty()
+                                    && has_ack
+                                    && !has_syn
+                                    && !has_fin
+                                    && header.seq_num == tcb.rcv_nxt.wrapping_sub(1)
+                                    && seq_le(header.ack_num, tcb.snd_nxt);
+                                if is_keepalive_probe {
+                                    tcb.keepalive_probes_sent = 0;
+                                    tcb.keepalive_last_probe_ms = 0;
+                                    tcb.keepalive_ack_generation =
+                                        tcb.keepalive_ack_generation.wrapping_add(1);
+                                    tcb.last_activity = self.time_wait_now().max(1);
+                                    refresh_egress_route = true;
+                                    reply_flags = Some((
+                                        tcb.snd_nxt,
+                                        tcb.rcv_nxt,
+                                        TCP_FLAG_ACK,
+                                        cur_rcv_wnd as u16,
+                                    ));
+                                } else if allow_challenge_ack(self.time_wait_now()) {
+                                    reply_flags = Some((
+                                        tcb.snd_nxt,
+                                        tcb.rcv_nxt,
+                                        TCP_FLAG_ACK,
+                                        cur_rcv_wnd as u16,
+                                    ));
+                                }
+                            } else if has_syn {
+                                // RFC 5961 §4.2: in-window SYN in synchronized state -> challenge ACK.
+                                if allow_challenge_ack(self.time_wait_now()) {
+                                    reply_flags = Some((
+                                        tcb.snd_nxt,
+                                        tcb.rcv_nxt,
+                                        TCP_FLAG_ACK,
+                                        cur_rcv_wnd as u16,
+                                    ));
+                                }
+                            } else if !has_ack {
+                                // RFC 9293 §3.10.7.4: drop segments without ACK bit set.
+                            } else if seq_gt(header.ack_num, tcb.snd_nxt) {
+                                // RFC 5961 §5.2: ACK for unsent data -> challenge ACK and drop.
+                                if allow_challenge_ack(self.time_wait_now()) {
+                                    reply_flags = Some((
+                                        tcb.snd_nxt,
+                                        tcb.rcv_nxt,
+                                        TCP_FLAG_ACK,
+                                        cur_rcv_wnd as u16,
+                                    ));
+                                }
+                            } else {
+                                tcb.keepalive_probes_sent = 0;
+                                tcb.keepalive_last_probe_ms = 0;
+                                tcb.keepalive_ack_generation =
+                                    tcb.keepalive_ack_generation.wrapping_add(1);
+                                tcb.last_activity = self.time_wait_now().max(1);
+                                refresh_egress_route = true;
+                                if seq_gt(header.ack_num, tcb.snd_una)
+                                    && seq_le(header.ack_num, tcb.snd_nxt)
+                                {
+                                    tcb.snd_una = header.ack_num;
+                                    tcb.peer_ack_generation =
+                                        tcb.peer_ack_generation.wrapping_add(1);
+                                }
+                                if tcb.state == TcpState::FinWait1 && tcb.snd_una == tcb.snd_nxt {
+                                    tcb.state = TcpState::FinWait2;
+                                } else if tcb.state == TcpState::Closing
+                                    && tcb.snd_una == tcb.snd_nxt
+                                {
+                                    tcb.state = TcpState::TimeWait;
+                                    tcb.time_wait_start = self.time_wait_now();
+                                } else if tcb.state == TcpState::LastAck
+                                    && tcb.snd_una == tcb.snd_nxt
+                                {
+                                    tcb.state = TcpState::Closed;
+                                }
+
+                                let mut need_ack = false;
+                                let can_recv_data = matches!(
+                                    tcb.state,
+                                    TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+                                );
+                                if can_recv_data && !payload.is_empty() {
+                                    let trimmed = if header.seq_num == tcb.rcv_nxt {
+                                        payload
+                                    } else {
+                                        // Handle partial left-overlap retransmissions cleanly.
+                                        let seg_end =
+                                            header.seq_num.wrapping_add(payload.len() as u32);
+                                        if seq_gt(tcb.rcv_nxt, header.seq_num)
+                                            && seq_gt(seg_end, tcb.rcv_nxt)
+                                        {
+                                            let skip =
+                                                tcb.rcv_nxt.wrapping_sub(header.seq_num) as usize;
+                                            if skip < payload.len() {
+                                                &payload[skip..]
+                                            } else {
+                                                &[]
+                                            }
+                                        } else {
+                                            &[]
+                                        }
+                                    };
+                                    if !trimmed.is_empty() {
+                                        let avail = TCP_MAX_RECV_BUFFER_BYTES
+                                            .saturating_sub(tcb.recv_buffer.len());
+                                        let take = trimmed.len().min(avail);
+                                        let payload_allowed = if take > 0
+                                            && !lsm::is_permissive_noop()
+                                        {
+                                            let mut rctx = self.ctx_from_socket(&sock);
+                                            rctx.local = ipv4_to_u64(fold_ipv6_for_isn(dst_ip6).0);
+                                            rctx.local_port = header.dst_port;
+                                            rctx.remote = ipv4_to_u64(fold_ipv6_for_isn(src_ip6).0);
+                                            rctx.remote_port = header.src_port;
+                                            hook_net_recv(&sock.label.creator, &rctx, take).is_ok()
+                                        } else {
+                                            true
+                                        };
+                                        if !payload_allowed {
+                                            sock.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                        } else if take > 0 {
+                                            if let Ok(reserved_charge) = self
+                                                .try_reserve_ns_recv_staged(sock.net_ns_id, take)
+                                            {
+                                                if tcb
+                                                    .try_enqueue_rx_bytes(&trimmed[..take])
+                                                    .is_ok()
+                                                {
+                                                    *accepted_out = take;
+                                                    tcb.ns_charged_recv_bytes = tcb
+                                                        .ns_charged_recv_bytes
+                                                        .saturating_add(reserved_charge);
+                                                    tcb.rcv_nxt =
+                                                        tcb.rcv_nxt.wrapping_add(take as u32);
+                                                    sock.rx_bytes
+                                                        .fetch_add(take as u64, Ordering::Relaxed);
+                                                    need_ack = true;
+                                                } else {
+                                                    self.uncharge_ns_recv_residual(
+                                                        sock.net_ns_id,
+                                                        reserved_charge,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
-                                    other => other,
-                                };
-                                need_ack = true;
-                            }
-                            if need_ack {
-                                let wnd = TCP_MAX_RECV_BUFFER_BYTES
-                                    .saturating_sub(tcb.recv_buffer.len())
-                                    .min(u16::MAX as usize)
-                                    as u16;
-                                reply_flags = Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, wnd));
+                                }
+                                if has_fin
+                                    && can_recv_data
+                                    && header.seq_num.wrapping_add(payload.len() as u32)
+                                        == tcb.rcv_nxt
+                                {
+                                    tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
+                                    tcb.fin_received = true;
+                                    tcb.state = match tcb.state {
+                                        TcpState::Established => TcpState::CloseWait,
+                                        TcpState::FinWait1 => TcpState::Closing,
+                                        TcpState::FinWait2 => {
+                                            tcb.time_wait_start = self.time_wait_now();
+                                            TcpState::TimeWait
+                                        }
+                                        other => other,
+                                    };
+                                    need_ack = true;
+                                }
+                                if need_ack {
+                                    let wnd = TCP_MAX_RECV_BUFFER_BYTES
+                                        .saturating_sub(tcb.recv_buffer.len())
+                                        .min(u16::MAX as usize)
+                                        as u16;
+                                    reply_flags =
+                                        Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, wnd));
+                                }
                             }
                         }
-                    }
-                    TcpState::TimeWait => {
-                        if (header.flags & TCP_FLAG_FIN) != 0
-                            && (header.flags & TCP_FLAG_ACK) != 0
-                            && header.seq_num == tcb.rcv_nxt
-                        {
-                            reply_flags =
-                                Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, cur_rcv_wnd as u16));
+                        TcpState::TimeWait => {
+                            if (header.flags & TCP_FLAG_FIN) != 0
+                                && (header.flags & TCP_FLAG_ACK) != 0
+                                && header.seq_num == tcb.rcv_nxt
+                            {
+                                reply_flags = Some((
+                                    tcb.snd_nxt,
+                                    tcb.rcv_nxt,
+                                    TCP_FLAG_ACK,
+                                    cur_rcv_wnd as u16,
+                                ));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
 
-            if refresh_egress_route {
-                if let Some((ifindex, peer_mac)) = ingress_link {
-                    sock.set_v6_egress_route(ifindex, peer_mac.0);
+                if refresh_egress_route {
+                    if let Some((ifindex, peer_mac)) = ingress_link {
+                        sock.set_v6_egress_route(ifindex, peer_mac.0);
+                    }
                 }
-            }
 
-            if let Some((_listen_port, owning_listener_id)) = enqueue_to_listener {
-                // Atomically claim the matching half-open child from the owning
-                // listener's `syn_queue_v6` under its listen lock and promote it
-                // into `accept_queue` ONLY if the claim succeeds. If the SYN
-                // timeout reaper already removed the entry and queued the child
-                // for cleanup, abort promotion without enqueueing a doomed child.
-                let Some(lid) = owning_listener_id else {
-                    return None;
-                };
-                let Some(owner) = self.sockets.read().get(&lid).cloned() else {
-                    return None;
-                };
-                let (claimed, pushed, wake_waiters) = {
-                    let mut guard = owner.listen.lock();
-                    if let Some(ref mut lstate) = *guard {
-                        if lstate
-                            .take_syn_v6_matching(&conn_key, &sock, self)
-                            .is_some()
-                        {
-                            let queued = lstate.queue_accept(sock.clone());
-                            let waiters = if queued { Some(lstate.waiters()) } else { None };
-                            (true, queued, waiters)
+                if let Some((_listen_port, owning_listener_id)) = enqueue_to_listener {
+                    // Atomically claim the matching half-open child from the owning
+                    // listener's `syn_queue_v6` under its listen lock and promote it
+                    // into `accept_queue` ONLY if the claim succeeds. If the SYN
+                    // timeout reaper already removed the entry and queued the child
+                    // for cleanup, abort promotion without enqueueing a doomed child.
+                    let Some(lid) = owning_listener_id else {
+                        return None;
+                    };
+                    let Some(owner) = self.sockets.read().get(&lid).cloned() else {
+                        return None;
+                    };
+                    let (claimed, pushed, wake_waiters) = {
+                        let mut guard = owner.listen.lock();
+                        if let Some(ref mut lstate) = *guard {
+                            if lstate
+                                .take_syn_v6_matching(&conn_key, &sock, self)
+                                .is_some()
+                            {
+                                let queued = lstate.queue_accept(sock.clone());
+                                let waiters = if queued { Some(lstate.waiters()) } else { None };
+                                (true, queued, waiters)
+                            } else {
+                                (false, false, None)
+                            }
                         } else {
                             (false, false, None)
                         }
-                    } else {
-                        (false, false, None)
+                    };
+                    if let Some(w) = wake_waiters {
+                        w.wake_one();
                     }
-                };
-                if let Some(w) = wake_waiters {
-                    w.wake_one();
+                    if !claimed {
+                        // Timeout reaper or listener close already owns teardown.
+                        return None;
+                    }
+                    if pushed {
+                        // Also wake general socket waiters / WaitKey epoll subscribers.
+                        owner.waiters.wake_all();
+                    } else {
+                        self.remove_v6_tcp_conn_exact_owner(conn_key, &sock);
+                        self.close(sock.id);
+                        return None;
+                    }
                 }
-                if !claimed {
-                    // Timeout reaper or listener close already owns teardown.
-                    return None;
+
+                sock.wake_tcp_waiters();
+
+                if let Some((seq, ack, flags, wnd)) = reply_flags {
+                    if let Ok(seg) = crate::tcp::build_tcp_segment_v6(
+                        dst_ip6,
+                        src_ip6,
+                        header.dst_port,
+                        header.src_port,
+                        seq,
+                        ack,
+                        flags,
+                        wnd,
+                        &[],
+                    ) {
+                        return Some((dst_ip6, src_ip6, seg));
+                    }
                 }
-                if pushed {
-                    // Also wake general socket waiters / WaitKey epoll subscribers.
-                    owner.waiters.wake_all();
-                } else {
-                    self.remove_v6_tcp_conn_exact_owner(conn_key, &sock);
-                    self.close(sock.id);
-                    return None;
-                }
+                return None;
             }
 
-            sock.wake_tcp_waiters();
-
-            if let Some((seq, ack, flags, wnd)) = reply_flags {
-                if let Ok(seg) = crate::tcp::build_tcp_segment_v6(
-                    dst_ip6,
-                    src_ip6,
-                    header.dst_port,
-                    header.src_port,
-                    seq,
-                    ack,
-                    flags,
-                    wnd,
-                    &[],
-                ) {
-                    return Some((dst_ip6, src_ip6, seg));
-                }
-            }
-            return None;
-        }
-
-        // No existing connection: check for SYN targeting an AF_INET6 listener.
-        if (header.flags & TCP_FLAG_SYN) != 0 && (header.flags & TCP_FLAG_ACK) == 0 {
-            let listener = {
-                let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
-                    [const { None }; MAX_REUSEPORT_SLOTS];
-                let dst_filter = BoundLocalAddr::from_v6(dst_ip6);
-                let live_count = {
-                    let mut v6t = self.v6_tcp_bindings.lock();
-                    if let Some(pb) = v6t.get_mut(&(net_ns_id, header.dst_port)) {
-                        if !pb.prune_dead(self) {
-                            let _ = v6t.remove(&(net_ns_id, header.dst_port));
-                            0
+            // Stateful SYN and cookie-completing ACK (including PSH|ACK or FIN|ACK
+            // with early payload if the pure ACK was lost/reordered; early payload
+            // and FIN stay unacknowledged at rcv_nxt = irs + 1 so the peer cleanly
+            // retransmits into the established socket) share the same listener lookup.
+            let final_ack = (header.flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) == 0
+                && (header.flags & TCP_FLAG_ACK) != 0;
+            let new_syn = header.flags
+                & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST | TCP_FLAG_FIN)
+                == TCP_FLAG_SYN;
+            if new_syn || final_ack {
+                let (listening, count, preferred_idx) = {
+                    let mut live: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
+                        [const { None }; MAX_REUSEPORT_SLOTS];
+                    let dst_filter = BoundLocalAddr::from_v6(dst_ip6);
+                    let live_count = {
+                        let mut v6t = self.v6_tcp_bindings.lock();
+                        if let Some(pb) = v6t.get_mut(&(net_ns_id, header.dst_port)) {
+                            if !pb.prune_dead(self) {
+                                let _ = v6t.remove(&(net_ns_id, header.dst_port));
+                                0
+                            } else {
+                                pb.collect_live_matching(dst_filter, &mut live)
+                            }
                         } else {
-                            pb.collect_live_matching(dst_filter, &mut live)
+                            0
                         }
-                    } else {
-                        0
-                    }
-                };
-                let mut listening: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
-                    [const { None }; MAX_REUSEPORT_SLOTS];
-                let mut count = 0usize;
-                for slot in live.iter_mut().take(live_count) {
-                    if let Some(s) = slot.take() {
-                        if !s.is_listening() {
-                            continue;
-                        }
-                        let lmeta = s.meta_snapshot();
-                        let addr_ok = lmeta
-                            .local_ip6
-                            .map(crate::ipv6::Ipv6Addr)
-                            .map(|a| a.is_unspecified() || a == dst_ip6)
-                            .unwrap_or(true);
-                        if addr_ok {
-                            listening[count] = Some(s);
-                            count += 1;
+                    };
+                    let mut listening: [Option<SocketArc>; MAX_REUSEPORT_SLOTS] =
+                        [const { None }; MAX_REUSEPORT_SLOTS];
+                    let mut count = 0usize;
+                    for slot in live.iter_mut().take(live_count) {
+                        if let Some(s) = slot.take() {
+                            if !s.is_listening() {
+                                continue;
+                            }
+                            let lmeta = s.meta_snapshot();
+                            let addr_ok = lmeta
+                                .local_ip6
+                                .map(crate::ipv6::Ipv6Addr)
+                                .map(|a| a.is_unspecified() || a == dst_ip6)
+                                .unwrap_or(true);
+                            if addr_ok {
+                                listening[count] = Some(s);
+                                count += 1;
+                            }
                         }
                     }
-                }
-                if count == 0 {
-                    None
-                } else {
-                    let idx = if count == 1 {
+                    let preferred_idx = if count <= 1 {
                         0
                     } else {
                         (reuseport_flow_hash_v6(src_ip6, header.src_port, dst_ip6, header.dst_port)
                             as usize)
                             % count
                     };
-                    listening[idx].take()
-                }
-            };
-            if let Some(listener) = listener {
-                let mut listen_guard = listener.listen.lock();
-                let reserved = !listener.is_closed()
-                    && listener.is_listening()
-                    && listen_guard
-                        .as_mut()
-                        .is_some_and(|l| l.try_reserve_syn_v6_slot(&conn_key, self));
-                if reserved {
-                    let mut created_child: Option<SocketArc> = None;
-                    let mut syn_ack_reply: Option<WirePacket> = None;
-                    if let Ok(child) = self.create_tcp_socket_in_domain(
-                        SocketDomain::Inet6,
-                        listener.label,
-                        net_ns_id,
+                    (listening, count, preferred_idx)
+                };
+                if !cookie_completed && final_ack && count > 0 {
+                    match self.complete_cookie_v6_from_listeners(
+                        &listening[..count],
+                        preferred_idx,
+                        conn_key,
+                        header,
+                        payload,
+                        ingress_link,
+                        self.time_wait_now(),
                     ) {
-                        let inherited_cc = listener.tcp_congestion();
-                        child.set_tcp_congestion(inherited_cc);
-                        child.inherit_keepalive_from(&listener);
-                        child.set_timestamp_mode(listener.timestamp_mode());
-                        child.set_owner_host_uid(listener.owner_host_uid());
-                        let folded_local = fold_ipv6_for_isn(dst_ip6);
-                        let folded_remote = fold_ipv6_for_isn(src_ip6);
-                        let iss = generate_isn(
-                            folded_local,
-                            header.dst_port,
-                            folded_remote,
-                            header.src_port,
-                        );
-                        let mut tcb = TcpControlBlock::new_server(
-                            folded_local,
-                            header.dst_port,
-                            folded_remote,
-                            header.src_port,
-                            iss,
-                            header.seq_num,
-                        );
-                        tcb.set_congestion_algorithm(inherited_cc);
-                        child.apply_keepalive_to_tcb(&mut tcb);
-                        tcb.state = TcpState::SynReceived;
-                        tcb.snd_nxt = iss.wrapping_add(1);
-                        tcb.rcv_nxt = header.seq_num.wrapping_add(1);
-                        tcb.last_activity = self.time_wait_now().max(1);
-                        if child.attach_tcp(tcb).is_ok() {
-                            if let Some(ref mut child_tcp) = *child.tcp.lock() {
-                                child_tcp.owning_listener_id = Some(listener.id);
+                        CookieCompleteV6::Ready {
+                            checked_cgroup_id: checked,
+                        } => {
+                            if !payload.is_empty() || (header.flags & TCP_FLAG_FIN) != 0 {
+                                cookie_completed = true;
+                                checked_cgroup_id = checked;
+                                continue;
                             }
-                            child.bind_local_v6(dst_ip6, header.dst_port, false);
-                            child.set_remote_v6(src_ip6, header.src_port);
-                            if let Some((ifindex, peer_mac)) = ingress_link {
-                                child.set_v6_egress_route(ifindex, peer_mac.0);
-                            }
-                            let inserted_conn = self
-                                .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
-                                .is_ok();
-                            if inserted_conn {
-                                if let Ok(syn_ack) = crate::tcp::build_tcp_segment_v6(
-                                    dst_ip6,
-                                    src_ip6,
-                                    header.dst_port,
-                                    header.src_port,
-                                    iss,
-                                    header.seq_num.wrapping_add(1),
-                                    TCP_FLAG_SYN | TCP_FLAG_ACK,
-                                    TCP_DEFAULT_WINDOW,
-                                    &[],
-                                ) {
-                                    let published = listen_guard.as_mut().is_some_and(|l| {
-                                        l.publish_syn_v6_reserved(
-                                            PendingSynV6 {
-                                                sock: child.clone(),
-                                                key: conn_key,
-                                                syn_sent_at: self.time_wait_now(),
-                                            },
-                                            self,
-                                        )
-                                    });
-                                    if published {
-                                        syn_ack_reply = Some(syn_ack);
+                            return None;
+                        }
+                        CookieCompleteV6::Dropped => return None,
+                        CookieCompleteV6::NotMatched => {}
+                    }
+                }
+                let listener = if count > 0 {
+                    listening[preferred_idx].clone()
+                } else {
+                    None
+                };
+                if let Some(listener) = listener.filter(|_| new_syn) {
+                    let mut listen_guard = listener.listen.lock();
+                    let reserved = !listener.is_closed()
+                        && !self.syn_share_full(net_ns_id)
+                        && listener.is_listening()
+                        && listen_guard
+                            .as_mut()
+                            .is_some_and(|l| l.try_reserve_syn_v6_slot(&conn_key, self));
+                    if reserved {
+                        let mut created_child: Option<SocketArc> = None;
+                        let mut syn_ack_reply: Option<WirePacket> = None;
+                        if let Ok(child) = self.create_tcp_socket_in_domain(
+                            SocketDomain::Inet6,
+                            listener.label,
+                            net_ns_id,
+                        ) {
+                            let inherited_cc = listener.tcp_congestion();
+                            child.set_tcp_congestion(inherited_cc);
+                            child.inherit_keepalive_from(&listener);
+                            child.set_timestamp_mode(listener.timestamp_mode());
+                            child.set_owner_host_uid(listener.owner_host_uid());
+                            let folded_local = fold_ipv6_for_isn(dst_ip6);
+                            let folded_remote = fold_ipv6_for_isn(src_ip6);
+                            let iss = generate_isn(
+                                folded_local,
+                                header.dst_port,
+                                folded_remote,
+                                header.src_port,
+                            );
+                            let mut tcb = TcpControlBlock::new_server(
+                                folded_local,
+                                header.dst_port,
+                                folded_remote,
+                                header.src_port,
+                                iss,
+                                header.seq_num,
+                            );
+                            tcb.set_congestion_algorithm(inherited_cc);
+                            child.apply_keepalive_to_tcb(&mut tcb);
+                            tcb.state = TcpState::SynReceived;
+                            tcb.snd_nxt = iss.wrapping_add(1);
+                            tcb.rcv_nxt = header.seq_num.wrapping_add(1);
+                            tcb.last_activity = self.time_wait_now().max(1);
+                            if child.attach_tcp(tcb).is_ok() {
+                                if let Some(ref mut child_tcp) = *child.tcp.lock() {
+                                    child_tcp.owning_listener_id = Some(listener.id);
+                                }
+                                child.bind_local_v6(dst_ip6, header.dst_port, false);
+                                child.set_remote_v6(src_ip6, header.src_port);
+                                if let Some((ifindex, peer_mac)) = ingress_link {
+                                    child.set_v6_egress_route(ifindex, peer_mac.0);
+                                }
+                                let inserted_conn = self
+                                    .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
+                                    .is_ok();
+                                if inserted_conn {
+                                    if let Ok(syn_ack) = crate::tcp::build_tcp_segment_v6(
+                                        dst_ip6,
+                                        src_ip6,
+                                        header.dst_port,
+                                        header.src_port,
+                                        iss,
+                                        header.seq_num.wrapping_add(1),
+                                        TCP_FLAG_SYN | TCP_FLAG_ACK,
+                                        TCP_DEFAULT_WINDOW,
+                                        &[],
+                                    ) {
+                                        let published = listen_guard.as_mut().is_some_and(|l| {
+                                            l.publish_syn_v6_reserved(
+                                                PendingSynV6 {
+                                                    sock: child.clone(),
+                                                    key: conn_key,
+                                                    syn_sent_at: self.time_wait_now(),
+                                                },
+                                                self,
+                                            )
+                                        });
+                                        if published {
+                                            syn_ack_reply = Some(syn_ack);
+                                        } else {
+                                            self.remove_v6_tcp_conn_exact_owner(conn_key, &child);
+                                            created_child = Some(child);
+                                        }
                                     } else {
+                                        if let Some(l) = listen_guard.as_mut() {
+                                            l.cancel_syn_slot(net_ns_id, self);
+                                        }
                                         self.remove_v6_tcp_conn_exact_owner(conn_key, &child);
                                         created_child = Some(child);
                                     }
@@ -23364,7 +23714,6 @@ impl SocketTable {
                                     if let Some(l) = listen_guard.as_mut() {
                                         l.cancel_syn_slot(net_ns_id, self);
                                     }
-                                    self.remove_v6_tcp_conn_exact_owner(conn_key, &child);
                                     created_child = Some(child);
                                 }
                             } else {
@@ -23373,60 +23722,65 @@ impl SocketTable {
                                 }
                                 created_child = Some(child);
                             }
-                        } else {
-                            if let Some(l) = listen_guard.as_mut() {
-                                l.cancel_syn_slot(net_ns_id, self);
-                            }
-                            created_child = Some(child);
+                        } else if let Some(l) = listen_guard.as_mut() {
+                            l.cancel_syn_slot(net_ns_id, self);
                         }
-                    } else if let Some(l) = listen_guard.as_mut() {
-                        l.cancel_syn_slot(net_ns_id, self);
+                        drop(listen_guard);
+                        if let Some(syn_ack) = syn_ack_reply {
+                            return Some((dst_ip6, src_ip6, syn_ack));
+                        }
+                        if let Some(child) = created_child {
+                            self.close(child.id);
+                        }
+                    } else {
+                        drop(listen_guard);
                     }
-                    drop(listen_guard);
-                    if let Some(syn_ack) = syn_ack_reply {
-                        return Some((dst_ip6, src_ip6, syn_ack));
-                    }
-                    if let Some(child) = created_child {
-                        self.close(child.id);
-                    }
-                    return None;
+                    return self.cookie_reply_v6(&listener, conn_key, header.seq_num);
                 }
-                drop(listen_guard);
-                // Listener exists but SYN backlog / accept backlog / quota is full:
-                // silently drop SYN (do NOT fall through and emit RST for a listening port!).
+            }
+
+            // Closed port (non-RST): recheck live v6 connection before emitting RST
+            // so a duplicate ACK racing with child acceptance + listener close never
+            // resets the newly established connection.
+            if (header.flags & TCP_FLAG_ACK) != 0
+                && self
+                    .v6_tcp_conns
+                    .lock()
+                    .get(&conn_key)
+                    .and_then(|weak| weak.upgrade())
+                    .is_some()
+            {
                 return None;
             }
-        }
-
-        // Closed port (non-RST): reply with RFC 9293 RST|ACK so peer receives ECONNREFUSED.
-        if (header.flags & TCP_FLAG_RST) == 0 {
-            let (seq, ack, flags) = if (header.flags & TCP_FLAG_ACK) != 0 {
-                (header.ack_num, 0, TCP_FLAG_RST)
-            } else {
-                let seg_len = payload.len() as u32
-                    + u32::from((header.flags & TCP_FLAG_SYN) != 0)
-                    + u32::from((header.flags & TCP_FLAG_FIN) != 0);
-                (
+            if (header.flags & TCP_FLAG_RST) == 0 {
+                let (seq, ack, flags) = if (header.flags & TCP_FLAG_ACK) != 0 {
+                    (header.ack_num, 0, TCP_FLAG_RST)
+                } else {
+                    let seg_len = payload.len() as u32
+                        + u32::from((header.flags & TCP_FLAG_SYN) != 0)
+                        + u32::from((header.flags & TCP_FLAG_FIN) != 0);
+                    (
+                        0,
+                        header.seq_num.wrapping_add(seg_len),
+                        TCP_FLAG_RST | TCP_FLAG_ACK,
+                    )
+                };
+                if let Ok(rst) = crate::tcp::build_tcp_segment_v6(
+                    dst_ip6,
+                    src_ip6,
+                    header.dst_port,
+                    header.src_port,
+                    seq,
+                    ack,
+                    flags,
                     0,
-                    header.seq_num.wrapping_add(seg_len),
-                    TCP_FLAG_RST | TCP_FLAG_ACK,
-                )
-            };
-            if let Ok(rst) = crate::tcp::build_tcp_segment_v6(
-                dst_ip6,
-                src_ip6,
-                header.dst_port,
-                header.src_port,
-                seq,
-                ack,
-                flags,
-                0,
-                &[],
-            ) {
-                return Some((dst_ip6, src_ip6, rst));
+                    &[],
+                ) {
+                    return Some((dst_ip6, src_ip6, rst));
+                }
             }
+            return None;
         }
-        None
     }
 
     /// Send stream data over an active native IPv6 TCP loopback connection.
@@ -23549,13 +23903,22 @@ impl SocketTable {
                 tc,
                 seg.as_slice(),
             );
+            let refreshed_peer = if peer_opt.is_none() {
+                self.v6_tcp_conns
+                    .lock()
+                    .get(&(sock.net_ns_id, rip6.0, rport, lip6.0, lport))
+                    .and_then(|w| w.upgrade())
+            } else {
+                None
+            };
+            let active_peer = peer_opt.as_ref().or(refreshed_peer.as_ref());
             let (accepted, tx_err) = match delivered {
-                Ok(acc) => (if peer_opt.is_some() { acc.min(n) } else { n }, None),
+                Ok(acc) => (acc.min(n), None),
                 Err(err) => (0, Some(err)),
             };
             if accepted < n {
                 let peer_window_full =
-                    peer_opt.as_ref().is_some_and(|peer_sock| {
+                    active_peer.is_some_and(|peer_sock| {
                         peer_sock.tcp.lock().as_ref().is_some_and(|st| {
                             st.control.recv_buffer.len() >= TCP_MAX_RECV_BUFFER_BYTES
                         })
@@ -25946,7 +26309,10 @@ mod tests {
             .expect("cookie child waiter admission");
         let key = (namespace, 0x0a00_0001, 8080, 0x0a00_0002, 40000);
 
-        assert!(!table.try_publish_cookie_child(&listener, key, child));
+        assert_eq!(
+            table.try_publish_cookie_child(&listener, key, child),
+            PublishCookieOutcome::Rejected
+        );
         assert_eq!(table.next_socket_id.load(Ordering::Relaxed), 1);
         assert_eq!(table.sockets.read().len(), 1);
         assert!(table.tcp_conns.lock().is_empty());
@@ -28451,11 +28817,15 @@ mod tests {
         assert_eq!(sock.tcp_defer_accept(), 5);
         sock.set_tcp_window_clamp(32768);
         assert_eq!(sock.tcp_window_clamp(), 32768);
-        sock.set_bind_device(2, b"eth0");
-        assert_eq!(sock.bind_ifindex(), 2);
-        let (name_buf, name_len) = sock.bind_device();
-        assert_eq!(&name_buf[..name_len], b"eth0");
-        sock.set_bind_device(0, b"");
+        for (index, name) in [(1, b"lo".as_slice()), (2, b"eth0".as_slice())] {
+            assert_eq!(
+                sock.set_bind_device(index, name),
+                Err(SocketError::InvalidProtocol)
+            );
+            assert_eq!(sock.bind_ifindex(), 0);
+            assert_eq!(sock.bind_device(), ([0; 16], 0));
+        }
+        sock.set_bind_device(0, b"").expect("clear unbound device");
         assert_eq!(sock.bind_ifindex(), 0);
         assert_eq!(sock.bind_device().1, 0);
 
@@ -28607,9 +28977,49 @@ mod tests {
             .listen(&listener, &ctx, CapId::INVALID, 4, true)
             .expect("listen backlog 4");
 
+        // Exhaust A's listener and then its aggregate without allocating
+        // half-open children. B retains its full independent response budget.
+        let ns_a = NamespaceId(8802);
+        let reserve_edge = GLOBAL_MAX_HALF_OPEN * 3 / 4;
+        for _ in 0..reserve_edge {
+            assert!(try_inc_half_open());
+        }
+        assert!(table.try_inc_ns_syn(ns_a));
+        assert!(table.syn_share_full(ns_a));
+        assert!(!table.syn_share_full(ns));
+        assert!(try_inc_half_open());
+        assert!(!table.try_inc_ns_syn(ns_a));
+        dec_half_open();
+        assert!(try_inc_half_open());
+        assert!(table.try_inc_ns_syn(ns));
+        table.dec_ns_syn(ns);
+        table.dec_ns_syn(ns_a);
+        for _ in 0..=reserve_edge {
+            dec_half_open();
+        }
+        assert_eq!(test_get_half_open_count(), 0);
+
+        table.try_inc_ns_count(ns_a).unwrap();
+        for _ in 0..COOKIE_PER_NAMESPACE / COOKIE_PER_LISTENER {
+            let mut other = TcpListenState::try_new(4).unwrap();
+            for _ in 0..COOKIE_PER_LISTENER {
+                assert!(other.allow_cookie(&table, ns_a, 0));
+            }
+            assert!(!other.allow_cookie(&table, ns_a, 0));
+        }
+        let mut next = TcpListenState::try_new(4).unwrap();
+        assert!(!next.allow_cookie(&table, ns_a, 999));
+        assert_eq!(next.cookies.used, 0);
+        assert!(next.allow_cookie(&table, ns, 999));
+        assert!(next.allow_cookie(&table, ns_a, 1000));
+        table.dec_ns_count(ns_a);
+        assert!(!table.per_ns_counts.lock().contains_key(&ns_a));
+        drop(next);
+
         let start_ms = table.time_wait_now();
 
-        let mut accepted_syns = 0usize;
+        let mut replies = 0usize;
+        let mut final_ack = None;
         for i in 0u16..16 {
             let mut peer_octets = [0u8; 16];
             peer_octets[0] = 0x20;
@@ -28637,18 +29047,125 @@ mod tests {
                     TCP_FLAG_SYN | TCP_FLAG_ACK,
                     "reply must be SYN|ACK (never RST on full backlog)"
                 );
-                accepted_syns += 1;
+                replies += 1;
+                final_ack = Some((
+                    peer_ip,
+                    TcpHeader {
+                        seq_num: syn_hdr.seq_num.wrapping_add(1),
+                        ack_num: parsed.seq_num.wrapping_add(1),
+                        flags: TCP_FLAG_ACK,
+                        ..syn_hdr
+                    },
+                ));
             }
         }
+        assert_eq!(replies, 16);
+        assert_eq!(test_get_half_open_count(), 4);
+        let (peer, ack) = final_ack.unwrap();
+        // An ACK with an invalid time slot receives the existing closed-flow
+        // reset. It must not allocate or queue a socket.
+        let old_ack = TcpHeader {
+            ack_num: ack.ack_num.wrapping_add(1 << 7),
+            ..ack
+        };
+        let (_, _, reply) = table
+            .handle_tcp_v6_segment(ns, peer, listen_ip, &old_ack, &[])
+            .unwrap();
         assert_eq!(
-            accepted_syns, 4,
-            "v6 half-open connections must be strictly capped at syn_backlog (4)"
+            crate::tcp::parse_tcp_header(&reply).unwrap().flags,
+            TCP_FLAG_RST
         );
+        assert!(listener.pop_accept_ready().is_none());
+        assert_eq!(table.v6_tcp_conns.lock().len(), 4);
+
+        // When accept queue publication fails (backlog full), complete_cookie_v6
+        // must return false so the caller emits an RFC 9293 RST instead of
+        // silently dropping the validated ACK.
+        let saved_backlog = {
+            let mut lg = listener.listen.lock();
+            let ls = lg.as_mut().unwrap();
+            let old = ls.accept_backlog;
+            ls.accept_backlog = 0;
+            old
+        };
+        let (_, _, full_rst) = table
+            .handle_tcp_v6_segment(ns, peer, listen_ip, &ack, &[])
+            .expect("v6 cookie rejection must emit RST");
+        let full_rst_hdr = crate::tcp::parse_tcp_header(&full_rst).unwrap();
+        assert_eq!(full_rst_hdr.flags, TCP_FLAG_RST);
+        assert_eq!(full_rst_hdr.seq_num, ack.ack_num);
+        assert!(listener.pop_accept_ready().is_none());
+        listener.listen.lock().as_mut().unwrap().accept_backlog = saved_backlog;
+
+        assert!(table
+            .handle_tcp_v6_segment(ns, peer, listen_ip, &ack, &[])
+            .is_none());
+        assert_eq!(test_get_half_open_count(), 4);
+        assert_eq!(test_get_active_conn_count(), 1);
+        let child = listener.listen.lock().as_ref().unwrap().accept_queue[0].clone();
+        assert_eq!(child.tcp_state(), Some(TcpState::Established));
+
+        // A concurrent duplicate cookie ACK arriving after the accept queue
+        // became full must be classified as Duplicate (returning true, no RST)
+        // rather than Rejected so it never resets the live connection.
+        {
+            let mut lg = listener.listen.lock();
+            lg.as_mut().unwrap().accept_backlog = 1;
+        }
+        let dup_key = (ns, listen_ip.0, ack.dst_port, peer.0, ack.src_port);
+        assert!(table.complete_cookie_v6(&listener, dup_key, &ack, None, table.time_wait_now()));
+        listener.listen.lock().as_mut().unwrap().accept_backlog = saved_backlog;
+        let rst = TcpHeader {
+            flags: TCP_FLAG_RST,
+            ack_num: 0,
+            ..ack
+        };
+        assert!(table
+            .handle_tcp_v6_segment(ns, peer, listen_ip, &rst, &[])
+            .is_none());
+        assert!(child.is_closed());
+        assert!(listener.pop_accept_ready().is_none());
+        drop(child);
+        assert_eq!(test_get_active_conn_count(), 0);
+        assert_eq!(table.v6_tcp_conns.lock().len(), 4);
+
+        // A completing PSH|ACK carrying early payload must both establish the
+        // cookie child and deliver the payload with exact accepted-byte accounting.
+        let psh_ack = TcpHeader {
+            flags: TCP_FLAG_ACK | TCP_FLAG_PSH,
+            ..ack
+        };
+        let (accepted_bytes, _) =
+            table.handle_tcp_v6_segment_counted(ns, peer, listen_ip, &psh_ack, b"hello");
+        assert_eq!(accepted_bytes, 5);
+        let data_child = listener.pop_accept_ready().expect("psh+ack cookie child");
+        assert_eq!(data_child.tcp_state(), Some(TcpState::Established));
+        assert_eq!(
+            data_child
+                .tcp
+                .lock()
+                .as_ref()
+                .unwrap()
+                .control
+                .recv_buffer
+                .len(),
+            5
+        );
+        table.close(data_child.id);
+        drop(data_child);
+        assert_eq!(test_get_active_conn_count(), 0);
         assert_eq!(
             listener.listen.lock().as_ref().unwrap().syn_queue_v6.len(),
             4
         );
-        assert_eq!(table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0), 5);
+        assert_eq!(
+            table
+                .per_ns_counts
+                .lock()
+                .get(&ns)
+                .map_or(0, |row| row.count),
+            5
+        );
 
         // Advance time past TCP_SYN_TIMEOUT_MS and run the timer sweep.
         let expired_ms = start_ms
@@ -28661,7 +29178,11 @@ mod tests {
             "expired v6 half-open entries must be reaped"
         );
         assert_eq!(
-            table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0),
+            table
+                .per_ns_counts
+                .lock()
+                .get(&ns)
+                .map_or(0, |row| row.count),
             1,
             "reaped v6 half-open child sockets must be removed from SocketTable"
         );
@@ -29835,7 +30356,11 @@ mod tests {
             .listen(&listener, &ctx, CapId::INVALID, 8, true)
             .expect("listen");
 
-        let count_before = table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0);
+        let count_before = table
+            .per_ns_counts
+            .lock()
+            .get(&ns)
+            .map_or(0, |row| row.count);
         assert_eq!(count_before, 1);
 
         // Helper to complete a stateful IPv4 passive handshake onto `listener`.
@@ -29997,7 +30522,11 @@ mod tests {
         assert!(unaccepted_sock.tcp.lock().is_none());
         assert!(!table.sockets.read().contains_key(&unaccepted_id));
         assert_eq!(
-            table.per_ns_counts.lock().get(&ns).copied().unwrap_or(0),
+            table
+                .per_ns_counts
+                .lock()
+                .get(&ns)
+                .map_or(0, |row| row.count),
             count_before,
             "unaccepted timed-out child must release per-namespace socket quota"
         );
@@ -31236,17 +31765,32 @@ mod tests {
             assert_eq!(ctl.keepalive_probes_max, 5);
         }
 
-        // 2. IPv4 SYN-cookie child inheritance
-        let cookie_iss = crate::tcp::generate_syn_cookie_isn(
-            table.time_wait_now(),
-            ns.0,
-            Ipv4Addr::LOCALHOST,
-            19_401,
-            Ipv4Addr::LOCALHOST,
-            49_402,
-            2000,
-            2,
-        );
+        // 2. The listener in this namespace can still complete a
+        // stateless open while all shared half-open slots are reserved.
+        assert_eq!(test_get_half_open_count(), 0);
+        for _ in 0..GLOBAL_MAX_HALF_OPEN {
+            assert!(try_inc_half_open());
+        }
+        let cookie_syn = TcpHeader {
+            src_port: 49_402,
+            seq_num: 2000,
+            ..syn_v4
+        };
+        let raw = table
+            .process_tcp_segment(
+                ns,
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
+                &cookie_syn,
+                &[],
+                &TcpOptions::default(),
+                &mut reply_binding,
+                &mut handshake_committed,
+                &mut ingress_closed,
+            )
+            .expect("v4 cookie SYN-ACK");
+        let cookie_iss = crate::tcp::parse_tcp_header(&raw).unwrap().seq_num;
+        assert_eq!(test_get_half_open_count(), GLOBAL_MAX_HALF_OPEN);
         let cookie_ack = TcpHeader {
             src_port: 49_402,
             dst_port: 19_401,
@@ -31269,6 +31813,10 @@ mod tests {
             &mut committed,
         );
         assert!(committed, "SYN-cookie ACK must commit child");
+        assert_eq!(test_get_half_open_count(), GLOBAL_MAX_HALF_OPEN);
+        for _ in 0..GLOBAL_MAX_HALF_OPEN {
+            dec_half_open();
+        }
         let cookie_child = v4_listener
             .pop_accept_ready()
             .expect("accepted SYN-cookie child");

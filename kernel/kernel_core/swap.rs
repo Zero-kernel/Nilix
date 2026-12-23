@@ -56,6 +56,8 @@ pub const SWAP_VALID_FLAGS: i32 = SWAP_FLAG_PREFER
 
 /// Reserved slot refcount sentinel (header page 0 or listed badpage).
 const SLOT_RESERVED: u16 = u16::MAX;
+/// Exclusive writer reservation. No published PTE or kernel key owns it.
+const SLOT_WRITING: u16 = u16::MAX - 1;
 /// Maximum active reference count on a single swap slot before refusing `dup`.
 const SLOT_MAX_REFCOUNT: u16 = u16::MAX - 2;
 
@@ -472,7 +474,55 @@ pub fn swapon_path(path: &str, swapflags: i32) -> Result<(), SyscallError> {
     Ok(())
 }
 
-/// Allocate one free swap slot (`refcount = 1`) from the highest-priority active
+impl SwapArea {
+    fn claim_write(&self, slot: u32) -> bool {
+        if self.slots[slot as usize]
+            .compare_exchange(0, SLOT_WRITING, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // Bounded by MAX_SWAP_PAGES_PER_AREA. Count writes during swapoff.
+        // lint-fetch-add: allow
+        self.used_slots.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    // Only the claiming writer may cancel. A stale PTE release must never
+    // decrement this sentinel or release the writer's occupancy charge.
+    fn abort_write(&self, slot: u32) {
+        debug_assert_eq!(
+            self.slots[slot as usize].load(Ordering::Relaxed),
+            SLOT_WRITING
+        );
+        self.slots[slot as usize].store(0, Ordering::Release);
+        self.used_slots.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn write_claimed_page(
+        &self,
+        slot: u32,
+        data: &[u8; 4096],
+        write_at: impl FnOnce(&FileDescriptor, u64, &[u8]) -> Result<usize, SyscallError>,
+    ) -> Result<(), SyscallError> {
+        let result = write_at(&self.file, u64::from(slot) * 4096, data);
+        let error = match result {
+            Ok(4096) if !self.swapoff_in_progress.load(Ordering::Acquire) => {
+                // A stale snapshot may name this slot again. Publish the
+                // writer's initial reference only once all bytes are valid.
+                self.slots[slot as usize].store(1, Ordering::Release);
+                return Ok(());
+            }
+            Ok(4096) => SyscallError::ENOSPC,
+            Ok(_) => SyscallError::EIO,
+            Err(error) => error,
+        };
+        self.abort_write(slot);
+        Err(error)
+    }
+}
+
+/// Reserve an unreadable swap slot from the highest-priority active
 /// swap area that is not undergoing `swapoff`.
 fn alloc_swap_slot() -> Option<(Arc<SwapArea>, u8, u32)> {
     // Snapshot candidate Arcs under `SWAP_AREAS` and immediately drop the lock
@@ -517,17 +567,9 @@ fn alloc_swap_slot() -> Option<(Arc<SwapArea>, u8, u32)> {
             } else {
                 start + offset - last
             };
-            if area.slots[candidate as usize]
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                // Bounded by total_slots <= MAX_SWAP_PAGES_PER_AREA (262,144).
-                // lint-fetch-add: allow
-                area.used_slots.fetch_add(1, Ordering::AcqRel);
+            if area.claim_write(candidate) {
                 if area.swapoff_in_progress.load(Ordering::Acquire) {
-                    // Race with concurrent swapoff: roll back our claim and skip this area.
-                    area.slots[candidate as usize].store(0, Ordering::Release);
-                    area.used_slots.fetch_sub(1, Ordering::AcqRel);
+                    area.abort_write(candidate);
                     break;
                 }
                 let next = if candidate < last { candidate + 1 } else { 1 };
@@ -543,26 +585,7 @@ fn alloc_swap_slot() -> Option<(Arc<SwapArea>, u8, u32)> {
 ///
 /// Strict leaf operation: acquires only `SWAP_AREAS` briefly, never allocates.
 pub fn dup_swap_slot(raw_pte: u64) -> bool {
-    let Some((swap_type, swap_slot, _, _, _)) = decode_swap_pte(raw_pte) else {
-        return false;
-    };
-    let guard = SWAP_AREAS.lock();
-    let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
-        return false;
-    };
-    let Some(rc) = area.slots.get(swap_slot as usize) else {
-        return false;
-    };
-    let mut cur = rc.load(Ordering::Acquire);
-    loop {
-        if cur == 0 || cur >= SLOT_MAX_REFCOUNT {
-            return false;
-        }
-        match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
+    matches!(pin_swap_slot_for_read(raw_pte), SwapPin::Pinned(_, _))
 }
 
 enum SwapPin {
@@ -577,26 +600,7 @@ fn pin_swap_slot_for_read(raw_pte: u64) -> SwapPin {
     let Some((swap_type, swap_slot, _, _, _)) = decode_swap_pte(raw_pte) else {
         return SwapPin::AlreadyFreed;
     };
-    let guard = SWAP_AREAS.lock();
-    let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
-        return SwapPin::AlreadyFreed;
-    };
-    let Some(rc) = area.slots.get(swap_slot as usize) else {
-        return SwapPin::AlreadyFreed;
-    };
-    let mut cur = rc.load(Ordering::Acquire);
-    loop {
-        if cur == 0 || cur == SLOT_RESERVED {
-            return SwapPin::AlreadyFreed;
-        }
-        if cur >= SLOT_MAX_REFCOUNT {
-            return SwapPin::Saturated;
-        }
-        match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return SwapPin::Pinned(Arc::clone(area), swap_slot),
-            Err(actual) => cur = actual,
-        }
-    }
+    pin_swap_slot_raw(swap_type, swap_slot)
 }
 
 /// Decrement the reference count of a Swap PTE and return the slot to the free
@@ -616,22 +620,7 @@ fn pin_swap_slot_raw(swap_type: u8, swap_slot: u32) -> SwapPin {
     let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
         return SwapPin::AlreadyFreed;
     };
-    let Some(rc) = area.slots.get(swap_slot as usize) else {
-        return SwapPin::AlreadyFreed;
-    };
-    let mut cur = rc.load(Ordering::Acquire);
-    loop {
-        if cur == 0 || cur == SLOT_RESERVED {
-            return SwapPin::AlreadyFreed;
-        }
-        if cur >= SLOT_MAX_REFCOUNT {
-            return SwapPin::Saturated;
-        }
-        match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return SwapPin::Pinned(Arc::clone(area), swap_slot),
-            Err(actual) => cur = actual,
-        }
-    }
+    area.pin_slot(swap_slot)
 }
 
 fn free_swap_slot_raw(swap_type: u8, swap_slot: u32) {
@@ -639,22 +628,47 @@ fn free_swap_slot_raw(swap_type: u8, swap_slot: u32) {
     let Some(area) = guard.get(swap_type as usize).and_then(SwapSlot::as_active) else {
         return;
     };
-    let Some(rc) = area.slots.get(swap_slot as usize) else {
-        return;
-    };
-    let mut cur = rc.load(Ordering::Acquire);
-    loop {
-        if cur == 0 || cur == SLOT_RESERVED {
-            return;
+    area.put_slot(swap_slot);
+}
+
+impl SwapArea {
+    fn pin_slot(self: &Arc<Self>, swap_slot: u32) -> SwapPin {
+        let Some(rc) = self.slots.get(swap_slot as usize) else {
+            return SwapPin::AlreadyFreed;
+        };
+        let mut cur = rc.load(Ordering::Acquire);
+        loop {
+            if cur == 0 || cur >= SLOT_WRITING {
+                return SwapPin::AlreadyFreed;
+            }
+            if cur >= SLOT_MAX_REFCOUNT {
+                return SwapPin::Saturated;
+            }
+            match rc.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return SwapPin::Pinned(Arc::clone(self), swap_slot),
+                Err(actual) => cur = actual,
+            }
         }
-        match rc.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                if cur == 1 {
-                    area.used_slots.fetch_sub(1, Ordering::AcqRel);
-                }
+    }
+
+    fn put_slot(&self, swap_slot: u32) {
+        let Some(rc) = self.slots.get(swap_slot as usize) else {
+            return;
+        };
+        let mut cur = rc.load(Ordering::Acquire);
+        loop {
+            if cur == 0 || cur >= SLOT_WRITING {
                 return;
             }
-            Err(actual) => cur = actual,
+            match rc.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    if cur == 1 {
+                        self.used_slots.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
 }
@@ -671,25 +685,10 @@ pub fn swap_out_kernel_page(data: &[u8; 4096]) -> Result<u64, SyscallError> {
     let Some((area, swap_type, swap_slot)) = alloc_swap_slot() else {
         return Err(SyscallError::ENOSPC);
     };
-    let byte_offset = (swap_slot as u64)
-        .checked_mul(4096)
-        .ok_or(SyscallError::EINVAL)?;
-    let write_res = (cb.write_at)(&area.file, byte_offset, data);
-    match write_res {
-        Ok(n) if n == 4096 => {
-            mm::reclaim::record_swap_out(1);
-            mm::reclaim::record_shmem_swap_out(1);
-            Ok(encode_kernel_swap_key(swap_type, swap_slot))
-        }
-        Ok(_) => {
-            free_swap_slot_raw(swap_type, swap_slot);
-            Err(SyscallError::EIO)
-        }
-        Err(err) => {
-            free_swap_slot_raw(swap_type, swap_slot);
-            Err(err)
-        }
-    }
+    area.write_claimed_page(swap_slot, data, cb.write_at)?;
+    mm::reclaim::record_swap_out(1);
+    mm::reclaim::record_shmem_swap_out(1);
+    Ok(encode_kernel_swap_key(swap_type, swap_slot))
 }
 
 /// Read one 4 KiB kernel/tmpfs data page back from swap storage without freeing
@@ -1494,6 +1493,10 @@ fn swap_out_user_range_inner(
         }
     };
 
+    let stage_page: &mut [u8; 4096] = stage_buf
+        .as_mut_slice()
+        .try_into()
+        .map_err(|_| SyscallError::EINVAL)?;
     let mut swapped_out = 0usize;
     let mut pages_visited = 0usize;
     let mut cur = start & !0xfff;
@@ -1766,7 +1769,7 @@ fn swap_out_user_range_inner(
                                 };
                                 core::ptr::copy_nonoverlapping(
                                     src_virt.as_ptr::<u8>(),
-                                    stage_buf.as_mut_ptr(),
+                                    stage_page.as_mut_ptr(),
                                     4096,
                                 );
                                 (true, false)
@@ -1787,16 +1790,17 @@ fn swap_out_user_range_inner(
             // All swap areas full.
             break;
         };
-        let slot_token = encode_swap_pte(swap_type, swap_slot, true, false, false);
-        let file_off = (swap_slot as u64) * 4096;
-        let write_ok = matches!(
-            (cb.write_at)(&area.file, file_off, stage_buf.as_slice()),
-            Ok(n) if n == 4096
-        );
-        if !write_ok
-            || area.swapoff_in_progress.load(Ordering::Acquire)
-            || crate::process::mm_has_clear_child_tid_on_page(&pinned_mm, cur)
+        if area
+            .write_claimed_page(swap_slot, stage_page, cb.write_at)
+            .is_err()
         {
+            cur += 4096;
+            continue;
+        }
+        // Publication transferred the writer's reference to this attempt.
+        // All later cancellations use the ordinary reference release.
+        let slot_token = encode_swap_pte(swap_type, swap_slot, true, false, false);
+        if crate::process::mm_has_clear_child_tid_on_page(&pinned_mm, cur) {
             free_swap_slot(slot_token);
             cur += 4096;
             continue;
@@ -2423,8 +2427,94 @@ mod tests {
         assert_eq!(reclaim_shmem_pages(None, 4, false), (0, 0));
     }
 
+    // Keep a private area. Other hosted tests rely on no system swap
+    // being active, including while this write callback is blocked.
+    fn check_slot_publication() {
+        extern crate std;
+        use crate::process::ConsoleFile;
+        use mm::HeapClass::CoreProcess;
+
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut slots = mm::AdmittedVec::new(CoreProcess);
+        slots.try_push(AtomicU16::new(SLOT_RESERVED)).unwrap();
+        slots.try_push(AtomicU16::new(1)).unwrap();
+        let area = Arc::new(SwapArea {
+            swap_type: 3,
+            path: mm::AdmittedString::try_from_str(CoreProcess, "/test-swap").unwrap(),
+            dev: 1,
+            ino: 1,
+            priority: 0,
+            last_page: 1,
+            total_slots: 1,
+            file: FileDescriptor::try_new(ConsoleFile { readable: false }, CoreProcess).unwrap(),
+            slots,
+            used_slots: AtomicU32::new(1),
+            next_hint: AtomicU32::new(1),
+            swapoff_in_progress: AtomicBool::new(false),
+        });
+        let stale = encode_swap_pte(area.swap_type, 1, true, false, false);
+        let (_, slot, ..) = decode_swap_pte(stale).unwrap();
+        area.put_slot(slot);
+        assert!(area.claim_write(slot));
+        let barrier = std::sync::Barrier::new(2);
+        let page = [0x5au8; 4096];
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                area.write_claimed_page(slot, &page, |_, offset, bytes| {
+                    barrier.wait();
+                    barrier.wait();
+                    assert_eq!(offset, 4096);
+                    assert_eq!(bytes, &page);
+                    Ok(4096)
+                })
+            });
+            barrier.wait();
+            let pin = area.pin_slot(slot);
+            area.put_slot(slot);
+            let during = area.slots[1].load(Ordering::Acquire);
+            let used = area.used_slots.load(Ordering::Acquire);
+            let reused = area.claim_write(slot);
+            barrier.wait();
+            assert!(matches!(pin, SwapPin::AlreadyFreed));
+            assert_eq!((during, used, reused), (SLOT_WRITING, 1, false));
+            assert_eq!(writer.join().unwrap(), Ok(()));
+        });
+        assert!(matches!(area.pin_slot(slot), SwapPin::Pinned(_, 1)));
+        area.put_slot(slot);
+        assert!(!area.claim_write(slot));
+        area.put_slot(slot);
+        assert_eq!(area.used_slots.load(Ordering::Acquire), 0);
+        for (io, error) in [
+            (Ok(4095), SyscallError::EIO),
+            (Err(SyscallError::ENOMEM), SyscallError::ENOMEM),
+        ] {
+            assert!(area.claim_write(slot));
+            assert_eq!(
+                area.write_claimed_page(slot, &page, |_, _, _| io),
+                Err(error)
+            );
+            assert_eq!(area.used_slots.load(Ordering::Acquire), 0);
+            assert!(matches!(area.pin_slot(slot), SwapPin::AlreadyFreed));
+        }
+        assert!(area.claim_write(slot));
+        area.swapoff_in_progress.store(true, Ordering::Release);
+        assert_eq!(
+            area.write_claimed_page(slot, &page, |_, _, _| Ok(4096)),
+            Err(SyscallError::ENOSPC)
+        );
+        assert_eq!(area.used_slots.load(Ordering::Acquire), 0);
+        assert_eq!(area.slots[1].load(Ordering::Acquire), 0);
+        assert!(matches!(area.pin_slot(0), SwapPin::AlreadyFreed));
+        area.put_slot(0);
+        assert_eq!(area.slots[0].load(Ordering::Acquire), SLOT_RESERVED);
+        area.slots[1].store(SLOT_MAX_REFCOUNT, Ordering::Release);
+        assert!(matches!(area.pin_slot(slot), SwapPin::Saturated));
+    }
+
     #[test]
     fn kernel_swap_key_roundtrip_and_invalid_rejection() {
+        check_slot_publication();
         let key = encode_kernel_swap_key(3, 42);
         assert_ne!(key, 0);
         assert_eq!(decode_kernel_swap_key(key), Some((3, 42)));

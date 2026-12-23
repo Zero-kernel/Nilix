@@ -2267,9 +2267,9 @@ pub fn try_msg_send_nonblock(
     inner.stime = now_unix_sec();
     inner.lspid = pid;
     drop(inner);
-    if q.rx_wait.has_waiters() {
-        q.rx_wait.wake_all();
-    }
+    // A peer may have checked the predicate but not yet registered.
+    // Always advance the epoch. The hook checks for registered waiters.
+    q.rx_wait.wake_all();
     Some(Ok(()))
 }
 
@@ -2326,9 +2326,7 @@ pub fn msg_send(
                 inner.stime = now_unix_sec();
                 inner.lspid = pid;
                 drop(inner);
-                if q.rx_wait.has_waiters() {
-                    q.rx_wait.wake_all();
-                }
+                q.rx_wait.wake_all();
                 return Ok(());
             }
         }
@@ -2347,8 +2345,8 @@ pub fn msg_send(
 }
 
 /// Zero-272B-copy non-blocking fast path for `msgrcv(70)` when `max_sz <= dst.len()`.
-/// Copies only `copy_len` bytes directly into `dst` and uses `clear()` on 1-element queues,
-/// avoiding `Arc<SysvMsgQueue>` clone/drop when `tx_wait` has no waiters.
+/// Copy only `copy_len` bytes into `dst`. A consuming receive pins the
+/// queue across table unlock so it can publish the sender wake afterwards.
 #[allow(clippy::too_many_arguments)]
 pub fn try_msg_recv_nonblock_into(
     ipc_ns_id: u64,
@@ -2457,9 +2455,8 @@ pub fn try_msg_recv_nonblock_into(
             inner.rtime = now_unix_sec();
             inner.lrpid = pid;
             drop(inner);
-            if q.tx_wait.has_waiters() {
-                wake_q = Some(Arc::clone(q));
-            }
+            // The table read guard must be gone before waking a task.
+            wake_q = Some(Arc::clone(q));
         }
         Ok((mtype, copy_len))
     };
@@ -2556,9 +2553,7 @@ pub fn try_msg_recv_nonblock(
         inner.rtime = now_unix_sec();
         inner.lrpid = pid;
         drop(inner);
-        if q.tx_wait.has_waiters() {
-            q.tx_wait.wake_all();
-        }
+        q.tx_wait.wake_all();
         return Some(Ok((removed_msg.mtype, removed_msg.data)));
     }
     let out = match SmallIpcPayload::try_from_slice(
@@ -2575,9 +2570,7 @@ pub fn try_msg_recv_nonblock(
         inner.rtime = now_unix_sec();
         inner.lrpid = pid;
         drop(inner);
-        if q.tx_wait.has_waiters() {
-            q.tx_wait.wake_all();
-        }
+        q.tx_wait.wake_all();
     }
     Some(Ok((mtype, out)))
 }
@@ -2668,9 +2661,7 @@ pub fn msg_recv(
                         inner.rtime = now_unix_sec();
                         inner.lrpid = pid;
                         drop(inner);
-                        if q.tx_wait.has_waiters() {
-                            q.tx_wait.wake_all();
-                        }
+                        q.tx_wait.wake_all();
                         return Ok((removed_msg.mtype, removed_msg.data));
                     }
                 }
@@ -2685,9 +2676,7 @@ pub fn msg_recv(
                     inner.rtime = now_unix_sec();
                     inner.lrpid = pid;
                     drop(inner);
-                    if q.tx_wait.has_waiters() {
-                        q.tx_wait.wake_all();
-                    }
+                    q.tx_wait.wake_all();
                 }
                 return Ok((mtype, out));
             }
@@ -3433,6 +3422,17 @@ impl PosixMq {
         }
     }
 
+    // Called under both the fd lock and inner, immediately before mutation.
+    // Announce the change before testing the waiter count. A late registration
+    // sees the new epoch, and a new predicate check must wait for inner. If a
+    // peer may already be asleep, leave the queue unchanged and retry outside
+    // the fd lock, where scheduler callbacks are safe. A failed push may cause
+    // a harmless extra predicate check.
+    fn can_commit_inline(peer: &net::WaitQueue) -> bool {
+        peer.bump_wake_epoch();
+        !peer.has_waiters() && !wait_key::has_active_waiters()
+    }
+
     /// Zero-Arc-clone fast path callable while holding `files_ptr` when there are
     /// no waiters, no active epoll watches, and no registered `mq_notify` signal.
     pub fn try_send_fast_in_fd_lock(
@@ -3443,9 +3443,6 @@ impl PosixMq {
     ) -> Option<Result<(), SyscallError>> {
         if prio >= MQ_PRIO_MAX {
             return Some(Err(SyscallError::EINVAL));
-        }
-        if self.rx_wait.has_waiters() || wait_key::has_active_waiters() {
-            return None;
         }
         let mut inner = self.inner.lock();
         if payload.len() > inner.msgsize {
@@ -3459,6 +3456,9 @@ impl PosixMq {
             };
         }
         if inner.msgs.is_empty() && inner.waiting_receivers == 0 && inner.notify.is_some() {
+            return None;
+        }
+        if !Self::can_commit_inline(&self.rx_wait) {
             return None;
         }
         let data = match SmallIpcPayload::try_from_slice(payload) {
@@ -3495,9 +3495,6 @@ impl PosixMq {
         buf_len: usize,
         nonblock: bool,
     ) -> Option<Result<(u32, usize), SyscallError>> {
-        if self.tx_wait.has_waiters() || wait_key::has_active_waiters() {
-            return None;
-        }
         let mut inner = self.inner.lock();
         if buf_len < inner.msgsize {
             return Some(Err(SyscallError::EMSGSIZE));
@@ -3511,7 +3508,7 @@ impl PosixMq {
         }
         let msg_ref = &inner.msgs.as_slice()[0];
         let n = msg_ref.data.len();
-        if n > dst.len() {
+        if n > dst.len() || !Self::can_commit_inline(&self.tx_wait) {
             return None;
         }
         let prio = msg_ref.prio;
@@ -3589,9 +3586,7 @@ impl PosixMq {
         }
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
         self.rx_seq.fetch_add(1, Ordering::Release);
-        if self.rx_wait.has_waiters() {
-            self.rx_wait.wake_one();
-        }
+        self.rx_wait.wake_one();
         if wait_key::has_active_waiters() {
             wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
         }
@@ -3651,9 +3646,7 @@ impl PosixMq {
                     drop(inner);
                     // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
                     self.rx_seq.fetch_add(1, Ordering::Release);
-                    if self.rx_wait.has_waiters() {
-                        self.rx_wait.wake_one();
-                    }
+                    self.rx_wait.wake_one();
                     if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
@@ -3701,9 +3694,7 @@ impl PosixMq {
             drop(inner);
             // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
             self.rx_seq.fetch_add(1, Ordering::Release);
-            if self.tx_wait.has_waiters() {
-                self.tx_wait.wake_one();
-            }
+            self.tx_wait.wake_one();
             if wait_key::has_active_waiters() {
                 wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
             }
@@ -3733,9 +3724,7 @@ impl PosixMq {
                     drop(inner);
                     // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
                     self.rx_seq.fetch_add(1, Ordering::Release);
-                    if self.tx_wait.has_waiters() {
-                        self.tx_wait.wake_one();
-                    }
+                    self.tx_wait.wake_one();
                     if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
@@ -4231,8 +4220,127 @@ mod tests {
         mq_release_handle(id);
     }
 
+    // Simulate registration after the predicate check and the peer's
+    // operation. No scheduler hooks or wake tokens should be needed.
+    fn check_mq_wait_epochs() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let ns = 0x5e04;
+        let id = msg_get(ns, IPC_PRIVATE, 0o600 | IPC_CREAT, 1000, 1000, false).unwrap();
+        let q = MSG_TABLE.read().get(&id).unwrap().clone();
+        let mut dst = [core::mem::MaybeUninit::uninit(); 8];
+        let check = |queue: &net::WaitQueue, epoch| {
+            assert_ne!(queue.wake_epoch(), epoch);
+            assert_eq!(queue.wait_since(epoch, Some(1)), net::WaitOutcome::Woken);
+        };
+        for path in 0..5 {
+            let rx = q.rx_wait.wake_epoch();
+            assert!(q.inner.lock().msgs.is_empty());
+            if path % 2 == 0 {
+                try_msg_send_nonblock(ns, id, 1, b"abc", 0, 42, 1000, 1000, false)
+                    .unwrap()
+                    .unwrap();
+            } else {
+                msg_send(ns, id, 1, b"abc", 0, 42, 1000, 1000, false).unwrap();
+            }
+            check(&q.rx_wait, rx);
+            let tx = q.tx_wait.wake_epoch();
+            try_msg_recv_nonblock_into(
+                ns,
+                id,
+                &mut dst,
+                8,
+                0,
+                MSG_COPY | IPC_NOWAIT,
+                42,
+                1000,
+                1000,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(q.tx_wait.wake_epoch(), tx);
+            let max = if path == 2 || path == 4 { 1 } else { 8 };
+            match path {
+                0 => {
+                    try_msg_recv_nonblock_into(ns, id, &mut dst, max, 0, 0, 42, 1000, 1000, false)
+                        .unwrap()
+                        .unwrap();
+                }
+                1 | 2 => {
+                    try_msg_recv_nonblock(ns, id, max, 0, MSG_NOERROR, 42, 1000, 1000, false)
+                        .unwrap()
+                        .unwrap();
+                }
+                _ => {
+                    msg_recv(ns, id, max, 0, MSG_NOERROR, 42, 1000, 1000, false).unwrap();
+                }
+            }
+            check(&q.tx_wait, tx);
+        }
+        drop(q);
+        msg_ctl_rmid(ns, id, 1000, false).unwrap();
+
+        let name = "wait_epoch_test";
+        let (id, mq) = mq_open_arc(
+            ns,
+            name,
+            O_CREAT_MQ | O_RDWR_MQ,
+            0o600,
+            0,
+            None,
+            1000,
+            1000,
+            false,
+        )
+        .unwrap();
+        let size = mq.inner.lock().msgsize;
+        for path in 0..3 {
+            let rx = mq.rx_wait.wake_epoch();
+            assert!(mq.inner.lock().msgs.is_empty());
+            match path {
+                0 => mq
+                    .try_send_fast_in_fd_lock(b"x", 1, false)
+                    .unwrap()
+                    .unwrap(),
+                1 => mq.try_send_nonblock(b"x", 1, false).unwrap().unwrap(),
+                _ => mq.timedsend(b"x", 1, false, None).unwrap(),
+            }
+            check(&mq.rx_wait, rx);
+            let tx = mq.tx_wait.wake_epoch();
+            match path {
+                0 => {
+                    let received = mq.try_receive_fast_into_in_fd_lock(&mut dst, size, false);
+                    assert_eq!(received, Some(Ok((1, 1))));
+                }
+                1 => {
+                    mq.try_receive_nonblock(size, false).unwrap().unwrap();
+                }
+                _ => {
+                    mq.timedreceive(size, false, None).unwrap();
+                }
+            }
+            check(&mq.tx_wait, tx);
+        }
+        // Registered waiters require a wake callback after fd unlock.
+        mq.rx_wait.inc_waiters();
+        assert!(mq.try_send_fast_in_fd_lock(b"x", 1, false).is_none());
+        mq.rx_wait.dec_waiters();
+        assert!(mq.inner.lock().msgs.is_empty());
+        mq.try_send_nonblock(b"x", 1, false).unwrap().unwrap();
+        mq.tx_wait.inc_waiters();
+        assert!(mq
+            .try_receive_fast_into_in_fd_lock(&mut dst, size, false)
+            .is_none());
+        mq.tx_wait.dec_waiters();
+        assert_eq!(mq.inner.lock().msgs.len(), 1);
+        mq.try_receive_nonblock(size, false).unwrap().unwrap();
+        mq_unlink(ns, name, 1000, false).unwrap();
+        mq_release_handle_arc(id, Some(mq));
+    }
+
     #[test]
-    fn sysv_and_posix_mq_linux7_limits_match_contract() {
+    fn sysv_and_posix_mq_limits_and_wait_contract() {
+        check_mq_wait_epochs();
         assert_eq!(SHM_MAX_SEGMENTS, 4096);
         assert_eq!(SHM_MAX_SIZE, 4 * 1024 * 1024 * 1024);
         assert_eq!(SEM_MAX_ARRAYS, 32_000);

@@ -9,9 +9,20 @@ pub(super) struct ExecSetidTransition {
     pub(super) new_egid: u32,
 }
 
+/// Called with the current PCB locked after the group drain. CLONE_FS can
+/// outlive a thread group and is independent of file table sharing. Treat
+/// even a temporary extra reference as shared, as in unshare and setns.
+pub(super) fn suppress_exec_setid(
+    fs: &Arc<crate::fs_context::FsContextHandle>,
+    no_new_privs: bool,
+    unprivileged_tracer: bool,
+) -> bool {
+    no_new_privs || unprivileged_tracer || Arc::strong_count(fs) > 1
+}
+
 /// Pure POSIX/Linux setuid/setgid exec transition policy.
 ///
-/// Honors `no_new_privs` (suppresses all S_ISUID/S_ISGID elevation), computes
+/// Honors suppression of both S_ISUID and S_ISGID changes, computes
 /// post-exec `StackCreds` (setting `AT_SECURE = 1` whenever effective IDs change
 /// or differ from real IDs), and returns `Some(ExecSetidTransition)` whenever
 /// the exec must mutate the process's `SharedCredentials` at commit time.
@@ -22,14 +33,14 @@ pub(super) fn compute_exec_setid_transition(
     egid: u32,
     mapped_setuid: Option<u32>,
     mapped_setgid: Option<u32>,
-    no_new_privs: bool,
+    suppress_setid: bool,
 ) -> (crate::user_stack::StackCreds, Option<ExecSetidTransition>) {
-    let new_euid = if no_new_privs {
+    let new_euid = if suppress_setid {
         euid
     } else {
         mapped_setuid.unwrap_or(euid)
     };
-    let new_egid = if no_new_privs {
+    let new_egid = if suppress_setid {
         egid
     } else {
         mapped_setgid.unwrap_or(egid)
@@ -85,13 +96,12 @@ impl ExecDrainGuard {
 /// rewrites. Siblings ran their clear-tid writes and robust-list walks before
 /// their reap, while the old address space was still live.
 ///
-/// exec step 2: with `via_handoff` the leader runs an exec a non-leader
-/// handed it. That thread already holds the drain claim, which this guard now
-/// owns and releases even if the group is already down to this task.
+/// The leader adopts a non-leader's claim before preflight. Carry it through
+/// the drain even if the group is already down to this task.
 pub(super) fn drain_thread_group_for_exec(
     process: &crate::process::ProcessArc,
     pid: ProcessId,
-    via_handoff: bool,
+    handoff_guard: Option<ExecDrainGuard>,
 ) -> Result<Option<ExecDrainGuard>, SyscallError> {
     use crate::process::{
         address_space_foreign_sharers, request_exit_group_atomic, tgid_reap_in_flight,
@@ -106,8 +116,8 @@ pub(super) fn drain_thread_group_for_exec(
             Arc::clone(&proc.files),
         )
     };
-    let guard = if via_handoff {
-        ExecDrainGuard(Arc::clone(&group))
+    let guard = if let Some(guard) = handoff_guard {
+        guard
     } else {
         if group.members() <= 1 {
             return Ok(None);
@@ -178,6 +188,11 @@ pub(super) fn claim_exec_drain(
     loop {
         if group.try_begin_exec_drain() {
             return Ok(ExecDrainGuard(Arc::clone(group)));
+        }
+        // TSYNC may still be validating sibling state. Refuse this attempt
+        // before publishing a snapshot or requesting any sibling exits.
+        if group.is_seccomp_installing() {
+            return Err(SyscallError::EBUSY);
         }
         if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
@@ -798,7 +813,16 @@ pub(super) fn exec_from_bytes(
     // (Codex Fix A): enforce the current-task-only contract. The body below
     // switches the running CPU's CR3 and uses lsm_current_process_ctx(); a caller
     // passing a non-running process would corrupt the live address space.
-    let process_pid = process.lock().pid;
+    // A taken handoff transfers the claim before any fallible preflight.
+    // Every early return must reopen the group to seccomp installation.
+    let via_handoff = matches!(entry, ExecEntry::Handoff { .. });
+    let (process_pid, handoff_guard) = {
+        let proc = process.lock();
+        (
+            proc.pid,
+            via_handoff.then(|| ExecDrainGuard(Arc::clone(&proc.thread_group))),
+        )
+    };
     let is_current = current_pid() == Some(process_pid);
     debug_assert!(is_current, "exec_from_bytes must run on the current task");
     if !is_current {
@@ -831,7 +855,6 @@ pub(super) fn exec_from_bytes(
     // exec step 2 (review F4): a handed-over exec was already checked
     // by the exec'ing thread for this image and the group's shared
     // credentials; the hook runs once per exec, as on Linux.
-    let via_handoff = matches!(entry, ExecEntry::Handoff { .. });
     if !via_handoff {
         // A missing subject fails closed, never skips.
         let exec_ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
@@ -962,7 +985,7 @@ pub(super) fn exec_from_bytes(
     // (exec step 1): a group leader ends every other member first,
     // as Linux de_thread does. The guard keeps the group closed to new threads
     // until this function returns; it drops after the exec guards below.
-    let _exec_drain = drain_thread_group_for_exec(&process, process_pid, via_handoff)?;
+    let _exec_drain = drain_thread_group_for_exec(&process, process_pid, handoff_guard)?;
 
     // Refuse exec while other threads share this address space.
     // Calling exec in a multithreaded process would free the page tables while
@@ -1369,14 +1392,17 @@ pub(super) fn exec_from_bytes(
     // =========================================================================
 
     // Resolve any setuid/setgid transition (honoring `no_new_privs`,
-    // unprivileged ptrace attachment serialized via `exec_in_progress`, and
+    // shared fs state, ptrace attachment serialized via `exec_in_progress`, and
     // user-namespace ID mapping) and snapshot post-exec credentials for
     // AT_UID/EUID/GID/EGID/SECURE under a scoped lock released before stack build.
     let (stack_creds, pending_exec_creds) = {
         let proc = process.lock();
         let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-        let suppress_setid = proc.seccomp_state.no_new_privs
-            || (proc.tracer_pid.is_some() && !proc.ptrace_privileged_attach);
+        let suppress_setid = suppress_exec_setid(
+            &proc.fs,
+            proc.seccomp_state.no_new_privs,
+            proc.tracer_pid.is_some() && !proc.ptrace_privileged_attach,
+        );
         let mapped_suid = if suppress_setid {
             None
         } else {
