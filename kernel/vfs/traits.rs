@@ -4172,6 +4172,14 @@ impl FileOps for FileHandle {
         }
     }
 
+    fn atomic_write_limit(&self) -> usize {
+        if self.is_fifo() {
+            crate::ramfs::PIPE_BUF
+        } else {
+            0
+        }
+    }
+
     #[inline]
     fn supports_write_file(&self) -> bool {
         true

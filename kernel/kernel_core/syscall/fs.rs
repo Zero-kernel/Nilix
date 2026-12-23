@@ -2601,20 +2601,20 @@ fn sys_writev_with_flags(
         | RwFdLookup::PidFd => {}
     }
 
-    // Pin the open file description BEFORE writing when a post-write durability
-    // barrier is requested so a concurrent CLONE_FILES `dup2(other, fd)` cannot
-    // retarget either the write or the barrier onto an unrelated file.
+    // Pin the open description across a durability barrier or an atomic
+    // vectored write. A concurrent dup2 must not retarget the staged record.
+    let needs_sync = rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0;
     let pinned_fallback_fd: Option<crate::process::FileDescriptor> =
-        if rwf_flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+        if needs_sync || matches!(fd_kind, RwFdLookup::Other { .. }) {
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             crate::process::with_process_ref(pid, |p| {
                 let proc = p.lock();
                 let res = match proc.get_fd(fd) {
-                    Some(desc) => desc
+                    Some(desc) if needs_sync || total_req <= desc.atomic_write_limit() => desc
                         .try_clone_box()
                         .map(Some)
                         .map_err(|_| SyscallError::ENOMEM),
-                    None => Ok(None),
+                    _ => Ok(None),
                 };
                 res
             })
@@ -2622,6 +2622,25 @@ fn sys_writev_with_flags(
         } else {
             None
         };
+
+    if let Some(file) = pinned_fallback_fd
+        .as_ref()
+        .filter(|f| total_req <= f.atomic_write_limit())
+    {
+        // A short FIFO writev is one record. Complete all fallible usercopy
+        // before publishing any prefix to a reader.
+        for entry in iov_array.iter().filter(|v| v.iov_len != 0) {
+            validate_user_ptr(entry.iov_base, entry.iov_len)?;
+        }
+        let record = IoScratchBuffer::try_from_user_iovecs(&iov_array, total_req)?;
+        let written = file
+            .write_file(record.as_slice())
+            .ok_or(SyscallError::EIO)??;
+        if written > 0 {
+            fallback_fsync_pinned(file, rwf_flags)?;
+        }
+        return Ok(written);
+    }
 
     // 逐个写入每个缓冲区
     const FALLBACK_WRITEV_CHUNK: usize = 32 * 1024;
