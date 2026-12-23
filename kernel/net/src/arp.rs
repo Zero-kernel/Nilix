@@ -524,6 +524,10 @@ pub struct ArpCache {
     /// Claimed under this cache's own mutex by the TX resolver's on-link
     /// miss arm — see [`Self::admit_probe`].
     probe_ring: [Option<ProbeSlot>; ARP_PROBE_RING_SIZE],
+    /// Inline solicited-request tracking ring (heap-free, independent of the
+    /// monotonic TX probe throttle bucket) recording targets for which an ARP
+    /// request was explicitly emitted so matching replies are authorized.
+    solicited_ring: [Option<ProbeSlot>; ARP_PROBE_RING_SIZE],
     /// Inline conflict-verification table tracking in-flight unicast probes
     /// sent to existing dynamic owners when a conflicting reply arrives.
     conflict_verify: [Option<ConflictVerifySlot>; ARP_CONFLICT_VERIFY_SLOTS],
@@ -575,6 +579,7 @@ impl ArpCache {
             next_park_seq: 0,
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
+            solicited_ring: [None; ARP_PROBE_RING_SIZE],
             conflict_verify: [None; ARP_CONFLICT_VERIFY_SLOTS],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
             active_identity_policy: ActiveIdentityPolicy::Unset,
@@ -615,6 +620,7 @@ impl ArpCache {
             next_park_seq: 0,
             pending_counters: PendingFrameCounters::default(),
             probe_ring: [None; ARP_PROBE_RING_SIZE],
+            solicited_ring: [None; ARP_PROBE_RING_SIZE],
             conflict_verify: [None; ARP_CONFLICT_VERIFY_SLOTS],
             probe_rate_limiter: TokenBucket::new(DEFAULT_PROBE_RATE_PPS, DEFAULT_PROBE_BURST),
             active_identity_policy: ActiveIdentityPolicy::Unset,
@@ -750,6 +756,41 @@ impl ArpCache {
     /// Return `true` if this cache has an active outbound resolution intent
     /// for `ip`: either a live parked frame awaiting `ip` or a recent probe
     /// claim in `probe_ring` within [`ARP_SOLICITED_WINDOW_MS`].
+    /// Record that an ARP request was emitted for `ip` at `now_ms`, authorizing
+    /// a matching dynamic reply within `ARP_SOLICITED_WINDOW_MS` without
+    /// perturbing the monotonic TX `probe_rate_limiter` or `probe_ring`.
+    pub fn record_solicited_request(&mut self, ip: Ipv4Addr, now_ms: u64) {
+        if let Some(slot) = self
+            .solicited_ring
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.ip == ip)
+        {
+            slot.last_probe_ms = now_ms;
+            return;
+        }
+        let target = match self.solicited_ring.iter().position(Option::is_none) {
+            Some(vacant) => vacant,
+            None => {
+                let mut oldest = 0usize;
+                let mut oldest_ms = u64::MAX;
+                for (index, slot) in self.solicited_ring.iter().enumerate() {
+                    if let Some(slot) = slot {
+                        if slot.last_probe_ms < oldest_ms {
+                            oldest_ms = slot.last_probe_ms;
+                            oldest = index;
+                        }
+                    }
+                }
+                oldest
+            }
+        };
+        self.solicited_ring[target] = Some(ProbeSlot {
+            ip,
+            last_probe_ms: now_ms,
+        });
+    }
+
     pub fn has_solicited_claim(&self, ip: Ipv4Addr, now_ms: u64) -> bool {
         if self
             .parked
@@ -759,11 +800,13 @@ impl ArpCache {
         {
             return true;
         }
-        self.probe_ring.iter().flatten().any(|slot| {
+        let in_window = |slot: &ProbeSlot| {
             slot.ip == ip
                 && now_ms >= slot.last_probe_ms
                 && now_ms.saturating_sub(slot.last_probe_ms) <= ARP_SOLICITED_WINDOW_MS
-        })
+        };
+        self.solicited_ring.iter().flatten().any(in_window)
+            || self.probe_ring.iter().flatten().any(in_window)
     }
 
     /// Clear any pending conflict-verification slot for `ip`.
@@ -1269,6 +1312,7 @@ impl ArpCache {
     /// deliberately survive: reconfiguration must not grant a rate reset.
     pub fn clear_all(&mut self) -> PendingFrameBatch {
         self.entries.retain(|_| false);
+        self.solicited_ring = [None; ARP_PROBE_RING_SIZE];
         self.conflict_verify = [None; ARP_CONFLICT_VERIFY_SLOTS];
         let mut flushed = PendingFrameBatch::new();
         for slot in &mut self.parked {

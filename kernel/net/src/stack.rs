@@ -11518,6 +11518,15 @@ where
     let queued = queue();
     match queued {
         Ok(()) => {
+            if reply.stat == PreparedReplyStat::ArpProbe && eth.ethertype == ETHERTYPE_ARP {
+                if let Ok(arp_pkt) = crate::arp::parse_arp(ip_bytes) {
+                    if let Some(cache) = crate::socket::netns_arp_cache(net_ns_id) {
+                        cache
+                            .lock()
+                            .record_solicited_request(arp_pkt.target_ip, now_ms);
+                    }
+                }
+            }
             reply.commit_stat(stats);
             Ok(())
         }
