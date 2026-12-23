@@ -589,12 +589,28 @@ fn mask_audited_syscall_args(syscall_num: u64, args: [u64; 6]) -> [u64; 6] {
 }
 
 #[cfg(not(feature = "kcov"))]
+#[inline]
+fn resolve_fast_audit_ids(euid_egid: u64, is_root_user_ns: bool) -> (u32, u32, u64) {
+    if is_root_user_ns {
+        (
+            euid_egid as u32,
+            (euid_egid >> 32) as u32,
+            AuditSubject::ROOT_USER_NS_ID,
+        )
+    } else {
+        let subject = crate::process::current_audit_subject();
+        (subject.uid, subject.gid, subject.user_ns_id)
+    }
+}
+
+#[cfg(not(feature = "kcov"))]
 #[inline(never)]
 fn audit_fast_leaf_err(
     syscall_num: u64,
     args: [u64; 6],
     tgid: u64,
     euid_egid: u64,
+    is_root_user_ns: bool,
     err: SyscallError,
 ) {
     let errno = err.as_i64() as i32;
@@ -604,15 +620,17 @@ fn audit_fast_leaf_err(
     };
     if audit::is_active() {
         let clean_args = mask_audited_syscall_args(syscall_num, args);
-        let _ = audit::emit_syscall_fast(
+        let (audit_uid, audit_gid, user_ns_id) = resolve_fast_audit_ids(euid_egid, is_root_user_ns);
+        let _ = audit::emit_syscall_fast_in_user_ns(
             syscall_num,
             &clean_args,
             false,
             outcome,
             errno,
             tgid as u32,
-            euid_egid as u32,
-            (euid_egid >> 32) as u32,
+            audit_uid,
+            audit_gid,
+            user_ns_id,
             crate::time::get_ticks(),
         );
     }
@@ -956,17 +974,28 @@ fn validate_short_user_cstr_on_cpu(
 
 #[cfg(not(feature = "kcov"))]
 #[inline(never)]
-fn emit_tier1_audit(syscall_num: u64, args: &[u64; 6], tgid: u64, euid_egid: u64) {
+fn emit_tier1_audit(
+    syscall_num: u64,
+    args: &[u64; 6],
+    tgid: u64,
+    euid_egid: u64,
+    is_root_user_ns: bool,
+) {
+    if !audit::is_active() {
+        return;
+    }
     let clean_args = mask_audited_syscall_args(syscall_num, *args);
-    let _ = audit::emit_syscall_fast(
+    let (audit_uid, audit_gid, user_ns_id) = resolve_fast_audit_ids(euid_egid, is_root_user_ns);
+    let _ = audit::emit_syscall_fast_in_user_ns(
         syscall_num,
         &clean_args,
         false,
         AuditOutcome::Success,
         0,
         tgid as u32,
-        euid_egid as u32,
-        (euid_egid >> 32) as u32,
+        audit_uid,
+        audit_gid,
+        user_ns_id,
         crate::time::get_ticks(),
     );
 }
@@ -1236,6 +1265,7 @@ fn try_dispatch_tier1_leaf(
     // Never re-read a possibly replaced slot or replay a completed syscall.
     let tgid = slot.tgid();
     let euid_egid = slot.euid_egid();
+    let entry_is_root_user_ns = slot.is_root_user_ns();
     let event_seq = slot.event_seq;
     if !slot.verify_seqlock() {
         return None;
@@ -2793,7 +2823,7 @@ fn try_dispatch_tier1_leaf(
                 && (arg0 as u64) == ns_tgid
             {
                 if audit::is_active() {
-                    emit_tier1_audit(62, &args, tgid, euid_egid);
+                    emit_tier1_audit(62, &args, tgid, euid_egid, entry_is_root_user_ns);
                 }
                 Ok(0)
             } else {
@@ -2822,17 +2852,7 @@ fn try_dispatch_tier1_leaf(
                 match fast_res {
                     Some((Ok(v), true)) => {
                         if audit::is_active() {
-                            let _ = audit::emit_syscall_fast(
-                                62,
-                                &args,
-                                false,
-                                AuditOutcome::Success,
-                                0,
-                                tgid as u32,
-                                euid_egid as u32,
-                                (euid_egid >> 32) as u32,
-                                crate::time::get_ticks(),
-                            );
+                            emit_tier1_audit(62, &args, tgid, euid_egid, entry_is_root_user_ns);
                         }
                         Ok(v)
                     }
@@ -3021,7 +3041,7 @@ fn try_dispatch_tier1_leaf(
             let new_max = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
             if new_cur == cur_cached as u64 && new_max == max_cached as u64 {
                 if audit::is_active() {
-                    emit_tier1_audit(302, &args, tgid, euid_egid);
+                    emit_tier1_audit(302, &args, tgid, euid_egid, entry_is_root_user_ns);
                 }
                 Ok(0)
             } else {
@@ -3342,7 +3362,7 @@ fn try_dispatch_tier1_leaf(
             }
             match sys_sched_setparam(arg0 as i32, arg1 as *const i32) {
                 Ok(v) => {
-                    emit_tier1_audit(142, &args, tgid, euid_egid);
+                    emit_tier1_audit(142, &args, tgid, euid_egid, entry_is_root_user_ns);
                     Ok(v)
                 }
                 Err(e) => Err(e),
@@ -3364,7 +3384,7 @@ fn try_dispatch_tier1_leaf(
             }
             match sys_sched_setscheduler(arg0 as i32, arg1 as i32, arg2 as *const i32) {
                 Ok(v) => {
-                    emit_tier1_audit(144, &args, tgid, euid_egid);
+                    emit_tier1_audit(144, &args, tgid, euid_egid, entry_is_root_user_ns);
                     Ok(v)
                 }
                 Err(e) => Err(e),
@@ -3397,7 +3417,7 @@ fn try_dispatch_tier1_leaf(
             };
             match res {
                 Ok(v) => {
-                    emit_tier1_audit(314, &args, tgid, euid_egid);
+                    emit_tier1_audit(314, &args, tgid, euid_egid, entry_is_root_user_ns);
                     Ok(v)
                 }
                 Err(e) => Err(e),
@@ -3478,7 +3498,7 @@ fn try_dispatch_tier1_leaf(
                 arg3 as u32,
             ) {
                 Some(Ok(v)) => {
-                    emit_tier1_audit(424, &args, tgid as u64, euid_egid);
+                    emit_tier1_audit(424, &args, tgid as u64, euid_egid, entry_is_root_user_ns);
                     Ok(v)
                 }
                 Some(Err(e)) => Err(e),
@@ -3505,7 +3525,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
             ) {
                 Some(Ok(v)) => {
-                    emit_tier1_audit(438, &args, tgid as u64, euid_egid);
+                    emit_tier1_audit(438, &args, tgid as u64, euid_egid, entry_is_root_user_ns);
                     Ok(v)
                 }
                 Some(Err(e)) => Err(e),
@@ -3531,6 +3551,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
                 rlim_nofile_cur,
                 euid_egid,
+                entry_is_root_user_ns,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4596,6 +4617,7 @@ fn try_dispatch_tier1_leaf(
                     cap_ptr,
                     rlim_nofile_cur,
                     euid_egid,
+                    entry_is_root_user_ns,
                     cgroup_id,
                 ) {
                     Some(r) => r,
@@ -4664,6 +4686,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
                 rlim_nofile_cur,
                 euid_egid,
+                entry_is_root_user_ns,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4689,6 +4712,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
                 rlim_nofile_cur,
                 euid_egid,
+                entry_is_root_user_ns,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4711,6 +4735,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
                 rlim_nofile_cur,
                 euid_egid,
+                entry_is_root_user_ns,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4733,6 +4758,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
                 rlim_nofile_cur,
                 euid_egid,
+                entry_is_root_user_ns,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4755,6 +4781,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
                 rlim_nofile_cur,
                 euid_egid,
+                entry_is_root_user_ns,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -4776,6 +4803,7 @@ fn try_dispatch_tier1_leaf(
                 cap_ptr,
                 rlim_nofile_cur,
                 euid_egid,
+                entry_is_root_user_ns,
                 cgroup_id,
             ) {
                 Some(r) => r,
@@ -5555,7 +5583,7 @@ fn try_dispatch_tier1_leaf(
                 _ => unreachable!(),
             };
             if r.is_ok() {
-                emit_tier1_audit(syscall_num, &args, tgid, euid_egid);
+                emit_tier1_audit(syscall_num, &args, tgid, euid_egid, entry_is_root_user_ns);
             }
             r
         }
@@ -5575,7 +5603,7 @@ fn try_dispatch_tier1_leaf(
             if !slot.verify_seqlock() {
                 return None;
             }
-            emit_tier1_audit(272, &args, tgid, euid_egid);
+            emit_tier1_audit(272, &args, tgid, euid_egid, entry_is_root_user_ns);
             Ok(0)
         }
         317 if (arg0 as u32) > 3 => Err(SyscallError::EINVAL),
@@ -5612,7 +5640,7 @@ fn try_dispatch_tier1_leaf(
                 }
             };
             if r.is_ok() && audit::is_active() {
-                emit_tier1_audit(317, &args, tgid, euid_egid);
+                emit_tier1_audit(317, &args, tgid, euid_egid, entry_is_root_user_ns);
             }
             r
         }
@@ -5628,7 +5656,7 @@ fn try_dispatch_tier1_leaf(
                 sys_tkill(arg0 as i32, 0)
             };
             if r.is_ok() {
-                emit_tier1_audit(200, &args, tgid, euid_egid);
+                emit_tier1_audit(200, &args, tgid, euid_egid, entry_is_root_user_ns);
             }
             r
         }
@@ -5648,7 +5676,7 @@ fn try_dispatch_tier1_leaf(
                 sys_tgkill(arg0 as i32, arg1 as i32, 0)
             };
             if r.is_ok() {
-                emit_tier1_audit(234, &args, tgid, euid_egid);
+                emit_tier1_audit(234, &args, tgid, euid_egid, entry_is_root_user_ns);
             }
             r
         }
@@ -5675,7 +5703,7 @@ fn try_dispatch_tier1_leaf(
                 sys_rt_sigqueueinfo(arg0 as i32, 0, arg2 as *const u8)
             };
             if r.is_ok() {
-                emit_tier1_audit(129, &args, tgid, euid_egid);
+                emit_tier1_audit(129, &args, tgid, euid_egid, entry_is_root_user_ns);
             }
             r
         }
@@ -5708,7 +5736,7 @@ fn try_dispatch_tier1_leaf(
                 sys_rt_tgsigqueueinfo(arg0 as i32, arg1 as i32, 0, arg3 as *const u8)
             };
             if r.is_ok() {
-                emit_tier1_audit(297, &args, tgid, euid_egid);
+                emit_tier1_audit(297, &args, tgid, euid_egid, entry_is_root_user_ns);
             }
             r
         }
@@ -5991,7 +6019,14 @@ fn try_dispatch_tier1_leaf(
         Err(err) => {
             let errno = err.as_i64() as i32;
             if audit::is_security_relevant_syscall(syscall_num, arg0, arg2, errno) {
-                audit_fast_leaf_err(syscall_num, args, tgid, euid_egid, err);
+                audit_fast_leaf_err(
+                    syscall_num,
+                    args,
+                    tgid,
+                    euid_egid,
+                    entry_is_root_user_ns,
+                    err,
+                );
             }
             err.as_i64()
         }
@@ -6135,6 +6170,7 @@ fn syscall_dispatcher_full(
     let mut exec_handoff = false;
     let mut entry_tgid: ProcessId = 0;
     let mut entry_creds: Option<crate::process::CredentialIds> = None;
+    let mut entry_audit_ids: Option<(u32, u32, u64)> = None;
     let mut fast_ns_id: Option<Result<usize, ()>> = None;
     let mut fast_cache: Option<crate::process::SyscallEntryFastCache> = None;
     let mut fast_clean_tail = false;
@@ -6160,6 +6196,7 @@ fn syscall_dispatcher_full(
             verdict,
             tgid,
             creds,
+            audit_ids,
             fast_ns_id: ns_id,
             fast_cache: entry_fast_cache,
             fast_clean_tail: clean_tail,
@@ -6174,6 +6211,7 @@ fn syscall_dispatcher_full(
             exec_handoff = handoff;
             entry_tgid = tgid;
             entry_creds = creds;
+            entry_audit_ids = audit_ids;
             fast_ns_id = ns_id;
             fast_cache = entry_fast_cache;
             fast_clean_tail = clean_tail;
@@ -6215,6 +6253,7 @@ fn syscall_dispatcher_full(
                     verdict,
                     tgid,
                     creds,
+                    audit_ids,
                     fast_ns_id: ns_id,
                     fast_cache: entry_fast_cache,
                     fast_clean_tail: clean_tail,
@@ -6225,6 +6264,7 @@ fn syscall_dispatcher_full(
                     exec_handoff = handoff;
                     entry_tgid = tgid;
                     entry_creds = creds;
+                    entry_audit_ids = audit_ids;
                     fast_ns_id = ns_id;
                     fast_cache = entry_fast_cache;
                     fast_clean_tail = clean_tail;
@@ -6281,6 +6321,7 @@ fn syscall_dispatcher_full(
                                 verdict,
                                 tgid,
                                 creds,
+                                audit_ids,
                                 fast_ns_id: ns_id,
                                 fast_cache: entry_fast_cache,
                                 fast_clean_tail: clean_tail,
@@ -6291,6 +6332,7 @@ fn syscall_dispatcher_full(
                                 exec_handoff = handoff;
                                 entry_tgid = tgid;
                                 entry_creds = creds;
+                                entry_audit_ids = audit_ids;
                                 fast_ns_id = ns_id;
                                 fast_cache = entry_fast_cache;
                                 fast_clean_tail = clean_tail;
@@ -6333,11 +6375,20 @@ fn syscall_dispatcher_full(
             // thread group (KillProcess / SECCOMP_RET_KILL_PROCESS) with SIGSYS
             // semantics and NEVER return.
 
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
+            if entry_creds.is_some() {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
                     pid as u32,
-                    creds.uid,
-                    creds.gid,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
                     syscall_num,
                     &verdict,
                     crate::time::get_ticks(),
@@ -6356,11 +6407,20 @@ fn syscall_dispatcher_full(
         seccomp::SeccompAction::Trap(trap_data) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
 
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
+            if entry_creds.is_some() {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
                     pid as u32,
-                    creds.uid,
-                    creds.gid,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
                     syscall_num,
                     &verdict,
                     crate::time::get_ticks(),
@@ -6412,11 +6472,20 @@ fn syscall_dispatcher_full(
             // Without a `PTRACE_O_TRACESECCOMP` tracer, Linux fails SECCOMP_RET_TRACE
             // with -ENOSYS (-38).
             increment_counter(TraceCounter::SyscallDenied, 1);
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
+            if entry_creds.is_some() {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
                     pid as u32,
-                    creds.uid,
-                    creds.gid,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
                     syscall_num,
                     &verdict,
                     crate::time::get_ticks(),
@@ -6434,11 +6503,20 @@ fn syscall_dispatcher_full(
         seccomp::SeccompAction::Errno(e) => {
             increment_counter(TraceCounter::SyscallDenied, 1);
             // Return the error code - audit the violation
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
+            if entry_creds.is_some() {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
                     pid as u32,
-                    creds.uid,
-                    creds.gid,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
                     syscall_num,
                     &verdict,
                     crate::time::get_ticks(),
@@ -6449,11 +6527,20 @@ fn syscall_dispatcher_full(
         }
         seccomp::SeccompAction::Log => {
             // Log the violation but continue
-            if let Some(creds) = entry_creds {
-                seccomp::notify_violation(
+            if entry_creds.is_some() {
+                let (audit_uid, audit_gid, audit_user_ns_id) =
+                    entry_audit_ids.unwrap_or_else(|| {
+                        crate::process::audit_ids_for_pid(pid).unwrap_or((
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::UNKNOWN_ID,
+                            AuditSubject::ROOT_USER_NS_ID,
+                        ))
+                    });
+                seccomp::notify_violation_in_user_ns(
                     pid as u32,
-                    creds.uid,
-                    creds.gid,
+                    audit_uid,
+                    audit_gid,
+                    audit_user_ns_id,
                     syscall_num,
                     &verdict,
                     crate::time::get_ticks(),
@@ -6523,7 +6610,7 @@ fn syscall_dispatcher_full(
             syscall_num,
             &args,
             audit_pid,
-            audit_creds,
+            entry_audit_ids,
             None,
             result,
             false,
@@ -7742,7 +7829,7 @@ fn syscall_dispatcher_full(
         syscall_num,
         &args,
         audit_pid,
-        audit_creds,
+        entry_audit_ids,
         lsm_ctx.as_ref(),
         result,
         true,
@@ -7762,7 +7849,7 @@ fn finish_syscall(
     syscall_num: u64,
     args: &[u64; 6],
     audit_pid: ProcessId,
-    audit_creds: crate::process::CredentialIds,
+    audit_ids: Option<(u32, u32, u64)>,
     lsm_ctx: Option<&lsm::SyscallCtx>,
     result: SyscallResult,
     dispatched: bool,
@@ -7771,7 +7858,7 @@ fn finish_syscall(
     entry_event_seq: u64,
 ) -> i64 {
     if dispatched {
-        audit_syscall_exit(syscall_num, args, audit_pid, audit_creds, lsm_ctx, &result);
+        audit_syscall_exit(syscall_num, args, audit_pid, audit_ids, lsm_ctx, &result);
     }
     let voluntary_yield = dispatched && syscall_num == 24 && result.is_ok();
     let restart_nr = if dispatched && matches!(result, Err(SyscallError::ERESTARTNOINTR)) {
@@ -7800,12 +7887,12 @@ fn audit_syscall_exit(
     syscall_num: u64,
     args: &[u64; 6],
     audit_pid: ProcessId,
-    audit_creds: crate::process::CredentialIds,
+    audit_ids: Option<(u32, u32, u64)>,
     lsm_ctx: Option<&lsm::SyscallCtx>,
     result: &SyscallResult,
 ) {
     // Emit audit event via the in-place per-CPU fast path (single Acquire check
-    // on AUDIT_ACTIVE, single CPU-ID lookup, zero intermediate 128B stack copy,
+    // on AUDIT_ACTIVE, single CPU-ID lookup, zero intermediate stack copy,
     // and lazy `get_ticks()` only when an audit event is actually emitted).
     let (outcome, errno) = match result {
         Ok(_) => (AuditOutcome::Success, 0),
@@ -7816,15 +7903,23 @@ fn audit_syscall_exit(
             syscall_num,
             24 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186
         );
-        let _ = audit::emit_syscall_fast(
+        let (audit_uid, audit_gid, audit_user_ns_id) = audit_ids.unwrap_or_else(|| {
+            crate::process::audit_ids_for_pid(audit_pid).unwrap_or((
+                AuditSubject::UNKNOWN_ID,
+                AuditSubject::UNKNOWN_ID,
+                AuditSubject::ROOT_USER_NS_ID,
+            ))
+        });
+        let _ = audit::emit_syscall_fast_in_user_ns(
             syscall_num,
             args,
             zero_arg,
             outcome,
             errno,
             audit_pid as u32,
-            audit_creds.euid,
-            audit_creds.egid,
+            audit_uid,
+            audit_gid,
+            audit_user_ns_id,
             crate::time::get_ticks(),
         );
     }

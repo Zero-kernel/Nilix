@@ -190,6 +190,8 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
             buf[197..205].copy_from_slice(&parent_id.to_le_bytes());
         }
     }
+    // [208..216] subject user namespace ID (0 = root/initial user namespace)
+    buf[208..216].copy_from_slice(&event.subject.user_ns_id.to_le_bytes());
     buf
 }
 
@@ -567,9 +569,10 @@ mod tests {
         }
         assert_eq!(prev_id, 6);
 
-        // Verify v2 wire frame preserves cap_id, arg_count, args[0..7], and AuditObject.
+        // Verify v2 wire frame preserves cap_id, user_ns_id, arg_count, args[0..7], and AuditObject.
         let mut rich = make_chained_event(99, prev);
         rich.subject.cap_id = Some(0xdead_beef_cafe_1234);
+        rich.subject.user_ns_id = 0x42;
         rich.arg_count = 5;
         rich.args[4] = 0x1122_3344_5566_7788;
         rich.object = crate::AuditObject::Capability { cap_id: 0x9999 };
@@ -577,6 +580,10 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(frame[48..56].try_into().unwrap()),
             0xdead_beef_cafe_1234
+        );
+        assert_eq!(
+            u64::from_le_bytes(frame[208..216].try_into().unwrap()),
+            0x42
         );
         assert_eq!(frame[56], 5);
         assert_eq!(

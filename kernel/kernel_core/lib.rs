@@ -556,6 +556,7 @@ pub fn init() {
     lsm::register_context_provider(lsm_get_pid, lsm_get_credentials, lsm_get_ticks);
     lsm::register_tgid_provider(lsm_get_tgid);
     lsm::register_subject_provider(lsm_get_subject);
+    lsm::register_audit_subject_provider(process::audit_ids_for_pid);
 
     // Register seccomp current-process evaluation callbacks
     // This bridges the seccomp module to the process module for filter evaluation

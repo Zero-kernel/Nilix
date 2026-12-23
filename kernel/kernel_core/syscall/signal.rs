@@ -186,6 +186,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         let euid = creds.euid;
         let egid = creds.egid;
         drop(creds);
+        let non_root_user_ns = (!proc.user_ns.is_root()).then(|| proc.user_ns.clone());
         proc.saved_frame_ptr = entry_fp;
         proc.saved_frame_owner = entry_owner;
         let visible_pid = if proc.ns_tgid != 0 {
@@ -206,6 +207,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             uid,
             euid,
             egid,
+            non_root_user_ns,
             proc.tgid,
             visible_pid,
             proc.sigaltstack,
@@ -224,6 +226,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         uid,
         euid,
         egid,
+        non_root_user_ns,
         tgid,
         visible_pid,
         altstack,
@@ -375,15 +378,20 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         return None;
     }
 
-    let _ = audit::emit_syscall_fast(
+    let (audit_uid, audit_gid, audit_user_ns_id) = match non_root_user_ns.as_ref() {
+        Some(ns) => crate::process::map_audit_ids_for_user_ns(ns, euid, egid),
+        None => (euid, egid, audit::AuditSubject::ROOT_USER_NS_ID),
+    };
+    let _ = audit::emit_syscall_fast_in_user_ns(
         62,
         args,
         false,
         AuditOutcome::Success,
         0,
         tgid as u32,
-        euid,
-        egid,
+        audit_uid,
+        audit_gid,
+        audit_user_ns_id,
         crate::time::get_ticks(),
     );
     if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {

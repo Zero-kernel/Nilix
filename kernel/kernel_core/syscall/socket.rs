@@ -1987,12 +1987,8 @@ pub(super) fn emit_cap_allocate_audit(proc_ctx: &lsm::ProcessCtx, cap_id: cap::C
     if !audit::is_active() {
         return;
     }
-    let subject = audit::AuditSubject::new(
-        proc_ctx.pid as u32,
-        proc_ctx.uid,
-        proc_ctx.gid,
-        proc_ctx.cap.map(|c| c.raw()),
-    );
+    let subject = crate::process::audit_subject_for_pid(proc_ctx.pid)
+        .with_cap_id(proc_ctx.cap.map(|c| c.raw()));
     let timestamp = crate::time::get_ticks();
     let _ = audit::emit_capability_event(
         audit::AuditOutcome::Success,

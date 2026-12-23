@@ -316,16 +316,25 @@ pub const AUDIT_SECURITY_ARG_DETAIL3: usize = 4;
 pub struct AuditSubject {
     /// Process ID
     pub pid: u32,
-    /// User ID
+    /// Host-mapped effective User ID (65534 if unmapped, `UNKNOWN_ID` if creds unavailable)
     pub uid: u32,
-    /// Group ID
+    /// Host-mapped effective Group ID (65534 if unmapped, `UNKNOWN_ID` if creds unavailable)
     pub gid: u32,
     /// Capability ID used (if any)
     pub cap_id: Option<u64>,
+    /// User namespace ID (`0` = root/initial user namespace)
+    pub user_ns_id: u64,
 }
 
 impl AuditSubject {
-    /// Create a new audit subject
+    /// Root (initial) user namespace ID.
+    pub const ROOT_USER_NS_ID: u64 = 0;
+    /// Host overflow ID recorded when a namespace UID/GID has no host mapping.
+    pub const OVERFLOW_ID: u32 = 65534;
+    /// Explicit sentinel recorded when task credentials cannot be read (never uid 0).
+    pub const UNKNOWN_ID: u32 = u32::MAX;
+
+    /// Create a new audit subject in the root user namespace (`user_ns_id = 0`).
     #[inline]
     pub const fn new(pid: u32, uid: u32, gid: u32, cap_id: Option<u64>) -> Self {
         Self {
@@ -333,10 +342,57 @@ impl AuditSubject {
             uid,
             gid,
             cap_id,
+            user_ns_id: Self::ROOT_USER_NS_ID,
         }
     }
 
-    /// Create a kernel subject (pid 0)
+    /// Create a new audit subject carrying an explicit user namespace ID.
+    #[inline]
+    pub const fn new_in_user_ns(
+        pid: u32,
+        uid: u32,
+        gid: u32,
+        cap_id: Option<u64>,
+        user_ns_id: u64,
+    ) -> Self {
+        Self {
+            pid,
+            uid,
+            gid,
+            cap_id,
+            user_ns_id,
+        }
+    }
+
+    /// Create an audit subject when task credentials could not be read.
+    ///
+    /// Uses `UNKNOWN_ID` instead of `0` so missing credentials never look like host root.
+    #[inline]
+    pub const fn unknown_creds(pid: u32, user_ns_id: u64) -> Self {
+        Self {
+            pid,
+            uid: Self::UNKNOWN_ID,
+            gid: Self::UNKNOWN_ID,
+            cap_id: None,
+            user_ns_id,
+        }
+    }
+
+    /// Attach a capability ID to this audit subject.
+    #[inline]
+    pub const fn with_cap_id(mut self, cap_id: Option<u64>) -> Self {
+        self.cap_id = cap_id;
+        self
+    }
+
+    /// Override the user namespace ID on this audit subject.
+    #[inline]
+    pub const fn with_user_ns(mut self, user_ns_id: u64) -> Self {
+        self.user_ns_id = user_ns_id;
+        self
+    }
+
+    /// Create a kernel subject (pid 0, root user namespace)
     #[inline]
     pub const fn kernel() -> Self {
         Self {
@@ -344,6 +400,7 @@ impl AuditSubject {
             uid: 0,
             gid: 0,
             cap_id: None,
+            user_ns_id: Self::ROOT_USER_NS_ID,
         }
     }
 }
@@ -662,8 +719,8 @@ impl PreSerializedKeyedEvent {
         let len =
             serialize_event_payload_raw(&mut self.buf, b"AUDIT-HMAC-SHA256-V1", [0u8; 32], event);
         let arg_count = core::cmp::min(event.arg_count as usize, MAX_ARGS);
-        // prefix(20) + prev_hash(32) + header(39) + args(8*arg_count) + errno(4)
-        self.dropped_offset = 20 + 32 + 39 + arg_count * 8 + 4;
+        // prefix(20) + prev_hash(32) + header(47) + args(8*arg_count) + errno(4)
+        self.dropped_offset = 20 + 32 + 47 + arg_count * 8 + 4;
         // Pad in place for inner HMAC-SHA256 (64-byte ipad block already compressed).
         self.buf[len] = 0x80;
         let padded_len = ((len + 9) + 63) & !63;
@@ -689,7 +746,7 @@ impl PreSerializedKeyedEvent {
         let len = if matches!(pending.object, AuditObject::None) && !pending.has_cap_id {
             let arg_count = core::cmp::min(pending.arg_count as usize, MAX_ARGS);
             // SAFETY: `self.buf` is 256 bytes (`MAX_SERIALIZED_EVENT_BYTES`);
-            // max write for `AuditObject::None` is `20 + 32 + 39 + 56 + 13 = 160` bytes,
+            // max write for `AuditObject::None` is `20 + 32 + 47 + 56 + 13 = 168` bytes,
             // and `padded_len <= 192 <= 256`. Native x86-64 is little-endian.
             unsafe {
                 let p = self.buf.as_mut_ptr();
@@ -705,8 +762,11 @@ impl PreSerializedKeyedEvent {
                 p.add(74).cast::<u32>().write_unaligned(pending.uid.to_le());
                 p.add(78).cast::<u32>().write_unaligned(pending.gid.to_le());
                 p.add(82).cast::<u64>().write_unaligned(0u64);
-                *p.add(90) = pending.arg_count;
-                let mut pos = 91usize;
+                p.add(90)
+                    .cast::<u64>()
+                    .write_unaligned(pending.user_ns_id.to_le());
+                *p.add(98) = pending.arg_count;
+                let mut pos = 99usize;
                 let mut i = 0usize;
                 while i < arg_count {
                     p.add(pos)
@@ -806,7 +866,7 @@ fn serialize_event_payload_after_prefix(
     buf[pos..pos + 32].copy_from_slice(&prev_hash);
     pos += 32;
 
-    // Fixed 39-byte metadata + subject header
+    // Fixed 47-byte metadata + subject header
     buf[pos..pos + 8].copy_from_slice(&event.id.to_le_bytes());
     buf[pos + 8..pos + 16].copy_from_slice(&event.timestamp.to_le_bytes());
     buf[pos + 16] = event.kind as u8;
@@ -815,8 +875,9 @@ fn serialize_event_payload_after_prefix(
     buf[pos + 22..pos + 26].copy_from_slice(&event.subject.uid.to_le_bytes());
     buf[pos + 26..pos + 30].copy_from_slice(&event.subject.gid.to_le_bytes());
     buf[pos + 30..pos + 38].copy_from_slice(&event.subject.cap_id.unwrap_or(0).to_le_bytes());
-    buf[pos + 38] = event.arg_count;
-    pos += 39;
+    buf[pos + 38..pos + 46].copy_from_slice(&event.subject.user_ns_id.to_le_bytes());
+    buf[pos + 46] = event.arg_count;
+    pos += 47;
 
     // Arguments (0..=MAX_ARGS)
     let arg_count = core::cmp::min(event.arg_count as usize, MAX_ARGS);
@@ -913,7 +974,7 @@ fn serialize_pending_payload_after_prefix(
     buf[pos..pos + 32].copy_from_slice(&prev_hash);
     pos += 32;
 
-    // Fixed 39-byte metadata + subject header
+    // Fixed 47-byte metadata + subject header
     buf[pos..pos + 8].copy_from_slice(&id.to_le_bytes());
     buf[pos + 8..pos + 16].copy_from_slice(&pending.timestamp.to_le_bytes());
     buf[pos + 16] = pending.kind as u8;
@@ -929,8 +990,9 @@ fn serialize_pending_payload_after_prefix(
         })
         .to_le_bytes(),
     );
-    buf[pos + 38] = pending.arg_count;
-    pos += 39;
+    buf[pos + 38..pos + 46].copy_from_slice(&pending.user_ns_id.to_le_bytes());
+    buf[pos + 46] = pending.arg_count;
+    pos += 47;
 
     // Arguments (0..=MAX_ARGS)
     let arg_count = core::cmp::min(pending.arg_count as usize, MAX_ARGS);
@@ -2904,10 +2966,9 @@ impl CacheAlignedAtomicU64 {
 ///    `accept_seq` order, preserving global happens-before order in the HMAC chain.
 static AUDIT_ACCEPT_SEQ: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
 
-/// Compact 128-byte (2× 64B cache-line) payload for a staged per-CPU audit event
+/// Compact payload for a staged per-CPU audit event
 /// (omits chain-assigned `id`, `dropped`, `prev_hash`, and `hash` which are
-/// populated on batch commit). Flattening `AuditSubject` keeps each slot inside
-/// exactly 2 cache lines so cross-core streaming never straddles a 3rd line.
+/// populated on batch commit).
 #[derive(Clone, Copy)]
 struct PendingAuditEvent {
     accept_seq: u64,
@@ -2915,6 +2976,7 @@ struct PendingAuditEvent {
     args: [u64; MAX_ARGS],
     object: AuditObject,
     cap_id: u64,
+    user_ns_id: u64,
     pid: u32,
     uid: u32,
     gid: u32,
@@ -2925,7 +2987,7 @@ struct PendingAuditEvent {
     has_cap_id: bool,
 }
 
-const _: () = assert!(core::mem::size_of::<PendingAuditEvent>() == 128);
+const _: () = assert!(core::mem::size_of::<PendingAuditEvent>() == 136);
 
 impl PendingAuditEvent {
     #[inline(always)]
@@ -2939,6 +3001,7 @@ impl PendingAuditEvent {
             } else {
                 None
             },
+            user_ns_id: self.user_ns_id,
         }
     }
 
@@ -2961,6 +3024,7 @@ impl PendingAuditEvent {
             args: arg_buf,
             object,
             cap_id: subject.cap_id.unwrap_or(0),
+            user_ns_id: subject.user_ns_id,
             pid: subject.pid,
             uid: subject.uid,
             gid: subject.gid,
@@ -4134,6 +4198,36 @@ pub fn emit_syscall_fast(
     gid: u32,
     timestamp: u64,
 ) -> Result<(), AuditError> {
+    emit_syscall_fast_in_user_ns(
+        syscall_num,
+        args,
+        zero_arg,
+        outcome,
+        errno,
+        pid,
+        uid,
+        gid,
+        AuditSubject::ROOT_USER_NS_ID,
+        timestamp,
+    )
+}
+
+/// Fast-path syscall audit emission carrying an explicit user namespace ID
+/// alongside host-mapped `(uid, gid)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_syscall_fast_in_user_ns(
+    syscall_num: u64,
+    args: &[u64; 6],
+    zero_arg: bool,
+    outcome: AuditOutcome,
+    errno: i32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    user_ns_id: u64,
+    timestamp: u64,
+) -> Result<(), AuditError> {
     if !AUDIT_ACTIVE.load(Ordering::Acquire) {
         return if !AUDIT_ENABLED.load(Ordering::Acquire) {
             Err(AuditError::Disabled)
@@ -4147,7 +4241,7 @@ pub fn emit_syscall_fast(
     } else {
         timestamp
     };
-    let subject = AuditSubject::new(pid, uid, gid, None);
+    let subject = AuditSubject::new_in_user_ns(pid, uid, gid, None, user_ns_id);
 
     // Compact trailing-zero arg count (min 1 for `syscall_num`): avoids hashing
     // a 3rd inner SHA-256 block for 0-arg/all-zero-arg syscalls while keeping
@@ -4183,6 +4277,7 @@ pub fn emit_syscall_fast(
             core::ptr::addr_of_mut!((*dst).uid).write(uid);
             core::ptr::addr_of_mut!((*dst).gid).write(gid);
             core::ptr::addr_of_mut!((*dst).cap_id).write(0);
+            core::ptr::addr_of_mut!((*dst).user_ns_id).write(user_ns_id);
             core::ptr::addr_of_mut!((*dst).has_cap_id).write(false);
             core::ptr::addr_of_mut!((*dst).object).write(AuditObject::None);
             core::ptr::addr_of_mut!((*dst).args).write(arg_buf);
@@ -4687,6 +4782,7 @@ pub fn emit_capability_event(
                 core::ptr::addr_of_mut!((*dst).uid).write(subject.uid);
                 core::ptr::addr_of_mut!((*dst).gid).write(subject.gid);
                 core::ptr::addr_of_mut!((*dst).cap_id).write(subject.cap_id.unwrap_or(0));
+                core::ptr::addr_of_mut!((*dst).user_ns_id).write(subject.user_ns_id);
                 core::ptr::addr_of_mut!((*dst).has_cap_id).write(subject.cap_id.is_some());
                 core::ptr::addr_of_mut!((*dst).object).write(AuditObject::Capability { cap_id });
                 core::ptr::addr_of_mut!((*dst).args).write([
@@ -6429,5 +6525,89 @@ mod tests {
         assert_eq!(ring.buf[0].as_ref().unwrap().id, 4);
         assert_eq!(ring.buf[1].as_ref().unwrap().id, 5);
         assert_eq!(ring.prev_hash, prev_hash_before);
+    }
+
+    #[test]
+    fn test_audit_subject_user_ns_id_covered_by_hmac_and_fast_path() {
+        let _guard = PER_CPU_TEST_LOCK.lock();
+        let key = [0x5Au8; 32];
+        let mut scratch = kernel_crypto::sha256::ShaNiScratch::uninit();
+
+        // Drain any residual staged events first.
+        let mut cleanup = AuditRing::with_capacity(8).expect("cleanup ring");
+        let _ = drain_all_per_cpu_locked(&mut cleanup, &mut scratch);
+
+        // 1. Two events identical except `user_ns_id` must produce distinct HMAC hashes,
+        //    and mutating `user_ns_id` must invalidate chain verification.
+        let mut e_root = AuditEvent::new(
+            100,
+            AuditKind::Syscall,
+            AuditOutcome::Denied,
+            AuditSubject::new_in_user_ns(42, 1000, 1000, None, 0),
+            AuditObject::None,
+            &[257, 1, 2],
+            -1,
+        );
+        e_root.id = 1;
+        let mut e_child = AuditEvent::new(
+            100,
+            AuditKind::Syscall,
+            AuditOutcome::Denied,
+            AuditSubject::new_in_user_ns(42, 1000, 1000, None, 7),
+            AuditObject::None,
+            &[257, 1, 2],
+            -1,
+        );
+        e_child.id = 1;
+        let h_root = hash_event_prefixed(ZERO_HASH, &e_root, Some(&key));
+        let h_child = hash_event_prefixed(ZERO_HASH, &e_child, Some(&key));
+        assert_ne!(h_root, h_child, "user_ns_id must be covered by HMAC");
+
+        let mut verified_child = e_child;
+        verified_child.prev_hash = ZERO_HASH;
+        verified_child.hash = h_child;
+        assert!(verify_chain_hmac(&[verified_child], &key));
+        let mut tampered = verified_child;
+        tampered.subject.user_ns_id = 0;
+        assert!(!verify_chain_hmac(&[tampered], &key));
+
+        // 2. Fast-path staging preserves host-mapped (uid, gid) + non-root user_ns_id
+        //    and produces the exact same HMAC as the reference serializer.
+        let was_active = AUDIT_ACTIVE.swap(true, Ordering::SeqCst);
+        let res = emit_syscall_fast_in_user_ns(
+            257,
+            &[1, 2, 0, 0, 0, 0],
+            false,
+            AuditOutcome::Denied,
+            -1,
+            77,
+            1000,
+            1000,
+            9,
+            555,
+        );
+        AUDIT_ACTIVE.store(was_active, Ordering::SeqCst);
+        res.expect("stage syscall in child user_ns");
+
+        let mut ring = AuditRing::with_capacity(8).expect("ring");
+        ring.set_key(&key).expect("set key");
+        let _ = drain_all_per_cpu_locked(&mut ring, &mut scratch);
+        let mut events = Vec::with_capacity(8);
+        ring.drain_into(&mut events).expect("drain");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].subject,
+            AuditSubject::new_in_user_ns(77, 1000, 1000, None, 9)
+        );
+        assert!(verify_chain_hmac(&events, &key));
+
+        // 3. Unknown credentials never default to uid 0.
+        let unknown = AuditSubject::unknown_creds(88, 3);
+        assert_eq!(unknown.pid, 88);
+        assert_eq!(unknown.uid, AuditSubject::UNKNOWN_ID);
+        assert_eq!(unknown.gid, AuditSubject::UNKNOWN_ID);
+        assert_ne!(unknown.uid, 0);
+        assert_ne!(unknown.gid, 0);
+        assert_eq!(unknown.user_ns_id, 3);
     }
 }

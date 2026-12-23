@@ -11073,6 +11073,7 @@ pub(super) fn sys_open_at_fast_on_cpu(
         cap_ptr,
         rlim_nofile_cur,
         audit_uid_gid,
+        true,
         cloexec,
         cap_entry,
         |cap_id| {
