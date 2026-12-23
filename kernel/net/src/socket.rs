@@ -1306,134 +1306,93 @@ fn duplicate_payload_has_new_fin(
 }
 
 // ============================================================================
-// Challenge ACK Rate Limiting
+// Challenge ACK & RST Rate Limiting (RFC 5961 / CVE-2016-5696 mitigation)
 // ============================================================================
 
-/// Maximum challenge ACKs per window period (RFC 5961 rate limiting).
-///
-/// Prevents amplification attacks via spoofed RST packets.
-/// Linux default: 100/sec (tcp_challenge_ack_limit sysctl).
+/// Per-socket minimum interval between challenge ACKs in milliseconds.
+/// Limiting each socket first prevents one connection from probing or draining
+/// a namespace's challenge-ACK budget.
+const CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS: u64 = 500;
+
+/// Sentinel stored in `SocketState::last_challenge_ack_ms` before any challenge
+/// ACK has been emitted on that socket.
+const CHALLENGE_ACK_NEVER_SENT: u64 = u64::MAX;
+
+/// Base challenge ACK rate per namespace per second (Linux default: 100/sec).
+/// Each 1-second window refills to `limit/2 + rand(0..limit)` so the remaining
+/// budget is never a fixed observable integer across connections.
 const CHALLENGE_ACK_LIMIT: u32 = 100;
 
 /// Challenge ACK rate limiting window in milliseconds.
 const CHALLENGE_ACK_WINDOW_MS: u64 = 1000;
 
-/// Token bucket for challenge ACK rate limiting.
-static CHALLENGE_ACK_TOKENS: AtomicU32 = AtomicU32::new(CHALLENGE_ACK_LIMIT);
-
-/// Window start time for challenge ACK rate limiter.
-static CHALLENGE_ACK_WINDOW_START: AtomicU64 = AtomicU64::new(0);
-
-/// Check if a challenge ACK can be sent (rate limiter).
-///
-/// Implements token bucket rate limiting for challenge ACKs
-/// to prevent amplification attacks via spoofed RST packets.
-///
-/// # Arguments
-///
-/// * `now_ms` - Current timestamp in milliseconds
-///
-/// # Returns
-///
-/// `true` if a challenge ACK can be sent, `false` if rate limit exceeded.
-///
-/// # Security
-///
-/// Without this check, an attacker could send high-rate spoofed RST packets
-/// with invalid sequence numbers, causing the victim to generate unlimited
-/// challenge ACKs. This consumes CPU and bandwidth, and can be used as a
-/// reflection/amplification attack vector.
-fn allow_challenge_ack(now_ms: u64) -> bool {
-    // Use compare_exchange on window start so only one CPU
-    // wins the reset race. Without CAS, multiple CPUs can simultaneously
-    // observe the window as expired and all refill tokens to the full limit.
-    //
-    // Refill tokens only on CAS success to prevent a losing CPU
-    // from overwriting tokens the winner already spent.
-    // Release on CAS pairs with Acquire on window_start load to ensure
-    // the token store is visible to any CPU that sees the new window.
-    let window_start = CHALLENGE_ACK_WINDOW_START.load(Ordering::Acquire);
-    if window_start == 0 || now_ms.saturating_sub(window_start) >= CHALLENGE_ACK_WINDOW_MS {
-        if CHALLENGE_ACK_WINDOW_START
-            .compare_exchange(window_start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            CHALLENGE_ACK_TOKENS.store(CHALLENGE_ACK_LIMIT, Ordering::Release);
-        }
-    }
-
-    // Try to consume a token using CAS loop
-    let mut tokens = CHALLENGE_ACK_TOKENS.load(Ordering::Acquire);
-    while tokens > 0 {
-        match CHALLENGE_ACK_TOKENS.compare_exchange_weak(
-            tokens,
-            tokens - 1,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(current) => tokens = current,
-        }
-    }
-
-    // Rate limit exceeded - drop the challenge ACK
-    false
-}
-
-// ============================================================================
-// RST Rate Limiting
-// ============================================================================
-
-/// Maximum RST packets per window period.
-///
-/// Prevents amplification attacks via spoofed packets that trigger
-/// RST responses. Without this limit, attackers can send invalid packets to
-/// cause unlimited RST generation, consuming CPU and bandwidth.
+/// Base RST packets per namespace per second, randomized per window using the
+/// same CVE-2016-5696 mitigation as challenge ACKs.
 const RST_RATE_LIMIT: u32 = 100;
 
 /// RST rate limiting window in milliseconds.
 const RST_RATE_WINDOW_MS: u64 = 1000;
 
-/// Token bucket for RST rate limiting.
-static RST_TOKENS: AtomicU32 = AtomicU32::new(RST_RATE_LIMIT);
+/// Number of fixed zero-allocation fallback shards used only when a rate-limited
+/// packet arrives for a namespace that currently has zero live sockets in
+/// `SocketTable::per_ns_counts`.
+const FALLBACK_RATE_SHARDS: usize = 64;
 
-/// Window start time for RST rate limiter.
-static RST_WINDOW_START: AtomicU64 = AtomicU64::new(0);
-
-/// Check if an RST can be sent (rate limiter).
-///
-/// Implements token bucket rate limiting for RST packets
-/// to prevent amplification attacks.
-fn allow_rst(now_ms: u64) -> bool {
-    // Use compare_exchange on window start so only one CPU
-    // wins the reset race, preventing concurrent token refill on SMP.
-    // Use AcqRel/Release ordering (same rationale as
-    // allow_challenge_ack) to prevent a second CPU from seeing the new
-    // window but stale zero tokens.
-    let window_start = RST_WINDOW_START.load(Ordering::Acquire);
-    if window_start == 0 || now_ms.saturating_sub(window_start) >= RST_RATE_WINDOW_MS {
-        if RST_WINDOW_START
-            .compare_exchange(window_start, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            RST_TOKENS.store(RST_RATE_LIMIT, Ordering::Release);
-        }
-    }
-
-    let mut tokens = RST_TOKENS.load(Ordering::Acquire);
-    while tokens > 0 {
-        match RST_TOKENS.compare_exchange_weak(
-            tokens,
-            tokens - 1,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(current) => tokens = current,
-        }
-    }
-    false
+/// Draw a randomized per-window budget in `[limit/2, limit + limit/2 - 1]`
+/// (Linux CVE-2016-5696 formula: `limit / 2 + prandom_u32_max(limit)`).
+fn randomized_window_budget(base_limit: u32) -> u32 {
+    let limit = base_limit.max(2);
+    let half = limit / 2;
+    let mut buf = [0u8; 4];
+    let raw = if security::fill_random(&mut buf).is_ok() {
+        u32::from_ne_bytes(buf)
+    } else {
+        // Early-boot / unseeded-CSPRNG fallback: SplitMix64 mixing so window
+        // budgets still vary unpredictably across windows.
+        static FALLBACK_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+        let mut z = FALLBACK_SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) as u32
+    };
+    half.saturating_add(raw % limit)
 }
+
+#[derive(Default)]
+struct RandomizedRateWindow {
+    initialized: bool,
+    start_ms: u64,
+    remaining: u32,
+}
+
+impl RandomizedRateWindow {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            start_ms: 0,
+            remaining: 0,
+        }
+    }
+
+    fn allow(&mut self, now_ms: u64, window_ms: u64, base_limit: u32) -> bool {
+        if !self.initialized || now_ms.saturating_sub(self.start_ms) >= window_ms {
+            self.initialized = true;
+            self.start_ms = now_ms;
+            self.remaining = randomized_window_budget(base_limit);
+        }
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
+static CHALLENGE_ACK_FALLBACK_WINDOWS: [Mutex<RandomizedRateWindow>; FALLBACK_RATE_SHARDS] =
+    [const { Mutex::new(RandomizedRateWindow::new()) }; FALLBACK_RATE_SHARDS];
+
+static RST_FALLBACK_WINDOWS: [Mutex<RandomizedRateWindow>; FALLBACK_RATE_SHARDS] =
+    [const { Mutex::new(RandomizedRateWindow::new()) }; FALLBACK_RATE_SHARDS];
 
 // ============================================================================
 // SYN Cookie SYN-ACK Rate Limiting
@@ -1465,6 +1424,8 @@ impl CookieWindow {
 struct NamespaceSockets {
     count: u64,
     cookies: CookieWindow,
+    challenge_acks: RandomizedRateWindow,
+    rsts: RandomizedRateWindow,
 }
 
 // ============================================================================
@@ -3015,6 +2976,9 @@ pub struct SocketState {
     has_bpf_filter: AtomicBool,
     /// Optional attached eBPF/cBPF socket packet filter.
     bpf_filter: Mutex<Option<Arc<dyn SocketBpfFilter>>>,
+    /// Timestamp (ms) of the last RFC 5961 challenge ACK sent on this socket
+    /// (`CHALLENGE_ACK_NEVER_SENT` before the first).
+    last_challenge_ack_ms: AtomicU64,
 }
 
 impl core::fmt::Debug for SocketState {
@@ -3127,7 +3091,21 @@ impl SocketState {
             cgroup_id: creator_cgroup_id,
             has_bpf_filter: AtomicBool::new(false),
             bpf_filter: Mutex::new(None),
+            last_challenge_ack_ms: AtomicU64::new(CHALLENGE_ACK_NEVER_SENT),
         })
+    }
+
+    /// Per-socket challenge ACK cooldown gate (at most 1 per 500 ms).
+    fn allow_socket_challenge_ack(&self, now_ms: u64) -> bool {
+        let prev = self.last_challenge_ack_ms.load(Ordering::Acquire);
+        if prev != CHALLENGE_ACK_NEVER_SENT
+            && now_ms.saturating_sub(prev) < CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS
+        {
+            return false;
+        }
+        self.last_challenge_ack_ms
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// Install a `SO_ATTACH_BPF` / `SO_ATTACH_FILTER` packet filter on this socket.
@@ -6798,10 +6776,47 @@ impl SocketTable {
                 NamespaceSockets {
                     count: 1,
                     cookies: CookieWindow::default(),
+                    challenge_acks: RandomizedRateWindow::new(),
+                    rsts: RandomizedRateWindow::new(),
                 },
             )
             .map_err(|_| SocketError::NoMemory)?;
         Ok(())
+    }
+
+    /// Two-level RFC 5961 challenge-ACK rate limiter (CVE-2016-5696 fix):
+    /// 1) Per-socket cooldown (`CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS`).
+    /// 2) Per-namespace randomized window budget (`per_ns_counts`, leaf lock).
+    fn allow_challenge_ack(&self, sock: &SocketState, now_ms: u64) -> bool {
+        if !sock.allow_socket_challenge_ack(now_ms) {
+            return false;
+        }
+        let mut counts = self.per_ns_counts.lock();
+        if let Some(ns) = counts.get_mut(&sock.net_ns_id) {
+            return ns
+                .challenge_acks
+                .allow(now_ms, CHALLENGE_ACK_WINDOW_MS, CHALLENGE_ACK_LIMIT);
+        }
+        drop(counts);
+        let shard = (sock.net_ns_id.0 as usize) & (FALLBACK_RATE_SHARDS - 1);
+        CHALLENGE_ACK_FALLBACK_WINDOWS[shard].lock().allow(
+            now_ms,
+            CHALLENGE_ACK_WINDOW_MS,
+            CHALLENGE_ACK_LIMIT,
+        )
+    }
+
+    /// Per-namespace randomized RST rate limiter (CVE-2016-5696 fix).
+    fn allow_rst(&self, net_ns_id: NamespaceId, now_ms: u64) -> bool {
+        let mut counts = self.per_ns_counts.lock();
+        if let Some(ns) = counts.get_mut(&net_ns_id) {
+            return ns.rsts.allow(now_ms, RST_RATE_WINDOW_MS, RST_RATE_LIMIT);
+        }
+        drop(counts);
+        let shard = (net_ns_id.0 as usize) & (FALLBACK_RATE_SHARDS - 1);
+        RST_FALLBACK_WINDOWS[shard]
+            .lock()
+            .allow(now_ms, RST_RATE_WINDOW_MS, RST_RATE_LIMIT)
     }
 
     /// Decrement namespace socket count.
@@ -14775,10 +14790,9 @@ impl SocketTable {
                         drop(guard);
                         return None;
                     }
-                    // Rate limit challenge ACKs to prevent amplification attacks
-                    // An attacker could send spoofed RST packets at high rate to exhaust
-                    // CPU and bandwidth via unlimited challenge ACK responses.
-                    if !allow_challenge_ack(self.time_wait_now()) {
+                    // Rate limit challenge ACKs per socket and per namespace with
+                    // randomized window budgets (RFC 5961 / CVE-2016-5696).
+                    if !self.allow_challenge_ack(&sock, self.time_wait_now()) {
                         drop(guard);
                         return None;
                     }
@@ -15376,7 +15390,7 @@ impl SocketTable {
                 return Some(cookie_syn_ack);
             }
         }
-        self.build_tcp_rst(dst_ip, src_ip, header, payload)
+        self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload)
     }
 
     /// Out-of-line SYN-cookie ACK validation (`#[inline(never)]`) so its
@@ -15436,7 +15450,7 @@ impl SocketTable {
                     {
                         return None;
                     }
-                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                    return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
 
                 // Early payload or FIN piggybacked on the completing ACK (when
@@ -15504,7 +15518,7 @@ impl SocketTable {
                             return if has_live_v4_conn() {
                                 None
                             } else {
-                                self.build_tcp_rst(dst_ip, src_ip, header, payload)
+                                self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload)
                             };
                         }
                     }
@@ -15525,7 +15539,7 @@ impl SocketTable {
                         return if has_live_v4_conn() {
                             None
                         } else {
-                            self.build_tcp_rst(dst_ip, src_ip, header, payload)
+                            self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload)
                         };
                     }
                 };
@@ -15589,7 +15603,7 @@ impl SocketTable {
                     return if has_live_v4_conn() {
                         None
                     } else {
-                        self.build_tcp_rst(dst_ip, src_ip, header, payload)
+                        self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload)
                     };
                 }
 
@@ -15601,7 +15615,7 @@ impl SocketTable {
                     }
                     PublishCookieOutcome::Duplicate => return None,
                     PublishCookieOutcome::Rejected => {
-                        return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                        return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                     }
                 }
             } else {
@@ -15615,7 +15629,7 @@ impl SocketTable {
         {
             return None;
         }
-        self.build_tcp_rst(dst_ip, src_ip, header, payload)
+        self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15727,7 +15741,7 @@ impl SocketTable {
                     }
 
                     // No connection found - send RST per RFC 793
-                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                    return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
             };
 
@@ -15745,7 +15759,7 @@ impl SocketTable {
             None => {
                 // Socket has no TCP state (shouldn't happen for TCP sockets)
                 drop(guard);
-                return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
             }
         };
 
@@ -15935,7 +15949,7 @@ impl SocketTable {
                 };
                 if !ack_acceptable {
                     drop(guard);
-                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                    return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
                 if !is_syn {
                     return None;
@@ -17995,7 +18009,7 @@ impl SocketTable {
                     // it's removed from sockets map (cleanup checks is_closed())
                     sock.mark_closed();
                     self.cleanup_tcp_connection(&sock);
-                    return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                    return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
 
                 // Handshake complete - transition to Established
@@ -18290,7 +18304,7 @@ impl SocketTable {
                 drop(retired);
                 sock.mark_closed();
                 self.cleanup_tcp_connection(sock);
-                return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+                return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
             }
             if !sequence_valid {
                 let adv_wnd = Self::current_adv_window(&child.control);
@@ -18320,7 +18334,7 @@ impl SocketTable {
             drop(retired);
             sock.mark_closed();
             self.cleanup_tcp_connection(sock);
-            return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+            return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
         }
 
         if child.control.timestamps_enabled() {
@@ -18636,7 +18650,7 @@ impl SocketTable {
             drop(child_guard);
             sock.mark_closed();
             self.cleanup_tcp_connection(sock);
-            return self.build_tcp_rst(dst_ip, src_ip, header, payload);
+            return self.build_tcp_rst(sock.net_ns_id, dst_ip, src_ip, header, payload);
         }
         let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
             true
@@ -21284,13 +21298,14 @@ impl SocketTable {
     /// - If ACK was not set: RST seq = 0, ACK = incoming SEQ + segment length
     fn build_tcp_rst(
         &self,
+        net_ns_id: NamespaceId,
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
         header: &TcpHeader,
         payload: &[u8],
     ) -> Option<WirePacket> {
-        // Rate limit RST responses to prevent amplification attacks
-        if !allow_rst(self.time_wait_now()) {
+        // Rate limit RST responses per namespace with randomized budgets
+        if !self.allow_rst(net_ns_id, self.time_wait_now()) {
             return None;
         }
 
@@ -23053,7 +23068,9 @@ impl SocketTable {
                             if accept_rst {
                                 tcb.state = TcpState::Closed;
                                 accepted = Some((old_state, tcp_st.owning_listener_id));
-                            } else if send_challenge && allow_challenge_ack(self.time_wait_now()) {
+                            } else if send_challenge
+                                && self.allow_challenge_ack(&sock, self.time_wait_now())
+                            {
                                 challenge_ack =
                                     Some((tcb.snd_nxt, tcb.rcv_nxt, TCP_FLAG_ACK, rcv_wnd as u16));
                             }
@@ -23157,7 +23174,7 @@ impl SocketTable {
                                 // RFC 5961 §4.2: SYN in synchronized state triggers a
                                 // rate-limited challenge ACK instead of completing handshake.
                                 if seq_in_window(header.seq_num, tcb.rcv_nxt, cur_rcv_wnd.max(1))
-                                    && allow_challenge_ack(self.time_wait_now())
+                                    && self.allow_challenge_ack(&sock, self.time_wait_now())
                                 {
                                     reply_flags = Some((
                                         tcb.snd_nxt,
@@ -23237,7 +23254,7 @@ impl SocketTable {
                                 }
                                 enqueue_to_listener =
                                     Some((header.dst_port, tcp_st.owning_listener_id));
-                            } else if allow_challenge_ack(self.time_wait_now()) {
+                            } else if self.allow_challenge_ack(&sock, self.time_wait_now()) {
                                 reply_flags = Some((
                                     tcb.snd_nxt,
                                     tcb.rcv_nxt,
@@ -23290,7 +23307,7 @@ impl SocketTable {
                                         TCP_FLAG_ACK,
                                         cur_rcv_wnd as u16,
                                     ));
-                                } else if allow_challenge_ack(self.time_wait_now()) {
+                                } else if self.allow_challenge_ack(&sock, self.time_wait_now()) {
                                     reply_flags = Some((
                                         tcb.snd_nxt,
                                         tcb.rcv_nxt,
@@ -23300,7 +23317,7 @@ impl SocketTable {
                                 }
                             } else if has_syn {
                                 // RFC 5961 §4.2: in-window SYN in synchronized state -> challenge ACK.
-                                if allow_challenge_ack(self.time_wait_now()) {
+                                if self.allow_challenge_ack(&sock, self.time_wait_now()) {
                                     reply_flags = Some((
                                         tcb.snd_nxt,
                                         tcb.rcv_nxt,
@@ -23312,7 +23329,7 @@ impl SocketTable {
                                 // RFC 9293 §3.10.7.4: drop segments without ACK bit set.
                             } else if seq_gt(header.ack_num, tcb.snd_nxt) {
                                 // RFC 5961 §5.2: ACK for unsent data -> challenge ACK and drop.
-                                if allow_challenge_ack(self.time_wait_now()) {
+                                if self.allow_challenge_ack(&sock, self.time_wait_now()) {
                                     reply_flags = Some((
                                         tcb.snd_nxt,
                                         tcb.rcv_nxt,
@@ -23752,7 +23769,8 @@ impl SocketTable {
             {
                 return None;
             }
-            if (header.flags & TCP_FLAG_RST) == 0 {
+            if (header.flags & TCP_FLAG_RST) == 0 && self.allow_rst(net_ns_id, self.time_wait_now())
+            {
                 let (seq, ack, flags) = if (header.flags & TCP_FLAG_ACK) != 0 {
                     (header.ack_num, 0, TCP_FLAG_RST)
                 } else {
@@ -25084,9 +25102,6 @@ mod tests {
             (expected_ack.wrapping_add(1), TCP_FLAG_ACK),
             (expected_ack.wrapping_add(7), TCP_FLAG_SYN | TCP_FLAG_ACK),
         ] {
-            // The RST limiter is process-global; refill it so another test's
-            // RSTs cannot turn this reply into a rate-limited `None`.
-            RST_TOKENS.store(RST_RATE_LIMIT, Ordering::Release);
             let header = TcpHeader::new(remote_port, local_port, 0x1234_5678, ack, flags, 32_000);
             let rst = table
                 .process_tcp_segment(
@@ -29351,6 +29366,12 @@ mod tests {
             .is_none());
         assert_eq!(accepted.tcp_state(), Some(TcpState::Established));
 
+        // Advance the table clock past the per-socket RFC 5961 challenge-ACK
+        // cooldown (the earlier blind ACK in SynReceived emitted one at t=1).
+        table
+            .time_wait_clock
+            .store(1 + CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS, Ordering::Release);
+
         // In-window non-exact RST must emit challenge ACK and NOT close connection.
         let inwin_rst = TcpHeader {
             src_port: peer_port,
@@ -32332,5 +32353,124 @@ mod tests {
 
         let _ = crate::veth::delete_veth_link(ns.0, if_a);
         table.close(ds_sock.id);
+    }
+
+    #[test]
+    fn challenge_ack_and_rst_window_budgets_are_randomized_within_cve_2016_5696_bounds() {
+        let mut window = RandomizedRateWindow::new();
+        let mut observed = [0u32; 8];
+        for (i, slot) in observed.iter_mut().enumerate() {
+            let now_ms = 10_000 + (i as u64) * CHALLENGE_ACK_WINDOW_MS;
+            let mut count = 0u32;
+            while window.allow(now_ms, CHALLENGE_ACK_WINDOW_MS, CHALLENGE_ACK_LIMIT) {
+                count += 1;
+                assert!(count <= CHALLENGE_ACK_LIMIT + CHALLENGE_ACK_LIMIT / 2);
+            }
+            assert!(
+                (CHALLENGE_ACK_LIMIT / 2..CHALLENGE_ACK_LIMIT + CHALLENGE_ACK_LIMIT / 2)
+                    .contains(&count),
+                "window budget {} outside expected randomized bounds",
+                count
+            );
+            *slot = count;
+        }
+        assert!(
+            observed.iter().any(|&c| c != observed[0]),
+            "window budgets must vary across runs to prevent CVE-2016-5696 side channel: {:?}",
+            observed
+        );
+    }
+
+    #[test]
+    fn challenge_ack_per_socket_cooldown_isolates_peer_sockets_and_namespaces() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns_a = NamespaceId(70_101);
+        let ns_b = NamespaceId(70_102);
+
+        let sock_a1 = table
+            .create_tcp_socket(test_label(), ns_a)
+            .expect("create sock_a1");
+        let sock_a2 = table
+            .create_tcp_socket(test_label(), ns_a)
+            .expect("create sock_a2");
+        let sock_b = table
+            .create_tcp_socket(test_label(), ns_b)
+            .expect("create sock_b");
+
+        let t0 = 5_000u64;
+        // Socket A1 can send at most 1 challenge ACK per 500 ms cooldown,
+        // even under a burst of 200 spoofed RSTs.
+        assert!(table.allow_challenge_ack(&sock_a1, t0));
+        for dt in 1..200u64 {
+            assert!(
+                !table.allow_challenge_ack(&sock_a1, t0 + dt),
+                "sock_a1 must respect 500 ms per-socket cooldown"
+            );
+        }
+
+        // Socket A2 in the same namespace is unaffected by A1's burst.
+        assert!(table.allow_challenge_ack(&sock_a2, t0 + 10));
+
+        // After 500 ms cooldown expires, A1 may emit one more challenge ACK.
+        assert!(table.allow_challenge_ack(&sock_a1, t0 + CHALLENGE_ACK_PER_SOCKET_INTERVAL_MS));
+
+        // Exhaust namespace A's entire 1-second window across distinct sockets
+        // (closing each temporary socket right away so SocketObject heap stays bounded;
+        // sock_a1/sock_a2 keep ns_a alive in per_ns_counts).
+        let mut exhausted = false;
+        for _ in 0..(CHALLENGE_ACK_LIMIT + CHALLENGE_ACK_LIMIT / 2 + 4) {
+            let s = table
+                .create_tcp_socket(test_label(), ns_a)
+                .expect("create extra ns_a socket");
+            let allowed = table.allow_challenge_ack(&s, t0 + 20);
+            table.close(s.id);
+            if !allowed {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(exhausted, "namespace A budget must eventually exhaust");
+
+        // Namespace B retains its own independent challenge-ACK budget.
+        assert!(table.allow_challenge_ack(&sock_b, t0 + 20));
+
+        table.close(sock_a1.id);
+        table.close(sock_a2.id);
+        table.close(sock_b.id);
+    }
+
+    #[test]
+    fn rst_rate_limiter_isolates_namespaces() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns_a = NamespaceId(70_201);
+        let ns_b = NamespaceId(70_202);
+
+        let sock_a = table
+            .create_tcp_socket(test_label(), ns_a)
+            .expect("create sock_a");
+        let sock_b = table
+            .create_tcp_socket(test_label(), ns_b)
+            .expect("create sock_b");
+
+        let t0 = 9_000u64;
+        let mut emitted = 0u32;
+        while table.allow_rst(ns_a, t0) {
+            emitted += 1;
+            assert!(emitted <= RST_RATE_LIMIT + RST_RATE_LIMIT / 2);
+        }
+        assert!(
+            (RST_RATE_LIMIT / 2..RST_RATE_LIMIT + RST_RATE_LIMIT / 2).contains(&emitted),
+            "ns_a RST budget {} outside randomized bounds",
+            emitted
+        );
+        assert!(!table.allow_rst(ns_a, t0 + 100));
+
+        // Exhausting ns_a must not throttle ns_b in the same window.
+        assert!(table.allow_rst(ns_b, t0 + 100));
+
+        table.close(sock_a.id);
+        table.close(sock_b.id);
     }
 }
