@@ -1213,12 +1213,16 @@ pub fn is_range_covered_by_spans(start: u64, end: u64, spans: &[(u64, u64)]) -> 
 fn record_usable_ram_ranges(boot_info: &BootInfo) {
     let map_info = &boot_info.memory_map;
     let Some(desc_count) = validate_memory_map(map_info) else {
+        USABLE_RAM_COMPLETE.store(false, Ordering::Release);
         return;
     };
 
     let mut spans = [(0u64, 0u64); MAX_USABLE_RAM_SPANS];
     let mut span_count = 0usize;
-    let mut complete = true;
+    // A trailing partial descriptor (`size % descriptor_size != 0`) means the
+    // memory map is truncated/malformed; never advertise RAM coverage as
+    // complete for device MMIO disjointness checks.
+    let mut complete = map_info.size % map_info.descriptor_size == 0;
 
     for i in 0..desc_count {
         let Some(offset) = i.checked_mul(map_info.descriptor_size) else {
@@ -1299,6 +1303,8 @@ fn record_usable_ram_ranges(boot_info: &BootInfo) {
         *guard = (spans, span_count);
         USABLE_RAM_COMPLETE.store(complete, Ordering::Release);
         USABLE_RAM_INITIALIZED.store(true, Ordering::Release);
+    } else {
+        USABLE_RAM_COMPLETE.store(false, Ordering::Release);
     }
 }
 
@@ -3107,6 +3113,31 @@ mod tests {
         assert!(checked_device_mmio_window(3 * gib, 8192, 4094, 4, 4, 4096).is_none());
         let bounded = checked_device_mmio_window(3 * gib, 8192, 4094, 4, 2, 4096).unwrap();
         assert_eq!(bounded.map_len, 4096);
+
+        // Trailing partial descriptor (`size % descriptor_size != 0`) must mark
+        // `USABLE_RAM_COMPLETE = false` so MMIO window validation fails closed.
+        let mut truncated_buf = [0u8; core::mem::size_of::<EfiMemoryDescriptor>() * 4 + 8];
+        // SAFETY: `descriptors` is a plain POD array whose length is 4 descriptors.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                descriptors.as_ptr() as *const u8,
+                truncated_buf.as_mut_ptr(),
+                core::mem::size_of_val(&descriptors),
+            );
+        }
+        let saved_map = boot_info.memory_map;
+        let mut boot_info = boot_info;
+        boot_info.memory_map.buffer = truncated_buf.as_ptr() as u64;
+        boot_info.memory_map.size = core::mem::size_of_val(&descriptors) + 8;
+        record_usable_ram_ranges(&boot_info);
+        assert!(!USABLE_RAM_COMPLETE.load(Ordering::Acquire));
+        assert!(checked_device_mmio_window(3 * gib, 0x4000, 0, 2, 2, 0x4000).is_none());
+
+        // Restore complete RAM spans for any subsequent tests.
+        boot_info.memory_map = saved_map;
+        record_usable_ram_ranges(&boot_info);
+        assert!(USABLE_RAM_COMPLETE.load(Ordering::Acquire));
+        assert!(checked_device_mmio_window(3 * gib, 0x4000, 0, 2, 2, 0x4000).is_some());
     }
 
     #[test]
