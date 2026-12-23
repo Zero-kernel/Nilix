@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use mm::{AdmittedVec, HeapClass};
 use spin::{Mutex, RwLock};
 
@@ -74,6 +75,14 @@ struct DmTable {
     total_sectors: u64,
     read_only: bool,
     entries: Vec<DmTableEntry>,
+    /// Pre-expanded AES-128-XTS key schedules aligned 1:1 with `entries`
+    /// (`Some` for `Crypt` targets, `None` for others), wiped on `Drop`.
+    schedules: Vec<Option<Aes128XtsSchedule>>,
+    /// Active I/O requests executing against this table generation. Incremented
+    /// under `DmDevice::state.read()` before releasing the lock and decremented
+    /// by `DmInflightGuard::drop`, allowing suspend/reload to drain without
+    /// starving on the `RwLock`.
+    inflight: AtomicUsize,
 }
 
 impl Drop for DmTable {
@@ -95,7 +104,7 @@ impl DmTable {
         sector_size: u32,
         read_only: bool,
         entries: Vec<DmTableEntry>,
-    ) -> Result<Self, BlockError> {
+    ) -> Result<Arc<Self>, BlockError> {
         if entries.is_empty()
             || entries.len() > DM_MAX_TARGETS
             || sector_size < DEFAULT_SECTOR_SIZE
@@ -103,6 +112,11 @@ impl DmTable {
         {
             return Err(BlockError::Invalid);
         }
+
+        let mut schedules = Vec::new();
+        schedules
+            .try_reserve_exact(entries.len())
+            .map_err(|_| BlockError::NoMem)?;
 
         let mut expected_logical = 0u64;
         let mut any_ro = read_only;
@@ -178,19 +192,27 @@ impl DmTable {
                 }
                 DmTargetKind::Zero | DmTargetKind::Error => {}
             }
+            let sched = match &entry.kind {
+                DmTargetKind::Crypt { key, .. } => Some(Aes128XtsSchedule::new(key)),
+                _ => None,
+            };
+            schedules.push(sched);
             acquired_parts = idx + 1;
         }
 
-        Ok(Self {
+        let table = Self {
             sector_size,
             total_sectors: expected_logical,
             read_only: any_ro,
             entries,
-        })
+            schedules,
+            inflight: AtomicUsize::new(0),
+        };
+        Arc::try_new(table).map_err(|_| BlockError::NoMem)
     }
 
-    fn find_entry(&self, logical_sector: u64) -> Option<&DmTableEntry> {
-        self.entries.iter().find(|e| {
+    fn find_entry_idx(&self, logical_sector: u64) -> Option<usize> {
+        self.entries.iter().position(|e| {
             logical_sector >= e.logical_start
                 && logical_sector < e.logical_start.saturating_add(e.sector_count)
         })
@@ -216,7 +238,8 @@ impl DmTable {
         let mut done_sectors = 0u64;
 
         while done_sectors < total_req_sectors {
-            let entry = self.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
+            let entry_idx = self.find_entry_idx(cur_sector).ok_or(BlockError::Invalid)?;
+            let entry = &self.entries[entry_idx];
             let offset_in_entry = cur_sector - entry.logical_start;
             let avail = entry.sector_count - offset_in_entry;
             let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
@@ -237,17 +260,20 @@ impl DmTable {
                 DmTargetKind::Crypt {
                     target,
                     start_sector,
-                    key,
                     iv_offset,
+                    ..
                 } => {
                     if target.sector_size() != self.sector_size {
                         return Err(BlockError::Invalid);
                     }
+                    let sched = self.schedules[entry_idx]
+                        .as_ref()
+                        .ok_or(BlockError::Invalid)?;
                     target.read_sync(start_sector + offset_in_entry, slice)?;
                     for s in 0..chunk_sectors {
                         let s_off = (s as usize) * ssz;
                         let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
-                        crypt_decrypt_sector(key, iv, &mut slice[s_off..s_off + ssz]);
+                        sched.decrypt_sector(iv, &mut slice[s_off..s_off + ssz]);
                     }
                 }
                 DmTargetKind::Zero => {
@@ -264,56 +290,106 @@ impl DmTable {
         Ok(buf.len())
     }
 
-    fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+    /// Pre-encrypt any `Crypt` segments covering `sector..sector + buf.len()/ssz`
+    /// into an admitted scratch buffer without holding `DmDevice::rmw_lock`.
+    /// Returns `Ok(None)` when the write spans only non-`Crypt` targets.
+    fn pre_encrypt_write(
+        &self,
+        sector: u64,
+        buf: &[u8],
+    ) -> Result<Option<AdmittedVec<u8>>, BlockError> {
         if self.read_only {
             return Err(BlockError::ReadOnly);
         }
         let total_req_sectors = self.validate_io(sector, buf.len())?;
         let ssz = self.sector_size as usize;
+
+        let mut has_crypt = false;
+        let mut scan_sector = sector;
+        let mut scan_done = 0u64;
+        while scan_done < total_req_sectors {
+            let entry_idx = self
+                .find_entry_idx(scan_sector)
+                .ok_or(BlockError::Invalid)?;
+            let entry = &self.entries[entry_idx];
+            if matches!(entry.kind, DmTargetKind::Crypt { .. }) {
+                has_crypt = true;
+                break;
+            }
+            let offset_in_entry = scan_sector - entry.logical_start;
+            let chunk_sectors =
+                (total_req_sectors - scan_done).min(entry.sector_count - offset_in_entry);
+            scan_sector += chunk_sectors;
+            scan_done += chunk_sectors;
+        }
+        if !has_crypt {
+            return Ok(None);
+        }
+
+        let mut enc = AdmittedVec::try_copy_from_slice(HeapClass::BlockingIo, buf)
+            .map_err(|_| BlockError::NoMem)?;
         let mut cur_sector = sector;
         let mut done_sectors = 0u64;
-
         while done_sectors < total_req_sectors {
-            let entry = self.find_entry(cur_sector).ok_or(BlockError::Invalid)?;
+            let entry_idx = self.find_entry_idx(cur_sector).ok_or(BlockError::Invalid)?;
+            let entry = &self.entries[entry_idx];
             let offset_in_entry = cur_sector - entry.logical_start;
             let avail = entry.sector_count - offset_in_entry;
             let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
             let byte_start = (done_sectors as usize) * ssz;
             let byte_end = byte_start + (chunk_sectors as usize) * ssz;
-            let slice = &buf[byte_start..byte_end];
+            if let DmTargetKind::Crypt { iv_offset, .. } = &entry.kind {
+                let sched = self.schedules[entry_idx]
+                    .as_ref()
+                    .ok_or(BlockError::Invalid)?;
+                let slice = &mut enc.as_mut_slice()[byte_start..byte_end];
+                for s in 0..chunk_sectors {
+                    let s_off = (s as usize) * ssz;
+                    let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
+                    sched.encrypt_sector(iv, &mut slice[s_off..s_off + ssz]);
+                }
+            }
+            cur_sector += chunk_sectors;
+            done_sectors += chunk_sectors;
+        }
+        Ok(Some(enc))
+    }
+
+    /// Submit a write whose `Crypt` segments have already been encrypted into
+    /// `payload` (matching `buf` for non-`Crypt` segments).
+    fn write_sync_preencrypted(&self, sector: u64, payload: &[u8]) -> Result<usize, BlockError> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        let total_req_sectors = self.validate_io(sector, payload.len())?;
+        let ssz = self.sector_size as usize;
+        let mut cur_sector = sector;
+        let mut done_sectors = 0u64;
+
+        while done_sectors < total_req_sectors {
+            let entry_idx = self.find_entry_idx(cur_sector).ok_or(BlockError::Invalid)?;
+            let entry = &self.entries[entry_idx];
+            let offset_in_entry = cur_sector - entry.logical_start;
+            let avail = entry.sector_count - offset_in_entry;
+            let chunk_sectors = (total_req_sectors - done_sectors).min(avail);
+            let byte_start = (done_sectors as usize) * ssz;
+            let byte_end = byte_start + (chunk_sectors as usize) * ssz;
+            let slice = &payload[byte_start..byte_end];
 
             match &entry.kind {
                 DmTargetKind::Linear {
                     target,
                     start_sector,
+                }
+                | DmTargetKind::Crypt {
+                    target,
+                    start_sector,
+                    ..
                 } => {
                     if target.sector_size() != self.sector_size {
                         return Err(BlockError::Invalid);
                     }
                     target.write_sync(start_sector + offset_in_entry, slice)?;
-                }
-                DmTargetKind::Crypt {
-                    target,
-                    start_sector,
-                    key,
-                    iv_offset,
-                } => {
-                    if target.sector_size() != self.sector_size {
-                        return Err(BlockError::Invalid);
-                    }
-                    let mut enc = AdmittedVec::try_copy_from_slice(HeapClass::BlockingIo, slice)
-                        .map_err(|_| BlockError::NoMem)?;
-                    for s in 0..chunk_sectors {
-                        let s_off = (s as usize) * ssz;
-                        let iv = iv_offset.wrapping_add(cur_sector.wrapping_add(s));
-                        crypt_encrypt_sector(key, iv, &mut enc.as_mut_slice()[s_off..s_off + ssz]);
-                    }
-                    let res = target.write_sync(start_sector + offset_in_entry, enc.as_slice());
-                    for byte in enc.as_mut_slice().iter_mut() {
-                        unsafe { core::ptr::write_volatile(byte, 0) };
-                    }
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    res?;
                 }
                 DmTargetKind::Zero => {}
                 DmTargetKind::Error => {
@@ -324,7 +400,17 @@ impl DmTable {
             cur_sector += chunk_sectors;
             done_sectors += chunk_sectors;
         }
-        Ok(buf.len())
+        Ok(payload.len())
+    }
+
+    fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        let mut pre_enc = self.pre_encrypt_write(sector, buf)?;
+        let res = self
+            .write_sync_preencrypted(sector, pre_enc.as_ref().map_or(buf, |enc| enc.as_slice()));
+        if let Some(ref mut enc) = pre_enc {
+            zeroize_stack(enc.as_mut_slice());
+        }
+        res
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -406,9 +492,24 @@ pub struct DmTargetSpecInfo {
 }
 
 struct DmTableState {
-    active: Option<DmTable>,
-    inactive: Option<DmTable>,
+    active: Option<Arc<DmTable>>,
+    inactive: Option<Arc<DmTable>>,
     suspended: bool,
+    /// True while a live table reload drains old-generation in-flight I/O
+    /// before publishing `inactive` as `active`. Incoming I/O spins briefly
+    /// outside `state.read()` without failing with `Suspended`/`Busy`.
+    draining: bool,
+}
+
+/// RAII guard pinning one in-flight I/O against a specific `DmTable` generation.
+struct DmInflightGuard {
+    table: Arc<DmTable>,
+}
+
+impl Drop for DmInflightGuard {
+    fn drop(&mut self) {
+        self.table.inflight.fetch_sub(1, Ordering::Release);
+    }
 }
 
 struct DmHolderGate {
@@ -422,7 +523,11 @@ pub struct DmDevice {
     name: String,
     minor: Option<u32>,
     state: RwLock<DmTableState>,
-    /// Serializes partial-sector byte RMW writes while pinning one table generation.
+    /// Serializes suspend/resume/live-reload/removal transitions on this device
+    /// outside `GLOBAL_DM_REGISTRY` and outside `state.write()` while draining.
+    transition_lock: Mutex<()>,
+    /// Serializes partial-sector byte RMW writes and final write submission
+    /// without blocking concurrent `Crypt` full-sector encryption.
     rmw_lock: Mutex<()>,
     /// Atomic holder admission and removal gate preventing concurrent open/mount
     /// claims once device removal begins and blocking sector-size changes while mounted.
@@ -430,9 +535,10 @@ pub struct DmDevice {
 }
 
 // ============================================================================
-// IEEE 1619 AES-128-XTS Sector Encryption (pure `no_std`, zero heap alloc)
+// IEEE 1619 AES-128-XTS Sector Encryption (constant-time bitsliced, zero heap)
 // ============================================================================
 
+#[cfg(test)]
 #[rustfmt::skip]
 const AES_SBOX: [u8; 256] = [
     0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
@@ -453,6 +559,7 @@ const AES_SBOX: [u8; 256] = [
     0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
 ];
 
+#[cfg(test)]
 #[rustfmt::skip]
 const AES_INV_SBOX: [u8; 256] = [
     0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
@@ -475,22 +582,183 @@ const AES_INV_SBOX: [u8; 256] = [
 
 const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
-#[inline]
+/// Branchless multiplication by `x` in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1`.
+#[inline(always)]
 fn gf_xtime(a: u8) -> u8 {
-    (a << 1) ^ if (a & 0x80) != 0 { 0x1b } else { 0 }
+    let mask = ((a as i8) >> 7) as u8;
+    (a << 1) ^ (0x1b & mask)
 }
 
-#[inline]
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut p = 0u8;
-    for _ in 0..8 {
-        if (b & 1) != 0 {
-            p ^= a;
+/// Bit-parallel squaring in GF(2^8) across 64 bytes simultaneously (8 bit-planes).
+#[inline(always)]
+fn bs_gf256_sq(a: [u64; 8]) -> [u64; 8] {
+    [
+        a[0] ^ a[4] ^ a[6],
+        a[4] ^ a[6] ^ a[7],
+        a[1] ^ a[5],
+        a[4] ^ a[5] ^ a[6] ^ a[7],
+        a[2] ^ a[4] ^ a[7],
+        a[5] ^ a[6],
+        a[3] ^ a[5],
+        a[6] ^ a[7],
+    ]
+}
+
+/// Bit-parallel multiplication in GF(2^8) across 64 bytes simultaneously.
+#[inline(always)]
+fn bs_gf256_mul(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let mut p = [0u64; 15];
+    let mut i = 0;
+    while i < 8 {
+        let ai = a[i];
+        let mut j = 0;
+        while j < 8 {
+            p[i + j] ^= ai & b[j];
+            j += 1;
         }
-        a = gf_xtime(a);
-        b >>= 1;
+        i += 1;
     }
-    p
+    [
+        p[0] ^ p[8] ^ p[12] ^ p[13],
+        p[1] ^ p[8] ^ p[9] ^ p[12] ^ p[14],
+        p[2] ^ p[9] ^ p[10] ^ p[13],
+        p[3] ^ p[8] ^ p[10] ^ p[11] ^ p[12] ^ p[13] ^ p[14],
+        p[4] ^ p[8] ^ p[9] ^ p[11] ^ p[14],
+        p[5] ^ p[9] ^ p[10] ^ p[12],
+        p[6] ^ p[10] ^ p[11] ^ p[13],
+        p[7] ^ p[11] ^ p[12] ^ p[14],
+    ]
+}
+
+/// Constant-time GF(2^8) multiplicative inverse (`x^254`, with `0 -> 0`) across 64 bytes.
+#[inline(always)]
+fn bs_gf256_inv(x: [u64; 8]) -> [u64; 8] {
+    let x2 = bs_gf256_sq(x);
+    let x3 = bs_gf256_mul(x2, x);
+    let x6 = bs_gf256_sq(x3);
+    let x12 = bs_gf256_sq(x6);
+    let x15 = bs_gf256_mul(x12, x3);
+    let x30 = bs_gf256_sq(x15);
+    let x60 = bs_gf256_sq(x30);
+    let x120 = bs_gf256_sq(x60);
+    let x240 = bs_gf256_sq(x120);
+    let x252 = bs_gf256_mul(x240, x12);
+    bs_gf256_mul(x252, x2)
+}
+
+/// Constant-time bitsliced AES SubBytes across 64 bytes (zero table lookups).
+#[inline(always)]
+fn bs_sub_bytes(x: [u64; 8]) -> [u64; 8] {
+    let y = bs_gf256_inv(x);
+    [
+        !(y[0] ^ y[4] ^ y[5] ^ y[6] ^ y[7]),
+        !(y[1] ^ y[5] ^ y[6] ^ y[7] ^ y[0]),
+        y[2] ^ y[6] ^ y[7] ^ y[0] ^ y[1],
+        y[3] ^ y[7] ^ y[0] ^ y[1] ^ y[2],
+        y[4] ^ y[0] ^ y[1] ^ y[2] ^ y[3],
+        !(y[5] ^ y[1] ^ y[2] ^ y[3] ^ y[4]),
+        !(y[6] ^ y[2] ^ y[3] ^ y[4] ^ y[5]),
+        y[7] ^ y[3] ^ y[4] ^ y[5] ^ y[6],
+    ]
+}
+
+/// Constant-time bitsliced AES InvSubBytes across 64 bytes (zero table lookups).
+#[inline(always)]
+fn bs_inv_sub_bytes(s: [u64; 8]) -> [u64; 8] {
+    let y = [
+        !(s[2] ^ s[5] ^ s[7]),
+        s[3] ^ s[6] ^ s[0],
+        !(s[4] ^ s[7] ^ s[1]),
+        s[5] ^ s[0] ^ s[2],
+        s[6] ^ s[1] ^ s[3],
+        s[7] ^ s[2] ^ s[4],
+        s[0] ^ s[3] ^ s[5],
+        s[1] ^ s[4] ^ s[6],
+    ];
+    bs_gf256_inv(y)
+}
+
+/// Pack 64 bytes (4 AES blocks) into 8 bit-planes (`planes[bit]` bit `lane`).
+#[inline(always)]
+fn bs_pack_64(bytes: &[u8; 64]) -> [u64; 8] {
+    let mut planes = [0u64; 8];
+    let mut lane = 0usize;
+    while lane < 64 {
+        let b = bytes[lane] as u64;
+        planes[0] |= (b & 1) << lane;
+        planes[1] |= ((b >> 1) & 1) << lane;
+        planes[2] |= ((b >> 2) & 1) << lane;
+        planes[3] |= ((b >> 3) & 1) << lane;
+        planes[4] |= ((b >> 4) & 1) << lane;
+        planes[5] |= ((b >> 5) & 1) << lane;
+        planes[6] |= ((b >> 6) & 1) << lane;
+        planes[7] |= ((b >> 7) & 1) << lane;
+        lane += 1;
+    }
+    planes
+}
+
+/// Unpack 8 bit-planes back into 64 bytes (4 AES blocks).
+#[inline(always)]
+fn bs_unpack_64(planes: [u64; 8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut lane = 0usize;
+    while lane < 64 {
+        let b = ((planes[0] >> lane) & 1)
+            | (((planes[1] >> lane) & 1) << 1)
+            | (((planes[2] >> lane) & 1) << 2)
+            | (((planes[3] >> lane) & 1) << 3)
+            | (((planes[4] >> lane) & 1) << 4)
+            | (((planes[5] >> lane) & 1) << 5)
+            | (((planes[6] >> lane) & 1) << 6)
+            | (((planes[7] >> lane) & 1) << 7);
+        out[lane] = b as u8;
+        lane += 1;
+    }
+    out
+}
+
+/// Constant-time AES S-box applied to 4 bytes (used during key expansion).
+#[inline]
+fn ct_sub_word(w: [u8; 4]) -> [u8; 4] {
+    let mut tmp = [0u8; 64];
+    tmp[0..4].copy_from_slice(&w);
+    let out = bs_unpack_64(bs_sub_bytes(bs_pack_64(&tmp)));
+    [out[0], out[1], out[2], out[3]]
+}
+
+#[inline(always)]
+fn mix_columns_block(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let i = c * 4;
+        let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+        let t = a0 ^ a1 ^ a2 ^ a3;
+        s[i] ^= t ^ gf_xtime(a0 ^ a1);
+        s[i + 1] ^= t ^ gf_xtime(a1 ^ a2);
+        s[i + 2] ^= t ^ gf_xtime(a2 ^ a3);
+        s[i + 3] ^= t ^ gf_xtime(a3 ^ a0);
+    }
+}
+
+/// Fast constant-time InvMixColumns using Rijndael xtime pre-processing
+/// (`[5, 0, 4, 0]` followed by regular `MixColumns` = `[14, 11, 13, 9]`).
+#[inline(always)]
+fn inv_mix_columns_block(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let i = c * 4;
+        let (mut a0, mut a1, mut a2, mut a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+        let u = gf_xtime(gf_xtime(a0 ^ a2));
+        let v = gf_xtime(gf_xtime(a1 ^ a3));
+        a0 ^= u;
+        a1 ^= v;
+        a2 ^= u;
+        a3 ^= v;
+        let t = a0 ^ a1 ^ a2 ^ a3;
+        s[i] = a0 ^ t ^ gf_xtime(a0 ^ a1);
+        s[i + 1] = a1 ^ t ^ gf_xtime(a1 ^ a2);
+        s[i + 2] = a2 ^ t ^ gf_xtime(a2 ^ a3);
+        s[i + 3] = a3 ^ t ^ gf_xtime(a3 ^ a0);
+    }
 }
 
 fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
@@ -498,12 +766,8 @@ fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
     rk[0] = *key;
     for r in 1..=10 {
         let prev = rk[r - 1];
-        let mut t = [
-            AES_SBOX[prev[13] as usize] ^ AES_RCON[r - 1],
-            AES_SBOX[prev[14] as usize],
-            AES_SBOX[prev[15] as usize],
-            AES_SBOX[prev[12] as usize],
-        ];
+        let mut t = ct_sub_word([prev[13], prev[14], prev[15], prev[12]]);
+        t[0] ^= AES_RCON[r - 1];
         for i in 0..4 {
             t[i] ^= prev[i];
             rk[r][i] = t[i];
@@ -518,79 +782,186 @@ fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
     rk
 }
 
-fn aes128_encrypt_block(rk: &[[u8; 16]; 11], mut s: [u8; 16]) -> [u8; 16] {
-    for i in 0..16 {
-        s[i] ^= rk[0][i];
-    }
-    for round in 1..=10 {
-        for b in s.iter_mut() {
-            *b = AES_SBOX[*b as usize];
-        }
-        // ShiftRows
-        s = [
-            s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
-            s[1], s[6], s[11],
-        ];
-        if round < 10 {
-            // MixColumns
-            for c in 0..4 {
-                let i = c * 4;
-                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-                let t = a0 ^ a1 ^ a2 ^ a3;
-                s[i] ^= t ^ gf_xtime(a0 ^ a1);
-                s[i + 1] ^= t ^ gf_xtime(a1 ^ a2);
-                s[i + 2] ^= t ^ gf_xtime(a2 ^ a3);
-                s[i + 3] ^= t ^ gf_xtime(a3 ^ a0);
-            }
-        }
-        for i in 0..16 {
-            s[i] ^= rk[round][i];
-        }
-    }
-    s
+/// Constant-time single-block AES-128 encryption (used for XTS initial tweak
+/// and tail blocks when sector size is not a multiple of 64 bytes).
+fn aes128_encrypt_block(rk: &[[u8; 16]; 11], s: [u8; 16]) -> [u8; 16] {
+    let mut blocks = [[0u8; 16]; 4];
+    blocks[0] = s;
+    aes128_encrypt_4blocks(rk, &mut blocks);
+    blocks[0]
 }
 
-fn aes128_decrypt_block(rk: &[[u8; 16]; 11], mut s: [u8; 16]) -> [u8; 16] {
-    for i in 0..16 {
-        s[i] ^= rk[10][i];
+/// Constant-time single-block AES-128 decryption.
+fn aes128_decrypt_block(rk: &[[u8; 16]; 11], s: [u8; 16]) -> [u8; 16] {
+    let mut blocks = [[0u8; 16]; 4];
+    blocks[0] = s;
+    aes128_decrypt_4blocks(rk, &mut blocks);
+    blocks[0]
+}
+
+/// Constant-time 4-block parallel bitsliced AES-128 encryption (64 bytes/call).
+fn aes128_encrypt_4blocks(rk: &[[u8; 16]; 11], blocks: &mut [[u8; 16]; 4]) {
+    for blk in blocks.iter_mut() {
+        for i in 0..16 {
+            blk[i] ^= rk[0][i];
+        }
+    }
+    for round in 1..=10 {
+        let mut flat = [0u8; 64];
+        for b in 0..4 {
+            flat[b * 16..(b + 1) * 16].copy_from_slice(&blocks[b]);
+        }
+        let sub = bs_unpack_64(bs_sub_bytes(bs_pack_64(&flat)));
+        for b in 0..4 {
+            let s = &sub[b * 16..(b + 1) * 16];
+            // ShiftRows
+            let mut st = [
+                s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
+                s[1], s[6], s[11],
+            ];
+            if round < 10 {
+                mix_columns_block(&mut st);
+            }
+            for i in 0..16 {
+                st[i] ^= rk[round][i];
+            }
+            blocks[b] = st;
+        }
+    }
+}
+
+/// Constant-time 4-block parallel bitsliced AES-128 decryption (64 bytes/call).
+fn aes128_decrypt_4blocks(rk: &[[u8; 16]; 11], blocks: &mut [[u8; 16]; 4]) {
+    for blk in blocks.iter_mut() {
+        for i in 0..16 {
+            blk[i] ^= rk[10][i];
+        }
     }
     for round in (0..10).rev() {
-        // InvShiftRows
-        s = [
-            s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
-            s[9], s[6], s[3],
-        ];
-        for b in s.iter_mut() {
-            *b = AES_INV_SBOX[*b as usize];
+        let mut flat = [0u8; 64];
+        for b in 0..4 {
+            let s = &blocks[b];
+            // InvShiftRows
+            let dst = &mut flat[b * 16..(b + 1) * 16];
+            dst.copy_from_slice(&[
+                s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
+                s[9], s[6], s[3],
+            ]);
         }
-        for i in 0..16 {
-            s[i] ^= rk[round][i];
-        }
-        if round > 0 {
-            // InvMixColumns
-            for c in 0..4 {
-                let i = c * 4;
-                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-                s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
-                s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
-                s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
-                s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+        let sub = bs_unpack_64(bs_inv_sub_bytes(bs_pack_64(&flat)));
+        for b in 0..4 {
+            let mut st = [0u8; 16];
+            st.copy_from_slice(&sub[b * 16..(b + 1) * 16]);
+            for i in 0..16 {
+                st[i] ^= rk[round][i];
             }
+            if round > 0 {
+                inv_mix_columns_block(&mut st);
+            }
+            blocks[b] = st;
         }
     }
-    s
+}
+
+/// Pre-expanded AES-128-XTS key schedules cached inside [`DmTable`] and
+/// volatile-zeroized on [`Drop`].
+struct Aes128XtsSchedule {
+    rk1: [[u8; 16]; 11],
+    rk2: [[u8; 16]; 11],
+}
+
+impl Aes128XtsSchedule {
+    fn new(key: &[u8; 32]) -> Self {
+        let mut k1 = [0u8; 16];
+        let mut k2 = [0u8; 16];
+        k1.copy_from_slice(&key[0..16]);
+        k2.copy_from_slice(&key[16..32]);
+        let rk1 = aes128_expand_key(&k1);
+        let rk2 = aes128_expand_key(&k2);
+        zeroize_stack(&mut k1);
+        zeroize_stack(&mut k2);
+        Self { rk1, rk2 }
+    }
+
+    fn crypt_sector(&self, sector_iv: u64, sector_buf: &mut [u8], encrypt: bool) {
+        let mut tweak_in = [0u8; 16];
+        tweak_in[0..8].copy_from_slice(&sector_iv.to_le_bytes());
+        let mut tweak = aes128_encrypt_block(&self.rk2, tweak_in);
+
+        let mut chunks = sector_buf.chunks_exact_mut(64);
+        for chunk64 in &mut chunks {
+            let mut tweaks = [[0u8; 16]; 4];
+            let mut blocks = [[0u8; 16]; 4];
+            for b in 0..4 {
+                tweaks[b] = tweak;
+                let off = b * 16;
+                for i in 0..16 {
+                    blocks[b][i] = chunk64[off + i] ^ tweaks[b][i];
+                }
+                xts_mul_alpha(&mut tweak);
+            }
+            if encrypt {
+                aes128_encrypt_4blocks(&self.rk1, &mut blocks);
+            } else {
+                aes128_decrypt_4blocks(&self.rk1, &mut blocks);
+            }
+            for b in 0..4 {
+                let off = b * 16;
+                for i in 0..16 {
+                    chunk64[off + i] = blocks[b][i] ^ tweaks[b][i];
+                }
+            }
+        }
+
+        for chunk16 in chunks.into_remainder().chunks_exact_mut(16) {
+            let mut blk = [0u8; 16];
+            for i in 0..16 {
+                blk[i] = chunk16[i] ^ tweak[i];
+            }
+            blk = if encrypt {
+                aes128_encrypt_block(&self.rk1, blk)
+            } else {
+                aes128_decrypt_block(&self.rk1, blk)
+            };
+            for i in 0..16 {
+                chunk16[i] = blk[i] ^ tweak[i];
+            }
+            xts_mul_alpha(&mut tweak);
+        }
+
+        zeroize_stack(&mut tweak);
+    }
+
+    #[inline]
+    fn encrypt_sector(&self, sector_iv: u64, sector_buf: &mut [u8]) {
+        self.crypt_sector(sector_iv, sector_buf, true);
+    }
+
+    #[inline]
+    fn decrypt_sector(&self, sector_iv: u64, sector_buf: &mut [u8]) {
+        self.crypt_sector(sector_iv, sector_buf, false);
+    }
+}
+
+impl Drop for Aes128XtsSchedule {
+    fn drop(&mut self) {
+        for round in self.rk1.iter_mut() {
+            zeroize_stack(round);
+        }
+        for round in self.rk2.iter_mut() {
+            zeroize_stack(round);
+        }
+    }
 }
 
 #[inline]
 fn xts_mul_alpha(t: &mut [u8; 16]) {
-    let carry = (t[15] >> 7) & 1;
+    let carry = ((t[15] as i8) >> 7) as u8;
     for i in (1..16).rev() {
         t[i] = (t[i] << 1) | (t[i - 1] >> 7);
     }
     t[0] <<= 1;
-    if carry != 0 {
-        t[0] ^= 0x87;
-    }
+    t[0] ^= 0x87 & carry;
 }
 
 #[inline]
@@ -602,42 +973,8 @@ fn zeroize_stack(buf: &mut [u8]) {
 }
 
 fn xts_crypt_sector(key: &[u8; 32], sector_iv: u64, sector_buf: &mut [u8], encrypt: bool) {
-    let mut k1 = [0u8; 16];
-    let mut k2 = [0u8; 16];
-    k1.copy_from_slice(&key[0..16]);
-    k2.copy_from_slice(&key[16..32]);
-    let mut rk1 = aes128_expand_key(&k1);
-    let mut rk2 = aes128_expand_key(&k2);
-    zeroize_stack(&mut k1);
-    zeroize_stack(&mut k2);
-
-    let mut tweak_in = [0u8; 16];
-    tweak_in[0..8].copy_from_slice(&sector_iv.to_le_bytes());
-    let mut tweak = aes128_encrypt_block(&rk2, tweak_in);
-
-    for chunk in sector_buf.chunks_exact_mut(16) {
-        let mut blk = [0u8; 16];
-        for i in 0..16 {
-            blk[i] = chunk[i] ^ tweak[i];
-        }
-        blk = if encrypt {
-            aes128_encrypt_block(&rk1, blk)
-        } else {
-            aes128_decrypt_block(&rk1, blk)
-        };
-        for i in 0..16 {
-            chunk[i] = blk[i] ^ tweak[i];
-        }
-        xts_mul_alpha(&mut tweak);
-    }
-
-    zeroize_stack(&mut tweak);
-    for round in rk1.iter_mut() {
-        zeroize_stack(round);
-    }
-    for round in rk2.iter_mut() {
-        zeroize_stack(round);
-    }
+    let sched = Aes128XtsSchedule::new(key);
+    sched.crypt_sector(sector_iv, sector_buf, encrypt);
 }
 
 /// Encrypt one disk sector in-place using IEEE 1619 AES-128-XTS (`key[0..16]` =
@@ -676,7 +1013,9 @@ impl DmDevice {
                 active: None,
                 inactive: None,
                 suspended: false,
+                draining: false,
             }),
+            transition_lock: Mutex::new(()),
             rmw_lock: Mutex::new(()),
             holder_gate: Mutex::new(DmHolderGate {
                 open_holders: 0,
@@ -705,7 +1044,9 @@ impl DmDevice {
                 active: None,
                 inactive: None,
                 suspended: false,
+                draining: false,
             }),
+            transition_lock: Mutex::new(()),
             rmw_lock: Mutex::new(()),
             holder_gate: Mutex::new(DmHolderGate {
                 open_holders: 0,
@@ -743,7 +1084,9 @@ impl DmDevice {
                 active: Some(table),
                 inactive: None,
                 suspended: false,
+                draining: false,
             }),
+            transition_lock: Mutex::new(()),
             rmw_lock: Mutex::new(()),
             holder_gate: Mutex::new(DmHolderGate {
                 open_holders: 0,
@@ -801,6 +1144,7 @@ impl DmDevice {
     /// Atomically close holder admission and mark this device as removing when
     /// zero open and mount holders exist.
     pub fn try_begin_removal(&self) -> Result<(), BlockError> {
+        let _trans = self.transition_lock.lock();
         let mut g = self.holder_gate.lock();
         if g.removing || g.open_holders > 0 || g.mount_holders > 0 {
             return Err(BlockError::Busy);
@@ -808,10 +1152,16 @@ impl DmDevice {
         g.removing = true;
         drop(g);
         // Drop active and staged tables immediately so backing partition holders
-        // are released even if a file-handle cache still pins the `Arc<DmDevice>`.
-        let mut st = self.state.write();
-        st.active = None;
-        st.inactive = None;
+        // are released even if a file-handle cache still pins the `Arc<DmDevice>`,
+        // draining any in-flight I/O outside `state.write()`.
+        let old_active = {
+            let mut st = self.state.write();
+            st.inactive = None;
+            st.active.take()
+        };
+        if let Some(old) = old_active {
+            Self::drain_table_inflight(&old);
+        }
         Ok(())
     }
 
@@ -918,30 +1268,146 @@ impl DmDevice {
         self.state.read().inactive.as_ref().map(|t| t.sector_size)
     }
 
-    /// Suspend (`suspend = true`) or resume (`suspend = false`, atomically activating
-    /// any staged `inactive` table after draining in-flight I/O via the write lock).
-    /// Rejects incompatible sector-size promotion while a mounted filesystem holds the device.
+    #[inline]
+    fn drain_table_inflight(table: &DmTable) {
+        while table.inflight.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Snapshot the current active table without incrementing `inflight`
+    /// (used for lock-free pre-encryption prior to write submission).
+    fn snapshot_active_table(&self) -> Result<Arc<DmTable>, BlockError> {
+        loop {
+            let st = self.state.read();
+            if st.suspended {
+                return Err(BlockError::Suspended);
+            }
+            if st.draining {
+                drop(st);
+                core::hint::spin_loop();
+                continue;
+            }
+            let table = Arc::clone(st.active.as_ref().ok_or(BlockError::Offline)?);
+            return Ok(table);
+        }
+    }
+
+    /// Pin the active table generation and increment its in-flight counter
+    /// under a short `state.read()`, releasing the lock before backing I/O.
+    fn begin_io(&self) -> Result<DmInflightGuard, BlockError> {
+        loop {
+            let st = self.state.read();
+            if st.suspended {
+                return Err(BlockError::Suspended);
+            }
+            if st.draining {
+                drop(st);
+                core::hint::spin_loop();
+                continue;
+            }
+            let table = Arc::clone(st.active.as_ref().ok_or(BlockError::Offline)?);
+            table.inflight.fetch_add(1, Ordering::AcqRel);
+            return Ok(DmInflightGuard { table });
+        }
+    }
+
+    /// Suspend (`suspend = true`) or resume / atomically reload (`suspend = false`).
+    ///
+    /// - `suspend = true` is rejected with `BlockError::Busy` while any mounted
+    ///   filesystem holds the device (`mount_holders > 0`), preventing a
+    ///   suspended window from failing ext2 metadata/journal I/O.
+    /// - In-flight I/O on the previous table generation drains via per-table
+    ///   `inflight` counters OUTSIDE `state.write()` so continuous readers
+    ///   cannot starve suspend or reload.
+    /// - `suspend = false` with a staged `inactive` table atomically drains
+    ///   old-generation in-flight I/O (briefly holding new I/O in `draining`
+    ///   without returning `Suspended`/`Busy`) and swaps `inactive` -> `active`.
     pub fn set_suspended(&self, suspend: bool) -> Result<(), BlockError> {
-        let mut st = self.state.write();
+        let _trans = self.transition_lock.lock();
         if suspend {
-            st.suspended = true;
+            let old_active = {
+                let mut st = self.state.write();
+                let gate = self.holder_gate.lock();
+                if gate.removing {
+                    return Err(BlockError::NotFound);
+                }
+                if gate.mount_holders > 0 {
+                    return Err(BlockError::Busy);
+                }
+                drop(gate);
+                st.suspended = true;
+                st.active.clone()
+            };
+            if let Some(old) = old_active {
+                Self::drain_table_inflight(&old);
+            }
             return Ok(());
         }
-        if let Some(ref next_table) = st.inactive {
-            let cur_ssz = st
-                .active
-                .as_ref()
-                .map(|t| t.sector_size)
-                .unwrap_or(DEFAULT_SECTOR_SIZE);
-            if next_table.sector_size != cur_ssz && self.holder_gate.lock().mount_holders > 0 {
-                return Err(BlockError::Busy);
+
+        // Resume or live atomic reload.
+        let drain_target = {
+            let mut st = self.state.write();
+            let gate = self.holder_gate.lock();
+            if gate.removing {
+                return Err(BlockError::NotFound);
             }
+            let mount_holders = gate.mount_holders;
+            drop(gate);
+
+            if let Some(ref next_table) = st.inactive {
+                let cur_ssz = st
+                    .active
+                    .as_ref()
+                    .map(|t| t.sector_size)
+                    .unwrap_or(DEFAULT_SECTOR_SIZE);
+                if next_table.sector_size != cur_ssz && mount_holders > 0 {
+                    return Err(BlockError::Busy);
+                }
+                if st.suspended {
+                    let old = st.active.clone();
+                    if let Some(next_table) = st.inactive.take() {
+                        st.active = Some(next_table);
+                    }
+                    st.suspended = false;
+                    // Already drained during suspend; wait defensively outside lock if needed.
+                    drop(st);
+                    if let Some(old_table) = old {
+                        Self::drain_table_inflight(&old_table);
+                    }
+                    return Ok(());
+                }
+                // Live atomic reload without a suspended window visible to I/O.
+                st.draining = true;
+                st.active.clone()
+            } else {
+                st.suspended = false;
+                return Ok(());
+            }
+        };
+
+        if let Some(old_table) = drain_target {
+            Self::drain_table_inflight(&old_table);
         }
+
+        let mut st = self.state.write();
         if let Some(next_table) = st.inactive.take() {
             st.active = Some(next_table);
         }
+        st.draining = false;
         st.suspended = false;
         Ok(())
+    }
+
+    /// Atomically drain in-flight I/O and promote any staged `inactive` table
+    /// to `active` without exposing a suspended window to concurrent I/O.
+    pub fn reload_inactive_table(&self) -> Result<(), BlockError> {
+        self.set_suspended(false)
+    }
+
+    /// Clear any staged `inactive` table (used on registry re-validation rollback).
+    fn clear_inactive_table(&self) {
+        self.state.write().inactive = None;
     }
 
     fn snapshot_counts(&self) -> (u32, u32, bool, bool) {
@@ -1005,31 +1471,50 @@ impl BlockDevice for DmDevice {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-        let st = self.state.read();
-        if st.suspended {
-            return Err(BlockError::Busy);
-        }
-        let table = st.active.as_ref().ok_or(BlockError::Offline)?;
-        table.read_sync(sector, buf)
+        let guard = self.begin_io()?;
+        guard.table.read_sync(sector, buf)
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
-        let _rmw = self.rmw_lock.lock();
-        let st = self.state.read();
-        if st.suspended {
-            return Err(BlockError::Busy);
+        loop {
+            // Snapshot active table under a short read lock and pre-encrypt
+            // any `Crypt` segments completely outside `rmw_lock` and `state.read()`.
+            let table = self.snapshot_active_table()?;
+            let mut pre_enc = table.pre_encrypt_write(sector, buf)?;
+
+            let _rmw = self.rmw_lock.lock();
+            let guard = match self.begin_io() {
+                Ok(g) => g,
+                Err(e) => {
+                    if let Some(ref mut enc) = pre_enc {
+                        zeroize_stack(enc.as_mut_slice());
+                    }
+                    return Err(e);
+                }
+            };
+            if !Arc::ptr_eq(&guard.table, &table) {
+                drop(guard);
+                drop(_rmw);
+                if let Some(ref mut enc) = pre_enc {
+                    zeroize_stack(enc.as_mut_slice());
+                }
+                continue;
+            }
+            let res = guard.table.write_sync_preencrypted(
+                sector,
+                pre_enc.as_ref().map_or(buf, |enc| enc.as_slice()),
+            );
+            if let Some(ref mut enc) = pre_enc {
+                zeroize_stack(enc.as_mut_slice());
+            }
+            return res;
         }
-        let table = st.active.as_ref().ok_or(BlockError::Offline)?;
-        table.write_sync(sector, buf)
     }
 
     fn read_bytes_at(&self, offset: u64, buf: &mut [u8]) -> Option<Result<usize, BlockError>> {
         let res = (|| -> Result<usize, BlockError> {
-            let st = self.state.read();
-            if st.suspended {
-                return Err(BlockError::Busy);
-            }
-            let table = st.active.as_ref().ok_or(BlockError::Offline)?;
+            let guard = self.begin_io()?;
+            let table = &guard.table;
             let sector_size = u64::from(table.sector_size);
             let capacity_bytes = table
                 .total_sectors
@@ -1086,11 +1571,8 @@ impl BlockDevice for DmDevice {
     fn write_bytes_at(&self, offset: u64, data: &[u8]) -> Option<Result<usize, BlockError>> {
         let res = (|| -> Result<usize, BlockError> {
             let _rmw = self.rmw_lock.lock();
-            let st = self.state.read();
-            if st.suspended {
-                return Err(BlockError::Busy);
-            }
-            let table = st.active.as_ref().ok_or(BlockError::Offline)?;
+            let guard = self.begin_io()?;
+            let table = &guard.table;
             if table.read_only {
                 return Err(BlockError::ReadOnly);
             }
@@ -1151,12 +1633,8 @@ impl BlockDevice for DmDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        let st = self.state.read();
-        if st.suspended {
-            return Err(BlockError::Busy);
-        }
-        let table = st.active.as_ref().ok_or(BlockError::Offline)?;
-        table.flush()
+        let guard = self.begin_io()?;
+        guard.table.flush()
     }
 
     fn durability(&self) -> DurabilityGuarantee {
@@ -1203,28 +1681,27 @@ impl BlockDevice for DmDevice {
             }
         }
 
-        // Hold `rmw_lock` on Write BIOs (same lock order as `write_bytes_at`:
-        // `rmw_lock` -> `state.read()`) so full-sector BIO writes serialize with
-        // partial-sector read-modify-write updates; hold ONE table read lock
-        // across the entire multi-vector bio so suspend/resume drains atomically.
-        // Both guards live strictly inside `result` so all driver locks are
-        // released BEFORE invoking `bio.complete(result)`.
-        let result = {
-            let _rmw = matches!(bio.op, BioOp::Write).then(|| self.rmw_lock.lock());
-            let st = self.state.read();
-            if st.suspended {
-                Err(BlockError::Busy)
-            } else if let Some(table) = st.active.as_ref() {
-                let ssz = table.sector_size as usize;
-                // Pre-validate every BIO vector and sector span before executing
-                // any I/O so malformed trailing vectors never leave partial writes.
-                let precheck = (|| -> Result<(), BlockError> {
-                    if matches!(bio.op, BioOp::Read | BioOp::Write) {
+        // Execute BIO outside `state.read()` via `DmInflightGuard` so suspend /
+        // live reload drains cleanly without `RwLock` starvation; for `Write`
+        // BIOs, pre-encrypt `Crypt` segments outside `rmw_lock` and re-verify
+        // the active table pointer before submitting under `rmw_lock`.
+        let result = match bio.op {
+            BioOp::Flush => match self.begin_io() {
+                Ok(guard) => guard.table.flush().map(|()| 0),
+                Err(e) => Err(e),
+            },
+            BioOp::Discard => match self.begin_io() {
+                Ok(_) => Err(BlockError::NotSupported),
+                Err(e) => Err(e),
+            },
+            BioOp::Read => match self.begin_io() {
+                Err(e) => Err(e),
+                Ok(guard) => {
+                    let table = &guard.table;
+                    let ssz = table.sector_size as usize;
+                    let precheck = (|| -> Result<(), BlockError> {
                         if bio.vecs.is_empty() {
                             return Err(BlockError::Invalid);
-                        }
-                        if matches!(bio.op, BioOp::Write) && table.read_only {
-                            return Err(BlockError::ReadOnly);
                         }
                         let mut check_sector = bio.sector;
                         let mut total_bytes = 0usize;
@@ -1245,90 +1722,172 @@ impl BlockDevice for DmDevice {
                             check_sector = end_sector;
                         }
                         let _ = total_bytes;
+                        Ok(())
+                    })();
+                    if let Err(e) = precheck {
+                        Err(e)
+                    } else {
+                        let mut cur_sector = bio.sector;
+                        let mut total = 0usize;
+                        let mut err = None;
+                        for vec in bio.vecs.as_mut_slice().iter_mut() {
+                            let len = vec.len();
+                            match table.read_sync(cur_sector, vec.as_mut_slice()) {
+                                Ok(n) => {
+                                    total = match total.checked_add(n) {
+                                        Some(v) => v,
+                                        None => {
+                                            err = Some(BlockError::TooLarge);
+                                            break;
+                                        }
+                                    };
+                                    cur_sector = match cur_sector.checked_add((len / ssz) as u64) {
+                                        Some(s) => s,
+                                        None => {
+                                            err = Some(BlockError::Invalid);
+                                            break;
+                                        }
+                                    };
+                                }
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok(total),
+                        }
                     }
+                }
+            },
+            BioOp::Write => loop {
+                let table = match self.snapshot_active_table() {
+                    Ok(t) => t,
+                    Err(e) => break Err(e),
+                };
+                let ssz = table.sector_size as usize;
+                let precheck = (|| -> Result<(), BlockError> {
+                    if bio.vecs.is_empty() {
+                        return Err(BlockError::Invalid);
+                    }
+                    if table.read_only {
+                        return Err(BlockError::ReadOnly);
+                    }
+                    let mut check_sector = bio.sector;
+                    let mut total_bytes = 0usize;
+                    for v in bio.vecs.as_slice().iter() {
+                        let len = v.len();
+                        if len == 0 || (len % ssz) != 0 {
+                            return Err(BlockError::Invalid);
+                        }
+                        total_bytes = total_bytes.checked_add(len).ok_or(BlockError::TooLarge)?;
+                        let sectors = (len / ssz) as u64;
+                        let end_sector = check_sector
+                            .checked_add(sectors)
+                            .ok_or(BlockError::Invalid)?;
+                        if end_sector > table.total_sectors {
+                            return Err(BlockError::Invalid);
+                        }
+                        check_sector = end_sector;
+                    }
+                    let _ = total_bytes;
                     Ok(())
                 })();
                 if let Err(e) = precheck {
-                    Err(e)
-                } else {
-                    match bio.op {
-                        BioOp::Flush => table.flush().map(|()| 0),
-                        BioOp::Read => {
-                            let mut cur_sector = bio.sector;
-                            let mut total = 0usize;
-                            let mut err = None;
-                            for vec in bio.vecs.as_mut_slice().iter_mut() {
-                                let len = vec.len();
-                                match table.read_sync(cur_sector, vec.as_mut_slice()) {
-                                    Ok(n) => {
-                                        total = match total.checked_add(n) {
-                                            Some(v) => v,
-                                            None => {
-                                                err = Some(BlockError::TooLarge);
-                                                break;
-                                            }
-                                        };
-                                        cur_sector =
-                                            match cur_sector.checked_add((len / ssz) as u64) {
-                                                Some(s) => s,
-                                                None => {
-                                                    err = Some(BlockError::Invalid);
-                                                    break;
-                                                }
-                                            };
-                                    }
-                                    Err(e) => {
-                                        err = Some(e);
-                                        break;
-                                    }
-                                }
-                            }
-                            match err {
-                                Some(e) => Err(e),
-                                None => Ok(total),
+                    break Err(e);
+                }
+
+                // Pre-encrypt every BIO vector outside `rmw_lock`.
+                let mut encrypted_vecs: Vec<Option<AdmittedVec<u8>>> = Vec::new();
+                if encrypted_vecs.try_reserve_exact(bio.vecs.len()).is_err() {
+                    break Err(BlockError::NoMem);
+                }
+                let mut enc_err = None;
+                let mut enc_sector = bio.sector;
+                for vec in bio.vecs.as_slice().iter() {
+                    let len = vec.len();
+                    match table.pre_encrypt_write(enc_sector, vec.as_slice()) {
+                        Ok(opt) => encrypted_vecs.push(opt),
+                        Err(e) => {
+                            enc_err = Some(e);
+                            break;
+                        }
+                    }
+                    enc_sector += (len / ssz) as u64;
+                }
+                if let Some(e) = enc_err {
+                    for opt in encrypted_vecs.iter_mut() {
+                        if let Some(ref mut enc) = opt {
+                            zeroize_stack(enc.as_mut_slice());
+                        }
+                    }
+                    break Err(e);
+                }
+
+                let _rmw = self.rmw_lock.lock();
+                let guard = match self.begin_io() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        for opt in encrypted_vecs.iter_mut() {
+                            if let Some(ref mut enc) = opt {
+                                zeroize_stack(enc.as_mut_slice());
                             }
                         }
-                        BioOp::Write => {
-                            let mut cur_sector = bio.sector;
-                            let mut total = 0usize;
-                            let mut err = None;
-                            for vec in bio.vecs.as_slice().iter() {
-                                let len = vec.len();
-                                match table.write_sync(cur_sector, vec.as_slice()) {
-                                    Ok(n) => {
-                                        total = match total.checked_add(n) {
-                                            Some(v) => v,
-                                            None => {
-                                                err = Some(BlockError::TooLarge);
-                                                break;
-                                            }
-                                        };
-                                        cur_sector =
-                                            match cur_sector.checked_add((len / ssz) as u64) {
-                                                Some(s) => s,
-                                                None => {
-                                                    err = Some(BlockError::Invalid);
-                                                    break;
-                                                }
-                                            };
-                                    }
-                                    Err(e) => {
-                                        err = Some(e);
-                                        break;
-                                    }
-                                }
-                            }
-                            match err {
-                                Some(e) => Err(e),
-                                None => Ok(total),
-                            }
+                        break Err(e);
+                    }
+                };
+                if !Arc::ptr_eq(&guard.table, &table) {
+                    drop(guard);
+                    drop(_rmw);
+                    for opt in encrypted_vecs.iter_mut() {
+                        if let Some(ref mut enc) = opt {
+                            zeroize_stack(enc.as_mut_slice());
                         }
-                        BioOp::Discard => Err(BlockError::NotSupported),
+                    }
+                    continue;
+                }
+
+                let mut cur_sector = bio.sector;
+                let mut total = 0usize;
+                let mut err = None;
+                for (vec, enc_opt) in bio.vecs.as_slice().iter().zip(encrypted_vecs.iter()) {
+                    let len = vec.len();
+                    let payload = enc_opt.as_ref().map_or(vec.as_slice(), |e| e.as_slice());
+                    match guard.table.write_sync_preencrypted(cur_sector, payload) {
+                        Ok(n) => {
+                            total = match total.checked_add(n) {
+                                Some(v) => v,
+                                None => {
+                                    err = Some(BlockError::TooLarge);
+                                    break;
+                                }
+                            };
+                            cur_sector = match cur_sector.checked_add((len / ssz) as u64) {
+                                Some(s) => s,
+                                None => {
+                                    err = Some(BlockError::Invalid);
+                                    break;
+                                }
+                            };
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
                     }
                 }
-            } else {
-                Err(BlockError::Offline)
-            }
+                for opt in encrypted_vecs.iter_mut() {
+                    if let Some(ref mut enc) = opt {
+                        zeroize_stack(enc.as_mut_slice());
+                    }
+                }
+                break match err {
+                    Some(e) => Err(e),
+                    None => Ok(total),
+                };
+            },
         };
         bio.complete(result);
         Ok(())
@@ -1605,6 +2164,106 @@ impl Default for DmControlRegistry {
 /// Global device-mapper control registry backing `/dev/mapper/control`.
 pub static GLOBAL_DM_REGISTRY: Mutex<DmControlRegistry> = Mutex::new(DmControlRegistry::new());
 
+/// Stage an inactive table on `name` while releasing [`GLOBAL_DM_REGISTRY`]
+/// across table validation, AES key expansion, and device state publication so
+/// concurrent DM queries/mounts on other devices never block.
+pub fn registry_load_table(
+    name: &str,
+    sector_size: u32,
+    read_only: bool,
+    entries: Vec<DmTableEntry>,
+) -> Result<DmSlotInfo, BlockError> {
+    let (device, dev_name) = {
+        let reg = GLOBAL_DM_REGISTRY.lock();
+        for entry in &entries {
+            if let DmTargetKind::Linear { target, .. } | DmTargetKind::Crypt { target, .. } =
+                &entry.kind
+            {
+                if let Some(backing_dm) = target.as_dm_device() {
+                    let registered = reg.slots.iter().any(|s| {
+                        core::ptr::eq(Arc::as_ptr(&s.device), backing_dm as *const DmDevice)
+                    });
+                    if !registered || backing_dm.is_removing() {
+                        return Err(BlockError::NotFound);
+                    }
+                }
+            }
+        }
+        let slot = reg
+            .slots
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or(BlockError::NotFound)?;
+        let cur_ssz = slot.device.sector_size();
+        if sector_size != cur_ssz
+            && (reg.has_dependent(&slot.dev_name) || slot.device.has_mount_holders())
+        {
+            return Err(BlockError::Busy);
+        }
+        (Arc::clone(&slot.device), slot.dev_name.clone())
+    };
+
+    device.stage_inactive_table(sector_size, read_only, entries)?;
+
+    // Re-check registration, removing flag, dependent sector-size compatibility,
+    // and mount holders under the registry lock after staging.
+    let reg = GLOBAL_DM_REGISTRY.lock();
+    let Some(slot) = reg
+        .slots
+        .iter()
+        .find(|s| s.name == name && Arc::ptr_eq(&s.device, &device))
+    else {
+        device.clear_inactive_table();
+        return Err(BlockError::NotFound);
+    };
+    if device.is_removing() {
+        device.clear_inactive_table();
+        return Err(BlockError::NotFound);
+    }
+    if sector_size != device.sector_size()
+        && (reg.has_dependent(&dev_name) || device.has_mount_holders())
+    {
+        device.clear_inactive_table();
+        return Err(BlockError::Busy);
+    }
+    Ok(slot.info())
+}
+
+/// Suspend or resume/atomically-reload `name` while releasing
+/// [`GLOBAL_DM_REGISTRY`] before draining in-flight I/O so other DM devices
+/// and mount/open paths stay responsive during the drain.
+pub fn registry_set_suspended(name: &str, suspended: bool) -> Result<DmSlotInfo, BlockError> {
+    let device = {
+        let reg = GLOBAL_DM_REGISTRY.lock();
+        let slot = reg
+            .slots
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or(BlockError::NotFound)?;
+        if !suspended {
+            if let Some(new_ssz) = slot.device.inactive_sector_size() {
+                if new_ssz != slot.device.sector_size() && reg.has_dependent(&slot.dev_name) {
+                    return Err(BlockError::Busy);
+                }
+            }
+        }
+        Arc::clone(&slot.device)
+    };
+
+    device.set_suspended(suspended)?;
+
+    let reg = GLOBAL_DM_REGISTRY.lock();
+    let slot = reg
+        .slots
+        .iter()
+        .find(|s| s.name == name && Arc::ptr_eq(&s.device, &device))
+        .ok_or(BlockError::NotFound)?;
+    if device.is_removing() {
+        return Err(BlockError::NotFound);
+    }
+    Ok(slot.info())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1766,9 +2425,12 @@ mod tests {
         dm.read_sync(1, &mut still_active)
             .expect("active before resume");
         assert_eq!(still_active, plain);
-        dm.set_suspended(true);
-        assert_eq!(dm.read_sync(1, &mut still_active), Err(BlockError::Busy));
-        dm.set_suspended(false);
+        dm.set_suspended(true).expect("suspend unmounted dm");
+        assert_eq!(
+            dm.read_sync(1, &mut still_active),
+            Err(BlockError::Suspended)
+        );
+        dm.set_suspended(false).expect("resume dm");
         // Same Arc<DmDevice> now serves the atomically swapped Zero table.
         dm.read_sync(1, &mut still_active)
             .expect("new table after resume");
@@ -1809,5 +2471,303 @@ mod tests {
         assert_eq!(c1, p1);
         assert_eq!(c2, p2);
         assert_eq!(c_other_sector, p1);
+    }
+
+    #[test]
+    fn block4_suspend_drains_without_rwlock_starvation_or_blocking_other_dm_status() {
+        extern crate std;
+        use core::sync::atomic::AtomicBool;
+        use std::sync::Barrier;
+        use std::thread;
+
+        struct GatedBlockDev {
+            name: String,
+            entered_read: AtomicBool,
+            release_read: AtomicBool,
+        }
+
+        impl BlockDevice for GatedBlockDev {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn capacity_sectors(&self) -> u64 {
+                8
+            }
+            fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+                bio.complete(Ok(0));
+                Ok(())
+            }
+            fn read_sync(&self, _sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+                self.entered_read.store(true, Ordering::Release);
+                while !self.release_read.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                buf.fill(0x3C);
+                Ok(buf.len())
+            }
+            fn write_sync(&self, _sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+                Ok(buf.len())
+            }
+            fn flush(&self) -> Result<(), BlockError> {
+                Ok(())
+            }
+        }
+
+        let gated = Arc::new(GatedBlockDev {
+            name: String::from("gated0"),
+            entered_read: AtomicBool::new(false),
+            release_read: AtomicBool::new(false),
+        });
+        let other_backing = MemBlockDev::new("other0", 8);
+
+        let name_a = "block4-test-a";
+        let name_b = "block4-test-b";
+        let dm_a = {
+            let mut reg = GLOBAL_DM_REGISTRY.lock();
+            let _ = reg.remove(name_a);
+            let _ = reg.remove(name_b);
+            let (_, dev_a) = reg.create(name_a).expect("create dm a");
+            let (_, _dev_b) = reg.create(name_b).expect("create dm b");
+            dev_a
+        };
+
+        registry_load_table(
+            name_a,
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: DmTargetKind::Linear {
+                    target: gated.clone(),
+                    start_sector: 0,
+                },
+            }],
+        )
+        .expect("load dm a");
+        registry_set_suspended(name_a, false).expect("activate dm a");
+
+        registry_load_table(
+            name_b,
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: DmTargetKind::Linear {
+                    target: other_backing,
+                    start_sector: 0,
+                },
+            }],
+        )
+        .expect("load dm b");
+        registry_set_suspended(name_b, false).expect("activate dm b");
+
+        let stop_readers = Arc::new(AtomicBool::new(false));
+        let suspend_started = Arc::new(Barrier::new(2));
+        let dm_a_r1 = Arc::clone(&dm_a);
+        let dm_a_r2 = Arc::clone(&dm_a);
+        let stop1 = Arc::clone(&stop_readers);
+        let stop2 = Arc::clone(&stop_readers);
+
+        thread::scope(|scope| {
+            // Two continuous readers on dm-a.
+            scope.spawn(move || {
+                let mut buf = [0u8; 512];
+                while !stop1.load(Ordering::Acquire) {
+                    let _ = dm_a_r1.read_sync(0, &mut buf);
+                }
+            });
+            scope.spawn(move || {
+                let mut buf = [0u8; 512];
+                while !stop2.load(Ordering::Acquire) {
+                    let _ = dm_a_r2.read_sync(0, &mut buf);
+                }
+            });
+
+            // Wait until at least one reader is blocked inside the backing device.
+            while !gated.entered_read.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+
+            // Start suspending dm-a while readers are active and blocked.
+            let bar = Arc::clone(&suspend_started);
+            let susp_handle = scope.spawn(move || {
+                bar.wait();
+                registry_set_suspended(name_a, true).expect("suspend dm a")
+            });
+            suspend_started.wait();
+
+            // Wait until dm-a's suspended bit is published (meaning suspend
+            // passed `state.write()` and is draining outside `GLOBAL_DM_REGISTRY`).
+            while !dm_a.state.read().suspended {
+                core::hint::spin_loop();
+            }
+
+            // Querying another DM device must succeed immediately while dm-a is draining.
+            let info_b = GLOBAL_DM_REGISTRY
+                .lock()
+                .status(name_b)
+                .expect("status dm b while dm a draining");
+            assert_eq!(info_b.name, name_b);
+            assert!(!info_b.suspended);
+
+            // Release the blocked backing read: suspend must complete promptly
+            // despite continuous readers, without starving on `state` RwLock.
+            gated.release_read.store(true, Ordering::Release);
+            let info_a = susp_handle.join().expect("suspend thread join");
+            assert!(info_a.suspended);
+
+            stop_readers.store(true, Ordering::Release);
+        });
+
+        let mut buf = [0u8; 512];
+        assert_eq!(dm_a.read_sync(0, &mut buf), Err(BlockError::Suspended));
+
+        let mut reg = GLOBAL_DM_REGISTRY.lock();
+        let _ = reg.remove(name_a);
+        let _ = reg.remove(name_b);
+    }
+
+    #[test]
+    fn block5_mounted_dm_rejects_suspend_and_allows_live_reload_without_io_errors() {
+        let backing_old = MemBlockDev::new("old0", 8);
+        let backing_new = MemBlockDev::new("new0", 8);
+        backing_old.write_sync(0, &[0x11u8; 512]).unwrap();
+        backing_new.write_sync(0, &[0x22u8; 512]).unwrap();
+
+        let dm = DmDevice::try_new(
+            "dm-mounted",
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: DmTargetKind::Linear {
+                    target: backing_old,
+                    start_sector: 0,
+                },
+            }],
+        )
+        .expect("create mounted dm");
+
+        dm.try_acquire_mount_holder().expect("acquire mount holder");
+        // Mounted DM refuses separate suspend so ext2 cannot be poisoned.
+        assert_eq!(dm.set_suspended(true), Err(BlockError::Busy));
+
+        // Live atomic reload succeeds while mounted without exposing a suspended window.
+        dm.stage_inactive_table(
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: DmTargetKind::Linear {
+                    target: backing_new,
+                    start_sector: 0,
+                },
+            }],
+        )
+        .expect("stage replacement table");
+
+        dm.reload_inactive_table().expect("live reload");
+
+        let mut buf = [0u8; 512];
+        dm.read_sync(0, &mut buf).expect("read after live reload");
+        assert!(buf.iter().all(|&b| b == 0x22));
+
+        dm.release_mount_holder();
+    }
+
+    #[test]
+    fn block7_bitsliced_sbox_and_ieee1619_aes128_xts_vectors() {
+        // 1) Exhaustive 0..=255 oracle: bitsliced SubBytes & InvSubBytes match
+        //    the FIPS 197 reference S-box / InvS-box tables on every input.
+        for chunk_start in (0..256).step_by(64) {
+            let mut input = [0u8; 64];
+            for i in 0..64 {
+                input[i] = (chunk_start + i) as u8;
+            }
+            let forward = bs_unpack_64(bs_sub_bytes(bs_pack_64(&input)));
+            for i in 0..64 {
+                assert_eq!(
+                    forward[i],
+                    AES_SBOX[chunk_start + i],
+                    "SubBytes mismatch at {}",
+                    chunk_start + i
+                );
+            }
+            let inverse = bs_unpack_64(bs_inv_sub_bytes(bs_pack_64(&forward)));
+            assert_eq!(inverse, input, "InvSubBytes roundtrip mismatch");
+            let direct_inv = bs_unpack_64(bs_inv_sub_bytes(bs_pack_64(&input)));
+            for i in 0..64 {
+                assert_eq!(
+                    direct_inv[i],
+                    AES_INV_SBOX[chunk_start + i],
+                    "InvSubBytes mismatch at {}",
+                    chunk_start + i
+                );
+            }
+        }
+
+        // 2) IEEE 1619-2007 Annex B Test Vector 1 (AES-128-XTS):
+        //    Key1 = 00..00, Key2 = 00..00, i = 0, P = 32 zero bytes.
+        let key_v1 = [0u8; 32];
+        let mut buf_v1 = [0u8; 32];
+        let expected_v1: [u8; 32] = [
+            0x91, 0x7c, 0xf6, 0x9e, 0xbd, 0x68, 0xb2, 0xec, 0x9b, 0x9f, 0xe9, 0xa3, 0xea, 0xdd,
+            0xa6, 0x92, 0xcd, 0x43, 0xd2, 0xf5, 0x95, 0x98, 0xed, 0x85, 0x8c, 0x02, 0xc2, 0x65,
+            0x2f, 0xbf, 0x92, 0x2e,
+        ];
+        crypt_encrypt_sector(&key_v1, 0, &mut buf_v1);
+        assert_eq!(buf_v1, expected_v1, "IEEE 1619 Vector 1 encrypt mismatch");
+        crypt_decrypt_sector(&key_v1, 0, &mut buf_v1);
+        assert_eq!(buf_v1, [0u8; 32], "IEEE 1619 Vector 1 decrypt mismatch");
+
+        // 3) IEEE 1619-2007 Annex B Test Vector 4 (AES-128-XTS, non-zero key & tweak):
+        let key_v4: [u8; 32] = [
+            0x27, 0x18, 0x28, 0x18, 0x28, 0x45, 0x90, 0x45, 0x23, 0x53, 0x60, 0x28, 0x74, 0x71,
+            0x35, 0x26, 0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x23, 0x84, 0x62, 0x64,
+            0x33, 0x83, 0x27, 0x95,
+        ];
+        let mut buf_v4: [u8; 32] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        let orig_v4 = buf_v4;
+        let expected_v4: [u8; 32] = [
+            0x55, 0x5f, 0x52, 0xdf, 0x35, 0x54, 0x78, 0x53, 0xce, 0x1f, 0x81, 0xfc, 0x44, 0x43,
+            0xed, 0x13, 0x7d, 0xce, 0x0a, 0xf6, 0x78, 0x16, 0x81, 0x1d, 0xdd, 0xe3, 0x02, 0x13,
+            0x09, 0xed, 0xaf, 0x66,
+        ];
+        crypt_encrypt_sector(&key_v4, 0xff, &mut buf_v4);
+        assert_eq!(buf_v4, expected_v4, "IEEE 1619 Vector 4 encrypt mismatch");
+        crypt_decrypt_sector(&key_v4, 0xff, &mut buf_v4);
+        assert_eq!(buf_v4, orig_v4, "IEEE 1619 Vector 4 decrypt mismatch");
+
+        // 4) 512-byte sector roundtrip exercising the 4-block parallel loop,
+        //    verified bit-for-bit against OpenSSL `aes-128-xts`.
+        let mut sector = [0u8; 512];
+        for (i, b) in sector.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xFF) as u8;
+        }
+        let orig_sector = sector;
+        let expected_first32: [u8; 32] = [
+            0xea, 0x33, 0x60, 0x5a, 0xc2, 0xc2, 0x25, 0xa2, 0x73, 0x96, 0xa8, 0x80, 0x38, 0xc9,
+            0x2a, 0x28, 0x8a, 0x40, 0xa8, 0xf8, 0xdb, 0x4d, 0x2a, 0x43, 0x36, 0x8d, 0xdd, 0x4e,
+            0xe7, 0xfc, 0x09, 0x69,
+        ];
+        let expected_last32: [u8; 32] = [
+            0x43, 0xc6, 0x95, 0xa7, 0x2f, 0x46, 0xd1, 0xd3, 0xaa, 0xaf, 0x29, 0xf7, 0x86, 0x6b,
+            0x1d, 0x4c, 0xa7, 0x05, 0x56, 0x98, 0xf9, 0xdc, 0x94, 0x67, 0x9d, 0xba, 0x54, 0x7f,
+            0xc8, 0x43, 0xcc, 0x78,
+        ];
+        let sched = Aes128XtsSchedule::new(&key_v4);
+        sched.encrypt_sector(0x1234_5678, &mut sector);
+        assert_eq!(&sector[..32], &expected_first32);
+        assert_eq!(&sector[480..512], &expected_last32);
+        sched.decrypt_sector(0x1234_5678, &mut sector);
+        assert_eq!(sector, orig_sector);
     }
 }

@@ -2980,14 +2980,11 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
             let suspend = (get_u32(&hdr, DM_OFF_FLAGS) & DM_SUSPEND_FLAG) != 0;
-            let info = block::dm::GLOBAL_DM_REGISTRY
-                .lock()
-                .set_suspended(name, suspend)
-                .map_err(|e| match e {
-                    block::BlockError::NotFound => SyscallError::ENOENT,
-                    block::BlockError::Busy => SyscallError::EBUSY,
-                    _ => SyscallError::EINVAL,
-                })?;
+            let info = block::dm::registry_set_suspended(name, suspend).map_err(|e| match e {
+                block::BlockError::NotFound => SyscallError::ENOENT,
+                block::BlockError::Busy => SyscallError::EBUSY,
+                _ => SyscallError::EINVAL,
+            })?;
             fill_dm_hdr_status(&mut hdr, &info, false);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
@@ -3353,9 +3350,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
 
             // Stage inactive table on the existing persistent DmDevice; DM_DEV_SUSPEND
             // (resume) atomically promotes inactive -> active for all open handles.
-            let info = block::dm::GLOBAL_DM_REGISTRY
-                .lock()
-                .load_table(name, sector_size, read_only, entries)
+            let info = block::dm::registry_load_table(name, sector_size, read_only, entries)
                 .map_err(|e| match e {
                     block::BlockError::NotFound => SyscallError::ENOENT,
                     block::BlockError::Busy => SyscallError::EBUSY,
