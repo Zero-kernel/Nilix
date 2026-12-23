@@ -1,0 +1,125 @@
+{
+  "kani": "0.68.0",
+  "rules": {
+    "cap": {
+      "a_new_table_is_valid": [],
+      "a_new_charged_table_is_valid": [],
+      "revoke_kills_the_id": ["free0", "free1", "free2", "free3"],
+      "allocate_never_revives_an_old_id": ["free1", "free2", "free3"],
+      "delegation_only_restricts": ["endpoint_1", "endpoint_2", "socket_1", "socket_2", "namespace_1", "namespace_2"],
+      "reservation_is_invisible": ["free1", "free2", "free3"],
+      "growth_is_all_or_nothing": ["full_yy", "full_nyy", "full_ynyy", "full_nn", "full_nyn", "full_ynn", "full_ynyn", "reserved_yy", "reserved_ynyn"],
+      "install_publishes_only_the_reservation": ["free0", "free1", "free2"],
+      "cancel_publishes_nothing": ["free0", "free1", "free2"],
+      "increment_needs_a_live_id": ["free0", "free1", "free2"],
+      "last_close_revokes": ["free0", "free1", "free2"],
+      "ambient_check_is_exact": ["none_free0", "none_free1", "none_free2", "first_free0", "first_free1", "second_free0", "second_free1", "both_free0"],
+      "exec_step_removes_only_cloexec": ["free0", "free1", "free2"],
+      "reclaim_needs_an_unused_table": ["free0", "free1", "free2", "free3"],
+      "fork_copies_a_slot_verbatim": []
+    },
+    "seccomp": {
+      "accepted_native_filter_ends_in_its_own_ret": [],
+      "accepted_linux_filter_ends_in_its_own_ret": [],
+      "native_fast_allow_agrees_with_the_filter": ["len4", "len5"],
+      "linux_fast_allow_agrees_with_the_filter": ["len3", "len4"],
+      "fast_allow_bits_are_independent": [],
+      "only_the_allow_action_allows": [],
+      "data_loads_read_the_right_word": []
+    }
+  },
+  "slow": ["seccomp::linux_fast_allow_agrees_with_the_filter::len4"],
+  "mutations": [
+    {
+      "bug": "a revoked slot can be found by an old id (generation ignored)",
+      "file": "cap/lib.rs",
+      "from": "Some(slot) if slot.generation == cap_id.generation() => Ok(&slot.entry),",
+      "to": "Some(slot) if slot.generation != 0 => Ok(&slot.entry),",
+      "caught_by": "cap::allocate_never_revives_an_old_id::free1"
+    },
+    {
+      "bug": "delegation keeps every right of the source",
+      "file": "cap/lib.rs",
+      "from": "source_rights.restrict(rights_mask),",
+      "to": "source_rights,",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "delegation can add rights",
+      "file": "cap/types.rs",
+      "from": "self & mask",
+      "to": "self | mask",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "delegation drops the restriction flags of the source",
+      "file": "cap/lib.rs",
+      "from": "let enforced_flags = flags | source_flags;",
+      "to": "let enforced_flags = flags;",
+      "caught_by": "cap::delegation_only_restricts::endpoint_1"
+    },
+    {
+      "bug": "a closed capability can be referenced again",
+      "file": "cap/lib.rs",
+      "from": "if entry.refcount() == 0 {",
+      "to": "if entry.refcount() == usize::MAX {",
+      "caught_by": "cap::last_close_revokes::free1"
+    },
+    {
+      "bug": "exec skips a slot after each removal",
+      "file": "cap/lib.rs",
+      "from": "*cursor = index + 1;",
+      "to": "*cursor = index + 2;",
+      "caught_by": "cap::exec_step_removes_only_cloexec::free1"
+    },
+    {
+      "bug": "path-only capabilities count as ambient rights",
+      "file": "cap/lib.rs",
+      "from": "let non_opath_rights = if !entry.flags.contains(CapFlags::O_PATH) && entry.refcount() > 0 {",
+      "to": "let non_opath_rights = if entry.refcount() > 0 {",
+      "caught_by": "cap::install_publishes_only_the_reservation::free1"
+    },
+    {
+      "bug": "a reservation is counted before the table has grown",
+      "file": "cap/lib.rs",
+      "from": "            .reserved_allocations\n            .checked_add(1)\n            .ok_or(CapError::OutOfMemory)?;",
+      "to": "            .reserved_allocations\n            .checked_add(1)\n            .ok_or(CapError::OutOfMemory)?;\n        self.reserved_allocations = next_reserved;",
+      "caught_by": "cap::growth_is_all_or_nothing::full_nn"
+    },
+    {
+      "bug": "a Linux filter without a final RET is accepted",
+      "file": "seccomp/types.rs",
+      "from": "Some(CBPF_RET_K | CBPF_RET_A) => Ok(()),",
+      "to": "Some(_) => Ok(()),",
+      "caught_by": "seccomp::accepted_linux_filter_ends_in_its_own_ret"
+    },
+    {
+      "bug": "a native filter without a final RET is accepted",
+      "file": "seccomp/types.rs",
+      "from": "if !matches!(prog.last(), Some(SeccompInsn::Ret(_))) {",
+      "to": "if prog.is_empty() {",
+      "caught_by": "seccomp::accepted_native_filter_ends_in_its_own_ret"
+    },
+    {
+      "bug": "the Linux fast path ignores that a filter reads the instruction pointer",
+      "file": "seccomp/types.rs",
+      "from": "insn.code == CBPF_LD_W_ABS && insn.k >= 8",
+      "to": "insn.code == CBPF_LD_W_ABS && insn.k >= 16",
+      "caught_by": "seccomp::linux_fast_allow_agrees_with_the_filter::len3"
+    },
+    {
+      "bug": "the native fast path ignores that a filter reads arguments",
+      "file": "seccomp/types.rs",
+      "from": "if prog.is_empty() || program_reads_args(prog) {",
+      "to": "if prog.is_empty() {",
+      "caught_by": "seccomp::native_fast_allow_agrees_with_the_filter::len4"
+    },
+    {
+      "bug": "the high half of an argument is read from the low half",
+      "file": "seccomp/types.rs",
+      "from": "Some((args[idx] >> 32) as u32)",
+      "to": "Some(args[idx] as u32 | 0)",
+      "caught_by": "seccomp::data_loads_read_the_right_word"
+    }
+  ]
+}

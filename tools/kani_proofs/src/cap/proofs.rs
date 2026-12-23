@@ -1,0 +1,580 @@
+//! Rules for the capability table.
+//!
+//! Most rules are inductive. They start from ANY table state that satisfies
+//! `valid`, run one operation, and prove both the rule and that `valid` still
+//! holds. Together with `a_new_table_is_valid` this covers operation sequences
+//! of every length, for tables of up to `SLOTS` slots.
+use super::*;
+
+/// Slots in the symbolic table. Every rule is limited to tables of this size.
+const SLOTS: usize = 3;
+/// Slots for the rules that walk the whole table, which cost far more.
+const WALK_SLOTS: usize = 2;
+const MAX_GENERATION: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Endpoint,
+    Socket,
+    Namespace,
+}
+
+fn object_of(kind: Kind) -> CapObject {
+    match kind {
+        Kind::Endpoint => CapObject::Endpoint(kani::any()),
+        Kind::Socket => CapObject::Socket(Socket::new(kani::any(), kani::any())),
+        Kind::Namespace => CapObject::Namespace(NamespaceId(kani::any())),
+    }
+}
+
+fn any_object() -> CapObject {
+    object_of(match kani::any::<u8>() % 3 {
+        0 => Kind::Endpoint,
+        1 => Kind::Socket,
+        _ => Kind::Namespace,
+    })
+}
+
+fn any_entry() -> CapEntry {
+    CapEntry {
+        object: any_object(),
+        rights: CapRights::from_bits_retain(kani::any()),
+        flags: CapFlags::from_bits_retain(kani::any()),
+        refcount: core::sync::atomic::AtomicUsize::new(kani::any()),
+    }
+}
+
+/// Any entry of one fixed object kind.
+fn entry_of(kind: Kind, flags: CapFlags) -> CapEntry {
+    CapEntry {
+        object: object_of(kind),
+        rights: CapRights::from_bits_retain(kani::any()),
+        flags,
+        refcount: core::sync::atomic::AtomicUsize::new(kani::any()),
+    }
+}
+
+/// Rights a slot adds to the ambient union: live and not path-only.
+fn ambient(slot: &Option<CapSlot>) -> CapRights {
+    match slot {
+        Some(s) if !s.entry.flags.contains(CapFlags::O_PATH) && s.entry.refcount() > 0 => {
+            s.entry.rights
+        }
+        _ => CapRights::empty(),
+    }
+}
+
+/// The table invariant.
+fn valid(t: &CapTableInner) -> bool {
+    let len = t.slots.len();
+    let mut ok =
+        t.next_generation >= 1 && t.next_generation <= MAX_GENERATION && t.free.capacity() >= len;
+    let mut live = 0;
+    let mut union = CapRights::empty();
+    let mut i = 0;
+    while i < len {
+        if let Some(slot) = &t.slots[i] {
+            live += 1;
+            // Every published generation was issued by this table's counter.
+            ok &= slot.generation >= 1 && slot.generation < t.next_generation;
+        }
+        union |= ambient(&t.slots[i]);
+        i += 1;
+    }
+    let mut a = 0;
+    while a < SLOTS + 1 {
+        if a < t.free.len() {
+            let index = t.free[a] as usize;
+            // The free list names vacant slots, each at most once.
+            ok &= index < len && t.slots[index].is_none();
+            let mut b = 0;
+            while b < a {
+                ok &= t.free[b] != t.free[a];
+                b += 1;
+            }
+        }
+        a += 1;
+    }
+    ok &= t.free.len() <= SLOTS + 1;
+    // Each slot is exactly one of live, free or reserved.
+    ok &= live + t.free.len() + t.reserved_allocations == len;
+    ok && (t.ambient_rights_dirty || t.ambient_rights_union == union)
+}
+
+/// Any valid table with `SLOTS` slots, `free_len` of them on the free list.
+///
+/// The count is concrete so that each case is a separate, much smaller proof.
+/// Which slots are free, live or reserved, and in what order, stays symbolic.
+fn any_table(free_len: usize) -> CapTableInner {
+    let mut slots = Vec::with_capacity(SLOTS);
+    for _ in 0..SLOTS {
+        slots.push(if kani::any() {
+            Some(CapSlot {
+                generation: kani::any(),
+                entry: any_entry(),
+            })
+        } else {
+            None
+        });
+    }
+    any_table_with(slots, free_len)
+}
+
+/// Any valid table where `live` says which slots are occupied, all by `kind`.
+///
+/// A symbolic occupancy or kind makes Kani explore the destructor of every
+/// `CapObject` variant for every slot, so the costly rules fix both and prove
+/// each combination separately.
+fn any_table_shaped<const N: usize>(live: [bool; N], kind: Kind, free_len: usize) -> CapTableInner {
+    let mut slots = Vec::with_capacity(N);
+    for occupied in live {
+        slots.push(if occupied {
+            Some(CapSlot {
+                generation: kani::any(),
+                entry: entry_of(kind, CapFlags::from_bits_retain(kani::any())),
+            })
+        } else {
+            None
+        });
+    }
+    any_table_with(slots, free_len)
+}
+
+fn any_table_with(slots: Vec<Option<CapSlot>>, free_len: usize) -> CapTableInner {
+    let len = slots.len();
+    let mut free = Vec::with_capacity(len);
+    for _ in 0..free_len {
+        free.push(kani::any());
+    }
+    let table = CapTableInner {
+        slots,
+        free,
+        slots_charge: None,
+        free_charge: None,
+        next_generation: kani::any(),
+        reserved_allocations: kani::any(),
+        ambient_rights_union: CapRights::from_bits_retain(kani::any()),
+        ambient_rights_dirty: kani::any(),
+    };
+    kani::assume(table.reserved_allocations <= len);
+    kani::assume(valid(&table));
+    table
+}
+
+/// Prove `$rule(n)` separately for every listed free-list length `n`.
+macro_rules! prove_for_free_slots {
+    ($rule:ident: $($case:ident = $n:literal),+) => {
+        mod $rule {
+            $(
+                #[kani::proof]
+                #[kani::unwind(6)]
+                fn $case() {
+                    super::$rule($n);
+                }
+            )+
+        }
+    };
+}
+
+/// Prove `$rule(live, free_len)` for every shape of a `WALK_SLOTS` table.
+macro_rules! prove_for_shapes {
+    ($rule:ident) => {
+        prove_for_shapes!($rule:
+            none_free0 = [false, false], 0; none_free1 = [false, false], 1;
+            none_free2 = [false, false], 2;
+            first_free0 = [true, false], 0; first_free1 = [true, false], 1;
+            second_free0 = [false, true], 0; second_free1 = [false, true], 1;
+            both_free0 = [true, true], 0);
+    };
+    ($rule:ident: $($case:ident = $live:expr, $n:literal);+) => {
+        mod $rule {
+            $(
+                #[kani::proof]
+                #[kani::unwind(6)]
+                fn $case() {
+                    super::$rule($live, $n);
+                }
+            )+
+        }
+    };
+}
+
+/// An identity this table has already issued and that no longer resolves.
+fn any_stale_id(t: &CapTableInner) -> CapId {
+    let id = CapId(kani::any());
+    kani::assume(id.generation() < t.next_generation);
+    kani::assume(t.lookup(id).is_err());
+    id
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_new_table_is_valid() {
+    let table = CapTableInner::with_capacity(SLOTS);
+    assert!(valid(&table));
+    core::mem::forget(table);
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_new_charged_table_is_valid() {
+    mm::assume_admitted();
+    let result = CapTableInner::try_with_capacity(SLOTS);
+    if let Ok(table) = &result {
+        assert!(valid(table));
+    }
+    core::mem::forget(result);
+}
+
+/// Rule 1: a revoked capability never works again.
+fn revoke_kills_the_id(free_len: usize) {
+    let mut t = any_table(free_len);
+    let id = CapId(kani::any());
+    let stale = any_stale_id(&t);
+    let known = t.lookup_including_zero_refcount(id).is_ok();
+    let result = t.revoke_retaining_capacity(id);
+    assert_eq!(result.is_ok(), known);
+    assert!(t.lookup(id).is_err());
+    assert!(t.lookup(stale).is_err());
+    assert!(valid(&t));
+    core::mem::forget(result);
+    core::mem::forget(t);
+}
+prove_for_free_slots!(revoke_kills_the_id: free0 = 0, free1 = 1, free2 = 2, free3 = 3);
+
+/// Rule 1, continued: reusing the slot does not bring an old id back.
+fn allocate_never_revives_an_old_id(free_len: usize) {
+    let mut t = any_table(free_len);
+    let stale = any_stale_id(&t);
+    let result = t.allocate(any_entry());
+    if let Ok(id) = result {
+        assert!(id != stale);
+    }
+    assert!(t.lookup(stale).is_err());
+    assert!(valid(&t));
+    core::mem::forget(t);
+}
+prove_for_free_slots!(allocate_never_revives_an_old_id: free1 = 1, free2 = 2, free3 = 3);
+
+/// Rules 2 and 3: delegation never adds rights or drops a restriction flag.
+///
+/// The new slot comes from the free list; `growth_is_all_or_nothing` covers a
+/// table that must grow first.
+fn delegation_only_restricts(live: [bool; SLOTS], kind: Kind) {
+    let vacant = live.iter().filter(|live| !**live).count();
+    let mut t = any_table_shaped(live, kind, vacant);
+    let source = CapId(kani::any());
+    let mask = CapRights::from_bits_retain(kani::any());
+    let flags = CapFlags::from_bits_retain(kani::any());
+    let before = observe(&t, source);
+    let result = t.delegate(source, mask, flags);
+    if let Ok(id) = result {
+        let (rights, source_flags, count) = before.unwrap();
+        assert!(count > 0);
+        assert!(!source_flags.contains(CapFlags::NOXFER));
+        assert!(!matches!(kind, Kind::Namespace));
+        let made = t.lookup(id).unwrap();
+        assert!(rights.contains(made.rights));
+        assert!(mask.contains(made.rights));
+        assert!(made.flags.contains(source_flags | flags));
+        assert!(id != source);
+    }
+    assert!(observe(&t, source) == before);
+    assert!(valid(&t));
+    core::mem::forget(t);
+}
+
+mod delegation_only_restricts {
+    use super::*;
+    macro_rules! delegation {
+        ($($case:ident = $live:expr, $kind:ident;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            fn $case() {
+                super::delegation_only_restricts($live, Kind::$kind);
+            }
+        )+};
+    }
+    delegation! {
+        endpoint_1 = [true, false, false], Endpoint;
+        endpoint_2 = [true, true, false], Endpoint;
+        socket_1 = [true, false, false], Socket;
+        socket_2 = [true, true, false], Socket;
+        namespace_1 = [true, false, false], Namespace;
+        namespace_2 = [true, true, false], Namespace;
+    }
+}
+
+fn shared(inner: CapTableInner) -> CapTable {
+    CapTable {
+        inner: Mutex::new(inner),
+        _arc_charge: None,
+    }
+}
+
+/// What a holder can observe about one identity.
+fn observe(t: &CapTableInner, id: CapId) -> Option<(CapRights, CapFlags, usize)> {
+    let entry = t.lookup_including_zero_refcount(id).ok()?;
+    Some((entry.rights, entry.flags, entry.refcount()))
+}
+
+/// Rule 4: a reserved identity is new, and stays invisible until installed.
+fn reservation_is_invisible(free_len: usize) {
+    let mut t = any_table(free_len);
+    let stale = any_stale_id(&t);
+    if let Ok((index, generation)) = t.reserve_allocation() {
+        let id = CapId::from_parts(index, generation);
+        assert!(id != stale);
+        assert!(t.lookup(id).is_err());
+    }
+    assert!(t.lookup(stale).is_err());
+    assert!(valid(&t));
+    core::mem::forget(t);
+}
+prove_for_free_slots!(reservation_is_invisible: free1 = 1, free2 = 2, free3 = 3);
+
+/// Rule 4 with no free slot, so the table must grow. Any refusal leaves the
+/// table as it was.
+///
+/// Growth asks for the slots and the free list, first at the preferred size
+/// and, if either is refused, once more at the exact size.
+fn growth_is_all_or_nothing(live: [bool; SLOTS], answers: &[bool], grows: bool) {
+    mm::script(answers);
+    let mut t = any_table_shaped(live, Kind::Endpoint, 0);
+    let stale = any_stale_id(&t);
+    let id = CapId(kani::any());
+    let before = observe(&t, id);
+    let (generation, reserved) = (t.next_generation, t.reserved_allocations);
+    kani::assume(generation < MAX_GENERATION);
+    let result = t.reserve_allocation();
+    assert!(mm::script_finished());
+    assert_eq!(result.is_ok(), grows);
+    if let Ok((index, generation)) = result {
+        let new = CapId::from_parts(index, generation);
+        assert!(new != stale && t.lookup(new).is_err());
+        assert!(t.slots.len() == SLOTS + 1);
+    } else {
+        assert!(t.slots.len() == SLOTS);
+        assert!(t.next_generation == generation && t.reserved_allocations == reserved);
+    }
+    assert!(observe(&t, id) == before);
+    assert!(t.lookup(stale).is_err());
+    assert!(valid(&t));
+    core::mem::forget(t);
+}
+
+mod growth_is_all_or_nothing {
+    use super::*;
+    const Y: bool = true;
+    const N: bool = false;
+    macro_rules! growth {
+        ($($case:ident = $live:expr, [$($answer:expr),+] => $grows:literal;)+) => {$(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            fn $case() {
+                super::growth_is_all_or_nothing($live, &[$($answer),+], $grows);
+            }
+        )+};
+    }
+    // Every reachable sequence of answers, with a full table.
+    growth! {
+        full_yy = [Y, Y, Y], [Y, Y] => true;
+        full_nyy = [Y, Y, Y], [N, Y, Y] => true;
+        full_ynyy = [Y, Y, Y], [Y, N, Y, Y] => true;
+        full_nn = [Y, Y, Y], [N, N] => false;
+        full_nyn = [Y, Y, Y], [N, Y, N] => false;
+        full_ynn = [Y, Y, Y], [Y, N, N] => false;
+        full_ynyn = [Y, Y, Y], [Y, N, Y, N] => false;
+        // Some slots reserved rather than live.
+        reserved_yy = [Y, N, N], [Y, Y] => true;
+        reserved_ynyn = [Y, N, N], [Y, N, Y, N] => false;
+    }
+}
+
+/// Any identity that `reserve_allocation` handed out and that is still pending.
+fn any_reservation(t: &CapTableInner) -> (u16, u64) {
+    let (index, generation): (u16, u64) = (kani::any(), kani::any());
+    kani::assume(t.reserved_allocations > 0);
+    kani::assume((index as usize) < SLOTS && t.slots[index as usize].is_none());
+    kani::assume(!t.free.contains(&index));
+    kani::assume(generation >= 1 && generation < t.next_generation);
+    (index, generation)
+}
+
+/// Rule 5: installing publishes exactly the reserved identity.
+fn install_publishes_only_the_reservation(free_len: usize) {
+    let mut t = any_table(free_len);
+    let (index, generation) = any_reservation(&t);
+    let stale = any_stale_id(&t);
+    let entry = any_entry();
+    let expected = (entry.rights, entry.flags, entry.refcount());
+    let id = t.install_reserved(index, generation, entry);
+    assert!(id == CapId::from_parts(index, generation));
+    assert!(observe(&t, id) == Some(expected));
+    assert!(stale == id || t.lookup(stale).is_err());
+    assert!(valid(&t));
+    core::mem::forget(t);
+}
+prove_for_free_slots!(install_publishes_only_the_reservation: free0 = 0, free1 = 1, free2 = 2);
+
+/// Rule 6: cancelling a reservation returns the slot and publishes nothing.
+fn cancel_publishes_nothing(free_len: usize) {
+    let mut t = any_table(free_len);
+    let (index, generation) = any_reservation(&t);
+    let stale = any_stale_id(&t);
+    t.cancel_reserved(index);
+    assert!(t.lookup(CapId::from_parts(index, generation)).is_err());
+    assert!(t.lookup(stale).is_err());
+    assert!(valid(&t));
+    core::mem::forget(t);
+}
+prove_for_free_slots!(cancel_publishes_nothing: free0 = 0, free1 = 1, free2 = 2);
+
+/// Rule 7: a new reference needs a live capability; zero is final.
+fn increment_needs_a_live_id(free_len: usize) {
+    let t = shared(any_table(free_len));
+    let id = CapId(kani::any());
+    let before = t.get_refcount(id);
+    let result = t.increment_refcount(id);
+    match before {
+        Some(n) if n > 0 && n < usize::MAX => {
+            assert!(result.is_ok());
+            assert!(t.get_refcount(id) == Some(n + 1));
+        }
+        _ => {
+            assert!(result.is_err());
+            assert!(t.get_refcount(id) == before);
+        }
+    }
+    assert!(valid(&t.inner.lock()));
+    core::mem::forget(t);
+}
+prove_for_free_slots!(increment_needs_a_live_id: free0 = 0, free1 = 1, free2 = 2);
+
+/// Rule 8: closing revokes on the last reference, and only then.
+fn last_close_revokes(free_len: usize) {
+    let t = shared(any_table(free_len));
+    let id = CapId(kani::any());
+    let before = t.get_refcount(id);
+    let result = t.decrement_refcount_or_revoke(id);
+    match before {
+        None | Some(0) => assert!(result.is_err()),
+        Some(1) => {
+            assert!(matches!(&result, Ok(Some(_))));
+            assert!(t.get_refcount(id).is_none());
+        }
+        Some(n) => {
+            assert!(matches!(&result, Ok(None)));
+            assert!(t.get_refcount(id) == Some(n - 1));
+        }
+    }
+    assert!(valid(&t.inner.lock()));
+    core::mem::forget(result);
+    core::mem::forget(t);
+}
+prove_for_free_slots!(last_close_revokes: free0 = 0, free1 = 1, free2 = 2);
+
+/// Rule 9: the cached ambient check agrees with a full scan of the table.
+fn ambient_check_is_exact(live: [bool; WALK_SLOTS], free_len: usize) {
+    let inner = any_table_shaped(live, Kind::Endpoint, free_len);
+    let required = CapRights::from_bits_retain(kani::any());
+    let mut granted = false;
+    for i in 0..WALK_SLOTS {
+        if let Some(slot) = &inner.slots[i] {
+            granted |= !slot.entry.flags.contains(CapFlags::O_PATH)
+                && slot.entry.refcount() > 0
+                && slot.entry.rights.contains(required);
+        }
+    }
+    let t = shared(inner);
+    assert_eq!(t.has_rights(required), granted);
+    assert!(valid(&t.inner.lock()));
+    core::mem::forget(t);
+}
+prove_for_shapes!(ambient_check_is_exact);
+
+/// No CLOEXEC capability in the slots below `end`.
+fn no_cloexec_below(t: &CapTableInner, end: usize) -> bool {
+    let mut ok = true;
+    let mut i = 0;
+    while i < SLOTS {
+        if i < end {
+            if let Some(slot) = &t.slots[i] {
+                ok &= !slot.entry.flags.contains(CapFlags::CLOEXEC);
+            }
+        }
+        i += 1;
+    }
+    ok
+}
+
+/// Rule 10: `exec` removes every CLOEXEC capability and no other.
+///
+/// `apply_cloexec` repeats one step until it returns `None`. This proves the
+/// loop invariant for that step, so it holds for any number of steps.
+fn exec_step_removes_only_cloexec(free_len: usize) {
+    let mut t = any_table(free_len);
+    let mut cursor: usize = kani::any();
+    kani::assume(cursor <= SLOTS && no_cloexec_below(&t, cursor));
+    let start = cursor;
+    let id = CapId(kani::any());
+    let before = observe(&t, id);
+    let removed = t.take_cloexec_slot_from(&mut cursor);
+    let after = observe(&t, id);
+    match &removed {
+        Some(slot) => {
+            assert!(slot.entry.flags.contains(CapFlags::CLOEXEC));
+            assert!(cursor > start && cursor <= SLOTS);
+            assert!(no_cloexec_below(&t, cursor));
+            let gone = CapId::from_parts((cursor - 1) as u16, slot.generation);
+            assert!(t.lookup_including_zero_refcount(gone).is_err());
+            assert!(if id == gone {
+                after.is_none()
+            } else {
+                after == before
+            });
+        }
+        None => {
+            assert!(no_cloexec_below(&t, SLOTS));
+            assert!(after == before);
+        }
+    }
+    assert!(valid(&t));
+    core::mem::forget(removed);
+    core::mem::forget(t);
+}
+prove_for_free_slots!(exec_step_removes_only_cloexec: free0 = 0, free1 = 1, free2 = 2);
+
+/// Rule 11: the backing is reclaimed only when nothing is live or reserved.
+fn reclaim_needs_an_unused_table(free_len: usize) {
+    let mut t = any_table(free_len);
+    let id = CapId(kani::any());
+    let before = observe(&t, id);
+    let generation = t.next_generation;
+    let retired = t.take_reclaimable_backing();
+    assert_eq!(retired.is_some(), free_len == SLOTS);
+    assert!(observe(&t, id) == before);
+    assert!(t.next_generation == generation);
+    assert!(valid(&t));
+    core::mem::forget(retired);
+    core::mem::forget(t);
+}
+prove_for_free_slots!(reclaim_needs_an_unused_table: free0 = 0, free1 = 1, free2 = 2, free3 = 3);
+
+/// Rule 12: `fork` copies a slot verbatim and leaves the original alone.
+#[kani::proof]
+#[kani::unwind(6)]
+fn fork_copies_a_slot_verbatim() {
+    let slot = CapSlot {
+        generation: kani::any(),
+        entry: any_entry(),
+    };
+    let count = slot.entry.refcount();
+    let copy = slot.clone();
+    assert!(copy.generation == slot.generation);
+    assert!(copy.entry.rights == slot.entry.rights);
+    assert!(copy.entry.flags == slot.entry.flags);
+    assert!(copy.entry.refcount() == count && slot.entry.refcount() == count);
+    core::mem::forget(copy);
+    core::mem::forget(slot);
+}

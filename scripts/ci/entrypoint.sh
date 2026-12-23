@@ -156,6 +156,10 @@ case "$group" in
         check fuzzer-tests -- cargo test --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
         check fuzzer-clippy -- cargo clippy --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
         check concurrency-models -- python3 scripts/tools/fuzz_coverage.py --models --output "$out/concurrency-models.json"
+        # Proofs over production kernel source, then planted bugs that the
+        # proofs must catch: a rule that cannot fail proves nothing.
+        check kani-proofs -- python3 tools/kani_proofs/run.py --output "$out/kani-proofs.json"
+        check kani-mutations -- python3 tools/kani_proofs/run.py --mutations --output "$out/kani-mutations.json"
         check fuzz-properties -- python3 scripts/tools/fuzz_coverage.py --output "$out/fuzz-coverage.json"
         check fuzz-features -- cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets --all-features --target x86_64-unknown-linux-gnu
         check executor -- cargo test --locked --manifest-path userspace/nilix-syz-fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu

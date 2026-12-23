@@ -1,0 +1,99 @@
+# Kani proofs over production source
+
+These proofs run [Kani](https://model-checking.github.io/kani/), a model checker
+for Rust, on the kernel's real source, which `build.rs` reads at build time:
+
+- `kernel/cap/lib.rs` and `types.rs`, without crate-level attributes and two
+  `extern crate` lines.
+- From `kernel/seccomp/types.rs`, the filter language, validators, interpreters
+  and fast-allow code. Two edits make these provable: multiplication and
+  division return arbitrary values, and the loop over 512 syscall numbers runs
+  for one arbitrary number. Both cover at least every real behaviour.
+
+Each edit must match exactly once, so a change to these seams stops the build.
+
+```
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
+make kani                                  # every rule CI runs
+python3 tools/kani_proofs/run.py --slow    # also the cases too slow for CI
+make kani-watch KANI_RULE=delegation       # rerun matching rules on every save
+make kani-mutations                        # plant known bugs; each must be caught
+```
+
+## What is proven
+
+Rules are in `src/*/proofs.rs`; `rules.json` lists every rule and case that
+must run. The runner fails if one is missing, fails or times out.
+
+### Capability table (`cap`)
+
+| Rule | Statement |
+| --- | --- |
+| `a_new_table_is_valid`, `a_new_charged_table_is_valid` | A new table satisfies the table invariant |
+| `revoke_kills_the_id` | A revoked capability never resolves again |
+| `allocate_never_revives_an_old_id` | Reusing a slot does not bring an old id back |
+| `delegation_only_restricts` | Delegation never adds rights, never drops a flag, and refuses `NOXFER` and namespace capabilities |
+| `reservation_is_invisible` | A reserved id is new and does not resolve before install |
+| `growth_is_all_or_nothing` | If memory is refused at any point while the table grows, nothing changes |
+| `install_publishes_only_the_reservation` | Install publishes exactly the reserved id and entry |
+| `cancel_publishes_nothing` | Cancel returns the slot and publishes nothing |
+| `increment_needs_a_live_id` | A new reference needs a live capability; zero is final |
+| `last_close_revokes` | Close revokes on the last reference, and only then |
+| `ambient_check_is_exact` | The cached `has_rights` answer equals a full table scan |
+| `exec_step_removes_only_cloexec` | Each `exec` step removes one CLOEXEC slot and leaves none behind it |
+| `reclaim_needs_an_unused_table` | Backing memory is reclaimed only when nothing is live or reserved |
+| `fork_copies_a_slot_verbatim` | `fork` copies generation, rights, flags and count unchanged |
+
+Most of these are inductive: they start from **any** table that satisfies the
+invariant, run one operation, and prove the invariant still holds. They
+therefore cover operation sequences of any length.
+
+### Seccomp filters (`seccomp`)
+
+These hold for every program of the stated length, syscall number, argument and
+instruction pointer.
+
+| Rule | Statement |
+| --- | --- |
+| `accepted_native_filter_ends_in_its_own_ret`, `accepted_linux_filter_ends_in_its_own_ret` | An accepted filter always stops, never runs past its end, and returns through one of its own `RET`s (4 instructions) |
+| `native_fast_allow_agrees_with_the_filter`, `linux_fast_allow_agrees_with_the_filter` | The fast path allows a syscall only if the full filter allows it for all arguments (native: 4 and 5 instructions; Linux: 3, and 4 in the slow run) |
+| `fast_allow_bits_are_independent` | Setting one fast-allow bit changes no other |
+| `only_the_allow_action_allows` | A Linux return value allows only through `SECCOMP_RET_ALLOW` |
+| `data_loads_read_the_right_word` | Each load returns the word Linux defines at that offset, and refuses bad offsets |
+
+## What is not proven
+
+A green run means these rules hold within these limits. It does not mean that
+the capability or seccomp code, or Nilix, is secure.
+
+- **Table size.** Tables have 3 slots, or 2 for `ambient_check_is_exact`. The
+  growth path is covered from 3 slots only. Larger tables are not covered.
+- **Filter length.** Filters have 3 to 5 instructions. Longer filters are not
+  covered, and neither are filter stacking, pledge, installation or user
+  notification.
+- **Filter instructions.** `accepted_linux_filter_ends_in_its_own_ret` leaves out
+  Linux filters that use `RET A`, `DIV X` or `MOD X`. The Linux fast-allow rule
+  leaves out multiplication, division and remainder.
+- **The limit of 65535 slots.** Growth just below it takes a path that no rule
+  reaches.
+- **Concurrency.** Kani treats atomics and locks as sequential. Races are out
+  of scope; see `tools/concurrency_models`.
+- **Object kinds.** Symbolic entries are endpoints, sockets or namespaces
+  (endpoints only for `ambient_check_is_exact` and `growth_is_all_or_nothing`).
+  Object destructors are not examined.
+- **Fork.** Which slots a child inherits, and refcount reconciliation, are not
+  proven. That rule exceeded the time limit and was left out.
+- **Exec.** The loop step and the reclaim are proven separately. That
+  `apply_cloexec` combines them correctly is argued by reading, not proven.
+- **Assumptions.** `src/model.rs` replaces the heap ledger. Requests may be
+  refused at any time; committing an admitted reservation always succeeds.
+  The compiler, Kani and CBMC are trusted.
+- **New code.** A new function has no proof until someone writes a rule for it.
+
+## Changing a rule
+
+Weakening a rule can turn a real failure green. Review changes to `proofs.rs`,
+`model.rs` and `rules.json` as carefully as the kernel code. For each new rule,
+add a mutation to `rules.json` that breaks the kernel logic it protects. A rule
+can pass because its programs or tables are too small to show the bug; only the
+mutation reveals that.

@@ -153,6 +153,12 @@ jobs:
       - uses: ./.github/actions/setup-kernel
         with:
           cache-key: host-tools
+      # Keep the version in step with tools/kani_proofs/rules.json.
+      - name: Install Kani
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install --locked kani-verifier --version 0.68.0
+          cargo +stable kani setup
       - run: bash scripts/ci/entrypoint.sh tools
       - uses: actions/upload-artifact@v7
         if: always()
