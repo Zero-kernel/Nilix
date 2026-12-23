@@ -4256,7 +4256,8 @@ pub fn reclaim_for_page_fault() -> bool {
         || {
             crate::process::is_pending_irq_kill(pid)
                 || crate::process::try_with_process_ref(pid, |arc| {
-                    arc.try_lock().is_some_and(|p| p.needs_exit_progress())
+                    arc.try_lock()
+                        .is_some_and(|p| p.needs_exit_progress() || p.thread_group.is_oom_killed())
                 })
                 .flatten()
                 .unwrap_or(false)

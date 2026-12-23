@@ -7734,6 +7734,15 @@ pub struct ThreadGroup {
     /// Set by exit_group() before sibling marking begins;
     /// sys_clone(CLONE_THREAD) refuses while it is set.
     pub exiting: AtomicBool,
+    /// Group-wide OOM lifecycle state (`OOM_GROUP_NONE`, `OOM_GROUP_GRACE_GRANTED`,
+    /// or `OOM_GROUP_KILLED`). Prevents sibling threads of an already-OOM-killed
+    /// or already-graced dying group from being re-selected or re-graced after
+    /// the single global `OOM_EXIT_GRACE` window expires or moves to another group.
+    oom_state: core::sync::atomic::AtomicU8,
+    /// PID targeted by `oom_kill()` for this group (0 if none). Used by
+    /// `cleanup_unscheduled_process()` to undo `OOM_GROUP_KILLED` if an
+    /// unscheduled `CLONE_THREAD` child is rolled back after being selected.
+    oom_victim_pid: core::sync::atomic::AtomicU32,
     /// A group exec owns this from before the non-leader snapshot until
     /// the leader commits or aborts. Seccomp owns it from before sibling
     /// collection until TSYNC commits or rolls back. A single compare-exchange
@@ -7816,6 +7825,16 @@ impl ThreadGroup {
     const IDLE: u8 = 0;
     const EXEC_DRAIN: u8 = 1;
     const SECCOMP_INSTALL: u8 = 2;
+    const OOM_GROUP_NONE: u8 = 0;
+    const OOM_GROUP_GRACE_GRANTED: u8 = 1;
+    const OOM_GROUP_KILLED: u8 = 2;
+
+    /// Return `true` once the OOM killer has posted a group-fatal exit against
+    /// any member of this thread group.
+    #[inline]
+    pub fn is_oom_killed(&self) -> bool {
+        self.oom_state.load(Ordering::Acquire) == Self::OOM_GROUP_KILLED
+    }
 
     pub fn new() -> Self {
         Self::try_new().expect("thread-group heap owner allocation")
@@ -7836,6 +7855,8 @@ impl ThreadGroup {
             id: AtomicU64::new(next_thread_group_id()),
             heap_owner,
             exiting: AtomicBool::new(false),
+            oom_state: core::sync::atomic::AtomicU8::new(Self::OOM_GROUP_NONE),
+            oom_victim_pid: core::sync::atomic::AtomicU32::new(0),
             exec_or_seccomp: core::sync::atomic::AtomicU8::new(Self::IDLE),
             members: core::sync::atomic::AtomicU32::new(1),
             parent_notified_pid: core::sync::atomic::AtomicU32::new(0),
@@ -7876,6 +7897,9 @@ impl ThreadGroup {
     fn reset_for_recycle(&self) {
         self.id.store(next_thread_group_id(), Ordering::Release);
         self.exiting.store(false, Ordering::Release);
+        self.oom_state
+            .store(Self::OOM_GROUP_NONE, Ordering::Release);
+        self.oom_victim_pid.store(0, Ordering::Release);
         self.exec_or_seccomp.store(Self::IDLE, Ordering::Release);
         self.members.store(1, Ordering::Release);
         self.parent_notified_pid.store(0, Ordering::Release);
@@ -20568,6 +20592,7 @@ pub(crate) fn try_mark_ptrace_stopped_for_exit_locked(proc: &mut Process) -> boo
         || proc.tracer_pid.is_none()
         || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
         || proc.exec_handoff.is_some()
+        || proc.thread_group.is_oom_killed()
     {
         return false;
     }
@@ -30933,6 +30958,32 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 if core::mem::take(&mut proc.group_live) {
                     let _ = proc.thread_group.leave_live();
                 }
+                // If `oom_kill()` targeted this unscheduled `CLONE_THREAD` child
+                // while it briefly sat `Ready` before scheduler/cgroup admission
+                // failed, undo the group-wide OOM mark atomically under
+                // `OOM_EXIT_GRACE` so the surviving parent group is never
+                // permanently exempted from OOM selection.
+                if remaining >= 1
+                    && proc.thread_group.oom_victim_pid.load(Ordering::Acquire) == pid as u32
+                {
+                    let mut grace = OOM_EXIT_GRACE.lock();
+                    if proc
+                        .thread_group
+                        .oom_victim_pid
+                        .compare_exchange(pid as u32, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let _ = proc.thread_group.oom_state.compare_exchange(
+                            ThreadGroup::OOM_GROUP_KILLED,
+                            ThreadGroup::OOM_GROUP_NONE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        if grace.is_some_and(|g| g.group_id == proc.thread_group.id()) {
+                            *grace = None;
+                        }
+                    }
+                }
 
                 let memory_space = proc.memory_space;
                 // defense-in-depth: this is an error/OOM rollback path.
@@ -32799,6 +32850,252 @@ fn oom_counts_heap_image_and_page_tables() {
     state.exec_pending_bytes = 100 * 4096;
     state.stack_grow_pending_bytes = 100 * 4096;
     assert_eq!(oom_resident_pages(&state), 15);
+
+    // Regression: once a multi-threaded group A is OOM-killed, expiring the
+    // single global OOM_EXIT_GRACE and moving it to group B (or clearing it)
+    // must never allow a sibling thread of group A to be selected or killed a
+    // second time, even before group A reaches `terminate_process()`.
+    mm::publish_heap_budgets();
+    let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let saved_grace = *OOM_EXIT_GRACE.lock();
+    *OOM_EXIT_GRACE.lock() = None;
+
+    let make_proc =
+        |pid: ProcessId, tgid: ProcessId, tg: Arc<ThreadGroup>, pages: u64| -> ProcessArc {
+            let pcb =
+                Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("oom-test", ""), 120)
+                    .expect("create test pcb");
+            {
+                let mut p = pcb.lock();
+                p.tgid = tgid;
+                p.thread_group = tg;
+                p.memory_space = 0x2000;
+                p.is_kthread = false;
+                p.state = ProcessState::Ready;
+                p.mm.lock().elf_charged_bytes = pages * 4096;
+            }
+            pcb
+        };
+
+    let tg_a = Arc::new(ThreadGroup::new());
+    tg_a.members.store(2, Ordering::Release);
+    tg_a.live.store(2, Ordering::Release);
+    let tg_b = Arc::new(ThreadGroup::new());
+    let tg_c = Arc::new(ThreadGroup::new());
+
+    // Allocate four fresh PID slots at the tail of PROCESS_TABLE so this test
+    // works even before `process::init()` and never collides with live entries.
+    let [pid_a1, pid_a2, pid_b1, pid_c1] = {
+        let mut table = PROCESS_TABLE.write();
+        let base = table.len().max(2);
+        while table.len() < base + 4 {
+            table.try_push(None).expect("grow test PROCESS_TABLE");
+        }
+        [base, base + 1, base + 2, base + 3]
+    };
+    let proc_a1 = make_proc(pid_a1, pid_a1, Arc::clone(&tg_a), 500);
+    let proc_a2 = make_proc(pid_a2, pid_a1, Arc::clone(&tg_a), 500);
+    let proc_b1 = make_proc(pid_b1, pid_b1, Arc::clone(&tg_b), 300);
+    let proc_c1 = make_proc(pid_c1, pid_c1, Arc::clone(&tg_c), 100);
+    let gen_a1 = proc_a1.lock().generation;
+    let gen_a2 = proc_a2.lock().generation;
+    let gen_b1 = proc_b1.lock().generation;
+
+    {
+        let mut table = PROCESS_TABLE.write();
+        for (pid, arc) in [
+            (pid_a1, &proc_a1),
+            (pid_a2, &proc_a2),
+            (pid_b1, &proc_b1),
+            (pid_c1, &proc_c1),
+        ] {
+            table[pid] = Some(Arc::clone(arc));
+        }
+    }
+
+    // 1. Kill A1 -> group A is marked OOM_GROUP_KILLED and owns OOM_EXIT_GRACE.
+    assert!(oom_kill(pid_a1, gen_a1, -9));
+    assert!(tg_a.is_oom_killed());
+    // Immediate duplicate kill against sibling A2 is rejected.
+    assert!(!oom_kill(pid_a2, gen_a2, -9));
+
+    // 2. While A's grace is active, snapshot yields VictimPending for A.
+    let t_start = OOM_EXIT_GRACE
+        .lock()
+        .expect("oom_kill armed grace")
+        .since_ns;
+    assert!(matches!(
+        oom_snapshot_at(t_start + 1_000_000),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_a1
+    ));
+
+    // 3. After A's 250ms grace expires (while A1/A2 have not yet reached
+    //    terminate_process so tg_a.exiting is still false), snapshot skips
+    //    both A1 and A2 and selects B1.
+    let t_after_a = t_start.saturating_add(OomExitGrace::TIMEOUT_NS + 1);
+    assert!(matches!(
+        oom_snapshot_at(t_after_a),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
+    ));
+
+    // 4. Kill B1 (overwriting the single global OOM_EXIT_GRACE with B), then
+    //    clear OOM_EXIT_GRACE (simulating B finishing teardown while A is
+    //    still stuck before terminate_process).
+    assert!(oom_kill(pid_b1, gen_b1, -9));
+    assert!(tg_b.is_oom_killed());
+    *OOM_EXIT_GRACE.lock() = None;
+
+    // 5. Snapshot must STILL skip A2 (never re-select A2 and never re-arm a
+    //    fresh grace for A) and immediately select healthy group C1.
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
+    ));
+    assert!(OOM_EXIT_GRACE.lock().is_none());
+    // Direct oom_kill against sibling A2 remains rejected even with grace cleared.
+    assert!(!oom_kill(pid_a2, gen_a2, -9));
+
+    // 6. Recycling a ThreadGroup clears its OOM state back to OOM_GROUP_NONE.
+    tg_b.reset_for_recycle();
+    assert!(!tg_b.is_oom_killed());
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_NONE
+    );
+
+    // 7. An OOM-killed tracee must bypass PTRACE_EVENT_EXIT stop so a stalled
+    //    tracer cannot strand group teardown and memory reclamation.
+    {
+        let mut p_a2 = proc_a2.lock();
+        p_a2.tracer_pid = Some(1);
+        assert!(
+            !try_mark_ptrace_stopped_for_exit_locked(&mut p_a2),
+            "OOM-killed group must not park in ptrace exit stop"
+        );
+        p_a2.tracer_pid = None;
+    }
+
+    // 8. A `Provisioning` CLONE_THREAD child is unpublished and must never be
+    //    selected or OOM-killed (which would strand the live parent group if
+    //    the child later rolls back).
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Provisioning;
+        p_b1.pending_kill.store(false, Ordering::Release);
+        p_b1.group_fatal = false;
+        p_b1.mm.lock().elf_charged_bytes = 900 * 4096;
+    }
+    assert!(
+        !oom_kill(pid_b1, gen_b1, -9),
+        "Provisioning child must not be OOM-killed"
+    );
+    assert!(!tg_b.is_oom_killed());
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
+    ));
+
+    // 9. A first-time OOM scan observing a last-member Zombie whose address
+    //    space teardown has not completed (`!teardown_done`) must grant
+    //    OOM_EXIT_GRACE even after `memory_space` has been cleared to 0.
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Zombie;
+        p_b1.memory_space = 0;
+        p_b1.teardown_done.store(false, Ordering::Release);
+        p_b1.group_live = false;
+        tg_b.live.store(0, Ordering::Release);
+    }
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
+    ));
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_GRACE_GRANTED
+    );
+
+    // 10. A vanished grace owner's unexpired timestamp must not suppress grace
+    //     for another dying group seen in the same scan.
+    tg_b.oom_state
+        .store(ThreadGroup::OOM_GROUP_NONE, Ordering::Release);
+    *OOM_EXIT_GRACE.lock() = Some(OomExitGrace {
+        group_id: u64::MAX - 7,
+        since_ns: t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 4),
+    });
+    assert!(matches!(
+        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
+        mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
+    ));
+    assert_eq!(
+        tg_b.oom_state.load(Ordering::Acquire),
+        ThreadGroup::OOM_GROUP_GRACE_GRANTED
+    );
+
+    // 11. A ptrace-stalled fatal exit whose grace expired is NOT permanently
+    //     exempt from OOM selection/kill: OOM can still select and wake it.
+    {
+        let mut p_b1 = proc_b1.lock();
+        p_b1.state = ProcessState::Ready;
+        p_b1.memory_space = 0x2000;
+        p_b1.group_live = true;
+        tg_b.live.store(1, Ordering::Release);
+        p_b1.group_fatal = true;
+        p_b1.ptrace_stopped = true;
+        p_b1.pending_kill.store(false, Ordering::Release);
+        p_b1.mm.lock().elf_charged_bytes = 900 * 4096;
+    }
+    let t_after_b = t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS * 3);
+    assert!(matches!(
+        oom_snapshot_at(t_after_b),
+        mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
+    ));
+    assert!(oom_kill(pid_b1, gen_b1, -9));
+    assert!(tg_b.is_oom_killed());
+
+    // 12. If an unscheduled CLONE_THREAD child was OOM-killed before failing
+    //     admission and rolling back via `cleanup_unscheduled_process`, the
+    //     surviving parent group must have `oom_state` and `OOM_EXIT_GRACE`
+    //     cleared so it is not permanently exempted from OOM.
+    let tg_d = Arc::new(ThreadGroup::new());
+    tg_d.members.store(2, Ordering::Release);
+    tg_d.live.store(2, Ordering::Release);
+    let [pid_d1, pid_d2] = {
+        let mut table = PROCESS_TABLE.write();
+        let base = table.len();
+        table.try_push(None).expect("grow table d1");
+        table.try_push(None).expect("grow table d2");
+        [base, base + 1]
+    };
+    let proc_d1 = make_proc(pid_d1, pid_d1, Arc::clone(&tg_d), 10);
+    let proc_d2 = make_proc(pid_d2, pid_d1, Arc::clone(&tg_d), 10);
+    let gen_d2 = proc_d2.lock().generation;
+    {
+        let mut table = PROCESS_TABLE.write();
+        table[pid_d1] = Some(Arc::clone(&proc_d1));
+        table[pid_d2] = Some(Arc::clone(&proc_d2));
+    }
+    assert!(oom_kill(pid_d2, gen_d2, -9));
+    assert!(tg_d.is_oom_killed());
+    assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), pid_d2 as u32);
+    // Clear memory_space before host rollback so cleanup_unscheduled_process
+    // does not touch real page tables.
+    proc_d2.lock().memory_space = 0;
+    cleanup_unscheduled_process(pid_d2);
+    assert!(!tg_d.is_oom_killed());
+    assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), 0);
+    assert!(OOM_EXIT_GRACE.lock().is_none());
+
+    // Clean up test entries and restore global grace state.
+    {
+        let mut table = PROCESS_TABLE.write();
+        for pid in [pid_a1, pid_a2, pid_b1, pid_c1, pid_d1, pid_d2] {
+            if let Some(slot) = table.get_mut(pid) {
+                *slot = None;
+            }
+        }
+    }
+    *OOM_EXIT_GRACE.lock() = saved_grace;
 }
 
 #[cfg(test)]
@@ -32988,6 +33285,10 @@ static OOM_EXIT_GRACE: spin::Mutex<Option<OomExitGrace>> = spin::Mutex::new(None
 /// Return the highest-scoring currently observable OOM victim without allocating.
 /// A failed try-lock does not establish that all candidates are protected.
 pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
+    oom_snapshot_at(crate::time::monotonic_ns())
+}
+
+fn oom_snapshot_at(now: u64) -> mm::oom_killer::OomSelection {
     use mm::oom_killer::{OomExitState, OomSelection};
     let Some(table) = PROCESS_TABLE.try_read() else {
         return OomSelection::Contended;
@@ -32995,11 +33296,15 @@ pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
     let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
         return OomSelection::Contended;
     };
-    let now = crate::time::monotonic_ns();
     // Track the lifetime of the whole group. Completion of its first
     // exiting thread must not restart the deadline for another member.
     let mut saw_group = false;
     let mut contended = false;
+    // If an unexpired grace owner has already vanished from PROCESS_TABLE,
+    // defer granting grace to a newly observed dying group until the end of
+    // this scan confirms `!saw_group` so we never skip it and kill a healthy
+    // process unnecessarily.
+    let mut deferred_grace: Option<(usize, u64, ProcessId)> = None;
     let mut best_unprotected: Option<mm::OomProcessInfo> = None;
     let mut best_unprotected_score = i64::MIN;
     let mut best_low_protected: Option<(mm::OomProcessInfo, crate::cgroup::CgroupId)> = None;
@@ -33007,7 +33312,10 @@ pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
     let mut best_min_protected: Option<mm::OomProcessInfo> = None;
     let mut best_min_protected_score = i64::MIN;
 
-    for process in table.iter().flatten() {
+    for (slot_idx, slot) in table.iter().enumerate() {
+        let Some(process) = slot.as_ref() else {
+            continue;
+        };
         let Some(proc) = process.try_lock() else {
             contended = true;
             continue;
@@ -33020,31 +33328,71 @@ pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
                     return OomSelection::VictimPending { tgid: proc.tgid };
                 }
             }
+            // If this group was already OOM-killed, always skip it even after
+            // grace expiry. If it was only granted a normal-exit grace and is
+            // stalled in ptrace exit stop (or has live siblings while a member
+            // is ptrace-stalled), fall through after expiry so OOM can wake/kill
+            // it instead of leaving it permanently exempt.
+            if proc.thread_group.is_oom_killed()
+                || (!proc.ptrace_stopped
+                    && (matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                        || proc.needs_exit_progress()
+                        || proc.group_fatal
+                        || proc.thread_group.exiting.load(Ordering::Acquire)))
+            {
+                continue;
+            }
+        }
+        if proc.teardown_done.load(Ordering::Acquire) || proc.state == ProcessState::Provisioning {
             continue;
         }
-        if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        let oom_state = proc.thread_group.oom_state.load(Ordering::Acquire);
+        // Once a thread group has been targeted by `oom_kill()`, never select
+        // a sibling thread or re-arm a fresh grace window after the global
+        // grace slot moves on or clears.
+        if oom_state == ThreadGroup::OOM_GROUP_KILLED {
             continue;
         }
         // A normal worker's close/exit may block while siblings continue
         // using this mm. Skip that worker, without excluding the group.
+        // A Zombie/Terminated task with `!teardown_done` is still releasing
+        // its address space (even after `memory_space` is zeroed); classify it
+        // as exiting so a first-time scan grants grace to a dying last-member
+        // group. A ptrace-stopped task whose normal-exit grace already expired
+        // (`OOM_GROUP_GRACE_GRANTED`) remains eligible so OOM can wake it.
+        let zombie_or_terminated =
+            matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated);
+        let stalled_in_ptrace_after_grace =
+            proc.ptrace_stopped && oom_state == ThreadGroup::OOM_GROUP_GRACE_GRANTED;
         let group_dying = proc.group_fatal || proc.thread_group.exiting.load(Ordering::Acquire);
-        let exit = OomExitState::classify(
-            proc.needs_exit_progress(),
-            group_dying,
-            proc.thread_group.live(),
-            proc.group_live,
-        );
+        let exit = if stalled_in_ptrace_after_grace && !zombie_or_terminated {
+            OomExitState::Eligible
+        } else {
+            OomExitState::classify(
+                zombie_or_terminated || proc.needs_exit_progress(),
+                group_dying,
+                proc.thread_group.live(),
+                proc.group_live,
+            )
+        };
         if exit != OomExitState::Eligible {
-            if grace.is_none()
+            if oom_state == ThreadGroup::OOM_GROUP_NONE
                 && exit == OomExitState::GroupExiting
-                && proc.memory_space != 0
+                && (proc.memory_space != 0 || zombie_or_terminated)
                 && !proc.is_kthread
             {
-                *grace = Some(OomExitGrace {
-                    group_id,
-                    since_ns: now,
-                });
-                return OomSelection::VictimPending { tgid: proc.tgid };
+                if grace.is_none_or(|g| !g.active(now)) {
+                    proc.thread_group
+                        .oom_state
+                        .store(ThreadGroup::OOM_GROUP_GRACE_GRANTED, Ordering::Release);
+                    *grace = Some(OomExitGrace {
+                        group_id,
+                        since_ns: now,
+                    });
+                    return OomSelection::VictimPending { tgid: proc.tgid };
+                } else if deferred_grace.is_none() {
+                    deferred_grace = Some((slot_idx, group_id, proc.tgid));
+                }
             }
             continue;
         }
@@ -33117,6 +33465,30 @@ pub fn oom_snapshot() -> mm::oom_killer::OomSelection {
         // expired timestamp across contention without blocking other groups.
         if !contended {
             *grace = None;
+            if let Some((slot_idx, new_group_id, new_tgid)) = deferred_grace {
+                if let Some(Some(process)) = table.get(slot_idx) {
+                    if let Some(proc) = process.try_lock() {
+                        if !proc.teardown_done.load(Ordering::Acquire)
+                            && proc.thread_group.id() == new_group_id
+                            && proc.thread_group.oom_state.load(Ordering::Acquire)
+                                == ThreadGroup::OOM_GROUP_NONE
+                        {
+                            proc.thread_group
+                                .oom_state
+                                .store(ThreadGroup::OOM_GROUP_GRACE_GRANTED, Ordering::Release);
+                            *grace = Some(OomExitGrace {
+                                group_id: new_group_id,
+                                since_ns: now,
+                            });
+                            return OomSelection::VictimPending { tgid: new_tgid };
+                        }
+                    }
+                }
+                // The deferred dying candidate finished teardown or became
+                // contended during this pass; re-scan cleanly with `*grace == None`
+                // so any other dying group observed in this scan gets grace first.
+                return OomSelection::Contended;
+            }
         } else if grace.is_some_and(|g| g.active(now)) {
             return OomSelection::Contended;
         }
@@ -33148,23 +33520,39 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
         Some(proc) => proc,
         None => return false,
     };
+    let allow_ptrace_wake = proc.ptrace_stopped
+        && proc.thread_group.oom_state.load(Ordering::Acquire)
+            == ThreadGroup::OOM_GROUP_GRACE_GRANTED;
     if proc.pid != pid
         || proc.generation != generation
-        || proc.needs_exit_progress()
-        || proc.group_fatal
-        || proc.thread_group.exiting.load(Ordering::Acquire)
+        || proc.state == ProcessState::Provisioning
+        || proc.thread_group.is_oom_killed()
+        || (proc.needs_exit_progress() && !allow_ptrace_wake)
+        || ((proc.group_fatal || proc.thread_group.exiting.load(Ordering::Acquire))
+            && !allow_ptrace_wake)
     {
         return false;
     }
     let Some(mut grace) = OOM_EXIT_GRACE.try_lock() else {
         return false;
     };
+    // Re-check under `OOM_EXIT_GRACE` so concurrent `oom_kill()` calls targeting
+    // sibling threads of the same `ThreadGroup` cannot both mark the group.
+    if proc.thread_group.is_oom_killed() {
+        return false;
+    }
     let victim_cgroup_id = proc.cgroup_id;
     let post = request_process_exit_locked(&mut proc, exit_code, crate::get_ticks());
     // The threads share the victim's memory, so killing one
     // frees nothing; its teardown ends the whole group.
     if post != FatalExitPost::None {
         proc.group_fatal = true;
+        proc.thread_group
+            .oom_victim_pid
+            .store(pid as u32, Ordering::Release);
+        proc.thread_group
+            .oom_state
+            .store(ThreadGroup::OOM_GROUP_KILLED, Ordering::Release);
         *grace = Some(OomExitGrace {
             group_id: proc.thread_group.id(),
             since_ns: crate::time::monotonic_ns(),
